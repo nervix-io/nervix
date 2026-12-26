@@ -1346,7 +1346,10 @@ rules comma-separated; see [Node Rules](placement.md#observing-node-rules).
 The schedule line `SHOW CLUSTER STATUS` prints for a unit whose owner changed names that
 transition as `transition_from=<former owner> state_recovery=<outcome>`. A planned handoff reports
 `complete`. A forced recovery reports `unverified` when it staged the checkpoints that survived, and
-`reset` when it recreated state, followed by `resets=` and each reset as `<component>:<cause>`. The
+`reset` when it recreated state, followed by `resets=` and each reset as `<component>:<cause>`. A
+branch that is moving between partitions and that no surviving node has a copy of is no reset: its
+new owner [takes it over again](shutdown.md#when-the-former-owner-is-gone) from the partition that
+still holds it, and logs the number of such branches. The
 components a replica keeps are `branch_aggregated`, `branch_lifecycle`, `deduplicator`,
 `kafka_offsets`, `materialized_relay`, `wasm_processor`, `window_processor`, `inferencer` and
 `reorderer_rows`. The components only an owner holds are `correlator_records`,

@@ -255,8 +255,9 @@ impl OfferingUnit {
     }
 
     /// Whether every node knows that the partition of `used` has the key. The unit that takes the
-    /// key over may restore on any of them next, and a node that hears of the key only then takes
-    /// the claimed state for an outdated copy.
+    /// key over goes by the list its own node knows, and may run on any other node next. The key's
+    /// new partition can have given it a lifetime that no other list names. A node that has yet to
+    /// hear of it would then have the unit end the branch it took over.
     ///
     /// One answer of the partition's owner covers every key this node's table named when it asked,
     /// so a scan asks again only for a key that came in since. A lifetime that ended meanwhile is

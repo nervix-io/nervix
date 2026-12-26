@@ -6178,9 +6178,10 @@ test-chaos-window-terminal:
 test-chaos-returning-branch:
     exec bash scripts/chaos/tests/returning-branch-self-test.sh
 
-# Run the moved-branch option checks, its record generator, its placement, its expected results, the
-# readings it names as lost, the moves it waits for, the branches it names as having come back, the
-# losses it counts and its strict verdict without the other external harness checks.
+# Run the moved-branch option checks, its record generator, its placement, the node it loses for good
+# and the replica that takes over, its expected results, the readings it names as lost, the moves it
+# waits for, the branches it names as having come back, the losses it counts and its strict verdict
+# without the other external harness checks.
 test-chaos-moved-branch:
     exec bash scripts/chaos/tests/moved-branch-self-test.sh
 

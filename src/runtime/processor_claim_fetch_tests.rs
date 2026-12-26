@@ -213,6 +213,7 @@ impl ClaimFromAnotherNode {
                 RuntimeStateKind::Deduplicator,
                 &self.key,
                 time,
+                OwnCopy::Absent,
                 ended,
             )
         })
@@ -692,6 +693,7 @@ async fn a_fetched_claim_dropped_before_supervisor_install_leaves_newer_copy_unt
             RuntimeStateKind::Deduplicator,
             &claim.key,
             PartitionReleaseTime::WorkFinished,
+            OwnCopy::Absent,
             &ended,
         ),
     )

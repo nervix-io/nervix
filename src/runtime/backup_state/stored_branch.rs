@@ -69,7 +69,7 @@ impl StoredBranchCheckpoint {
         executor.reserve(MemoryClass::Bulk, working).await
     }
 
-    pub(super) fn new(
+    pub(in crate::runtime) fn new(
         checkpoint: ListedCheckpoint,
     ) -> error_stack::Result<Self, BackupStateCaptureError> {
         let stored_bytes = checkpoint.stored_bytes().change_context_lazy(|| {

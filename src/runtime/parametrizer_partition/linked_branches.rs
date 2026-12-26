@@ -78,11 +78,6 @@ impl LinkedBranches {
         self.entries.iter()
     }
 
-    /// The same for a caller that changes what the table keeps.
-    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (&BranchKey, &mut BranchTableEntry)> {
-        self.entries.iter_mut()
-    }
-
     /// The keys of the branches in their order.
     pub(super) fn keys(&self) -> impl Iterator<Item = &BranchKey> {
         self.sorted.values()

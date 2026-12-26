@@ -607,7 +607,8 @@ impl RunningJunctions {
         let list = PersistedRuntimeStateEntry {
             lineage: CheckpointLineage::new(0),
             lsm: 1,
-            payload: encode_branch_lru_snapshot(&[entry]).assured("a list of one branch encodes"),
+            payload: encode_branch_lru_snapshot(&[entry], None)
+                .assured("a list of one branch encodes"),
         };
         self.runtime
             .persist_branch_lru_snapshot(placement, list)

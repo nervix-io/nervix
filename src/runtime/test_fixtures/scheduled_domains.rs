@@ -73,7 +73,8 @@ pub(in crate::runtime) fn single_partition_nodes(owner: &str) -> Vec<NodeSchedul
 
 /// `domain` while the partition count of its parametrizer `by_tenant` changes as `epoch` says.
 /// `owner` owns every partition of the parametrizer. Every unit of `followers`, whose branches
-/// `by_tenant` divides, runs on node-1.
+/// `by_tenant` divides, runs on node-1. As in every schedule, only a node that keeps state for each
+/// key goes on with the units the new count lacks.
 pub(in crate::runtime) fn scheduled_repartitioning(
     domain: &DomainName,
     epoch: &nervix_models::ParametrizerPartitionEpoch,
@@ -90,9 +91,11 @@ pub(in crate::runtime) fn scheduled_repartitioning(
             nervix_models::ParametrizerPartitions::Inherited
         }
     };
-    let mut units = epoch.partitions.units();
-    units.extend(epoch.holding_units());
     let divided = |model: nervix_models::Model, node: &str| {
+        let mut units = epoch.partitions.units();
+        if model.keeps_state_per_key() {
+            units.extend(epoch.holding_units());
+        }
         NodeSchedule::new(model, SchemaFingerprint::from_digest([1; 32]))
             .with_resolved_parametrization(Some(ResolvedParametrization::parametrized(
                 parametrizer.clone(),

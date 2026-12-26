@@ -5,10 +5,11 @@
 //!
 //! - **Owns.** Tests of a unit that both partition counts of a change schedule, so it takes rows
 //!   over while it gives others away: a claimed row stays with its holder until the unit's replicas
-//!   were offered it, even when a save made for a forget has stored it already; a row that a
-//!   restarted unit claims again is safe at once, after the replicas were offered what the unit
-//!   restored where a save may have kept that from them; and a copy of the unit's node keeps it from
-//!   taking rows over, but not from confirming what others had it forget.
+//!   were offered it, even when a save made for a forget has stored it already, and until each of
+//!   them confirmed that it has the row; a row that a restarted unit claims again is safe at once
+//!   where the unit has no replicas, after what the unit restored was offered where a save may have
+//!   kept that from them; and a copy of the unit's node keeps it from taking rows over, but not from
+//!   confirming what others had it forget.
 //! - **Depends on.** The relay state task, its partition moves, the relay's checkpoint writer and
 //!   the runtime test fixtures.
 //! - **Must not know.** How the leader plans or retires a transition, or how an offer travels to a
@@ -19,23 +20,33 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use std::collections::BTreeSet;
+
 use nervix_execution::Executor;
 use nervix_interconnect::{
     PartitionCatalogKey, PartitionTransitionAnswer, PartitionTransitionRequest,
 };
-use nervix_models::{CheckpointLineage, ClusterNodeName, PartitionEpochNumber};
+use nervix_models::{CheckpointLineage, CheckpointRevision, ClusterNodeName};
 use nervix_vm::SchemaSensitivity;
 
 use super::*;
 use crate::runtime::{
-    CheckpointWriter, DomainRoutingSnapshot, MaterializedGeneration, MaterializedGenerationRecord,
-    RuntimeMaterializedRelaySpec, ScheduledStateAssignment, ScheduledStateIdentity,
+    CheckpointOwners, CheckpointWriter, DomainRoutingSnapshot, MaterializedGeneration,
+    MaterializedGenerationRecord, RuntimeMaterializedRelaySpec, ScheduledStateAssignment,
+    ScheduledStateIdentity, StateSyncAck,
     test_fixtures::{
         RelayOffers, attach_loopback_cluster, install_test_domain_revision, place_test_units,
         test_execution_revision,
     },
     test_parametrization,
 };
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "relay_several_copies_tests.rs"]
+mod several_copies;
 
 /// How long the tests watch a row that nobody may ask its holder to forget yet.
 const NOTHING_ASKED: Duration = Duration::from_millis(500);
@@ -47,6 +58,11 @@ const RUNNING_IN: CheckpointLineage = CheckpointLineage::new(5);
 
 /// The revision of the rows every unit starts over.
 const RESTORED: u64 = 3;
+
+/// The node that runs the units, and the one that keeps a copy of a unit's rows where a test's
+/// schedule says so.
+const LOCAL: &str = "node-1";
+const REPLICA: &str = "node-2";
 
 /// The unit that keeps `alef`, gives `delta` to [`NEWCOMER`] and takes `zeta` over from [`HOLDER`].
 const BOTH: Unit = Unit::partition(1);
@@ -63,7 +79,7 @@ struct ChangingRelay {
     domain: DomainName,
     relay: RelayName,
     schema: Arc<CompiledSchema>,
-    epoch: PartitionEpochNumber,
+    epoch: ParametrizerPartitionEpoch,
     _directory: tempfile::TempDir,
 }
 
@@ -72,12 +88,22 @@ struct ChangingUnit {
     read: MaterializedRelayStateRead,
     offers: RelayOffers,
     writer: CheckpointWriter,
-    /// Keeps the unit's input open.
-    _input: RelayBroadcast<RelayRecordBatch>,
+    commands: mpsc::Sender<RelayStateCommand>,
+    input: RelayBroadcast<RelayRecordBatch>,
 }
 
 impl ChangingRelay {
+    /// The relay of a parametrizer whose partition count says where each key belongs.
     async fn new() -> Self {
+        Self::in_epoch(ParametrizerPartitionEpoch::changed(
+            None,
+            direct(3),
+            direct(5),
+        ))
+        .await
+    }
+
+    async fn in_epoch(epoch: ParametrizerPartitionEpoch) -> Self {
         let directory = tempfile::tempdir().assured("the test host provides a temporary directory");
         let database = fjall::Database::builder(directory.path())
             .open()
@@ -86,7 +112,7 @@ impl ChangingRelay {
             .assured("the runtime opens its state store");
         let domain = domain("default");
         install_unpaced_test_domain(&runtime, &domain);
-        let node = named::<ClusterNodeName>("node-1");
+        let node = named::<ClusterNodeName>(LOCAL);
         attach_loopback_cluster(&runtime, &node).await;
         let relay = named::<RelayName>("profiles");
         let schema = test_schema(&[("value", ParseAsType::I64)]);
@@ -98,6 +124,10 @@ impl ChangingRelay {
             [BYSTANDER, BOTH, HOLDER, NEWCOMER],
             &node,
         );
+        Arc::get_mut(&mut revision)
+            .assured("the revision was built here and is not shared yet")
+            .partition_epochs
+            .insert(named("by_tenant"), epoch.clone());
         let declared = RuntimeMaterializedRelaySpec::new(
             schema.arrow_schema(),
             SchemaSensitivity::default(),
@@ -117,8 +147,25 @@ impl ChangingRelay {
             domain,
             relay,
             schema,
-            epoch: PartitionEpochNumber::FIRST.next(),
+            epoch,
             _directory: directory,
+        }
+    }
+
+    /// The part `unit` takes in the change.
+    fn transition(&self, unit: Unit) -> UnitPartitionTransition {
+        let change = self
+            .epoch
+            .transition
+            .as_ref()
+            .assured("the fixture's epoch begins with a change that moves keys");
+        UnitPartitionTransition {
+            parametrizer: named("by_tenant"),
+            epoch: self.epoch.number,
+            current: RelayPartitioning::of_partitions(self.epoch.partitions),
+            previous: RelayPartitioning::of_partitions(change.previous),
+            holding: Default::default(),
+            unit,
         }
     }
 
@@ -136,14 +183,14 @@ impl ChangingRelay {
         }
     }
 
-    /// Stores a row of each of `tenants` as what `unit` held before it started here.
-    async fn store_rows(&self, unit: Unit, tenants: &[&str]) {
-        let mut records = Vec::with_capacity(tenants.len());
-        for name in tenants {
+    /// Stores `rows` as what `unit` held before it started here.
+    async fn store_rows(&self, unit: Unit, rows: Vec<(BranchKey, RuntimeRow)>) {
+        let mut records = Vec::with_capacity(rows.len());
+        for (key, row) in rows {
             records.push(MaterializedGenerationRecord {
                 _identity: None,
-                branch: string_branch_key("tenant", name),
-                row: relay_row(41, 1),
+                branch: Some(key),
+                row,
             });
         }
         let container =
@@ -160,12 +207,40 @@ impl ChangingRelay {
             .assured("the unit's rows are stored");
     }
 
-    /// Starts `unit` over the stored rows of `tenants`.
+    /// Starts `unit` over the stored rows of `tenants`. No other node keeps a copy of its rows.
     async fn start(&self, unit: Unit, tenants: &[&str]) -> ChangingUnit {
-        if !tenants.is_empty() {
-            self.store_rows(unit, tenants).await;
+        self.start_over(unit, Self::rows_of(tenants), &[]).await
+    }
+
+    /// Starts `unit` over the stored rows of `tenants`, in a schedule that has [`REPLICA`] keep a
+    /// copy of its rows.
+    async fn start_replicated(&self, unit: Unit, tenants: &[&str]) -> ChangingUnit {
+        self.start_over(unit, Self::rows_of(tenants), &[REPLICA])
+            .await
+    }
+
+    /// One row of each of `tenants`.
+    fn rows_of(tenants: &[&str]) -> Vec<(BranchKey, RuntimeRow)> {
+        let mut rows = Vec::with_capacity(tenants.len());
+        for name in tenants {
+            let key = string_branch_key("tenant", name).assured("a tenant's key has a field");
+            rows.push((key, relay_row(41, 1)));
+        }
+        rows
+    }
+
+    /// Starts `unit` over the stored `rows`, of which the schedule has `replicas` keep a copy.
+    async fn start_over(
+        &self,
+        unit: Unit,
+        rows: Vec<(BranchKey, RuntimeRow)>,
+        replicas: &[&str],
+    ) -> ChangingUnit {
+        if !rows.is_empty() {
+            self.store_rows(unit, rows).await;
         }
         let placement = self.placement(unit, RUNNING_IN);
+        let node = named::<ClusterNodeName>(LOCAL);
         self.runtime.publish_unit_state_assignment(
             placement.unit_ref(),
             ScheduledStateAssignment {
@@ -174,7 +249,11 @@ impl ChangingRelay {
                     schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
                     wasm_state_generations: None,
                 },
-                checkpoint_owners: None,
+                checkpoint_owners: Some(CheckpointOwners {
+                    primary: Some(node.clone()),
+                    executors: BTreeSet::from([node]),
+                    replicas: replicas.iter().map(|replica| named(replica)).collect(),
+                }),
                 checkpoint_lineage: RUNNING_IN,
             },
         );
@@ -199,27 +278,22 @@ impl ChangingRelay {
             .spawn_materialized_stream_snapshot_task(assignment.persistence)
             .assured("a node with a state store writes the unit's checkpoints");
         let input = RelayBroadcast::with_capacity(nonzero_capacity(2));
+        let transition = self.transition(unit);
         let task = self.runtime.spawn_relay_state_task(
             &self.domain,
             RelayStateTaskSpec {
                 relay: self.relay.clone(),
                 unit,
-                partitioning: partitioning(5),
+                partitioning: transition.current,
                 state,
                 // No partition of the parametrizer runs here, so the unit follows none.
                 parametrizer: None,
                 receiver: RelayRuntimeFanIn::new(input.new_receiver()),
-                transition: Some(UnitPartitionTransition {
-                    parametrizer: named("by_tenant"),
-                    epoch: self.epoch,
-                    current: partitioning(5),
-                    previous: partitioning(3),
-                    holding: Default::default(),
-                    unit,
-                }),
+                transition: Some(transition),
                 parked_capacity: 2,
             },
         );
+        let commands = task.commands.clone();
         self.runtime
             .inner
             .executions
@@ -231,8 +305,19 @@ impl ChangingRelay {
             read,
             offers,
             writer,
-            _input: input,
+            commands,
+            input,
         }
+    }
+
+    /// Takes the word of [`REPLICA`] that it has revision `lsm` of the rows of `unit`.
+    fn replica_has(&self, unit: Unit, lsm: u64) {
+        let confirmed = StateSyncAck {
+            placement: self.placement(unit, RUNNING_IN),
+            revision: CheckpointRevision::new(RUNNING_IN, lsm),
+        };
+        self.runtime
+            .handle_state_replication_ack(&named(REPLICA), confirmed);
     }
 
     /// Pauses the domain and has this node begin the copy a backup asks it for.
@@ -255,7 +340,7 @@ impl ChangingRelay {
             subject: PartitionClaimSubject {
                 domain: self.domain.clone(),
                 entity: NodeRef::new(ModelKind::Relay, &self.relay),
-                epoch: self.epoch,
+                epoch: self.epoch.number,
                 holder,
                 claimant,
             },
@@ -285,6 +370,12 @@ impl ChangingUnit {
     async fn until_forgotten(&self, tenant: &str) {
         until_rows(&self.read, || !self.holds(tenant)).await;
     }
+
+    /// Checks that nobody asks the unit to forget the row of `tenant`, because of `reason`.
+    async fn still_holds(&self, tenant: &str, reason: &str) {
+        let forgotten = timeout(NOTHING_ASKED, self.until_forgotten(tenant)).await;
+        assert!(forgotten.is_err(), "{reason}");
+    }
 }
 
 /// The save that lets the unit confirm that it forgot `delta` stores `zeta` as well. The unit's
@@ -299,16 +390,66 @@ async fn a_claimed_row_stays_with_its_holder_until_the_replicas_were_offered_it(
     both.until_held("zeta").await;
 
     relay.forget(BOTH, NEWCOMER, "delta").await;
-    let forgotten = timeout(NOTHING_ASKED, holder.until_forgotten("zeta")).await;
-    assert!(
-        forgotten.is_err(),
-        "the holder was asked to forget a row the claimant's replicas have not heard of"
-    );
+    holder
+        .still_holds("zeta", "the claimant's replicas have not heard of the row")
+        .await;
     assert_eq!(both.offers.newest(), None);
 
     both.writer.write_last();
     holder.until_forgotten("zeta").await;
     assert_eq!(both.offers.newest(), Some(both.read.current_lsm()));
+}
+
+/// An offer waits for no replica, and the one of this unit is long in taking what it was offered.
+/// The holder keeps the row until the replica confirmed a revision that has it. Were the unit's node
+/// lost for good before that, nobody but the holder would have the row.
+#[nervix_primitives::test]
+async fn a_claimed_row_stays_with_its_holder_until_the_replica_confirmed_it() {
+    let relay = ChangingRelay::new().await;
+    let _bystander = relay.start(BYSTANDER, &[]).await;
+    let holder = relay.start(HOLDER, &["zeta"]).await;
+    let mut both = relay.start_replicated(BOTH, &["alef"]).await;
+    both.until_held("zeta").await;
+    let claimed = both.read.current_lsm();
+
+    both.writer.write_last();
+    holder
+        .still_holds(
+            "zeta",
+            "the replica was offered the row and has yet to take it",
+        )
+        .await;
+    assert_eq!(both.offers.newest(), Some(claimed));
+
+    relay.replica_has(BOTH, RESTORED);
+    holder
+        .still_holds("zeta", "what the replica has is from before the claim")
+        .await;
+
+    relay.replica_has(BOTH, claimed);
+    holder.until_forgotten("zeta").await;
+}
+
+/// The rows a unit starts over can have a claimed row already. Its replica may have been as far
+/// behind as the row's holder when the unit ended, so the holder keeps the row until the replica
+/// confirmed the rows the unit started over.
+#[nervix_primitives::test]
+async fn a_row_claimed_again_stays_with_its_holder_until_the_replica_confirmed_it() {
+    let relay = ChangingRelay::new().await;
+    let _bystander = relay.start(BYSTANDER, &[]).await;
+    let holder = relay.start(HOLDER, &["zeta"]).await;
+    let mut both = relay.start_replicated(BOTH, &["alef", "zeta"]).await;
+
+    holder
+        .still_holds(
+            "zeta",
+            "the replica was offered the row and has yet to take it",
+        )
+        .await;
+    assert_eq!(both.offers.newest(), Some(RESTORED));
+
+    relay.replica_has(BOTH, RESTORED);
+    holder.until_forgotten("zeta").await;
 }
 
 /// A unit that starts again claims every row again that its holder still lists. This one had stored
@@ -356,15 +497,22 @@ async fn a_unit_confirms_what_it_forgot_while_a_copy_of_its_node_holds_its_own_c
 }
 
 /// Nobody claims rows from a unit the former count did not schedule, so nothing makes it save ahead
-/// of its regular saves, and its replicas were offered all it ever stored.
+/// of its regular saves, and its replicas were offered all it ever stored. Once it started again it
+/// no longer knows whether they have it. So it offers them what it restored as well, and a replica
+/// that has the row already says so.
 #[nervix_primitives::test]
-async fn a_unit_that_only_takes_rows_over_offers_nothing_it_restored() {
+async fn a_unit_that_only_takes_rows_over_learns_again_that_its_replica_has_them() {
     let relay = ChangingRelay::new().await;
     let _bystander = relay.start(BYSTANDER, &[]).await;
     let _other = relay.start(HOLDER, &[]).await;
     let holder = relay.start(BOTH, &["alef", "delta"]).await;
-    let mut newcomer = relay.start(NEWCOMER, &["delta"]).await;
+    let mut newcomer = relay.start_replicated(NEWCOMER, &["delta"]).await;
 
+    holder
+        .still_holds("delta", "the replica has yet to say that it has the row")
+        .await;
+    assert_eq!(newcomer.offers.newest(), Some(RESTORED));
+
+    relay.replica_has(NEWCOMER, RESTORED);
     holder.until_forgotten("delta").await;
-    assert_eq!(newcomer.offers.newest(), None);
 }

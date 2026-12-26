@@ -8,8 +8,8 @@
 //!
 //! - **Owns.** Which tables on this node an owner has to confirm for one unit, the question to the
 //!   owner, which questions its answer or its complete table covers, what a question that failed
-//!   waits for before the next one, when whoever lists a partition's branches may go by the
-//!   table this node has, and whether the node is about to give a table up.
+//!   waits for before the next one, and when whoever lists a partition's branches may go by the
+//!   table this node has.
 //! - **Depends on.** The partition services and their views, the plan revisions this node installs
 //!   and typed interconnect requests.
 //! - **Must not know.** What a caller ends or keeps, branch keys, or how the owner brings its
@@ -65,8 +65,6 @@ pub(super) struct TableConfirmation {
     /// The last question the owner itself answered, by its word or with its complete table. By then
     /// it had made up for everything this node had missed.
     confirmed: watch::Sender<u64>,
-    /// Whether this node is about to install the partition anew, and so to give this table up.
-    abandoned: watch::Sender<bool>,
     /// The turn to ask the owner. Whoever waits together shares one question.
     asking: Mutex<()>,
 }
@@ -78,7 +76,6 @@ impl TableConfirmation {
             needed: watch::channel(0).0,
             read: watch::channel(0).0,
             confirmed: watch::channel(0).0,
-            abandoned: watch::channel(false).0,
             asking: Mutex::new(()),
         }
     }
@@ -141,7 +138,7 @@ impl TableConfirmation {
     }
 
     /// Whether the owner answered `question` or a later one.
-    pub(super) fn is_confirmed(&self, question: u64) -> bool {
+    fn is_confirmed(&self, question: u64) -> bool {
         *self.confirmed.borrow() >= question
     }
 
@@ -152,34 +149,10 @@ impl TableConfirmation {
 
     /// Resolves once the owner answered `question` or a later one, at once when it did already. It
     /// asks nothing itself.
-    pub(super) async fn until_confirmed(&self, question: u64) {
+    async fn until_confirmed(&self, question: u64) {
         let mut confirmed = self.confirmed.subscribe();
         confirmed
             .wait_for(|confirmed| *confirmed >= question)
-            .await
-            .verified("this confirmation keeps its sender for as long as it is borrowed");
-    }
-
-    /// This node is about to install the partition anew.
-    pub(super) fn abandon(&self) {
-        self.abandoned.send_replace(true);
-    }
-
-    /// Takes [`Self::abandon`] back, for a partition that stays as it is installed after all.
-    pub(super) fn keep(&self) {
-        self.abandoned.send_replace(false);
-    }
-
-    /// Whether this node is about to install the partition anew.
-    pub(super) fn is_abandoned(&self) -> bool {
-        *self.abandoned.borrow()
-    }
-
-    /// Resolves once this node is about to install the partition anew.
-    pub(super) async fn until_abandoned(&self) {
-        let mut abandoned = self.abandoned.subscribe();
-        abandoned
-            .wait_for(|abandoned| *abandoned)
             .await
             .verified("this confirmation keeps its sender for as long as it is borrowed");
     }
@@ -234,11 +207,12 @@ pub(in crate::runtime) struct FollowedTables {
 
 /// The tables on this node that decide about the branches of one unit and that other nodes own.
 pub(in crate::runtime) struct UnitTables {
-    /// The table of the unit's own partition. It alone decides about the keys the unit has under
-    /// the present partition count.
+    /// The table of the unit's own partition. It alone decides about each key it names of those the
+    /// unit has under the present partition count.
     pub(in crate::runtime) own: FollowedTables,
     /// The tables of the other partitions, while the count changes. A branch the unit still holds
-    /// for another partition can be in any of them.
+    /// for another partition can be in any of them, and so can one of its own whose partition has
+    /// yet to take it over.
     pub(in crate::runtime) others: FollowedTables,
 }
 
@@ -403,8 +377,8 @@ impl Runtime {
             if service.decides_here {
                 continue;
             }
-            // While the count changes, the unit compares the keys of its own partition with the
-            // table of the epoch it runs in alone.
+            // While the count changes, the unit first compares the keys of its own partition with
+            // the table of the epoch it runs in.
             let decides_own_keys = match transition {
                 Some(transition) => {
                     service.subject.unit == unit && service.subject.epoch == transition.epoch

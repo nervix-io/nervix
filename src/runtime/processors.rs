@@ -11,11 +11,13 @@ use ahash::HashMap;
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_branches::BranchRegistry;
 use nervix_models::{
     Assignment, AssignmentTarget, CorrelationTimeoutAction, CorrelationTimeoutPolicy,
     CorrelatorMatchPolicy, FieldName, InferencerExecutionMode, InferencerTensorDeclaration,
     MessageErrorClass, MessageErrorOperation, ModelKind, ModelName, NodeUnitRef, ParametrizerName,
-    RaisedMessageError, RelayName, ResourceName, RouteConstruction, Timestamp, UnitKind, i256,
+    PartitionEpochNumber, RaisedMessageError, RelayName, ResourceName, RouteConstruction,
+    Timestamp, UnitKind, i256,
 };
 use nervix_primitives::sync::{Arc, StdArc};
 use nervix_roto::UdfExecutor;
@@ -35,10 +37,11 @@ use super::{
     BranchScope, CompiledDeduplicatorKeyProgram, CompiledProgramWithMaterializedInterest,
     CorrelatorBranchState, DeduplicatorKeyspace, DomainClock, DomainExecutionSnapshot,
     HeldReordererBatch, HeldRowSchemas, HeldRowsCopy, HeldRowsJournal, HeldRowsSnapshot,
-    KeyPartErrors, PendingMaterializedBatch, RelayBoundaryServices, RelayMessage, RelayRecordBatch,
-    ReplicatedWasmProcessorState, ReplicatedWindowProcessorState, RuntimeFlushPolicy,
-    RuntimeInputCollectPolicy, RuntimeInputCollector, SharedRemoteAckTiming, UnitCourse,
-    WasmGuestStateResetFence, WasmLiveInstance, WindowAccumulatorPlan, WindowProcessorState,
+    KeyPartErrors, ListedBranch, PendingMaterializedBatch, RelayBoundaryServices, RelayMessage,
+    RelayRecordBatch, ReplicatedWasmProcessorState, ReplicatedWindowProcessorState,
+    RuntimeFlushPolicy, RuntimeInputCollectPolicy, RuntimeInputCollector, SharedRemoteAckTiming,
+    StoredTransition, UnitCourse, WasmGuestStateResetFence, WasmLiveInstance,
+    WindowAccumulatorPlan, WindowProcessorState,
     inferencer::{InferenceSession, PreparedInference},
 };
 use crate::{
@@ -244,26 +247,45 @@ pub(super) struct BranchTemplate {
 }
 
 impl BranchTemplate {
-    /// Whether `key` left this processor unit for good, so that a stored lifecycle which still
-    /// names it is outdated.
+    /// What the lifecycle that names the branches of `instances`, the unit's own, says about the
+    /// partition transition the unit takes part in.
+    pub(super) fn stored_transition<V: ListedBranch>(
+        &self,
+        instances: &BranchRegistry<Option<BranchKey>, V>,
+    ) -> Option<StoredTransition> {
+        let transition = self.partition_transition.as_ref()?;
+        Some(StoredTransition::naming(transition.epoch, instances))
+    }
+
+    /// Whether another unit has the newest state of `key`, so that a lifecycle this processor unit
+    /// stored which names the key is outdated. `stored_during` is the partition transition the unit
+    /// took part in as it stored that lifecycle.
     ///
     /// The unit stored a lifecycle without a moved key before it confirmed that it forgot the key,
     /// but it can start from an older one: the copy of a replica that was promoted before it had
     /// fetched the newest, or the one a host kept that lost power. A partition transition ends only
     /// once no unit holds a key its partition count places in another one. Outside a transition
-    /// such a key therefore goes on in that unit, or has ended there. An inherited parametrizer's
-    /// keys are placed by their external producer, so its partition count tells nothing about them.
-    pub(super) fn has_moved_away(&self, key: &Option<BranchKey>) -> bool {
-        if self.partition_transition.is_some() {
-            return false;
+    /// such a key therefore goes on in that unit, or has ended there. During a transition that
+    /// moves the key back to this unit, it lies in the unit that has to give it up, unless this one
+    /// has claimed it by then. An inherited parametrizer's keys are placed by their external
+    /// producer, so its partition count tells nothing about them.
+    pub(super) fn has_moved_away(
+        &self,
+        key: &Option<BranchKey>,
+        stored_during: Option<PartitionEpochNumber>,
+    ) -> bool {
+        if let Some(transition) = &self.partition_transition {
+            return transition.is_listed_before_its_claim(key, stored_during);
         }
         // Every relay the processor feeds has its exact parametrizer, and the unit's plan binds the
         // services of those relays under the partition count the unit runs with.
         let Some(relay) = self.relays.values().next() else {
             return false;
         };
-        let partitioning = relay.services.partitioning;
-        !partitioning.is_inherited() && partitioning.places_outside(self.owner.unit, key)
+        relay
+            .services
+            .partitioning
+            .declares_outside(self.owner.unit, key)
     }
 
     /// Whether other units of the processor may have had this one forget keys, during the partition

@@ -420,7 +420,7 @@ pub(super) fn branch_lifecycle_snapshot(
     PersistedRuntimeStateEntry {
         lineage: nervix_models::CheckpointLineage::new(0),
         lsm,
-        payload: encode_branch_lru_snapshot(&entries)
+        payload: encode_branch_lru_snapshot(&entries, None)
             .expect("a current branch lifecycle checkpoint encodes"),
     }
 }
@@ -672,9 +672,19 @@ impl RestingOwner {
         domain: &DomainName,
         parametrizer: &ParametrizerName,
     ) -> Self {
+        Self::of_partition(runtime, domain, parametrizer, Unit::SINGLE).await
+    }
+
+    /// Holds the partition `unit` of `parametrizer` and copies its owner's registry, as the leader
+    /// of the move asks this node to.
+    pub(super) async fn of_partition(
+        runtime: &Runtime,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        unit: Unit,
+    ) -> Self {
         let partition = NodeRef::new(ModelKind::Parametrizer, ModelName::from(parametrizer));
-        let targets =
-            EntityGateTargets::Units(vec![NodeUnitRef::new(partition.clone(), Unit::SINGLE)]);
+        let targets = EntityGateTargets::Units(vec![NodeUnitRef::new(partition.clone(), unit)]);
         let coordination = CoordinationIdentity::new(named("node-1"), 1, 1);
         let held = runtime.freeze_drained_ownership_handoff(&coordination, domain, &[], &targets);
         assert!(
@@ -682,7 +692,7 @@ impl RestingOwner {
             "no relay feeds a parametrizer, so its hold has nothing to wait for"
         );
         runtime
-            .copy_parametrizer_partition_for_move(&coordination, domain, &partition, Unit::SINGLE)
+            .copy_parametrizer_partition_for_move(&coordination, domain, &partition, unit)
             .await
             .expect("the move holds the partition it copies");
         Self {

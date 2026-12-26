@@ -572,11 +572,11 @@ impl Runtime {
     /// delivers as it stops, and every other task that changes the records.
     ///
     /// A save the unit waits for only stores the records. The unit asks for one to confirm that it
-    /// forgot rows it gave away, and the copy its own replicas keep of such a row can be the last
-    /// one beside the row's new unit, whose replicas may still be catching up. So this save tells
-    /// the replicas nothing, and the regular ones fall due as if it had never been made. The next
-    /// of those, or the last write, offers the replicas what is stored by then. A save the unit
-    /// waits for that fails is not repeated: the next regular one stores the records.
+    /// forgot rows it gave away. A row's new unit has it on every replica of its own before it asks
+    /// for that, so nothing waits for this unit's replicas to drop their copy. So this save tells
+    /// them nothing, and the regular ones fall due as if it had never been made. The next of those,
+    /// or the last write, offers the replicas what is stored by then. A save the unit waits for
+    /// that fails is not repeated: the next regular one stores the records.
     pub(in crate::runtime) fn spawn_materialized_stream_snapshot_task(
         &self,
         state: MaterializedRelayStatePersistence,
@@ -919,7 +919,8 @@ impl Runtime {
     /// each node installs a schedule on its own and the owner can be ahead of this one, or in a
     /// state the schedule stopped naming while the round fetched it. The owner has nothing more to
     /// offer for that branch, so the next schedule this node installs, which `schedule` watches
-    /// for, starts a round too.
+    /// for, starts a round too. So does a round that read as much of the owner's catalog as one
+    /// round reads and left more: the owner offers only what changes later.
     pub(super) async fn follow_branch_state_owner(
         &self,
         owner: &impl StateOwner,
@@ -931,9 +932,11 @@ impl Runtime {
     ) {
         let mut checkpoints = ReplicaBranchCheckpoints::default();
         let mut initial_sync_pending = true;
+        let mut catalog = CatalogRead::Finished;
         loop {
             nervix_primitives::task::consume_budget().await;
             let round = nervix_primitives::select! {
+                // A stop is noticed before the rest of the catalog is read.
                 biased;
                 synchronize = self.wait_for_state_replica_sync_trigger(
                     &mut shutdown_rx,
@@ -952,20 +955,24 @@ impl Runtime {
                 () = schedule.replaced(), if checkpoints.awaits_schedule() => {
                     CatchUpRound::Scheduled
                 }
+                () = std::future::ready(()), if catalog == CatalogRead::Interrupted => {
+                    CatchUpRound::Unread
+                }
             };
             initial_sync_pending = false;
             // The task looks before the round's steps read the assignment, so a schedule installed
             // while the round runs starts another one if a branch waits for it.
             schedule.look();
-            self.catch_up_replica_branches(
-                owner,
-                branch_lru,
-                lifecycle,
-                &mut checkpoints,
-                branch_states,
-                round,
-            )
-            .await;
+            catalog = self
+                .catch_up_replica_branches(
+                    owner,
+                    branch_lru,
+                    lifecycle,
+                    &mut checkpoints,
+                    branch_states,
+                    round,
+                )
+                .await;
         }
     }
 
@@ -1010,18 +1017,26 @@ impl Runtime {
                     )
                     .await;
                 match installed {
-                    Ok(Some(revision)) => {
+                    Ok(installed) => {
+                        // An owner that has nothing newer may not know that this node holds its
+                        // rows. The acknowledgement of an earlier replica task can have ended with
+                        // that task, and an owner that opened the relay again keeps no record of
+                        // earlier ones.
+                        let held = installed.unwrap_or(after);
+                        // A relay without a row has nothing to acknowledge.
+                        if held.lsm == 0 {
+                            continue;
+                        }
                         runtime
                             .acknowledge_replica_copy(
                                 &primary_node,
                                 materialized.placement(),
-                                revision,
+                                held,
                                 || Some(materialized.current_revision()),
                                 replica_told_to_stop(&shutdown_rx),
                             )
                             .await;
                     }
-                    Ok(None) => {}
                     Err(error) => {
                         warn!(error = %format_args!("{error:#}"), "failed to sync replicated materialized relay state");
                     }

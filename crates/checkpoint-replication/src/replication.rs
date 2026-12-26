@@ -495,6 +495,14 @@ impl CheckpointReplication {
         }
     }
 
+    /// What the replicas reported holding, for a task that waits for them and must not keep the
+    /// replicated state alive meanwhile.
+    pub fn confirmations(&self) -> ReplicaConfirmations {
+        ReplicaConfirmations {
+            shared: self.shared.clone(),
+        }
+    }
+
     /// Record that the owner announced a newer checkpoint: wake the task that keeps this node's
     /// copy current, or leave it the permit while it is busy.
     #[cfg_attr(
@@ -537,6 +545,45 @@ impl Default for CheckpointReplication {
 impl Drop for CheckpointReplication {
     fn drop(&mut self) {
         self.shared.state().announcement = Announcement::Retired;
+    }
+}
+
+/// What the replicas of one placement reported holding, as a task beside the replicated state reads
+/// it. It does not keep that state alive.
+///
+/// It says nothing about whether the state is still replicated: no report reaches a state its owner
+/// let go of, and nothing is signalled when that happens. A task that waits through it has to learn
+/// from elsewhere that its placement leads to another state by now.
+#[derive(Debug, Clone)]
+pub struct ReplicaConfirmations {
+    shared: Arc<Shared>,
+}
+
+impl ReplicaConfirmations {
+    /// Signals every report that raised a replica's progress, and a later owner history, in which no
+    /// replica reported anything yet. A waiter registers for the next signal before it reads what
+    /// the replicas reported, so one that lands in between is not missed.
+    pub fn changed(&self) -> &Notify {
+        &self.shared.progressed
+    }
+
+    /// Whether every one of `replicas` reported holding `revision` or a newer one, in the owner
+    /// history the state is in now.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the retained checkpoint replication handle serializes progress and \
+                      announcement state",
+            key = "checkpoint placement and revision",
+            bound = "one synchronous progress read; no state guard crosses a wait"
+        )
+    )]
+    pub fn cover(&self, replicas: &BTreeSet<ClusterNodeName>, revision: u64) -> bool {
+        let state = self.shared.state();
+        replicas
+            .iter()
+            .all(|replica| state.progress.holds(replica, revision))
     }
 }
 

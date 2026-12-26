@@ -24,6 +24,7 @@ use nervix_interconnect::{
 
 use super::*;
 use crate::runtime::{
+    partition_claims::LocatedKey,
     partition_holdings::HolderReply,
     processor_partition_moves::{
         HolderKeyRequest, HolderStep, HolderStepStart, begin_holder_step, finish_forget,
@@ -62,7 +63,7 @@ impl RepartitionedUnit {
         };
         self.transition.current = inherited(PARTITIONS);
         self.transition.previous = inherited(FORMER_PARTITIONS);
-        self.divide_relays_by(self.transition.current);
+        self.fixture.divide_relays_by(self.transition.current);
         self.fixture.template.partition_transition = Some(self.transition.clone());
         self
     }
@@ -187,19 +188,7 @@ impl Holder {
     async fn run(unit: RepartitionedUnit) -> Self {
         let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
         let processor = unit.start(&input).await;
-        unit.runtime
-            .inner
-            .executions
-            .get_mut(&unit.domain)
-            .expect("the unit's node runs its domain")
-            .node_tasks
-            .insert(
-                unit.fixture.template.owner.clone(),
-                scheduled_unit_without_reads(
-                    processor.commands.clone(),
-                    nervix_primitives::task::spawn(async {}),
-                ),
-            );
+        unit.run_beside(HOLDER, processor.commands.clone());
         Self {
             unit,
             input,
@@ -339,6 +328,7 @@ async fn a_forget_whose_save_failed_waits_for_the_units_own_snapshot() {
     // The save ends before it has begun to write, and the unit learns that it failed.
     holder.save = ClaimedLifecycleSave::default();
     let snapshot_due = holder.moves.lifecycle_saved(
+        &unit.runtime,
         &unit.domain,
         Some(LifecycleSaveEnd::Failed(Report::new(
             BranchLruSnapshotError::Persist { lsm: 1 },
@@ -360,9 +350,7 @@ async fn a_forget_whose_save_failed_waits_for_the_units_own_snapshot() {
         &mut persisted,
     )
     .expect("the unit's own snapshot stores the list");
-    holder
-        .moves
-        .observe_stored_lifecycle(persisted, &holder.instances);
+    holder.observe_stored(persisted);
     assert_eq!(unit.stored(), named_branches(&[&gamma]));
     assert_eq!(unit.counts(), holding(0));
     assert_eq!(forgotten.now_or_never(), Some(true));
@@ -445,7 +433,7 @@ async fn a_key_confirmed_while_a_forget_waits_for_its_save_is_found_here_no_long
     );
     let located = holder.progress(ClaimProgress::Located {
         key: kept.clone(),
-        result: Ok(Some(HOLDER)),
+        result: Ok(Some(LocatedKey::only_in(HOLDER))),
         offer: None,
     });
     assert_eq!(
@@ -551,11 +539,14 @@ async fn a_forget_of_a_key_the_holder_lacks_waits_for_a_stored_list_that_lacks_i
     let held_in_memory = PersistedRuntimeStateEntry {
         lineage: nervix_models::CheckpointLineage::new(0),
         lsm: 6,
-        payload: encode_branch_lru_snapshot(&[BranchSnapshotEntry {
-            key: Some(gamma.clone()),
-            last_ingestion: Timestamp::from_unix_nanos(1_000),
-            incarnation: 4,
-        }])
+        payload: encode_branch_lru_snapshot(
+            &[BranchSnapshotEntry {
+                key: Some(gamma.clone()),
+                last_ingestion: Timestamp::from_unix_nanos(1_000),
+                incarnation: 4,
+            }],
+            None,
+        )
         .expect("the list encodes"),
     };
     unit.runtime

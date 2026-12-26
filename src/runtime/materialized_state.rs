@@ -92,15 +92,19 @@ struct MaterializedBranchRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RecordMove {
     /// The unit released the record to the unit that claims its key, whose copy is the branch's
-    /// record from then on. This copy stays until that unit has stored its own.
+    /// record from then on. This copy stays until that unit and its replicas have stored theirs.
     Released,
     /// The unit claimed the record from another one.
     Claimed {
         origin: ClaimOrigin,
-        /// Whether the holder forgot its copy. Until then a reader that finds no record here still
-        /// finds that one.
+        /// Whether the holder forgot its copy, as every unit with an older one did before it. Until
+        /// then a reader that finds no record here still finds that one.
         forgotten: bool,
     },
+    /// The unit had the record all along, and a lookup of the branch showed that other units have
+    /// older ones, which they are to forget, `last` after all others. Until then a reader that
+    /// finds no record here still finds one of those.
+    Newest { last: nervix_models::Unit },
 }
 
 #[derive(Debug)]
@@ -1249,14 +1253,19 @@ impl MaterializedRelayStateOriginator {
         }
     }
 
-    /// Notes that `holder` forgot its copy of the record this unit claimed for `key` from it.
+    /// Notes that `holder` forgot its copy of the record this unit has for `key`. The last holder to
+    /// do so leaves this record as the branch's only one.
     pub(super) fn note_forgotten(&mut self, key: &Option<BranchKey>, holder: nervix_models::Unit) {
-        if let Some(branch) = self.branches.get_mut(key)
-            && let Some(moved) = branch.moved.as_deref_mut()
-            && let RecordMove::Claimed { origin, forgotten } = moved
-            && origin.holder == holder
-        {
-            *forgotten = true;
+        let Some(branch) = self.branches.get_mut(key) else {
+            return;
+        };
+        match branch.moved.as_deref_mut() {
+            Some(RecordMove::Claimed { origin, forgotten }) if origin.holder == holder => {
+                *forgotten = true;
+            }
+            Some(RecordMove::Newest { last }) if *last == holder => branch.moved = None,
+            Some(RecordMove::Claimed { .. } | RecordMove::Newest { .. } | RecordMove::Released)
+            | None => {}
         }
     }
 }
@@ -1907,24 +1916,58 @@ mod tests {
         );
     }
 
-    /// A record a partition transition moved here is known by the unit it came from until that unit
-    /// forgets its own copy, whatever arrives for the branch meanwhile.
-    #[test]
-    fn a_claimed_record_remembers_its_origin_until_exactly_that_holder_forgets_it() {
-        let row = timestamped_row(1);
+    /// The records of a relay that no schedule placed, as the one task that changes them has them.
+    fn unplaced_records(relay: &str, row: &RuntimeRow) -> MaterializedRelayStateOriginator {
         let state = Arc::new(ReplicatedMaterializedRelayState::new(
             1,
-            test_placement("claimed"),
+            test_placement(relay),
             row.arrow_schema(),
         ));
-        let mut originator = ReplicatedMaterializedRelayState::bind(
+        ReplicatedMaterializedRelayState::bind(
             &state,
             StateReplicationRoles::owned_by(None),
             None,
             2,
         )
         .originator
-        .assured("an unplaced test relay holds its authoritative assignment");
+        .assured("an unplaced test relay holds its authoritative assignment")
+    }
+
+    /// The newest record of a branch can have been here all along, with older ones in other units.
+    /// The unit knows of those until the last of them is gone, whatever arrives for the branch
+    /// meanwhile.
+    #[test]
+    fn a_record_remembers_the_older_ones_elsewhere_until_the_last_of_them_is_gone() {
+        let row = timestamped_row(1);
+        let mut originator = unplaced_records("newest", &row);
+        let beta = super::super::string_branch_key("tenant", "beta");
+        originator
+            .update_last_by_timestamp(&beta, row)
+            .assured("the assignment remains authoritative")
+            .assured("the record is the first one here");
+        let [oldest, last] = [2, 1].map(nervix_models::Unit::partition);
+        originator.note_move(&beta, RecordMove::Newest { last });
+
+        originator.note_forgotten(&beta, oldest);
+        originator
+            .update_last_by_timestamp(&beta, timestamped_row(2))
+            .assured("the assignment remains authoritative")
+            .assured("a newer record replaces the one before");
+        assert_eq!(
+            originator.record_move(&beta),
+            Some(RecordMove::Newest { last }),
+            "one of the older records is left"
+        );
+        originator.note_forgotten(&beta, last);
+        assert_eq!(originator.record_move(&beta), None);
+    }
+
+    /// A record a partition transition moved here is known by the unit it came from until that unit
+    /// forgets its own copy, whatever arrives for the branch meanwhile.
+    #[test]
+    fn a_claimed_record_remembers_its_origin_until_exactly_that_holder_forgets_it() {
+        let row = timestamped_row(1);
+        let mut originator = unplaced_records("claimed", &row);
         let beta = super::super::string_branch_key("tenant", "beta");
         let origin = ClaimOrigin {
             holder: nervix_models::Unit::partition(1),

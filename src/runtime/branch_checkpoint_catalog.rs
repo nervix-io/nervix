@@ -1,11 +1,12 @@
 //! The newest checkpoint revision of every branch state one node owns for one branch-keyed entity.
 //!
 //! Layer: data plane.
-//! - **Owns.** Each owned branch state's newest replicable revision, the order in which those
-//!   revisions changed and branch states went away, the cursor a replica resumes from, and the
-//!   registrations that keep a replaced branch state from changing its successor's entry.
-//! - **Depends on.** Typed branch keys, runtime-state identities, persistent maps and the primitive
-//!   publication boundary.
+//! - **Owns.** Each owned branch state's newest replicable revision, the one it started from and
+//!   whether the owner waits for its replicas to confirm it, the order in which those revisions
+//!   changed and branch states went away, the cursor a replica resumes from, and the registrations
+//!   that keep a replaced branch state from changing its successor's entry.
+//! - **Depends on.** Typed branch keys, runtime-state identities, the copies that claims store,
+//!   persistent maps and the primitive publication boundary.
 //! - **Must not know.** What a checkpoint holds, how it is persisted, announced, fetched or
 //!   installed, schedules, the interconnect, or Plexus.
 
@@ -22,12 +23,13 @@ use std::{
 use imbl::{GenericHashMap, GenericOrdMap, shared_ptr::DefaultSharedPtr};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_interconnect::{BranchCheckpointCursor, RuntimeState};
+use nervix_models::CheckpointRevision;
 use nervix_primitives::{
     publication::ArcSwap,
     sync::{Arc, Notify, StdArc},
 };
 
-use super::{BranchKey, branch_key::BranchKeyPageBudget};
+use super::{BranchKey, ClaimedCopy, branch_key::BranchKeyPageBudget};
 
 /// The entries of one catalog, by branch. Unparametrized work is the absent key. A persistent map shares
 /// its structure with the catalog it was derived from, so a change copies only the path to the
@@ -114,6 +116,17 @@ pub(super) struct CatalogedCheckpoint {
     pub(super) state: RuntimeState,
     pub(super) lineage: nervix_models::CheckpointLineage,
     pub(super) lsm: u64,
+    /// Whether the owner waits until its replicas have told it that they hold the checkpoint. A
+    /// replica tells it then even when it held the checkpoint already.
+    pub(super) awaited: bool,
+}
+
+/// The copy one branch state started from on this node: a restored or claimed one, or the empty
+/// state at revision zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct StartingCopy {
+    pub(super) state: RuntimeState,
+    pub(super) revision: u64,
 }
 
 /// Everything one catalog holds at one moment.
@@ -163,8 +176,23 @@ struct CatalogEntry {
     registration: NonZeroU64,
     state: RuntimeState,
     lineage: nervix_models::CheckpointLineage,
+    /// The revision the branch state registered at.
+    started_from: u64,
+    /// Its newest revision.
     lsm: u64,
     changed_at: u64,
+    awaited: bool,
+}
+
+/// What a change did to one entry of a catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryChange {
+    /// The entry stays as it was.
+    Unchanged,
+    /// The entry changed in what only the owner needs, so no replica reads it again.
+    Unlisted,
+    /// The entry changed and is now the latest change of the catalog, which every replica reads.
+    Listed,
 }
 
 impl BranchCheckpointCatalog {
@@ -231,8 +259,10 @@ impl BranchCheckpointCatalog {
                 registration,
                 state,
                 lineage,
+                started_from: lsm,
                 lsm,
                 changed_at,
+                awaited: false,
             };
             if let Some(replaced) = next.entries.insert(branch.clone(), entry) {
                 next.revisions.remove(&replaced.changed_at);
@@ -266,11 +296,8 @@ impl BranchCheckpointCatalog {
                     continue;
                 }
                 let mut entry = previous.clone();
-                next.revisions.remove(&entry.changed_at);
                 entry.lineage = lineage;
-                entry.changed_at = next.next_sequence();
-                next.revisions.insert(entry.changed_at, branch.clone());
-                next.entries.insert(branch.clone(), entry);
+                next.list(branch, entry);
                 changed = true;
             }
             if changed {
@@ -318,8 +345,7 @@ impl BranchCheckpointCatalog {
         }
     }
 
-    /// Change the entry `registration` holds, when it still holds one, through `change`, which
-    /// returns whether it changed anything.
+    /// Change the entry `registration` holds, when it still holds one, through `change`.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(
@@ -329,28 +355,112 @@ impl BranchCheckpointCatalog {
     fn update_entry(
         &self,
         registration: &CatalogRegistration,
-        mut change: impl FnMut(&mut CatalogState, CatalogEntry) -> bool,
+        change: impl FnMut(&mut CatalogState, CatalogEntry) -> EntryChange,
     ) {
-        let mut changed = false;
+        self.change_entry(
+            &registration.branch,
+            Some(registration.registration),
+            change,
+        );
+    }
+
+    /// Change the entry of `branch` through `change`, when it has one, and `registration` holds it
+    /// where the caller names one.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the caller supplies the synchronous change to one catalog entry"
+        )
+    )]
+    fn change_entry(
+        &self,
+        branch: &Option<BranchKey>,
+        registration: Option<NonZeroU64>,
+        mut change: impl FnMut(&mut CatalogState, CatalogEntry) -> EntryChange,
+    ) {
+        let mut changed = EntryChange::Unchanged;
         self.shared.published.rcu(|current| {
-            changed = false;
-            let Some(entry) = current.entries.get(&registration.branch) else {
+            changed = EntryChange::Unchanged;
+            let Some(entry) = current.entries.get(branch) else {
                 return StdArc::clone(current);
             };
-            if entry.registration != registration.registration {
+            if let Some(registration) = registration
+                && entry.registration != registration
+            {
                 return StdArc::clone(current);
             }
             let entry = entry.clone();
             let mut next = CatalogState::clone(current);
-            if !change(&mut next, entry) {
-                return StdArc::clone(current);
+            changed = change(&mut next, entry);
+            match changed {
+                EntryChange::Unchanged => StdArc::clone(current),
+                EntryChange::Unlisted | EntryChange::Listed => StdArc::new(next),
             }
-            changed = true;
-            StdArc::new(next)
         });
-        if changed {
+        if changed == EntryChange::Listed {
             self.shared.changed.notify_one();
         }
+    }
+
+    /// The copy that the state `branch` has here started from, or nothing while it has none. It
+    /// stays the same however many revisions the state publishes, all of which are newer.
+    pub(super) fn starting_copy(&self, branch: &Option<BranchKey>) -> Option<StartingCopy> {
+        let current = self.shared.published.load();
+        let entry = current.entries.get(branch)?;
+        Some(StartingCopy {
+            state: entry.state,
+            revision: entry.started_from,
+        })
+    }
+
+    /// Whether the state that `branch` has here started from `claimed` or from a later copy of the
+    /// same state, so that every copy it publishes comes after `claimed`. A state that began anew
+    /// since then counts its copies from zero again.
+    pub(super) fn goes_on_from(&self, branch: &Option<BranchKey>, claimed: &ClaimedCopy) -> bool {
+        let current = self.shared.published.load();
+        let Some(entry) = current.entries.get(branch) else {
+            return false;
+        };
+        let started_from = CheckpointRevision::new(entry.lineage, entry.started_from);
+        entry.state == claimed.state && started_from >= claimed.revision
+    }
+
+    /// The newest checkpoint of the state `branch` has here, or nothing while it has none.
+    #[cfg(test)]
+    pub(super) fn newest(&self, branch: &Option<BranchKey>) -> Option<CatalogedCheckpoint> {
+        let current = self.shared.published.load();
+        let entry = current.entries.get(branch)?;
+        Some(entry.checkpoint_of(branch))
+    }
+
+    /// Have the replicas tell this node that they hold the checkpoint of `branch`, one that holds
+    /// it already included, until [`Self::end_wait`] ends that. A branch without a state here is
+    /// left alone.
+    ///
+    /// The entry is listed again, so a replica that has read it already learns of the wait, and one
+    /// whose task starts anew reads it with the entry.
+    pub(super) fn begin_wait(&self, branch: &Option<BranchKey>) {
+        self.change_entry(branch, None, |next, mut entry| {
+            if entry.awaited {
+                return EntryChange::Unchanged;
+            }
+            entry.awaited = true;
+            next.list(branch, entry);
+            EntryChange::Listed
+        });
+    }
+
+    /// The owner has heard from every replica of `branch`, so one that starts anew no longer has
+    /// to tell it what it holds.
+    pub(super) fn end_wait(&self, branch: &Option<BranchKey>) {
+        self.change_entry(branch, None, |next, mut entry| {
+            if !entry.awaited {
+                return EntryChange::Unchanged;
+            }
+            entry.awaited = false;
+            next.entries.insert(branch.clone(), entry);
+            EntryChange::Unlisted
+        });
     }
 
     /// How far the catalog reached: a replica whose cursor equals it has read every change.
@@ -386,16 +496,12 @@ impl CatalogRegistration {
             if nervix_models::CheckpointRevision::new(entry.lineage, entry.lsm)
                 >= nervix_models::CheckpointRevision::new(lineage, lsm)
             {
-                return false;
+                return EntryChange::Unchanged;
             }
-            next.revisions.remove(&entry.changed_at);
-            let changed_at = next.next_sequence();
             entry.lsm = lsm;
             entry.lineage = lineage;
-            entry.changed_at = changed_at;
-            next.entries.insert(self.branch.clone(), entry);
-            next.revisions.insert(changed_at, self.branch.clone());
-            true
+            next.list(&self.branch, entry);
+            EntryChange::Listed
         });
     }
 
@@ -417,7 +523,7 @@ impl Drop for CatalogRegistration {
                 next.removals
                     .insert(removed_at, registration.branch.clone());
                 next.discard_old_removals();
-                true
+                EntryChange::Listed
             });
     }
 }
@@ -429,6 +535,14 @@ impl CatalogState {
             .checked_add(1)
             .assured("a catalog records one change per branch publication, far fewer than 2^64");
         self.sequence
+    }
+
+    /// Replace the entry of `branch` with `entry`, which it was changed into, as the latest change.
+    fn list(&mut self, branch: &Option<BranchKey>, mut entry: CatalogEntry) {
+        self.revisions.remove(&entry.changed_at);
+        entry.changed_at = self.next_sequence();
+        self.revisions.insert(entry.changed_at, branch.clone());
+        self.entries.insert(branch.clone(), entry);
     }
 
     fn next_registration(&mut self) -> NonZeroU64 {
@@ -566,11 +680,19 @@ impl CatalogState {
             .entries
             .get(branch)
             .assured("every branch ordered by its latest change has an entry");
+        entry.checkpoint_of(branch)
+    }
+}
+
+impl CatalogEntry {
+    /// The checkpoint this entry stands for, which is the entry of `branch`.
+    fn checkpoint_of(&self, branch: &Option<BranchKey>) -> CatalogedCheckpoint {
         CatalogedCheckpoint {
             branch: branch.clone(),
-            state: entry.state,
-            lineage: entry.lineage,
-            lsm: entry.lsm,
+            state: self.state,
+            lineage: self.lineage,
+            lsm: self.lsm,
+            awaited: self.awaited,
         }
     }
 }

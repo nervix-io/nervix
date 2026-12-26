@@ -313,3 +313,33 @@ async fn a_node_that_is_no_longer_a_replica_is_kept_no_copy() {
         assert!(branch.fetch(SECOND, &later).await);
     }
 }
+
+/// A unit that takes a branch over can keep its copy under a greater revision than the one the copy
+/// states. The branch goes on from the copy's tensors under the revision its unit gave the copy. No
+/// copy states a revision after the one it is kept under, so one that does is refused.
+#[nervix_primitives::test]
+async fn a_branch_goes_on_from_the_revision_its_copy_is_kept_under() {
+    let directory = state_directory();
+    let branch = started(&directory, CopySize::Whole).await;
+
+    let taken_over = branch
+        .restored_under(2, 51)
+        .await
+        .assured("a copy opens under a greater revision than its own");
+    assert_eq!(branch.published_batch(&taken_over, 2), 51);
+
+    let refused = branch.restored_under(2, 1).await;
+    assert!(
+        refused.is_err(),
+        "a copy opened under a smaller revision than its own"
+    );
+}
+
+/// A backup states the revision a copy is kept under, as it does for a branch that runs.
+#[nervix_primitives::test]
+async fn a_backup_takes_a_copy_under_the_revision_it_is_kept_under() {
+    let directory = state_directory();
+    let branch = started(&directory, CopySize::Whole).await;
+
+    assert_eq!(branch.archived_revision(2, 51).await, 51);
+}

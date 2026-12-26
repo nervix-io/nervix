@@ -840,14 +840,16 @@ receives with that limit, and the dataflow node status that says whether an emit
 failure is a misconfiguration and how long remains before it gives up its oldest retried unit,
 the partition-transition holdings question and its answer with each unit's held, claiming, waiting
 and claimed key counts, the four claim requests of a partition transition with the release of one
-key and the forget of several, the [joint streams](#joint-streams) that two of them travel on, with
-their numbered requests, withdrawals and answers, the `branch_publication` request with the revision
-a change follows and its answer with the revision a follower holds, the question by which a follower
-has its branch table confirmed, with the revision it holds, and the [drain
-exchange](#drain-exchange)'s questions of every kind, each step of an entity gate's drain with the
-hold it asks about, each step of a paused domain's with the revision that paused it, the processors
-whose state its change ends and what a node also reads while the domain's units rest, each step of a
-domain stop's with the revision at which the stop began, each step of a
+key, whose answer can name the partition that key was given to before, the forget of several, and
+the question whether a partition has got a key that was given to it, the
+[joint streams](#joint-streams) that two of those requests travel on, with their numbered requests,
+withdrawals and answers, the mark of a listed branch checkpoint that its owner waits for, the
+`branch_publication` request with the revision a change follows and its answer with the revision a
+follower holds, the question by which a follower has its branch table confirmed, with the revision it
+holds, and the [drain exchange](#drain-exchange)'s questions of every kind, each step of an entity
+gate's drain with the hold it asks about, each step of a paused domain's with the revision that
+paused it, the processors whose state its change ends and what a node also reads while the domain's
+units rest, each step of a domain stop's with the revision at which the stop began, each step of a
 backup cut's, a drop's report and the delivery of the records an ingestor's hold waits for, with
 their readings and answers. It also covers the states a forced recovery reports it reset, among them
 those [no replica keeps](./control-plane.md#what-each-graph-node-keeps), with the `no_replica` cause,
@@ -1012,7 +1014,7 @@ Commands connection therefore isolates each dependency tier in its own joint-str
 | Claims on a processor's or a relay's state | `state_claim` | 2 | For a processor's release, the branch's last work: its activity reports, and room in the next relay for its output |
 | Forgets after a claim | `state_forget` | 2 | A save on the node that answers |
 | Shared commands, among them branch placements, activity reports and a follower's question about its branch table | `shared` | 2 | A claim of the partition's owner on another partition, and what the owner tells its followers |
-| Claims of one partition's owner on another partition | `branch_claim` | 2 | What the other partition's owner tells its followers |
+| Claims of one partition's owner on another partition, and its question whether that one has got a key | `branch_claim` | 2 | What the other partition's owner tells its followers |
 | What a partition's owner tells its followers | `branch_publication` | 2 | The pages of the owner's complete table |
 | Branch-table pages | `branch_table` | 2 | Nothing |
 
@@ -3524,7 +3526,8 @@ without logging checkpoint bytes. A branch checkpoint listing request names the 
 lifecycle placement and the cursor the replica's previous listing
 returned. The owner answers with the next changes of its catalog of the entity's branch
 checkpoints, in the order they happened, bounded by the replication frame limit and each branch key's charge: each branch whose checkpoint
-changed, with the state that checkpoint belongs to and its newest revision, and each branch whose
+changed or whose replicas the owner began to wait for, with the state that checkpoint belongs to,
+its newest revision and whether the owner waits for it now, and each branch whose
 state went away, followed by the cursor after them and whether more changes follow. The listing
 restarts from the catalog's beginning when the replica has no cursor, when its cursor belongs to
 another catalog, such as one a replaced or restarted owner kept, and when it is older than the
@@ -3608,14 +3611,19 @@ start of its next round and fetches or acknowledges each announced revision then
 offers `BranchCheckpointsChanged`, the revision of the lifecycle it tells its replicas of and how
 far its catalog of the entity's branch checkpoints reached, to each replica that takes the entity's
 offers, at most once every `--runtime-state-publication-interval` while the entity's branches
-change; a round it alone starts asks for the lifecycle or reads the catalog only when the replica
+change or it begins to wait for its replicas to have one; a round it alone starts asks for the
+lifecycle or reads the catalog only when the replica
 lacks what the offer names. The branch states of an entity share the readiness of its lifecycle
 placement.
 
 A replica tells the owner which copy it holds in a `StateReplicationAck`, for every kind of state
-through `Runtime::acknowledge_replica_copy`. The dispatcher sends it until the owner takes it or
+through `Runtime::acknowledge_replica_copy`. It sends one for a copy it has just stored, for one
+that is offered to it although it has it, and for one that [the owner may not know
+of](./data-plane-concurrency.md#what-a-replica-already-holds), as when a unit waits until its
+replicas have a key it took over. The dispatcher sends it until the owner takes it or
 membership drops the owner. An owner that was dropped still needs it: the owner offers a revision
-once, and a Kafka offset commit waits for this very answer before the owner has a newer revision to
+once, and a Kafka offset commit or the forget of a claimed key can wait for this very answer before
+the owner has a newer revision to
 offer. So the replica acknowledges again once membership lists the owner as live, and names the
 newest revision it holds then instead of the one the owner missed. Membership wakes that wait, and no
 timer runs. It ends when the replica's task is told to stop or ends, as it does when the schedule

@@ -1,10 +1,10 @@
-//! A swap that changes the partition count of a parametrizer while a unit still restores its
-//! branches.
+//! A swap that changes the partition count of a parametrizer while the owner of a unit's partition
+//! has yet to confirm its list of branches.
 //!
 //! Layer: test harness.
-//! - **Owns.** The test that such a swap gets through, with the input that waits for the restore,
-//!   although the owner of the unit's partition will never say whether this node's list of its
-//!   branches is current.
+//! - **Owns.** The test that such a swap gets through, with the input the unit takes in, although
+//!   the owner of the unit's partition will never say whether this node's list of its branches is
+//!   current.
 //! - **Depends on.** The production swap and unit loop, and a partition's owner on another node
 //!   that refuses every question once a test has it do so.
 //! - **Must not know.** What a node can say about the keys a unit claimed before, or how a unit
@@ -20,7 +20,7 @@ use std::time::Duration;
 use nervix_models::{
     DomainNodeRef, Model, NodeParametrization, ParametrizerPartitionEpoch, ScheduledDomain,
 };
-use nervix_primitives::time::{sleep, timeout};
+use nervix_primitives::time::timeout;
 
 use super::*;
 use crate::{
@@ -43,19 +43,19 @@ use crate::{
 /// How long a test waits for what has to happen. Only a hang takes this long.
 const PATIENCE: Duration = Duration::from_secs(120);
 
-/// The unit whose restore has to wait. The change from four partitions to eight brings it keys that
-/// partition 1 had until then.
-const RESTORING: Unit = Unit::partition(5);
+/// The unit that comes back to this node. The change from four partitions to eight brings it keys
+/// that partition 1 had until then.
+const RETURNED: Unit = Unit::partition(5);
 
 /// The lifetime of each branch, which a key keeps in whichever partition has it.
 const LIFETIME: u64 = 4;
 
-/// The key of the branch of tenant `name`, which belongs to the restoring unit.
-fn restored_tenant(name: &str) -> BranchKey {
+/// The key of the branch of tenant `name`, which the change moves to the returned unit.
+fn moved_tenant(name: &str) -> BranchKey {
     let key = string_branch_key("tenant", name).assured("the name of a tenant makes a branch key");
     let seed = key.partition_seed();
     assert_eq!(direct(4).unit_of(seed), Unit::partition(1));
-    assert_eq!(direct(8).unit_of(seed), RESTORING);
+    assert_eq!(direct(8).unit_of(seed), RETURNED);
     key
 }
 
@@ -96,13 +96,13 @@ fn window_processor() -> NodeRef {
 }
 
 /// The domain on node-1, beside the owner of its partitions.
-struct RestoringNode {
+struct RunningNode {
     runtime: Runtime,
     domain: DomainName,
 }
 
-impl RestoringNode {
-    /// What this node follows of the restoring unit's partition.
+impl RunningNode {
+    /// What this node follows of the returned unit's partition.
     fn partition(&self) -> TestBranchPartition {
         let parametrizer = DomainNodeRef::node_in(
             self.domain.clone(),
@@ -113,15 +113,16 @@ impl RestoringNode {
             .runtime
             .inner
             .parametrizer_partitions
-            .get(&DomainNodeUnitRef::new(parametrizer, RESTORING))
+            .get(&DomainNodeUnitRef::new(parametrizer, RETURNED))
             .assured("the fixture's schedule installs every partition of its parametrizer")
             .value()
             .clone();
         TestBranchPartition { service }
     }
 
-    /// Leaves this node the list the restoring unit kept of its branches, with only `branch` in it.
-    fn keep_list_of_the_unit(&self, branch: BranchKey) {
+    /// Leaves this node the list of its branches that the returned unit stored during the change of
+    /// `epoch`, with only `branch` in it.
+    fn keep_list_of_the_unit(&self, branch: BranchKey, epoch: &ParametrizerPartitionEpoch) {
         let placement = self
             .runtime
             .owner_state_placement_for_unit(
@@ -129,7 +130,7 @@ impl RestoringNode {
                 RuntimeStateKind::BranchLru,
                 ModelKind::WindowProcessor,
                 named::<ModelName>("counts"),
-                RESTORING,
+                RETURNED,
                 None,
             )
             .assured("the fixture's schedule places the list of every unit");
@@ -148,15 +149,19 @@ impl RestoringNode {
         let list = PersistedRuntimeStateEntry {
             lineage: CheckpointLineage::new(0),
             lsm: LIFETIME,
-            payload: encode_branch_lru_snapshot(&[entry]).assured("a list of one branch encodes"),
+            payload: encode_branch_lru_snapshot(
+                &[entry],
+                Some(StoredTransition::during(epoch.number)),
+            )
+            .assured("a list of one branch encodes"),
         };
         self.runtime
             .persist_branch_lru_snapshot(placement, list)
             .assured("no later list of the unit is here");
     }
 
-    /// Hands a row of `branch` to the relay that the window reads, and waits until the row waits at
-    /// the restoring unit. Answers with what the row's source waits for.
+    /// Hands a row of `branch` to the relay that the window reads. Answers with what the row's
+    /// source waits for.
     async fn send(&self, branch: BranchKey) -> AckCompletion {
         let incoming = relay_services(&self.runtime, &self.domain, "incoming");
         let schema = self
@@ -177,35 +182,25 @@ impl RestoringNode {
             sender.clone(),
         )
         .assured("the row matches the schema of the relay");
-        let taken = incoming.enqueue_owner_batch(&batch, RESTORING).await;
+        let taken = incoming.enqueue_owner_batch(&batch, RETURNED).await;
         assert!(
             taken.is_ok(),
             "the owner of a running relay takes every row"
         );
         sender.ack_success();
-        drop(batch);
-        let unit = NodeUnitRef::new(window_processor(), RESTORING);
-        let counters = self.runtime.unit_quiesce_counters(&self.domain, unit);
-        let arrived = timeout(PATIENCE, async {
-            while counters.queued() == 0 {
-                nervix_primitives::task::consume_budget().await;
-                sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await;
-        assert!(arrived.is_ok(), "the relay hands the row to its reader");
         completion
     }
 }
 
-/// A unit came back with a list of its branches that may be outdated, so it asks the owner of its
-/// partition. A row waits at the unit until the owner has answered. Meanwhile the cluster finishes
-/// the change of the count, and begins the next one without this node. From then on the owner knows
-/// the former partition no longer and refuses each question about it.
+/// A unit came back during a change of the count, with a branch that this node's list of its
+/// partition lacks. So it asks the owner of the partition whether that list is current. The owner
+/// doesn't answer, and the unit takes its input in all the same. Then the cluster finishes the
+/// change, and begins the next one without this node. From then on the owner knows the former
+/// partition no longer and refuses each question about it.
 ///
-/// The next change replaces the unit here, so the unit first takes the row. It would wait for the
-/// owner's word for good, and the change, which only then installs the next partitions, would wait
-/// for the unit.
+/// The next change replaces the unit here, and only then installs the next partitions. A unit that
+/// waited for the owner's word before it hands its branches over would wait for good, and the change
+/// would wait for the unit.
 #[test]
 fn a_change_of_the_count_waits_for_no_owner_it_replaces() {
     on_a_node_worker_stack(async {
@@ -223,23 +218,26 @@ fn a_change_of_the_count_waits_for_no_owner_it_replaces() {
             .rebuild_domain_from_schedule(&node, &domain, Some(elsewhere.clone()), true)
             .await
             .assured("the fixture builds a running domain");
-        let restoring = RestoringNode { runtime, domain };
-        let RestoringNode { runtime, domain } = &restoring;
+        let node_1 = RunningNode { runtime, domain };
+        let RunningNode { runtime, domain } = &node_1;
 
         // The unit's own list names a branch that this node's list of the partition lacks.
-        let known = restored_tenant("zeta");
-        restoring
-            .partition()
-            .replace(1, [(known.clone(), LIFETIME)]);
-        restoring.keep_list_of_the_unit(restored_tenant("beta"));
+        let known = moved_tenant("zeta");
+        node_1.partition().replace(1, [(known.clone(), LIFETIME)]);
+        node_1.keep_list_of_the_unit(moved_tenant("beta"), &current);
         let here = schedule(domain, &current, "node-1");
         swap_running_domain(runtime, domain, &elsewhere, &here)
             .await
             .expect("nothing keeps the window from starting here");
         owner.until_asked_about_its_table().await;
         owner.take_activity();
-        let row = restoring.send(known).await;
+        let taken_in = node_1.send(known.clone()).await;
+        let outcome = timeout(PATIENCE, taken_in.wait())
+            .await
+            .expect("the unit takes its input in without the owner's word");
+        assert_eq!(outcome, AckOutcome::Ack);
 
+        let on_its_way = node_1.send(known).await;
         owner.lose_graphs();
         let next =
             ParametrizerPartitionEpoch::changed(Some(&current.retired()), direct(8), direct(16));
@@ -254,7 +252,7 @@ fn a_change_of_the_count_waits_for_no_owner_it_replaces() {
             began.elapsed() < runtime.entity_gate_deadline(),
             "the unit has emptied before the swap gives up waiting for that"
         );
-        let outcome = timeout(PATIENCE, row.wait())
+        let outcome = timeout(PATIENCE, on_its_way.wait())
             .await
             .expect("nothing holds a share of the row any more");
         assert_eq!(outcome, AckOutcome::Ack);

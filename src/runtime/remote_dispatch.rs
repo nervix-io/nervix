@@ -691,16 +691,6 @@ impl RemoteDispatcher {
         self.interconnect.request(node_id, message).await
     }
 
-    /// Whether membership lists `node_id` as live.
-    pub(super) fn target_is_live(&self, node_id: &ClusterNodeName) -> bool {
-        self.interconnect.target_is_live(node_id)
-    }
-
-    /// Resolves once membership no longer lists `node_id` as live, at once when it does not now.
-    pub(super) async fn target_left(&self, node_id: &ClusterNodeName) {
-        self.interconnect.target_left(node_id).await;
-    }
-
     /// Resolves once membership lists `node_id` as live again, at once when it does now.
     pub(super) async fn target_returned(&self, node_id: &ClusterNodeName) {
         self.interconnect.target_returned(node_id).await;

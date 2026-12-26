@@ -77,6 +77,8 @@ pub(super) enum CheckpointTransferError {
     NoStore { lsm: u64 },
     #[error("checkpoint revision {lsm} could not be read where it is held")]
     Read { lsm: u64 },
+    #[error("checkpoint revision {lsm} could not be filed after what this node has stored since")]
+    File { lsm: u64 },
     #[error("checkpoint revision {lsm} is no longer available on the holder")]
     PreconditionChanged { lsm: u64 },
 }
@@ -681,6 +683,42 @@ impl Runtime {
         .await
     }
 
+    /// `received`, a released copy, filed after everything this node has stored of the same
+    /// placement by now. An outdated branch of the key that ran here until the copy had arrived can
+    /// have saved its state since the copy got its number, and stores once more as it ends.
+    ///
+    /// The copy changes its number on this node alone, because the holder it came from can be lost
+    /// by now.
+    pub(super) async fn file_after_stored(
+        &self,
+        received: ReceivedCopy,
+    ) -> error_stack::Result<ReceivedCopy, CheckpointTransferError> {
+        let metadata = received.metadata();
+        let filing = || CheckpointTransferError::File { lsm: metadata.lsm };
+        let store = self.checkpoint_store(metadata.lsm)?;
+        let stored = store
+            .latest_checkpoint_revision(received.placement())
+            .change_context_lazy(filing)?;
+        let revision = taken_over_revision(metadata.revision(), metadata.lineage, stored);
+        if revision == metadata.revision() {
+            return Ok(received);
+        }
+        let placement = received.placement().clone();
+        let held = received.into_held().await.change_context_lazy(filing)?;
+        let source = self
+            .held_copy_source(&placement, &held)
+            .change_context_lazy(filing)?;
+        let metadata = CheckpointMetadata {
+            lsm: revision.lsm,
+            ..metadata
+        };
+        self.copy_held_source(store, source, &placement, metadata)
+            .await
+            .change_context_lazy(filing)?
+            .finish()
+            .await
+            .change_context_lazy(filing)
+    }
     /// Receive the revision `descriptor` names into this node's store as `into` says, from `local`
     /// when this node holds it, and otherwise from `target` over the interconnect.
     async fn receive_checkpoint_from(
@@ -1089,3 +1127,7 @@ impl Runtime {
         ))
     }
 }
+
+#[cfg(test)]
+#[path = "state_checkpoint_transfer_tests.rs"]
+mod tests;

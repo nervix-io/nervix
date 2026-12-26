@@ -686,6 +686,97 @@ Feature: Parametrizers inherit their external producers' partitions
       | 1            | 0        |
       | 3            | 1        |
 
+  # The topic grows, and acme's producer writes to the new external partition 2 from then on. Records
+  # it wrote before still lie in external partition 1, ahead of another key's. No replica takes any
+  # copy here, so partition 1 keeps its copy of acme's branch although partition 2 has the branch. A
+  # record of acme that partition 1 still gets must not wait for a replica: the topic's one reader
+  # hands over one record after another, so every record behind it would wait as well.
+  Scenario: A record a grown topic's former partition still has of a moved key passes although no replica has the key
+    Given Kafka is running
+    And runtime replication is configured with replica count 1 and snapshot interval "100ms"
+    And runtime state replicas skip their first synchronization
+    And runtime state replicas decline every offer
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "older_input_{{test_id}}" exists with 2 partitions
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR inherited_reader
+        FROM broker TOPIC 'older_input_{{test_id}}'
+        OFFSET BY CONSUMER GROUP 'older_{{test_id}}' START AT EARLIEST INSTANCES 1
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE SCHEMA distinct_events_key (seq I64);
+      CREATE DEDUPLICATOR distinct_events FROM events
+        DEDUPLICATE ON SCHEMA distinct_events_key INHERIT seq MAX TIME 30m PARAMETRIZED BY by_tenant
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION seen TO unique_events;
+      START;
+      """
+    Then within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
+    When Kafka message is published to topic "older_input_{{test_id}}" partition 1
+      """
+      {"tenant":"acme","seq":1}
+      """
+    Then within "30s" the relay subscription receives payloads keeping the order of each key
+      """
+      "tenant":"acme" | "seq":1
+      """
+    When Kafka topic "older_input_{{test_id}}" partition count is changed to 3
+    Then the current leader node is saved as placeholder "topology_reader"
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{topology_reader}}" contains
+      """
+      partitions: 3
+      external partitions: 3
+      partition epoch: 2
+      """
+    And within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
+    When Kafka message is published to topic "older_input_{{test_id}}" partition 2
+      """
+      {"tenant":"acme","seq":1}
+      """
+    And Kafka message is published to topic "older_input_{{test_id}}" partition 2
+      """
+      {"tenant":"acme","seq":2}
+      """
+    Then within "30s" the relay subscription receives payloads keeping the order of each key
+      """
+      "tenant":"acme" | "seq":2
+      """
+    # Partition 2 has the branch, and partition 1 its copy of it.
+    And within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{topology_reader}}" reports these moves, whatever their owners
+      """
+      parametrizer by_tenant partition 1: held=1 claiming=0 waiting=0 claimed=0
+      parametrizer by_tenant partition 2: held=0 claiming=0 waiting=0 claimed=1
+      """
+    When Kafka message is published to topic "older_input_{{test_id}}" partition 1
+      """
+      {"tenant":"acme","seq":3}
+      """
+    And Kafka message is published to topic "older_input_{{test_id}}" partition 1
+      """
+      {"tenant":"beta","seq":1}
+      """
+    Then within "30s" the relay subscription receives payloads keeping the order of each key
+      """
+      "tenant":"acme" | "seq":3
+      "tenant":"beta" | "seq":1
+      """
+
   # Only a producer decides where a key lies, so after the topic grows nobody knows whether a key
   # moved until its producer writes it again. "quiet" is not written again until the change is over:
   # the partition that held it before the growth keeps it until its TTL passes. The change retires

@@ -42,8 +42,8 @@ fn through_stored_checkpoint(lsm: u64) -> impl FnOnce(Vec<u8>) -> Vec<u8> {
 }
 
 /// Every kind's generated snapshot stores through its codec and the checkpoint envelope and
-/// restores every value its owner promises: offsets and schedules, lifecycle keys, activity and
-/// incarnations, keyspace parts bit for bit in arrival order, and metrics series.
+/// restores every value its owner promises: offsets and schedules, lifecycle keys, activity,
+/// incarnations and claimed copies, keyspace parts bit for bit in arrival order, and metrics series.
 #[test]
 fn bolero_runtime_state_snapshots_restore_every_stored_value() {
     bolero::check!()
@@ -58,6 +58,7 @@ fn bolero_runtime_state_snapshots_restore_every_stored_value() {
             );
             branch_lru_state::assert_generated_lifecycle_survives(
                 &mut arbitrary,
+                key_properties::generated_state,
                 through_stored_checkpoint(lsm),
             );
             deduplicator::assert_generated_keys_survive(

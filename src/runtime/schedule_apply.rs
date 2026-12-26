@@ -1253,9 +1253,6 @@ impl Runtime {
         // A forced recovery went on without this node, so from here on nothing here may confirm a
         // row into state the change leaves behind, or send a result that the next owner sends.
         let told = self.tell_of_state_left_behind(domain, &revision, &change.state_left_behind);
-        // From here on the swap waits for parts to end, and it installs the next partitions only
-        // after the stages that stop some of them.
-        let abandoned = self.abandon_tables_replaced_by(&revision);
         self.withdraw_receivers_of_leaving_owners(domain, &revision, stops);
         let mut stopped =
             Box::pin(self.stop_swap_sources(domain, &revision, stops, &mut journal)).await;
@@ -1270,7 +1267,6 @@ impl Runtime {
             .await;
         }
         if let Err(error) = stopped {
-            drop(abandoned);
             return Err(Box::pin(self.fail_swap(domain, journal, told, holds, error)).await);
         }
         self.force_flush_domain(domain);
@@ -1292,7 +1288,6 @@ impl Runtime {
             &mut journal,
         ))
         .await;
-        drop(abandoned);
         let SwapPublication {
             processor_plans,
             error_arms,

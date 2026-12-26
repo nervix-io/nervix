@@ -6,14 +6,15 @@
 //! - **Owns.** The slot a key takes in the processor's branch registry, live or released to the unit
 //!   that claims it; a holder's release and forget of one key; a claimant unit's catalog reads,
 //!   parked input and claims, whether input or its key's holder asked for them; the tasks that read
-//!   catalogs, claim and forget keys; which stored lifecycle an installed claim and a holder's
-//!   forget each wait for, and what the claim does then; the forgets a restored unit still owes;
-//!   which keys the unit neither gives away nor builds while a WASM state reset replaces their
-//!   guest state; and the unit's published holdings.
+//!   catalogs, locate and claim keys; which stored lifecycle an installed claim and a holder's
+//!   forget each wait for, and what the claim does then; from which lifecycle on every branch the
+//!   unit has is named; which units a claimed key's copies are left in and the forgets a restored
+//!   unit still owes; which keys the unit neither gives away nor builds while a WASM state reset
+//!   replaces their guest state; and the unit's published holdings.
 //! - **Depends on.** The processor's branch tasks and registry, state placements, the runtime's
 //!   checkpoint transfer and store, which revision of the unit's lifecycle is stored, the branch
-//!   table the unit's partition publishes, the interconnect claim exchange and the unit's
-//!   partition transition.
+//!   table the unit's partition publishes, the interconnect claim exchange, the forgets that wait
+//!   for the unit's replicas and the unit's partition transition.
 //! - **Must not know.** Plexus text, transaction planning, consensus, or when a transition retires.
 
 #![cfg_attr(
@@ -49,18 +50,19 @@ use nervix_recovery::NoReceiver as _;
 use tracing::{debug, error, warn};
 
 use super::{
-    BranchKey, BranchRegistry, BranchScope, BranchTemplate, DomainClock,
+    BranchKey, BranchRegistry, BranchScope, BranchTemplate, ClaimedCopy, DomainClock, ListedBranch,
     OwnershipHandoffFreezeWatch, ProcessorBranchLifetime, ProcessorBranchTask,
     ProcessorNodeCommand, ProcessorRuntimeContext, RetainedStateOpening, Runtime, RuntimeState,
-    RuntimeStateKind, RuntimeStatePlacement, WindowRecoveries,
-    branch_listing::ListConfirmation,
+    RuntimeStateKind, RuntimeStatePlacement, StoredTransition, WindowRecoveries,
+    branch_listing::{ListConfirmation, ListedLifetime, UnitBranchLists},
     branch_lru_state::BranchLruSnapshotError,
     branch_runtime::branch_lru_placement,
     capacity_attempt::CapacityAttempt,
+    claimed_key_forgets::ClaimedKeyForgets,
     claimed_lifecycle::{ClaimedLifecycle, ClaimedLifecycleSave, LifecycleSaveEnd},
     partition_claims::{
-        CatalogResolution, CatalogedKey, ClaimAdmission, ClaimStart, ForgetPage, ForgetPages,
-        PartitionClaimError, PartitionClaimant, ReadCatalog, UnitPartitionTransition,
+        CatalogResolution, CatalogedKey, ClaimAdmission, ClaimStart, ForgetAwaitedBy, ForgetPage,
+        LocatedKey, PartitionClaimError, PartitionClaimant, ReadCatalog, UnitPartitionTransition,
     },
     partition_holdings::{ForgetAdmission, HolderReply, HoldingsTracker},
     processor_branch_task::{
@@ -100,7 +102,10 @@ pub(super) enum ProcessorBranchSlot {
     /// it ends and its supervisor applies what it did. Or a WASM state reset replaces its guest,
     /// from the start of the reset's preparation until the unit commits or aborts the reset. The key
     /// keeps its lifetime and its place here meanwhile, and its input waits.
-    Changing,
+    Changing {
+        /// See [`ProcessorBranchTask::claimed_copy`]. The unit's lifecycles name the key meanwhile.
+        claimed_copy: Option<Arc<ClaimedCopy>>,
+    },
 }
 
 impl ProcessorBranchSlot {
@@ -108,14 +113,30 @@ impl ProcessorBranchSlot {
     pub(super) fn live(&self) -> Option<&ProcessorBranchTask> {
         match self {
             Self::Live(task) => Some(task),
-            Self::Released(_) | Self::Changing => None,
+            Self::Released(_) | Self::Changing { .. } => None,
+        }
+    }
+
+    /// What stands in the place of this slot while a step of the unit changes its branch.
+    pub(super) fn changing(&self) -> Self {
+        Self::Changing {
+            claimed_copy: self.shared_claimed_copy().clone(),
+        }
+    }
+
+    /// See [`ProcessorBranchTask::claimed_copy`].
+    fn shared_claimed_copy(&self) -> &Option<Arc<ClaimedCopy>> {
+        match self {
+            Self::Live(task) => &task.claimed_copy,
+            Self::Released(released) => &released.claimed_copy,
+            Self::Changing { claimed_copy } => claimed_copy,
         }
     }
 
     /// Whether a step of the unit, or a WASM state reset, is changing the key's branch.
     pub(super) fn is_changing(&self) -> bool {
         match self {
-            Self::Changing => true,
+            Self::Changing { .. } => true,
             Self::Live(_) | Self::Released(_) => false,
         }
     }
@@ -123,9 +144,15 @@ impl ProcessorBranchSlot {
     /// The lifetime of the key's released state, while it is released.
     fn released_incarnation(&self) -> Option<u64> {
         match self {
-            Self::Live(_) | Self::Changing => None,
+            Self::Live(_) | Self::Changing { .. } => None,
             Self::Released(released) => Some(released.incarnation),
         }
+    }
+}
+
+impl ListedBranch for ProcessorBranchSlot {
+    fn claimed_copy(&self) -> Option<&ClaimedCopy> {
+        self.shared_claimed_copy().as_deref()
     }
 }
 
@@ -135,6 +162,8 @@ pub(super) struct ReleasedProcessorBranch {
     pub(super) last_activity: Timestamp,
     pub(super) incarnation: u64,
     pub(super) checkpoints: Vec<ReleasedCheckpoint>,
+    /// See [`ProcessorBranchTask::claimed_copy`]. The branch resumes with it where it was released.
+    pub(super) claimed_copy: Option<Arc<ClaimedCopy>>,
     /// The start of this unit's part in the transition that released the key.
     pub(super) start: HolderStart,
 }
@@ -228,21 +257,30 @@ impl HolderKeyRequest {
 /// What a claim task reports back to its claimant unit's supervisor. The report of a claim that the
 /// key's holder asked for carries that offer.
 pub(super) enum ClaimProgress {
+    /// Where the copies of `key` lie, if any unit has one.
     Located {
         key: BranchKey,
-        result: error_stack::Result<Option<Unit>, PartitionClaimError>,
+        result: error_stack::Result<Option<LocatedKey>, PartitionClaimError>,
         offer: Option<TakenOffer>,
     },
     /// The catalog every peer unit answered, or why a peer did not answer.
     CatalogRead(error_stack::Result<ReadCatalog, PartitionClaimError>),
-    /// The claim of `key` installed its state here, found it held nowhere, or failed.
+    /// The claim of `key` installed the newest of its `copies` here, found that its holder has it
+    /// no more, or failed.
     Claimed {
         key: BranchKey,
+        copies: LocatedKey,
         result: error_stack::Result<ClaimedKey, PartitionClaimError>,
         offer: Option<TakenOffer>,
     },
-    /// A stored lifecycle of this unit names `key`, which the unit installed from `holder`.
-    Recorded { key: BranchKey, holder: Unit },
+    /// A stored lifecycle of this unit names `key`, which the unit installed from the newest of its
+    /// `copies`.
+    Recorded {
+        key: BranchKey,
+        /// The first revision of the unit's lifecycle that names the key.
+        since: u64,
+        copies: LocatedKey,
+    },
     /// The holder of `page` confirmed that it forgot the page's keys, or why it did not.
     Forgotten {
         page: ForgetPage,
@@ -280,7 +318,8 @@ impl ClaimProgress {
             } => true,
             Self::Built { install, .. } => match install.settlement {
                 InstallSettlement::Claimed { .. } => true,
-                // The unit kept this branch itself, and no other unit is told to forget it.
+                // The unit's lifecycle named this branch all along, so whoever a move hands the
+                // unit to has the branch as well.
                 InstallSettlement::Located { .. } => false,
             },
             Self::Claimed { .. }
@@ -294,7 +333,7 @@ impl ClaimProgress {
 
 /// What a settled claim found.
 pub(super) enum ClaimedKey {
-    /// No unit held state for the key: it begins here.
+    /// The holder has the key no more.
     Absent,
     /// The key's released state was fetched and is ready to be installed under this unit's
     /// placements while the unit still owns them: its branch resumes here with the lifetime its
@@ -303,6 +342,8 @@ pub(super) enum ClaimedKey {
         origin: ClaimOrigin,
         incarnation: u64,
         last_activity: Timestamp,
+        /// The copy the claim stored. None when the branch had never published any state.
+        claimed_copy: Option<Arc<ClaimedCopy>>,
         checkpoint: Option<Box<super::state_store::copies::ReceivedCopy>>,
     },
 }
@@ -320,6 +361,11 @@ pub(super) struct ProcessorPartitionMoves {
     /// The stored lifecycle that installed claims wait for before their input runs, and forgets
     /// before they are confirmed.
     lifecycle: ClaimedLifecycle,
+    /// The first revision of the unit's lifecycle from which on it names every branch the unit
+    /// restored or claimed. It changes only when a claim installs a branch, while each record of a
+    /// branch changes the lifecycle. So whoever asks again whether the replicas have such a branch
+    /// asks for the same revision, however busy the unit is.
+    named_since: u64,
     /// Whether the unit restored a key it may have claimed before, whose holder it then never told
     /// to forget it. Such a unit reads its catalog whether or not input waits for it, and this
     /// stays set until [`Self::settle_owed_forgets`] has decided about every such key.
@@ -346,6 +392,11 @@ impl ProcessorPartitionMoves {
     /// holder's forget. A restored key the previous partition count placed in another unit may be
     /// such a key, so the unit reads its catalog at once and settles what it owes with the holders
     /// that still name one.
+    ///
+    /// A unit that still has a copy of a restored key can offer it, and may forget it only once this
+    /// unit's replicas have the key. They hear of no lifecycle that this node only took over from
+    /// the unit's former one. So the lifecycle gets a revision of its own here, which the unit
+    /// offers them at once.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -359,7 +410,7 @@ impl ProcessorPartitionMoves {
         domain: &DomainName,
         template: &BranchTemplate,
         transition: UnitPartitionTransition,
-        instances: &ProcessorBranches,
+        instances: &mut ProcessorBranches,
         commands: nervix_primitives::sync::mpsc::Sender<ProcessorNodeCommand>,
         capacity: usize,
     ) -> Self {
@@ -381,6 +432,13 @@ impl ProcessorPartitionMoves {
         let may_owe_forgets = entries
             .iter()
             .any(|entry| transition.moves_here(&entry.key));
+        let another_may_have_a_copy = may_owe_forgets
+            || transition.needs_key_lookup() && entries.iter().any(|entry| entry.key.is_some());
+        let named_since = if another_may_have_a_copy {
+            Self::next_lifecycle(instances)
+        } else {
+            instances.version()
+        };
         let claimant = PartitionClaimant::for_transition(capacity, &transition);
         let builds = CancellationToken::new();
         let builds_end = builds.clone().drop_guard();
@@ -392,6 +450,7 @@ impl ProcessorPartitionMoves {
             forgets,
             commands,
             lifecycle: ClaimedLifecycle::new(),
+            named_since,
             may_owe_forgets,
             offers: OfferedClaims::default(),
             replaced: watch::channel(None).0,
@@ -475,9 +534,10 @@ impl ProcessorPartitionMoves {
         &mut self,
         context: &ProcessorRuntimeContext,
         template: &BranchTemplate,
+        instances: &ProcessorBranches,
         claim: ClaimProgress,
     ) -> Option<ClaimProgress> {
-        let claim = self.end_unusable_offer(context, template, claim)?;
+        let claim = self.end_unusable_offer(context, template, instances, claim)?;
         match claim {
             ClaimProgress::Built { install, .. } => Some(install.asked_again()),
             ClaimProgress::Located { .. }
@@ -507,11 +567,13 @@ impl ProcessorPartitionMoves {
     /// leaves the published holdings here too, before its forget is confirmed.
     pub(super) fn observe_stored_lifecycle(
         &mut self,
+        runtime: &Runtime,
+        domain: &DomainName,
         revision: u64,
         instances: &ProcessorBranches,
     ) {
         if self.lifecycle.take_unawaited_covered_by(revision) {
-            self.settle_unawaited(instances);
+            self.settle_unawaited(runtime, domain, instances);
         }
         if !self.lifecycle.is_awaited() {
             return;
@@ -564,7 +626,9 @@ impl ProcessorPartitionMoves {
             Ok(placement) => {
                 let revision = instances.version();
                 let branches = instances.snapshot_entries();
-                save.start(runtime, placement, revision, branches, reach);
+                let transition = StoredTransition::naming(self.transition.epoch, instances);
+                let transition = Some(transition);
+                save.start(runtime, placement, revision, branches, transition, reach);
                 self.holdings
                     .leave_once_stored(revision, |key| instances.contains_key(&Some(key.clone())));
             }
@@ -585,13 +649,14 @@ impl ProcessorPartitionMoves {
     /// snapshot, or for whatever else stores the lifecycle before it.
     pub(super) fn lifecycle_saved(
         &mut self,
+        runtime: &Runtime,
         domain: &DomainName,
         saved: Option<LifecycleSaveEnd>,
         instances: &ProcessorBranches,
     ) -> bool {
         match saved {
             Some(LifecycleSaveEnd::Stored { revision }) => {
-                self.observe_stored_lifecycle(revision, instances);
+                self.observe_stored_lifecycle(runtime, domain, revision, instances);
             }
             Some(LifecycleSaveEnd::Failed(error)) => self.report_failed_save(domain, &error),
             Some(LifecycleSaveEnd::Oversized(error)) => {
@@ -656,7 +721,8 @@ impl ProcessorPartitionMoves {
             ClaimStart::Locate => self.spawn_locate(runtime, domain, key, None),
             ClaimStart::CatalogRead => self.spawn_catalog_read(runtime, domain),
             ClaimStart::Claim { holder } => {
-                self.spawn_claim(runtime, domain, template, key, holder, None);
+                let claim = KeyClaim::from_only_holder(key, holder, None);
+                self.spawn_claim(runtime, domain, template, claim);
             }
         }
     }
@@ -702,7 +768,8 @@ impl ProcessorPartitionMoves {
             // first input for the stored lifecycle.
             self.claimant.park_installed(concrete.clone(), input);
             if !parked && let Some(holder) = claimed_from {
-                self.spawn_recorded(instances.version(), concrete, holder);
+                let copies = LocatedKey::only_in(holder);
+                self.spawn_recorded(concrete, instances.version(), copies);
                 self.publish();
             }
             return None;
@@ -797,35 +864,35 @@ impl ProcessorPartitionMoves {
         });
     }
 
-    /// The subject of what this unit asks `holder` for the keys it claims from it.
-    fn claim_from(&self, domain: &DomainName, holder: Unit) -> PartitionClaimSubject {
-        PartitionClaimSubject {
-            domain: domain.clone(),
-            entity: self.entity.clone(),
-            epoch: self.transition.epoch,
-            holder,
-            claimant: self.transition.unit,
-        }
-    }
-
-    /// Claims `key` from `holder` on a task of its own. The holder lets a branch finish its work
-    /// for input of the key that waits here, and releases it only at rest while none does.
+    /// Starts `claim`, of a key whose newest copy another unit has, on a task of its own. The holder
+    /// lets a branch finish its work for input of the key that waits here, and releases it only at
+    /// rest while none does.
     fn spawn_claim(
         &self,
         runtime: &Runtime,
         domain: &DomainName,
         template: &BranchTemplate,
-        key: BranchKey,
-        holder: Unit,
-        offer: Option<TakenOffer>,
+        claim: KeyClaim,
     ) {
+        let KeyClaim {
+            key,
+            copies,
+            own,
+            offer,
+        } = claim;
         let time = if self.claimant.is_parked(&key) {
             PartitionReleaseTime::WorkFinished
         } else {
             PartitionReleaseTime::AtRest
         };
         let runtime = runtime.clone();
-        let subject = self.claim_from(domain, holder);
+        let subject = PartitionClaimSubject {
+            domain: domain.clone(),
+            entity: self.entity.clone(),
+            epoch: self.transition.epoch,
+            holder: copies.holder,
+            claimant: self.transition.unit,
+        };
         let state = processor_state_kind(template.owner.node.kind);
         let commands = self.commands.clone();
         let ended = self.builds.clone();
@@ -843,7 +910,7 @@ impl ProcessorPartitionMoves {
                         nervix_primitives::expect_lint!(
                             nervix::lifecycle_call,
                             "a claim moves one key's state between units once per key and epoch",
-                            runtime.claim_processor_key(&subject, state, &key, time, &ended)
+                            runtime.claim_processor_key(&subject, state, &key, time, own, &ended)
                         )
                     }
                 )
@@ -854,23 +921,29 @@ impl ProcessorPartitionMoves {
             };
             commands
                 .send(ProcessorNodeCommand::PartitionClaim(
-                    ClaimProgress::Claimed { key, result, offer },
+                    ClaimProgress::Claimed {
+                        key,
+                        copies,
+                        result,
+                        offer,
+                    },
                 ))
                 .await
                 .means_shutdown("processor unit awaiting a partition claim");
         });
     }
 
-    /// Reports the installed claim of `key` once a lifecycle that names it, which the unit's does
-    /// since `revision`, is stored. The end of these moves ends the wait without a report.
-    fn spawn_recorded(&mut self, revision: u64, key: BranchKey, holder: Unit) {
-        let stored = self.lifecycle.await_claim(revision);
+    /// Reports the installed claim of `key`, which came from the newest of its `copies`, once a
+    /// lifecycle that names it is stored. The unit's does from revision `since` on. The end of these
+    /// moves ends the wait without a report.
+    fn spawn_recorded(&mut self, key: BranchKey, since: u64, copies: LocatedKey) {
+        let stored = self.lifecycle.await_claim(since);
         let commands = self.commands.clone();
         nervix_primitives::task::spawn(async move {
             if stored.reached().await {
                 commands
                     .send(ProcessorNodeCommand::PartitionClaim(
-                        ClaimProgress::Recorded { key, holder },
+                        ClaimProgress::Recorded { key, since, copies },
                     ))
                     .await
                     .means_shutdown("processor unit awaiting a stored lifecycle");
@@ -878,95 +951,143 @@ impl ProcessorPartitionMoves {
         });
     }
 
-    /// Tells each holder in `owed`, the keys this unit claimed before it restarted, to forget its
-    /// keys, one request after another, after the wait `stored` for a stored lifecycle that names
-    /// them, and after a backup's copy of this node. A forget that fails waits for what can end its
-    /// failure and is taken again then, like every claim step. When these moves end first, no holder
-    /// is told further and the unit's successor settles the keys. Only a forget that fails for good
-    /// is reported.
+    /// The forgets this unit asks for, or nothing once this node publishes no identity of the
+    /// unit's state: the node that runs the unit next finds the copies that are left then.
+    fn forgets_of_claimed_keys(
+        &self,
+        runtime: &Runtime,
+        domain: &DomainName,
+    ) -> Option<ClaimedKeyForgets> {
+        let lifecycle = self.lifecycle_placement(runtime, domain)?;
+        Some(ClaimedKeyForgets {
+            runtime: runtime.clone(),
+            domain: domain.clone(),
+            entity: self.entity.clone(),
+            epoch: self.transition.epoch,
+            claimant: self.transition.unit,
+            lifecycle,
+            commands: self.commands.clone(),
+            ended: self.builds.clone(),
+        })
+    }
+
+    /// Places the unit's branch lifecycle, which names the keys it claimed, while this node
+    /// publishes an identity of the unit's state.
+    fn lifecycle_placement(
+        &self,
+        runtime: &Runtime,
+        domain: &DomainName,
+    ) -> Option<RuntimeStatePlacement> {
+        let lifecycle = runtime.run_state_placement_for_unit(
+            domain,
+            RuntimeStateKind::BranchLru,
+            self.entity.kind,
+            self.entity.identifier.clone(),
+            self.transition.unit,
+            None,
+        );
+        match lifecycle {
+            Ok(lifecycle) => Some(lifecycle),
+            Err(error) => {
+                debug!(
+                    domain = domain.as_str(),
+                    processor = self.entity.identifier.as_str(),
+                    error = %format_args!("{error:#}"),
+                    "this node publishes no identity of the unit's state any more, so it has no \
+                     claimed key forgotten"
+                );
+                None
+            }
+        }
+    }
+
+    /// Has the holders in `owed` forget the keys this unit claimed before it restarted, after the
+    /// wait `stored` for a stored lifecycle that names them, which the unit's does from revision
+    /// `since` on.
     fn spawn_owed_forgets(
         &self,
         runtime: &Runtime,
         domain: &DomainName,
         owed: ReadCatalog,
+        since: u64,
         stored: StoredRevision,
     ) {
-        let runtime = runtime.clone();
-        let domain = domain.clone();
-        let entity = self.entity.clone();
-        let epoch = self.transition.epoch;
-        let claimant = self.transition.unit;
-        let commands = self.commands.clone();
-        let ended = self.builds.clone();
+        let Some(forgets) = self.forgets_of_claimed_keys(runtime, domain) else {
+            return;
+        };
         nervix_primitives::task::spawn(async move {
-            if !stored.reached().await {
-                return;
-            }
-            let mut pages = ForgetPages::new(runtime.executor());
-            for CatalogedKey { key, holder } in owed.into_keys() {
-                nervix_primitives::task::consume_budget().await;
-                pages.add(&key, holder);
-            }
-            for page in pages.into_pages() {
-                nervix_primitives::task::consume_budget().await;
-                let subject = PartitionClaimSubject {
-                    domain: domain.clone(),
-                    entity: entity.clone(),
-                    epoch,
-                    holder: page.holder,
-                    claimant,
-                };
-                let Some(forgotten) = nervix_primitives::expect_lint!(
+            if stored.reached().await {
+                nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
                     "a restored claimant tells each holder that still names some of its keys to \
                      forget them, once",
-                    runtime.forget_claimed_keys(&subject, &page, &ended)
+                    forgets.forget_owed(owed, since)
                 )
-                .await
-                else {
-                    return;
-                };
-                if let Err(error) = forgotten {
-                    commands
-                        .send(ProcessorNodeCommand::PartitionClaim(
-                            ClaimProgress::Forgotten {
-                                page,
-                                result: Err(error),
-                            },
-                        ))
-                        .await
-                        .means_shutdown("processor unit awaiting a partition forget");
-                }
+                .await;
             }
         });
     }
 
-    fn spawn_forget(&self, runtime: &Runtime, domain: &DomainName, page: ForgetPage) {
-        let runtime = runtime.clone();
-        let subject = self.claim_from(domain, page.holder);
-        let commands = self.commands.clone();
-        let ended = self.builds.clone();
+    /// Has the units of `outdated` forget their copies of `key`, whose newest copy this unit has
+    /// itself. The unit may have restored that copy from a lifecycle it never stored, so a stored
+    /// one has to name the key first.
+    fn spawn_outdated_forgets(
+        &mut self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        instances: &mut ProcessorBranches,
+        key: BranchKey,
+        outdated: Vec<Unit>,
+    ) {
+        if outdated.is_empty() {
+            return;
+        }
+        let Some(forgets) = self.forgets_of_claimed_keys(runtime, domain) else {
+            return;
+        };
+        let own = self.transition.unit;
+        let holders = LocatedKey {
+            holder: own,
+            outdated,
+        }
+        .into_forget_order(own);
+        let since = Self::next_lifecycle(instances);
+        let stored = self.lifecycle.await_claim(since);
         nervix_primitives::task::spawn(async move {
-            runtime
+            if stored.reached().await {
+                forgets.forget(key, since, holders).await;
+            }
+        });
+    }
+
+    /// Has every unit with one of the `copies` of `key` forget it. A stored lifecycle of this unit
+    /// names the key, which the unit's does from revision `since` on.
+    fn spawn_forgets(
+        &self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        key: BranchKey,
+        since: u64,
+        copies: LocatedKey,
+    ) {
+        let Some(forgets) = self.forgets_of_claimed_keys(runtime, domain) else {
+            return;
+        };
+        let holders = copies.into_forget_order(self.transition.unit);
+        nervix_primitives::task::spawn(async move {
+            forgets
+                .runtime
                 .inner
                 .fault_injection
-                .pause_processor_partition_forget_if_armed(&subject.domain, &subject.entity)
+                .pause_processor_partition_forget_if_armed(&forgets.domain, &forgets.entity)
                 .await;
-            let Some(result) = nervix_primitives::expect_lint!(
+            nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
-                "a holder forgets one claimed key once a stored lifecycle of its claimant names it",
-                runtime.forget_claimed_keys(&subject, &page, &ended)
+                "a holder forgets one claimed key once its claimant and the claimant's replicas \
+                 have it",
+                forgets.forget(key, since, holders)
             )
-            .await
-            else {
-                return;
-            };
-            commands
-                .send(ProcessorNodeCommand::PartitionClaim(
-                    ClaimProgress::Forgotten { page, result },
-                ))
-                .await
-                .means_shutdown("processor unit awaiting a partition forget");
+            .await;
         });
     }
 
@@ -992,18 +1113,17 @@ impl ProcessorPartitionMoves {
         let runtime = &context.runtime_handle;
         let domain = &context.domain;
         let mut released = Vec::new();
-        let Some(progress) = self.end_unusable_offer(context, template, progress) else {
-            return ClaimProgressOutcome {
-                released,
-                install: None,
-            };
+        let install = None;
+        let usable = self.end_unusable_offer(context, template, instances, progress);
+        let Some(progress) = usable else {
+            return ClaimProgressOutcome { released, install };
         };
         match progress {
             ClaimProgress::Located {
                 key,
-                result: Ok(holder),
+                result: Ok(copies),
                 offer,
-            } => return self.key_located(context, template, instances, key, holder, offer),
+            } => return self.key_located(context, template, instances, key, copies, offer),
             ClaimProgress::Located {
                 key,
                 result: Err(error),
@@ -1023,7 +1143,8 @@ impl ProcessorPartitionMoves {
                     match resolution {
                         CatalogResolution::Begin { inputs, .. } => released.extend(inputs),
                         CatalogResolution::Claim { key, holder } => {
-                            self.spawn_claim(runtime, domain, template, key, holder, None);
+                            let claim = KeyClaim::from_only_holder(key, holder, None);
+                            self.spawn_claim(runtime, domain, template, claim);
                         }
                     }
                 }
@@ -1041,20 +1162,26 @@ impl ProcessorPartitionMoves {
             }
             ClaimProgress::Claimed {
                 key,
+                copies,
                 result: Ok(ClaimedKey::Absent),
                 offer,
             } => {
-                released.extend(self.claimant.claim_settled(&key));
-                self.publish();
-                TakenOffer::keep(offer);
+                // The newest copy can have gone with its server before that server's replicas had
+                // it. The key then goes on from the next newest one. Input of a later lifetime of
+                // the key ends a copy whose own lifetime ended.
+                self.claimant.claim_lost(&key);
+                let older = copies.without_newest();
+                return self.key_located(context, template, instances, key, older, offer);
             }
             ClaimProgress::Claimed {
                 key,
+                copies,
                 result:
                     Ok(ClaimedKey::Installed {
                         origin,
                         incarnation,
                         last_activity,
+                        claimed_copy,
                         checkpoint,
                     }),
                 offer,
@@ -1068,8 +1195,9 @@ impl ProcessorPartitionMoves {
                         key,
                         incarnation,
                         last_activity,
+                        claimed_copy,
                         opens,
-                        settlement: InstallSettlement::Claimed { origin },
+                        settlement: InstallSettlement::Claimed { origin, copies },
                         checkpoint,
                         offer,
                     }),
@@ -1101,8 +1229,8 @@ impl ProcessorPartitionMoves {
                 }
                 released = self.finish_install(context, template, instances, install, *built);
             }
-            ClaimProgress::Recorded { key, holder } => {
-                released.extend(self.settle_claim(runtime, domain, key, holder));
+            ClaimProgress::Recorded { key, since, copies } => {
+                released.extend(self.settle_claim(runtime, domain, key, since, copies));
             }
             ClaimProgress::Forgotten { result: Ok(()), .. } => {}
             ClaimProgress::Forgotten {
@@ -1118,87 +1246,81 @@ impl ProcessorPartitionMoves {
                 );
             }
         }
-        ClaimProgressOutcome {
-            released,
-            install: None,
-        }
+        ClaimProgressOutcome { released, install }
     }
 
-    /// Takes up where `key` lies. A branch of the key that this unit retained resumes first: the
-    /// task builds it, and the location settles once it is installed.
+    /// Takes up where the units with the `copies` of `key` are, as [`Self::locate`] does, unless
+    /// this unit released the newest copy itself: that branch resumes first, from the install this
+    /// returns, and [`Self::finish_install`] settles the location then.
     fn key_located(
         &mut self,
         context: &ProcessorRuntimeContext,
         template: &BranchTemplate,
-        instances: &ProcessorBranches,
+        instances: &mut ProcessorBranches,
         key: BranchKey,
-        holder: Option<Unit>,
+        copies: Option<LocatedKey>,
         offer: Option<TakenOffer>,
     ) -> ClaimProgressOutcome {
-        let mut released = Vec::new();
-        let slot = if holder == Some(self.transition.unit) {
-            instances.get(&Some(key.clone()))
-        } else {
-            None
-        };
-        if let Some(slot) = slot
+        if let Some(copies) = &copies
+            && copies.holder == self.transition.unit
+            && let Some(slot) = instances.get(&Some(key.clone()))
             && let ProcessorBranchSlot::Released(retained) = slot.as_ref()
         {
             let opens = current_guest_state(context, template, &Some(key.clone()));
             return ClaimProgressOutcome {
-                released,
+                released: Vec::new(),
                 install: Some(ClaimedBranchInstall {
                     key,
                     incarnation: retained.incarnation,
                     last_activity: retained.last_activity,
+                    claimed_copy: retained.claimed_copy.clone(),
                     opens,
-                    settlement: InstallSettlement::Located { holder },
+                    settlement: InstallSettlement::Located {
+                        copies: copies.clone(),
+                    },
                     checkpoint: None,
                     offer,
                 }),
             };
         }
-        self.locate(context, template, key, holder, &mut released, offer);
         ClaimProgressOutcome {
-            released,
+            released: self.locate(context, template, instances, key, copies, offer),
             install: None,
         }
     }
 
-    /// Settles the claim of `key`, whose branch runs here, now that a stored lifecycle names it:
-    /// its holder is asked to forget it. Returns the input the key parked, which runs now.
+    /// Settles the claim of `key`, whose branch runs here, now that a stored lifecycle names it,
+    /// which the unit's does from revision `since` on. The units with its `copies` are asked to
+    /// forget it once this unit's replicas have it too. Returns the input the key parked, which
+    /// does not wait for that and runs now.
     fn settle_claim(
         &mut self,
         runtime: &Runtime,
         domain: &DomainName,
         key: BranchKey,
-        holder: Unit,
+        since: u64,
+        copies: LocatedKey,
     ) -> VecDeque<ProcessorBranchInput> {
         let inputs = self.claimant.installed_claim_settled(&key);
         self.holdings.claimed_one();
         self.publish();
-        self.spawn_forget(runtime, domain, ForgetPage::of(&key, holder));
+        self.spawn_forgets(runtime, domain, key, since, copies);
         inputs
     }
 
     /// Tells every holder the read catalog still names for a key this unit restored to forget the
     /// key, once a lifecycle this unit stored names it. The unit calls this when its catalog was
-    /// read, and again whenever it compared its branches with its partition's table.
+    /// read, and again whenever it compared its branches with its partitions' lists.
     ///
-    /// Not every branch a lifecycle names is one this unit claimed. The unit confirms a forget once
-    /// its own node has stored it, but a replica's copy of the unit's lifecycle can be older. So a
-    /// unit that restores from such a copy can find a key there that another unit has taken over
-    /// since, and its restore leaves the key out, also inside a later transition whose count places
-    /// the key here again. Whether a branch it did bring back is one this unit claimed, the table
-    /// tells: the partition stores and publishes a key's lifetime before this unit takes a record of
-    /// the key in and before the key's holder offers it, so this unit claimed no branch whose
-    /// lifetime the table does not name.
+    /// The unit had claimed every such key: its restore leaves out each key that the change moves
+    /// here and that only a lifecycle from before the change names. The lists say whether the key's
+    /// lifetime still goes on. This unit stops a branch whose lifetime ended, and the holder stops
+    /// its own, so nobody has to ask it.
     ///
-    /// A key stays undecided while this node does not know that table, and while a step changes the
-    /// key's branch: the partition can take over the key's lifetime while the unit stops a branch
-    /// the table did not name, and the table then names that branch as well. Every key is undecided
-    /// until the owner of the table confirmed it, since a table this node held from before can
-    /// still name a lifetime that ended.
+    /// A key stays undecided while this node does not know a list that may name it, or the list's
+    /// owner has yet to confirm it, since a list this node held from before can still name a
+    /// lifetime that ended. It also stays undecided while a step changes the key's branch, because
+    /// the step may end it.
     pub(super) fn settle_owed_forgets(
         &mut self,
         runtime: &Runtime,
@@ -1206,12 +1328,16 @@ impl ProcessorPartitionMoves {
         instances: &mut ProcessorBranches,
         confirmation: &ListConfirmation,
     ) {
-        if !self.may_owe_forgets
-            || !self.claimant.has_read_catalog()
-            || !confirmation.own_list_decides()
-        {
+        if !self.may_owe_forgets || !self.claimant.has_read_catalog() {
             return;
         }
+        let lists = UnitBranchLists::new(
+            runtime,
+            domain,
+            &self.transition.parametrizer,
+            Some(&self.transition),
+            confirmation,
+        );
         let mut owed = ReadCatalog::default();
         let mut undecided = false;
         for (branch, slot) in instances.branches() {
@@ -1223,15 +1349,18 @@ impl ProcessorPartitionMoves {
             };
             match slot.as_ref() {
                 ProcessorBranchSlot::Live(_) => {}
-                ProcessorBranchSlot::Changing => {
+                ProcessorBranchSlot::Changing { .. } => {
                     undecided = true;
                     continue;
                 }
                 // The key moves on to another unit, which settles with this one.
                 ProcessorBranchSlot::Released(_) => continue,
             }
-            match runtime.transition_branch_incarnation(domain, &self.transition, key) {
-                Ok(Some(published)) if instances.incarnation_of(branch) == Some(published) => {
+            let incarnation = instances
+                .incarnation_of(branch)
+                .verified("the registry holds the key it just listed");
+            match lists.find(branch, incarnation) {
+                ListedLifetime::Named => {
                     self.claimant.drop_holder(key);
                     owed.insert(
                         key.fingerprint(),
@@ -1241,16 +1370,17 @@ impl ProcessorPartitionMoves {
                         },
                     );
                 }
-                Ok(_) => {}
-                Err(_) => undecided = true,
+                ListedLifetime::Unnamed => {}
+                ListedLifetime::Unknown => undecided = true,
             }
         }
         self.may_owe_forgets = undecided;
         if owed.is_empty() {
             return;
         }
-        let stored = self.lifecycle.await_claim(Self::next_lifecycle(instances));
-        self.spawn_owed_forgets(runtime, domain, owed, stored);
+        let since = Self::next_lifecycle(instances);
+        let stored = self.lifecycle.await_claim(since);
+        self.spawn_owed_forgets(runtime, domain, owed, since, stored);
     }
 
     /// Whether the claim of `key` installed its branch here, so only a stored lifecycle that names
@@ -1316,51 +1446,78 @@ impl ProcessorPartitionMoves {
     ///
     /// The unit asks its partition's owner nothing as it ends, so it settles only the claims whose
     /// branches this node's table names. The others end as the claims still in flight do: their
-    /// input stays parked, and their holders keep their keys. So does the holder of a key that no
-    /// input waited for: the unit's successor tells it to forget the key.
+    /// input stays parked, and their holders keep their keys. A holder also keeps a key that no
+    /// input waited for, and a settled one that the unit's replicas have not confirmed yet, since
+    /// the unit waits for none of them as it ends. Whoever runs the unit next finds that copy, and
+    /// any older one in a third unit.
     pub(super) fn settle_installed(
         &mut self,
         runtime: &Runtime,
         domain: &DomainName,
         instances: &ProcessorBranches,
     ) -> Vec<ProcessorBranchInput> {
-        self.settle_unawaited(instances);
+        self.settle_unawaited(runtime, domain, instances);
         let mut released = Vec::new();
+        let since = instances.version();
         while let Some(CatalogedKey { key, holder }) = self.claimant.end_claim() {
             if self.has_installed(instances, &key)
                 && self.table_names(runtime, domain, instances, &key)
             {
-                released.extend(self.settle_claim(runtime, domain, key, holder));
+                let copies = LocatedKey::only_in(holder);
+                released.extend(self.settle_claim(runtime, domain, key, since, copies));
             }
         }
         released
     }
 
-    /// Resolve where `key` lies now that its location is known, beginning it here or claiming it
-    /// from `holder`, and collect any input the resolution releases into `released`.
+    /// Resolve where `key` lies now that the units with its `copies` are known: it goes on or begins
+    /// here, or this unit claims the newest copy from the unit that has it. The older copies stay
+    /// until this unit and its replicas have the newest one. Returns the input the resolution
+    /// releases.
     fn locate(
         &mut self,
         context: &ProcessorRuntimeContext,
         template: &BranchTemplate,
+        instances: &mut ProcessorBranches,
         key: BranchKey,
-        holder: Option<Unit>,
-        released: &mut Vec<ProcessorBranchInput>,
+        copies: Option<LocatedKey>,
         offer: Option<TakenOffer>,
-    ) {
+    ) -> Vec<ProcessorBranchInput> {
         let runtime = &context.runtime_handle;
         let domain = &context.domain;
-        let holder = holder.filter(|holder| *holder != self.transition.unit);
+        let here = self.transition.unit;
+        let own = OwnCopy::of(&key, instances);
+        // This unit's copy can have ended since the lookup found it. The next newest one counts then.
+        let copies = match (copies, own) {
+            (Some(copies), OwnCopy::Absent) if copies.holder == here => copies.without_newest(),
+            (copies, OwnCopy::Absent | OwnCopy::Outdated) => copies,
+        };
+        let (holder, outdated) = match copies {
+            Some(LocatedKey { holder, outdated }) if holder == here => (None, outdated),
+            Some(LocatedKey { holder, outdated }) => (Some(holder), outdated),
+            None => (None, Vec::new()),
+        };
+        let mut released = Vec::new();
         match self.claimant.located(key, holder) {
             CatalogResolution::Begin { key, inputs } => {
-                self.holdings.confirmed_here(&Some(key));
+                self.holdings.confirmed_here(&Some(key.clone()));
                 released.extend(inputs);
+                self.spawn_outdated_forgets(runtime, domain, instances, key, outdated);
                 TakenOffer::keep(offer);
             }
             CatalogResolution::Claim { key, holder } => {
-                self.spawn_claim(runtime, domain, template, key, holder, offer)
+                let copies = LocatedKey { holder, outdated };
+                let claim = KeyClaim {
+                    key,
+                    copies,
+                    own,
+                    offer,
+                };
+                self.spawn_claim(runtime, domain, template, claim);
             }
         }
         self.publish();
+        released
     }
 
     /// Install the branch `install` asked for, from what its build produced, and take up what the
@@ -1397,10 +1554,11 @@ impl ProcessorPartitionMoves {
             settlement,
             checkpoint: _,
             offer,
+            ..
         } = install;
-        let mut released = Vec::new();
         match settlement {
-            InstallSettlement::Located { holder } => {
+            InstallSettlement::Located { copies } => {
+                let copies = Some(copies);
                 // A forget, or the slot's expiry, can end a released slot while the build that
                 // resumes it waits for capacity. The key's location then resolves as if the slot
                 // had never been retained, and the built branch is dropped unstarted.
@@ -1417,8 +1575,7 @@ impl ProcessorPartitionMoves {
                             "a retained branch's build failed after its released slot ended"
                         );
                     }
-                    self.locate(context, template, key, holder, &mut released, offer);
-                    return released;
+                    return self.locate(context, template, instances, key, copies, offer);
                 }
                 match built {
                     Ok(prepared) => {
@@ -1431,7 +1588,7 @@ impl ProcessorPartitionMoves {
                             last_activity,
                             prepared,
                         );
-                        self.locate(context, template, key, holder, &mut released, offer);
+                        return self.locate(context, template, instances, key, copies, offer);
                     }
                     Err(error) => {
                         let error = error.change_context(PartitionClaimError::Restore {
@@ -1441,7 +1598,7 @@ impl ProcessorPartitionMoves {
                     }
                 }
             }
-            InstallSettlement::Claimed { origin } => match built {
+            InstallSettlement::Claimed { origin, copies } => match built {
                 Ok(prepared) => {
                     install_built_branch(
                         context,
@@ -1455,10 +1612,11 @@ impl ProcessorPartitionMoves {
                     self.claimant.claim_installed(&key);
                     self.holdings.confirmed_here(&Some(key.clone()));
                     self.publish();
+                    self.named_since = instances.version();
                     if self.claimant.is_parked(&key) {
-                        self.spawn_recorded(instances.version(), key, origin.holder);
+                        self.spawn_recorded(key, self.named_since, copies);
                     } else {
-                        self.lifecycle.note_unawaited(instances.version());
+                        self.lifecycle.note_unawaited(self.named_since);
                     }
                     TakenOffer::keep(offer);
                 }
@@ -1475,7 +1633,7 @@ impl ProcessorPartitionMoves {
                 }
             },
         }
-        released
+        Vec::new()
     }
 
     /// Let the install `attempt` builds go on beside the unit's commands while it waits for
@@ -1684,6 +1842,8 @@ pub(super) struct ClaimedBranchInstall {
     key: BranchKey,
     incarnation: u64,
     last_activity: Timestamp,
+    /// The copy that this claim, or an earlier one of the unit, took the branch over with.
+    claimed_copy: Option<Arc<ClaimedCopy>>,
     /// The WASM guest state this node kept for the key as the build was asked for, if the processor
     /// keeps any. What was built from it is not installed once a reset replaced it.
     opens: Option<RuntimeState>,
@@ -1694,12 +1854,15 @@ pub(super) struct ClaimedBranchInstall {
 
 /// What follows an install once its branch is built.
 enum InstallSettlement {
-    /// A branch this unit retained resumes after its origin was confirmed here, and the key's
-    /// location then resolves as `holder` says.
-    Located { holder: Option<Unit> },
-    /// The key's state arrived from `origin`: once a stored lifecycle names the key, the claim
-    /// settles and the holder forgets the key.
-    Claimed { origin: ClaimOrigin },
+    /// A branch this unit retained, the newest of its key's `copies`, resumes after its origin was
+    /// confirmed here, and the key's location then resolves.
+    Located { copies: LocatedKey },
+    /// The key's state arrived from `origin`, the newest of its `copies`: once a stored lifecycle
+    /// names the key, the claim settles. The units with the copies forget the key after that.
+    Claimed {
+        origin: ClaimOrigin,
+        copies: LocatedKey,
+    },
 }
 
 /// What one install attempt built: the key's branch, ready to start, or why it could not be built.
@@ -1718,23 +1881,26 @@ impl ClaimedBranchInstall {
             key,
             incarnation,
             last_activity,
+            claimed_copy,
             opens: _,
             settlement,
             checkpoint,
             offer,
         } = self;
         match settlement {
-            InstallSettlement::Located { holder } => ClaimProgress::Located {
+            InstallSettlement::Located { copies } => ClaimProgress::Located {
                 key,
-                result: Ok(holder),
+                result: Ok(Some(copies)),
                 offer,
             },
-            InstallSettlement::Claimed { origin } => ClaimProgress::Claimed {
+            InstallSettlement::Claimed { origin, copies } => ClaimProgress::Claimed {
                 key,
+                copies,
                 result: Ok(ClaimedKey::Installed {
                     origin,
                     incarnation,
                     last_activity,
+                    claimed_copy,
                     checkpoint,
                 }),
                 offer,
@@ -1799,17 +1965,62 @@ impl ClaimedBranchInstall {
         let template = Arc::clone(template);
         let key = self.key.clone();
         let incarnation = self.incarnation;
+        let lifetime = ProcessorBranchLifetime::Restored {
+            claimed_copy: self.claimed_copy.clone(),
+        };
         CapacityAttempt::start(waits, async move {
             PreparedProcessorBranch::prepare(
                 context,
                 &template,
                 Some(key),
-                ProcessorBranchLifetime::Restored,
+                lifetime,
                 incarnation,
                 &opening,
             )
             .await
         })
+    }
+}
+
+/// One key that a unit claims from another one.
+struct KeyClaim {
+    key: BranchKey,
+    /// The units with a copy of the key. The claim takes the newest one.
+    copies: LocatedKey,
+    own: OwnCopy,
+    /// The offer that the key's holder began the claim with, if one did.
+    offer: Option<TakenOffer>,
+}
+
+impl KeyClaim {
+    /// The claim of `key` from `holder`, the only other unit that can have it.
+    fn from_only_holder(key: BranchKey, holder: Unit, offer: Option<TakenOffer>) -> Self {
+        Self {
+            key,
+            copies: LocatedKey::only_in(holder),
+            own: OwnCopy::Absent,
+            offer,
+        }
+    }
+}
+
+/// Whether a unit that claims a key has a copy of it already.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnCopy {
+    Absent,
+    /// It has one that is older than the one it claims, since another unit took the key over from
+    /// it before. After a restart it even runs that one as a branch.
+    Outdated,
+}
+
+impl OwnCopy {
+    /// Whether the unit with `instances` has a copy of `key`.
+    fn of(key: &BranchKey, instances: &ProcessorBranches) -> Self {
+        if instances.contains_key(&Some(key.clone())) {
+            Self::Outdated
+        } else {
+            Self::Absent
+        }
     }
 }
 
@@ -1907,13 +2118,13 @@ pub(super) fn begin_holder_step(
         return HolderStepStart::Answered;
     };
     match slot.as_ref() {
-        ProcessorBranchSlot::Live(_) | ProcessorBranchSlot::Changing
+        ProcessorBranchSlot::Live(_) | ProcessorBranchSlot::Changing { .. }
             if moves.is_replacing(&request.key) =>
         {
             request.refuse(RemoteOperationFailure::not_ready(subject()));
             HolderStepStart::Answered
         }
-        ProcessorBranchSlot::Changing => behind_running_step(request, subject()),
+        ProcessorBranchSlot::Changing { .. } => behind_running_step(request, subject()),
         ProcessorBranchSlot::Released(released) => {
             match request.step {
                 HolderStep::Release { reply, .. } => {
@@ -1962,7 +2173,7 @@ pub(super) fn begin_holder_step(
             if !takes_step {
                 return behind_running_step(request, subject());
             }
-            instances.replace_state(&request.key, ProcessorBranchSlot::Changing);
+            instances.replace_state(&request.key, slot.changing());
             let branch = ChangingBranch {
                 key: request.key,
                 slot,
@@ -2163,6 +2374,7 @@ async fn release_branch(
         last_activity: handoff.restored_at,
         incarnation: handoff.incarnation,
         checkpoints,
+        claimed_copy: handoff.claimed_copy,
         start,
     })
 }
@@ -2244,6 +2456,9 @@ impl Runtime {
     /// placement as that placement's newest revision. `ended`, the end of the claimant's moves, ends
     /// a fetch that waits for a connection to the holder.
     ///
+    /// Where the claimant has an outdated copy of its own, it ends that one only once this node has
+    /// received the newer one, since the holder's server can be lost until then.
+    ///
     /// WASM guest state goes on in the claimant's unit only as the state of the same lifetime, which
     /// [`Self::check_released_lifetime`] makes sure of. A holder whose state a reset replaced since
     /// has none to release, and the key's guest begins afresh.
@@ -2260,6 +2475,7 @@ impl Runtime {
         state: RuntimeStateKind,
         key: &BranchKey,
         time: PartitionReleaseTime,
+        own: OwnCopy,
         ended: &CancellationToken,
     ) -> error_stack::Result<ClaimedKey, PartitionClaimError> {
         let (released, start) = match self.request_partition_release(subject, key, time).await? {
@@ -2268,7 +2484,8 @@ impl Runtime {
                 key: ReleasedKey::Branch(released),
                 start,
             } => (released, start),
-            PartitionClaimOutcome::Released {
+            PartitionClaimOutcome::GivenTo(_)
+            | PartitionClaimOutcome::Released {
                 key: ReleasedKey::Row(_),
                 ..
             } => {
@@ -2286,6 +2503,8 @@ impl Runtime {
             .pause_processor_partition_install_if_armed(&subject.domain, &subject.entity)
             .await;
         let branch = Some(key.clone());
+        let mut own = own;
+        let mut claimed_copy = None;
         let mut fetched = None;
         for checkpoint in released.checkpoints {
             nervix_primitives::task::consume_budget().await;
@@ -2340,7 +2559,7 @@ impl Runtime {
                     _ => receive().await,
                 }
             };
-            let received = nervix_primitives::select! {
+            let mut received = nervix_primitives::select! {
                 biased;
                 () = ended.cancelled() => {
                     return Err(Report::new(PartitionClaimError::Ended));
@@ -2361,10 +2580,32 @@ impl Runtime {
                     branch: BranchScope::from(&branch),
                 })?,
             };
+            if ended.is_cancelled() {
+                return Err(Report::new(PartitionClaimError::Ended));
+            }
+            let install = || PartitionClaimError::Install {
+                branch: BranchScope::from(&branch),
+            };
+            if let OwnCopy::Outdated = own {
+                self.end_outdated_branch(subject, key).await?;
+                own = OwnCopy::Absent;
+                received = self
+                    .file_after_stored(received)
+                    .await
+                    .change_context_lazy(install)?;
+            }
+            claimed_copy = Some(Arc::new(ClaimedCopy {
+                state: target.state,
+                revision: received.metadata().revision(),
+            }));
             fetched = Some(Box::new(received));
         }
         if ended.is_cancelled() {
             return Err(Report::new(PartitionClaimError::Ended));
+        }
+        // A branch that never published any state was released without a checkpoint.
+        if let OwnCopy::Outdated = own {
+            self.end_outdated_branch(subject, key).await?;
         }
         Ok(ClaimedKey::Installed {
             origin: ClaimOrigin {
@@ -2373,8 +2614,25 @@ impl Runtime {
             },
             incarnation: released.incarnation,
             last_activity: released.last_activity,
+            claimed_copy,
             checkpoint: fetched,
         })
+    }
+
+    /// Has the claimant `subject` names, which this node runs, forget the older copy of `key` that
+    /// it has itself, and its branch if one runs there.
+    async fn end_outdated_branch(
+        &self,
+        subject: &PartitionClaimSubject,
+        key: &BranchKey,
+    ) -> error_stack::Result<(), PartitionClaimError> {
+        let own = PartitionClaimSubject {
+            holder: subject.claimant,
+            ..subject.clone()
+        };
+        let page = ForgetPage::of(key, subject.claimant);
+        self.request_partition_forget(&own, &page, ForgetAwaitedBy::Claim)
+            .await
     }
 
     /// Resolves once the installed schedule no longer places `holder` of `entity` in `domain` on

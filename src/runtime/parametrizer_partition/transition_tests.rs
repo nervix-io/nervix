@@ -85,7 +85,7 @@ pub(super) fn elsewhere() -> ClusterNodeName {
     named("node-2")
 }
 
-fn by_tenant() -> ParametrizerName {
+pub(super) fn by_tenant() -> ParametrizerName {
     named("by_tenant")
 }
 
@@ -328,35 +328,6 @@ impl Runtime {
         );
         self.install_test_partition_service(subject, Some(registry), owner)
     }
-
-    /// Installs `partition` anew with the table of its owner that names `branches`, as a node does
-    /// once one plan gave the partition to another owner and the next one gave it back.
-    #[cfg(feature = "testing")]
-    pub(in crate::runtime) fn install_test_branch_partition_anew(
-        &self,
-        partition: &TestBranchPartition,
-        branches: impl IntoIterator<Item = (BranchKey, u64)>,
-    ) -> TestBranchPartition {
-        let former = &partition.service;
-        let generation = former
-            .generation
-            .checked_add(1)
-            .assured("a test installs a partition a handful of times");
-        let service = ParametrizerPartitionService::new(
-            former.subject.clone(),
-            None,
-            former.scheduled_owner.clone(),
-            former.partitioning,
-            tenant_order(),
-            generation,
-            Default::default(),
-            self.parametrizer_branch_changes(&former.subject.domain, &former.subject.parametrizer),
-        );
-        let next = TestBranchPartition { service };
-        next.replace(1, branches);
-        self.install_partition_service(&next.service);
-        next
-    }
 }
 
 // Only the tests of resets that meet a claim use it, and a Shuttle build has none of them.
@@ -430,6 +401,25 @@ impl TestNode {
         for service in &self.runtime.inner.parametrizer_partitions {
             drop(service.maintenance.lock().take());
         }
+    }
+
+    /// Ends the owner of partition `unit`, as the end of this node's process does. The node keeps
+    /// the registry the owner stored.
+    pub(super) async fn stop_partition(&self, unit: Unit) {
+        let partition = partition_key(&self.service(unit).subject);
+        self.runtime
+            .retire_parametrizer_partition_service(&partition, true)
+            .await;
+    }
+
+    /// Starts the partitions of `scheduled` that this node does not run.
+    pub(super) async fn start_partitions(&self, scheduled: &ScheduledDomain) {
+        let revision = ExecutionRevision::from_scheduled(scheduled)
+            .assured("the test schedule forms a complete revision");
+        self.runtime
+            .install_parametrizer_partitions(&domain("default"), &revision, &local())
+            .await
+            .assured("the node installs its partitions");
     }
 
     /// Ends the services this node kept for nodes still running the revision before the applied one,
@@ -644,7 +634,7 @@ impl TestNode {
         pending
     }
 
-    async fn ask(
+    pub(super) async fn ask(
         &self,
         request: PartitionTransitionRequest,
     ) -> Result<PartitionTransitionAnswer, RemoteOperationFailure> {
@@ -756,7 +746,7 @@ impl KeyToMove {
 
     /// The key as an older record names it, which still arrives from the former partition of a
     /// grown topic.
-    fn named_by_an_older_record(&self) -> BranchKey {
+    pub(super) fn named_by_an_older_record(&self) -> BranchKey {
         inherited_tenant("acme", 1, &self.epoch)
     }
 
@@ -771,7 +761,7 @@ impl KeyToMove {
     }
 
     /// The claimant's request to release the key.
-    fn release(&self) -> PartitionTransitionRequest {
+    pub(super) fn release(&self) -> PartitionTransitionRequest {
         PartitionTransitionRequest::Release {
             subject: self.claim_subject(),
             key: BranchKey::to_remote_key(&Some(self.key.clone())),
@@ -1360,7 +1350,7 @@ async fn a_released_key_survives_expiry_until_the_claimant_forgets_it() {
             .as_ref()
             .expect("the partition is in the transition")
             .start();
-        let (released, draining) = owner.release(&moving.key);
+        let (released, draining) = owner.release(&moving.key, moving.claimant);
         let PartitionClaimOutcome::Released {
             key: ReleasedKey::Branch(_),
             start: released_in,
@@ -1384,7 +1374,7 @@ async fn a_released_key_survives_expiry_until_the_claimant_forgets_it() {
         }
         assert_eq!(owner.registry.incarnation_of(&moving.key), held);
         assert_eq!(
-            owner.release(&moving.key),
+            owner.release(&moving.key, moving.claimant),
             (released, None),
             "a repeated release gives the same branch"
         );
