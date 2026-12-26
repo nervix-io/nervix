@@ -1,17 +1,18 @@
 //! Turning a completion label back into text a user could actually type.
 //!
 //! The completion API returns bare `String` labels with no machine-readable kind, so the walker
-//! reconstructs the convention: `ref:*` is a semantic reference, an uppercase label is a keyword
-//! (or a space-separated keyword phrase) to emit verbatim, a label with no alphanumerics is
-//! punctuation, and a lowercase snake_case label is a placeholder that has to be filled in.
-//! Quoted suggestions are lexer-checked string literals and are emitted verbatim.
+//! reconstructs the convention: `ref:*` is a semantic reference, an uppercase label (or a declared
+//! lower-case option keyword, such as an emitter `PROPERTIES` name) is a keyword or phrase to emit
+//! verbatim, a label with no alphanumerics is punctuation, and any other lowercase snake_case label
+//! is a placeholder that has to be filled in. Quoted suggestions are lexer-checked string literals
+//! and are emitted verbatim.
 //!
 //! Every placeholder needs an entry here. A label with no entry is reported rather than guessed at,
 //! so a grammar label added without a completion contract shows up in the report instead of
 //! silently truncating the walk.
 
 use ahash_compile_time::HashMap;
-use nervix_models::{ConnectorKind, defined_names};
+use nervix_models::{ConnectorKind, EmitterEntityKind, defined_names};
 use nervix_plexus::{Token, lex};
 use strum::IntoEnumIterator as _;
 use thiserror::Error;
@@ -178,7 +179,7 @@ impl SuggestionClass {
         }
         if label.starts_with("ref:") {
             Some(Self::Reference)
-        } else if first.is_ascii_uppercase() || is_declared_lowercase_keyword(label) {
+        } else if first.is_ascii_uppercase() || is_declared_option_name(label) {
             Some(Self::Keyword)
         } else if first.is_ascii_lowercase() {
             Some(Self::Placeholder)
@@ -190,10 +191,14 @@ impl SuggestionClass {
     }
 }
 
-/// Whether `label` is a connector-declared lower-case name written without quotes (such as an
-/// OTEL or Prometheus exposition closed `VALUES` key).
-fn is_declared_lowercase_keyword(label: &str) -> bool {
-    ConnectorKind::iter().any(|connector| {
+/// Whether `label` is a lower-case emitter `PROPERTIES` or closed `VALUES` name declared through
+/// the connector contract. Such names are literal keywords rather than placeholders to synthesize.
+fn is_declared_option_name(label: &str) -> bool {
+    EmitterEntityKind::all().any(|entity| {
+        defined_names(entity.connector())
+            .property(entity, label)
+            .is_some()
+    }) || ConnectorKind::iter().any(|connector| {
         defined_names(connector).values.iter().any(|values| {
             values
                 .shapes

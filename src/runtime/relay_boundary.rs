@@ -54,8 +54,6 @@ mod owner_delivery;
 pub(super) use owner_delivery::{OwnerDelivery, OwnerEntry};
 #[path = "relay_boundary_hand_on.rs"]
 mod hand_on;
-#[cfg(test)]
-use hand_on::OwnerHandOn;
 use hand_on::{RelayOwnerBatchHandOn, RelayOwnerDelivery};
 
 #[cfg(all(test, feature = "shuttle"))]
@@ -1080,6 +1078,11 @@ impl RelayBoundaryFanout {
         }
     }
 
+    /// The `CAPACITY` of each unit owner's buffer, in batches.
+    pub(super) fn owner_capacity(&self) -> usize {
+        self.consumers().owner_capacity.load(Ordering::Acquire)
+    }
+
     /// Lifecycle binding of the fixed dispatch fence for one partition. Record delivery retains
     /// this gate through its services and never returns to the audience registry.
     #[cfg_attr(
@@ -1449,10 +1452,7 @@ impl RelayBoundaryServices {
 
     /// The `CAPACITY` of each unit owner's buffer, in batches.
     pub(super) fn owner_capacity(&self) -> usize {
-        self.fanout
-            .consumers()
-            .owner_capacity
-            .load(Ordering::Acquire)
+        self.fanout.owner_capacity()
     }
 
     /// Whether the partition count these services place keys by schedules `unit`.
@@ -2164,8 +2164,8 @@ impl RelayBoundaryServices {
     /// until it holds nothing any more before it changes those routes or the relay's consumers, so
     /// an owner that waited for such a swap would wait for itself.
     ///
-    /// Hands `batch` on to every audience and waits until its remote consumers admitted it: the
-    /// whole fan-out of one batch, which the owner's own loop splits at the remote delivery.
+    /// Hands `batch` on to every audience and waits until its remote consumers admitted all of it:
+    /// the whole fan-out of one batch, which the owner's own loop splits at the remote delivery.
     #[cfg(test)]
     pub(super) async fn fanout_owner_batch(
         &self,
@@ -2176,13 +2176,17 @@ impl RelayBoundaryServices {
         fault_injection: &ConfiguredFaultInjection,
         orders: &watch::Receiver<RelayOwnerOrder>,
     ) -> RelayDispatchResult {
+        let tenure = crate::runtime::test_fixtures::staying_unit();
+        let told = hand_on::ToldOwner {
+            orders,
+            tenure: &tenure,
+        };
+        let batch = hand_on::RowsToHandOn::Batch(batch.clone());
         let hand_on = self
-            .hand_owner_batch_on(domain, relay, unit, batch, fault_injection, orders)
+            .hand_owner_batch_on(domain, relay, unit, batch, fault_injection, told)
             .await;
-        match hand_on {
-            OwnerHandOn::Done(result) => result,
-            OwnerHandOn::Remote(remote) => remote.deliver(self, batch).await,
-        }
+        self.finish_owner_hand_on(domain, relay, unit, hand_on, fault_injection, told)
+            .await
     }
 
     /// Retains a routed batch before its transport admission is acknowledged. Creating this
@@ -2315,35 +2319,46 @@ impl ConcreteRelayRuntime {
             }
         }
         // As Runtime::ingest_stream_boundary_message does, the rows a route change moved away from
-        // their former owner before it admitted them follow the unit to its new owner.
+        // their former owner before it admitted them follow the unit to its new owner, and from
+        // then on every row of the batch is reported alive here.
         let mut rerouted: Option<Box<RelayRecordBatch>> = None;
         loop {
             nervix_primitives::task::consume_budget().await;
-            let pending = match &rerouted {
-                Some(rows) => rows.as_ref(),
-                None => batch,
+            let (pending, reported): (&RelayRecordBatch, &[AckSet]) = match &rerouted {
+                Some(rows) => (rows, &batch.acks),
+                None => (batch, &[]),
             };
-            if self.runtime.owns_relay_unit(&self.services, unit) {
-                let enqueued = self
-                    .delivery_lifetime
-                    .run_until_cancelled(self.services.enqueue_owner_batch(pending, unit))
-                    .await;
-                return match enqueued {
-                    Some(result) => result,
-                    None => RelayRejection::refuse(pending, RelayRefusal::ProducerLifetimeEnded),
-                };
-            }
-            let delivery = self
-                .services
-                .dispatch_to_owner_through(
-                    &self.domain,
-                    &self.relay,
-                    unit,
-                    pending,
-                    channels,
-                    Some(&self.delivery_lifetime),
-                )
-                .await;
+            let delivery = {
+                let delivery = std::pin::pin!(async {
+                    if self.runtime.owns_relay_unit(&self.services, unit) {
+                        let enqueued = self
+                            .delivery_lifetime
+                            .run_until_cancelled(self.services.enqueue_owner_batch(pending, unit))
+                            .await;
+                        return match enqueued {
+                            Some(result) => OwnerDelivery::from(result),
+                            None => OwnerDelivery::Failed(RelayRejection::refused(
+                                pending,
+                                RelayRefusal::ProducerLifetimeEnded,
+                            )),
+                        };
+                    }
+                    self.services
+                        .dispatch_to_owner_through(
+                            &self.domain,
+                            &self.relay,
+                            unit,
+                            pending,
+                            channels,
+                            Some(&self.delivery_lifetime),
+                        )
+                        .await
+                });
+                self.services
+                    .remote_ack_timing
+                    .keep_alive_while_pending(reported, delivery)
+                    .await
+            };
             match delivery {
                 OwnerDelivery::Admitted => return Ok(()),
                 OwnerDelivery::Failed(rejection) => return Err(rejection),
@@ -2356,10 +2371,7 @@ impl ConcreteRelayRuntime {
 impl RelayBoundaryBuilder {
     /// The `CAPACITY` of each unit owner's buffer, in batches.
     pub(super) fn owner_capacity(&self) -> usize {
-        self.fanout
-            .consumers()
-            .owner_capacity
-            .load(Ordering::Acquire)
+        self.fanout.owner_capacity()
     }
 
     /// The input of a consumer unit that holds only keys its parametrizer's previous partition
@@ -2442,14 +2454,14 @@ impl Runtime {
         unit: Unit,
         services: &RelayBoundaryServices,
         branches: &mut RelayOwnerBranchState,
-        batch: &RelayRecordBatch,
+        batch: RelayRecordBatch,
     ) -> RelayDispatchResult {
         let hand_on = self
             .hand_relay_owner_batch_on(domain, relay, unit, services, branches, batch)
             .await;
         match hand_on {
             RelayOwnerBatchHandOn::Done(result) => result,
-            RelayOwnerBatchHandOn::Remote(remote) => remote.deliver(self, services, batch).await,
+            RelayOwnerBatchHandOn::Remote(remote) => remote.deliver(self, services).await,
         }
     }
 
@@ -2701,7 +2713,7 @@ impl Runtime {
                                 unit,
                                 &services,
                                 &mut branches,
-                                &batch,
+                                batch,
                             )
                             .await;
                         match handed {
@@ -2719,7 +2731,6 @@ impl Runtime {
                                     remote,
                                     runtime.clone(),
                                     services.clone(),
-                                    batch,
                                     completion,
                                 ));
                             }
@@ -2756,7 +2767,7 @@ impl Runtime {
                         unit,
                         &services,
                         &mut branches,
-                        &batch,
+                        batch,
                     )
                     .await
                     .discarded(
@@ -2926,6 +2937,14 @@ mod keepalive_tests;
 #[cfg(test)]
 #[path = "relay_task_stop_tests.rs"]
 mod task_stop_tests;
+
+#[cfg(all(test, feature = "testing"))]
+#[path = "relay_boundary_parts_tests.rs"]
+mod parts_tests;
+
+#[cfg(all(test, feature = "testing"))]
+#[path = "relay_boundary_shared_memory_tests.rs"]
+mod shared_memory_tests;
 
 #[cfg(all(test, feature = "testing"))]
 #[path = "relay_boundary_reroute_tests.rs"]

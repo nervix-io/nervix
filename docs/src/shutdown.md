@@ -154,8 +154,10 @@ Every other wait of a shutdown has a bound of its own:
   deadline passes, or when the node it is for took it or left the cluster. For a Kafka position kept
   with `OFFSET BY DOMAIN` the assigned state replicas answer. A replica that lost this node before it
   could answer does so once the two can reach each other again.
-- As its task ends, each emitter lets an attempt a retry just began run to its outcome and finishes
-  what its client holds, both within the domain drain timeout, as a domain's stop gives it.
+- Once the save begins confirming that a domain rests, retrying emitters begin no further retry
+  attempts (and remain at rest once the node's local sources have closed). As its task ends, each
+  emitter lets any attempt already on the wire run to its outcome and finishes what its client
+  holds, both within the domain drain timeout, as a domain's stop gives it.
 - The release of the cordon the moves set waits for what remains of the shutdown timeout, and for
   at least four Raft heartbeats, as [Releasing The Drain Cordon](#releasing-the-drain-cordon)
   describes.
@@ -1314,6 +1316,39 @@ the coordinator does not publish the schedule, every replica keeps its checkpoin
 scheduling pass prepares the recovery again with a fresh budget. A replica that liveness ended, or
 that answers that it holds nothing, is skipped, and the other failed-preparation policies below
 apply.
+
+A live replica that cannot describe or transfer its saved copy has not established that the copy
+is missing. The destination retries the recovery without publishing a reset; the same applies when
+the destination cannot answer the coordinator or has no known live process incarnation. A source
+that membership has actually dropped can still be skipped. This keeps a short transport failure or
+startup delay from turning a saved checkpoint into an apparent absence.
+A local copy that changes after the destination describes it also triggers a fresh selection. The
+old description does not prove that the replacement copy is invalid.
+An earlier recovery round that finishes after the coordinator rejected it also retries without
+publishing a reset, so a changing placement cannot classify its saved copies as missing.
+A new leader term can replace an orphaned preparation from a prior term, which that prior leader
+can no longer publish. A later attempt in the same term waits for the earlier attempt's exact
+discard.
+If the destination has installed a different schedule than the request names, it refuses that
+request and the coordinator replans instead of treating the checkpoint inventory as absent.
+
+The coordinator stops confirmations to the former owner on every assigned source replica, then on
+the destination, before the destination reads the first checkpoint for a unit. A source replica can
+be excluded from new work and still keep the only copy; it is gated even when a different node will
+take over. If an assigned source cannot answer, the coordinator retries rather than publishing a
+selection that source could later invalidate. Each participant waits for confirmations already in
+flight, then holds every later confirmation for that unit while the destination selects and stages
+its copies. The holds cover the branch list, each branch's state, and state that belongs to the
+whole unit. Replicas still store new copies. If preparation is discarded, the destination removes
+its staged record durably and every
+participant releases its hold, confirming its newest durable copy. A preparation error or a
+cancelled request does not release a hold while the leader may still publish a reset; the leader's
+discard or the installed schedule resolves it. If the prepared takeover installs, the former
+owner's old checkpoint history receives no further confirmation. A later assignment to the same
+node name uses a new history and can confirm its copies normally. This prevents a returning former
+owner from discarding its last copy on the strength of a confirmation that the takeover would erase.
+Every participant saves its hold before answering the coordinator and restores it before replica
+tasks start after a restart. Discard durably removes the hold before confirmations resume.
 
 On the destination, recovery captures a live checkpoint before checking stored copies. It keeps
 the owner history of the route that published that checkpoint, even when the requested placement
