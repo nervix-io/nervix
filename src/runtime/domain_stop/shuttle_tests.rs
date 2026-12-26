@@ -635,7 +635,7 @@ fn shuttle_a_retry_coming_due_during_stop_confirmation_is_either_rested_or_heard
             // Run confirm + settle rounds until the node rests cleanly.
             loop {
                 nervix_primitives::task::consume_budget().await;
-                let confirming = runtime.confirm_stopping_domain(&domain);
+                let confirming = runtime.confirm_stopping_domain(&domain, 1);
                 if confirming.moving() {
                     nervix_primitives::task::yield_now().await;
                     continue;

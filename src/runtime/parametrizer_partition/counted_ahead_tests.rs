@@ -89,6 +89,8 @@ impl ScheduledPartition {
                 .insert((key.clone(), earlier.subject.epoch), earlier.clone());
         }
         let former = runtime.views_before(&self.subject, self.transition.as_ref());
+        let parametrizer_changes =
+            runtime.parametrizer_branch_changes(&self.subject.domain, &self.subject.parametrizer);
         let service = ParametrizerPartitionService::new(
             self.subject,
             self.owner,
@@ -102,6 +104,7 @@ impl ScheduledPartition {
                 replaced: replaced.as_deref(),
                 former,
                 freeze: OwnershipHandoffFreezeState::of_unit(runtime, key),
+                parametrizer_changes,
             },
         );
         runtime.install_partition_service(&service);

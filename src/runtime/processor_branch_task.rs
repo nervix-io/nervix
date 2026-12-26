@@ -1912,12 +1912,17 @@ async fn run_processor_branch_task(
                 if has_buffer_deadlines =>
             {
                 if let Err(error) = result {
-                    runtime_handle.events().report_error(format!(
-                        "processor branch '{}' in domain '{}' could not wait for a buffer \
-                         deadline: {error:#}",
-                        processor.as_str(),
-                        domain.as_str(),
-                    ));
+                    if !error
+                        .downcast_ref::<DomainClockAccessError>()
+                        .is_some_and(DomainClockAccessError::is_stopped)
+                    {
+                        runtime_handle.events().report_error(format!(
+                            "processor branch '{}' in domain '{}' could not wait for a buffer \
+                             deadline: {error:#}",
+                            processor.as_str(),
+                            domain.as_str(),
+                        ));
+                    }
                     stop_mode = Some(ProcessorBranchStopMode::Detach);
                     break;
                 }
@@ -1926,12 +1931,17 @@ async fn run_processor_branch_task(
                 if awaited_branch_deadline.is_some() =>
             {
                 if let Err(error) = result {
-                    runtime_handle.events().report_error(format!(
-                        "processor branch '{}' in domain '{}' could not wait for a branch \
-                         deadline: {error:#}",
-                        processor.as_str(),
-                        domain.as_str(),
-                    ));
+                    if !error
+                        .downcast_ref::<DomainClockAccessError>()
+                        .is_some_and(DomainClockAccessError::is_stopped)
+                    {
+                        runtime_handle.events().report_error(format!(
+                            "processor branch '{}' in domain '{}' could not wait for a branch \
+                             deadline: {error:#}",
+                            processor.as_str(),
+                            domain.as_str(),
+                        ));
+                    }
                     stop_mode = Some(ProcessorBranchStopMode::Detach);
                     break;
                 }

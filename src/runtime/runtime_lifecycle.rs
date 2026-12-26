@@ -271,6 +271,7 @@ impl Runtime {
                 emitter_registrations: Notify::new(),
                 executions: DashMap::default(),
                 parametrizer_partitions: parametrizer_partition::InstalledPartitions::default(),
+                parametrizer_branch_changes: DashMap::default(),
                 previous_parametrizer_partitions:
                     parametrizer_partition::InstalledPartitions::default(),
                 branch_place_sequence: AtomicU64::new(1),

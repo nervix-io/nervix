@@ -15,6 +15,8 @@ impl ServiceOrigin<'_> {
     pub(super) fn on(runtime: &Runtime, subject: &BranchPartitionSubject) -> Self {
         Self {
             freeze: OwnershipHandoffFreezeState::of_unit(runtime, partition_key(subject)),
+            parametrizer_changes: runtime
+                .parametrizer_branch_changes(&subject.domain, &subject.parametrizer),
             ..Self::default()
         }
     }

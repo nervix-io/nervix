@@ -43,7 +43,7 @@ claims publish, wait and recover.
   `INSTANCES PER TRANSPORT PARTITION` names it, and `DESCRIBE PARAMETRIZER` counts transport
   partitions as `external partitions`.
 - A **shard** is an external system's unit that is not a transport partition, such as one of
-  several queues an operator splits a stream into, or one server of a sharded database. Nervix
+  several queues an operator splits records across, or one server of a sharded database. Nervix
   observes no shard and never follows one.
 - An **execution unit** is one independently placed execution of a graph node: its single unit,
   one of its partitions or one of its instances.

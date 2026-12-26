@@ -68,8 +68,8 @@ nervix-cli --domain quickstart subscribe heartbeat_watch order_heartbeats
 
 Nothing appears yet — a parametrized generator is silent until a branch exists. Produce one `acme`
 order and heartbeats start arriving every five seconds, repeating the latest `acme` order.
-Produce a `globex` order and a second, independent heartbeat stream joins in. Send a newer `acme`
-order and the `acme` heartbeat switches to it on the next tick.
+Produce a `globex` order and a second, independent branch starts emitting heartbeats. Send a newer
+`acme` order and the `acme` heartbeat switches to it on the next tick.
 
 One lifecycle caveat: `START` clears materialized state for the domain, so after a `STOP`/`START`
 the generators stay silent until new records materialize branches again
@@ -226,6 +226,6 @@ with values `2.0` for `acme` and `18.0` for `beta`. Once both reach `unique_samp
 with values `6.0` for `acme` and `10.0` for `beta`. The `acme` matrix is
 `[[-2.0, -1.0, 0.0], [0.0, 1.0, 2.0]]`. The `beta` matrix is
 `[[0.5, 1.0, 1.5], [-1.5, -1.0, -0.5]]`. The `scores` subscription receives the same matrices in
-`transformed`, each on its tenant's branch.
+`transformed`, each on its own branch.
 
-Next: join two streams in [Correlators](./quickstart-correlators.md).
+Next: join two relays in [Correlators](./quickstart-correlators.md).

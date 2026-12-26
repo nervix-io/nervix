@@ -359,6 +359,7 @@ pub enum Identifier {
     Gauge,
     Sum,
     Histogram,
+    Buckets,
     Unit,
     Description,
     Monotonic,

@@ -39,6 +39,8 @@ const RUN_DEADLINE: Duration = Duration::from_secs(80);
 /// The relay admissions each node counted for the domain, which a confirming round compares.
 const PROMPT_MOTION: u64 = 17;
 const LATE_MOTION: u64 = 23;
+/// The committed runtime revision at which the fixture stop began.
+const BEGAN_AT_REVISION: u64 = 9;
 /// The start version the stop ended the domain at, which its report question names.
 const START_VERSION: u64 = 3;
 /// How long the owner watches a held question for a reading or an answer the node must not give
@@ -253,6 +255,7 @@ impl Serving {
             let frame = match watch {
                 DrainWatch::StopDrain(request) => {
                     assert_eq!(request.domain, domain());
+                    assert_eq!(request.began_at_revision, BEGAN_AT_REVISION);
                     match request.step {
                         StopDrainStep::Release => {
                             self.standing = Some(request.coordination);
@@ -408,6 +411,7 @@ fn step(coordination: &CoordinationIdentity, step: StopDrainStep) -> DrainWatch 
     DrainWatch::StopDrain(StopDrainRequest {
         coordination: coordination.clone(),
         domain: domain(),
+        began_at_revision: BEGAN_AT_REVISION,
         step,
     })
 }

@@ -527,7 +527,8 @@ after release. Its deadline task may remove only that exact instance. An earlier
 therefore neither release nor erase a replacement lease occupying the same logical operation key.
 
 A domain's stop asks its nodes two kinds of question over the [drain exchange](#drain-exchange),
-from the leader that owns the stop. A stop drain question names the domain and one step of the
+from the leader that owns the stop. A stop drain question names the domain, the committed runtime
+revision at which the stop began (`began_at_revision`), and one step of the
 stop's drain, and the node's reading is its view of the stopping domain, entity by entity: work in
 motion (an ingestor still admitting or [finishing the read it was
 in](./data-plane-concurrency.md#when-an-ingestor-has-stopped-admitting), a generator still
@@ -720,7 +721,7 @@ inferencer-description, state table page, listener-capability, licensing stop-ga
 transition (a quota reduction or a removed capability), node-record and inherited partition-topology
 contract; metadata-only edits preserve the execution and state identities those reports observe.
 
-The fingerprint includes the Prometheus endpoint kind and the `PROMETHEUS EXPOSITION EMITTER` entity in archived configuration Models.
+The fingerprint includes the Prometheus endpoint kind and the `PROMETHEUS EXPOSITION EMITTER` entity (including `COUNTER`, `GAUGE`, and `HISTOGRAM` with explicit `BUCKETS`) in archived configuration Models.
 All nodes in a running cluster use one current wire contract. A fixed fingerprint covers the set of
 supported operations and their encoded shapes. It is one of the prerequisites every hello carries,
 so a node whose fingerprint differs is refused at join as a wire-contract mismatch, and a hello of
@@ -852,6 +853,7 @@ has its branch table confirmed, with the revision it holds, and the [drain
 exchange](#drain-exchange)'s questions of every kind, each step of an entity gate's drain with the
 hold it asks about, each step of a paused domain's with the revision that paused it, the processors
 whose state its change ends and what a node also reads while the domain's units rest, each step of a
+domain stop's with the revision at which the stop began, each step of a
 backup cut's, a drop's report and the delivery of the records an ingestor's hold waits for, with
 their readings and answers. It also covers the states a forced recovery reports it reset, among them
 those [no replica keeps](./control-plane.md#what-each-graph-node-keeps), with the `no_replica` cause,
@@ -1491,8 +1493,10 @@ withdraws it:
   entities changes in their domain, with what it discarded, as the DROP report described under
   [Remote Relay Delivery](#remote-relay-delivery) collects it. A node that keeps a dropped ingestor
   for a hostname that passes to another domain settles after the hostname passed.
-- **Stop drain.** One step of a domain's stop drain: the release step stands, the confirming
-  force-flush generation settles at once, and the settling step settles once that generation
+- **Stop drain.** One step of a domain's stop drain, carrying the stop's `began_at_revision`: the
+  release step stands, the confirming step puts timed processor units to rest (unless the domain
+  already ran on at or after `began_at_revision`), reads the view and starts the confirming
+  force-flush generation before settling at once, and the settling step settles once that generation
   completed on the node, or as soon as the node holds work in motion again. The settling step reads
   the domain only after the application [applied what had
   arrived](#waiting-until-received-envelopes-are-applied). [A Domain's
@@ -2765,6 +2769,21 @@ The ingestor then redelivers the record along the owner's current routes. The re
 an attached record acknowledged when no attached consumer took the batch, so an attached record
 cannot be committed at its ingestor without a consumer having completed it. A batch without record
 acknowledgements, such as a detached send, completes at admission as before.
+
+When an internal reconfiguration leaves an active, non-dropped consumer (processor, emitter or
+reingestor) assigned to no cluster node (`owner=-`), the relay's owner does not omit it and
+acknowledge the batch as done. Instead, `fanout_owner_batch` drops its relay hand-on permits and
+pauses via backpressure on the relay's unplaced-consumer watch while keeping the batch's
+acknowledgements alive. Releasing those permits lets schedule installation (such as `UNCORDON NODE`
+placing the consumer again, or `DROP` removing it) acquire the relay dispatch gate without
+deadlocking. Once every consumer of that relay unit is placed again, the owner re-acquires hand-on
+and delivers the original held batch once, without data loss for `MODE ACK` or `MODE NO ACK`
+sources; on a partitioned relay, only units whose consumer is unplaced pause while sibling placed
+units continue flowing. If teardown stops the relay owner (`owner_stop`) while a batch is paused
+for an unplaced consumer, the owner fails the batch's acknowledgements with
+`RelayRefusal::ConsumerUnplaced` so acknowledged sources keep their position and redeliver after
+restart. A consumer removed by `DROP` is withdrawn from the unplaced set, so its records still
+release as done.
 
 ## Parametrizer Partition Decisions
 
