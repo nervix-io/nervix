@@ -32,7 +32,7 @@
     "nervix_server::metrics::MetricSeries::branch_counters",
     "nervix_server::metrics::MetricSeries::branch_histograms",
     "nervix_server::metrics::MetricSeries::branch_references",
-    "nervix_server::metrics::{impl#30}::dataflow_statistics_by_branch::branches",
+    "nervix_server::metrics::{impl#31}::dataflow_statistics_by_branch::branches",
     "nervix_server::runtime::backup_state::{impl#8}::captured_state::needed",
     "nervix_server::runtime::backup_state::{impl#8}::captured_state::published",
     "nervix_server::runtime::backup_state::{impl#8}::lifecycle_keys::keys",
