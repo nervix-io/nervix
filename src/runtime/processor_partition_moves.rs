@@ -275,10 +275,7 @@ pub(super) enum ClaimedKey {
         origin: ClaimOrigin,
         incarnation: u64,
         last_activity: Timestamp,
-        checkpoints: Vec<(
-            RuntimeStatePlacement,
-            super::state_store::copies::ReceivedCopy,
-        )>,
+        checkpoint: Option<Box<super::state_store::copies::ReceivedCopy>>,
     },
 }
 
@@ -967,12 +964,12 @@ impl ProcessorPartitionMoves {
                         origin,
                         incarnation,
                         last_activity,
-                        checkpoints,
+                        checkpoint,
                     }),
                 offer,
             } => {
                 // The key's input stays parked until the task has installed the fetched
-                // checkpoints and built its branch.
+                // checkpoint and built its branch.
                 return ClaimProgressOutcome {
                     released,
                     install: Some(ClaimedBranchInstall {
@@ -980,7 +977,7 @@ impl ProcessorPartitionMoves {
                         incarnation,
                         last_activity,
                         settlement: InstallSettlement::Claimed { origin },
-                        checkpoints,
+                        checkpoint,
                         offer,
                     }),
                 };
@@ -1051,7 +1048,7 @@ impl ProcessorPartitionMoves {
                     incarnation: retained.incarnation,
                     last_activity: retained.last_activity,
                     settlement: InstallSettlement::Located { holder },
-                    checkpoints: Vec::new(),
+                    checkpoint: None,
                     offer,
                 }),
             };
@@ -1293,7 +1290,7 @@ impl ProcessorPartitionMoves {
             incarnation,
             last_activity,
             settlement,
-            checkpoints: _,
+            checkpoint: _,
             offer,
         } = install;
         let mut released = Vec::new();
@@ -1541,10 +1538,7 @@ pub(super) struct ClaimedBranchInstall {
     incarnation: u64,
     last_activity: Timestamp,
     settlement: InstallSettlement,
-    checkpoints: Vec<(
-        RuntimeStatePlacement,
-        super::state_store::copies::ReceivedCopy,
-    )>,
+    checkpoint: Option<Box<super::state_store::copies::ReceivedCopy>>,
     offer: Option<TakenOffer>,
 }
 
@@ -1589,11 +1583,11 @@ impl ClaimedBranchInstall {
         &mut self,
         context: &ProcessorRuntimeContext,
     ) -> error_stack::Result<(), super::RuntimePersistenceError> {
-        for (placement, received) in self.checkpoints.drain(..) {
+        if let Some(received) = self.checkpoint.take() {
             nervix_primitives::task::consume_budget().await;
             context
                 .runtime_handle
-                .install_claimed_checkpoint(&placement, received)
+                .install_claimed_checkpoint(*received)
                 .await?;
         }
         Ok(())
@@ -2088,7 +2082,7 @@ impl Runtime {
             .pause_processor_partition_install_if_armed(&subject.domain, &subject.entity)
             .await;
         let branch = Some(key.clone());
-        let mut checkpoints = Vec::with_capacity(released.checkpoints.len());
+        let mut fetched = None;
         for checkpoint in released.checkpoints {
             nervix_primitives::task::consume_budget().await;
             let holder_placement = RuntimeStatePlacement::from_remote(checkpoint.placement)
@@ -2153,7 +2147,7 @@ impl Runtime {
                     branch: BranchScope::from(&branch),
                 })?,
             };
-            checkpoints.push((target, received));
+            fetched = Some(Box::new(received));
         }
         if ended.is_cancelled() {
             return Err(Report::new(PartitionClaimError::Ended));
@@ -2165,7 +2159,7 @@ impl Runtime {
             },
             incarnation: released.incarnation,
             last_activity: released.last_activity,
-            checkpoints,
+            checkpoint: fetched,
         })
     }
 
@@ -2200,10 +2194,9 @@ impl Runtime {
     /// installed state.
     async fn install_claimed_checkpoint(
         &self,
-        placement: &RuntimeStatePlacement,
         received: super::state_store::copies::ReceivedCopy,
     ) -> error_stack::Result<(), super::RuntimePersistenceError> {
-        self.drop_retained_branch_state(placement);
+        self.drop_retained_branch_state(received.placement());
         received.install_replacing().await
     }
 

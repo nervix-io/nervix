@@ -218,13 +218,13 @@ impl ClaimFromAnotherNode {
         })
         .await?;
         let installed = match claimed {
-            Ok(ClaimedKey::Installed { checkpoints, .. }) => {
+            Ok(ClaimedKey::Installed { checkpoint, .. }) => {
                 if ended.is_cancelled() {
                     return None;
                 }
-                for (placement, received) in checkpoints {
+                if let Some(received) = checkpoint {
                     self.runtime
-                        .install_claimed_checkpoint(&placement, received)
+                        .install_claimed_checkpoint(*received)
                         .await
                         .change_context_lazy(|| PartitionClaimError::Install {
                             branch: BranchScope::from(&Some(self.key.clone())),

@@ -124,7 +124,7 @@ impl DrivenClaims<'_> {
                 },
                 incarnation: INCARNATION,
                 last_activity: Timestamp::from_unix_nanos(1_000),
-                checkpoints: Vec::new(),
+                checkpoint: None,
             }),
             offer,
         }

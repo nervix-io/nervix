@@ -356,7 +356,7 @@ fn claims_racing_the_saves_of_their_lifecycle() {
                                 },
                                 incarnation,
                                 last_activity: Timestamp::from_unix_nanos(1_000),
-                                checkpoints: Vec::new(),
+                                checkpoint: None,
                             }),
                             offer: None,
                         },
@@ -529,7 +529,7 @@ fn an_offered_key_racing_its_record_and_the_save_of_its_lifecycle() {
                             },
                             incarnation: 1,
                             last_activity: Timestamp::from_unix_nanos(1_000),
-                            checkpoints: Vec::new(),
+                            checkpoint: None,
                         }),
                         offer,
                     })
