@@ -62,151 +62,6 @@ pub(in crate::runtime) enum RouteStop {
     Now,
 }
 
-/// Identifies one parametrized route across an in-place unit swap on this node.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(in crate::runtime) struct CarriedRouteKey {
-    pub(in crate::runtime) domain: DomainName,
-    pub(in crate::runtime) owner: NodeUnitRef,
-    pub(in crate::runtime) root_relay: RelayName,
-}
-
-/// One route item carried from an outgoing ingestor or reingestor route to its local replacement.
-pub(in crate::runtime) enum CarriedRouteItem {
-    Prepared(RelayRecordBatch),
-    Raw(EntrypointInput),
-}
-
-impl CarriedRouteItem {
-    fn acks(&self) -> &[AckSet] {
-        match self {
-            Self::Prepared(batch) => &batch.acks,
-            Self::Raw(input) => &input.acks,
-        }
-    }
-
-    pub(super) fn is_abandoned(&self) -> bool {
-        let acks = self.acks();
-        !acks.is_empty() && acks.iter().all(AckSet::is_abandoned)
-    }
-
-    pub(super) fn refuse(&self, reason: &str) {
-        for ack in self.acks() {
-            ack.no_ack(reason);
-        }
-    }
-}
-
-impl Runtime {
-    /// Appends non-abandoned carried route items for `key` so the local replacement route processes
-    /// them first in FIFO order.
-    pub(in crate::runtime) fn store_carried_route_items(
-        &self,
-        key: CarriedRouteKey,
-        items: std::collections::VecDeque<CarriedRouteItem>,
-    ) {
-        let kept = items
-            .into_iter()
-            .filter(|item| !item.is_abandoned())
-            .collect::<std::collections::VecDeque<_>>();
-        if kept.is_empty() {
-            return;
-        }
-        self.inner
-            .carried_route_items
-            .entry(key)
-            .or_default()
-            .extend(kept);
-    }
-
-    /// Prepends non-abandoned carried route items ahead of any already queued for `key` (for
-    /// batches that had already been handed to branch execution before an in-place swap).
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "carries waiting ingestor or reingestor batches once across a local in-place \
-                      swap"
-        )
-    )]
-    pub(in crate::runtime) fn prepend_carried_route_items(
-        &self,
-        key: CarriedRouteKey,
-        items: std::collections::VecDeque<CarriedRouteItem>,
-    ) {
-        let kept = items
-            .into_iter()
-            .filter(|item| !item.is_abandoned())
-            .collect::<Vec<_>>();
-        if kept.is_empty() {
-            return;
-        }
-        let mut entry = self.inner.carried_route_items.entry(key).or_default();
-        for item in kept.into_iter().rev() {
-            entry.push_front(item);
-        }
-    }
-
-    /// Takes any items carried from the outgoing copy of `key`.
-    pub(in crate::runtime) fn take_carried_route_items(
-        &self,
-        key: &CarriedRouteKey,
-    ) -> std::collections::VecDeque<CarriedRouteItem> {
-        match self.inner.carried_route_items.remove(key) {
-            Some((_, items)) => items,
-            None => std::collections::VecDeque::new(),
-        }
-    }
-
-    /// Refuses and removes any carried route items belonging to `domain`.
-    pub(in crate::runtime) fn clear_carried_route_items_for_domain(
-        &self,
-        domain: &DomainName,
-        reason: &str,
-    ) {
-        let keys = self
-            .inner
-            .carried_route_items
-            .iter()
-            .filter(|entry| &entry.key().domain == domain)
-            .map(|entry| entry.key().clone())
-            .collect::<Vec<_>>();
-        for key in keys {
-            if let Some((_, items)) = self.inner.carried_route_items.remove(&key) {
-                for item in items {
-                    if !item.is_abandoned() {
-                        item.refuse(reason);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Refuses and removes any carried route items belonging to `entity` in `domain`.
-    pub(in crate::runtime) fn clear_carried_route_items_for_entity(
-        &self,
-        domain: &DomainName,
-        entity: &NodeRef,
-        reason: &str,
-    ) {
-        let keys = self
-            .inner
-            .carried_route_items
-            .iter()
-            .filter(|entry| &entry.key().domain == domain && &entry.key().owner.node == entity)
-            .map(|entry| entry.key().clone())
-            .collect::<Vec<_>>();
-        for key in keys {
-            if let Some((_, items)) = self.inner.carried_route_items.remove(&key) {
-                for item in items {
-                    if !item.is_abandoned() {
-                        item.refuse(reason);
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// What a task of a parametrized route was told about the route's end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RouteEnding {
@@ -1544,9 +1399,12 @@ impl BranchRuntime {
     }
 }
 
+mod carried_route;
 mod entrypoint;
 mod owner_question;
 mod table_following;
+
+pub(in crate::runtime) use carried_route::{CarriedRouteItem, CarriedRouteKey};
 use entrypoint::{refuse_batch_for_stop, refuse_unnamed_batch};
 use owner_question::{OwnerQuestion, ReportedActivity, RouteBranch};
 use table_following::{EntrypointBranchMetricGuard, wait_for_entrypoint_branch_table_change};
@@ -1588,6 +1446,46 @@ impl BranchExecutionRuntime {
         }
         .place()
         .await
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "carries waiting batches once as the branch lane stops for a local in-place \
+                      swap"
+        )
+    )]
+    fn carry_prepared_inputs(
+        runtime_handle: &Runtime,
+        domain: &DomainName,
+        template: &BranchTemplate,
+        lanes: &mut BranchDispatchLanes,
+        remaining: impl Iterator<Item = AdmittedBranchDispatch>,
+    ) {
+        let mut carried = std::collections::VecDeque::new();
+        for item in remaining {
+            lanes.release(item.admission);
+            carried.push_back(CarriedRouteItem::Prepared(item.batch));
+        }
+        runtime_handle.prepend_carried_route_items(
+            CarriedRouteKey {
+                domain: domain.clone(),
+                owner: template.owner.clone(),
+                root_relay: template.root_relay.clone(),
+            },
+            carried,
+        );
+    }
+
+    fn refuse_enforced_inputs(
+        lanes: &mut BranchDispatchLanes,
+        remaining: impl Iterator<Item = AdmittedBranchDispatch>,
+    ) {
+        for refused in remaining {
+            refuse_batch_for_stop(&refused.batch);
+            lanes.release(refused.admission);
+        }
     }
 
     #[cfg_attr(
@@ -1655,31 +1553,25 @@ impl BranchExecutionRuntime {
                             continue;
                         }
                         RouteBranch::Carry => {
-                            let mut carried = std::collections::VecDeque::new();
-                            for item in std::iter::once(message).chain(inputs) {
-                                lanes.release(item.admission);
-                                carried.push_back(CarriedRouteItem::Prepared(item.batch));
-                            }
                             nervix_primitives::expect_lint!(
                                 nervix::lifecycle_call,
                                 "RouteBranch::Carry runs once as the branch lane stops for a \
                                  local in-place swap",
-                                runtime_handle.prepend_carried_route_items(
-                                    CarriedRouteKey {
-                                        domain: domain.clone(),
-                                        owner: template.owner.clone(),
-                                        root_relay: template.root_relay.clone(),
-                                    },
-                                    carried,
+                                Self::carry_prepared_inputs(
+                                    runtime_handle,
+                                    domain,
+                                    template,
+                                    lanes,
+                                    std::iter::once(message).chain(inputs),
                                 )
                             );
                             return;
                         }
                         RouteBranch::Enforced => {
-                            for refused in std::iter::once(message).chain(inputs) {
-                                refuse_batch_for_stop(&refused.batch);
-                                lanes.release(refused.admission);
-                            }
+                            Self::refuse_enforced_inputs(
+                                lanes,
+                                std::iter::once(message).chain(inputs),
+                            );
                             return;
                         }
                     }
