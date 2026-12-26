@@ -166,16 +166,12 @@ impl Runtime {
         self.spawn_branch_state_replica_poll_task(shutdown_tx, domain, node, unit)
     }
 
-    /// Drop the published state of a deduplicator, inferencer, window or reorderer branch that has
-    /// left its unit: its entry on this node, its replication route and its registration in the
-    /// checkpoint catalog. The branch's task wrote an empty last checkpoint before it ended. That
-    /// checkpoint stays, so a later appearance of the same key publishes after it, but a branch that
-    /// left no longer occupies the owner's in-memory state map. An inferencer or reorderer branch has
-    /// no entry, and its task retired its route.
-    ///
-    /// Guest state outlives its branch on this node, because a key that returns here continues it. Its
-    /// entry, route and registration stay for that return, while the save itself leaves memory once
-    /// this node's disk holds it.
+    /// Drop the published state of a branch that has left its unit: its entry on this node, its
+    /// replication route and its registration in the checkpoint catalog. A deduplicator, inferencer,
+    /// window or reorderer branch's task wrote an empty last checkpoint before it ended; that
+    /// checkpoint stays, so a later appearance of the same key publishes after it, while the
+    /// departed branch no longer occupies the owner's in-memory state map. A WASM branch ends its
+    /// guest state with the branch, so any remaining in-memory save is ended and withdrawn here.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -198,10 +194,13 @@ impl Runtime {
             }
             ModelKind::Inferencer | ModelKind::Reorderer => {}
             ModelKind::WasmProcessor => {
-                if let Some(state) = self.inner.replicated_wasm_processor_states.get(placement) {
-                    state.leave_memory();
+                if let Some((_, state)) = self
+                    .inner
+                    .replicated_wasm_processor_states
+                    .remove(placement)
+                {
+                    state.end_lifetime();
                 }
-                return;
             }
             _ => return,
         }
@@ -250,6 +249,19 @@ impl Runtime {
             _ => None,
         };
         self.release_departed_branch_state(placement);
+        if placement.kind == ModelKind::WasmProcessor {
+            if let Some(store) = self.inner.state_store.as_ref()
+                && let Err(error) = store.remove_wasm_guest_state(placement)
+            {
+                tracing::warn!(
+                    domain = placement.domain.as_str(),
+                    processor = placement.identifier.as_str(),
+                    error = %format_args!("{error:#}"),
+                    "failed to remove a released WASM branch's guest state"
+                );
+            }
+            return;
+        }
         let Some(state) = kept else {
             return;
         };

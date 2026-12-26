@@ -379,6 +379,8 @@ async fn nobody_waits_for_the_word_of_an_owner_the_node_no_longer_follows() {
         2,
         Default::default(),
         Some(&node.partition.service),
+        node.runtime
+            .parametrizer_branch_changes(&subject.domain, &subject.parametrizer),
     );
     node.runtime
         .install_partition_service(&next, Some(&node.partition.service));

@@ -1351,3 +1351,98 @@ fn shuttle_an_owner_delivery_counts_from_its_admission_and_enters_under_a_drain_
         1_000,
     );
 }
+
+#[test]
+fn shuttle_unplaced_and_replaced_consumer_races_owner_fanout() {
+    check_dfs(
+        || {
+            shuttle::future::block_on(async {
+                let services = test_relay_boundary_services();
+                let mut old_consumer = services.add_local_runtime_consumer(AckMode::Attached);
+                let (root, completion) = AckSet::root();
+                let mut batch = quiesce_test_batch();
+                batch.acks = vec![root];
+                let (_owner_runs, orders) = watch::channel(RelayOwnerOrder::Serve);
+
+                let handing_on = services.clone();
+                let owner = nervix_primitives::task::spawn(async move {
+                    handing_on
+                        .fanout_owner_batch(
+                            &domain("default"),
+                            &named("events"),
+                            Unit::SINGLE,
+                            &batch,
+                            &ConfiguredFaultInjection::default(),
+                            &orders,
+                        )
+                        .await
+                        .assured("the batch reaches either the old consumer or the restored one");
+                });
+
+                let swapping = services.clone();
+                let swap = nervix_primitives::task::spawn(async move {
+                    // First schedule update retires the local consumer and leaves it unplaced.
+                    let mut unplace_lease = RelayDispatchGateLease::engage(
+                        swapping.fanout.dispatch_gate(),
+                        Instant::now() + Duration::from_secs(86_400),
+                        "consumer becomes unplaced",
+                    );
+                    assert!(unplace_lease.wait_quiescent().await);
+                    let old_received = match old_consumer.try_recv() {
+                        RelayTryRecv::Batch(batch) => Some(batch),
+                        RelayTryRecv::Empty | RelayTryRecv::Closed => None,
+                    };
+                    drop(old_consumer);
+                    swapping.remove_local_runtime_consumer(AckMode::Attached);
+                    let mut unplaced = UnplacedRuntimeConsumers::default();
+                    unplaced.record(None);
+                    swapping.replace_unplaced_runtime_consumers(unplaced);
+                    drop(unplace_lease);
+
+                    // Second schedule update places the consumer onto a node again.
+                    let mut place_lease = RelayDispatchGateLease::engage(
+                        swapping.fanout.dispatch_gate(),
+                        Instant::now() + Duration::from_secs(86_400),
+                        "consumer placed onto a node",
+                    );
+                    assert!(place_lease.wait_quiescent().await);
+                    let new_consumer = swapping.add_local_runtime_consumer(AckMode::Attached);
+                    swapping
+                        .replace_unplaced_runtime_consumers(UnplacedRuntimeConsumers::default());
+                    drop(place_lease);
+                    (old_received, new_consumer)
+                });
+
+                let (old_received, mut new_consumer) = swap
+                    .await
+                    .assured("schedule updates complete without deadlock");
+                owner.await.assured("owner fan-out completes");
+
+                let new_received = match new_consumer.try_recv() {
+                    RelayTryRecv::Batch(batch) => Some(batch),
+                    RelayTryRecv::Empty | RelayTryRecv::Closed => None,
+                };
+                let delivered_count =
+                    usize::from(old_received.is_some()) + usize::from(new_received.is_some());
+                assert_eq!(
+                    delivered_count, 1,
+                    "the batch must be delivered to exactly one consumer and never dropped or \
+                     falsely acknowledged while unplaced"
+                );
+                let mut completion = std::pin::pin!(completion.wait());
+                assert!(
+                    futures_util::poll!(&mut completion).is_pending(),
+                    "the batch must not be acknowledged before a consumer completes it"
+                );
+                if let Some(delivered) = old_received {
+                    delivered.ack_success();
+                }
+                if let Some(delivered) = new_received {
+                    delivered.ack_success();
+                }
+                assert_eq!(completion.await, AckOutcome::Ack);
+            });
+        },
+        Some(256),
+    );
+}

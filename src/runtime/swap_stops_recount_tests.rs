@@ -144,6 +144,7 @@ impl RestoringNode {
             key: Some(branch),
             last_ingestion,
             incarnation: LIFETIME,
+            wasm: nervix_models::BranchWasmStates::none(),
         };
         let list = PersistedRuntimeStateEntry {
             lineage: CheckpointLineage::new(0),

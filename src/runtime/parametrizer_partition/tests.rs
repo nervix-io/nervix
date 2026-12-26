@@ -45,6 +45,7 @@ fn promoted_owner_replaces_a_followers_newer_but_obsolete_table() {
         1,
         Default::default(),
         None,
+        Arc::default(),
     );
     assert!(
         follower.view.load().owner.is_none(),

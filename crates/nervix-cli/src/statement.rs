@@ -1088,7 +1088,15 @@ mod tests {
                 "DELETE DEDUPLICATOR seen_txns STATE keys;",
                 StateChangeOperation::Delete,
             ),
+            (
+                "DELETE INFERENCER running STATE state WHERE branch.tenant = 'acme';",
+                StateChangeOperation::Delete,
+            ),
             (update, StateChangeOperation::Update),
+            (
+                "UPDATE INFERENCER running STATE state SET total = [0.0, 0.0];",
+                StateChangeOperation::Update,
+            ),
         ] {
             for transaction in [None, Some(&ended)] {
                 assert_eq!(

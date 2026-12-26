@@ -258,6 +258,7 @@ async fn a_replaced_service_hands_its_parts_to_the_next() {
         2,
         replaced.freeze.clone(),
         Some(&*replaced),
+        replaced.parametrizer_changes.clone(),
     );
     unit.follower
         .view()

@@ -201,6 +201,7 @@ impl BranchTableBenchmark {
             1,
             Arc::default(),
             None,
+            Arc::default(),
         );
         let service = ParametrizerPartitionService::new(
             owner.subject.clone(),
@@ -211,6 +212,7 @@ impl BranchTableBenchmark {
             1,
             Arc::default(),
             None,
+            Arc::default(),
         );
         let mut benchmark = Self {
             keys,

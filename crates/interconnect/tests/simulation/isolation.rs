@@ -16,7 +16,7 @@ use std::{
 
 use error_stack::Report;
 use futures_util::{StreamExt as _, future::join_all, stream};
-use nervix_execution::{CpuPermitCounts, ExecutionConfig, ExecutorSnapshot};
+use nervix_execution::{CpuPermitCounts, ExecutionConfig, ExecutorSnapshot, MemoryBudgets};
 use nervix_interconnect::{
     ConnectionDirection, IncomingByteStream, InterconnectStreamRequest, ReceivedEnvelope,
     RelayAdmissionDecision, RelayAdmissionStatus, StreamHandlerError, StreamingResponse,
@@ -28,6 +28,7 @@ use nervix_primitives::{
     task::JoinHandle,
 };
 use strum::EnumCount as _;
+use ubyte::ByteUnit;
 
 use super::*;
 
@@ -35,15 +36,21 @@ const HUB: &str = "hub";
 const STALLED: &str = "stalled";
 const HEALTHY: &str = "healthy";
 
-/// Shared management streams one connection leases, from the documented management partition.
-const MANAGEMENT_SHARED_STREAMS: usize = 34;
+/// Unanswered shared management operations the stalled peer holds concurrently on one joint
+/// stream — more than the entire management connection's stream ceiling.
+const HELD_MANAGEMENT_OPERATIONS: usize = 34;
+/// The single joint stream carrying all held shared management operations to the stalled peer.
+const SHARED_MANAGEMENT_STREAMS: usize = 1;
 /// The acknowledgement stream the hub keeps open to the healthy peer once it has answered that
 /// peer's relay delivery, in a management slot of its own subquota, for as long as the peer lives.
 const ACKNOWLEDGEMENT_STREAMS_TO_THE_HEALTHY_PEER: usize = 1;
 /// The management streams the hub leases once it has answered the healthy peer's relay delivery:
-/// the stalled peer's shared streams and the acknowledgement stream to the healthy peer.
+/// the stalled peer's shared stream and the acknowledgement stream to the healthy peer.
 const MANAGEMENT_STREAMS_AFTER_HEALTHY_EXCHANGE: usize =
-    MANAGEMENT_SHARED_STREAMS + ACKNOWLEDGEMENT_STREAMS_TO_THE_HEALTHY_PEER;
+    SHARED_MANAGEMENT_STREAMS + ACKNOWLEDGEMENT_STREAMS_TO_THE_HEALTHY_PEER;
+/// How many bulk receive windows the stalled peer's budget backs, bounding its concurrent
+/// `Bulk::Transfer` streams to two so a third resource stream must wait.
+const STALLED_BULK_TRANSFER_STREAMS: usize = 2;
 /// Shared bulk requests one burst sends to a peer whose bulk connection has one shared stream.
 const BURST_REQUESTS: usize = 11;
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
@@ -156,17 +163,35 @@ impl InterconnectRequest for AppendProbe {
     const SUBQUOTA: RequestSubquota = RequestSubquota::Append;
 }
 
+/// A management operation on the reserved consensus lane.
+#[derive(Debug, Archive, Serialize, Deserialize)]
+struct ConsensusProbe;
+
+#[derive(Debug, Archive, Serialize, Deserialize, PartialEq, Eq)]
+struct ConsensusProbeResponse;
+
+impl InterconnectRequest for ConsensusProbe {
+    type Response = ConsensusProbeResponse;
+
+    const NAME: &'static str = "simulation_consensus_probe";
+    const CLASS: PoolClass = PoolClass::Management;
+    const SUBQUOTA: RequestSubquota = RequestSubquota::Consensus;
+}
+
 /// A flow-controlled resource stream the hub produces in charged chunks.
 #[derive(Debug, Archive, Serialize, Deserialize)]
 struct ResourceStream;
 
 impl InterconnectStreamRequest for ResourceStream {
     const NAME: &'static str = "simulation_resource_stream";
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Resource;
 }
 
 /// Permit counts fixed independently of the machine, so every replay admits the same jobs.
-fn executor() -> Executor {
+fn executor(bulk_window: Option<ByteUnit>) -> Executor {
+    let mut budgets = MemoryBudgets::default();
+    if let Some(bulk_window) = bulk_window {
+        budgets.bulk_window = bulk_window;
+    }
     Executor::new(ExecutionConfig {
         permits: CpuPermitCounts {
             data_path: NonZeroUsize::MIN,
@@ -174,9 +199,10 @@ fn executor() -> Executor {
             control: NonZeroUsize::MIN,
         },
         connector_blocking_permits: Some(NonZeroUsize::MIN),
+        budgets,
         ..ExecutionConfig::default()
     })
-    .assured("the fixture keeps the default budgets and operation limits")
+    .assured("the fixture keeps valid budgets and operation limits")
 }
 
 async fn bind_host(
@@ -230,10 +256,9 @@ struct HostBounds {
 }
 
 impl HostBounds {
-    /// No pool, stream partition or memory budget exceeds its configured bound, no node serves more
-    /// requests than its inbound connections carry streams, and no CPU semaphore runs more jobs
-    /// than it has permits.
-    fn check(self, host: &str, observation: &Observation) {
+    /// No pool, stream partition or memory budget exceeds its configured bound, and no CPU
+    /// semaphore runs more jobs than it has permits.
+    fn check(self, host: &str, transport: &Transport, observation: &Observation) {
         for class in PoolClass::ALL {
             let connection_limit = self
                 .peers
@@ -250,31 +275,13 @@ impl HostBounds {
             }
             let slot_limit = observation
                 .connections(ConnectionDirection::Outbound, class)
-                .checked_mul(class.stream_slots_per_connection())
+                .checked_mul(transport.stream_slots_per_connection(class))
                 .assured("fixture connection counts are small");
             assert!(
                 observation.leased(class) <= slot_limit,
                 "{host} leased more {class:?} streams than its connections carry: {observation:?}"
             );
         }
-        // A sender's requests wait for its peer's streams, however many there are, so only what a
-        // node serves has a bound: every served request arrived on a stream of an inbound
-        // connection.
-        let inbound_streams = PoolClass::ALL
-            .into_iter()
-            .map(|class| {
-                observation
-                    .connections(ConnectionDirection::Inbound, class)
-                    .checked_mul(class.stream_slots_per_connection())
-                    .assured("fixture connection counts are small")
-            })
-            .sum::<usize>();
-        let served = observation.pending(ConnectionDirection::Inbound, RequestSubquota::Shared);
-        assert!(
-            served <= inbound_streams,
-            "{host} serves {served} shared requests on {inbound_streams} inbound streams: \
-             {observation:?}"
-        );
         let executor = &observation.executor;
         for (_, permits) in executor.semaphores() {
             assert!(
@@ -533,7 +540,7 @@ impl PeerHost {
 
     fn observe(&self) -> Observation {
         let observation = Observation::read(&self.transport, &self.executor);
-        Self::BOUNDS.check(self.name, &observation);
+        Self::BOUNDS.check(self.name, &self.transport, &observation);
         observation
     }
 
@@ -656,7 +663,7 @@ impl PeerHost {
             "every unread stream backs exactly its one window"
         );
         assert_eq!(
-            observation.pending(ConnectionDirection::Outbound, RequestSubquota::Resource),
+            observation.pending(ConnectionDirection::Outbound, RequestSubquota::Transfer),
             self.streams.len()
         );
         self.trace.record(
@@ -700,7 +707,7 @@ impl PeerHost {
         let observation = self.observe();
         assert_eq!(observation.leased(PoolClass::Bulk), self.streams.len());
         assert_eq!(
-            observation.pending(ConnectionDirection::Outbound, RequestSubquota::Resource),
+            observation.pending(ConnectionDirection::Outbound, RequestSubquota::Transfer),
             self.streams.len()
         );
         self.trace.record(
@@ -732,7 +739,7 @@ impl PeerHost {
         let observation = self.observe();
         assert_eq!(observation.leased(PoolClass::Bulk), 0);
         assert_eq!(
-            observation.pending(ConnectionDirection::Outbound, RequestSubquota::Resource),
+            observation.pending(ConnectionDirection::Outbound, RequestSubquota::Transfer),
             0
         );
         assert_eq!(observation.executor.bulk_memory.reserved_bytes, 0);
@@ -922,7 +929,7 @@ impl HubHost {
 
     fn observe(&self) -> Observation {
         let observation = Observation::read(&self.transport, &self.executor);
-        Self::BOUNDS.check(HUB, &observation);
+        Self::BOUNDS.check(HUB, &self.transport, &observation);
         observation
     }
 
@@ -1030,10 +1037,12 @@ impl HubHost {
         self.trace.record(HUB, "pools ready to both peers");
     }
 
-    /// A slow peer holds every shared management stream the hub's connection to it has. The
-    /// reserved streams on that same connection and every pool to the other peer stay usable.
+    /// A slow peer holds many shared management operations concurrently on one joint stream.
+    /// Every independent management lane on that same connection and every pool to the other peer
+    /// stay usable, and a caller whose deadline passes withdraws its own operation without
+    /// disturbing the rest.
     async fn saturate_stalled_management(&mut self) {
-        for sequence in 1..=MANAGEMENT_SHARED_STREAMS {
+        for sequence in 1..=HELD_MANAGEMENT_OPERATIONS {
             nervix_primitives::task::consume_budget().await;
             let transport = self.transport.clone();
             let peer = self.stalled.node.clone();
@@ -1045,16 +1054,17 @@ impl HubHost {
         let saturated = self.observe();
         assert_eq!(
             saturated.leased(PoolClass::Management),
-            MANAGEMENT_SHARED_STREAMS
+            SHARED_MANAGEMENT_STREAMS
         );
         assert_eq!(
             saturated.pending(ConnectionDirection::Outbound, RequestSubquota::Shared),
-            MANAGEMENT_SHARED_STREAMS
+            HELD_MANAGEMENT_OPERATIONS
         );
         self.trace.record(
             HUB,
             format!(
-                "{MANAGEMENT_SHARED_STREAMS} shared management streams held by the stalled peer"
+                "{HELD_MANAGEMENT_OPERATIONS} shared management operations held on \
+                 {SHARED_MANAGEMENT_STREAMS} stream by the stalled peer"
             ),
         );
 
@@ -1085,43 +1095,50 @@ impl HubHost {
         );
         let waited = Self::since(started);
         assert!(waited >= SLOT_WAIT, "{waited:?}");
-        assert_eq!(
-            *self.handlers.started.borrow(),
-            MANAGEMENT_SHARED_STREAMS,
-            "an operation waiting for a stream slot never reaches the peer"
-        );
+        wait_for_count(&mut self.handlers.dropped, 1).await;
         let after_wait = self.observe();
         assert_eq!(
             after_wait.leased(PoolClass::Management),
-            MANAGEMENT_SHARED_STREAMS
+            SHARED_MANAGEMENT_STREAMS
         );
         assert_eq!(
             after_wait.pending(ConnectionDirection::Outbound, RequestSubquota::Shared),
-            MANAGEMENT_SHARED_STREAMS
+            HELD_MANAGEMENT_OPERATIONS
         );
         self.trace.record(
             HUB,
-            format!("one more shared operation waited {waited:?} for a stream and expired"),
+            format!(
+                "one more shared operation expired after {waited:?} and withdrew cleanly at the \
+                 stalled peer"
+            ),
         );
 
         assert_liveness(&self.transport, &self.stalled.node).await;
         assert_eq!(
             self.transport
+                .request(&self.stalled.node, ConsensusProbe)
+                .await
+                .assured("the consensus lane remains isolated"),
+            ConsensusProbeResponse
+        );
+        assert_eq!(
+            self.transport
                 .request(&self.stalled.node, CancellationProbe)
                 .await
-                .assured("reserved cancellation streams remain free"),
+                .assured("the cancellation lane remains isolated"),
             CancellationProbeResponse
         );
         assert_eq!(
             self.transport
                 .request(&self.stalled.node, DiscoveryProbe)
                 .await
-                .assured("reserved discovery streams remain free"),
+                .assured("the discovery lane remains isolated"),
             DiscoveryProbeResponse
         );
         self.trace.record(
             HUB,
-            "liveness, cancellation and discovery reached the stalled peer on reserved streams",
+            "liveness, consensus, cancellation and discovery reached the stalled peer on \
+             independent lanes",
         );
 
         let probe = self
@@ -1131,88 +1148,67 @@ impl HubHost {
             .assured("the healthy peer's management pool is separate");
         assert_eq!(probe.peer, *self.transport.node_id());
         self.exchange_with_healthy().await;
-        let isolated = self.observe();
-        assert_eq!(
-            isolated.leased(PoolClass::Management),
-            MANAGEMENT_STREAMS_AFTER_HEALTHY_EXCHANGE
-        );
+        self.wait_until(
+            "isolated management lanes to close after their probes returned",
+            |observation| {
+                observation.leased(PoolClass::Management)
+                    == MANAGEMENT_STREAMS_AFTER_HEALTHY_EXCHANGE
+            },
+        )
+        .await;
         self.trace
             .record(HUB, "the healthy peer's pools served the hub and the peer");
     }
 
-    /// A burst of shared bulk requests to one peer encodes one request at a time: each leases the
-    /// peer's one shared bulk stream before it encodes, so the rest wait for that stream holding
-    /// no copy and no charge, while a liveness request in the same pass goes ahead. The requests
-    /// and their answers are small, so each is encoded and decoded in the poll that handles it and
-    /// none takes a data-path permit; every request of the burst is answered once the class drains.
+    /// A burst of shared bulk requests to one peer shares one joint bulk stream while a liveness
+    /// request in the same pass runs on its own management lane. The requests and their answers
+    /// are small, so each is encoded and decoded in the poll that handles it and none takes a
+    /// data-path permit; every request of the burst is answered and the bulk class drains.
     async fn burst_bulk_requests(&mut self) {
         let before = self.observe();
         let in_flight_before =
             before.pending(ConnectionDirection::Outbound, RequestSubquota::Shared);
-        let mut single = Box::pin(self.transport.request(&self.healthy.node, BulkProbe));
-        let one = self
-            .poll_until(
-                "the first bulk request encoding",
-                single.as_mut(),
-                |observation| {
-                    observation.executor.bulk_memory.reserved_bytes
-                        > before.executor.bulk_memory.reserved_bytes
-                },
-            )
-            .await;
-        let charge = one
-            .executor
-            .bulk_memory
-            .reserved_bytes
-            .checked_sub(before.executor.bulk_memory.reserved_bytes)
-            .assured("an admitted encode adds its charge");
-        single
+        self.transport
+            .request(&self.healthy.node, BulkProbe)
             .await
             .assured("an uncontended bulk request completes");
+        self.wait_until("the warm-up bulk stream to close", |observation| {
+            observation.leased(PoolClass::Bulk) == 0
+                && observation.executor.bulk_memory.reserved_bytes
+                    == before.executor.bulk_memory.reserved_bytes
+        })
+        .await;
 
         let requests =
             (0..BURST_REQUESTS).map(|_| self.transport.request(&self.healthy.node, BulkProbe));
         let mut burst = Box::pin(join_all(requests));
         let mut control = Box::pin(self.transport.request(&self.healthy.node, LivenessRequest));
-        let leased = self
+        let in_flight = self
             .poll_until(
-                "one request of the burst encoding",
+                "the burst of shared bulk requests in flight on one stream",
                 burst.as_mut(),
                 |observation| {
-                    observation.executor.bulk_memory.reserved_bytes
-                        > before.executor.bulk_memory.reserved_bytes
+                    observation.pending(ConnectionDirection::Outbound, RequestSubquota::Shared)
+                        == in_flight_before
+                            .checked_add(BURST_REQUESTS)
+                            .assured("the burst is small")
                 },
             )
             .await;
         assert!(poll_once(control.as_mut()).await.is_pending());
-        let saturated = self.observe();
-        assert_eq!(
-            saturated.executor.bulk_memory.reserved_bytes,
-            before
-                .executor
-                .bulk_memory
-                .reserved_bytes
-                .checked_add(charge)
-                .assured("one charge is small"),
-            "only the request holding the stream holds an encoded copy: {leased:?} {saturated:?}"
+        assert!(
+            in_flight.leased(PoolClass::Bulk) <= 1,
+            "every shared bulk request shares at most one joint stream: {in_flight:?}"
         );
         assert_eq!(
-            saturated.pending(ConnectionDirection::Outbound, RequestSubquota::Shared),
-            in_flight_before
-                .checked_add(BURST_REQUESTS)
-                .assured("the burst is small"),
-            "every request of the burst is in flight while it waits: {saturated:?}"
-        );
-        assert_eq!(
-            saturated.executor.data_path.admitted, before.executor.data_path.admitted,
+            in_flight.executor.data_path.admitted, before.executor.data_path.admitted,
             "neither the burst nor the liveness request waits for a data-path permit: \
-             {saturated:?}"
+             {in_flight:?}"
         );
         self.trace.record(
             HUB,
             format!(
-                "one bulk request encoding, {} waiting for the stream; liveness request sent",
-                BURST_REQUESTS - 1
+                "{BURST_REQUESTS} bulk requests in flight on one stream; liveness request sent"
             ),
         );
 
@@ -1231,7 +1227,8 @@ impl HubHost {
         );
         let bulk_before = before.executor.bulk_memory.reserved_bytes;
         self.wait_until("the bulk class drained", |observation| {
-            observation.executor.bulk_memory.reserved_bytes == bulk_before
+            observation.leased(PoolClass::Bulk) == 0
+                && observation.executor.bulk_memory.reserved_bytes == bulk_before
         })
         .await;
         self.trace.record(
@@ -1281,7 +1278,7 @@ impl HubHost {
                 |observation| {
                     observation.bulk_sent() == sent_after(1)
                         && observation
-                            .pending(ConnectionDirection::Inbound, RequestSubquota::Resource)
+                            .pending(ConnectionDirection::Inbound, RequestSubquota::Transfer)
                             == 1
                 }
             )
@@ -1326,7 +1323,7 @@ impl HubHost {
                 |observation| {
                     observation.bulk_sent() == sent_after(2)
                         && observation
-                            .pending(ConnectionDirection::Inbound, RequestSubquota::Resource)
+                            .pending(ConnectionDirection::Inbound, RequestSubquota::Transfer)
                             == 2
                 }
             )
@@ -1360,7 +1357,7 @@ impl HubHost {
             "the stalled streams sent nothing beyond their windows: {during:?}"
         );
         assert_eq!(
-            during.pending(ConnectionDirection::Inbound, RequestSubquota::Resource),
+            during.pending(ConnectionDirection::Inbound, RequestSubquota::Transfer),
             2
         );
         self.trace.record(
@@ -1373,7 +1370,7 @@ impl HubHost {
         nervix_primitives::time::sleep(STALLED_STREAM_HOLD).await;
         let held = self.observe();
         assert_eq!(
-            held.pending(ConnectionDirection::Inbound, RequestSubquota::Resource),
+            held.pending(ConnectionDirection::Inbound, RequestSubquota::Transfer),
             2,
             "a stalled stream ended on a live connection: {held:?}"
         );
@@ -1397,7 +1394,7 @@ impl HubHost {
         self.wait_until(
             "both read streams to return their admission and memory",
             |observation| {
-                observation.pending(ConnectionDirection::Inbound, RequestSubquota::Resource) == 0
+                observation.pending(ConnectionDirection::Inbound, RequestSubquota::Transfer) == 0
                     && observation.executor.bulk_memory.reserved_bytes == bulk_before
             },
         )
@@ -1505,20 +1502,18 @@ impl HubHost {
         // Whatever else the hub holds, the expired probe gives back exactly its own stream.
         let held = self.observe().leased(PoolClass::Management);
         assert!(
-            held >= MANAGEMENT_SHARED_STREAMS,
-            "the stalled peer's operations hold every shared management stream: {held}"
+            held >= SHARED_MANAGEMENT_STREAMS,
+            "the stalled peer's operations hold the shared management stream: {held}"
         );
         assert_liveness_timeout(&self.transport, &self.stalled.node).await;
-        let expired = self.observe();
-        assert_eq!(
-            expired.pending(ConnectionDirection::Outbound, RequestSubquota::Liveness),
-            0
-        );
-        assert_eq!(
-            expired.leased(PoolClass::Management),
-            held,
-            "the expired probe gave back its stream: {expired:?}"
-        );
+        self.wait_until(
+            "the expired probe to return its liveness stream",
+            |observation| {
+                observation.pending(ConnectionDirection::Outbound, RequestSubquota::Liveness) == 0
+                    && observation.leased(PoolClass::Management) == held
+            },
+        )
+        .await;
         self.exchange_with_healthy().await;
         self.trace.record(
             HUB,
@@ -1547,20 +1542,20 @@ impl HubHost {
             ended.is_zero(),
             "membership removal waited {ended:?} for the departed peer"
         );
-        let released = self.observe();
-        assert_eq!(
-            released.leased(PoolClass::Management),
-            ACKNOWLEDGEMENT_STREAMS_TO_THE_HEALTHY_PEER,
-            "{released:?}"
-        );
-        assert_eq!(
-            released.pending(ConnectionDirection::Outbound, RequestSubquota::Shared),
-            0
-        );
+        self.wait_until(
+            "the departed peer's shared management stream to close",
+            |observation| {
+                observation.leased(PoolClass::Management)
+                    == ACKNOWLEDGEMENT_STREAMS_TO_THE_HEALTHY_PEER
+                    && observation.pending(ConnectionDirection::Outbound, RequestSubquota::Shared)
+                        == 0
+            },
+        )
+        .await;
         self.trace.record(
             HUB,
             format!(
-                "membership removal ended {MANAGEMENT_SHARED_STREAMS} operations after {ended:?}"
+                "membership removal ended {HELD_MANAGEMENT_OPERATIONS} operations after {ended:?}"
             ),
         );
         let healthy_only = peer_pools(true);
@@ -1578,7 +1573,7 @@ impl HubHost {
         );
         assert_eq!(
             *self.handlers.dropped.borrow(),
-            0,
+            1,
             "the held link keeps the hub's cancellations from the stalled peer"
         );
         self.trace.record(
@@ -1597,13 +1592,14 @@ impl HubHost {
         );
         assert_eq!(
             *self.handlers.dropped.borrow(),
-            MANAGEMENT_SHARED_STREAMS,
+            HELD_MANAGEMENT_OPERATIONS + 1,
             "teardown drops every handler the stalled peer was running"
         );
         self.trace.record(
             HUB,
             format!(
-                "the stalled host's teardown dropped {MANAGEMENT_SHARED_STREAMS} handlers at once"
+                "the stalled host's teardown dropped {HELD_MANAGEMENT_OPERATIONS} remaining \
+                 handlers at once"
             ),
         );
     }
@@ -1669,7 +1665,22 @@ struct PeerPlan {
 
 impl PeerPlan {
     async fn start(self) -> Result<(), io::Error> {
-        let executor = executor();
+        let bulk_window = (self.name == STALLED).then(|| {
+            let window = TransportOptions::default()
+                .peer_receive
+                .unwrap_or_default()
+                .bulk_window_bytes
+                .value()
+                .as_u64();
+            let streams = u64::try_from(STALLED_BULK_TRANSFER_STREAMS)
+                .assured("fixture stream counts fit u64");
+            ByteUnit::Byte(
+                window
+                    .checked_mul(streams)
+                    .assured("fixture bulk window budget fits u64"),
+            )
+        });
+        let executor = executor(bulk_window);
         let (transport, incoming) =
             bind_host(self.name, self.credentials, self.seed, executor.clone()).await;
         transport
@@ -1678,6 +1689,9 @@ impl PeerPlan {
                     peer: context.peer_node_id().clone(),
                 }
             })
+            .assured("each handler is registered once per transport");
+        transport
+            .register_handler::<ConsensusProbe, _, _>(|_, _| async move { ConsensusProbeResponse })
             .assured("each handler is registered once per transport");
         transport
             .register_handler::<ManagementProbe, _, _>(|context, _| async move {
@@ -1744,7 +1758,7 @@ struct HubPlan {
 
 impl HubPlan {
     async fn start(self) -> Result<(), io::Error> {
-        let executor = executor();
+        let executor = executor(None);
         let (transport, incoming) =
             bind_host(HUB, self.credentials, self.seed, executor.clone()).await;
         let stalled_connector = executor.connector_blocking_permit().await;

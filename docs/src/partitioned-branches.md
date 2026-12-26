@@ -43,7 +43,7 @@ claims publish, wait and recover.
   `INSTANCES PER TRANSPORT PARTITION` names it, and `DESCRIBE PARAMETRIZER` counts transport
   partitions as `external partitions`.
 - A **shard** is an external system's unit that is not a transport partition, such as one of
-  several queues an operator splits a stream into, or one server of a sharded database. Nervix
+  several queues an operator splits records across, or one server of a sharded database. Nervix
   observes no shard and never follows one.
 - An **execution unit** is one independently placed execution of a graph node: its single unit,
   one of its partitions or one of its instances.
@@ -626,6 +626,10 @@ What moves with a key is its branch's lifetime, its deduplicator keys, its windo
 state, the declared state of its inferencer and its materialized row. The parametrizer's own
 partitions hold the lifetimes, so every count change begins a transition, even when no graph node
 keeps state per key.
+
+A [reset of a WASM processor's state](wasm-state.md#coordinated-reset) can run while keys move. A reset
+of every branch also covers a key that is on its way at that moment, and the key's waiting records run
+after it ([Branches That Are Moving](wasm-state.md#branches-that-are-moving)).
 
 Once no unit holds or claims a key outside its partition, the leader retires the transition: the
 holding units end and `previous partitions` disappears from `DESCRIBE PARAMETRIZER`. Every partition

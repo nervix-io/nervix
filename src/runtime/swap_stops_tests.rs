@@ -603,6 +603,7 @@ impl RunningJunctions {
             key: Some(branch),
             last_ingestion: self.now(),
             incarnation: INCARNATION,
+            wasm: nervix_models::BranchWasmStates::none(),
         };
         let list = PersistedRuntimeStateEntry {
             lineage: CheckpointLineage::new(0),

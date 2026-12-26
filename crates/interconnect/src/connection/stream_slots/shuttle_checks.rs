@@ -22,15 +22,13 @@ use nervix_primitives::{
 use shuttle::rand::{Rng as _, thread_rng};
 
 use super::{
-    BULK_RESOURCE_STREAMS, BULK_SHARED_STREAMS, BULK_SNAPSHOT_STREAMS,
-    COMMANDS_BRANCH_CLAIM_STREAMS, COMMANDS_BRANCH_PUBLICATION_STREAMS,
-    COMMANDS_BRANCH_TABLE_STREAMS, COMMANDS_SHARED_STREAMS, COMMANDS_STATE_CLAIM_STREAMS,
-    MANAGEMENT_ACKNOWLEDGEMENT_STREAMS, MANAGEMENT_ADMISSION_STREAMS,
-    MANAGEMENT_CANCELLATION_STREAMS, MANAGEMENT_DISCOVERY_STREAMS, MANAGEMENT_LIVENESS_STREAMS,
-    MANAGEMENT_PROGRESS_STREAMS, MANAGEMENT_SHARED_STREAMS, REPLICATION_APPEND_STREAMS,
-    REPLICATION_SHARED_STREAMS, StreamSlotQuotas,
+    BULK_JOINT_LANES, COMMANDS_LANES, MANAGEMENT_LANES, RELAY_STREAMS_PER_CONNECTION,
+    REPLICATION_LANES, STREAMS_PER_LANE, StreamSlotQuotas, stream_slots_for_class,
 };
 use crate::{PoolClass, RequestSubquota};
+
+/// Memory-derived bulk transfer stream count exercised by the Shuttle partition checks.
+const TEST_BULK_TRANSFER_STREAMS: usize = 4;
 
 /// One subquota of a partition and the stream slots it reserves.
 #[derive(Debug, Clone, Copy)]
@@ -48,43 +46,32 @@ impl Reservation {
 /// The reservations `class` is specified to partition its connection's stream slots into.
 fn reservations(class: PoolClass) -> Vec<Reservation> {
     let reservations = match class {
-        PoolClass::Management => vec![
-            Reservation::new(RequestSubquota::Shared, MANAGEMENT_SHARED_STREAMS),
-            Reservation::new(RequestSubquota::Discovery, MANAGEMENT_DISCOVERY_STREAMS),
-            Reservation::new(RequestSubquota::Liveness, MANAGEMENT_LIVENESS_STREAMS),
-            Reservation::new(RequestSubquota::Progress, MANAGEMENT_PROGRESS_STREAMS),
-            Reservation::new(RequestSubquota::Admission, MANAGEMENT_ADMISSION_STREAMS),
-            Reservation::new(
-                RequestSubquota::Cancellation,
-                MANAGEMENT_CANCELLATION_STREAMS,
-            ),
-            Reservation::new(
-                RequestSubquota::Acknowledgements,
-                MANAGEMENT_ACKNOWLEDGEMENT_STREAMS,
-            ),
-        ],
-        PoolClass::Replication => vec![
-            Reservation::new(RequestSubquota::Shared, REPLICATION_SHARED_STREAMS),
-            Reservation::new(RequestSubquota::Append, REPLICATION_APPEND_STREAMS),
-        ],
-        PoolClass::Bulk => vec![
-            Reservation::new(RequestSubquota::Shared, BULK_SHARED_STREAMS),
-            Reservation::new(RequestSubquota::Resource, BULK_RESOURCE_STREAMS),
-            Reservation::new(RequestSubquota::Snapshot, BULK_SNAPSHOT_STREAMS),
-        ],
-        PoolClass::Commands => vec![
-            Reservation::new(RequestSubquota::Shared, COMMANDS_SHARED_STREAMS),
-            Reservation::new(RequestSubquota::StateClaim, COMMANDS_STATE_CLAIM_STREAMS),
-            Reservation::new(RequestSubquota::BranchClaim, COMMANDS_BRANCH_CLAIM_STREAMS),
-            Reservation::new(
-                RequestSubquota::BranchPublication,
-                COMMANDS_BRANCH_PUBLICATION_STREAMS,
-            ),
-            Reservation::new(RequestSubquota::BranchTable, COMMANDS_BRANCH_TABLE_STREAMS),
-        ],
+        PoolClass::Management => MANAGEMENT_LANES
+            .into_iter()
+            .map(|lane| Reservation::new(lane, STREAMS_PER_LANE))
+            .collect(),
+        PoolClass::Replication => REPLICATION_LANES
+            .into_iter()
+            .map(|lane| Reservation::new(lane, STREAMS_PER_LANE))
+            .collect(),
+        PoolClass::Bulk => {
+            let mut lanes: Vec<_> = BULK_JOINT_LANES
+                .into_iter()
+                .map(|lane| Reservation::new(lane, STREAMS_PER_LANE))
+                .collect();
+            lanes.push(Reservation::new(
+                RequestSubquota::Transfer,
+                TEST_BULK_TRANSFER_STREAMS,
+            ));
+            lanes
+        }
+        PoolClass::Commands => COMMANDS_LANES
+            .into_iter()
+            .map(|lane| Reservation::new(lane, STREAMS_PER_LANE))
+            .collect(),
         PoolClass::Relay => vec![Reservation::new(
             RequestSubquota::Shared,
-            class.stream_slots_per_connection(),
+            RELAY_STREAMS_PER_CONNECTION,
         )],
     };
     let mut reserved = 0_usize;
@@ -95,7 +82,7 @@ fn reservations(class: PoolClass) -> Vec<Reservation> {
     }
     assert_eq!(
         reserved,
-        class.stream_slots_per_connection(),
+        stream_slots_for_class(class, TEST_BULK_TRANSFER_STREAMS),
         "the {class:?} reservations must partition every stream slot of its connection"
     );
     reservations
@@ -304,7 +291,7 @@ async fn drain_while_leased(
 /// stops waiting early is caught whichever subquota it stops waiting for.
 fn drain_stops_leasing_and_waits_for_every_leased_slot(class: PoolClass) {
     shuttle::future::block_on(async move {
-        let quotas = StreamSlotQuotas::new(class);
+        let quotas = StreamSlotQuotas::new(class, TEST_BULK_TRANSFER_STREAMS);
         let reservations = reservations(class);
         let observation = Arc::new(DrainObservation::default());
         let returned_last = thread_rng().gen_range(0..reservations.len());

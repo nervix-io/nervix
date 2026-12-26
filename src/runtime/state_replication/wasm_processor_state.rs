@@ -300,9 +300,8 @@ impl Runtime {
 
     /// The guest state this node keeps in memory for `placement`, unless its disk has a newer copy.
     ///
-    /// The state of a branch that left its unit is on the disk alone. A node that lost the unit
-    /// keeps its own state under the history it owned the unit in, so whatever it stored of the
-    /// next owner's is newer.
+    /// A node that lost the unit keeps its own state under the history it owned the unit in, so
+    /// whatever it stored of the next owner's is newer.
     fn resident_wasm_processor_state(
         &self,
         placement: &RuntimeStatePlacement,
@@ -324,9 +323,9 @@ impl Runtime {
     }
 
     /// The stored copy the guest state of `placement` starts from, read whole off the async
-    /// workers under a charge of its exact length: the one a transfer left, or the save of a branch
-    /// that left its unit and whose key returns. `None` when the branch goes on from the state in
-    /// memory, and when it starts from its stored copy as a restart does.
+    /// workers under a charge of its exact length: the one a transfer left, or a newer stored copy
+    /// from another owner when this node regains the unit. `None` when the branch goes on from the
+    /// state in memory, and when it starts from its stored copy as a restart does.
     pub(in crate::runtime) async fn read_guest_copy(
         &self,
         placement: &RuntimeStatePlacement,

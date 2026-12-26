@@ -873,6 +873,13 @@ never holds the save open:
   emitter took them, which it does when the domain ends with this node.
 - **Rows a reorderer holds until their release time, and records a correlator holds until their
   partner arrives.**
+- **Relay batches held because a consumer has no assigned node.** When an internal reconfiguration
+  (such as cordoned or stopping nodes) leaves a consumer of a relay unplaced, the relay owner holds
+  its batches under backpressure rather than confirming delivery. During a node save or domain
+  `STOP`, those batches count as held (`relay_batches`) so the save finishes without hanging and a
+  cancelled `STOP` keeps them intact; when teardown ends the relay owner, their acknowledgements
+  fail with `ConsumerUnplaced` so sources with external acknowledgements keep their positions and
+  redeliver them after restart.
 - **Outstanding force-flush obligations.** They are the mechanism of the save, not work waiting
   inside it.
 
@@ -1309,13 +1316,55 @@ that the replica lacks checkpoints. An installed schedule with a different finge
 refuses preparation.
 
 The budget is the ceiling of the whole recovery attempt, and its expiry never resets state a live
-node still holds. When it passes before the destination has installed the schedule, before a live
-replica the destination asked has answered with its checkpoint, or before the destination has
-answered the coordinator, the attempt fails as a passed budget rather than as missing checkpoints:
-the coordinator does not publish the schedule, every replica keeps its checkpoints, and the next
-scheduling pass prepares the recovery again with a fresh budget. A replica that liveness ended, or
-that answers that it holds nothing, is skipped, and the other failed-preparation policies below
-apply.
+node still holds. When the connection to a live replica breaks while the destination asks it to
+describe its copy (`StateSyncRequest`) or streams the chosen copy (`FetchStateCheckpoint`), the
+destination asks that replica again through `Transport::retry` and `Transport::retry_stream` as
+soon as a connection can carry the request or stream, with no separate timer and no attempt cap,
+for as long as `OWNERSHIP_FORCED_RECOVERY_BUDGET` remains. When the budget passes before the
+destination has installed the schedule, before a live replica the destination asked has answered
+with its checkpoint, or before the destination has answered the coordinator, the attempt fails as
+a passed budget rather than as missing checkpoints: the coordinator does not publish the schedule,
+every replica keeps its checkpoints, and the next scheduling pass prepares the recovery again with
+a fresh budget. A replica that liveness ended (either directly on the send or while waiting for a
+broken connection to return), or that answers that it holds nothing, is skipped, and the other
+failed-preparation policies below apply.
+
+A live replica that is not ready to describe its copy, whose described copy was replaced or is no
+longer held on that server, or whose transfer fails at the transport boundary before damage is
+proven has not established that the state is missing. The destination retries the recovery without
+publishing a reset; the same applies when the destination cannot answer the coordinator or has no
+known live process incarnation. A remote copy proven damaged by its stream length or digest is
+passed over instead so another intact copy can be tried (recording `invalid_checkpoint` when no
+valid copy survives). A source that membership has actually dropped can still be skipped. This
+keeps a short transport failure or startup delay from turning a saved checkpoint into an apparent
+absence.
+A local copy that changes after the destination describes it also triggers a fresh selection. The
+old description does not prove that the replacement copy is invalid.
+An earlier recovery round that finishes after the coordinator rejected it also retries without
+publishing a reset, so a changing placement cannot classify its saved copies as missing.
+A new leader term can replace an orphaned preparation from a prior term, which that prior leader
+can no longer publish. A later attempt in the same term waits for the earlier attempt's exact
+discard.
+If the destination has installed a different schedule than the request names, it refuses that
+request and the coordinator replans instead of treating the checkpoint inventory as absent.
+
+The coordinator stops confirmations to the former owner on every assigned source replica, then on
+the destination, before the destination reads the first checkpoint for a unit. A source replica can
+be excluded from new work and still keep the only copy; it is gated even when a different node will
+take over. If an assigned source cannot answer, the coordinator retries rather than publishing a
+selection that source could later invalidate. Each participant waits for confirmations already in
+flight, then holds every later confirmation for that unit while the destination selects and stages
+its copies. The holds cover the branch list, each branch's state, and state that belongs to the
+whole unit. Replicas still store new copies. If preparation is discarded, the destination removes
+its staged record durably and every
+participant releases its hold, confirming its newest durable copy. A preparation error or a
+cancelled request does not release a hold while the leader may still publish a reset; the leader's
+discard or the installed schedule resolves it. If the prepared takeover installs, the former
+owner's old checkpoint history receives no further confirmation. A later assignment to the same
+node name uses a new history and can confirm its copies normally. This prevents a returning former
+owner from discarding its last copy on the strength of a confirmation that the takeover would erase.
+Every participant saves its hold before answering the coordinator and restores it before replica
+tasks start after a restart. Discard durably removes the hold before confirmations resume.
 
 On the destination, recovery captures a live checkpoint before checking stored copies. It keeps
 the owner history of the route that published that checkpoint, even when the requested placement
@@ -1748,9 +1797,9 @@ acted, ending the stop, or recording its report) is proposed again once its caus
 a quorum confirms the leader's lease again, the log has room again, the stop's record changes, or
 leadership moves, which retires the owner and leaves the stop to the next leader's. The
 drain has no time limit: the domain drain timeout bounds neither it nor the publish attempts on the
-wire it waits for. Work that cannot move on, held by a `REQUIRED WAIT`, an emitter's retry, or a
-reorderer or correlator until its time or its partner, never holds it open, and the rows a window
-retains are state rather than held work. During a stop, an emitter that a generation finds waiting
+wire it waits for. Work that cannot move on, held by a `REQUIRED WAIT`, an emitter's retry, an unplaced relay
+consumer, or a reorderer or correlator until its time or its partner, never holds it open, and the
+rows a window retains are state rather than held work. During a stop, an emitter that a generation finds waiting
 for a retry completes the generation at once, and one whose publish fails during a generation hands
 the records to its retry schedule rather than retrying inline. The retry's start announces that its
 records became held work, so the node's question reads the domain again. Only then does the owner commit the

@@ -68,15 +68,16 @@ async fn archived_save(
     archived
 }
 
-/// Writes the newest save of `guest` to `store` and lets it leave memory, as an eviction does.
-async fn store_and_leave(guest: &ReplicatedWasmProcessorState, store: &RuntimeStateStore) {
+/// Writes the newest save of `guest` to `store` and ends its in-memory save, leaving only the
+/// stored copy behind.
+async fn store_and_end(guest: &ReplicatedWasmProcessorState, store: &RuntimeStateStore) {
     guest.offer_newest();
     guest
         .store_offered(store)
         .await
         .assured("the save persists");
-    guest.leave_memory();
-    assert_eq!(guest.held_revision(), None, "the stored save left memory");
+    guest.end_lifetime();
+    assert_eq!(guest.held_revision(), None, "the ended save left memory");
 }
 
 /// A cut of a domain that goes on running while the cut is taken.
@@ -161,7 +162,7 @@ async fn a_cut_takes_each_guests_newest_save_from_memory_or_the_store() {
         .assured("the later owner's copy persists");
     let evicted = guest("evicted");
     evicted.save(b"left with its branch".to_vec(), LIFETIME);
-    store_and_leave(&evicted, store).await;
+    store_and_end(&evicted, store).await;
 
     let mut captured = capture(&runtime, &domain, scheduled)
         .await
@@ -402,7 +403,7 @@ async fn a_live_cut_reads_every_guests_save_after_the_offsets() {
     .await;
     handle("busy", b"two inputs", 3);
     let leaving = handle("leaving", b"two inputs", 4);
-    store_and_leave(&leaving, store).await;
+    store_and_end(&leaving, store).await;
     handle("fresh", b"its first input", 5);
     let capturing = runtime.clone();
     let mut captured = in_storage_job(&runtime, move |cancellation| {

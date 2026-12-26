@@ -36,15 +36,12 @@ use nervix_primitives::{
 };
 use shuttle::rand::{Rng as _, thread_rng};
 
-use super::{
-    COMMANDS_BRANCH_CLAIM_STREAMS, COMMANDS_BRANCH_PUBLICATION_STREAMS, COMMANDS_RESERVED_STREAMS,
-    COMMANDS_STATE_CLAIM_STREAMS, StreamSlotQuotas,
-};
+use super::{COMMANDS_LANES, STREAMS_PER_LANE, StreamSlotQuotas, commands_streams};
 use crate::{
     BranchClaimRequest, BranchOwnershipRequest, BranchPublicationRequest, BranchTablePageRequest,
     InterconnectRequest, PartitionClaimOutcome, PartitionClaimSubject, PartitionReleaseTime,
     PartitionTransitionAnswer, PartitionTransitionRequest, PartitionTransitionResponse, PoolClass,
-    ProcessorClaimRequest, RequestStream, RequestSubquota, TransportError,
+    ProcessorClaimRequest, RequestSubquota, TransportError,
     connection::{
         joint::{
             JointCarrier, JointConnection, JointStreams, OpenedJointStream,
@@ -75,23 +72,16 @@ struct CommandStreams {
 }
 
 impl CommandStreams {
-    /// The streams of one connection with a single free stream of every kind. The peer accepts one
-    /// shared stream, and the reserved kinds that have more than one keep the others taken.
+    /// The streams of one connection with a single free stream of every lane. Each lane keeps its
+    /// replacement slot taken so only one active stream remains per lane.
     fn with_one_of_every_kind() -> Arc<Self> {
-        let mut slots = StreamSlotQuotas::new(PoolClass::Commands);
+        let mut slots = StreamSlotQuotas::new(PoolClass::Commands, 1);
         slots
-            .negotiate(PoolClass::Commands, COMMANDS_RESERVED_STREAMS + 1)
-            .assured("the limit holds every reserved stream and one shared stream");
+            .negotiate(PoolClass::Commands, commands_streams())
+            .assured("the limit holds every command lane");
         let mut taken = Vec::new();
-        for (subquota, reserved) in [
-            (RequestSubquota::StateClaim, COMMANDS_STATE_CLAIM_STREAMS),
-            (RequestSubquota::BranchClaim, COMMANDS_BRANCH_CLAIM_STREAMS),
-            (
-                RequestSubquota::BranchPublication,
-                COMMANDS_BRANCH_PUBLICATION_STREAMS,
-            ),
-        ] {
-            for _ in 1..reserved {
+        for subquota in COMMANDS_LANES {
+            for _ in 1..STREAMS_PER_LANE {
                 let slot = slots
                     .try_lease(subquota)
                     .assured("no exchange runs before the connection is ready");
@@ -387,28 +377,20 @@ impl Node {
         processor.one_more();
     }
 
-    /// Claims the state of a moved key from a processor's unit on `holding`, over the stream the
-    /// transport gives a request of its kind.
+    /// Claims the state of a moved key from a processor's unit on `holding`, over the lane's joint
+    /// stream.
     async fn claim_state_from(&self, holding: &Node, processor: Processor) {
-        match ProcessorClaimRequest::STREAM {
-            RequestStream::Own => {
-                let _claim = self.open::<ProcessorClaimRequest>().await;
-                holding.processors.release(processor).await;
-            }
-            RequestStream::Joint(unanswered) => {
-                let carrier = || ProcessorClaimStream {
-                    asking: self.name.clone(),
-                    to_peer: Arc::clone(&self.to_peer),
-                    peer: Arc::clone(&holding.answering),
-                };
-                let answer = self
-                    .processor_claims
-                    .ask(&holding.name, processor.release(), unanswered, carrier)
-                    .await
-                    .assured("the nodes stay connected until every claim was answered");
-                assert!(answer.result.is_ok(), "the unit releases every key");
-            }
-        }
+        let carrier = || ProcessorClaimStream {
+            asking: self.name.clone(),
+            to_peer: Arc::clone(&self.to_peer),
+            peer: Arc::clone(&holding.answering),
+        };
+        let answer = self
+            .processor_claims
+            .ask(&holding.name, processor.release(), (), carrier)
+            .await
+            .assured("the nodes stay connected until every claim was answered");
+        assert!(answer.result.is_ok(), "the unit releases every key");
     }
 
     /// Runs the next processor on this node until `relay` carried a result of each moved key. The

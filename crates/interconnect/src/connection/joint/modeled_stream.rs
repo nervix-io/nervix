@@ -13,9 +13,11 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use std::pin::Pin;
+
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{ChargedBytes, Executor};
+use nervix_execution::{ChargedBytes, Executor, Reservation};
 use nervix_models::ClusterNodeName;
 use nervix_primitives::{
     sync::{
@@ -28,9 +30,15 @@ use nervix_primitives::{
 use nervix_recovery::Discarded as _;
 
 use super::{
-    FrameSink, FrameSource, JointConnection, JointStream, answering::answer_joint_requests,
+    FrameSink, FrameSource, JointConnection, JointStream,
+    answering::{JointResponder, RelayAdmissionHandled, RelayRetirement, answer_joint_requests},
 };
-use crate::{PoolClass, TransportError, observation::TransportObservations, request::RequestState};
+use crate::{
+    ControlEnvelope, PoolClass, TransportError,
+    observation::TransportObservations,
+    request::{HandledResponse, RemoteRequestFailure, RequestEnvelope, RequestState},
+    wire::RelayAdmissionRequest,
+};
 
 /// The frames a direction holds that its reader has yet to take, so a writer waits for its reader as
 /// on a stream whose window is full.
@@ -124,6 +132,51 @@ pub(in crate::connection) struct ModeledPeer {
     answering: TaskTracker,
 }
 
+struct ModeledResponder<'a> {
+    peer: &'a ModeledPeer,
+    asking: ClusterNodeName,
+}
+
+impl JointResponder for ModeledResponder<'_> {
+    fn handle_request(
+        &self,
+        request: RequestEnvelope,
+    ) -> Pin<Box<dyn Future<Output = HandledResponse> + Send + '_>> {
+        Box::pin(async move {
+            self.peer
+                .requests
+                .handle(
+                    &self.peer.executor,
+                    self.asking.clone(),
+                    "localhost".to_owned(),
+                    1,
+                    request,
+                )
+                .await
+        })
+    }
+
+    fn deliver_control(
+        &self,
+        _control: ControlEnvelope,
+        _charge: Reservation,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RemoteRequestFailure>> + Send + '_>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn handle_relay_admission(
+        &self,
+        _cancel: bool,
+        _request: RelayAdmissionRequest,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<RelayAdmissionHandled, RemoteRequestFailure>> + Send + '_>,
+    > {
+        Box::pin(async { Err(RemoteRequestFailure::HandlerNotRegistered) })
+    }
+
+    fn finish_relay_retirement(&self, _retirement: RelayRetirement) {}
+}
+
 impl ModeledPeer {
     pub(in crate::connection) fn new(class: PoolClass) -> Self {
         Self {
@@ -146,20 +199,16 @@ impl ModeledPeer {
         let peer = Arc::clone(peer);
         let tasks = peer.answering.clone();
         tasks.spawn(async move {
+            let responder = ModeledResponder {
+                peer: &peer,
+                asking,
+            };
             let answering = answer_joint_requests(
                 &peer.executor,
                 peer.class,
                 answering_end.reads,
                 answering_end.writes,
-                |request| {
-                    peer.requests.handle(
-                        &peer.executor,
-                        asking.clone(),
-                        "localhost".to_owned(),
-                        1,
-                        request,
-                    )
-                },
+                &responder,
             );
             nervix_primitives::select! {
                 biased;

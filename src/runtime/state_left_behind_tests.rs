@@ -402,6 +402,7 @@ impl RunningReader {
                 .assured("the reference is an identifier-shaped literal"),
             WasmStateResetScope::Unparametrized,
             WasmStateResetReason::Operator,
+            nervix_models::WasmStateGeneration::FIRST,
         );
         let mut ready = publishing.clone();
         ready.mark_ready();

@@ -334,6 +334,7 @@ pub(super) fn service(owner: Option<ParametrizerPartition>) -> Arc<ParametrizerP
         1,
         Default::default(),
         None,
+        Arc::default(),
     )
 }
 

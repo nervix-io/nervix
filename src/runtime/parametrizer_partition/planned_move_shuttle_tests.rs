@@ -116,9 +116,11 @@ impl MovingPartition {
     /// Installs on `runtime` the service of a schedule that gives the partition to `scheduled`.
     fn install(runtime: &Runtime, scheduled: &str, owner: Option<ParametrizerPartition>) {
         let freeze = OwnershipHandoffFreezeState::of_unit(runtime, partition_key(&subject()));
+        let subject = subject();
+        let changes = runtime.parametrizer_branch_changes(&subject.domain, &subject.parametrizer);
         runtime.install_partition_service(
             &ParametrizerPartitionService::new(
-                subject(),
+                subject,
                 owner,
                 node(scheduled),
                 RelayPartitioning::Whole,
@@ -126,6 +128,7 @@ impl MovingPartition {
                 runtime.next_branch_place_request(),
                 freeze,
                 None,
+                changes,
             ),
             None,
         );

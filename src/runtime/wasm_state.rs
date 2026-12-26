@@ -67,9 +67,8 @@ pub(super) enum WasmGuestSave {
     Nothing,
     /// What the guest's newest save returned.
     Held(Arc<SavedGuestState>),
-    /// Memory keeps no save of the branch any more. Either the branch left its unit, and a key that
-    /// returns starts a new state from the copy on this node's disk, or a reset ended the lifetime,
-    /// and nothing restores its saves again.
+    /// Memory keeps no save of the branch any more: a reset or the branch's eviction ended the
+    /// lifetime, and nothing restores its saves again.
     Released,
 }
 
@@ -602,24 +601,8 @@ impl ReplicatedWasmProcessorState {
         Ok(())
     }
 
-    /// Drop the newest save from memory as the branch leaves its unit, once this node's disk holds
-    /// it.
-    ///
-    /// The state itself stays registered: replicas go on learning of the save and read the stored
-    /// copy, and a key that returns starts from that copy. A save the disk does not hold stays in
-    /// memory, which is the only place that has it.
-    pub(super) fn leave_memory(&self) {
-        let generations = &self.saves.generations;
-        let newest = generations.load();
-        if let WasmGuestSave::Held(_) = &newest.value
-            && newest.revision <= generations.last_persisted_lsm()
-        {
-            generations.replace_at_revision(&newest, WasmGuestSave::Released);
-        }
-    }
-
-    /// Drop the newest save from memory as the schedule ends this lifetime, whether or not the disk
-    /// holds it, since nothing restores it again.
+    /// Drop the newest save from memory as the schedule or the branch's eviction ends this
+    /// lifetime, whether or not the disk holds it, since nothing restores it again.
     ///
     /// The last write of the lifetime may still wait for the one before it. It then finds nothing
     /// to store, and the branch keeps no more than the save being written beside the newest one of
@@ -1012,40 +995,6 @@ mod tests {
         );
     }
 
-    /// A branch that left its unit keeps its save in memory until the disk holds it. From then on
-    /// its state names no save of its own, and no guest instance silently starts over from nothing.
-    #[test]
-    fn a_departed_branch_keeps_its_save_until_the_disk_holds_it() {
-        let state = fresh();
-        state.save(guest(vec![1]), LIFETIME);
-        state.save(guest(vec![2]), LIFETIME);
-        state.saves.generations.record_persisted(1);
-        state.leave_memory();
-        assert_eq!(state.held_revision(), Some(revision(0, 2)));
-        let kept = newest(&state).assured("the disk holds an older save");
-        assert_eq!(kept.guest(), [2_u8].as_slice());
-
-        state.saves.generations.record_persisted(2);
-        state.leave_memory();
-        assert_eq!(state.held_revision(), None);
-        assert_eq!(state.resident_revision(), None);
-        assert_eq!(
-            state.offered_revision(),
-            Some(revision(0, 2)),
-            "the replicas are still told of the stored save"
-        );
-        assert!(state.observe(&[]).is_none());
-        assert!(state.held_beyond(None).is_none());
-        let refused = state
-            .newest_save()
-            .err()
-            .assured("the save is on the disk alone");
-        assert!(matches!(
-            refused.current_context(),
-            StateReplicationError::Superseded { .. }
-        ));
-    }
-
     /// A reset ends a lifetime while its last write is still on its way. Once the schedule names
     /// the next lifetime the write stores nothing, and the save it was for leaves memory with the
     /// lifetime.
@@ -1164,7 +1113,7 @@ mod tests {
         );
 
         former.saves.generations.record_persisted(5);
-        former.leave_memory();
+        former.end_lifetime();
         for without in [&former, &fresh()] {
             let next = ReplicatedWasmProcessorState::new(
                 placement_in(CheckpointLineage::new(1)),

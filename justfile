@@ -6211,6 +6211,12 @@ test-chaos-replaced-owner:
 test-chaos-returned-replica:
     exec bash scripts/chaos/tests/returned-replica-self-test.sh
 
+# Run the restarted-replica option checks, its deployment, its record generator, the parts it gives
+# the nodes, the answers it requires in the owner's log, its expected results and its strict verdict
+# without the other external harness checks.
+test-chaos-restarted-replica:
+    exec bash scripts/chaos/tests/restarted-replica-self-test.sh
+
 # Run the replaced-state option checks, its record generator, the parts it gives the nodes, the
 # statements that place its graph and replace every state, its expected results and its strict verdict
 # without the other external harness checks.
@@ -6227,6 +6233,11 @@ test-chaos-held-rows:
 test-chaos-resumed-owner:
     exec bash scripts/chaos/tests/resumed-owner-self-test.sh
 
+# Run the moved-relay-order option checks, its wave generator, and its per-branch ordering verdict
+# without the other external harness checks.
+test-chaos-moved-relay-order:
+    exec bash scripts/chaos/tests/moved-relay-order-self-test.sh
+
 # Run the relocated-chain option checks, its burst generator, its expected results, the readings it
 # names as lost and its strict verdict without the other external harness checks.
 test-chaos-relocated-chain:
@@ -6236,6 +6247,11 @@ test-chaos-relocated-chain:
 # windows that fell due during a move and its strict verdict without the other external harness checks.
 test-chaos-moved-timers:
     exec bash scripts/chaos/tests/moved-timers-self-test.sh
+
+# Run the unplaced-reader option checks, its fixture generator and its strict verdict without the
+# other external harness checks.
+test-chaos-unplaced-reader:
+    exec bash scripts/chaos/tests/unplaced-reader-self-test.sh
 
 # Run the credential-renewal option checks, its in-place file replacement, its certificate probe
 # against local TLS 1.3 servers that ask for a client certificate, and its verdict over passing,
@@ -6274,6 +6290,16 @@ test-chaos-moved-rows:
 test-chaos-interrupted-copy:
     exec bash scripts/chaos/tests/interrupted-copy-self-test.sh
 
+# Run the stale-claim option checks, its record generator, the parts it gives the nodes, how it
+# reads partition placement and its strict verdict without the other external harness checks.
+test-chaos-stale-claim:
+    exec bash scripts/chaos/tests/stale-claim-self-test.sh
+
+# Run the interrupted-takeover four-node option checks, its record generator, node roles, budget
+# installation check, placement/recovery parser, cut exercise rules and strict verdict without Docker.
+test-chaos-interrupted-takeover:
+    exec bash scripts/chaos/tests/interrupted-takeover-self-test.sh
+
 # Run the traded-keys option checks, its record generator, its expected pairs, the end of a change it
 # reads and its strict verdict without the other external harness checks.
 test-chaos-traded-keys:
@@ -6283,6 +6309,12 @@ test-chaos-traded-keys:
 # the steps it records and its strict verdict without the other external harness checks.
 test-chaos-new-keys:
     exec bash scripts/chaos/tests/new-keys-self-test.sh
+
+# Run the reset-moving-keys option checks, its records and what it waits for, how it holds its readings
+# until the reset begins, how its rounds correct that time, which rounds without a reset follow, and its
+# strict verdict without the other external harness checks.
+test-chaos-reset-moving-keys:
+    exec bash scripts/chaos/tests/reset-moving-keys-self-test.sh
 
 # Run the backup-moving-keys option checks, its record generator and expected orders, the placement
 # it relies on, the end of the change it reads and its strict verdict without the other external

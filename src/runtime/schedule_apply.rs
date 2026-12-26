@@ -448,6 +448,13 @@ impl Runtime {
             };
             if let ScheduleDeltaApplication::RebuildRequired = delta_application {
                 Box::pin(self.rebuild_domain_in_pass(pass, domain, Some(revision.clone()))).await?;
+                // A rebuild installs the schedule without the in-place swap's withdrawal step.
+                // Resolve its durable confirmation holds before waking any former-owner senders.
+                self.resolve_installed_forced_recovery_holds(revision)
+                    .change_context_lazy(|| RuntimeError::build_domain_execution(domain))?;
+                self.inner
+                    .replica_acknowledgement_gates
+                    .installed_for_revision(revision);
             }
             self.retire_unassigned_ingestors(domain, pass.local_node_id)
                 .await;
@@ -1286,6 +1293,12 @@ impl Runtime {
                 return Err(Box::pin(self.fail_swap(domain, journal, told, holds, error)).await);
             }
         };
+        if let Err(error) = self
+            .resolve_installed_forced_recovery_holds(&revision)
+            .change_context_lazy(build)
+        {
+            return Err(Box::pin(self.fail_swap(domain, journal, told, holds, error)).await);
+        }
         // Nothing of the swap can fail any more, so what this node holds for the units the revision
         // no longer names ends, and a unit whose identity the swap replaced is copied anew.
         self.withdraw_unscheduled_state_identities(&revision);
@@ -1304,6 +1317,8 @@ impl Runtime {
             if let Some(local_node_id) = local_node_id {
                 let remote_consumers =
                     Self::remote_runtime_consumers_for_revision(&revision, local_node_id);
+                let unplaced_consumers =
+                    Self::unplaced_runtime_consumers_for_revision(&revision, local_node_id);
                 for (relay, services) in &execution.relay_services {
                     let relay_node = NodeRef::new(ModelKind::Relay, ModelName::from(relay));
                     let owners = match revision.nodes.get(&relay_node) {
@@ -1313,6 +1328,9 @@ impl Runtime {
                     services.replace_owner_routes(owners.at_revision(revision.runtime_revision));
                     services.replace_remote_runtime_consumers(
                         remote_consumers.get(relay).cloned().unwrap_or_default(),
+                    );
+                    services.replace_unplaced_runtime_consumers(
+                        unplaced_consumers.get(relay).cloned().unwrap_or_default(),
                     );
                 }
             }

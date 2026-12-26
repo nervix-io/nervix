@@ -351,11 +351,43 @@ impl Runtime {
             generation,
             Default::default(),
             Some(former),
+            self.parametrizer_branch_changes(&former.subject.domain, &former.subject.parametrizer),
         );
         let next = TestBranchPartition { service };
         next.replace(1, branches);
         self.install_partition_service(&next.service, Some(former));
         next
+    }
+}
+
+// Only the tests of resets that meet a claim use it, and a Shuttle build has none of them.
+#[cfg(not(feature = "shuttle"))]
+impl TestBranchPartition {
+    /// Has the owner on this node go on with `branches`, each in the lifetime it is given with, as
+    /// an owner does with what it stored, and gives this node's view the whole table.
+    pub(in crate::runtime) async fn restore(
+        &self,
+        branches: impl IntoIterator<Item = (BranchKey, u64)>,
+    ) {
+        let mut guard = self.service.owner.lock().await;
+        let owner = guard
+            .as_mut()
+            .expect("the test partition is owned by this node");
+        let mut version = owner.registry.version();
+        for (key, incarnation) in branches {
+            owner.restore_entry(
+                ordered(&key),
+                at(0),
+                incarnation,
+                nervix_models::BranchWasmStates::none(),
+            );
+            // The decision that began a lifetime gave it its number, so the owner decided at least
+            // that much.
+            version = version.max(incarnation);
+        }
+        owner.registry.set_version(version);
+        owner.table.version = version;
+        self.service.replace_from_owner(owner);
     }
 }
 

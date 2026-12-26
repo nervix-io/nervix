@@ -54,6 +54,7 @@ fn install_partition(
         1,
         OwnershipHandoffFreezeState::of_unit(runtime, partition_key(&subject)),
         None,
+        runtime.parametrizer_branch_changes(&subject.domain, &subject.parametrizer),
     );
     runtime
         .inner

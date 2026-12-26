@@ -2,11 +2,12 @@
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** That requests of a joint kind wait for their answers on one stream however many they
-//!   are, that none of them holds another back unless the kind limits how many wait at the peer,
-//!   that answers nobody takes yet keep no room from the peer's other work, and what each caller
-//!   learns when callers leave, a message cannot be encoded, the connection is replaced or the peer
-//!   goes away.
+//! - **Owns.** That requests on one lane wait for their answers on one stream however many they
+//!   are, that distinct request types on the same lane share that stream while another lane opens
+//!   its own, that process-epoch fences fail locally without disturbing other callers, that
+//!   answers nobody takes yet keep no room from the peer's other work, and what each caller learns
+//!   when callers leave, a message cannot be encoded, the connection is replaced or the peer goes
+//!   away.
 //! - **Depends on.** Two bound production transports and their typed requests.
 //! - **Must not know.** What a product request asks for or why its answer takes long.
 
@@ -15,13 +16,12 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::{num::NonZeroUsize, time::Duration};
+use std::time::Duration;
 
 use arch_into::ArchInto as _;
 use nervix_primitives::{task::JoinHandle, time::timeout};
 
 use super::*;
-use crate::{RequestStream, UnansweredRequests};
 
 /// The bound of every wait in these tests, which only a failure reaches.
 const WAIT: Duration = Duration::from_secs(30);
@@ -56,7 +56,6 @@ impl InterconnectRequest for JointRequest {
 
     const NAME: &'static str = "test_joint";
     const SUBQUOTA: RequestSubquota = RequestSubquota::StateClaim;
-    const STREAM: RequestStream = RequestStream::Joint(UnansweredRequests::AsManyAsAsked);
 }
 
 impl JointRequest {
@@ -69,22 +68,26 @@ impl JointRequest {
     }
 }
 
-/// How many requests of the bounded kind may wait for their answers.
-const UNANSWERED: NonZeroUsize = match NonZeroUsize::new(2) {
-    Some(unanswered) => unanswered,
-    None => panic!("two is not zero"),
-};
-
-/// The same request, of a kind that lets only some requests wait at the peer.
+/// A second request type on the same `StateClaim` lane as [`JointRequest`].
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
-struct BoundedRequest(JointRequest);
+struct SiblingLaneRequest(JointRequest);
 
-impl InterconnectRequest for BoundedRequest {
+impl InterconnectRequest for SiblingLaneRequest {
     type Response = JointResponse;
 
-    const NAME: &'static str = "test_joint_bounded";
+    const NAME: &'static str = "test_joint_sibling";
     const SUBQUOTA: RequestSubquota = RequestSubquota::StateClaim;
-    const STREAM: RequestStream = RequestStream::Joint(UnansweredRequests::AtMost(UNANSWERED));
+}
+
+/// A request type on a separate lane (`BranchClaim`).
+#[derive(Debug, Clone, Archive, Serialize, Deserialize)]
+struct SeparateLaneRequest(JointRequest);
+
+impl InterconnectRequest for SeparateLaneRequest {
+    type Response = JointResponse;
+
+    const NAME: &'static str = "test_joint_separate";
+    const SUBQUOTA: RequestSubquota = RequestSubquota::BranchClaim;
 }
 
 /// What the peer's handler does with the requests it is sent.
@@ -187,13 +190,22 @@ impl JointPeers {
             })
             .assured("the handler registers once");
         holder
-            .register_handler::<BoundedRequest, _, _>({
+            .register_handler::<SiblingLaneRequest, _, _>({
                 let handling = StdArc::clone(&handling);
-                move |_context, BoundedRequest(request)| {
+                let released = released.clone();
+                move |_context, SiblingLaneRequest(request)| {
                     Handling::answer(StdArc::clone(&handling), released.clone(), request)
                 }
             })
-            .assured("the handler registers once");
+            .assured("the sibling handler registers once");
+        holder
+            .register_handler::<SeparateLaneRequest, _, _>({
+                let handling = StdArc::clone(&handling);
+                move |_context, SeparateLaneRequest(request)| {
+                    Handling::answer(StdArc::clone(&handling), released.clone(), request)
+                }
+            })
+            .assured("the separate-lane handler registers once");
         Self {
             requester,
             holder,
@@ -303,8 +315,9 @@ fn answer_to(number: u64) -> JointResponse {
 #[nervix_primitives::test]
 async fn any_number_of_unanswered_requests_share_one_stream_and_hold_no_later_one_back() {
     let peers = JointPeers::connect().await;
-    let streams: u64 = PoolClass::Commands
-        .stream_slots_per_connection()
+    let streams: u64 = peers
+        .requester
+        .stream_slots_per_connection(PoolClass::Commands)
         .arch_into();
     let unanswered = streams
         .checked_add(1)
@@ -334,76 +347,103 @@ async fn any_number_of_unanswered_requests_share_one_stream_and_hold_no_later_on
     peers.stop().await;
 }
 
-/// A kind that limits how many of its requests wait at the peer keeps the others on their own node,
-/// and sends each once one before it was answered.
+/// Distinct request types assigned to the same lane share one joint stream, while a request on a
+/// different lane opens its own stream independently.
 #[nervix_primitives::test]
-async fn a_bounded_kind_keeps_the_requests_above_its_limit_on_their_own_node() {
+async fn distinct_request_types_on_one_lane_share_a_stream_while_other_lanes_stay_separate() {
     let peers = JointPeers::connect().await;
-    let mut callers = Vec::new();
-    for number in 0..5 {
-        let request = JointRequest::new(number, Answered::OnRelease);
-        callers.push(peers.start(BoundedRequest(request)));
-    }
-    eventually("the peer holds as many requests as may wait there", || {
-        peers.held() == UNANSWERED.get()
+    let first = peers.hold(1).await;
+    let sibling = peers.start(SiblingLaneRequest(JointRequest::new(
+        2,
+        Answered::OnRelease,
+    )));
+    eventually(
+        "the sibling request reaches the peer on the same lane",
+        || peers.held() == 2,
+    )
+    .await;
+    assert_eq!(
+        peers.leased_streams(),
+        1,
+        "two distinct request types on the same lane share one stream"
+    );
+
+    let separate = peers.start(SeparateLaneRequest(JointRequest::new(
+        3,
+        Answered::OnRelease,
+    )));
+    eventually("the separate-lane request reaches the peer", || {
+        peers.held() == 3
     })
     .await;
-    // The requests of another kind share another stream.
-    assert_eq!(peers.ask(5).await, answer_to(5));
+    assert_eq!(
+        peers.leased_streams(),
+        2,
+        "a different lane opens a second independent stream"
+    );
 
     peers.release();
-    for (number, request) in (0..5).zip(callers) {
+    for (number, request) in [(1, first), (2, sibling), (3, separate)] {
         let answer = finished(request).await.assured("the peer answers it");
-        assert_eq!(answer, answer_to(number), "each caller gets its own answer");
+        assert_eq!(answer, answer_to(number));
     }
-    assert_eq!(peers.held(), 5, "every request reached the peer");
-    let one_of_another_kind = 1;
-    assert!(
-        peers.handling.most_at_work.load(Ordering::Acquire)
-            <= UNANSWERED.get() + one_of_another_kind,
-        "the peer never has more requests of the kind than may wait there"
-    );
     peers.stop().await;
 }
 
-/// A caller that leaves while its request waits for its turn takes the request with it, and one that
-/// leaves while the peer holds its request gives its turn to the next caller.
+/// A process-epoch fence that disagrees with the connected peer fails its own caller locally with
+/// `PeerRestarted` without disturbing other callers sharing the same joint stream.
 #[nervix_primitives::test]
-async fn a_caller_of_a_bounded_kind_that_leaves_gives_its_turn_to_the_next_one() {
+async fn a_mismatched_process_fence_fails_locally_without_disturbing_the_lane() {
     let peers = JointPeers::connect().await;
-    let mut held = Vec::new();
-    for number in 0..2 {
-        let request = JointRequest::new(number, Answered::OnRelease);
-        held.push(peers.start(BoundedRequest(request)));
-    }
-    eventually("the peer holds as many requests as may wait there", || {
-        peers.held() == UNANSWERED.get()
-    })
-    .await;
-    let never_sent = peers.start(BoundedRequest(JointRequest::new(2, Answered::OnRelease)));
-    never_sent.abort();
-    assert!(never_sent.await.is_err(), "the caller left");
-    let next = peers.start(BoundedRequest(JointRequest::new(3, Answered::AtOnce)));
-    assert_eq!(peers.held(), UNANSWERED.get());
+    let held = peers.hold(1).await;
+    let current_epoch = peers
+        .holder
+        .next_coordination_identity()
+        .assured("holder allocates a coordination identity")
+        .process_epoch();
+    let stale_epoch = current_epoch.wrapping_add(1);
 
-    let leaves = held.remove(0);
-    leaves.abort();
-    let answer = finished(next)
-        .await
-        .assured("the peer answers the request whose turn came");
-    assert_eq!(answer, answer_to(3));
-    assert_eq!(peers.given_up(), 1, "only the held request was withdrawn");
+    let refused = timeout(
+        WAIT,
+        peers.requester.request_to_process(
+            &peers.node,
+            stale_epoch,
+            JointRequest::new(2, Answered::AtOnce),
+        ),
+    )
+    .await
+    .assured("a mismatched process fence resolves locally at once")
+    .expect_err("a stale process epoch must fail with PeerProcessChanged");
+    assert!(
+        matches!(
+            refused.current_context(),
+            RequestError::PeerProcessChanged {
+                expected,
+                actual,
+                ..
+            } if *expected == stale_epoch && *actual == current_epoch
+        ),
+        "{refused:?}"
+    );
+
+    let matched = timeout(
+        WAIT,
+        peers.requester.request_to_process(
+            &peers.node,
+            current_epoch,
+            JointRequest::new(3, Answered::AtOnce),
+        ),
+    )
+    .await
+    .assured("a matching process fence runs on the open lane")
+    .assured("the peer answers a matching process epoch");
+    assert_eq!(matched, answer_to(3));
 
     peers.release();
-    for request in held {
-        let answer = finished(request).await.assured("the peer answers it");
-        assert_eq!(answer, answer_to(1));
-    }
-    assert_eq!(
-        peers.held(),
-        UNANSWERED.get(),
-        "a request whose caller left before its turn is never sent"
-    );
+    let answer = finished(held)
+        .await
+        .assured("the held request still completes");
+    assert_eq!(answer, answer_to(1));
     peers.stop().await;
 }
 
