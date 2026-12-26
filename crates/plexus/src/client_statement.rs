@@ -2224,13 +2224,13 @@ mod tests {
             ("DELETE REORDERER held STATE ", Vec::new()),
             ("DELETE CORRELATOR settle STATE ", Vec::new()),
             ("DELETE WINDOW PROCESSOR latency STATE ", Vec::new()),
-            ("DELETE INFERENCER score STATE ", Vec::new()),
+            ("DELETE INFERENCER score STATE ", vec!["state"]),
             ("UPDATE RELAY events MATERIALIZED STATE ", vec!["record"]),
             ("UPDATE DEDUPLICATOR seen STATE ", Vec::new()),
             ("UPDATE REORDERER held STATE ", Vec::new()),
             ("UPDATE CORRELATOR settle STATE ", Vec::new()),
             ("UPDATE WINDOW PROCESSOR latency STATE ", Vec::new()),
-            ("UPDATE INFERENCER score STATE ", Vec::new()),
+            ("UPDATE INFERENCER score STATE ", vec!["state"]),
         ] {
             let mut tables = Vec::new();
             for offer in offered {
