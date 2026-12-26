@@ -364,11 +364,28 @@ impl RelayUnitRef {
 }
 
 impl DomainExecution {
+    /// The units of `relay` whose owner task this execution runs, in unit order.
+    pub(super) fn relay_owner_units(&self, relay: &RelayName) -> impl Iterator<Item = Unit> {
+        self.relay_owner_tasks
+            .range(RelayUnitRef::units_of(relay))
+            .map(|(owned, _)| owned.unit)
+    }
+
     /// Keeps every record that fails in an emitter from now on from that emitter's error arms, so
     /// the emitter's answer to the teardown counts it.
     pub(super) fn keep_emitter_failures(&self) {
         for emitter_task in self.emitter_tasks.values() {
             emitter_task.cut_report.keep_failures();
+        }
+    }
+
+    /// Stops every reingestor of this execution from resuming parked `REQUIRED WAIT` batches once
+    /// a stop's teardown or a node's save is about to record what it cuts.
+    pub(super) fn freeze_reingestor_required_waits(&self) {
+        for tasks in self.reingestor_tasks.values() {
+            for task in tasks {
+                task.freeze_required_waits();
+            }
         }
     }
 
@@ -1250,6 +1267,7 @@ impl Runtime {
                         domain,
                         shutdown_tx: &shutdown_tx,
                         codecs: &codecs,
+                        endpoint_routes: &endpoint_routes,
                         deps,
                     },
                     emitter,

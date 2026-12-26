@@ -20,6 +20,9 @@
 
 use error_stack::Report;
 use nervix_connector::{EmitterRecordPosition, EmitterWriteError, RejectedEmitterMember};
+use nervix_connector_otel_declarations::{
+    histogram_fields, log_fields, number_fields, trace_fields,
+};
 use nervix_models::{ConnectorKind, FieldPath, MappedValueType, Timestamp};
 use thiserror::Error;
 
@@ -42,7 +45,7 @@ pub(super) enum OtelRecordError {
     /// The emitter maps nothing to a key every histogram point requires.
     #[error("OTEL VALUES requires key '{key}'")]
     UnmappedValue { key: &'static str },
-    #[error("OTEL metric VALUES requires key 'value'")]
+    #[error("OTEL metric VALUES requires key '{key}'", key = number_fields::VALUE.key)]
     UnmappedMetricValue,
     #[error("OTEL VALUES key '{key}' cannot be NULL")]
     NullValue { key: &'static str },
@@ -55,20 +58,33 @@ pub(super) enum OtelRecordError {
         key: &'static str,
         expected: MappedValueType,
     },
-    #[error("OTEL severity_number is not I32")]
+    #[error("OTEL {key} is not I32", key = log_fields::SEVERITY_NUMBER.key)]
     SeverityNumberType,
-    #[error("OTEL severity_number must be in the range 0..=24")]
+    #[error(
+        "OTEL {key} must be in the range 0..=24",
+        key = log_fields::SEVERITY_NUMBER.key
+    )]
     SeverityNumberRange,
-    #[error("OTEL span kind must be INTERNAL, SERVER, CLIENT, PRODUCER, or CONSUMER")]
+    #[error(
+        "OTEL span {key} must be INTERNAL, SERVER, CLIENT, PRODUCER, or CONSUMER",
+        key = trace_fields::KIND.key
+    )]
     SpanKind,
-    #[error("OTEL span status_code must be UNSET, OK, or ERROR")]
+    #[error(
+        "OTEL span {key} must be UNSET, OK, or ERROR",
+        key = trace_fields::STATUS_CODE.key
+    )]
     SpanStatusCode,
     /// A trace or span identifier of another length, or with a character that is no digit.
     #[error("OTEL {key} must contain exactly {digits} hexadecimal characters")]
     IdentifierDigits { key: &'static str, digits: usize },
     #[error("OTEL {key} cannot be all zeroes")]
     ZeroIdentifier { key: &'static str },
-    #[error("OTEL histogram bucket_counts length must equal explicit_bounds length plus one")]
+    #[error(
+        "OTEL histogram {buckets} length must equal {bounds} length plus one",
+        buckets = histogram_fields::BUCKET_COUNTS.key,
+        bounds = histogram_fields::EXPLICIT_BOUNDS.key
+    )]
     BucketCountsLength,
     #[error("OTEL {key} cannot be before the Unix epoch")]
     BeforeUnixEpoch { key: &'static str },
@@ -94,11 +110,11 @@ impl OtelRecordError {
             | Self::ZeroIdentifier { key }
             | Self::BeforeUnixEpoch { key }
             | Self::Value { key } => key,
-            Self::UnmappedMetricValue | Self::NullMetricValue => "value",
-            Self::SeverityNumberType | Self::SeverityNumberRange => "severity_number",
-            Self::SpanKind => "kind",
-            Self::SpanStatusCode => "status_code",
-            Self::BucketCountsLength => "bucket_counts",
+            Self::UnmappedMetricValue | Self::NullMetricValue => number_fields::VALUE.key,
+            Self::SeverityNumberType | Self::SeverityNumberRange => log_fields::SEVERITY_NUMBER.key,
+            Self::SpanKind => trace_fields::KIND.key,
+            Self::SpanStatusCode => trace_fields::STATUS_CODE.key,
+            Self::BucketCountsLength => histogram_fields::BUCKET_COUNTS.key,
         }
     }
 

@@ -1,0 +1,377 @@
+//! The task that returns the acknowledgements of one delivery's rows to the node that registered
+//! them.
+//!
+//! Layer: data plane.
+//!
+//! - **Owns.** The watches of one admitted delivery's rows: each row's wait for its next report, the
+//!   one place its reports go to the registrar's acknowledgement stream from, the reports whose
+//!   confirmation it awaits, and the return of each ended watch's memory.
+//! - **Depends on.** Acknowledgement completions, the registrar's presence, the remote dispatcher
+//!   and membership's word that the registrar's node left.
+//! - **Must not know.** How a stream carries an acknowledgement, the relay that took the delivery
+//!   in, or what its rows hold.
+//!
+//! A delivery can carry hundreds of thousands of rows, and each owes a report every alive interval
+//! and an outcome at its end. The task therefore keeps little per row. A row either waits for its
+//! next report, or its report is under way and only the report's place in line is kept. The task
+//! itself hands the reports over, one after the other: the stream takes them no faster than it
+//! writes them, so more of them prepared at once would hold memory and go no sooner. The stream
+//! confirms them in the order it took them, so the task awaits the oldest one alone.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
+)]
+#![cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "a receiver reports every row of every admitted delivery on its alive interval \
+                  and once with its outcome"
+    )
+)]
+
+use std::collections::VecDeque;
+
+use futures_util::future::{Fuse, FusedFuture as _, FutureExt as _};
+use nervix_interconnect::{
+    AcknowledgementUnderWay, RemoteAckWatchCharge, RetryEnd, TransportError,
+};
+use nervix_primitives::task::{WithinBudget, within_budget};
+
+use super::{
+    remote_dispatch::{
+        RemoteAckWatch, RemoteAckWatchReport, RemoteDispatchError, RemoteDispatcher,
+    },
+    *,
+};
+
+/// Returns the acknowledgements of one delivery's rows to the node that registered them.
+pub(super) struct RemoteAckWatcher {
+    /// The domain the delivery's rows belong to, which the watcher's log lines name.
+    pub(super) domain: DomainName,
+    pub(super) dispatcher: StdArc<RemoteDispatcher>,
+    /// The acknowledgement timing the delivery captured.
+    pub(super) timing: nervix_models::RemoteAckTiming,
+}
+
+/// A row whose next report is due.
+struct DueReport {
+    watch: RemoteAckWatch,
+    /// What the row's root came to, or `None` when its alive interval passed without that.
+    progress: Option<AckProgress>,
+}
+
+/// A report the registrar's stream took, whose confirmation is awaited.
+struct ReportUnderWay {
+    watch: RemoteAckWatch,
+    outcome: RemoteAckOutcome,
+    acknowledgement: AcknowledgementUnderWay,
+}
+
+/// What the task keeps of its rows in the order they came. A row returns its share of the delivery's
+/// memory as it ends, so no list sized for the whole delivery may outlast its rows: a line gives half
+/// its room back once it uses less than a third of it.
+struct Line<T> {
+    entries: VecDeque<T>,
+}
+
+/// A report the registrar's node took, or whose delivery failed.
+struct EndedReport {
+    watch: RemoteAckWatch,
+    outcome: RemoteAckOutcome,
+    delivered: Result<(), Report<TransportError>>,
+}
+
+/// What one turn of the watcher came to.
+enum Turn {
+    /// A row's next report is due.
+    Due(DueReport),
+    /// The oldest report under way ended.
+    Ended(EndedReport),
+    /// Membership no longer lists the registrar's node, so no report under way is waited for.
+    RegistrarLeft,
+}
+
+impl ReportUnderWay {
+    /// The report, ended with `delivered`.
+    fn ended(self, delivered: Result<(), Report<TransportError>>) -> EndedReport {
+        let Self { watch, outcome, .. } = self;
+        EndedReport {
+            watch,
+            outcome,
+            delivered,
+        }
+    }
+}
+
+impl<T> Line<T> {
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn push(&mut self, entry: T) {
+        self.entries.push_back(entry);
+    }
+
+    /// Takes the first entry out.
+    fn take_first(&mut self) -> Option<T> {
+        let first = self.entries.pop_front()?;
+        let room = self.entries.capacity();
+        if self.entries.len() < room / 3 {
+            self.entries.shrink_to(room / 2);
+        }
+        Some(first)
+    }
+}
+
+impl Line<ReportUnderWay> {
+    /// Waits until the oldest report ends, and takes it out. A wait dropped before that leaves every
+    /// report in its place.
+    async fn oldest_ended(&mut self) -> EndedReport {
+        let Some(oldest) = self.entries.front_mut() else {
+            return std::future::pending().await;
+        };
+        let delivered = oldest.acknowledgement.confirmation().await;
+        self.take_first()
+            .verified("the wait for the oldest report just ended")
+            .ended(delivered)
+    }
+}
+
+/// The failure of a report whose registrar's node, `registrar`, membership no longer lists.
+fn registrar_left(registrar: &ClusterNodeName) -> Report<TransportError> {
+    Report::new(TransportError::Undeliverable {
+        peer: registrar.clone(),
+        end: RetryEnd::MemberLeft,
+    })
+}
+
+impl RemoteAckWatcher {
+    /// Returns what becomes of each row of `watches`, one admitted delivery's, until the node that
+    /// registered them took every outcome or nothing more can reach it. `charge` covers the rows
+    /// and this task. Each watch returns its share as it ends, so a held delivery finds room as
+    /// soon as rows are reported rather than when the whole batch is.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the receiver batch owns the bounded set of row progress \
+                                   futures that this stream polls")
+    )]
+    pub(super) async fn run(self, watches: Vec<RemoteAckWatch>, mut charge: RemoteAckWatchCharge) {
+        let Some(first) = watches.first() else {
+            return;
+        };
+        // The node that sent the delivery registered every acknowledgement in it.
+        let registrar = first.registration.registrar.node_id().clone();
+        let mut waiting = FuturesUnordered::new();
+        let mut unstarted = Line {
+            entries: VecDeque::from(watches),
+        };
+        while let Some(watch) = unstarted.take_first() {
+            nervix_primitives::task::consume_budget().await;
+            waiting.push(self.until_due(watch));
+        }
+        let mut under_way = Line {
+            entries: VecDeque::new(),
+        };
+        // One wait for the node's departure serves every report of the delivery. A departure ends
+        // one report's wait, and the wait armed after it ends the next one's.
+        let mut departure = std::pin::pin!(Fuse::terminated());
+        while !waiting.is_empty() || !under_way.is_empty() {
+            nervix_primitives::task::consume_budget().await;
+            if departure.is_terminated() {
+                departure.set(self.dispatcher.interconnect.target_left(&registrar).fuse());
+            }
+            let awaits_confirmation = !under_way.is_empty();
+            let turn = nervix_primitives::select! {
+                biased;
+                ended = under_way.oldest_ended(), if awaits_confirmation => Turn::Ended(ended),
+                Some(due) = waiting.next() => Turn::Due(due),
+                () = departure.as_mut(), if awaits_confirmation => Turn::RegistrarLeft,
+            };
+            let ended = match turn {
+                Turn::Ended(ended) => ended,
+                Turn::RegistrarLeft => {
+                    let Some(oldest) = under_way.take_first() else {
+                        continue;
+                    };
+                    oldest.ended(Err(registrar_left(&registrar)))
+                }
+                Turn::Due(DueReport {
+                    mut watch,
+                    progress,
+                }) => {
+                    let outcome = match self.look(&mut watch, progress) {
+                        RemoteAckWatchReport::Send(outcome) => outcome,
+                        RemoteAckWatchReport::Release => {
+                            drop(watch);
+                            charge = charge.release_watch();
+                            continue;
+                        }
+                    };
+                    let handed = nervix_primitives::select! {
+                        biased;
+                        handed = self.hand_over(&watch, &outcome) => handed,
+                        () = departure.as_mut() => Err(registrar_left(&registrar)),
+                    };
+                    match handed {
+                        Ok(acknowledgement) => {
+                            under_way.push(ReportUnderWay {
+                                watch,
+                                outcome,
+                                acknowledgement,
+                            });
+                            continue;
+                        }
+                        Err(error) => EndedReport {
+                            watch,
+                            outcome,
+                            delivered: Err(error),
+                        },
+                    }
+                }
+            };
+            let terminal = !ended.outcome.is_progress();
+            let watch = self.conclude(ended).await;
+            if terminal {
+                // The registrar's node took the outcome or left the cluster, so the row's root
+                // stops counting here.
+                drop(watch);
+                charge = charge.release_watch();
+            } else {
+                waiting.push(self.until_due(watch));
+            }
+        }
+    }
+
+    /// The wait of one row until its next report is due: its root progressed, or the alive interval
+    /// passed. It is all a row that waits keeps beside its root, and it is polled only within the
+    /// task's cooperative budget, so a turn of a wide delivery costs what the rows due in it cost.
+    fn until_due(
+        &self,
+        mut watch: RemoteAckWatch,
+    ) -> WithinBudget<impl Future<Output = DueReport> + use<'_>> {
+        // Borrowed, because every row of the delivery keeps a wait of its own.
+        let alive_interval = &self.timing.remote_ack_alive_interval;
+        within_budget(async move {
+            let progress = nervix_primitives::declare_timer!(
+                silence,
+                "Receiver's per-row acknowledgement progress report",
+                nervix_primitives::time::timeout(
+                    *alive_interval,
+                    watch.completion.wait_for_progress()
+                )
+            )
+            .await;
+            DueReport {
+                watch,
+                progress: progress.ok(),
+            }
+        })
+    }
+
+    /// What `watch` sends after its root reported `progress` since the last look, by what this node
+    /// knows of the registrar's run now.
+    fn look(
+        &self,
+        watch: &mut RemoteAckWatch,
+        progress: Option<AckProgress>,
+    ) -> RemoteAckWatchReport {
+        let registrar = watch.registration.registrar.node_id();
+        let live = self
+            .dispatcher
+            .fault_injection
+            .registrar_live_view_override(self.dispatcher.local_node_id(), registrar)
+            .unwrap_or_else(|| self.dispatcher.cluster.live_node_incarnation(registrar));
+        let keeps_node = self.dispatcher.interconnect.target_is_live(registrar);
+        let report = watch.next_report(progress, live, keeps_node, Instant::now());
+        if let RemoteAckWatchReport::Release = report {
+            debug!(domain = self.domain.as_str(), ack_id = watch.registration.ack_id,
+                target_node = %watch.registration.registrar,
+                registrar = ?watch.registrar,
+                "stopped reporting a remote ack whose registrar run was replaced or whose node \
+                 left the cluster");
+        }
+        report
+    }
+
+    /// Hands `outcome`, the next report of `watch`, to the stream of the registrar's node, once the
+    /// stream has taken what was handed over before.
+    async fn hand_over(
+        &self,
+        watch: &RemoteAckWatch,
+        outcome: &RemoteAckOutcome,
+    ) -> Result<AcknowledgementUnderWay, Report<TransportError>> {
+        let ack = &watch.registration;
+        let registrar = ack.registrar.node_id();
+        let terminal = !outcome.is_progress();
+        trace!(domain = self.domain.as_str(), ack_id = ack.ack_id, target_node = %ack.registrar,
+            terminal, "sending remote ack progress");
+        if terminal {
+            let local = self.dispatcher.local_node_id();
+            let fault_injection = &self.dispatcher.fault_injection;
+            fault_injection
+                .hold_unsent_remote_acknowledgement_if_armed(local, ack)
+                .await;
+            if fault_injection.fails_remote_acknowledgement_send(local, registrar) {
+                return Err(Report::new(TransportError::Io(std::io::Error::from(
+                    std::io::ErrorKind::ConnectionReset,
+                ))));
+            }
+            #[cfg(feature = "testing")]
+            if let Some(broken) = fault_injection.take_link_break(
+                registrar,
+                crate::fault_injection::LinkBreakRequest::RecordAcknowledgement,
+            ) {
+                self.dispatcher
+                    .interconnect
+                    .break_link_on_next_acknowledgement_for_test(registrar.clone(), broken);
+            }
+        }
+        self.dispatcher
+            .interconnect
+            .hand_over_acknowledgement(registrar, ack.resolution(outcome.clone()))
+            .await
+    }
+
+    /// Concludes `ended` and returns its watch. A report that failed in a way a later send may avoid
+    /// goes again until the registrar's node takes it or leaves, while the delivery's other reports
+    /// wait: they take the same way. A report that failed in any other way is given up.
+    async fn conclude(&self, ended: EndedReport) -> RemoteAckWatch {
+        let EndedReport {
+            watch,
+            outcome,
+            delivered,
+        } = ended;
+        let Err(error) = delivered else {
+            return watch;
+        };
+        let ack = &watch.registration;
+        let registrar = ack.registrar.node_id();
+        let failure = match RetryEnd::after(&error) {
+            Some(end) => RemoteDispatcher::undelivered(registrar, end, Some(error)),
+            None => {
+                // Sending again takes more room than the rest of this task, and is rarely needed.
+                let again = Envelope::Ack(ack.resolution(outcome));
+                match Box::pin(self.dispatcher.dispatch(registrar, again)).await {
+                    Ok(()) => return watch,
+                    Err(failure) => failure,
+                }
+            }
+        };
+        if let RemoteDispatchError::TargetLeft { .. } = failure.current_context() {
+            debug!(domain = self.domain.as_str(), ack_id = ack.ack_id,
+                target_node = %ack.registrar,
+                "stopped returning remote ack progress to a node that left the cluster");
+        } else {
+            warn!(domain = self.domain.as_str(), ack_id = ack.ack_id,
+                target_node = %ack.registrar, error = %format_args!("{failure:#}"),
+                "failed to return remote ack progress");
+        }
+        watch
+    }
+}
+
+#[cfg(test)]
+#[path = "remote_ack_watcher_tests.rs"]
+mod tests;

@@ -13236,6 +13236,71 @@ async fn given_node_has_unreadable_generated_column_wasm_processor_fixture_resou
 }
 
 #[given(
+    expr = "node {string} has a WASM fixture emitting prices for two outputs in resource \
+            directory {string}"
+)]
+async fn given_node_has_decimal_output_wasm_processor_fixture(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    placeholder: String,
+) {
+    use arrow_array::Decimal128Array;
+
+    let price_type = ArrowDataType::Decimal128(5, 2);
+    let audit_type = ArrowDataType::Decimal128(6, 2);
+    let schema = StdArc::new(ArrowSchema::new(vec![
+        ArrowField::new("", price_type.clone(), false),
+        ArrowField::new("", audit_type.clone(), false),
+    ]));
+    let prices = Decimal128Array::from(vec![1_999, 100_000]).with_data_type(price_type);
+    let audit = Decimal128Array::from(vec![2_599, 100_000]).with_data_type(audit_type);
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![StdArc::new(prices), StdArc::new(audit)],
+    )
+    .expect("Arrow accepts the overflowing coefficient in the first generated column");
+    let mut writer =
+        StreamWriter::try_new(Vec::new(), &schema).expect("the generated column stream must open");
+    writer.write(&batch).expect("the guest must emit its batch");
+    let stream = writer.into_inner().expect("the stream must close");
+    // One input produces both rows at both destinations. Each output holds its share until that
+    // row arrives or its destination handles the validation error.
+    let source = WasmAckToken(1);
+    let sidecar = WasmAckSidecar {
+        rows: vec![
+            WasmOutputRow {
+                tokens: vec![source],
+                source_token: Some(source),
+            };
+            2
+        ],
+        ..WasmAckSidecar::default()
+    };
+    let output = WasmEnvelope::output(
+        stream,
+        vec![
+            WasmRoutedOutput::new(
+                "prices",
+                vec![WasmOutputColumnRef::generated(0)],
+                sidecar.clone(),
+            ),
+            WasmRoutedOutput::new(
+                "audited_prices",
+                vec![WasmOutputColumnRef::generated(1)],
+                sidecar,
+            ),
+        ],
+    );
+    place_generated_wasm_processor_fixture(
+        world,
+        &node_id,
+        &placeholder,
+        static_wasm_output_fixture(&output),
+    )
+    .await;
+}
+
+#[given(
     expr = "node {string} has a WASM fixture returning an uninitialized column to relay {string} \
             in resource directory {string}"
 )]
@@ -13785,7 +13850,7 @@ fn unreadable_generated_column_wasm_fixture(
     defect: GeneratedColumnDefect,
 ) -> Vec<u8> {
     let generated_arrow_ipc_batch = defect.stream();
-    let encoded = WasmEnvelope::output(
+    let envelope = WasmEnvelope::output(
         generated_arrow_ipc_batch,
         vec![WasmRoutedOutput::new(
             output_relay,
@@ -13795,9 +13860,15 @@ fn unreadable_generated_column_wasm_fixture(
                 ..WasmAckSidecar::default()
             },
         )],
-    )
-    .encode()
-    .expect("the WASM output fixture must encode");
+    );
+    static_wasm_output_fixture(&envelope)
+}
+
+/// Emits a prepared output once per guest callback.
+fn static_wasm_output_fixture(envelope: &WasmEnvelope) -> Vec<u8> {
+    let encoded = envelope
+        .encode()
+        .expect("the WASM output fixture must encode");
     let encoded_wat = encoded
         .iter()
         .map(|byte| format!("\\{byte:02x}"))
@@ -39101,6 +39172,141 @@ async fn assert_empty_prometheus_exposition(
         );
         let body = response.bytes().await.expect("the scrape body can be read");
         assert!(body.is_empty(), "{node} answered with {body:?}");
+    }
+}
+
+async fn scrape_all_nodes_prometheus_exposition(
+    world: &ScenarioWorld,
+    host: &str,
+    path: &str,
+) -> Vec<(String, String)> {
+    let mut results = Vec::new();
+    for node in world.cluster().node_ids() {
+        let response = world
+            .cluster()
+            .request_endpoint(&node, reqwest::Method::GET, host, path, None)
+            .await
+            .unwrap_or_else(|error| panic!("could not scrape {node}: {error}"));
+        assert_eq!(response.status(), reqwest::StatusCode::OK, "{node}");
+        assert_eq!(
+            response.headers()[reqwest::header::CONTENT_TYPE],
+            "text/plain; version=0.0.4; charset=utf-8",
+            "{node}"
+        );
+        let body = response.text().await.expect("the scrape body is UTF-8");
+        results.push((node, body));
+    }
+    results
+}
+
+#[then(
+    expr = "within {string} exactly one node serves Prometheus exposition lines for host {string} \
+            path {string} and all other nodes serve empty exposition"
+)]
+async fn then_exactly_one_node_serves_prometheus_exposition(
+    world: &mut ScenarioWorld,
+    timeout: String,
+    host: String,
+    path: String,
+    #[step] step: &Step,
+) {
+    let duration = parse_duration_text(&timeout).expect("valid timeout duration");
+    let deadline = Instant::now() + duration;
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let expected: Vec<String> = expand_placeholders(world, docstring(step))
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    loop {
+        let scrapes = scrape_all_nodes_prometheus_exposition(world, &host, &path).await;
+        let non_empty: Vec<&(String, String)> = scrapes
+            .iter()
+            .filter(|(_, body)| !body.is_empty())
+            .collect();
+        if non_empty.len() == 1
+            && expected
+                .iter()
+                .all(|line| non_empty[0].1.lines().any(|actual| actual == line))
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Prometheus exposition for host '{host}' path '{path}' did not match within \
+             {timeout}; expected single non-empty owner with {expected:?}, got {scrapes:?}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[then(
+    expr = "within {string} the Prometheus exposition across all nodes for host {string} path \
+            {string} serves each series on one owning node"
+)]
+async fn then_prometheus_exposition_across_nodes_serves_each_series_once(
+    world: &mut ScenarioWorld,
+    timeout: String,
+    host: String,
+    path: String,
+    #[step] step: &Step,
+) {
+    let duration = parse_duration_text(&timeout).expect("valid timeout duration");
+    let deadline = Instant::now() + duration;
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let expected: Vec<String> = expand_placeholders(world, docstring(step))
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    loop {
+        let scrapes = scrape_all_nodes_prometheus_exposition(world, &host, &path).await;
+        let all_matched = expected.iter().all(|line| {
+            let matches = scrapes
+                .iter()
+                .filter(|(_, body)| body.lines().any(|actual| actual == line))
+                .count();
+            if line.starts_with('#') {
+                matches >= 1
+            } else {
+                matches == 1
+            }
+        });
+        if all_matched {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Prometheus exposition across nodes for host '{host}' path '{path}' did not match \
+             within {timeout}; expected {expected:?}, got {scrapes:?}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[then(
+    expr = "the Prometheus exposition across all nodes for host {string} path {string} does not \
+            contain {string}"
+)]
+async fn then_prometheus_exposition_does_not_contain(
+    world: &mut ScenarioWorld,
+    host: String,
+    path: String,
+    forbidden: String,
+) {
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let forbidden = expand_placeholders(world, &forbidden);
+    let scrapes = scrape_all_nodes_prometheus_exposition(world, &host, &path).await;
+    for (node, body) in scrapes {
+        assert!(
+            !body.contains(&forbidden),
+            "node '{node}' unexpectedly exposed '{forbidden}' in:\n{body}"
+        );
     }
 }
 

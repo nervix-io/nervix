@@ -20,6 +20,8 @@ use bytes::Bytes;
 use http::Request;
 use http_body_util::{BodyExt as _, Full};
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_connector::ClientConfigReader;
+use nervix_connector_http_declarations as http_decl;
 use nervix_models::{
     HttpBodyMode, HttpHeaderLimits, HttpMethod, HttpOrigin, HttpRequestHeader,
     HttpRequestHeaderValue,
@@ -347,8 +349,12 @@ fn bolero_requests_carry_every_declared_field_on_every_route() {
         .with_type::<RequestCase>()
         .for_each(|case| {
             let (declared, body) = case.head_and_body();
-            let head = SentHead::open(declared.clone(), &[], HttpHeaderLimits::default())
-                .assured("every generated head opens");
+            let head = SentHead::open(
+                declared.clone(),
+                ClientConfigReader::for_connector::<http_decl::HttpDeclarations>(&[]),
+                HttpHeaderLimits::default(),
+            )
+            .assured("every generated head opens");
             assert_eq!(opened_fields(&head), declared_fields(&declared));
             let authorization = case.authorization();
             let (version, form) = case.sent_as(&authorization);

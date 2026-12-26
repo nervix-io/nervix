@@ -743,6 +743,14 @@ receiver's retention contract in [Ordering, Retry, And
 Reconciliation](./interconnect.md#ordering-retry-and-reconciliation). They say nothing about a
 receiver restart, which the next group covers.
 
+`unconfirmed_acknowledgements_go_again_in_order_on_the_next_stream` (seed 117) sends six
+acknowledgements on the [acknowledgement stream](./interconnect.md#the-acknowledgement-stream) and
+drops every packet the receiver sends back once it took two, so no receipt arrives, then repairs
+the link. The sender opens its next stream and sends every unconfirmed acknowledgement again, in
+order: the receiver takes each at least once and the first arrival of each in the order it was
+sent, and every send completes once its acknowledgement is confirmed. The case claims nothing about
+how long the broken connection takes to retire, which the pings decide.
+
 ### Receiver Restart
 
 The restart cases lose the reply at one of two milestones, after the Arrow body entered the
@@ -786,7 +794,7 @@ host checks its pool connections per peer, leased streams per connection, admiss
 and subquota, and memory budgets against their configured bounds, and the jobs each CPU semaphore
 runs against its permits.
 
-Key transitions assert exact values. The stalled peer holds all 32 shared management streams of its
+Key transitions assert exact values. The stalled peer holds all 34 shared management streams of its
 connection while liveness, cancellation, and discovery still use the reserved streams, and one more
 shared operation waits for a stream until its caller's own deadline. A burst of eleven shared bulk
 requests encodes one at a time, because each leases the peer's one shared bulk stream before it
@@ -803,7 +811,9 @@ metadata, until cancellation and release of the borrowed intake.
 The fixture then holds the stalled link. The probe's protocol deadline ends the hub's probe to the
 stalled peer while the healthy peer keeps exchanging every traffic class. Removing the stalled peer
 from membership ends the hub's operations to it and closes the hub's pools to it at once, without
-that peer's cooperation. Tearing the stalled host down while the link is still held closes the
+that peer's cooperation. The one management stream the hub still leases then is its acknowledgement
+stream to the healthy peer, which it opened to answer that peer's relay batches and keeps open in a
+slot of the stream's own subquota. Tearing the stalled host down while the link is still held closes the
 connections the hub opened to it at once, together with the handlers still waiting to answer, and
 releasing the link closes the hub's inbound connections from the torn-down peer. The [Traffic And
 Resource Isolation](./interconnect.md#traffic-and-resource-isolation) contract is what these values
@@ -888,6 +898,7 @@ never cited as durability evidence.
 | Test | Seeds | Simulated duration / steps / real time | Observation |
 | --- | --- | --- | --- |
 | `whole_nodes_run_the_graph_through_client_sessions` | 41 | 300 s / 30,000 / 45 s | Three nodes elect a leader. A native client creates the graph and publishes an Arrow batch. Each node answers cluster status and an inspection of the deduplicator's key. The session listener dates its HTTP response in simulated time |
+| `whole_nodes_report_forwarded_producer_rows_through_reply_loss_and_partition` | 41 | 300 s / 30,000 / 45 s per plan | A producer attaches through a follower and submits one good row and one rejected row to the owner. The intact connection gives the exact mixed result. Loss of the owner's reply or a partition while the good row waits for its acknowledgement gives a whole-batch unknown outcome |
 | `whole_nodes_replay_partition_restart_and_leader_loss_during_relocation` | 41 | 300 s / 30,000 / 45 s | The majority commits with a peer isolated. That peer restarts using its files. A leader crash during a relocation triggers an election, and the surviving nodes move the deduplicator with its key |
 | `whole_nodes_resume_placement_work_after_a_partition_and_election` | 41 | 300 s / 30,000 / 45 s | A joining node announces its record after a partition heals. It retries a lost admission read when it can reach the leader again. After leadership moves during a pause in probe results, the new leader withdraws an existing loss verdict using the evidence it already has |
 | `whole_nodes_commit_statements_while_the_leader_cannot_reach_a_relay_owner` | 41 | 300 s / 30,000 / 45 s | The ingestor runs on the leader and feeds a relay on a follower while a producer keeps sending. The leader then loses every packet it sends to that follower, the case the chaos `partition-asymmetric` entry runs. Once the cluster records the follower's run lost, every statement through the third node commits within 10 s, for 45 s: longer than one entity gate deadline, so a failover swap that waited for the lost follower would hold one. A delivery the leader had begun to that follower stops asking what became of it once the swap withdrew its route and the leader's probes of the follower fail, and gives the swap its dispatch gate back |

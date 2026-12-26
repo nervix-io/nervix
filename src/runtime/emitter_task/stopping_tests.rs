@@ -26,7 +26,7 @@ use nervix_models::{
 use nervix_primitives::time::timeout;
 
 use super::{
-    drop_tests::{DeliveredRow, EmitterSetup, OBSERVATION, PLAIN, RunningEmitter},
+    drop_tests::{DeliveredRow, EmitterSetup, OBSERVATION, Order, PLAIN, RunningEmitter},
     *,
 };
 use crate::{
@@ -232,10 +232,15 @@ impl RunningEmitter {
 
     /// Has the relay hand on `batches` batches of one record each and returns the records.
     fn relay_records(&self, batches: usize) -> Vec<DeliveredRow> {
-        let mut waiting = Vec::with_capacity(batches);
-        let mut records = Vec::with_capacity(batches);
-        for _ in 0..batches {
-            let (batch, rows) = self.batch_of(&[PLAIN]);
+        self.relay_orders(&vec![PLAIN; batches])
+    }
+
+    /// Has the relay hand on one batch per entry in `orders` and returns their records.
+    fn relay_orders(&self, orders: &[Order]) -> Vec<DeliveredRow> {
+        let mut waiting = Vec::with_capacity(orders.len());
+        let mut records = Vec::with_capacity(orders.len());
+        for order in orders {
+            let (batch, rows) = self.batch_of(&[*order]);
             waiting.push(batch);
             records.extend(rows);
         }
@@ -310,8 +315,8 @@ impl RunningEmitter {
             .assured("a relay without an assigned owner originates its state here")
     }
 
-    /// Publishes the state every batch of [`CONSUMED_WITH_STATE`] waits for.
-    async fn publish_setting(&self, settings: &mut MaterializedRelayStateOriginator) {
+    /// Builds the row that satisfies the `settings` materialized state dependency.
+    fn setting_row(&self) -> RuntimeRow {
         let schema = self
             .runtime
             .domain_routing(&self.domain)
@@ -321,7 +326,7 @@ impl RunningEmitter {
             .get(&named::<RelayName>("settings"))
             .assured("the fixture declares the relay")
             .clone();
-        let row = schema
+        schema
             .batch_from_test_rows([[(
                 "label".to_string(),
                 RuntimeValue::String("ready".to_string()),
@@ -334,7 +339,12 @@ impl RunningEmitter {
                     Timestamp::from_unix_nanos(1),
                 ),
             )
-            .assured("the batch has its one row");
+            .assured("the batch has its one row")
+    }
+
+    /// Publishes the state every batch of [`CONSUMED_WITH_STATE`] waits for.
+    async fn publish_setting(&self, settings: &mut MaterializedRelayStateOriginator) {
+        let row = self.setting_row();
         self.runtime
             .apply_materialized_stream_records(settings, &None, [row])
             .await
@@ -519,9 +529,32 @@ fn a_save_leaves_the_input_of_a_retry_to_the_nodes_that_go_on_with_its_domain() 
     });
 }
 
-/// An emitter that waits for required state waits for it inside the step that took the batch, and the
-/// retry of what it already holds waits with it. So it leaves its input in its relay while its
-/// domain stops too, and a destination that comes back still gets the record the emitter retries.
+/// Decodes the `amount` values of one client emitter delivery in row order.
+fn delivered_amounts(delivery: &ClientEmitterDelivery) -> Vec<i64> {
+    let reader = arrow_ipc::reader::StreamReader::try_new(
+        std::io::Cursor::new(delivery.payload.body.as_ref()),
+        None,
+    )
+    .assured("client consumer deliveries carry valid Arrow IPC streams");
+    let mut amounts = Vec::new();
+    for batch in reader {
+        let batch = batch.assured("each IPC batch decodes");
+        let column = batch
+            .column_by_name("amount")
+            .assured("order rows carry an amount column")
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .assured("amount is an I64 column");
+        for index in 0..column.len() {
+            amounts.push(column.value(index));
+        }
+    }
+    amounts
+}
+
+/// While a retry holds one record during a stop, a later batch whose required state was removed
+/// parks on `REQUIRED WAIT` without holding up the retry: the stop drains the relay into the
+/// emitter, and a destination that comes back still receives the retried record.
 #[test]
 fn a_retry_goes_on_while_the_next_batch_would_wait_for_required_state() {
     on_a_node_worker_stack(async {
@@ -541,7 +574,15 @@ fn a_retry_goes_on_while_the_next_batch_would_wait_for_required_state() {
             .delete_materialized_stream_key(&mut settings, &None)
             .assured("the fixture owns the state it removes");
         let waiting = emitter.relay_records(1);
-        let_every_task_go_on().await;
+        emitter
+            .wait_until_it_reports(
+                "the later batch parks on required state without holding up the retry",
+                &[
+                    (StopWaitKind::EmitterRetry, 1),
+                    (StopWaitKind::RequiredWait, 1),
+                ],
+            )
+            .await;
 
         let mut consumer = emitter.attach_consumer().await;
         let offered = emitter.wait_until_offered(&mut consumer).await;
@@ -551,7 +592,265 @@ fn a_retry_goes_on_while_the_next_batch_would_wait_for_required_state() {
             .assured("the emitter waits for the answer");
 
         assert_done(retried).await;
+        emitter
+            .wait_until_it_reports(
+                "the second batch stays parked on required state",
+                &[(StopWaitKind::RequiredWait, 1)],
+            )
+            .await;
         drop(waiting);
+    });
+}
+
+/// While its domain runs, an emitter waiting on `REQUIRED WAIT` holds its relay back so later
+/// records stay in arrival order behind the waiting batch. Once a stop begins on every node, it
+/// takes queued input into its ordered `REQUIRED WAIT` queue so the stop can rest. Calling the
+/// stop off restores backpressure, and when state arrives every record is delivered in original
+/// arrival order.
+#[test]
+fn a_required_wait_emitter_takes_queued_input_only_while_its_domain_stops() {
+    on_a_node_worker_stack(async {
+        let emitter = EmitterSetup::new(CONSUMED_WITH_STATE).start().await;
+        let mut settings = emitter.settings();
+        let mut records = emitter.relay_orders(&[Order::with_amount(1)]);
+        emitter
+            .wait_until_it_reports(
+                "the first batch waits for required state",
+                &[(StopWaitKind::RequiredWait, 1)],
+            )
+            .await;
+        records.extend(emitter.relay_orders(&[
+            Order::with_amount(2),
+            Order::with_amount(3),
+            Order::with_amount(4),
+        ]));
+        let_every_task_go_on().await;
+        assert_eq!(
+            emitter.holds(),
+            BTreeMap::from([
+                (StopWaitKind::RelayBatches, WAITING.arch_into()),
+                (StopWaitKind::RequiredWait, 1),
+            ]),
+            "a running domain's relay is held back behind a REQUIRED WAIT"
+        );
+
+        emitter.commit(DomainStatus::Stopping);
+        emitter
+            .wait_until_it_reports(
+                "the stopping domain's emitter takes what its relay holds into REQUIRED WAIT",
+                &[(StopWaitKind::RequiredWait, 1 + WAITING)],
+            )
+            .await;
+
+        emitter.commit(DomainStatus::Running);
+        let_every_task_go_on().await;
+        records.extend(emitter.relay_orders(&[Order::with_amount(5)]));
+        let_every_task_go_on().await;
+        assert_eq!(
+            emitter.holds(),
+            BTreeMap::from([
+                (StopWaitKind::RelayBatches, 1),
+                (StopWaitKind::RequiredWait, (1 + WAITING).arch_into()),
+            ]),
+            "a cancelled stop leaves REQUIRED WAIT holding the relay back again"
+        );
+
+        let mut consumer = emitter.attach_consumer().await;
+        emitter.publish_setting(&mut settings).await;
+        let mut received = Vec::new();
+        while received.len() < 5 {
+            let offered = emitter.wait_until_offered(&mut consumer).await;
+            received.extend(delivered_amounts(&offered));
+            consumer
+                .answer(offered.reference, ClientEmitterAnswer::Ack)
+                .await
+                .assured("the emitter waits for the answer");
+        }
+        assert_eq!(
+            received,
+            vec![1, 2, 3, 4, 5],
+            "cancelling a stop loses, repeats and reorders nothing"
+        );
+        assert_done(records).await;
+    });
+}
+
+/// The save of a node ends by itself while an emitter waits for required state and its relay holds
+/// batches behind the waiting one. The emitter takes them all, and the save lists every batch as
+/// cut under `RequiredWaitMessages`. None is acknowledged, so its source sends it again.
+#[test]
+fn a_save_cuts_every_record_behind_an_emitter_required_wait() {
+    on_a_node_worker_stack(async {
+        let emitter = EmitterSetup::new(CONSUMED_WITH_STATE).start().await;
+        let mut records = emitter.relay_records(1);
+        emitter
+            .wait_until_it_reports(
+                "the first batch waits for required state",
+                &[(StopWaitKind::RequiredWait, 1)],
+            )
+            .await;
+        records.extend(emitter.relay_records(WAITING));
+        let domain = emitter.domain.clone();
+        let runtime = emitter.into_installed();
+
+        let report = timeout(OBSERVATION, save(&runtime, DomainsElsewhere::NONE))
+            .await
+            .assured("a save waits for no missing required state");
+
+        assert_eq!(
+            report.cuts,
+            BTreeMap::from([(
+                domain,
+                cuts_of_the_emitter(&[(StopCutKind::RequiredWaitMessages, 1 + WAITING)])
+            )])
+        );
+        assert_sent_again(records).await;
+    });
+}
+
+/// While a domain goes on elsewhere, a saving node's emitter waiting on `REQUIRED WAIT` leaves
+/// queued input in its relay for the next owner. Once no other node goes on running the domain, it
+/// takes that input and the save ends with every waiting batch listed as cut.
+#[test]
+fn a_save_leaves_the_input_of_a_required_wait_to_the_nodes_that_go_on_with_its_domain() {
+    on_a_node_worker_stack(async {
+        let emitter = EmitterSetup::new(CONSUMED_WITH_STATE).start().await;
+        let mut records = emitter.relay_records(1);
+        emitter
+            .wait_until_it_reports(
+                "the first batch waits for required state",
+                &[(StopWaitKind::RequiredWait, 1)],
+            )
+            .await;
+        records.extend(emitter.relay_records(WAITING));
+        let domain = emitter.domain.clone();
+        let runtime = emitter.into_installed();
+        let elsewhere = DomainsElsewhere::Only(BTreeSet::from([domain.clone()]));
+        let mut saving = std::pin::pin!(save(&runtime, elsewhere));
+
+        for _ in 0..16 {
+            assert!(
+                futures_util::poll!(saving.as_mut()).is_pending(),
+                "the save waits for what the relay holds while the domain goes on elsewhere"
+            );
+            let_every_task_go_on().await;
+        }
+        assert_eq!(
+            held_by(&runtime, &domain),
+            BTreeMap::from([
+                (StopWaitKind::RelayBatches, WAITING.arch_into()),
+                (StopWaitKind::RequiredWait, 1),
+            ]),
+            "the emitter takes nothing over from the nodes that go on with its domain"
+        );
+
+        runtime.mark_node_saving(DomainsElsewhere::NONE);
+        let report = timeout(OBSERVATION, saving)
+            .await
+            .assured("a save ends once no other node goes on running the domain");
+
+        assert_eq!(
+            report.cuts,
+            BTreeMap::from([(
+                domain,
+                cuts_of_the_emitter(&[(StopCutKind::RequiredWaitMessages, 1 + WAITING)])
+            )])
+        );
+        assert_sent_again(records).await;
+    });
+}
+
+/// An emitter with `REQUIRED WAIT` whose state is present and whose destination is down now drains
+/// queued batches behind its retry once the domain stops, with no `REQUIRED WAIT` exception.
+#[test]
+fn a_retrying_emitter_with_required_wait_takes_ready_input_while_stopping() {
+    on_a_node_worker_stack(async {
+        let emitter = EmitterSetup::new(CONSUMED_WITH_STATE).start().await;
+        let mut settings = emitter.settings();
+        emitter.publish_setting(&mut settings).await;
+        let mut records = emitter.relay_records(1);
+        emitter
+            .wait_until("the open emitter offers the record", |emitter| {
+                emitter
+                    .holds()
+                    .contains_key(&StopWaitKind::PublishOnTheWire)
+            })
+            .await;
+        records.extend(emitter.relay_records(WAITING));
+        emitter.commit(DomainStatus::Stopping);
+
+        emitter
+            .wait_until_it_reports(
+                "the stopping domain's retrying REQUIRED WAIT emitter takes queued ready batches",
+                &[(StopWaitKind::EmitterRetry, 1 + WAITING)],
+            )
+            .await;
+
+        let domain = emitter.domain.clone();
+        let completed = stopped(&domain, StopEnding::Completed);
+        begin_teardown(&emitter.runtime, &completed, &domain).await;
+        let runtime = emitter.into_installed();
+        let finish_by = runtime.emitter_finish_deadline();
+        let report = timeout(OBSERVATION, end_teardown(&runtime, &domain, finish_by))
+            .await
+            .assured("the teardown ends with every retried record listed as cut");
+
+        assert_eq!(report, StopReportAnswer::Reported(undelivered(1 + WAITING)));
+        assert_sent_again(records).await;
+    });
+}
+
+/// When required state arrives while a stop drains, every waiting record is released in arrival
+/// order, delivered to its consumer, acknowledged, and never listed as cut.
+#[test]
+fn a_required_wait_emitter_releases_waiting_records_when_state_arrives_during_stop() {
+    on_a_node_worker_stack(async {
+        let emitter = EmitterSetup::new(CONSUMED_WITH_STATE).start().await;
+        let mut settings = emitter.settings();
+        let mut records = emitter.relay_orders(&[Order::with_amount(10)]);
+        emitter
+            .wait_until_it_reports(
+                "the first batch waits for required state",
+                &[(StopWaitKind::RequiredWait, 1)],
+            )
+            .await;
+        records.extend(emitter.relay_orders(&[
+            Order::with_amount(20),
+            Order::with_amount(30),
+            Order::with_amount(40),
+        ]));
+        emitter.commit(DomainStatus::Stopping);
+        emitter
+            .wait_until_it_reports(
+                "all waiting batches rest in REQUIRED WAIT",
+                &[(StopWaitKind::RequiredWait, 1 + WAITING)],
+            )
+            .await;
+
+        let mut consumer = emitter.attach_consumer().await;
+        emitter.publish_setting(&mut settings).await;
+        let mut received = Vec::new();
+        while received.len() < 1 + WAITING {
+            let offered = emitter.wait_until_offered(&mut consumer).await;
+            received.extend(delivered_amounts(&offered));
+            consumer
+                .answer(offered.reference, ClientEmitterAnswer::Ack)
+                .await
+                .assured("the emitter waits for the answer");
+        }
+        assert_eq!(received, vec![10, 20, 30, 40]);
+
+        let domain = emitter.domain.clone();
+        let completed = stopped(&domain, StopEnding::Completed);
+        begin_teardown(&emitter.runtime, &completed, &domain).await;
+        let runtime = emitter.into_installed();
+        let finish_by = runtime.emitter_finish_deadline();
+        let report = timeout(OBSERVATION, end_teardown(&runtime, &domain, finish_by))
+            .await
+            .assured("nothing remains to cut once every waiting record was delivered");
+
+        assert_eq!(report, StopReportAnswer::Reported(StopCuts::default()));
+        assert_done(records).await;
     });
 }
 
@@ -780,10 +1079,10 @@ fn an_enforced_stop_ends_the_attempt_on_the_wire_at_once() {
     });
 }
 
-/// A batch the emitter has taken and not buffered yet, because it waits for required state, is a
-/// batch in hand. The teardown cuts it there and reports it once.
+/// A batch the emitter retains because it waits for required state is reported under
+/// `RequiredWaitMessages` when the teardown cuts it.
 #[test]
-fn a_teardown_reports_the_batch_its_emitter_has_in_hand() {
+fn a_teardown_reports_the_batch_its_emitter_retains_for_required_state() {
     on_a_node_worker_stack(async {
         let emitter = EmitterSetup::new(CONSUMED_WITH_STATE).start().await;
         let records = emitter.relay_records(1);
@@ -806,7 +1105,10 @@ fn a_teardown_reports_the_batch_its_emitter_has_in_hand() {
 
         assert_eq!(
             report,
-            StopReportAnswer::Reported(cuts_of_the_emitter(&[(StopCutKind::NodeBatches, 1)]))
+            StopReportAnswer::Reported(cuts_of_the_emitter(&[(
+                StopCutKind::RequiredWaitMessages,
+                1
+            )]))
         );
         drop(records);
     });
@@ -878,10 +1180,22 @@ mod shuttle_checks {
                                   BACKOFF 1ns MAX 1ns INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE \
                                   1MiB FLUSH EACH 1000d MAX BATCH SIZE 1B;";
 
+    /// The same emitter, which holds each batch until the relay `settings` has state, with modeled
+    /// timers far enough out that no retry or cadence timer fires on its own.
+    const WITH_REQUIRED_STATE: &str = "CREATE CLIENT CONSUMER EMITTER published FROM orders USING \
+                                       MATERIALIZED STATE settings REQUIRED WAIT TO SCHEMA order \
+                                       MODE ACK SEQUENTIAL ACK TIMEOUT 1000d RETRY POLICY BACKOFF \
+                                       1000d MAX 1000d INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE \
+                                       1MiB FLUSH EACH 1000d MAX BATCH SIZE 1B;";
+
     /// The most turns a consumer lets pass before it attaches, so that it meets every part of a
     /// stop: the drain, the end of the drain and the teardown. The emitter retries meanwhile, and a
     /// consumer that let more pass would leave a schedule too few of its steps to end the stop.
     const MOST_TURNS_BEFORE_IT_ATTACHES: usize = 256;
+
+    /// The most turns before required state arrives in the `REQUIRED WAIT` drain race, small
+    /// enough that schedules land before, during, at the confirming read, and after the drain.
+    const MOST_TURNS_BEFORE_STATE_ARRIVES: usize = 96;
 
     const CHECK_TASK_JOINS: &str =
         "a check task that panics fails the execution before its join returns";
@@ -1067,6 +1381,47 @@ mod shuttle_checks {
         });
     }
 
+    /// Drains the stop as [`drain_until_rest`] does and returns the settling view together with
+    /// whether `state_published` was already true before the confirming read that rested.
+    async fn drain_until_rest_observing_state(
+        runtime: &Runtime,
+        domain: &DomainName,
+        state_published: &AtomicBool,
+    ) -> (nervix_interconnect::domain_stop::StopDrainStatus, bool) {
+        let mut asked_before = false;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let (announced, mut views) = watch::channel(None);
+            {
+                let releasing = runtime.release_stopping_domain(domain, |view| {
+                    announced.send_replace(Some(!view.moving()));
+                });
+                let quiet = async {
+                    views
+                        .wait_for(|quiet| *quiet == Some(true))
+                        .await
+                        .assured("the question keeps its announcing sender");
+                };
+                nervix_primitives::select! {
+                    never = releasing => match never {},
+                    () = quiet => {}
+                }
+            }
+            if asked_before {
+                let_the_raced_work_go_on().await;
+            }
+            asked_before = true;
+            let published_before_confirm = state_published.load(Ordering::Acquire);
+            let confirming = runtime.confirm_stopping_domain(domain, 1);
+            if !confirming.moving() {
+                let settled = runtime.settle_stopping_domain(domain, |_| {}).await;
+                if settled.rests_since(&confirming) {
+                    return (settled, published_before_confirm);
+                }
+            }
+        }
+    }
+
     /// The same race against the save of a node that is stopping, which drains, records what it
     /// cuts and ends every task in one go.
     #[test]
@@ -1092,6 +1447,131 @@ mod shuttle_checks {
                     report.cuts, cuts,
                     "{delivered} of {RECORDS} records were delivered, and the save cut the rest"
                 );
+            });
+        });
+    }
+
+    /// A stop drains an emitter with `REQUIRED WAIT` whose relay holds batches behind the waiting
+    /// one, while the required state arrives at any point of the drain or the teardown after it.
+    ///
+    /// Whatever the order, the stop always ends and never rests with a batch still in motion:
+    /// once the state arrived before the confirming read, the drain rests only after every record
+    /// has been delivered and acknowledged; otherwise it rests with all records parked or all
+    /// delivered. At teardown, every record is either delivered or listed as cut, never both.
+    #[test]
+    fn shuttle_a_stop_rests_with_nothing_in_motion_when_required_state_arrives_during_its_drain() {
+        check_random_and_pct(|| {
+            shuttle::future::block_on(async {
+                let emitter = EmitterSetup::new(WITH_REQUIRED_STATE).start().await;
+                let mut settings = emitter.settings();
+                let setting_row = emitter.setting_row();
+                emitter.wait_until_it_takes_consumers().await;
+                let mut consumer = emitter.attach_consumer().await;
+                let delivered = Arc::new(AtomicUsize::new(0));
+                let consumer_delivered = delivered.clone();
+                let consuming = nervix_primitives::task::spawn(async move {
+                    while let Some(delivery) = consumer.attempts.next().await {
+                        nervix_primitives::task::consume_budget().await;
+                        if thread_rng().gen_bool(0.5) {
+                            nervix_primitives::task::yield_now().await;
+                        }
+                        consumer_delivered.fetch_add(delivery.payload.members, Ordering::AcqRel);
+                        consumer
+                            .answer(delivery.reference, ClientEmitterAnswer::Ack)
+                            .await
+                            .assured("the endpoint waits for the answer to what it offered");
+                    }
+                });
+                let relaying = emitter.relay(emitter.unanswered_batches());
+                emitter.commit(DomainStatus::Stopping);
+
+                let state_published = Arc::new(AtomicBool::new(false));
+                let publishing_done = state_published.clone();
+                let runtime_for_state = emitter.runtime.clone();
+                let publishing = nervix_primitives::task::spawn(async move {
+                    let turns = thread_rng().gen_range(0..MOST_TURNS_BEFORE_STATE_ARRIVES);
+                    for _ in 0..turns {
+                        nervix_primitives::task::consume_budget().await;
+                        nervix_primitives::task::yield_now().await;
+                    }
+                    runtime_for_state
+                        .apply_materialized_stream_records(&mut settings, &None, [setting_row])
+                        .await
+                        .assured("the fixture owns the state it writes");
+                    publishing_done.store(true, Ordering::Release);
+                });
+
+                let domain = emitter.domain.clone();
+                let (settled, published_before_confirm) =
+                    drain_until_rest_observing_state(&emitter.runtime, &domain, &state_published)
+                        .await;
+                assert!(
+                    !settled.moving(),
+                    "the stop never rests with work still in motion: {settled:?}"
+                );
+                let parked_at_rest: u64 = settled
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.kind == StopWaitKind::RequiredWait)
+                    .map(|entry| entry.items)
+                    .sum();
+                if published_before_confirm {
+                    assert_eq!(
+                        parked_at_rest, 0,
+                        "once state arrived before the confirming read, the stop rests only after \
+                         releasing every parked batch"
+                    );
+                    assert_eq!(
+                        delivered.load(Ordering::Acquire),
+                        RECORDS,
+                        "every released batch is delivered before the stop rests"
+                    );
+                } else {
+                    let expected_records: u64 = RECORDS.arch_into();
+                    assert!(
+                        parked_at_rest == 0 || parked_at_rest == expected_records,
+                        "the stop rests either with every record parked or with every record \
+                         delivered, never half-drained: parked={parked_at_rest}"
+                    );
+                }
+
+                relaying.await.assured(CHECK_TASK_JOINS);
+                let runtime = emitter.into_installed();
+                let completed = stopped(&domain, StopEnding::Completed);
+                begin_teardown(&runtime, &completed, &domain).await;
+                let_the_raced_work_go_on().await;
+                let finish_by = runtime.emitter_finish_deadline();
+                let report = end_teardown(&runtime, &domain, finish_by).await;
+
+                publishing.await.assured(CHECK_TASK_JOINS);
+                consuming.await.assured(CHECK_TASK_JOINS);
+
+                let StopReportAnswer::Reported(cuts) = report else {
+                    panic!("a torn-down domain reports what it cut");
+                };
+                let mut cut_total = 0_usize;
+                for cut in cuts.list() {
+                    assert_ne!(
+                        cut.kind,
+                        StopCutKind::PublishOnTheWire,
+                        "an answering consumer leaves no publish cut on the wire"
+                    );
+                    cut_total += usize::try_from(cut.items).assured("test counts fit in usize");
+                }
+                let total_delivered = delivered.load(Ordering::Acquire);
+                assert_eq!(
+                    total_delivered + cut_total,
+                    RECORDS,
+                    "{total_delivered} of {RECORDS} records were delivered, and the stop cut \
+                     {cut_total} ({cuts:?})"
+                );
+                if published_before_confirm {
+                    assert!(
+                        cuts.is_empty(),
+                        "nothing is listed as cut when every record finished before the stop \
+                         rested"
+                    );
+                }
             });
         });
     }

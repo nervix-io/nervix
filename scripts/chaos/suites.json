@@ -1023,6 +1023,13 @@
           "run": ["crowded-links"]
         },
         {
+          "id": "crowded-sender",
+          "shard": 13,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of Node Memory 37; budget estimated before the first CI measurement",
+          "run": ["crowded-sender"]
+        },
+        {
           "id": "inferencer-errors",
           "shard": 18,
           "budget_minutes": 8,
@@ -1090,6 +1097,13 @@
           "budget_minutes": 12,
           "note": "the chaos reproduction of State Replication 03",
           "run": ["held-rows", "--nodes", "3"]
+        },
+        {
+          "id": "resumed-owner",
+          "shard": 12,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of a server that comes back after it was replaced and gave a relay up before the records an error arm had collected for it could leave",
+          "run": ["resumed-owner"]
         },
         {
           "id": "repartition-holder-loss",

@@ -168,9 +168,6 @@ macro_rules! setting_name {
     (branch_expiration_scan) => {
         "runtime-branch-expiration-scan"
     };
-    (relay_memory_recheck) => {
-        "runtime-relay-memory-recheck"
-    };
     (state_publication_interval) => {
         "runtime-state-publication-interval"
     };
@@ -227,8 +224,6 @@ runtime_capabilities! {
     reconnect_max: RuntimeReconnectMax(Duration) = Duration::from_secs(30) => duration,
     /// Cadence of branch lifetime expiration scans.
     branch_expiration_scan: RuntimeBranchExpirationScan(Duration) = Duration::from_secs(30) => duration,
-    /// Delay before a held relay delivery checks for room again.
-    relay_memory_recheck: RuntimeRelayMemoryRecheck(Duration) = Duration::from_millis(10) => duration,
     /// How often a changed runtime state's newest version reaches its replicas: the most often a branch publishes its state and a node's metric totals are offered.
     state_publication_interval: RuntimeStatePublicationInterval(Duration) = Duration::from_secs(1) => duration,
     /// How long a stop waits for a part of the graph before it reports, once, that the part is still finishing its work; it never ends the stop.
@@ -303,10 +298,10 @@ mod tests {
             for (overrides, name) in [
                 (
                     DataPlaneSettingOverrides {
-                        relay_memory_recheck: Some(value),
+                        branch_expiration_scan: Some(value),
                         ..Default::default()
                     },
-                    RuntimeRelayMemoryRecheck::NAME,
+                    RuntimeBranchExpirationScan::NAME,
                 ),
                 (
                     DataPlaneSettingOverrides {

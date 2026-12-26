@@ -15,9 +15,10 @@
 
 use super::*;
 use crate::{
-    ClientConfigChoice, ClientConfigEntry, ClientConfigPresence, ClientConfigReaders,
-    ClientConfigSchemaError, ClientConfigValue, EmitterEntityKind, ExternalAnswers,
-    IngestorEntityKind,
+    ClientConfigChoice, ClientConfigEntry, ClientConfigKey, ClientConfigPresence,
+    ClientConfigReaders, ClientConfigSchemaError, ClientConfigValue, EmitterEntityCapabilities,
+    EmitterEntityKind, ExternalAnswers, IngestorEntityCapabilities, IngestorEntityKind,
+    ZeroMqEmitterEntity, ZeroMqIngestorEntity,
 };
 
 fn entries(values: &[(&str, &str)]) -> Vec<ClientConfigEntry> {
@@ -272,7 +273,7 @@ fn a_listening_socket_bounds_each_accepted_peers_handshake() {
         assert_eq!(
             accepted_handshake(bounds),
             Some(WaitBound::Key {
-                key: DeadlineKey::HandshakeTimeout,
+                key: ClientConfigKey::HANDSHAKE_TIMEOUT,
                 omitted: OmittedDeadline::Required,
             })
         );
@@ -286,7 +287,7 @@ fn a_listening_socket_bounds_each_accepted_peers_handshake() {
         assert!(
             bounds
                 .deadline_keys()
-                .contains(&DeadlineKey::HandshakeTimeout)
+                .contains(&ClientConfigKey::HANDSHAKE_TIMEOUT)
         );
     }
     let mut unbounded = Vec::new();
@@ -407,9 +408,12 @@ fn no_zeromq_buffer_is_unbounded() {
 fn a_pull_ingestor_declares_that_its_peers_answer_nothing() {
     let pull = IngestorEntityKind::ZeroMq(ZeroMqIngestorEntity::Pull);
 
-    assert_eq!(pull.external_answers(), ExternalAnswers::None);
+    assert_eq!(
+        IngestorEntityCapabilities::external_answers_of(pull),
+        ExternalAnswers::None
+    );
     assert!(
-        pull.external_outcomes().is_empty(),
+        IngestorEntityCapabilities::external_outcomes_of(pull).is_empty(),
         "an entity whose peer answers nothing declares no outcome for an answer"
     );
 }
@@ -421,9 +425,12 @@ fn a_pull_ingestor_declares_that_its_peers_answer_nothing() {
 fn a_push_emitter_declares_that_its_peer_answers_nothing() {
     let push = EmitterEntityKind::ZeroMq(ZeroMqEmitterEntity::Push);
 
-    assert_eq!(push.external_answers(), ExternalAnswers::None);
     assert_eq!(
-        push.capabilities().external_code,
+        EmitterEntityCapabilities::external_answers_of(push),
+        ExternalAnswers::None
+    );
+    assert_eq!(
+        EmitterEntityCapabilities::of(push).external_code,
         None,
         "an entity whose peer answers nothing declares no code for an answer"
     );

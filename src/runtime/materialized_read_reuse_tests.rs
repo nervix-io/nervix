@@ -572,14 +572,22 @@ async fn a_partition_handoff_hides_only_its_materialized_dependency_until_the_fe
                 .is_some()
         );
     }
-    let mut lease = RelayDispatchGateLease::engage(
-        services
-            .fanout
-            .unit_dispatch_gate(Unit::partition(0))
-            .assured("unit registration retained its gate"),
-        Instant::now() + Duration::from_secs(5),
-        "partition handoff",
+    let gate = services
+        .fanout
+        .unit_dispatch_gate(Unit::partition(0))
+        .assured("unit registration retained its gate");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut swap = RelayDispatchGateLease::engage(gate.clone(), deadline, "node swap");
+    assert!(swap.wait_quiescent().await);
+    assert!(
+        runtime
+            .load_materialized_dependency_values(&routing, &domain, &keys[0], &relay)
+            .await
+            .assured("a swap that has yet to change the state leaves it readable")
+            .is_some()
     );
+    drop(swap);
+    let mut lease = RelayDispatchGateLease::engage_producers(gate, deadline, "partition handoff");
     assert!(lease.wait_quiescent().await);
     assert!(
         runtime

@@ -38,6 +38,7 @@ use super::{
     emitter_publishing::{EmitterPublishAttemptKind, EmitterStopDrainOutcome},
     emitter_retry::{EmitterBufferedKeepalive, EmitterGiveUp, GivenUpWork},
     emitter_task::batch_programs::OrderedEmitterInput,
+    required_wait_queue::{RequiredWaitQueue, RequiredWaitResolution},
     *,
 };
 
@@ -54,6 +55,7 @@ const EMITTER_COMMAND_CAPACITY: usize = 4;
 mod batch_programs;
 pub(super) mod cut_report;
 mod host_services;
+mod required_wait;
 
 pub(in crate::runtime) struct EmitterTask;
 
@@ -100,6 +102,9 @@ pub(in crate::runtime) struct EmitterConnectorContext {
     /// What the host does with the records a transfer that broke had already written, as the
     /// emitter's `ON LOST IN FLIGHT` declares it; absent where no transfer can break partway.
     pub(super) lost_in_flight: Option<nervix_models::LostInFlightAction>,
+    /// The endpoint's Prometheus exposition registry, installed for `PROMETHEUS EXPOSITION`
+    /// emitters from the domain revision's `endpoint_routes`.
+    pub(super) exposition_registry: Option<StdArc<prometheus::Registry>>,
 }
 
 impl EmitterConnectorContext {
@@ -1060,6 +1065,7 @@ struct EmitterTaskLoop<'a> {
     batch_context: EmitterBatchContext<'a>,
     state: EmitterTaskState,
     interaction: RelayInteraction<EmitterTaskCommand>,
+    required_wait: RequiredWaitQueue,
     connector_label: String,
     plan: &'a EmitterStartPlan,
     input_schema: &'a CompiledSchema,
@@ -1110,8 +1116,13 @@ impl EmitterTask {
             domain,
             shutdown_tx,
             codecs,
+            endpoint_routes,
             deps,
         } = build;
+        let exposition_registry = super::emitter_connectors::resolve_exposition_registry(
+            &plan.connector,
+            endpoint_routes,
+        );
         let EmitterTaskDeps {
             input_schema,
             input_parametrization,
@@ -1383,16 +1394,27 @@ impl EmitterTask {
                 clock: domain_clock.clone(),
                 remote_ack_timing: runtime.remote_ack_timing().clone(),
                 lost_in_flight: plan.lost_in_flight,
+                exposition_registry,
             };
             let _registration = super::emitter_supervision::EmitterTaskRegistration::new(&context);
             let failure_status = context.status.clone();
             let _failure_observation = context
                 .interactions
                 .bind_failure_source(move || failure_status.failures().is_some());
-            let backoff = RuntimeReconnectBackoff::from_policy(
-                plan.retry_policy,
-                runtime.inner.connector_host.retry,
-            );
+            let backoff = match plan.reopen_policy {
+                EmitterReopenPolicy::Retry(policy) => {
+                    RuntimeReconnectBackoff::from_policy(policy, runtime.inner.connector_host.retry)
+                }
+                EmitterReopenPolicy::None => {
+                    matches!(
+                        plan.connector,
+                        EmitterConnectorPlan::Prometheus(PrometheusEmitterPlan::Exposition(_))
+                    )
+                    .then_some(())
+                    .assured("only PROMETHEUS EXPOSITION emitters plan without a reopen policy");
+                    RuntimeReconnectBackoff::default()
+                }
+            };
             let buffer = EmitterBatchBuffer::new(
                 &context,
                 &flush_policy_updates.borrow_and_update(),
@@ -1447,6 +1469,7 @@ impl EmitterTask {
                 batch_context,
                 state,
                 interaction,
+                required_wait: RequiredWaitQueue::default(),
                 connector_label,
                 plan: &plan,
                 input_schema: &input_schema,
@@ -1546,53 +1569,16 @@ impl EmitterTaskLoop<'_> {
         self.state.connector.close_transport(self.context).await;
     }
 
-    /// Prepares one input batch for publication. An emitter is not a part of any branch: what it
-    /// receives has left its branch, so no branch decision retires the work it holds, and the
-    /// input is taken whatever the parametrizer partition later decides about its source branch.
-    /// While the batch waits, for example for materialized state, the keepalive beat keeps the
-    /// acknowledgements the emitter already holds alive.
-    ///
-    /// The wait for materialized state hears the domain's shutdown itself, which refuses the batch.
-    /// `work_cancel_rx` also carries the emitter's drop, which releases the batch instead.
-    async fn process_input(
-        &mut self,
-        source: &RelayName,
-        batch: RelayRecordBatch,
-        wait_for_required_state: bool,
-        work: Option<&mut NodeQuiesceWorkGuard>,
-    ) -> Option<EmitterPublishBatch> {
-        let processing = self.batch_context.process(
-            source,
-            batch,
-            &mut *self.shutdown_rx,
-            wait_for_required_state,
-            work,
-        );
-        futures_util::pin_mut!(processing);
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let wake = self
-                .state
-                .keepalive
-                .wake(RuntimeWake::never(), self.state.retry.is_active());
-            nervix_primitives::select! {
-                result = &mut processing => break result,
-                result = wake.wait() => {
-                    result.assured("a physical-only keepalive wake has no logical clock failure");
-                    self.state.keep_buffered_work_alive();
-                }
-            }
-        }
-    }
-
     /// Releases as done everything the emitter holds once its loop has ended at the drop that
-    /// destroys it: the input its relays delivered that it has not taken, the rows its buffer holds
-    /// unresolved, a publish the drop cut off included, the work it gave up and has not offered to
-    /// its error arms, and the rows its connector staged for a commit. The rows the loop's last step
-    /// had in hand were released by that step, as its wait ended.
+    /// destroys it: the input its relays delivered that it has not taken, the batches parked on
+    /// `REQUIRED WAIT`, the rows its buffer holds unresolved, a publish the drop cut off included,
+    /// the work it gave up and has not offered to its error arms, and the rows its connector staged
+    /// for a commit. The rows the loop's last step had in hand were released by that step, as its
+    /// wait ended.
     fn release_held_work_as_done(&mut self) {
         let node_drop = &mut self.batch_context.node_drop;
         node_drop.release_held_input(&mut self.interaction);
+        self.required_wait.release_for_drop(node_drop);
         node_drop.count_released(self.state.buffer.release_as_done());
         node_drop.count_released(self.state.give_up.release_as_done());
         node_drop.count_released(self.state.connector.release_staged_as_done());
@@ -1653,16 +1639,9 @@ impl EmitterTaskLoop<'_> {
         // the clock.
         let mut clock_changes = self.context.clock.subscribe_changes();
         let mut clock_unreadable = false;
-        // A stop of the domain that begins or is called off changes whether a retrying emitter
-        // takes input.
+        // A stop of the domain that begins or is called off changes whether a retrying emitter or
+        // one holding a `REQUIRED WAIT` batch takes input.
         let mut domain_stopping = self.context.clock.follow_stopping();
-        // Such an emitter waits for the state inside the step that took the batch, and the retry of
-        // what it already holds would wait with it.
-        let waits_for_required_state = self
-            .batch_context
-            .materialized_state
-            .iter()
-            .any(|dependency| dependency.policy == MaterializedStatePolicy::RequiredWait);
         loop {
             nervix_primitives::task::consume_budget().await;
             // A wait of the last step may have ended at the drop. The step released the rows it had
@@ -1680,16 +1659,18 @@ impl EmitterTaskLoop<'_> {
                 self.state.keepalive.clear();
             }
             let retry_active = self.state.retry.is_active();
+            let waiting_for_state = !self.required_wait.is_empty();
             // The drain of a stopping domain waits for everything the relays hold, and for the
             // routes and requests that wait for room behind them. While every node stops the
-            // domain, an emitter whose retry holds records therefore takes its input too: it rests
-            // here with them, and every other consumer of those relays gets its share. When only
-            // this node stops, the others keep what they hold for the emitter's next owner. An
-            // emitter that delivers never reads which of them is the case.
+            // domain, an emitter whose retry or `REQUIRED WAIT` holds records therefore takes its
+            // input too: it rests here with them in arrival order, and every other consumer of
+            // those relays gets its share. When only this node stops, the others keep what they
+            // hold for the emitter's next owner. An emitter that delivers never reads which of
+            // them is the case.
             let retry_holds_records = !self.state.receives_input(self.held_messages.held());
-            let refuses_input = retry_holds_records
-                && (waits_for_required_state
-                    || *domain_stopping.borrow_and_update() != DomainStopping::EveryNode);
+            let holds_input = retry_holds_records || waiting_for_state;
+            let refuses_input =
+                holds_input && *domain_stopping.borrow_and_update() != DomainStopping::EveryNode;
             let next = if clock_unreadable {
                 // The cadence's logical deadlines wait for the clock to change; the keepalive beat
                 // alone stays, so the acknowledgements the emitter holds stay alive.
@@ -1714,6 +1695,12 @@ impl EmitterTaskLoop<'_> {
             };
             let work = nervix_primitives::select! {
                 biased;
+                () = self.required_wait.until_ready(), if waiting_for_state => {
+                    if let Some(ending) = self.drain_ready_required_wait(flush_policy_updates).await {
+                        break ending;
+                    }
+                    continue;
+                }
                 work = next => work,
                 policy = wait_for_emitter_flush_policy(flush_policy_updates) => {
                     self.apply_flush_policy(&policy);
@@ -1727,7 +1714,7 @@ impl EmitterTaskLoop<'_> {
                     clock_unreadable = false;
                     continue;
                 }
-                changed = domain_stopping.changed(), if retry_holds_records => {
+                changed = domain_stopping.changed(), if holds_input => {
                     changed.assured(
                         "the emitter's bound clock holds the sender that announces a stop",
                     );
@@ -1756,7 +1743,7 @@ impl EmitterTaskLoop<'_> {
                     continue;
                 }
             };
-            let (input_event, mut work) = work.into_parts();
+            let (input_event, work) = work.into_parts();
             if clock_unreadable && matches!(input_event, RelayInteractionEvent::Wake) {
                 // The keepalive beat: the held acknowledgements stay alive, and the cadence keeps
                 // waiting for the clock to change.
@@ -1771,6 +1758,13 @@ impl EmitterTaskLoop<'_> {
                     if response.is_closed() {
                         clear_emitter_stop_signal(self.stop_signal, deadline);
                         continue;
+                    }
+                    if !self.required_wait.is_empty()
+                        && let Some(ending) =
+                            self.drain_ready_required_wait(flush_policy_updates).await
+                    {
+                        clear_emitter_stop_signal(self.stop_signal, deadline);
+                        break ending;
                     }
                     if self.held_messages.held() > 0
                         && let Some(reason) = emitter_unavailable_reason(
@@ -1893,6 +1887,16 @@ impl EmitterTaskLoop<'_> {
                     }
                 }
                 RelayInteractionEvent::ForceFlush(completion) => {
+                    // Check parked `REQUIRED WAIT` batches before completing the flush so state
+                    // that arrived before this confirming generation releases its batches before
+                    // the stop can observe the domain at rest.
+                    if !self.required_wait.is_empty()
+                        && let Some(ending) =
+                            self.drain_ready_required_wait(flush_policy_updates).await
+                    {
+                        completion.complete();
+                        break ending;
+                    }
                     if self.held_messages.held() > 0
                         && let Some(reason) = emitter_unavailable_reason(
                             &self.state.connector,
@@ -2269,157 +2273,18 @@ impl EmitterTaskLoop<'_> {
                     input_metrics.observe_delivery(&batch.delivery_observation(actual_utc_now()));
                     self.context.metrics_dirty.mark();
                     let wait_for_required_state = !self.interaction.is_terminal_drain();
-                    let fault_injection = self.fault_injection;
-                    let accepted_input = self.accepted_input;
-                    self.batch_context.in_hand = 1;
-                    let prepared = {
-                        let processing = std::pin::pin!(self.process_input(
-                            &input_relay,
+                    if let Some(ending) = self
+                        .handle_arrived_batch(
+                            input_relay,
                             batch,
                             wait_for_required_state,
-                            work.as_mut(),
-                        ));
-                        fault_injection
-                            .run_accepted_processor_input(accepted_input, processing)
-                            .await
-                    };
-                    self.batch_context.in_hand = 0;
-                    let publish_batch = match prepared {
-                        Some(batch) => batch,
-                        None => continue,
-                    };
-                    // Processing can wait for materialized state or an executor. Use the policy
-                    // published during that wait before adding the prepared batch to the buffer.
-                    self.apply_pending_flush_policy(flush_policy_updates);
-                    self.state.keepalive.include_batch(&publish_batch);
-
-                    if self.interaction.is_draining() {
-                        if let Err(error) = self
-                            .state
-                            .buffer
-                            .retain_without_cadence(publish_batch.clone())
-                        {
-                            let reason = emitter_error_message(&error);
-                            let failure = EmitterBatchFailure::of(&error, self.codec.is_some());
-                            self.batch_context
-                                .handle_publish_error_batch(publish_batch, reason, failure)
-                                .await;
-                        } else if !self.interaction.is_terminal_drain() {
-                            self.state.retry.include_acks(publish_batch.merged_acks());
-                        }
-                        continue;
-                    }
-
-                    if self.state.retry.is_active()
-                        || emitter_unavailable_reason(
-                            &self.state.connector,
-                            self.fault_injection,
-                            &self.context.emitter,
+                            work,
+                            flush_policy_updates,
                         )
-                        .is_some()
+                        .await
                     {
-                        let unavailable = emitter_unavailable_reason(
-                            &self.state.connector,
-                            self.fault_injection,
-                            &self.context.emitter,
-                        );
-                        if let Err(error) =
-                            self.state.buffer.push(self.context, publish_batch.clone())
-                        {
-                            let reason = emitter_error_message(&error);
-                            let failure = EmitterBatchFailure::of(&error, self.codec.is_some());
-                            self.batch_context
-                                .handle_publish_error_batch(publish_batch, reason, failure)
-                                .await;
-                            continue;
-                        }
-                        self.state.retry.include_acks(publish_batch.merged_acks());
-                        // A batch the emitter holds because it cannot reach its destination at all
-                        // has failed its first attempt. One that only waits for a retry already
-                        // scheduled has not been attempted yet.
-                        if let Some(reason) = unavailable.as_deref() {
-                            self.state.give_up.record_unavailable(
-                                &mut self.state.buffer,
-                                reason,
-                                self.state.connector.unavailable_code(),
-                            );
-                        }
-                        if !self.state.retry.is_active() {
-                            self.state.retry.defer(
-                                self.context,
-                                EmitterRetryDeferral {
-                                    cause: self.state.connector.retry_cause(),
-                                    wait: self
-                                        .state
-                                        .connector
-                                        .installation_retry_delay(&mut self.state.backoff),
-                                    acks: self.state.connector.pending_acks(&self.state.buffer),
-                                    waiting_for_stall_clear: self
-                                        .fault_injection
-                                        .emitter_should_stall(&self.context.emitter),
-                                    reason: unavailable.as_deref(),
-                                    kind: self.state.connector.installation_retry_kind(),
-                                    give_up_at: self.state.next_give_up(),
-                                    hint: None,
-                                },
-                            );
-                            if let Some(reason) = unavailable.as_deref() {
-                                self.context
-                                    .report_publish_error(&self.connector_label, reason);
-                            }
-                        }
-                        self.state.reconnect_on_wake |=
-                            self.state.connector.unavailable_reason().is_some();
-                        continue;
+                        break ending;
                     }
-
-                    let mut pending_batch = Some(publish_batch);
-                    let publish_result = {
-                        let EmitterTaskState {
-                            connector,
-                            buffer,
-                            backoff,
-                            give_up,
-                            ..
-                        } = &mut self.state;
-                        let mut control = EmitterPublishControl {
-                            fault_injection: self.fault_injection,
-                            shutdown_rx: &mut *self.shutdown_rx,
-                            stop_rx: &mut *self.stop_rx,
-                            backoff,
-                            give_up,
-                        };
-                        // The buffer takes the batch before the publish begins, so a drop that ends
-                        // it finds the batch there.
-                        let publish = std::pin::pin!(
-                            connector.publish_batch(
-                                self.context,
-                                &mut control,
-                                buffer,
-                                pending_batch
-                                    .as_ref()
-                                    .verified("this branch only runs while a batch is pending")
-                                    .clone(),
-                            )
-                        );
-                        self.batch_context.node_drop.cut(publish).await
-                    };
-                    let Some(publish_result) = publish_result else {
-                        break EmitterEnding::Discard;
-                    };
-                    self.state
-                        .handle_publish_result(
-                            publish_result,
-                            &mut pending_batch,
-                            self.context,
-                            &mut self.batch_context,
-                            EmitterPublishOutcomeContext {
-                                emitter_label: &self.connector_label,
-                                codec_route: self.codec.is_some(),
-                                error_report: EmitterPublishErrorReport::Publish,
-                            },
-                        )
-                        .await;
                 }
             }
         }
@@ -2668,92 +2533,19 @@ impl EmitterBatchContext<'_> {
             .await;
     }
 
-    /// Resolve the node-wide materialized dependencies of one source batch.
-    ///
-    /// `None` means the batch is no longer this call's to publish: a declaration skipped it, the
-    /// wait for required state ended without it, the emitter's drop released it, or resolution
-    /// failed and its acknowledgments have already been reported.
-    async fn resolve_materialized_dependencies(
-        &mut self,
-        input_relay: &RelayName,
-        batch: RelayRecordBatch,
-        wait: MaterializedBatchWaitContext<'_>,
-    ) -> Option<ResolvedEmitterInput> {
-        // Resolution consumes the batch, so the acknowledgments a failure would report are taken
-        // while the batch still holds them. It answers them only as it ends, so a drop that ends its
-        // wait finds every one still held, as these copies.
-        let dependency_error_acks = batch.acks.clone();
-        let resolution = {
-            let resolution =
-                std::pin::pin!(self.runtime.resolve_materialized_dependencies_for_batch(
-                    MaterializedDomainHandles {
-                        routing: &mut *self.routing,
-                        domain_clock: self.domain_clock,
-                        domain: self.domain,
-                    },
-                    input_relay,
-                    self.materialized_state,
-                    batch,
-                    wait,
-                ));
-            self.node_drop.cut(resolution).await
-        };
-        let resolved = match resolution {
-            Some(Ok(Some(resolved))) => resolved,
-            Some(Ok(None)) => return None,
-            None => {
-                self.node_drop.release_shares(&dependency_error_acks);
-                return None;
-            }
-            Some(Err(error)) => {
-                self.runtime.handle_internal_processor_error_for_acks(
-                    self.domain,
-                    ModelKind::Emitter,
-                    self.emitter,
-                    dependency_error_acks.iter(),
-                    &error,
-                );
-                return None;
-            }
-        };
-        // The node-wide dependencies are resolved once for the batch, so every emitter program
-        // reads that snapshot instead of re-reading the state store per program.
-        let (batch, materialized_values, execution_now) = resolved;
-        Some(ResolvedEmitterInput {
-            batch,
-            materialized_values,
-            execution_now,
-        })
-    }
-
-    /// Prepares one batch for publication: resolves its required state, filters it, evaluates its
-    /// ordering groups, runs its route and evaluates its envelopes.
+    /// Prepares one resolved batch for publication: filters it, evaluates its ordering groups,
+    /// runs its route and evaluates its envelopes.
     ///
     /// `None` means nothing is left to publish: every row was answered. Each wait on the way ends at
     /// the emitter's drop, and the step that waited releases as done the rows it still holds, so a
     /// row an earlier step answered is never answered again. A step that ended before the drop was
     /// requested hands its rows to the next, whose wait then ends at once, or to the loop, which
     /// buffers them.
-    async fn process(
+    async fn prepare_resolved(
         &mut self,
         input_relay: &RelayName,
-        batch: RelayRecordBatch,
-        shutdown_rx: &mut watch::Receiver<bool>,
-        wait_for_required_state: bool,
-        quiesce_work: Option<&mut NodeQuiesceWorkGuard>,
+        resolved: ResolvedEmitterInput,
     ) -> Option<EmitterPublishBatch> {
-        let resolved = self
-            .resolve_materialized_dependencies(
-                input_relay,
-                batch,
-                MaterializedBatchWaitContext {
-                    shutdown_rx,
-                    stop: None,
-                    wait_for_required_state,
-                    quiesce_work,
-                },
-            )
-            .await?;
         let ResolvedEmitterInput {
             batch,
             materialized_values,

@@ -12,8 +12,8 @@
 
 use leptos::prelude::*;
 use nervix_models::{
-    EmitterBodyForm, EmitterEntityKind, HTTP_RESPONSE_ARM_CLAUSE, OptionDeclaration, OptionForm,
-    OptionPresence, OptionValue, OtelAggregationTemporality,
+    EmitterBodyForm, EmitterEntityCapabilities, EmitterEntityKind, HTTP_RESPONSE_ARM_CLAUSE,
+    OptionDeclaration, OptionForm, OptionPresence, OptionValue, OtelAggregationTemporality,
 };
 
 use super::{
@@ -49,11 +49,11 @@ pub(super) fn EmitterDestinationEditor(
             <Show when=move || signals.emitter.with(|draft| draft.destination.reference.as_ref().is_some_and(|reference| !reference.is_current())) fallback=|| ()>
                 <p class="create-reference-invalid">"This reference belongs to a changed context. Select it again."</p>
             </Show>
-            {move || match signals.emitter.get().destination.kind.and_then(|kind| kind.capabilities().locator) {
+            {move || match signals.emitter.get().destination.kind.and_then(|kind| EmitterEntityCapabilities::of(kind).locator) {
                 Some(locator) => view! { <EmitterText label=locator.keywords class_name="create-emitter-locator" signals=signals read=|draft| draft.destination.locator.clone() write=|draft, value| draft.destination.locator = value /> }.into_any(),
                 None => ().into_any(),
             }}
-            <For each={move || match signals.emitter.get().destination.kind { Some(kind) => kind.capabilities().options.to_vec(), None => Vec::new() }} key=|option| option.keywords children=move |option| view! {
+            <For each={move || match signals.emitter.get().destination.kind { Some(kind) => EmitterEntityCapabilities::of(kind).options.to_vec(), None => Vec::new() }} key=|option| option.keywords children=move |option| view! {
                 <section class="create-emitter-option" data-option=option.keywords>
                     <EmitterOption option=option signals=signals request_tx=request_tx session_generation=session_generation />
                 </section>
@@ -102,6 +102,8 @@ fn EmitterOption(
             "PLATFORM" => view! { <EmitterOptionalText label=keyword class_name="create-emitter-platform" signals=signals read=|draft| draft.destination.platform.clone() write=|draft, value| draft.destination.platform = value /> }.into_any(),
             "ATTRIBUTES" => view! { <h4>{keyword}</h4><ValueRows signals=signals area=ValueArea::Attributes class_name="create-emitter-attributes" /> }.into_any(),
             "RESOURCE" => view! { <h4>{keyword}</h4><ValueRows signals=signals area=ValueArea::Resource class_name="create-emitter-resource" /> }.into_any(),
+            "LABELS" => view! { <h4>{keyword}</h4><ValueRows signals=signals area=ValueArea::Labels class_name="create-emitter-labels" /> }.into_any(),
+            "MAX SERIES" => view! { <EmitterText label=keyword class_name="create-emitter-max-series" signals=signals read=|draft| draft.destination.max_series.clone() write=|draft, value| draft.destination.max_series = value /> }.into_any(),
             "METRIC" => view! { <MetricEditor signals=signals /> }.into_any(),
             "SCOPE" => view! { <ScopeEditor signals=signals /> }.into_any(),
             "ON CONFLICT" => view! { <ConflictEditor option=option signals=signals /> }.into_any(),
@@ -198,11 +200,11 @@ fn EmitterPayloadEditor(
 ) -> impl IntoView {
     view! {
         <fieldset class="create-field create-emitter-body"><legend>"Payload"</legend>
-            <Show when=move || signals.emitter.get().destination.kind.is_some_and(|kind| matches!(kind.capabilities().body, EmitterBodyForm::Codec | EmitterBodyForm::CodecOrWithoutBody)) fallback=|| ()>
+            <Show when=move || signals.emitter.get().destination.kind.is_some_and(|kind| matches!(EmitterEntityCapabilities::of(kind).body, EmitterBodyForm::Codec | EmitterBodyForm::CodecOrWithoutBody)) fallback=|| ()>
                 <button type="button" data-body="codec" class:active=move || signals.emitter.get().body == Some(BodyChoice::Codec) disabled=move || signals.progress.get().is_pending()
                     on:click=move |_| { signals.emitter.update(|draft| draft.choose_body(BodyChoice::Codec)); signals.edit(); }>"ENCODE USING"</button>
             </Show>
-            <Show when=move || signals.emitter.get().destination.kind.is_some_and(|kind| kind.capabilities().body == EmitterBodyForm::CodecOrWithoutBody) fallback=|| ()>
+            <Show when=move || signals.emitter.get().destination.kind.is_some_and(|kind| EmitterEntityCapabilities::of(kind).body == EmitterBodyForm::CodecOrWithoutBody) fallback=|| ()>
                 <button type="button" data-body="without-body" class:active=move || signals.emitter.get().body == Some(BodyChoice::WithoutBody) disabled=move || signals.progress.get().is_pending()
                     on:click=move |_| { signals.emitter.update(|draft| draft.choose_body(BodyChoice::WithoutBody)); signals.edit(); }>"WITHOUT BODY"</button>
             </Show>
@@ -231,25 +233,35 @@ fn ScopeEditor(signals: CreateSignals) -> impl IntoView {
 
 #[component]
 fn MetricEditor(signals: CreateSignals) -> impl IntoView {
+    let is_prometheus = move || {
+        matches!(
+            signals.emitter.get().destination.kind,
+            Some(EmitterEntityKind::Prometheus(_))
+        )
+    };
     view! {
         <EmitterText label="Metric name" class_name="create-emitter-metric-name" signals=signals read=|draft| draft.destination.metric_name.clone() write=|draft, value| draft.destination.metric_name = value />
-        <EmitterText label="Metric unit" class_name="create-emitter-metric-unit" signals=signals read=|draft| draft.destination.metric_unit.clone() write=|draft, value| draft.destination.metric_unit = value />
-        <EmitterOptionalText label="Metric description" class_name="create-emitter-metric-description" signals=signals read=|draft| draft.destination.metric_description.clone() write=|draft, value| draft.destination.metric_description = value />
-        <Show when=move || signals.emitter.get().destination.metric_kind == Some(MetricChoice::Sum) fallback=|| ()>
-            <fieldset class="create-field create-emitter-metric-monotonic"><legend>"Sum monotonicity"</legend>
-                <For each={|| [true, false]} key=|value| *value children=move |value| view! {
-                    <button type="button" data-monotonic=value.to_string() class:active=move || signals.emitter.get().destination.metric_monotonic == Some(value) disabled=move || signals.progress.get().is_pending()
-                        on:click=move |_| { signals.emitter.update(|draft| draft.destination.metric_monotonic = Some(value)); signals.edit(); }>{if value { "MONOTONIC" } else { "NON MONOTONIC" }}</button>
-                } />
-            </fieldset>
-        </Show>
-        <Show when=move || matches!(signals.emitter.get().destination.metric_kind, Some(MetricChoice::Sum | MetricChoice::Histogram)) fallback=|| ()>
-            <fieldset class="create-field create-emitter-metric-temporality"><legend>"Temporality"</legend>
-                <For each={|| [(OtelAggregationTemporality::Delta, "DELTA"), (OtelAggregationTemporality::Cumulative, "CUMULATIVE")]} key=|(_, label)| *label children=move |(value, label)| view! {
-                    <button type="button" data-temporality=label class:active=move || signals.emitter.get().destination.metric_temporality == Some(value) disabled=move || signals.progress.get().is_pending()
-                        on:click=move |_| { signals.emitter.update(|draft| draft.destination.metric_temporality = Some(value)); signals.edit(); }>{label}</button>
-                } />
-            </fieldset>
+        <Show when=is_prometheus fallback=move || view! {
+            <EmitterText label="Metric unit" class_name="create-emitter-metric-unit" signals=signals read=|draft| draft.destination.metric_unit.clone() write=|draft, value| draft.destination.metric_unit = value />
+            <EmitterOptionalText label="Metric description" class_name="create-emitter-metric-description" signals=signals read=|draft| draft.destination.metric_description.clone() write=|draft, value| draft.destination.metric_description = value />
+            <Show when=move || signals.emitter.get().destination.metric_kind == Some(MetricChoice::Sum) fallback=|| ()>
+                <fieldset class="create-field create-emitter-metric-monotonic"><legend>"Sum monotonicity"</legend>
+                    <For each={|| [true, false]} key=|value| *value children=move |value| view! {
+                        <button type="button" data-monotonic=value.to_string() class:active=move || signals.emitter.get().destination.metric_monotonic == Some(value) disabled=move || signals.progress.get().is_pending()
+                            on:click=move |_| { signals.emitter.update(|draft| draft.destination.metric_monotonic = Some(value)); signals.edit(); }>{if value { "MONOTONIC" } else { "NON MONOTONIC" }}</button>
+                    } />
+                </fieldset>
+            </Show>
+            <Show when=move || matches!(signals.emitter.get().destination.metric_kind, Some(MetricChoice::Sum | MetricChoice::Histogram)) fallback=|| ()>
+                <fieldset class="create-field create-emitter-metric-temporality"><legend>"Temporality"</legend>
+                    <For each={|| [(OtelAggregationTemporality::Delta, "DELTA"), (OtelAggregationTemporality::Cumulative, "CUMULATIVE")]} key=|(_, label)| *label children=move |(value, label)| view! {
+                        <button type="button" data-temporality=label class:active=move || signals.emitter.get().destination.metric_temporality == Some(value) disabled=move || signals.progress.get().is_pending()
+                            on:click=move |_| { signals.emitter.update(|draft| draft.destination.metric_temporality = Some(value)); signals.edit(); }>{label}</button>
+                    } />
+                </fieldset>
+            </Show>
+        }>
+            <EmitterOptionalText label="Metric HELP" class_name="create-emitter-metric-help" signals=signals read=|draft| draft.destination.metric_help.clone() write=|draft, value| draft.destination.metric_help = value />
         </Show>
     }
 }

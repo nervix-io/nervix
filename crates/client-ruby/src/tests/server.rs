@@ -20,11 +20,13 @@ use nervix_client_core::{
         ClientFrame, ClientMessage, ClientRequest, CloseIngestorDisposition, CloseIngestorOutcome,
         EncodedFrame, OpenIngestorDisposition, OpenIngestorOutcome, ProducerCreditDisposition,
         ProducerCreditOutcome, ProducerOpened, Reply, ReplyBody, ReplyDelivery, ServerFrame,
-        SessionLimits, SubmissionOutcome, VerifiedFrame,
+        SessionLimits, SubmissionRowsPart, VerifiedFrame,
         grpc::{EXCHANGE_PATH, SERVICE_NAME, ServerExchangeCodec},
     },
 };
-use nervix_models::{ClientSubmissionOutcome, ParseAsType, SchemaField};
+use nervix_models::{
+    ClientProcessingFailure, ClientRowOutcome, ClientRowResult, ParseAsType, SchemaField,
+};
 use nervix_primitives::{
     net::TcpListener,
     runtime::Runtime,
@@ -117,10 +119,25 @@ impl StreamingService<VerifiedFrame<ClientFrame>> for PeerService {
                                 message: String::new(),
                             })
                         }
-                        ClientRequest::SubmitBatch(_) => ReplyBody::Submission(SubmissionOutcome {
-                            outcome: ClientSubmissionOutcome::Completed,
-                            message: String::new(),
-                        }),
+                        ClientRequest::SubmitBatch(submit) => {
+                            let malformed = submit.batch.as_ref() == b"malformed result";
+                            ReplyBody::SubmissionRowsPart(Box::new(SubmissionRowsPart {
+                                row_count: NonZeroU32::new(2)
+                                    .assured("the Ruby batch has two rows"),
+                                total_results: if malformed {
+                                    NonZeroU32::new(2).assured("the fixture claims two results")
+                                } else {
+                                    NonZeroU32::MIN
+                                },
+                                offset: u32::from(malformed),
+                                incomplete: vec![ClientRowOutcome {
+                                    row: 1,
+                                    result: ClientRowResult::failed(
+                                        ClientProcessingFailure::Rejected,
+                                    ),
+                                }],
+                            }))
+                        }
                         ClientRequest::CloseIngestor(_) => {
                             ReplyBody::CloseIngestor(CloseIngestorOutcome {
                                 disposition: CloseIngestorDisposition::Closed,
