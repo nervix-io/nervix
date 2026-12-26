@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use futures_util::poll;
 use meticulous::OptionExt as _;
 use nervix_interconnect::state_change::StateChangeScope;
-use nervix_models::{BranchKeyFingerprint, Unit};
+use nervix_models::{BranchKeyPosition, Unit};
 
 use super::*;
 use crate::application::{
@@ -124,13 +124,15 @@ async fn a_run_without_a_unit_says_how_far_it_came_once_its_node_turns_off() {
     let runs = &shop.service.inner.state_change_runs;
     let change = shop.planned(keys_of_seen_txns()).await;
     let unit = Unit::partition(2);
-    let after = Some(BranchKeyFingerprint::new([7; 32]));
+    let after = Some(BranchKeyPosition::new(vec![7; 32]));
     let placed = StateChangeScope::Placed {
-        after,
+        after: after.clone(),
         through: None,
         visits: Vec::new(),
     };
-    let misplaced = StateChangeScope::Misplaced { after };
+    let misplaced = StateChangeScope::Misplaced {
+        after: after.clone(),
+    };
     let ended = |ending| StateChangeRunEnd {
         counts: StateChangeCounts::default(),
         failed: FailedBranchChanges::default(),
@@ -159,7 +161,9 @@ async fn a_run_without_a_unit_says_how_far_it_came_once_its_node_turns_off() {
         // A run that is asked for this late begins nothing, and ends the same way.
         assert_eq!(
             run.await,
-            ended(StateChangeRunEnding::NodeTurnsOff { after })
+            ended(StateChangeRunEnding::NodeTurnsOff {
+                after: after.clone()
+            })
         );
     }
 

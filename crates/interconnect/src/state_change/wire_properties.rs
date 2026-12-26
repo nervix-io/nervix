@@ -47,9 +47,9 @@ fn digest(arbitrary: &mut Arbitrary<'_>) -> [u8; 32] {
     digest
 }
 
-fn position(arbitrary: &mut Arbitrary<'_>) -> Option<BranchKeyFingerprint> {
+fn position(arbitrary: &mut Arbitrary<'_>) -> Option<BranchKeyPosition> {
     if arbitrary.entropy().flag() {
-        Some(BranchKeyFingerprint::new(digest(arbitrary)))
+        Some(arbitrary.branch_key_position())
     } else {
         None
     }
@@ -95,6 +95,7 @@ fn visit(arbitrary: &mut Arbitrary<'_>) -> HolderVisit {
             KeyVisit::Left
         };
         keys.push(VisitedKey {
+            position: arbitrary.branch_key_position(),
             fingerprint: BranchKeyFingerprint::new(digest(arbitrary)),
             visit,
         });
@@ -301,45 +302,62 @@ fn the_largest_run_end_fits_one_exchange_frame() {
             });
         }
         assert_eq!(failed.not_shown(), 1);
-        let mut keys = Vec::with_capacity(VISITED_KEYS_MAX);
-        for index in 0..VISITED_KEYS_MAX {
-            let mut fingerprint = [u8::MAX; 32];
-            let index = u64::try_from(index).assured("a page of keys is counted in u64");
-            fingerprint[..8].copy_from_slice(&index.to_be_bytes());
-            keys.push(VisitedKey {
-                fingerprint: BranchKeyFingerprint::new(fingerprint),
-                visit: KeyVisit::Settled,
-            });
-        }
-        let progress = DrainProgress {
-            coordination: CoordinationIdentity::new(
-                ClusterNodeName::parse(&"n".repeat(63)).assured("a long literal node name"),
-                u64::MAX,
-                u64::MAX,
-            ),
-            update: DrainUpdate::Answered(Ok(DrainStatus::StateChange(
-                StateChangeRunAnswer::Ended(StateChangeRunEnd {
-                    counts: StateChangeCounts {
-                        branches_examined: u64::MAX,
-                        branches_changed: u64::MAX,
-                        rows_changed: u64::MAX,
-                        rows_in_flight: u64::MAX,
-                    },
-                    failed,
-                    ending: StateChangeRunEnding::Visited {
-                        visit: HolderVisit {
-                            holder: Unit::partition(u32::MAX),
-                            start: HolderStart {
-                                lineage: CheckpointLineage::new(u64::MAX),
-                                sequence: u64::MAX,
-                            },
-                            keys,
+        for position_bytes in [8_usize, 512_usize] {
+            let mut keys = Vec::new();
+            let mut used_bytes = 0usize;
+            for index in 0..VISITED_KEYS_MAX {
+                let mut fingerprint = [u8::MAX; 32];
+                let index = u64::try_from(index).assured("a page of keys is counted in u64");
+                fingerprint[..8].copy_from_slice(&index.to_be_bytes());
+                let mut pos = vec![u8::MAX; position_bytes];
+                pos[..8].copy_from_slice(&index.to_be_bytes());
+                let next_bytes = used_bytes
+                    .checked_add(VisitedKey::archived_bytes(pos.len()))
+                    .assured("test budget fits usize");
+                let frame_bytes = next_bytes
+                    .checked_add(pos.len())
+                    .assured("test budget fits usize");
+                if !keys.is_empty() && frame_bytes > VISITED_BYTES_MAX {
+                    break;
+                }
+                used_bytes = next_bytes;
+                keys.push(VisitedKey {
+                    position: BranchKeyPosition::new(pos),
+                    fingerprint: BranchKeyFingerprint::new(fingerprint),
+                    visit: KeyVisit::Settled,
+                });
+            }
+            let through = keys.last().map(|key| key.position.clone());
+            let progress = DrainProgress {
+                coordination: CoordinationIdentity::new(
+                    ClusterNodeName::parse(&"n".repeat(63)).assured("a long literal node name"),
+                    u64::MAX,
+                    u64::MAX,
+                ),
+                update: DrainUpdate::Answered(Ok(DrainStatus::StateChange(
+                    StateChangeRunAnswer::Ended(StateChangeRunEnd {
+                        counts: StateChangeCounts {
+                            branches_examined: u64::MAX,
+                            branches_changed: u64::MAX,
+                            rows_changed: u64::MAX,
+                            rows_in_flight: u64::MAX,
                         },
-                        through: Some(BranchKeyFingerprint::new([u8::MAX; 32])),
-                    },
-                }),
-            ))),
-        };
-        assert_round_trip(&executor, EXCHANGE, progress).await;
+                        failed: failed.clone(),
+                        ending: StateChangeRunEnding::Visited {
+                            visit: HolderVisit {
+                                holder: Unit::partition(u32::MAX),
+                                start: HolderStart {
+                                    lineage: CheckpointLineage::new(u64::MAX),
+                                    sequence: u64::MAX,
+                                },
+                                keys,
+                            },
+                            through,
+                        },
+                    }),
+                ))),
+            };
+            assert_round_trip(&executor, EXCHANGE, progress).await;
+        }
     });
 }

@@ -36,7 +36,7 @@ Feature: A PROMETHEUS EXPOSITION EMITTER serves COUNTER and GAUGE families on a 
         TO metrics_out
         METRIC 'orders_total' HELP 'Completed orders' COUNTER
         MAX SERIES 10000
-        VALUES { 'value' = input.count }
+        VALUES { value = input.count }
         LABELS { 'region' = input.region, 'status' = input.status }
         FLUSH IMMEDIATE
         ON ANY ERROR LOG;
@@ -45,7 +45,7 @@ Feature: A PROMETHEUS EXPOSITION EMITTER serves COUNTER and GAUGE families on a 
         TO metrics_out
         METRIC 'queue_depth' HELP 'Current queue depth' GAUGE
         MAX SERIES 10000
-        VALUES { 'value' = input.depth }
+        VALUES { value = input.depth }
         LABELS { 'region' = input.region }
         FLUSH IMMEDIATE
         ON ANY ERROR LOG;
@@ -122,7 +122,7 @@ Feature: A PROMETHEUS EXPOSITION EMITTER serves COUNTER and GAUGE families on a 
         TO metrics_out
         METRIC 'bounded_orders_total' HELP 'Bounded orders' COUNTER
         MAX SERIES 2
-        VALUES { 'value' = input.amount }
+        VALUES { value = input.amount }
         LABELS { 'region' = input.region }
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejected_rows
@@ -205,7 +205,7 @@ Feature: A PROMETHEUS EXPOSITION EMITTER serves COUNTER and GAUGE families on a 
         TO metrics_out
         METRIC 'shared_orders_total' HELP 'Shared orders' COUNTER
         MAX SERIES 100
-        VALUES { 'value' = input.count }
+        VALUES { value = input.count }
         LABELS { 'region' = input.region }
         FLUSH IMMEDIATE
         ON ANY ERROR LOG;
@@ -214,7 +214,7 @@ Feature: A PROMETHEUS EXPOSITION EMITTER serves COUNTER and GAUGE families on a 
         TO metrics_out
         METRIC 'shared_orders_total' HELP 'Shared orders' COUNTER
         MAX SERIES 100
-        VALUES { 'value' = input.count }
+        VALUES { value = input.count }
         LABELS { 'region' = input.region }
         FLUSH IMMEDIATE
         ON ANY ERROR LOG;
@@ -260,7 +260,7 @@ Feature: A PROMETHEUS EXPOSITION EMITTER serves COUNTER and GAUGE families on a 
         TO metrics_out
         METRIC 'orders_total' HELP 'Completed orders' COUNTER
         MAX SERIES 100
-        VALUES { 'value' = input.count }
+        VALUES { value = input.count }
         LABELS { 'region' = input.region }
         FLUSH IMMEDIATE
         ON ANY ERROR LOG;
@@ -272,7 +272,7 @@ Feature: A PROMETHEUS EXPOSITION EMITTER serves COUNTER and GAUGE families on a 
         TO http_only
         METRIC 'wrong_endpoint_total' COUNTER
         MAX SERIES 100
-        VALUES { 'value' = input.count }
+        VALUES { value = input.count }
         FLUSH IMMEDIATE;
       """
     And these Plexus statements fail with "orders_total"
@@ -282,7 +282,7 @@ Feature: A PROMETHEUS EXPOSITION EMITTER serves COUNTER and GAUGE families on a 
         TO metrics_out
         METRIC 'orders_total' HELP 'Completed orders' GAUGE
         MAX SERIES 100
-        VALUES { 'value' = input.count }
+        VALUES { value = input.count }
         LABELS { 'region' = input.region }
         FLUSH IMMEDIATE;
       """
@@ -293,7 +293,7 @@ Feature: A PROMETHEUS EXPOSITION EMITTER serves COUNTER and GAUGE families on a 
         TO metrics_out
         METRIC 'orders_total' HELP 'Different help' COUNTER
         MAX SERIES 100
-        VALUES { 'value' = input.count }
+        VALUES { value = input.count }
         LABELS { 'region' = input.region }
         FLUSH IMMEDIATE;
       """
@@ -304,7 +304,7 @@ Feature: A PROMETHEUS EXPOSITION EMITTER serves COUNTER and GAUGE families on a 
         TO metrics_out
         METRIC 'orders_total' HELP 'Completed orders' COUNTER
         MAX SERIES 100
-        VALUES { 'value' = input.count }
+        VALUES { value = input.count }
         LABELS { 'status' = input.region }
         FLUSH IMMEDIATE;
       """
@@ -315,7 +315,7 @@ Feature: A PROMETHEUS EXPOSITION EMITTER serves COUNTER and GAUGE families on a 
         TO metrics_out
         METRIC 'bad_domain_label' COUNTER
         MAX SERIES 100
-        VALUES { 'value' = input.count }
+        VALUES { value = input.count }
         LABELS { 'domain' = input.region }
         FLUSH IMMEDIATE;
       """
@@ -326,7 +326,7 @@ Feature: A PROMETHEUS EXPOSITION EMITTER serves COUNTER and GAUGE families on a 
         TO metrics_out
         METRIC 'bad_emitter_label' COUNTER
         MAX SERIES 100
-        VALUES { 'value' = input.count }
+        VALUES { value = input.count }
         LABELS { 'emitter' = input.region }
         FLUSH IMMEDIATE;
       """
@@ -337,7 +337,7 @@ Feature: A PROMETHEUS EXPOSITION EMITTER serves COUNTER and GAUGE families on a 
         TO metrics_out
         METRIC 'bad_dunder_label' COUNTER
         MAX SERIES 100
-        VALUES { 'value' = input.count }
+        VALUES { value = input.count }
         LABELS { '__reserved' = input.region }
         FLUSH IMMEDIATE;
       """
@@ -348,7 +348,7 @@ Feature: A PROMETHEUS EXPOSITION EMITTER serves COUNTER and GAUGE families on a 
         TO metrics_out
         METRIC 'sensitive_label_total' COUNTER
         MAX SERIES 100
-        VALUES { 'value' = input.count }
+        VALUES { value = input.count }
         LABELS { 'tag' = input.secret_tag }
         FLUSH IMMEDIATE;
       """
@@ -360,6 +360,87 @@ Feature: A PROMETHEUS EXPOSITION EMITTER serves COUNTER and GAUGE families on a 
         TO metrics_out
         METRIC 'multi_instance_total' COUNTER
         MAX SERIES 100
-        VALUES { 'value' = input.count }
+        VALUES { value = input.count }
         FLUSH IMMEDIATE;
       """
+
+  @prometheus_exposition_emitter
+  Scenario Outline: Prometheus exposition VALUES accepts unquoted value and rejects wrong, upper-case, repeated, and quoted keys on <cluster_size> nodes
+    Given a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA order_event (
+        region STRING,
+        count I64
+      );
+      CREATE RELAY orders SCHEMA order_event UNPARAMETRIZED;
+      CREATE VHOST edge prom-values-{{test_id}}.example.com;
+      CREATE PROMETHEUS ENDPOINT metrics_out ON edge PATH '/metrics';
+      """
+    When these Plexus statements are executed on the leader node
+      """
+      CREATE PROMETHEUS EXPOSITION EMITTER orders_total
+        FROM orders
+        TO metrics_out
+        METRIC 'orders_total' HELP 'Completed orders' COUNTER
+        MAX SERIES 100
+        VALUES { value = input.count }
+        LABELS { 'region' = input.region }
+        FLUSH IMMEDIATE;
+      SHOW CREATE EMITTER orders_total;
+      """
+    Then the last command output contains
+      """
+      value = input.count
+      """
+    And the last command output contains
+      """
+      'region' = input.region
+      """
+    When these Plexus statements are executed on the leader node
+      """
+      ALTER PROMETHEUS EXPOSITION EMITTER orders_total
+        SET VALUES { value = input.count };
+      """
+    And these Plexus statements fail with "found count"
+      """
+      CREATE PROMETHEUS EXPOSITION EMITTER bad_key
+        FROM orders
+        TO metrics_out
+        METRIC 'bad_key_total' COUNTER
+        MAX SERIES 100
+        VALUES { count = input.count }
+        FLUSH IMMEDIATE;
+      """
+    And these Plexus statements fail with "found VALUE"
+      """
+      CREATE PROMETHEUS EXPOSITION EMITTER upper_key
+        FROM orders
+        TO metrics_out
+        METRIC 'upper_key_total' COUNTER
+        MAX SERIES 100
+        VALUES { VALUE = input.count }
+        FLUSH IMMEDIATE;
+      """
+    And these Plexus statements fail with "duplicate VALUES key 'value'"
+      """
+      CREATE PROMETHEUS EXPOSITION EMITTER dup_key
+        FROM orders
+        TO metrics_out
+        METRIC 'dup_key_total' COUNTER
+        MAX SERIES 100
+        VALUES { value = input.count, value = 1 }
+        FLUSH IMMEDIATE;
+      """
+    And these Plexus statements fail with "found \"value\""
+      """
+      ALTER PROMETHEUS EXPOSITION EMITTER orders_total
+        SET VALUES { 'value' = input.count };
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
