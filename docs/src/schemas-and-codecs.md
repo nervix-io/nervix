@@ -673,7 +673,7 @@ Protobuf codecs compile `.proto` files from an uploaded resource, decode or enco
 ```plexus
 CREATE IF NOT EXISTS PROTOBUF CODEC notification_proto
   USING RESOURCE proto_bundle VERSION 1
-  CONFIG {'file' = 'notification.proto', 'include' = '.'}
+  CONFIG {file = 'notification.proto', include = '.'}
   MESSAGE 'nervix.test.Notification'
   TO SCHEMA notification
   WITH JAQ TRANSFORMATIONS ON INGESTION '{user_id: .user_id, payload: .payload}';
@@ -681,7 +681,10 @@ CREATE IF NOT EXISTS PROTOBUF CODEC notification_proto
 
 The resource contains the `.proto` files. `USING RESOURCE` requires `VERSION <n>` or
 `VERSION LATEST`, and the codec compiles its descriptors from the one version it stores.
-`CONFIG` declares compile parameters; `file`/`files` select source files and `include`/`includes` select import roots, all relative to the resource root. If no file is listed, all `.proto` files in the resource are compiled.
+`CONFIG` declares compile parameters using the four unquoted lower-case keys `file`, `files`,
+`include`, and `includes`: `file`/`files` select source files and `include`/`includes` select import
+roots, all relative to the resource root. Any other key, another letter case, or a quoted key is a
+syntax error at that token. If no file is listed, all `.proto` files in the resource are compiled.
 
 A protobuf codec that a [batching emitter](emitters.md#batching) encodes through names the message
 a batch is published as, after `MESSAGE`:
@@ -689,7 +692,7 @@ a batch is published as, after `MESSAGE`:
 ```plexus,ignore
 CREATE PROTOBUF CODEC notification_proto
   USING RESOURCE proto_bundle VERSION 1
-  CONFIG {'file' = 'notification.proto', 'include' = '.'}
+  CONFIG {file = 'notification.proto', include = '.'}
   MESSAGE 'nervix.test.Notification'
   BATCH MESSAGE 'nervix.test.NotificationBatch'
   TO SCHEMA notification

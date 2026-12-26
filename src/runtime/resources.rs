@@ -10,6 +10,7 @@
 use error_stack::ResultExt as _;
 use nervix_connector::{ClientResourceMounts, ResolvedClientConfig, render_client_config_template};
 use nervix_execution::{CpuForm, CpuSemaphore, MemoryClass};
+use nervix_models::ProtobufConfigKey;
 
 use super::*;
 use crate::node_files::{NodeFile, NodeFileOperation as Op, NodeFiles};
@@ -115,13 +116,17 @@ impl ProtobufDescriptorCompileConfig {
         let mut files = Vec::new();
         let mut includes = Vec::new();
         for entry in entries {
-            match entry.key.to_ascii_lowercase().as_str() {
-                "file" | "files" => Self::append_paths(&mut files, &entry.value),
-                "include" | "includes" => Self::append_paths(&mut includes, &entry.value),
-                other => {
+            match ProtobufConfigKey::from_exact_name(&entry.key) {
+                Some(ProtobufConfigKey::File | ProtobufConfigKey::Files) => {
+                    Self::append_paths(&mut files, &entry.value);
+                }
+                Some(ProtobufConfigKey::Include | ProtobufConfigKey::Includes) => {
+                    Self::append_paths(&mut includes, &entry.value);
+                }
+                None => {
                     return Err(Report::new(
                         RuntimeResourceError::UnsupportedProtobufConfigKey {
-                            key: other.to_string(),
+                            key: entry.key.clone(),
                         },
                     ));
                 }
@@ -599,6 +604,16 @@ mod tests {
         assert!(matches!(
             unsupported.current_context(),
             RuntimeResourceError::UnsupportedProtobufConfigKey { key } if key == "package"
+        ));
+
+        let uppercase = ProtobufDescriptorCompileConfig::from_entries(&[ClientConfigEntry {
+            key: "FILE".to_string(),
+            value: "events.proto".to_string(),
+        }])
+        .expect_err("upper-case protobuf configuration key must fail");
+        assert!(matches!(
+            uppercase.current_context(),
+            RuntimeResourceError::UnsupportedProtobufConfigKey { key } if key == "FILE"
         ));
 
         let store_root = tempdir().expect("resource store tempdir");

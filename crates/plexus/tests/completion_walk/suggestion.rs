@@ -174,7 +174,9 @@ impl SuggestionClass {
         }
         if label.starts_with("ref:") {
             Some(Self::Reference)
-        } else if first.is_ascii_uppercase() {
+        } else if first.is_ascii_uppercase()
+            || nervix_models::ProtobufConfigKey::from_exact_name(label).is_some()
+        {
             Some(Self::Keyword)
         } else if first.is_ascii_lowercase() {
             Some(Self::Placeholder)

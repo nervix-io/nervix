@@ -72,9 +72,8 @@ fn parses_jaq_native_codec_transformations(
 fn parses_create_protobuf_codec_with_resource_config_and_message() {
     let tokens = to_tokens(
         "CREATE PROTOBUF CODEC notification_codec USING RESOURCE proto_bundle VERSION 2 CONFIG \
-         {\"file\" = \"notification.proto\", \"include\" = \".\"} MESSAGE \
-         \"nervix.test.Notification\" TO SCHEMA notification_schema WITH JAQ TRANSFORMATIONS ON \
-         INGESTION \".\" ON EMITTING \".\";",
+         {file = \"notification.proto\", include = \".\"} MESSAGE \"nervix.test.Notification\" TO \
+         SCHEMA notification_schema WITH JAQ TRANSFORMATIONS ON INGESTION \".\" ON EMITTING \".\";",
     );
     let parsed = parse_create_codec_tokens(&tokens).expect("parse should succeed");
 
@@ -109,7 +108,7 @@ fn parses_create_protobuf_codec_with_resource_config_and_message() {
 fn parses_create_protobuf_codec_bound_to_the_latest_resource_version() {
     let parsed = parse_create_codec(
         "CREATE PROTOBUF CODEC notification_codec USING RESOURCE proto_bundle VERSION LATEST \
-         CONFIG {'file' = 'notification.proto'} MESSAGE 'nervix.test.Notification' TO SCHEMA \
+         CONFIG {file = 'notification.proto'} MESSAGE 'nervix.test.Notification' TO SCHEMA \
          notification_schema WITH JAQ TRANSFORMATIONS ON INGESTION '.';",
     )
     .expect("parse should succeed");
@@ -185,9 +184,8 @@ fn parses_schemaful_codec_formats(
     "CREATE JAQ XML CODEC notification_codec TO SCHEMA notification_schema;"
 )]
 #[case::protobuf_without_jaq_transformation(
-    "CREATE PROTOBUF CODEC notification_codec USING RESOURCE proto_bundle VERSION 1 CONFIG \
-     {\"file\" = \"notification.proto\"} MESSAGE \"nervix.test.Notification\" TO SCHEMA \
-     notification_schema;"
+    "CREATE PROTOBUF CODEC notification_codec USING RESOURCE proto_bundle VERSION 1 CONFIG {file \
+     = \"notification.proto\"} MESSAGE \"nervix.test.Notification\" TO SCHEMA notification_schema;"
 )]
 #[case::protobuf_without_config_clause(
     "CREATE PROTOBUF CODEC notification_codec USING RESOURCE proto_bundle VERSION 1 MESSAGE \
@@ -195,13 +193,13 @@ fn parses_schemaful_codec_formats(
      INGESTION \".\";"
 )]
 #[case::protobuf_without_resource_version(
-    "CREATE PROTOBUF CODEC notification_codec USING RESOURCE proto_bundle CONFIG {\"file\" = \
+    "CREATE PROTOBUF CODEC notification_codec USING RESOURCE proto_bundle CONFIG {file = \
      \"notification.proto\"} MESSAGE \"nervix.test.Notification\" TO SCHEMA notification_schema \
      WITH JAQ TRANSFORMATIONS ON INGESTION \".\";"
 )]
 #[case::protobuf_with_a_named_version(
     "CREATE PROTOBUF CODEC notification_codec USING RESOURCE proto_bundle VERSION newest CONFIG \
-     {\"file\" = \"notification.proto\"} MESSAGE \"nervix.test.Notification\" TO SCHEMA \
+     {file = \"notification.proto\"} MESSAGE \"nervix.test.Notification\" TO SCHEMA \
      notification_schema WITH JAQ TRANSFORMATIONS ON INGESTION \".\";"
 )]
 #[case::jaq_transformations_without_direction(
@@ -225,8 +223,8 @@ fn parses_schemaful_codec_formats(
      TRANSFORMATIONS ON EMITTING BATCH \".\" ON EMITTING \".\";"
 )]
 #[case::batch_message_before_message(
-    "CREATE PROTOBUF CODEC notification_codec USING RESOURCE proto_bundle VERSION 1 CONFIG \
-     {\"file\" = \"notification.proto\"} BATCH MESSAGE \"nervix.test.Batch\" MESSAGE \
+    "CREATE PROTOBUF CODEC notification_codec USING RESOURCE proto_bundle VERSION 1 CONFIG {file \
+     = \"notification.proto\"} BATCH MESSAGE \"nervix.test.Batch\" MESSAGE \
      \"nervix.test.Notification\" TO SCHEMA notification_schema WITH JAQ TRANSFORMATIONS ON \
      EMITTING \".\";"
 )]
@@ -488,9 +486,19 @@ fn parses_create_codec_with_rfc3339_datetime_encoding() {
 )]
 #[case::batch_message_after_protobuf_message(
     "CREATE PROTOBUF CODEC notification_codec USING RESOURCE proto_bundle VERSION 1 \
-     CONFIG {\"file\" = \"notification.proto\"} MESSAGE \"nervix.test.Notification\" ",
+     CONFIG {file = \"notification.proto\"} MESSAGE \"nervix.test.Notification\" ",
     &["BATCH MESSAGE", "TO"],
     &["BATCH", "WITH"]
+)]
+#[case::protobuf_config_keys_inside_block(
+    "CREATE PROTOBUF CODEC notification_codec USING RESOURCE proto_bundle VERSION 1 CONFIG { ",
+    &["file", "files", "include", "includes", "}"],
+    &["config_key", "FILE", "INCLUDE"]
+)]
+#[case::protobuf_config_keys_after_comma(
+    "CREATE PROTOBUF CODEC notification_codec USING RESOURCE proto_bundle VERSION 1 CONFIG { file = 'a.proto', ",
+    &["file", "files", "include", "includes", "}"],
+    &["config_key", "MESSAGE"]
 )]
 #[case::only_explicit_transformations_after_with_jaq(
     "CREATE JAQ XML CODEC notification_codec TO SCHEMA notification_schema WITH JAQ ",
@@ -547,7 +555,7 @@ fn parses_an_emitting_batch_transformation_after_the_emitting_transformation() {
 fn parses_a_protobuf_batch_message_after_the_message() {
     let parsed = parse_create_codec(
         "CREATE PROTOBUF CODEC notification_codec USING RESOURCE proto_bundle VERSION 1 CONFIG \
-         {\"file\" = \"notification.proto\"} MESSAGE \"nervix.test.Notification\" BATCH MESSAGE \
+         {file = \"notification.proto\"} MESSAGE \"nervix.test.Notification\" BATCH MESSAGE \
          \"nervix.test.NotificationBatch\" TO SCHEMA notification_schema WITH JAQ TRANSFORMATIONS \
          ON EMITTING \".\";",
     )
@@ -560,5 +568,95 @@ fn parses_a_protobuf_batch_message_after_the_message() {
     assert_eq!(
         config.batch_message.as_deref(),
         Some("nervix.test.NotificationBatch")
+    );
+}
+
+#[test]
+fn protobuf_config_accepts_all_declared_keys_repeats_values_and_trailing_comma() {
+    let parsed = parse_create_codec(
+        "CREATE PROTOBUF CODEC files USING RESOURCE include VERSION 1 CONFIG { file = 'a.proto', \
+         files = 'b.proto,c.proto', include = '.', includes = 1, file = bare_word, } MESSAGE \
+         'nervix.test.Notification' TO SCHEMA includes WITH JAQ TRANSFORMATIONS ON INGESTION '.';",
+    )
+    .expect("all declared lower-case protobuf CONFIG keys and keyword identifiers parse");
+
+    assert_eq!(parsed.name.as_str(), "files");
+    assert_eq!(parsed.schema.as_str(), "includes");
+    let CodecWireFormat::Protobuf(config) = &parsed.wire_format else {
+        panic!("expected protobuf codec");
+    };
+    assert_eq!(config.resource.as_str(), "include");
+    assert_eq!(
+        config.config,
+        vec![
+            ClientConfigEntry {
+                key: "file".to_string(),
+                value: "a.proto".to_string(),
+            },
+            ClientConfigEntry {
+                key: "files".to_string(),
+                value: "b.proto,c.proto".to_string(),
+            },
+            ClientConfigEntry {
+                key: "include".to_string(),
+                value: ".".to_string(),
+            },
+            ClientConfigEntry {
+                key: "includes".to_string(),
+                value: "1".to_string(),
+            },
+            ClientConfigEntry {
+                key: "file".to_string(),
+                value: "bare_word".to_string(),
+            },
+        ]
+    );
+
+    let empty = parse_create_codec(
+        "CREATE PROTOBUF CODEC empty_cfg USING RESOURCE proto_bundle VERSION 1 CONFIG {} MESSAGE \
+         'nervix.test.Notification' TO SCHEMA notification_schema WITH JAQ TRANSFORMATIONS ON \
+         INGESTION '.';",
+    )
+    .expect("empty protobuf CONFIG block parses");
+    let CodecWireFormat::Protobuf(empty_config) = &empty.wire_format else {
+        panic!("expected protobuf codec");
+    };
+    assert!(empty_config.config.is_empty());
+}
+
+#[rstest]
+#[case::unknown_key("inlcude", "inlcude")]
+#[case::upper_case_file("FILE", "FILE")]
+#[case::mixed_case_include("Include", "Include")]
+#[case::quoted_file("'file'", "\"file\"")]
+#[case::backtick_file("`file`", "`file`")]
+fn protobuf_codec_config_refuses_invalid_keys_at_the_key_span(
+    #[case] written_key: &str,
+    #[case] expected_found: &str,
+) {
+    let input = format!(
+        "CREATE PROTOBUF CODEC notification_codec USING RESOURCE proto_bundle VERSION 1 CONFIG {{ \
+         {written_key} = 'notification.proto' }} MESSAGE 'nervix.test.Notification' TO SCHEMA \
+         notification_schema WITH JAQ TRANSFORMATIONS ON INGESTION '.';"
+    );
+    let err = parse_create_codec(&input).expect_err("invalid protobuf CONFIG key must fail");
+    let diagnostics = err.current_context().diagnostics();
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    let diag = &diagnostics[0];
+    let key_start = input
+        .find(written_key)
+        .expect("written key appears in input");
+    assert_eq!(diag.span, key_start..key_start + written_key.len());
+    for expected in ["file", "files", "include", "includes"] {
+        assert!(
+            diag.message.contains(expected),
+            "expected '{expected}' in diagnostic: {}",
+            diag.message
+        );
+    }
+    assert!(
+        diag.message.contains(&format!("found {expected_found}")),
+        "expected 'found {expected_found}' in diagnostic: {}",
+        diag.message
     );
 }

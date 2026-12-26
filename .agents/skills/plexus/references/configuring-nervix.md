@@ -316,6 +316,10 @@ connection, retry and deadline limits.
   unfolds into several messages is acknowledged and redelivered as a whole; a `JAQ JSON` or
   `JAQ CBOR` payload's messages move on while the rest of it is read, and a failure ends it there,
   keeping the messages before it.
+- Protobuf codecs (`CREATE PROTOBUF CODEC`) and protobuf signaling protocols (`FORMAT PROTOBUF`)
+  write their `CONFIG { ... }` keys unquoted in lower case using only `file`, `files`, `include`,
+  and `includes`; quoted keys, other letter cases, and unknown names fail at parse time. See
+  [Schemas And Codecs](../../../../docs/src/schemas-and-codecs.md#codecs).
 - Every codec using the SYSLOG wire schema uses a `SYSLOG CODEC` head and only the exact fixed fields
   documented in `Common` → `Syslog`; keep the format separate from the `SYSLOG CLIENT` transport,
   use only `MODE NO ACK` on a `SYSLOG LISTENER` ingestor and a `SYSLOG COLLECTOR` emitter,
