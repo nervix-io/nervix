@@ -193,10 +193,11 @@ Feature: A session subscription reads a relay's branches without keeping any of 
     And HTTP receiver "orders" eventually has every record of "globex" once and in order
 
     Examples:
-      | cluster_size | placement                     | subscriber | commands                                                                                                                                                        |
-      | 1            | on 1 node                     | node-1     | SHOW CLUSTER STATUS;                                                                                                                                            |
-      | 3            | on 3 nodes                    | node-1     | SHOW CLUSTER STATUS;                                                                                                                                            |
-      | 3            | from a node without the relay | node-3     | RELOCATE INGESTOR acme_in, INGESTOR globex_in ONTO NODE node-1 IGNORE PREFERENCES; RELOCATE RELAY orders, JUNCTION pass_on ONTO NODE node-2 IGNORE PREFERENCES; |
+      | cluster_size | placement                         | subscriber | commands                                                                                                                                                                                                  |
+      | 1            | on 1 node                         | node-1     | SHOW CLUSTER STATUS;                                                                                                                                                                                      |
+      | 3            | on 3 nodes                        | node-1     | SHOW CLUSTER STATUS;                                                                                                                                                                                      |
+      | 3            | from a node without the relay     | node-3     | RELOCATE INGESTOR acme_in, INGESTOR globex_in ONTO NODE node-1 IGNORE PREFERENCES; RELOCATE RELAY orders, JUNCTION pass_on ONTO NODE node-2 IGNORE PREFERENCES;                                           |
+      | 3            | on another node beside the reader | node-3     | RELOCATE INGESTOR acme_in, INGESTOR globex_in ONTO NODE node-1 IGNORE PREFERENCES; RELOCATE RELAY orders ONTO NODE node-2 IGNORE PREFERENCES; RELOCATE JUNCTION pass_on ONTO NODE node-3 IGNORE PREFERENCES; |
 
   # The parametrizer has room for one branch, so globex's first record ends acme's. It takes another
   # relay, so nothing of acme's stands in its way. The emitter took every batch of acme that is

@@ -95,8 +95,8 @@ struct PartContents {
     branch_readers: BranchReaders,
     /// The sessions' shares of the batches that may still hold a place, oldest first.
     sessions: VecDeque<Vec<SessionShare>>,
-    /// What each other node that reads this branch has yet to take.
-    forwarding: BTreeMap<ClusterNodeName, Forwarding>,
+    /// What each other node that reads this branch or subscribes to the relay has yet to take.
+    forwarding: BTreeMap<ForwardTarget, Forwarding>,
     /// The branch's channel to the owner of the relay's unit elsewhere.
     ingress: Option<IngressChannel>,
     metrics: Option<PartMetrics>,
@@ -313,11 +313,44 @@ pub(super) enum Audience<'a> {
     },
 }
 
-/// The other nodes for which a publication found no run under way. Whoever stored the batch starts
-/// one for each.
+/// Which kind of recipient on another node a forwarding queue serves. Runtime readers and session
+/// subscriptions on the same node use separate queues so a `BLOCKING` subscription waiting on a
+/// slow client never stalls runtime readers or holds up a planned drain (`ENTITY_PAUSE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum ForwardKind {
+    Readers,
+    Sessions,
+}
+
+/// One forwarding queue's destination: the peer node and whether it carries runtime-reader or
+/// session-subscription deliveries.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct ForwardTarget {
+    pub(super) node: ClusterNodeName,
+    pub(super) kind: ForwardKind,
+}
+
+impl ForwardTarget {
+    pub(super) fn readers(node: ClusterNodeName) -> Self {
+        Self {
+            node,
+            kind: ForwardKind::Readers,
+        }
+    }
+
+    pub(super) fn sessions(node: ClusterNodeName) -> Self {
+        Self {
+            node,
+            kind: ForwardKind::Sessions,
+        }
+    }
+}
+
+/// The other nodes and recipient kinds for which a publication found no run under way. Whoever
+/// stored the batch starts one for each.
 #[derive(Debug, Default)]
 #[must_use = "a batch for another node waits until its run is started"]
-pub(super) struct RunsToStart(pub(super) Vec<ClusterNodeName>);
+pub(super) struct RunsToStart(pub(super) Vec<ForwardTarget>);
 
 /// One use of a part, which keeps the part in its branch for as long as it lives.
 #[derive(Debug)]
@@ -347,7 +380,7 @@ impl Drop for PartUse {
 
 /// What a part still held when its last use ended, dropped once its lock is released.
 struct RetiredContents {
-    _forwarding: BTreeMap<ClusterNodeName, Forwarding>,
+    _forwarding: BTreeMap<ForwardTarget, Forwarding>,
     _ingress: Option<IngressChannel>,
 }
 
@@ -452,8 +485,8 @@ impl PartContents {
     }
 
     /// What waits for `target`, for a path that runs once per graph change or failed delivery.
-    fn queue_for(&mut self, target: &ClusterNodeName) -> &mut Forwarding {
-        self.forwarding.entry(target.clone()).or_default()
+    fn queue_for(&mut self, target: ForwardTarget) -> &mut Forwarding {
+        self.forwarding.entry(target).or_default()
     }
 
     /// Forgets the queues of nodes that neither read the branch nor subscribe to the relay any more,
@@ -473,20 +506,22 @@ impl PartContents {
         self.forwarding.retain(|target, queue| {
             queue.running
                 || !queue.items.is_empty()
-                || remote.reaches(target)
-                || subscribers.contains(target)
+                || match target.kind {
+                    ForwardKind::Readers => remote.reaches(&target.node),
+                    ForwardKind::Sessions => subscribers.contains(&target.node),
+                }
         });
     }
 
-    fn forward(&mut self, target: &ClusterNodeName, batch: ForwardedBatch, runs: &mut RunsToStart) {
-        let queue = match self.forwarding.get_mut(target) {
+    fn forward(&mut self, target: ForwardTarget, batch: ForwardedBatch, runs: &mut RunsToStart) {
+        let queue = match self.forwarding.get_mut(&target) {
             Some(queue) => queue,
             None => self.forwarding.entry(target.clone()).or_default(),
         };
         queue.items.push_back(batch);
         if !queue.running {
             queue.running = true;
-            runs.0.push(target.clone());
+            runs.0.push(target);
         }
     }
 }
@@ -775,14 +810,17 @@ impl RelayPart {
             if let (Audience::Everyone { subscribers }, Some(remote)) = (audience, &remote) {
                 let body = Arc::new(SharedRelayBody::default());
                 for route in remote.routes() {
+                    // Sessions on a remote node always receive their own delivery without transit,
+                    // so a `BLOCKING` subscription waiting on a slow client never stalls runtime
+                    // readers on the same node or blocks a planned drain (`ENTITY_PAUSE`).
                     contents.forward(
-                        route.target(),
+                        ForwardTarget::readers(route.target().clone()),
                         ForwardedBatch {
                             stored: stored.clone(),
                             recipients: Recipients::Readers {
                                 route: route.clone(),
                                 readers: route.readers().clone(),
-                                sessions: RoutedSessions::ReadAlong,
+                                sessions: RoutedSessions::Served,
                                 transit: transit.clone(),
                             },
                             body: body.clone(),
@@ -792,13 +830,8 @@ impl RelayPart {
                     );
                 }
                 for subscriber in subscribers {
-                    // The sessions of a node that also reads the branch read the batch with its
-                    // readers there.
-                    if remote.reaches(subscriber) {
-                        continue;
-                    }
                     contents.forward(
-                        subscriber,
+                        ForwardTarget::sessions(subscriber.clone()),
                         ForwardedBatch {
                             stored: stored.clone(),
                             recipients: Recipients::Sessions(hand_over),
@@ -1016,7 +1049,7 @@ impl RelayPart {
 
     /// What the run for `target` does next, now that the delivery before is over. A batch it
     /// delivers leaves its place, and is the run's until the other node took it.
-    pub(super) fn next_forward(&self, target: &ClusterNodeName) -> NextForward {
+    pub(super) fn next_forward(&self, target: &ForwardTarget) -> NextForward {
         let (forward, place) = {
             let mut contents = self.0.contents.lock();
             let contents = &mut *contents;
@@ -1067,7 +1100,7 @@ impl RelayPart {
     }
 
     /// Puts a batch the other node certainly did not take back to the head of its queue.
-    pub(super) fn return_forward(&self, target: &ClusterNodeName, batch: ForwardedBatch) {
+    pub(super) fn return_forward(&self, target: &ForwardTarget, batch: ForwardedBatch) {
         let mut batch = batch;
         let end = {
             let mut contents = self.0.contents.lock();
@@ -1079,7 +1112,7 @@ impl RelayPart {
                     {
                         *hand_over = SessionHandOver::Offered;
                     }
-                    contents.queue_for(target).items.push_front(batch);
+                    contents.queue_for(target.clone()).items.push_front(batch);
                     return;
                 }
             }
@@ -1089,7 +1122,7 @@ impl RelayPart {
 
     /// Whether this part, or one before it, still has a batch of `key` for `target`. What comes back
     /// ends when batches next leave that queue, which is when to look again.
-    fn on_its_way(&self, target: &ClusterNodeName, key: &BranchKey) -> Option<CancellationToken> {
+    fn on_its_way(&self, target: &ForwardTarget, key: &BranchKey) -> Option<CancellationToken> {
         let mut contents = self.0.contents.lock();
         if let Some(queue) = contents.forwarding.get_mut(target)
             && queue.has_batch_of(key)
@@ -1153,7 +1186,7 @@ impl RelayPart {
                 for batch in queue.items.drain(..) {
                     if batch.is_withdrawn() {
                         withdrawn.push(WithdrawnBatch {
-                            from: target.clone(),
+                            from: target.node.clone(),
                             batch,
                         });
                     } else {
@@ -1229,31 +1262,38 @@ impl RelayPart {
                     );
                 }
                 for (target, reassigned) in elsewhere {
-                    // The sessions of any other node got the batch when it was stored.
+                    // The sessions of any other node get their own delivery independently of
+                    // runtime readers.
                     let sessions = if *target == from {
                         *sessions
                     } else {
                         RoutedSessions::Served
                     };
-                    contents.queue_for(target).items.push_back(ForwardedBatch {
-                        stored: batch.stored.clone(),
-                        recipients: Recipients::Readers {
-                            route: reassigned.route.clone(),
-                            readers: Arc::new(reassigned.readers),
-                            sessions,
-                            transit: transit.clone(),
-                        },
-                        body: batch.body.clone(),
-                        place: place.clone(),
-                    });
+                    contents
+                        .queue_for(ForwardTarget::readers(target.clone()))
+                        .items
+                        .push_back(ForwardedBatch {
+                            stored: batch.stored.clone(),
+                            recipients: Recipients::Readers {
+                                route: reassigned.route.clone(),
+                                readers: Arc::new(reassigned.readers),
+                                sessions,
+                                transit: transit.clone(),
+                            },
+                            body: batch.body.clone(),
+                            place: place.clone(),
+                        });
                 }
                 if waiting_sessions {
-                    contents.queue_for(&from).items.push_back(ForwardedBatch {
-                        stored: batch.stored.clone(),
-                        recipients: Recipients::Sessions(hand_over),
-                        body: batch.body.clone(),
-                        place: place.clone(),
-                    });
+                    contents
+                        .queue_for(ForwardTarget::sessions(from))
+                        .items
+                        .push_back(ForwardedBatch {
+                            stored: batch.stored.clone(),
+                            recipients: Recipients::Sessions(hand_over),
+                            body: batch.body.clone(),
+                            place: place.clone(),
+                        });
                 }
                 settled.push(batch);
             }

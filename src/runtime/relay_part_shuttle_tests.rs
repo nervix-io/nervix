@@ -50,7 +50,7 @@ struct TakenBatch {
 
 impl Taken {
     /// Starts the runs `part` asked for, each as a task of its own.
-    fn start(&self, part: &RelayPart, targets: Vec<ClusterNodeName>) -> Vec<JoinHandle<()>> {
+    fn start(&self, part: &RelayPart, targets: Vec<ForwardTarget>) -> Vec<JoinHandle<()>> {
         let mut runs = Vec::new();
         for target in targets {
             let part = part
@@ -63,13 +63,13 @@ impl Taken {
         runs
     }
 
-    /// Delivers what `part` has for `node`, as a node's forwarding task does. The other node takes a
-    /// batch unless the way there ended before.
-    async fn run(self, part: PartUse, node: ClusterNodeName) {
+    /// Delivers what `part` has for `target`, as a node's forwarding task does. The other node takes
+    /// a batch unless the way there ended before.
+    async fn run(self, part: PartUse, target: ForwardTarget) {
         let part = part.part();
         loop {
             nervix_primitives::task::consume_budget().await;
-            let forward = match part.next_forward(&node) {
+            let forward = match part.next_forward(&target) {
                 NextForward::Deliver(forward) => forward,
                 NextForward::After(looks_again) => {
                     looks_again.cancelled().await;
@@ -79,11 +79,11 @@ impl Taken {
             };
             nervix_primitives::task::yield_now().await;
             if forward.slot.cancellation().is_cancelled() {
-                part.return_forward(&node, forward.batch);
+                part.return_forward(&target, forward.batch);
             } else {
                 let batch = forward.batch.stored.batch();
                 self.0.lock().push(TakenBatch {
-                    node: node.clone(),
+                    node: target.node.clone(),
                     value: value_of(batch),
                 });
                 if forward.batch.recipients.mode() == AckMode::Attached {

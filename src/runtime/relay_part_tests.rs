@@ -67,8 +67,8 @@ pub(super) fn read_on(unit: &RelayUnit, node: &str, mode: AckMode) -> Vec<Arc<Re
 /// What a part was given, and what its source can wait for.
 pub(super) struct Stored {
     pub(super) source: AckCompletion,
-    /// The nodes for which the part asked for a run.
-    pub(super) runs: Vec<ClusterNodeName>,
+    /// The destinations for which the part asked for a run.
+    pub(super) runs: Vec<ForwardTarget>,
 }
 
 /// Puts one record of `tenant` that carries `value` into `part`, which has a free place, as the
@@ -121,19 +121,38 @@ pub(super) fn store(part: &RelayPart, tenant: &str, value: i64) -> Stored {
     store_for(part, tenant, value, &[])
 }
 
-/// What the run of `part` for `node` delivers next.
+/// What the reader run of `part` for `node` delivers next.
 fn next_delivery(part: &RelayPart, node: &str) -> Forward {
-    match part.next_forward(&named(node)) {
+    next_delivery_for(part, &ForwardTarget::readers(named(node)))
+}
+
+/// What the session run of `part` for `node` delivers next.
+fn next_session_delivery(part: &RelayPart, node: &str) -> Forward {
+    next_delivery_for(part, &ForwardTarget::sessions(named(node)))
+}
+
+fn next_delivery_for(part: &RelayPart, target: &ForwardTarget) -> Forward {
+    match part.next_forward(target) {
         NextForward::Deliver(forward) => forward,
-        other => panic!("a batch for {node} is due, not {other:?}"),
+        other => panic!("a batch for {target:?} is due, not {other:?}"),
     }
 }
 
-/// Delivers what `part` has for `node` now, one batch after another, and gives their values.
+/// Delivers what `part` has for `node`'s runtime readers now, one batch after another, and gives
+/// their values.
 fn deliver_all(part: &RelayPart, node: &str) -> Vec<i64> {
-    let target = named(node);
+    deliver_all_for(part, &ForwardTarget::readers(named(node)))
+}
+
+/// Delivers what `part` has for `node`'s session subscriptions now, one batch after another, and
+/// gives their values.
+fn deliver_all_sessions(part: &RelayPart, node: &str) -> Vec<i64> {
+    deliver_all_for(part, &ForwardTarget::sessions(named(node)))
+}
+
+fn deliver_all_for(part: &RelayPart, target: &ForwardTarget) -> Vec<i64> {
     let mut delivered = Vec::new();
-    while let NextForward::Deliver(forward) = part.next_forward(&target) {
+    while let NextForward::Deliver(forward) = part.next_forward(target) {
         let batch = forward.batch.stored.batch();
         delivered.push(value_of(batch));
         if forward.batch.recipients.mode() == AckMode::Attached {
@@ -198,15 +217,21 @@ fn a_returned_batch_goes_before_the_ones_behind_it() {
     let unit = undivided_unit(2);
     read_on(&unit, "node-2", AckMode::Detached);
     let part = part_of(&unit, "acme", 1, None);
-    assert_eq!(store(&part, "acme", 1).runs, [named("node-2")]);
+    assert_eq!(
+        store(&part, "acme", 1).runs,
+        [ForwardTarget::readers(named("node-2"))]
+    );
     assert!(store(&part, "acme", 2).runs.is_empty());
 
     let first = next_delivery(&part, "node-2");
     assert_eq!(value_of(first.batch.stored.batch()), 1);
-    part.return_forward(&named("node-2"), first.batch);
+    part.return_forward(&ForwardTarget::readers(named("node-2")), first.batch);
 
     assert_eq!(deliver_all(&part, "node-2"), [1, 2]);
-    assert_eq!(store(&part, "acme", 3).runs, [named("node-2")]);
+    assert_eq!(
+        store(&part, "acme", 3).runs,
+        [ForwardTarget::readers(named("node-2"))]
+    );
 }
 
 /// A reader that moves to another node gets what was on its way to it there, in its order. The move
@@ -230,18 +255,21 @@ async fn a_moved_readers_batches_follow_it_in_their_order() {
             settled.as_mut().now_or_never().is_none(),
             "a delivery is still under way"
         );
-        part.return_forward(&named("node-2"), under_way.batch);
+        part.return_forward(&ForwardTarget::readers(named("node-2")), under_way.batch);
         drop(under_way.under_way);
         settled.await;
     }
     assert!(former.begin_delivery().is_none());
     assert!(matches!(
-        part.next_forward(&named("node-2")),
+        part.next_forward(&ForwardTarget::readers(named("node-2"))),
         NextForward::Nothing
     ));
 
     part.reassign_forwards(&unit.remote_readers(), &[]);
-    assert_eq!(part.take_idle_runs().0, [named("node-3")]);
+    assert_eq!(
+        part.take_idle_runs().0,
+        [ForwardTarget::readers(named("node-3"))]
+    );
     assert_eq!(deliver_all(&part, "node-3"), [1, 2, 3]);
     for stored in sent {
         assert_eq!(source_answer(stored.source).await, AckOutcome::Ack);
@@ -318,7 +346,7 @@ async fn a_relay_that_ends_answers_what_waits_for_other_nodes(#[case] end: Relay
     let under_way = next_delivery(&part, "node-2");
 
     part.end(end);
-    part.return_forward(&named("node-2"), under_way.batch);
+    part.return_forward(&ForwardTarget::readers(named("node-2")), under_way.batch);
 
     for stored in sent {
         let answer = source_answer(stored.source).await;
@@ -329,7 +357,7 @@ async fn a_relay_that_ends_answers_what_waits_for_other_nodes(#[case] end: Relay
         );
     }
     assert!(matches!(
-        part.next_forward(&named("node-2")),
+        part.next_forward(&ForwardTarget::readers(named("node-2"))),
         NextForward::Nothing
     ));
     assert!(matches!(part.try_take_turn(), TryTake::Closed));
@@ -357,7 +385,7 @@ async fn a_part_that_stops_taking_still_delivers_what_it_took() {
         Some(NotEntered::RelayEnded(RelayEnd::Stopped))
     );
 
-    part.return_forward(&named("node-2"), under_way.batch);
+    part.return_forward(&ForwardTarget::readers(named("node-2")), under_way.batch);
     for expected in [1, 2] {
         let forward = next_delivery(&part, "node-2");
         let batch = forward.batch.stored.batch();
@@ -374,7 +402,7 @@ async fn a_part_that_stops_taking_still_delivers_what_it_took() {
         AckOutcome::NoAck("relay service lifetime ended".to_string())
     );
     assert!(matches!(
-        part.next_forward(&named("node-2")),
+        part.next_forward(&ForwardTarget::readers(named("node-2"))),
         NextForward::Nothing
     ));
 }
@@ -386,10 +414,11 @@ fn a_part_that_stops_taking_waits_for_no_session_elsewhere() {
     let unit = undivided_unit(2);
     let part = part_of(&unit, "acme", 1, None);
     let subscriber = named("node-2");
+    let target = ForwardTarget::sessions(subscriber.clone());
     for value in [1, 2] {
         store_for(&part, "acme", value, std::slice::from_ref(&subscriber));
     }
-    let waiting = next_delivery(&part, "node-2");
+    let waiting = next_session_delivery(&part, "node-2");
     assert!(matches!(
         waiting.batch.recipients,
         Recipients::Sessions(SessionHandOver::Awaited)
@@ -397,10 +426,10 @@ fn a_part_that_stops_taking_waits_for_no_session_elsewhere() {
 
     part.stop_taking();
     assert!(waiting.slot.cancellation().is_cancelled());
-    part.return_forward(&subscriber, waiting.batch);
+    part.return_forward(&target, waiting.batch);
 
     for expected in [1, 2] {
-        let forward = next_delivery(&part, "node-2");
+        let forward = next_session_delivery(&part, "node-2");
         assert_eq!(value_of(forward.batch.stored.batch()), expected);
         assert!(matches!(
             forward.batch.recipients,
@@ -408,10 +437,50 @@ fn a_part_that_stops_taking_waits_for_no_session_elsewhere() {
         ));
         assert!(!forward.slot.cancellation().is_cancelled());
     }
+    assert!(matches!(part.next_forward(&target), NextForward::Nothing));
+}
+
+/// A node that runs both a runtime reader and a `BLOCKING` session subscription gets two
+/// independent deliveries: the reader's carries transit with `RoutedSessions::Served`, and the
+/// session's carries no transit, so an unread subscription holds back senders without keeping a
+/// planned drain (`ENTITY_PAUSE`) waiting.
+#[test]
+fn a_reader_and_a_session_on_the_same_node_forward_independently() {
+    let unit = undivided_unit(1);
+    read_on(&unit, "node-2", AckMode::Attached);
+    let part = part_of(&unit, "acme", 1, None);
+    let peer = named("node-2");
+
+    let stored = store_for(&part, "acme", 1, std::slice::from_ref(&peer));
+    assert_eq!(
+        stored.runs,
+        [
+            ForwardTarget::readers(peer.clone()),
+            ForwardTarget::sessions(peer.clone()),
+        ]
+    );
+    assert_eq!(unit.outstanding_len(), 1);
+
+    let reader_forward = next_delivery(&part, "node-2");
     assert!(matches!(
-        part.next_forward(&subscriber),
-        NextForward::Nothing
+        reader_forward.batch.recipients,
+        Recipients::Readers {
+            sessions: RoutedSessions::Served,
+            ..
+        }
     ));
+    let session_forward = next_session_delivery(&part, "node-2");
+    assert!(matches!(
+        session_forward.batch.recipients,
+        Recipients::Sessions(SessionHandOver::Awaited)
+    ));
+
+    // Completing the reader's delivery releases transit even while the session delivery still waits.
+    reader_forward.batch.stored.batch().ack_success();
+    drop(reader_forward);
+    assert_eq!(unit.outstanding_len(), 0);
+    drop(session_forward);
+    assert_eq!(part.usage().taken, 0);
 }
 
 /// What a sender put into a branch before the branch ended reaches another node before what it put
@@ -420,7 +489,7 @@ fn a_part_that_stops_taking_waits_for_no_session_elsewhere() {
 fn a_later_branch_goes_after_the_batches_of_the_one_before_it() {
     let unit = undivided_unit(1);
     read_on(&unit, "node-2", AckMode::Detached);
-    let node = named("node-2");
+    let node = ForwardTarget::readers(named("node-2"));
     let earlier = part_of(&unit, "acme", 1, None);
     let run = earlier.begin_use().expect("the branch goes on");
     store(&earlier, "acme", 1);
@@ -457,7 +526,7 @@ fn a_later_branch_goes_after_the_batches_of_the_one_before_it() {
 fn a_new_branch_waits_only_for_batches_of_its_own_key() {
     let unit = undivided_unit(1);
     read_on(&unit, "node-2", AckMode::Detached);
-    let node = named("node-2");
+    let node = ForwardTarget::readers(named("node-2"));
     let over = RelayPart::after_branches(unit.clone());
     let _kept = over.begin_use().expect("nothing used the part yet");
     store(&over, "globex", 1);
@@ -483,16 +552,16 @@ fn a_part_forgets_the_subscribers_that_left() {
         let subscriber = format!("node-{value}");
         store_for(&part, "acme", value, &[named(&subscriber)]);
         assert_eq!(queues(), 1);
-        assert_eq!(deliver_all(&part, &subscriber), [value]);
+        assert_eq!(deliver_all_sessions(&part, &subscriber), [value]);
     }
 
     store_for(&part, "acme", 257, &[named("leaving")]);
-    let under_way = next_delivery(&part, "leaving");
+    let under_way = next_session_delivery(&part, "leaving");
     store_for(&part, "acme", 258, &[named("staying")]);
     assert_eq!(queues(), 2);
     drop(under_way);
-    assert!(deliver_all(&part, "leaving").is_empty());
-    assert_eq!(deliver_all(&part, "staying"), [258]);
+    assert!(deliver_all_sessions(&part, "leaving").is_empty());
+    assert_eq!(deliver_all_sessions(&part, "staying"), [258]);
     store_for(&part, "acme", 259, &[named("staying")]);
     assert_eq!(queues(), 1);
 }
@@ -501,7 +570,7 @@ fn a_part_forgets_the_subscribers_that_left() {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct RunOf {
     lifetime: usize,
-    target: ClusterNodeName,
+    target: ForwardTarget,
 }
 
 /// One sender's batches of the key `acme` on their way to their one reader, through however many
@@ -557,7 +626,7 @@ impl BatchesOnTheirWay {
         self.start(lifetime, stored.runs);
     }
 
-    fn start(&mut self, lifetime: usize, targets: Vec<ClusterNodeName>) {
+    fn start(&mut self, lifetime: usize, targets: Vec<ForwardTarget>) {
         for target in targets {
             let keeps_part = self.lifetimes[lifetime]
                 .begin_use()
@@ -617,7 +686,11 @@ impl BatchesOnTheirWay {
         }
         match self.lifetimes[run.lifetime].next_forward(&run.target) {
             NextForward::Deliver(forward) => {
-                assert_eq!(run.target, named(self.reader_on), "the reader runs there");
+                assert_eq!(
+                    run.target,
+                    ForwardTarget::readers(named(self.reader_on)),
+                    "the reader runs there"
+                );
                 let delivery = forward.slot.next_delivery();
                 let before = self
                     .positions
