@@ -134,8 +134,27 @@ pub(super) struct ParametrizerPartition {
     /// A changed share, a restored registry or a branch that could not leave yet needs one capacity
     /// pass before its next publication.
     pub(super) limit_needs_trim: bool,
+    /// Whether this node has built a later epoch's owner for this partition. Once set, this former
+    /// owner rests for new placements, skips TTL expiry, branch-limit eviction, and registry
+    /// persistence, and forwards activity reports for known branches to its local `successor`.
+    pub(super) has_successor: bool,
+    /// Retained handle to the later epoch's partition service on this node while `has_successor`
+    /// is set, used to mirror activity reports from late-switching nodes into the successor before
+    /// answering. Cleared on rollback.
+    pub(super) successor: Option<Arc<ParametrizerPartitionService>>,
+    /// Whether this owner replaced an earlier epoch's owner and still waits for cluster activation
+    /// to retire the prior epoch. Branch TTL expiry waits until activation so activity waiting at
+    /// a late-switching node is not expired before it arrives.
+    pub(super) awaiting_activation: bool,
+    /// Domain time at which cluster activation retired this owner's prior epoch. No branch expires
+    /// before a full TTL has elapsed from this floor, giving activity carried across a late node's
+    /// swap a full window to refresh its branch.
+    pub(super) activation_floor: Option<Timestamp>,
     /// This owner's part in its parametrizer's partition transition, until the transition retires.
     transition: Option<OwnerTransition>,
+    /// Retained memory of the partition's live branch registry and published table entries,
+    /// counted on `HeldMemoryHolder::Branches`.
+    held_branches: Option<nervix_execution::HeldBytes>,
 }
 
 /// What became of a save of a partition's registry.
@@ -236,6 +255,7 @@ impl ParametrizerPartition {
         self.registry.remove(key);
         self.refresh_holdings();
         self.table.remove(key);
+        self.sync_held_branches();
         Some(BranchDecisionChange {
             key: BranchKey::to_remote_key(&Some(key.clone())),
             incarnation,
@@ -289,7 +309,45 @@ impl ParametrizerPartition {
             last_persisted_lsm: 0,
             last_save: RegistrySave::Stored,
             limit_needs_trim: false,
+            has_successor: false,
+            successor: None,
+            awaiting_activation: false,
+            activation_floor: None,
             transition: None,
+            held_branches: None,
+        }
+    }
+
+    /// Attaches the node's `branches` held-memory line so this partition's live registry and table
+    /// entries count toward the node's held-memory total.
+    pub(super) fn attach_held_memory(&mut self, line: &nervix_execution::HeldLine) {
+        self.held_branches = Some(line.hold(self.retained_branch_bytes()));
+    }
+
+    fn retained_branch_bytes(&self) -> u64 {
+        // Each live branch occupies one entry in the LRU registry plus one entry in the published
+        // BranchTable (key + incarnation + ordering/index bookkeeping).
+        let per_branch = std::mem::size_of::<BranchKey>()
+            .checked_mul(2)
+            .assured("constant struct sizes of one partition branch entry fit in usize")
+            .checked_add(128)
+            .assured("constant struct sizes of one partition branch entry fit in usize");
+        self.registry
+            .len()
+            .checked_mul(per_branch)
+            .assured("live branch registry memory fits in usize")
+            .arch_into()
+    }
+
+    fn sync_held_branches(&mut self) {
+        if self.held_branches.is_none() {
+            return;
+        }
+        let bytes = self.retained_branch_bytes();
+        if let Some(held) = self.held_branches.as_mut()
+            && held.bytes() != bytes
+        {
+            held.resize(bytes);
         }
     }
 
@@ -328,6 +386,7 @@ impl ParametrizerPartition {
         self.registry
             .insert_restored(key.key().clone(), last_ingestion, incarnation, ());
         self.table.admit(key, incarnation, None);
+        self.sync_held_branches();
     }
 
     /// Move the published table to the registry's revision, and describe that step to the nodes
@@ -403,6 +462,7 @@ impl ParametrizerPartition {
             })
             .collect();
         self.refresh_holdings();
+        self.sync_held_branches();
         Some(self.publish_changes(changes))
     }
 
@@ -501,6 +561,7 @@ impl ParametrizerPartition {
                     .incarnation_of(&key)
                     .verified("the branch was inserted into this registry");
                 self.table.admit(ordered, incarnation, None);
+                self.sync_held_branches();
                 changes.push(BranchDecisionChange {
                     key: BranchKey::to_remote_key(&Some(key)),
                     incarnation,
@@ -546,6 +607,7 @@ impl ParametrizerPartition {
                 .verified("a moved branch has room for its next registry revision"),
         );
         self.table.admit(ordered, incarnation, Some(holder));
+        self.sync_held_branches();
         if let Some(transition) = self.transition.as_mut() {
             transition.claimed_one();
         }
@@ -688,6 +750,7 @@ impl ParametrizerPartition {
         self.registry.remove(key);
         self.refresh_holdings();
         self.table.remove(key);
+        self.sync_held_branches();
         Some(self.publish_changes(vec![BranchDecisionChange {
             key: BranchKey::to_remote_key(&Some(key.clone())),
             incarnation,
@@ -738,6 +801,7 @@ impl ParametrizerPartition {
             });
         }
         self.refresh_holdings();
+        self.sync_held_branches();
         Some(self.publish_changes(changes))
     }
 }
@@ -2162,6 +2226,34 @@ impl Runtime {
                     .await;
             }
         }
+        // Cluster activation ends the window during which another node could still be waiting to
+        // switch from an earlier partition epoch. Release deferred TTL expiry on every active
+        // successor and anchor one full TTL grace window from activation so activity carried
+        // across a late node's swap refreshes its branch before any expiry scan runs.
+        if domain.is_none() {
+            let active = self
+                .inner
+                .parametrizer_partitions
+                .iter()
+                .map(|service| service.value().clone())
+                .collect::<Vec<_>>();
+            for service in active {
+                nervix_primitives::task::consume_budget().await;
+                let mut guard = service.owner.lock().await;
+                if let Some(owner) = guard.as_mut()
+                    && owner.awaiting_activation
+                {
+                    owner.awaiting_activation = false;
+                    owner.activation_floor = match self.bind_domain_clock(&owner.subject.domain) {
+                        Ok(clock) => match clock.snapshot() {
+                            Ok(snapshot) => Some(snapshot.now()),
+                            Err(_) => None,
+                        },
+                        Err(_) => None,
+                    };
+                }
+            }
+        }
     }
 
     /// Asks `holder` to forget `key`, which this partition took over from it, and then withdraws
@@ -2491,6 +2583,10 @@ impl Runtime {
         &self,
         owner: &mut ParametrizerPartition,
     ) -> error_stack::Result<RegistrySave, BranchOwnershipError> {
+        if owner.has_successor {
+            owner.last_save = RegistrySave::Superseded;
+            return Ok(RegistrySave::Superseded);
+        }
         let lsm = owner.registry.version();
         if lsm <= owner.last_persisted_lsm {
             return Ok(RegistrySave::Stored);
