@@ -147,7 +147,10 @@ impl ClaimProgress {
             Self::Built { install, .. } => {
                 install.offer.as_ref().map(|offer| (offer, &install.key))
             }
-            Self::CatalogRead(_) | Self::Recorded { .. } | Self::Forgotten { .. } => None,
+            Self::CatalogRead(_)
+            | Self::Recorded { .. }
+            | Self::Forgotten { .. }
+            | Self::HandedOver(_) => None,
         }
     }
 }
@@ -262,7 +265,7 @@ impl ProcessorPartitionMoves {
     }
 
     /// Whether the key's branch runs here in the lifetime its partition's table names.
-    fn runs_here(
+    pub(super) fn runs_here(
         &self,
         runtime: &Runtime,
         domain: &DomainName,
@@ -390,7 +393,8 @@ impl ProcessorPartitionMoves {
             }
             ClaimProgress::CatalogRead(_)
             | ClaimProgress::Recorded { .. }
-            | ClaimProgress::Forgotten { .. } => return Some(claim),
+            | ClaimProgress::Forgotten { .. }
+            | ClaimProgress::HandedOver(_) => return Some(claim),
         };
         if !self.claimant.is_parked(&key) {
             self.claimant.abandon_offered(&key);

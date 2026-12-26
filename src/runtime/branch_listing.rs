@@ -398,18 +398,20 @@ impl<'a> UnitBranchLists<'a> {
         let Ok(listed) = listed else {
             return ListedLifetime::Unknown;
         };
-        if let Some(listed) = listed {
-            return if listed == incarnation {
-                ListedLifetime::Named
-            } else {
-                ListedLifetime::Unnamed
-            };
+        if listed == Some(incarnation) {
+            return ListedLifetime::Named;
         }
         let Some(transition) = self.transition else {
             return ListedLifetime::Unnamed;
         };
         if own_key && !transition.may_lie_elsewhere(key) {
             // Both counts place the key here, so no other partition has it.
+            return ListedLifetime::Unnamed;
+        }
+        // Another lifetime of the key here settles it, unless records of the key can reach two
+        // partitions: an older one begins the key anew in the partition that gave the lifetime
+        // away, while the processor of the other one has yet to claim the state.
+        if listed.is_some() && !transition.needs_key_lookup() {
             return ListedLifetime::Unnamed;
         }
         if !self.every_list_decides {

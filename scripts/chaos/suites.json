@@ -480,6 +480,13 @@
           "run": ["backup", "--nodes", "3"]
         },
         {
+          "id": "grown-topic",
+          "shard": 2,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Branch Ownership 24; budget estimated before the first CI measurement",
+          "run": ["grown-topic", "--nodes", "3"]
+        },
+        {
           "id": "mixed-rotating-temporary",
           "shard": 5,
           "budget_minutes": 60,

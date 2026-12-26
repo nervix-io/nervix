@@ -26,7 +26,8 @@ use nervix_recovery::NoReceiver as _;
 use super::{
     BranchKey, ProcessorNodeCommand, Runtime, RuntimeStatePlacement,
     partition_claims::{
-        CatalogedKey, ForgetOutcome, ForgetPage, ForgetPages, PartitionClaimError, ReadCatalog,
+        CatalogedKey, ForgetAwaitedBy, ForgetOutcome, ForgetPage, ForgetPages, PartitionClaimError,
+        ReadCatalog,
     },
     processor_partition_moves::ClaimProgress,
     state_replication::{HeldBy, TakenOver, WhileMissing},
@@ -63,14 +64,26 @@ impl ClaimedKeyForgets {
     /// Has each of `holders`, one after another, forget `key`, which the claimant's lifecycle names
     /// from revision `since` on. One that fails for good keeps the ones after it from being asked:
     /// their copies are newer than the one that stays.
-    pub(super) async fn forget(self, key: BranchKey, since: u64, holders: Vec<Unit>) {
+    pub(super) async fn forget(
+        self,
+        key: BranchKey,
+        since: u64,
+        holders: Vec<Unit>,
+        awaited_by: ForgetAwaitedBy,
+    ) {
         let taken = self.taken(&key, since);
         for holder in holders {
             nervix_primitives::task::consume_budget().await;
             let page = ForgetPage::of(&key, holder);
             let Some(result) = self
                 .runtime
-                .forget_claimed_keys(&self.claim_from(holder), &page, &taken, &self.ended)
+                .forget_claimed_keys(
+                    &self.claim_from(holder),
+                    &page,
+                    &taken,
+                    awaited_by,
+                    &self.ended,
+                )
                 .await
             else {
                 return;
@@ -172,6 +185,7 @@ impl ClaimedKeyForgets {
                                 key,
                                 since,
                                 vec![holder],
+                                ForgetAwaitedBy::Transition,
                             ));
                             continue;
                         }
@@ -197,7 +211,13 @@ impl ClaimedKeyForgets {
             let subject = self.claim_from(page.holder);
             let asked = self
                 .runtime
-                .forget_held_keys(&subject, &page, held, &self.ended)
+                .forget_held_keys(
+                    &subject,
+                    &page,
+                    held,
+                    ForgetAwaitedBy::Transition,
+                    &self.ended,
+                )
                 .await?;
             match asked {
                 Ok(ForgetOutcome::Forgotten) => {}
