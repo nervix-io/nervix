@@ -23,7 +23,7 @@ mod registry;
 pub use expiry::{
     DrainingBranch, NodeRounds, NodeWork, QuietBranch, decide_draining_branch, decide_quiet_branch,
 };
-pub use lifetime::{BranchLifetime, PublishedLifetime, StateOpening, StateRemoval};
+pub use lifetime::{BranchLifetime, EpochLifetimes, PublishedLifetime, StateOpening, StateRemoval};
 pub use moved_key::{
     ClaimOrigin, HolderCopy, KeyHold, KeyStep, KeyVisits, StateOrigin, VisitedInHolder,
 };

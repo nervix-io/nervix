@@ -1061,6 +1061,18 @@ still has, also not to the moved unit that reads it. The first relay therefore c
 its own, for the moved units that read it, and the second one closes only once the first has handed
 on every batch it accepted. How far its readers are with those batches does not matter by then.
 
+Two units of one graph node can wait for each other as well. While a change of a Kafka or Pulsar
+topic's partition count moves keys, a record can wait in the unit of one partition until the unit of
+another one has taken its key over ([Data-Plane
+Concurrency](data-plane-concurrency.md#records-of-one-key-in-two-partitions)), and a frozen unit
+takes no key over. So a move that takes units of several partitions along fences every relay that
+such a graph node reads, and a moved relay that keeps materialized rows, without the exception
+above. Before the first of those units drains, every fenced relay on the way to them closes and
+empties on every cluster node, in phases of its own. After that no further record can come to wait
+for a frozen unit, and the drain waits for the ones already there while all these units still run. A
+move of one partition needs no such phase: no record that its drain waits for can wait for a unit
+that the move freezes.
+
 Moved ingestors go first when their rows reach a fenced relay. They only have to hand on what they
 read: their rows may still wait in a moved entity, which a later phase drains, and their
 acknowledgements settle under the whole hold. Where an entity the move leaves alone could hold their
@@ -1068,6 +1080,8 @@ rows on the way to a fenced relay, nothing would let it deliver them once that r
 such an ingestor's phase lasts until everything it read is acknowledged. Moved ingestors also go
 first, until everything they read is acknowledged, when another node runs a moved entity that can
 still hold one of their records, so that entity cannot freeze while a record is on its way to it.
+A relay that keeps materialized rows is such an entity while keys move, because a record then waits
+in its unit until the row of its key is there.
 Every phase stays in force until the whole hold has drained, so what a phase froze stays frozen until
 the whole hold freezes it. A frozen unit holds nothing, so it answers each force flush at once,
 without releasing anything: a later step of the same hold can need the domain's next flush, which
@@ -1125,8 +1139,9 @@ running included. It reads each relay's admission sequence before and after, so 
 while it reads is never missed. An open relay between two moved units of one node counts in the same
 way, which is what lets it stay open. The backlog of another reader of one of these relays does not
 count, because that reader stays where it is. A slow emitter beside a moved window holds the move up
-only when its own queue is full, so that the relay cannot hand on what the window still needs. Only a
-fenced relay that moves itself has to be empty for every reader.
+only when its own queue is full, so that the relay cannot hand on what the window still needs. A relay
+that moves itself is no exception: a reader's queue stays on the reader's node, and what the relay's
+next owner sends there joins it behind what is already in it.
 
 When one cluster node runs every moved unit, every fenced relay and everything that writes into one,
 no row can arrive from elsewhere, so the coordinator asks the second question alone. The wait for the

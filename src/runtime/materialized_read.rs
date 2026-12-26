@@ -25,6 +25,9 @@ use super::{
 };
 
 #[cfg(test)]
+#[path = "materialized_read_origin_tests.rs"]
+mod origin_tests;
+#[cfg(test)]
 #[path = "materialized_read_reuse_tests.rs"]
 mod reuse_tests;
 
@@ -838,7 +841,8 @@ impl Runtime {
     }
 
     /// An external publisher supplies no field-hash contract. Cold lookups and transition reads
-    /// inspect the already bound unit publications and select the newest admitted origin.
+    /// inspect the already bound unit publications and select the newest admitted origin. A key that
+    /// two partitions have since the same change reads the row of its own partition.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(
@@ -853,10 +857,22 @@ impl Runtime {
         key: &Option<BranchKey>,
         schema: &StdArc<arrow_schema::Schema>,
     ) -> error_stack::Result<Option<MaterializedGenerationRecord>, MaterializedReadError> {
+        /// How well a row fits the record that reads it. The fields are in the order in which they
+        /// decide.
+        #[derive(PartialEq, Eq, PartialOrd, Ord)]
+        struct Fit {
+            /// The epoch whose record last showed where the row's branch goes on.
+            epoch: Option<nervix_models::PartitionEpochNumber>,
+            /// Whether the row lies in the unit of the reader's own partition. Older records of a key
+            /// can still arrive in its former partition while newer ones go to another, and each
+            /// partition then has a branch of its own for the key.
+            in_readers_unit: bool,
+            /// Whether the row lies in the unit of the partition its record came from.
+            own_unit: bool,
+        }
         struct Candidate {
             record: MaterializedGenerationRecord,
-            epoch: Option<nervix_models::PartitionEpochNumber>,
-            own_unit: bool,
+            fit: Fit,
         }
         let partitioning = routing.relay_partitioning(relay);
         let current = partitioning.unit_of(key).ok();
@@ -897,19 +913,16 @@ impl Runtime {
                 return Ok(Some(record));
             }
             let origin = record.branch.as_ref().and_then(BranchKey::inherited_origin);
-            let epoch = origin.map(|origin| origin.epoch);
-            let own_unit = partitioning.unit_of(&record.branch).ok() == Some(unit);
+            let fit = Fit {
+                epoch: origin.map(|origin| origin.epoch),
+                in_readers_unit: current == Some(unit),
+                own_unit: partitioning.unit_of(&record.branch).ok() == Some(unit),
+            };
             match &selected {
-                Some(previous) if (previous.epoch, previous.own_unit) > (epoch, own_unit) => {}
-                Some(previous) if (previous.epoch, previous.own_unit) == (epoch, own_unit) => {
-                    ambiguous = true;
-                }
-                _ => {
-                    selected = Some(Candidate {
-                        record,
-                        epoch,
-                        own_unit,
-                    });
+                Some(previous) if previous.fit > fit => {}
+                Some(previous) if previous.fit == fit => ambiguous = true,
+                Some(_) | None => {
+                    selected = Some(Candidate { record, fit });
                     ambiguous = false;
                 }
             }

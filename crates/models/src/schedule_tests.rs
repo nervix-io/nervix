@@ -612,6 +612,97 @@ fn placed_relay(raw: &str, primary: &str, assigned: &[&str]) -> NodeSchedule {
     .placed_on(Some(named(primary)), assigned)
 }
 
+/// One record of a key waits in a unit for another unit of the same node only while an external
+/// topic decides which partition the key belongs to, and only where the node keeps state per key.
+#[test]
+fn units_wait_for_moved_keys_only_while_an_external_topic_moves_them() {
+    use crate::{
+        MaterializedRelayState, ParametrizerName, ParametrizerPartitionEpoch,
+        ResolvedParametrizerPartitions::{Direct, Inherited},
+    };
+
+    let relay = |parametrization: RelayParametrization, state: Option<MaterializedRelayState>| {
+        let resolved = match parametrization.parametrizer() {
+            Some(parametrizer) => {
+                let key = CreateSchema {
+                    labels: Default::default(),
+                    name: named("tenant_key"),
+                    fields: Vec::new(),
+                };
+                ResolvedParametrization::parametrized(
+                    parametrizer.clone(),
+                    key,
+                    Inherited(nonzero!(4u16)),
+                )
+            }
+            None => ResolvedParametrization::Unparametrized,
+        };
+        let relay = Model::Relay(CreateRelay {
+            labels: Default::default(),
+            name: named("profiles"),
+            schema: named("event"),
+            buffer: nonzero!(1usize),
+            parametrization,
+            materialized_state: state,
+        });
+        NodeSchedule::new(relay, SchemaFingerprint::from_digest([1; 32]))
+            .with_resolved_parametrization(Some(resolved))
+    };
+    let waits = |relay: &NodeSchedule, epoch: Option<&ParametrizerPartitionEpoch>| {
+        let mut epochs = std::collections::BTreeMap::new();
+        if let Some(epoch) = epoch {
+            epochs.insert(named::<ParametrizerName>("by_tenant"), epoch.clone());
+        }
+        let scheduled = ScheduledDomain::new(domain("alpha"), vec![relay.clone()], Vec::new())
+            .with_partition_epochs(epochs);
+        let node = scheduled
+            .schedule
+            .nodes
+            .get(&relay.identity())
+            .assured("the schedule holds the relay it was built from");
+        scheduled.schedule.units_wait_for_moved_keys(node)
+    };
+
+    let by_tenant = || RelayParametrization::parametrized_by(named("by_tenant"));
+    let materialized = relay(by_tenant(), Some(MaterializedRelayState::LastByTimestamp));
+    let changed = |from, to| ParametrizerPartitionEpoch::changed(None, from, to);
+    let [two, four] = [nonzero!(2u16), nonzero!(4u16)];
+    let grown = changed(Inherited(two), Inherited(four));
+
+    assert!(waits(&materialized, Some(&grown)));
+    assert!(waits(
+        &materialized,
+        Some(&changed(Direct(two), Inherited(four)))
+    ));
+    assert!(waits(
+        &materialized,
+        Some(&changed(Inherited(two), Direct(four)))
+    ));
+    assert!(
+        !waits(&materialized, Some(&changed(Direct(two), Direct(four)))),
+        "a declared count sends every record of a key to one partition"
+    );
+    assert!(
+        !waits(&materialized, Some(&grown.retired())),
+        "every key lies in its partition again"
+    );
+    assert!(!waits(&materialized, None), "the count never changed");
+
+    let plain = relay(by_tenant(), None);
+    assert!(
+        !waits(&plain, Some(&grown)),
+        "a relay without records keeps nothing of a key"
+    );
+    let whole = relay(
+        RelayParametrization::unparametrized(),
+        Some(MaterializedRelayState::LastByTimestamp),
+    );
+    assert!(
+        !waits(&whole, Some(&grown)),
+        "unparametrized work has no key"
+    );
+}
+
 #[test]
 fn a_domain_names_the_units_a_node_is_the_primary_of_by_node() {
     let scheduled = ScheduledDomain::new(

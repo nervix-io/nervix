@@ -20,6 +20,7 @@ use std::{
 };
 
 mod confirmation;
+pub(super) mod copy_home;
 #[cfg(test)]
 mod counted_ahead_tests;
 mod counted_view;
@@ -113,7 +114,7 @@ use self::{
 pub(super) use self::{
     confirmation::{FollowedTables, UnitTables},
     prior_claims::{PriorClaim, TableAtRead, TableBeforeRead},
-    transition::{AnnouncedTable, KeyInUse},
+    transition::AnnouncedTable,
 };
 use super::{
     BranchKey, BranchRegistry, BranchSnapshotEntry, CheckpointLineageHandle,
@@ -133,7 +134,7 @@ use crate::{
     },
 };
 
-/// What the partition that takes a key over asks of the one that holds it.
+/// What a partition, or its unit, that takes a key over asks of the one that holds the key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PartitionClaimStep {
     /// Give the key's branch away and describe its lifetime, which the holder keeps until the
@@ -554,6 +555,9 @@ impl ParametrizerPartition {
                 let mut changes = Vec::new();
                 if let Some(retired) = retire {
                     changes.extend(self.evict(&retired));
+                }
+                if let Some(transition) = &self.transition {
+                    transition.number_next_branch(&mut self.registry);
                 }
                 self.registry.insert_changed(key.clone(), accepted_at, ());
                 let incarnation = self

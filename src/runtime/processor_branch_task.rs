@@ -33,6 +33,8 @@ use super::{
     entity_drop,
     materialized_wait::MaterializedStateWait,
     partition_holdings::ClaimStepTurn,
+    partition_key_handover::DemandedKey,
+    partition_key_offers::HeldBranchQuestion,
     processor_branch_events::{BranchCommands, beside_commands},
     processor_partition_moves::{
         ClaimProgress, ClaimProgressOutcome, HolderKeyRequest, HolderStepStart, OfferedKey,
@@ -219,7 +221,7 @@ pub(super) struct ProcessorBranchInput {
 
 impl ProcessorBranchInput {
     /// Sends the batch back for `reason`: its source hears that nothing took it, and sends it again.
-    fn return_to_source(self, reason: &'static str) {
+    pub(super) fn return_to_source(self, reason: &str) {
         let Self { batch, work, .. } = self;
         for ack in batch.acks.iter() {
             ack.no_ack(reason);
@@ -292,6 +294,8 @@ pub(super) enum ProcessorNodeCommand {
     /// The holder of a key that belongs to this unit now offers it, because the key is in use and
     /// no record of it reaches this unit.
     PartitionOffer(OfferedKey),
+    /// The holder of a key that belongs to this unit now waits until this unit took it over.
+    PartitionDemand(DemandedKey),
     /// The partition transition of the unit's parametrizer retired: every key lies in its
     /// partition, so the unit stops claiming keys and runs the input it parked.
     PartitionTransitionRetired,
@@ -313,6 +317,9 @@ pub(super) enum ProcessorUnitRead {
     },
     /// Finds the running branches of a page a statement changes, once each has settled.
     LocateBranches(BranchLookup),
+    /// Names the partition that goes on with a branch the unit holds, which the unit is about to
+    /// offer there.
+    PartitionOfBranch(HeldBranchQuestion),
 }
 
 /// How many reads a unit's read channel queues. A reader waits for room, and every read awaits

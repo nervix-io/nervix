@@ -199,7 +199,7 @@ aborts inside itself).
 
 | Fatal cause | Disposition | Exit status or signal | What can be lost or left uncertain | How to identify locally | Owning chapter |
 | --- | --- | --- | --- | --- | --- |
-| Unexpected ending of gossip or a public listener | Bounded fatal shutdown (`--shutdown-fatal-timeout`, default `30s`; `0s` exits immediately) | `1` | If cleanup finishes within the deadline, behaves like graceful shutdown; if the deadline expires, work in flight and unsaved volatile state are lost | Shutdown records naming the failed service, then either `shutdown terminal-teardown phase finished` or forced-exit record on stderr | [Cluster Interconnect](./interconnect.md), [Node Settings](./node-settings.md#the-shutdown-timeout), [Kubernetes Operator](./installation-kubernetes.md#shutdown-and-grace-periods) |
+| Unexpected ending of gossip or a public listener | Bounded fatal shutdown (`--shutdown-fatal-timeout`, default `30s`; `0s` exits immediately) | `1` | If cleanup finishes within the deadline, behaves like graceful shutdown; if the deadline expires, work in flight and unsaved volatile state are lost | Shutdown records naming the failed service, then either `shutdown terminal-teardown phase finished` or forced-exit record on stderr | [Cluster Interconnect](./interconnect.md), [Node Settings](./node-settings.md#control-plane-and-session-capabilities), [Kubernetes Operator](./installation-kubernetes.md#shutdown-and-grace-periods) |
 | Local node or consensus database open, read, iterate, write, sync, close or background failure | Immediate exit (no save, drain, handoff or ACK wait) | `1` | Work after the last durable checkpoint is lost; a write or sync that reported failure may still have reached disk and stays uncertain until recovery reads durable state | `fatal failure requires immediate process exit: cause=local node database failed ...` or `local consensus database failed ...` | [Errors And Diagnostics](./errors-and-diagnostics.md#local-database-failures), [Consensus Storage And Replication](./consensus-storage-and-replication.md#appended-batches), [External Cluster Chaos](./cluster-chaos.md#database-failure) |
 | Storage fault (`EIO`, `ENOSPC`, `EDQUOT`, `EROFS`, `ENXIO`, `ENODEV`, `ESTALE`, `EFBIG`, `EUCLEAN`, `EREMOTEIO`) on a node-owned resource store, staging or installed-resource consumer file | Immediate exit (no save) | `1` | Staged files and retained backups in staging are lost; in-flight work behaves as after a crash; committed models and previously verified resource versions survive on healthy storage | `fatal failure requires immediate process exit: cause=node-owned file failed: <operation> of <file>: <os error>` | [Errors And Diagnostics](./errors-and-diagnostics.md#node-owned-files), [Resource Versions And Bindings](./resource-versions.md#failure-semantics-and-recovery), [Backup And Restore Architecture](./backup-and-restore-architecture.md) |
 | Native panic on any thread, async task, blocking job or during shutdown; or a typed broken host invariant in resumed leader work | Immediate exit (no save, drain, handoff or teardown) | `1` | Work in motion and state modified after the last durable checkpoint are lost; acknowledged committed state survives | `fatal failure requires immediate process exit: cause=native panic ...` or `cause=broken invariant in <work>` on stderr | [Panics End The Process](./errors-and-diagnostics.md#panics-end-the-process), [Data-Plane Concurrency](./data-plane-concurrency.md) |
@@ -716,7 +716,8 @@ depends on whether the domain goes on without this node:
 
 Every domain goes on elsewhere while another node can take new work. When none can, because each of
 them is cordoned, lost or stopping too, or there is none, a domain goes on only where a node that
-stays runs a part of it, as a cordoned node goes on running the units it has. An ingestor that every
+stays runs a part of it, as a cordoned node goes on running the units it has. The same holds when
+too few of the cluster's voters stay to commit which node takes the work. An ingestor that every
 node runs, such as an endpoint's, is no such part, since the relays it fills end with this node. A
 request another node's endpoint takes in while this node saves therefore reaches those relays as
 usual, and the save cuts it with the rest.
@@ -853,8 +854,21 @@ majority, because only the majority can say whether the move was committed. A re
 answer of another node waits while the connection to that node is broken, until it returns or the
 node leaves the cluster. The same holds for a partition of this node that takes a key over from
 another node, whichever node the key's record waits on: the save stores the partition's branches
-only after that. Two more kinds of record hold the save today, and each has a task that ends the
-wait:
+only after that.
+
+While a change of a Kafka or Pulsar topic's partition count moves keys, a record can also wait in a
+graph node until every node that runs a unit of it has said whether it has the record's key, and
+then until [the unit the key belongs
+to](data-plane-concurrency.md#records-of-one-key-in-two-partitions) has taken it over. The save
+waits for such a record as long as each of those nodes is there, or another one can still take its
+units over. Once one of them has left and no other node can, as when every node stops at once,
+nobody is sure to answer any more. The node then refuses the record: an ingestor with external
+acknowledgements redelivers it after the restart, and an ingestor in `MODE NO ACK` loses it. So do a
+relay's materialized state and a `DETACHED` graph node, which take a record without holding its
+acknowledgement back. What the node remembers of the key is saved with the rest, so the key can
+still move after the restart.
+
+Two more kinds of record hold the save today, and each has a task that ends the wait:
 
 - **A record of a branch whose partition's owner has left, while no other node takes the partition
   over.** This happens when every node stops at once: what is left of the cluster names no next
@@ -1298,9 +1312,11 @@ What the moved runtime still holds leaves along the routes it had before it stop
 matter. The new owner went on from an earlier copy, so nobody keeps what this node still adds. From
 when it starts to apply the schedule, the node therefore refuses each row that would end there, such
 as one a window would count or a WASM guest would save, and the row's source sends it again to the
-new owner. [The holds of a schedule swap](data-plane-concurrency.md#the-holds-of-a-schedule-swap)
-names the rows this covers and who refuses them. Rows the node confirmed before that are lost with
-its state, as after a crash.
+new owner. It also refuses a record that waits there for [its key to move to another
+partition](data-plane-concurrency.md#records-of-one-key-in-two-partitions), because that partition
+deals with the new owner from then on. [The holds of a schedule
+swap](data-plane-concurrency.md#the-holds-of-a-schedule-swap) names the rows this covers and who
+refuses them. Rows the node confirmed before that are lost with its state, as after a crash.
 
 Forced recovery is the path that publishes a schedule when the source cannot participate. It stages
 the destination's checkpoint inventory under the destination's process incarnation and the
