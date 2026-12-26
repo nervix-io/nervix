@@ -1409,10 +1409,13 @@ async fn a_frozen_correlator_branch_publishes_a_waiting_order_only_once_it_thaws
     ));
 
     inputs
-        .send(ProcessorBranchInput {
-            relay: named("orders"),
-            batch: correlator.delivered(nervix_models::CorrelatorSide::Left, now, &["A-1"]),
-            work: NodeQuiesceWorkGuard::begin(counters),
+        .send(BranchTaskInput {
+            input: ProcessorBranchInput {
+                relay: named("orders"),
+                batch: correlator.delivered(nervix_models::CorrelatorSide::Left, now, &["A-1"]),
+                work: NodeQuiesceWorkGuard::begin(counters),
+            },
+            report: None,
         })
         .await
         .expect("the running branch takes its input");

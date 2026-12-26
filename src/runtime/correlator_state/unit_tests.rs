@@ -23,7 +23,7 @@ use nervix_models::{
     StopEnding, StopRequestId, Timestamp, Unit,
 };
 use nervix_primitives::{
-    sync::{Arc, CancellationToken, mpsc, oneshot, watch},
+    sync::{Arc, mpsc, oneshot, watch},
     task::JoinHandle,
     time::{sleep, timeout},
 };
