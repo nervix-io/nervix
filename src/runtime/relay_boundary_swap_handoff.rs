@@ -229,34 +229,13 @@ struct DeferredQueueKeepalive<'a> {
     queue_unit: Unit,
 }
 
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        bounded,
-        key = "one relay's deferred lost-owner swap handoffs",
-        bound = "short in-memory scan of one unit's queued deferred batches; takes no other lock \
-                 and never crosses await",
-        reason = "remote acknowledgement keepalive refreshes queued deferred batches while waiting"
-    )
-)]
 impl AcknowledgementKeepalive for DeferredQueueKeepalive<'_> {
     fn keep_alive(&self) {
-        let state = self.deferred.state.lock();
-        if let Some(queue) = state.queues.get(&self.queue_unit) {
-            for entry in &queue.batches {
-                entry.batch.keep_alive();
-            }
-        }
+        self.deferred.keep_alive_unit(self.queue_unit);
     }
 
     fn needs_keepalive(&self) -> bool {
-        let state = self.deferred.state.lock();
-        state.queues.get(&self.queue_unit).is_some_and(|queue| {
-            queue
-                .batches
-                .iter()
-                .any(|entry| entry.batch.needs_keepalive())
-        })
+        self.deferred.unit_needs_keepalive(self.queue_unit)
     }
 }
 
@@ -272,6 +251,25 @@ impl AcknowledgementKeepalive for DeferredQueueKeepalive<'_> {
     )
 )]
 impl DeferredOwnerDeliveries {
+    fn keep_alive_unit(&self, queue_unit: Unit) {
+        let state = self.state.lock();
+        if let Some(queue) = state.queues.get(&queue_unit) {
+            for entry in &queue.batches {
+                entry.batch.keep_alive();
+            }
+        }
+    }
+
+    fn unit_needs_keepalive(&self, queue_unit: Unit) -> bool {
+        let state = self.state.lock();
+        state.queues.get(&queue_unit).is_some_and(|queue| {
+            queue
+                .batches
+                .iter()
+                .any(|entry| entry.batch.needs_keepalive())
+        })
+    }
+
     fn publish_state_locked(&self, state: &DeferredOwnerState) {
         self.active.store(state.is_active(), Ordering::Release);
         self.changes.send_modify(|generation| {
