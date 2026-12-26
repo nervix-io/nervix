@@ -1309,19 +1309,28 @@ that the replica lacks checkpoints. An installed schedule with a different finge
 refuses preparation.
 
 The budget is the ceiling of the whole recovery attempt, and its expiry never resets state a live
-node still holds. When it passes before the destination has installed the schedule, before a live
-replica the destination asked has answered with its checkpoint, or before the destination has
-answered the coordinator, the attempt fails as a passed budget rather than as missing checkpoints:
-the coordinator does not publish the schedule, every replica keeps its checkpoints, and the next
-scheduling pass prepares the recovery again with a fresh budget. A replica that liveness ended, or
-that answers that it holds nothing, is skipped, and the other failed-preparation policies below
-apply.
+node still holds. When the connection to a live replica breaks while the destination asks it to
+describe its copy (`StateSyncRequest`) or streams the chosen copy (`FetchStateCheckpoint`), the
+destination asks that replica again through `Transport::retry` and `Transport::retry_stream` as
+soon as a connection can carry the request or stream, with no separate timer and no attempt cap,
+for as long as `OWNERSHIP_FORCED_RECOVERY_BUDGET` remains. When the budget passes before the
+destination has installed the schedule, before a live replica the destination asked has answered
+with its checkpoint, or before the destination has answered the coordinator, the attempt fails as
+a passed budget rather than as missing checkpoints: the coordinator does not publish the schedule,
+every replica keeps its checkpoints, and the next scheduling pass prepares the recovery again with
+a fresh budget. A replica that liveness ended (either directly on the send or while waiting for a
+broken connection to return), or that answers that it holds nothing, is skipped, and the other
+failed-preparation policies below apply.
 
-A live replica that cannot describe or transfer its saved copy has not established that the copy
-is missing. The destination retries the recovery without publishing a reset; the same applies when
-the destination cannot answer the coordinator or has no known live process incarnation. A source
-that membership has actually dropped can still be skipped. This keeps a short transport failure or
-startup delay from turning a saved checkpoint into an apparent absence.
+A live replica that is not ready to describe its copy, whose described copy was replaced or is no
+longer held on that server, or whose transfer fails at the transport boundary before damage is
+proven has not established that the state is missing. The destination retries the recovery without
+publishing a reset; the same applies when the destination cannot answer the coordinator or has no
+known live process incarnation. A remote copy proven damaged by its stream length or digest is
+passed over instead so another intact copy can be tried (recording `invalid_checkpoint` when no
+valid copy survives). A source that membership has actually dropped can still be skipped. This
+keeps a short transport failure or startup delay from turning a saved checkpoint into an apparent
+absence.
 A local copy that changes after the destination describes it also triggers a fresh selection. The
 old description does not prove that the replacement copy is invalid.
 An earlier recovery round that finishes after the coordinator rejected it also retries without
