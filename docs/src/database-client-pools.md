@@ -461,7 +461,7 @@ CREATE HTTP CLIENT partner MAX REQUESTS 2 CONFIG {
   'endpoint' = 'https://partner.example.com',
   'timeout_ms' = 5000
 };
-ALTER CLIENT partner SET MAX REQUESTS 4;
+ALTER HTTP CLIENT partner SET MAX REQUESTS 4;
 DESCRIBE CLIENT partner;
 ```
 

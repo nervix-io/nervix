@@ -163,7 +163,7 @@ observed_handoff_gather() {
 observed_handoff_transaction() {
     cat <<EOF
 BEGIN;
-ALTER CLIENT observed_source SET CONFIG { 'client.id' = 'observed-reader-$1' };
+ALTER KAFKA CLIENT observed_source SET CONFIG { 'client.id' = 'observed-reader-$1' };
 CREATE KAFKA TOPIC EMITTER observed_copy
   FROM observed_records
   INSTANCES PER PARTITION

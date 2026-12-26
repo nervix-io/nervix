@@ -938,7 +938,7 @@ is refused before anything is saved. After `SET`, write the blocks in the same o
 `CREATE <CONNECTOR> CLIENT`. Include only the blocks you need to change.
 
 ```plexus
-ALTER CLIENT kafka_main SET CONFIG { 'client.id' = 'orders-client' }
+ALTER KAFKA CLIENT kafka_main SET CONFIG { 'client.id' = 'orders-client' }
   INGESTOR { 'fetch.max.bytes' = '20971520' };
 ```
 
@@ -951,7 +951,7 @@ definition in effect.
 Use `SET MAX REQUESTS` to set a new positive request limit for a named `HTTP` or `CLICKHOUSE` client.
 
 ```plexus
-ALTER CLIENT partner SET MAX REQUESTS 4;
+ALTER HTTP CLIENT partner SET MAX REQUESTS 4;
 ```
 
 A committed alteration of a running client's settings follows the
