@@ -720,7 +720,7 @@ inferencer-description, state table page, listener-capability, licensing stop-ga
 transition (a quota reduction or a removed capability), node-record and inherited partition-topology
 contract; metadata-only edits preserve the execution and state identities those reports observe.
 
-The fingerprint includes the Prometheus endpoint kind and the `PROMETHEUS EXPOSITION EMITTER` entity in archived configuration Models.
+The fingerprint includes the Prometheus endpoint kind and the `PROMETHEUS EXPOSITION EMITTER` entity (including `COUNTER`, `GAUGE`, and `HISTOGRAM` with explicit `BUCKETS`) in archived configuration Models.
 All nodes in a running cluster use one current wire contract. A fixed fingerprint covers the set of
 supported operations and their encoded shapes. It is one of the prerequisites every hello carries,
 so a node whose fingerprint differs is refused at join as a wire-contract mismatch, and a hello of
@@ -2759,6 +2759,21 @@ The ingestor then redelivers the record along the owner's current routes. The re
 an attached record acknowledged when no attached consumer took the batch, so an attached record
 cannot be committed at its ingestor without a consumer having completed it. A batch without record
 acknowledgements, such as a detached send, completes at admission as before.
+
+When an internal reconfiguration leaves an active, non-dropped consumer (processor, emitter or
+reingestor) assigned to no cluster node (`owner=-`), the relay's owner does not omit it and
+acknowledge the batch as done. Instead, `fanout_owner_batch` drops its relay hand-on permits and
+pauses via backpressure on the relay's unplaced-consumer watch while keeping the batch's
+acknowledgements alive. Releasing those permits lets schedule installation (such as `UNCORDON NODE`
+placing the consumer again, or `DROP` removing it) acquire the relay dispatch gate without
+deadlocking. Once every consumer of that relay unit is placed again, the owner re-acquires hand-on
+and delivers the original held batch once, without data loss for `MODE ACK` or `MODE NO ACK`
+sources; on a partitioned relay, only units whose consumer is unplaced pause while sibling placed
+units continue flowing. If teardown stops the relay owner (`owner_stop`) while a batch is paused
+for an unplaced consumer, the owner fails the batch's acknowledgements with
+`RelayRefusal::ConsumerUnplaced` so acknowledged sources keep their position and redeliver after
+restart. A consumer removed by `DROP` is withdrawn from the unplaced set, so its records still
+release as done.
 
 ## Parametrizer Partition Decisions
 

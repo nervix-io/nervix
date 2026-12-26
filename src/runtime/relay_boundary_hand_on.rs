@@ -79,6 +79,9 @@ pub(super) enum PartHandOn {
     Done(RelayDispatchResult),
     /// The rows still go to the remote consumers whose delivery channels the hand-on took.
     Remote(Box<RemoteHandOn>),
+    /// An active consumer of the unit is unplaced while the domain is stopping on this node, so
+    /// the owner task holds these rows until placement returns or teardown cuts them.
+    HoldWhileStopping(RelayRecordBatch),
 }
 
 /// The delivery of rows to the remote consumers of their unit, once their hand-on took the
@@ -130,6 +133,9 @@ pub(super) enum RelayOwnerBatchHandOn {
     Done(RelayDispatchResult),
     /// The batch still goes to remote consumers.
     Remote(RelayOwnerRemoteHandOn),
+    /// An active consumer of the unit is unplaced while the domain is stopping on this node, so
+    /// the owner task holds this batch until placement returns or teardown cuts it.
+    HoldWhileStopping(RelayRecordBatch),
 }
 
 /// A batch of the owner buffer, of a branch the partition holds or of unparametrized work, on its
@@ -206,6 +212,9 @@ impl PartHandOn {
         match self {
             Self::Done(result) => result,
             Self::Remote(remote) => remote.deliver(services, part).await,
+            Self::HoldWhileStopping(_) => {
+                unreachable!("finish_owner_hand_on never receives a held-for-stopping part")
+            }
         }
     }
 }
@@ -228,13 +237,95 @@ impl RelayBoundaryServices {
         fault_injection: &ConfiguredFaultInjection,
         told: ToldOwner<'_>,
     ) -> OwnerHandOn {
+        self.hand_owner_batch_on_with_stopping(
+            OwnerFanoutTarget {
+                domain,
+                relay,
+                unit,
+            },
+            next,
+            fault_injection,
+            told,
+            None,
+        )
+        .await
+    }
+
+    /// Hands `next` on, pausing via backpressure (without holding hand-on permits) while an active
+    /// consumer of `unit` has no assigned cluster node, or yielding
+    /// [`PartHandOn::HoldWhileStopping`] when `domain_stopping` signals a stop on this node so the
+    /// owner task can drain blocked upstream routes into its held queue.
+    pub(super) async fn hand_owner_batch_on_with_stopping(
+        &self,
+        target: OwnerFanoutTarget<'_>,
+        next: RowsToHandOn,
+        fault_injection: &ConfiguredFaultInjection,
+        told: ToldOwner<'_>,
+        mut domain_stopping: Option<&mut watch::Receiver<DomainStopping>>,
+    ) -> OwnerHandOn {
+        let OwnerFanoutTarget {
+            domain,
+            relay,
+            unit,
+        } = target;
         fault_injection
             .pause_owner_relay_fanout_if_armed(domain)
             .await;
         fault_injection
             .pause_owner_relay_partition_fanout_if_armed(domain, relay, unit)
             .await;
-        let permits = self.acquire_hand_on(unit, told.orders).await;
+        let permits = loop {
+            nervix_primitives::task::consume_budget().await;
+            let permits = self.acquire_hand_on(unit, told.orders).await;
+            if self.is_dropped() {
+                next.into_batch().ack_success();
+                return OwnerHandOn {
+                    part: PartHandOn::Done(Ok(())),
+                    rest: None,
+                };
+            }
+            if !self.fanout.has_unplaced_consumer(unit) {
+                break permits;
+            }
+            // Subscribe and mark unchanged before dropping the hand-on permits so a schedule swap
+            // that places or drops the consumer immediately after the gate opens cannot be missed.
+            let mut unplaced_changes = self.fanout.subscribe_unplaced_consumers();
+            unplaced_changes.mark_unchanged();
+            drop(permits);
+            match self
+                .wait_unplaced_consumer_or_stop(
+                    &mut unplaced_changes,
+                    told.orders,
+                    domain_stopping.as_deref_mut(),
+                    next.batch(),
+                )
+                .await
+            {
+                UnplacedWaitOutcome::ConsumersChanged => {}
+                UnplacedWaitOutcome::DomainStopping => {
+                    return OwnerHandOn {
+                        part: PartHandOn::HoldWhileStopping(next.into_batch()),
+                        rest: None,
+                    };
+                }
+                UnplacedWaitOutcome::OwnerStopped => {
+                    let batch = next.into_batch();
+                    if self.is_dropped() {
+                        batch.ack_success();
+                        return OwnerHandOn {
+                            part: PartHandOn::Done(Ok(())),
+                            rest: None,
+                        };
+                    }
+                    let refused = RelayRejection::refuse(&batch, RelayRefusal::ConsumerUnplaced);
+                    batch.ack_success();
+                    return OwnerHandOn {
+                        part: PartHandOn::Done(refused),
+                        rest: None,
+                    };
+                }
+            }
+        };
         // The permits keep the routes to the remote consumers, so what is decided for them here
         // holds for the whole hand-on, and every audience gets the same rows from it.
         let at_once = self.rows_handed_on_at_once(domain, unit, &next).await;
@@ -431,6 +522,33 @@ impl Runtime {
         branches: &mut RelayOwnerBranchState,
         batch: RelayRecordBatch,
     ) -> RelayOwnerBatchHandOn {
+        self.hand_relay_owner_batch_on_with_stopping(
+            OwnerFanoutTarget {
+                domain,
+                relay,
+                unit,
+            },
+            services,
+            branches,
+            batch,
+            None,
+        )
+        .await
+    }
+
+    pub(super) async fn hand_relay_owner_batch_on_with_stopping(
+        &self,
+        target: OwnerFanoutTarget<'_>,
+        services: &RelayBoundaryServices,
+        branches: &mut RelayOwnerBranchState,
+        batch: RelayRecordBatch,
+        domain_stopping: Option<&mut watch::Receiver<DomainStopping>>,
+    ) -> RelayOwnerBatchHandOn {
+        let OwnerFanoutTarget {
+            domain,
+            relay,
+            unit,
+        } = target;
         // A drop removed the relay with every consumer of it, so what its owner still holds is
         // released as done rather than handed on.
         if services.is_dropped() {
@@ -466,9 +584,15 @@ impl Runtime {
         let faults = &self.inner.fault_injection;
         let whole = RowsToHandOn::Batch(batch);
         let hand_on = services
-            .hand_owner_batch_on(domain, relay, unit, whole, faults, told)
+            .hand_owner_batch_on_with_stopping(target, whole, faults, told, domain_stopping)
             .await;
         let result = match hand_on {
+            OwnerHandOn {
+                part: PartHandOn::HoldWhileStopping(held),
+                rest: None,
+            } => {
+                return RelayOwnerBatchHandOn::HoldWhileStopping(held);
+            }
             OwnerHandOn {
                 part: PartHandOn::Remote(remote),
                 rest: None,

@@ -274,6 +274,11 @@ impl DomainClockLifecycle {
     pub(in crate::runtime) fn units_rest(&self) -> bool {
         self.inner.published.load().pause.units == PausedUnits::Rest
     }
+
+    /// Follows where the domain stops on this node, including before a clock handle is bound.
+    pub(in crate::runtime) fn follow_stopping(&self) -> watch::Receiver<DomainStopping> {
+        self.inner.stopping.subscribe()
+    }
 }
 
 impl DomainClock {

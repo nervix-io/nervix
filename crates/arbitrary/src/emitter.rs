@@ -508,13 +508,35 @@ impl Arbitrary<'_> {
         } else {
             None
         };
+        let kind = match self.entropy.byte() % 3 {
+            0 => PrometheusMetricKind::Counter,
+            1 => PrometheusMetricKind::Gauge,
+            _ => PrometheusMetricKind::Histogram {
+                buckets: self.prometheus_histogram_buckets(),
+            },
+        };
         PrometheusExpositionMetric {
             name: self.prometheus_metric_name(),
             help,
-            kind: self
-                .entropy
-                .pick([PrometheusMetricKind::Counter, PrometheusMetricKind::Gauge]),
+            kind,
         }
+    }
+
+    /// One to six strictly increasing finite Prometheus histogram bucket upper bounds.
+    pub fn prometheus_histogram_buckets(&mut self) -> PrometheusHistogramBuckets {
+        let palette = [
+            -10.0_f64, -0.5, 0.0, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+            100.0, 1e6,
+        ];
+        let count = (usize::from(self.entropy.byte()) % 6) + 1;
+        let mut selected = BTreeSet::new();
+        for _ in 0..count {
+            let index = usize::from(self.entropy.byte()) % palette.len();
+            selected.insert(index);
+        }
+        let bounds: Vec<f64> = selected.into_iter().map(|index| palette[index]).collect();
+        PrometheusHistogramBuckets::parse(bounds)
+            .assured("distinct palette indices yield strictly increasing finite bounds")
     }
 
     /// At least `minimum` Prometheus label mappings with valid, distinct label names.
