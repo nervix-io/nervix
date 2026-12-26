@@ -71,6 +71,7 @@ use crate::runtime::AdvertisedSubscriptionInterest;
 use crate::runtime::SubscriptionInterestIndex;
 
 mod licensing;
+mod live_runs;
 mod membership;
 mod parameters;
 mod peer_health_watcher;
@@ -80,6 +81,8 @@ pub(crate) use prerequisites::AdmissionGossipObservation;
 mod run_probes;
 mod settings;
 mod subscriber_runs;
+use live_runs::LiveRuns;
+pub(crate) use live_runs::LiveRunsWatch;
 use membership::LiveMembers;
 pub(crate) use membership::MembershipChange;
 use peer_health_watcher::PeerHealthStateWatcher;
@@ -253,7 +256,7 @@ fn subscription_interests_of<'a>(
 struct SubscriptionInterestPublication {
     index: ArcSwap<SubscriptionInterestIndex>,
     /// The same membership writer publishes current process identities for ACK watcher lifetimes.
-    live_runs: ArcSwap<BTreeMap<ClusterNodeName, ClusterNodeIncarnation>>,
+    live_runs: ArcSwap<LiveRuns>,
     changed: watch::Sender<()>,
 }
 
@@ -261,7 +264,7 @@ impl SubscriptionInterestPublication {
     fn new() -> Self {
         Self {
             index: ArcSwap::from_pointee(SubscriptionInterestIndex::default()),
-            live_runs: ArcSwap::from_pointee(BTreeMap::new()),
+            live_runs: ArcSwap::from_pointee(LiveRuns::default()),
             changed: watch::channel(()).0,
         }
     }
@@ -280,7 +283,7 @@ impl SubscriptionInterestPublication {
     ) {
         let index = subscription_interests_of(heard.iter().chain(unheard));
         let runs = membership::live_incarnations(heard);
-        if index == **self.index.load() && runs == **self.live_runs.load() {
+        if index == **self.index.load() && self.live_runs.load().names(&runs) {
             return;
         }
         self.install(index, runs);
@@ -288,18 +291,27 @@ impl SubscriptionInterestPublication {
 
     /// Puts `index` and `runs` in place, then announces them, so a waiter that marks the
     /// announcements it saw before it reads the index misses none.
+    ///
+    /// The membership task alone publishes, so no other publication comes between the runs this
+    /// reads and the ones it puts in their place.
     fn install(
         &self,
         index: SubscriptionInterestIndex,
         runs: BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
     ) {
         self.index.store(StdArc::new(index));
+        let runs = self.live_runs.load().replaced_by(runs);
         self.live_runs.store(StdArc::new(runs));
         self.changed.send_replace(());
     }
 
     fn load(&self) -> Guard<StdArc<SubscriptionInterestIndex>> {
         self.index.load()
+    }
+
+    /// The run of `node` that the last publication calls live.
+    fn live_run(&self, node: &ClusterNodeName) -> Option<ClusterNodeIncarnation> {
+        self.live_runs.load().run_of(node)
     }
 
     async fn wait_for(
@@ -2101,11 +2113,7 @@ impl ClusterHandle {
         &self,
         node: &ClusterNodeName,
     ) -> Option<ClusterNodeIncarnation> {
-        self.subscription_interest
-            .live_runs
-            .load()
-            .get(node)
-            .copied()
+        self.subscription_interest.live_run(node)
     }
 
     pub(crate) fn subscription_interest_index(&self) -> Guard<StdArc<SubscriptionInterestIndex>> {
@@ -2120,6 +2128,12 @@ impl ClusterHandle {
             publication: self.subscription_interest.clone(),
             changes: self.subscription_interest.changed.subscribe(),
         }
+    }
+
+    /// The runs the member list names from now on, taken once by the task that ends what a node's
+    /// earlier run left on this node.
+    pub(crate) fn live_runs_watch(&self) -> LiveRunsWatch {
+        LiveRunsWatch::new(self.subscription_interest.clone())
     }
 
     /// The nodes that may own a relay whose rows a subscription here is to receive: every node

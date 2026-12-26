@@ -2927,9 +2927,18 @@ step or starts the next announcer. Nothing offers a revision again on a timer: t
 an offer until it is delivered or the replica leaves, and a replica that cannot take an offer says
 so. An offer, or an offer of an entity's changed branches, that ends because membership dropped the
 replica is made again, with the newest revision, once membership lists the replica as live again;
-membership wakes that wait. It also ends when this node stops being the placement's primary, when the replicated state goes
-away, and when the runtime stops. An announcer whose task ends before it finished hands its
-announcement back to the next offer.
+membership wakes that wait. The announcer reads who the replicas are while it holds the placement's
+replication, so a replica that a schedule names as an announcement ends is offered the revision by
+that announcer or by the next one. An announcement also ends when this node stops being the
+placement's primary, when the replicated state goes away, and when the runtime stops. An announcer
+whose task ends before it finished hands its announcement back to the next offer.
+
+An owner that installs a schedule offers its newest revision once more to each replica which that
+schedule names and the one before did not. Such a replica may never have seen the schedule that left
+it out. For it nothing changed then, so it goes on with the copy it had and asks for nothing, and
+only the owner knows what it offered in between. An owner that runs anew or takes a unit over needs
+no such offer, because it goes on in a later owner history and offers what it restored as the first
+of it.
 
 The way back is as reliable as the offer. `src/runtime/state_replication/replica_acknowledgement.rs`
 delivers a replica's acknowledgements for every kind of state. It sends one until the owner takes it.
@@ -2943,19 +2952,7 @@ No more of them wait than the copies the replica had installed when the owner le
 fetches nothing from an owner that is away. Being told to stop ends only the wait for the owner's
 return. A send to an owner that is still a member runs to its end.
 
-Whether a replica takes a placement's offers is a protocol of its own. A replica that cannot take an
-offer, because it has not installed the schedule that names the offering node its owner yet, keeps
-no copy of the state yet, or its store failed a write, answers that it is not ready, and the owner
-offers it nothing more. When the cause clears, installing the schedule or starting the replica task,
-the replica says it is ready again, and the owner offers it its newest revision. Each switch carries
-the replica run's incarnation and a number that run raises at every switch, so a late switch never
-overrides a newer one, and a switch of a later run replaces every switch of an earlier one. A
-replica that never declined says nothing, and an owner starts with every replica ready. The branch
-states of a branch-keyed entity share the readiness of the entity's branch lifecycle: a replica
-says it is ready or not for the lifecycle, and the owner offers the entity's branch checkpoints only
-to the replicas that take the lifecycle's offers. A replica keeps the owners it declined in a map
-keyed by the placement it declined, never by a branch, touched only while it declines and when it
-is ready again; offers it takes never reach it.
+[Whether a replica takes offers](#whether-a-replica-takes-offers) is a protocol of its own.
 
 A replica's requests to its owner are sent until the owner answers them: one that fails on the way
 is sent again at once when a new connection to the owner exists, with no timer while none does, and
@@ -2965,8 +2962,12 @@ connection breaks after a part arrived, that part is dropped and the request is 
 way, so a replica gets its copy without a new offer of the owner
 ([Sending A Request Again](interconnect.md#sending-a-request-again)). The owner leaving or its run
 ending, and a failure no later send avoids, end the requests. A copy that arrives damaged or that
-the replica's store fails to take is reported and never fetched again: the replica declines the
-placement's offers from then on.
+the replica's store does not take is reported. The replica of a single state then waits for the next
+offer. The replica of a branch-keyed entity refuses the entity's offers from then on, for as long as
+it runs and the owner stays in that history, so that it does not fetch one copy after another that it
+cannot keep. A schedule that one of its branches waits for and a replica task that starts still have
+it look at the owner's copies. But neither takes the refusal back, even when the replica can keep
+what it fetches then.
 
 The owner of a node's metric totals saves and offers totals that changed at most once every
 publication interval while the placement has replicas, and its offer describes the stored copy
@@ -3058,6 +3059,103 @@ schedule durably removes the finished hold and suppresses confirmations to the f
 the replaced checkpoint history. A new leader discards an unpublished predecessor's hold after its
 consensus barrier, but keeps a committed move's hold until installation. Thus a
 later branch save cannot become a confirmed branch whose name is absent from the prepared lifecycle.
+
+### Whether a replica takes offers
+
+A replica lets an offer go while it has not installed the schedule that names the offering node the
+owner and itself a replica, and while it keeps no copy of the state yet. It answers that it is not
+ready, and the owner offers it nothing more. Once it can take the offers it says that it is ready
+again, and the owner offers it its newest revision. An owner starts with every replica ready, and a
+replica that never refused says nothing.
+
+An owner may be wrong about its replica in two ways, and they cost very different things. If it
+thinks that the replica is ready, it makes an offer the replica lets go, and the replica answers
+once more. If it thinks that the replica is not ready, it offers nothing, nobody notices, and losing
+the owner then loses everything since the replica's last copy. So the protocol keeps one invariant:
+no order of events leaves an owner with a refusal whose cause has gone. Wherever two events race, an
+owner that ends up offering too much is right. A copy the replica could not keep is the one cause
+that lasts: the refusal it leads to stands while the replica runs and its owner stays in one history.
+
+**What the replica keeps.** `src/runtime/state_replication/replica_readiness.rs` keeps one note for
+each owner whose offers it let go and each unit's state, never for a branch. Each owner has a note of
+its own, because a former owner's last offer can arrive after the schedule named another one, and the
+answer to it says nothing to the other. An offer the replica takes reaches the notes only when its
+copy cannot be kept.
+
+- **It looks twice.** A replica that cannot take an offer notes that and looks once more while it
+  holds the note. An installation publishes the schedule or the copy first and looks at the notes
+  afterwards, and so does a change of a unit's placement that fails and puts the earlier assignment
+  back. So the second look sees what was installed, or the installation finds the note. When the
+  second look finds that the replica takes the offers after all, the owner still has to make this one
+  again, so the replica answers that it is ready again. The second look asks at least what the first
+  one asked. If it asked less, the replica could let every offer go and answer each that it is ready,
+  and the two nodes would go on like that without end.
+- **It numbers its answers while it holds the note.** So the numbers of its answers to one owner rise
+  in the order it gave them.
+- **One task tells an owner.** It sends the newest answer until the owner heard it, and then the one
+  that was noted meanwhile, if there is one. When membership drops the owner first, the task waits
+  until membership lists the owner as live again and sends the newest answer then, as an
+  acknowledgement does. A note goes only once its owner heard that the replica takes its offers
+  again.
+- **A refusal for good belongs to one history of the owner.** Once a branch's copy arrived damaged,
+  or its store did not take one, the replica of a branch-keyed entity refuses every offer of the
+  owner's present history for as long as it runs. (A write that fails is no such case on a server.
+  It [ends the process](./shutdown.md#local-database-failures), and the next run starts without a
+  refusal.) In a later history the owner makes every offer anew. Mostly that is a new owner or a new
+  run of its node, which knows nothing of the refusal. But an owner that goes on owning the unit
+  takes along what its replicas said. So every committed revision a node reads has it look at its
+  refusals again, also where the placement stayed put. It takes back those of an earlier history than
+  the revision names. A copy of the earlier history that arrives damaged only after that is not
+  refused any more, because nobody would look at that refusal again. The replica reads the named
+  history while it holds the note, so either it refuses nothing, or the look at the later history
+  finds the refusal. A round of its replica task refuses once, however many copies of the round it
+  could not keep.
+
+The branch states of a branch-keyed entity share the readiness of the entity's branch lifecycle: a
+replica is ready or not for the lifecycle, and the owner offers the entity's branch checkpoints only
+to the replicas that take the lifecycle's offers. An offer of a branch's state that the replica's
+schedule does not name is no reason to refuse. Either that state has ended, and nobody needs its copy
+any more, or the replica's next schedule names it, and its replica task looks at the branch again
+then ([Replica catch-up](#replica-catch-up)). A materialized relay's replica likewise answers for the
+whole relay unit: a branch it holds no copy of yet is no reason to refuse, because the replica task
+of that copy fetches the newest revision as it starts.
+
+**What the owner records.** `crates/checkpoint-replication` keeps the newest answer of each replica.
+Every answer names the run of the replica's node that gave it.
+
+- **Within a run the higher number is the newer answer.** An answer can arrive twice, and an older
+  one after a newer one, while two connections of the same run overlap.
+- **Of two runs the one that arrives later is the newer one.** The interconnect lets the next run of
+  a node in only once the connections of the run before have closed ([Cluster
+  Interconnect](./interconnect.md#traffic-and-resource-isolation)). So everything one run said
+  arrives before the first word of the next one. The runs themselves carry no order: a run is named
+  by the clock of its start, and that clock can be set back.
+- **A refusal ends with the run that made it.** A replica keeps its notes in memory only, so its next
+  run knows nothing of them and would never take a refusal back. A refusal therefore counts only
+  while the member list names the run that made it. And when the member list begins to name a run,
+  the owner forgets what any other run of that node refused and offers the new run its newest copies.
+  The first check reads the member list while it holds the placement's replication, and the second
+  one takes the same lock after the list changed. So the owner finds the refusal to forget, or the
+  refusal finds the new run in the list.
+- **What another run said it takes stays on record.** It can be the next run, heard before the member
+  list names it, and an older refusal of that run can still arrive.
+
+One task follows the member list for a whole node and visits every replicated state when a run
+begins (`src/runtime/state_replication/renewed_offers.rs`). Gossip can name a run, another one and
+the first one again between two looks of that task. Each publication of the list has a number, and
+the list keeps the number since which it names each run, so the task finds that a run was named
+anew although the list looks as it did before (`src/cluster/live_runs.rs`).
+
+An owner that goes on into a later history leaves what the replicas said in place. An older answer
+can still arrive, and only the newest one on record tells it from a newer one. A replica that takes
+offers in the later history says so itself.
+
+None of this uses a timer. The notes are touched only when an offer is let go, when a copy cannot be
+kept, when an answer was heard, and when a committed revision is read, a schedule is installed or
+taken back, or a replica task starts. The registered [Kani proofs](./kani-proofs.md), `just
+test-kani replica-readiness`, check the owner's record for every possible record and every
+full-width run and number: the newest answer of a run stands whatever arrives late, and a run that
+ended refuses nothing for the next one.
 
 ### Naming a new branch to its replicas
 
@@ -7366,6 +7464,7 @@ A family of names means each member runs independently through the recipe.
 | Partition services of a failed schedule (`src/runtime/parametrizer_partition/install.rs`, `install_shuttle_tests.rs`) | `shuttle_a_service_put_back_by_a_failed_schedule_is_found_all_along` races a look for the service of a partition epoch against the rollback of a schedule that had begun the next epoch and set that service aside. The service is back in its place before it leaves the one it was set aside in, and a look that finds it in neither looks at the first place once more, so neither a question nor the partition's maintenance ever takes the partition for gone. |
 | Kafka canonical starts (`src/runtime/kafka_start.rs`, `src/runtime/kafka_offset_state.rs`) | `shuttle_a_start_racing_ownership_capture_finishes_before_the_cut_or_is_refused` exercises startup admission and capture under the same cold mutex and published ownership freeze. `shuttle_pending_start_seeds_survive_commits_acknowledgements_and_late_candidates` retains another unit's exact seed while the coordinator commits, an adopter releases its slice and a delayed initializer offers a different cut. These checks cover owner interleavings; the mutex and offer publication are outside ordinary record commits. |
 | Checkpoint replication (`src/runtime/kafka_offset_state.rs`, `src/runtime/state_replication/checkpoint_announcement_shuttle_tests.rs`, `src/runtime/state_replication/replica_acknowledgement_shuttle_tests.rs`) | `shuttle_a_replica_acknowledgement_racing_the_quorum_wait_is_never_missed` races a Kafka offset commit's replica quorum wait against its replica's acknowledgement: the wait registers before it reads, so the acknowledgement always wakes it, and the wait has no deadline that could end it instead. `shuttle_an_offer_racing_the_end_of_an_announcement_is_always_announced` races a second offer against the announcer of the first finding its replica caught up: the second revision is always announced and acknowledged. `shuttle_a_replica_ready_again_is_offered_the_newest_revision` races a replica that declined the owner's offers saying it is ready again against the announcer of one revision and the offer of a newer one: whichever comes first, an announcer offers the replica the newest revision after its switch, and the replica ends up holding it. `shuttle_a_retired_replication_ends_its_announcer` ends an announcer whose replicated state goes away while its replica never acknowledges. `shuttle_an_announcement_racing_the_replica_wait_is_never_missed` races an owner's announcement against the replica task's synchronization and wait: an announcement that lands before the wait is kept as its permit. `shuttle_checkpoint_announcement_close_cancels_pending_dispatch` exercises the production task owner with close racing the first poll and close after dispatch starts: both cancel a dispatch that never becomes ready and release its retained announcer. `shuttle_an_owner_that_missed_an_acknowledgement_learns_of_the_newest_copy_once_it_is_back` drops the owner from membership and names it again while its replica acknowledges a revision and installs a newer one: the owner's wait for the replica always ends, and an owner that missed the acknowledgement learns of the newer revision. `shuttle_a_stopped_replica_waits_no_longer_for_an_owner_that_never_returns` and `shuttle_a_stop_racing_the_return_of_the_owner_ends_the_acknowledgement` tell the replica to stop while its owner is away, and while it returns: the acknowledgement always ends. |
+| Whether a replica takes offers (`src/runtime/state_replication/replica_readiness_shuttle_tests.rs`, `src/runtime/state_replication/checkpoint_announcement_shuttle_tests.rs`, `src/cluster/live_runs/shuttle_tests.rs`) | `shuttle_a_replica_that_installs_its_schedule_beside_an_offer_ends_up_with_the_newest_copy` races two offers against the installation of the schedule that has the replica take them: whichever comes first, the replica ends up with the newest copy. `shuttle_an_owner_goes_by_the_newest_of_two_answers_given_at_once` has the replica let two offers go at once while it installs that schedule: the owner ends up with the newest of the answers, so each takes its number while its note is held. `shuttle_a_refusal_for_good_ends_as_its_owner_goes_on_into_a_later_history` has every copy of the owner's history arrive damaged while the owner goes on into a later one and the replica reads the revision that names it: the replica ends up with the owner's copy of the later history. `shuttle_a_former_owners_last_offer_leaves_the_answer_to_the_present_owner_alone` races the last offer of a former owner against the schedule that names another one, whose offer the replica let go before: the present owner still hears that the replica takes its offers. `shuttle_an_owner_that_was_away_hears_that_its_replica_takes_offers_again` drops the owner from membership and names it again while its replica becomes able to take its offers: the owner ends up offering its newest copy. `shuttle_an_owner_goes_by_the_newest_of_several_answers` and `shuttle_an_owner_goes_by_a_refusal_that_follows_a_ready` change the replica's schedule several times beside offers: once nothing tells the owner any more, it goes by what the schedule said last. `shuttle_a_replica_named_as_an_announcement_ends_is_offered_the_newest_revision` races a schedule that names a replica against the end of the newest revision's announcer: the replica is always offered that revision. `shuttle_a_late_refusal_of_a_run_that_ended_stops_no_offer_to_the_next_one` races a refusal of a replica's earlier run against the member list naming the next one, and `shuttle_a_refusal_heard_while_the_list_names_an_ended_run_again_is_forgotten` has the list name the earlier run once more in between: the owner offers its copies to the next run in every order. The checks of the answers let every task end before they look at what the replica holds and at what the owner has on record. Every order these checks rest on goes through the lock of a note or of a placement's replication, or through a read-modify-write of an ArcSwap publication, whose internals remain opaque, so there is no new Nervix-owned memory-ordering claim. |
 | Snapshot task and checkpoint writer ownership (`src/runtime/state_replication/tasks_shuttle_tests.rs`) | `shuttle_a_closed_snapshot_task_owner_is_waited_for_until_every_task_has_written` races a runtime closing the production task owner against three branches: one that stops in time, one ended at its stop grace that drops what it held, and one that never tells its snapshot task anything. The wait returns only once every task has made its last write, and a task that waited for its branch alone would hang it, which Shuttle reports as a deadlock. `shuttle_a_stopping_domain_waits_for_its_own_snapshot_tasks_and_keeps_late_ones` races a domain's stop against one branch of it that stops in time, one ended at its grace, a branch of another domain that keeps running until the stop returns, and a branch of the stopping domain that appears and stops while the stop waits and removes the domain's tracker. The stop returns only once both ended branches have written and never waits for the other domain's task, which would hang it; the late task is waited for by that stop or by the next one, which fails if a stop removes a tracker a starting task joined. `shuttle_a_stopping_domain_waits_for_the_checkpoint_writers_it_tells_and_the_ones_dropped` races a domain's stop, which tells one of its placements' checkpoint writers to write, against a placement dropped without its stop, a placement a reassignment aborts, and another domain's writer that keeps running until the runtime closes. The stop returns only once the told and the dropped writers have made their last write, never waits for the other domain's writer, which would hang it, and the aborted writer never writes although its guard goes away after the abort; the closing runtime then has the other domain's writer write. The task body stands in for the write; the trackers, the token and the map's shard locks are all Shuttle's, so registration, removal and cancellation interleave under the exploration. |
 | Resolved state replication (`src/runtime/state_replication/routing_shuttle_tests.rs`) | `shuttle_state_replacement_and_retirement_fence_frames_in_flight` exercises the production routing owner: a frame can complete only on its selected lifetime, never change a successor, and cannot enter a route after retirement. `shuttle_a_route_published_as_later_owner_histories_begin_replicates_in_the_last_one` races the publication of a state's route against two later histories of its owner: whichever comes first, the state offers its checkpoints in the last one. ArcSwap internals remain opaque; these checks cover owner use and scheduling, with no new Nervix-owned memory-ordering claim. |
 | Branch publication wake (`src/runtime/published_generation_shuttle_tests.rs`) | `shuttle_a_generation_published_ahead_of_its_offer_is_always_offered` races a branch that publishes three generations ahead of their offers against the snapshot task that registers for the wake, takes the mark away and offers the newest generation: the task ends having offered the last one and never offers an older one after a newer one. A publication whose wake or mark was lost would leave the task waiting, which Shuttle reports as a deadlock. `shuttle_a_branch_change_racing_the_snapshot_task_wait_is_never_missed` races a branch task that changes its live state twice, marking it dirty, and publishes when asked, against the snapshot task that registers for the wake, reads the mark and asks for a publication while it is dirty: the snapshot task ends having had the last change published, and the last publication leaves the state clean. A missed wake would leave it waiting while the state is dirty, which Shuttle reports as a deadlock. |
