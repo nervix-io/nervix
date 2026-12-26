@@ -165,6 +165,7 @@ impl Runtime {
             .await;
             let partitioning = RelayPartitioning::of(Some(&relay.parametrization));
             let services = Arc::new(previous.repartitioned(partitioning));
+            RelayBoundaryServices::adopt_deferred_owner_deliveries(&services);
             {
                 let Some(mut execution) = self.inner.executions.get_mut(domain) else {
                     return Err(execution_unavailable());
