@@ -229,7 +229,6 @@ impl ClaimFromAnotherNode {
                         .change_context_lazy(|| PartitionClaimError::Install {
                             branch: BranchScope::from(&Some(self.key.clone())),
                         })
-                        .ok()
                         .expect("installing a claimed checkpoint on a healthy test store succeeds");
                 }
                 Ok(true)
