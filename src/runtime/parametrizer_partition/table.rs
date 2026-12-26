@@ -287,11 +287,13 @@ impl BranchTableView {
         let mut estimated_bytes = 0_u64;
         for key in self.keys().skip(start).take(max_count) {
             let key_bytes = u64::try_from(key.as_str().len()).unwrap_or(u64::MAX);
-            let entry_bytes = base_entry_bytes.saturating_add(key_bytes);
-            if !entries.is_empty() && estimated_bytes.saturating_add(entry_bytes) > byte_budget {
+            let next_bytes = base_entry_bytes
+                .checked_add(key_bytes)
+                .and_then(|entry_bytes| estimated_bytes.checked_add(entry_bytes));
+            if !entries.is_empty() && next_bytes.is_none_or(|total| total > byte_budget) {
                 break;
             }
-            estimated_bytes = estimated_bytes.saturating_add(entry_bytes);
+            estimated_bytes = next_bytes.unwrap_or(u64::MAX);
             let entry = self
                 .entry(key)
                 .assured("the table finds each branch it lists by the branch's key");
