@@ -1,11 +1,12 @@
 //! One page of a change of a unit's state: the branches it covers and what became of each.
 //!
 //! Layer: data plane.
-//! - **Owns.** Choosing the next branches of a unit in fingerprint order, from the partitions'
-//!   tables or from the keys the unit holds outside its partition; recording how each branch of the
-//!   page ended; and how far the change got when the page ends early.
-//! - **Depends on.** The partitions' published branch tables, the unit's published holdings, which
-//!   branches the units that held them before counted, and the report's vocabulary.
+//! - **Owns.** Choosing the next branches of a unit in key order, from the partitions' tables or
+//!   from the keys the unit holds outside its partition; recording how each branch of the page
+//!   ended; and how far the change got when the page ends early.
+//! - **Depends on.** The partitions' published branch tables, the order of their keys, the unit's
+//!   published holdings, which branches the units that held them before counted, and the report's
+//!   vocabulary.
 //! - **Must not know.** What state a branch keeps, how its rows are found or changed, or who asked.
 
 #![cfg_attr(
@@ -15,18 +16,26 @@
 
 use std::collections::BinaryHeap;
 
+use meticulous::OptionExt as _;
 use nervix_execution::CooperativeUnits;
-use nervix_interconnect::state_change::{HolderVisit, VISITED_KEYS_MAX, VisitedKey};
+use nervix_interconnect::state_change::{
+    HolderVisit, VISITED_BYTES_MAX, VISITED_KEYS_MAX, VisitedKey,
+};
 use nervix_models::{
-    BranchKeyFingerprint, FailedBranchChange, FailedBranchChanges, HolderStart, KeyVisit,
-    StateChangeCounts, StateChangeFailure, Unit,
+    BranchKeyFingerprint, BranchKeyPosition, FailedBranchChange, FailedBranchChanges, HolderStart,
+    KeyVisit, StateChangeCounts, StateChangeFailure, Unit,
 };
 use nervix_primitives::sync::StdArc;
 
 use super::moves::RangeVisits;
 use crate::runtime::{
-    BranchKey, parametrizer_partition::BranchTableView, partition_claims::UnitPartitionTransition,
-    partition_holdings::UnitHoldings, state_table_filter::STATE_TABLE_FILTER_CHUNK_ROWS,
+    BranchKey,
+    branch_key_order::{BranchKeyOrder, BranchSortKey, KeyEdge, KeyRange as OrderRange},
+    parametrizer_partition::{BranchTableView, BranchWalk, WalkedBranch},
+    partition_claims::UnitPartitionTransition,
+    partition_holdings::UnitHoldings,
+    state_table_filter::STATE_TABLE_FILTER_CHUNK_ROWS,
+    state_table_read::StateTableSeek,
 };
 
 /// How many branches one page covers. A condition that reads only the branch key judges a page in
@@ -44,21 +53,14 @@ const BRANCHES_PER_PAGE: usize = STATE_TABLE_FILTER_CHUNK_ROWS;
 // The keys of one page a holding unit visited travel together.
 const _: () = assert!(BRANCHES_PER_PAGE <= VISITED_KEYS_MAX);
 
-/// Consecutive branches of a graph node, in fingerprint order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Consecutive branches of a graph node, in key order.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct KeyRange {
-    /// The fingerprint the range's branches follow. Nothing for a range that begins with the first
+    /// The position the range's branches follow. Nothing for a range that begins with the first
     /// branch.
-    pub(crate) after: Option<BranchKeyFingerprint>,
-    /// The last fingerprint the range takes in. Nothing for a range that has no end.
-    pub(crate) through: Option<BranchKeyFingerprint>,
-}
-
-impl KeyRange {
-    fn contains(self, fingerprint: BranchKeyFingerprint) -> bool {
-        self.after.is_none_or(|after| fingerprint > after)
-            && self.through.is_none_or(|through| fingerprint <= through)
-    }
+    pub(crate) after: Option<BranchKeyPosition>,
+    /// The last position the range takes in. Nothing for a range that has no end.
+    pub(crate) through: Option<BranchKeyPosition>,
 }
 
 /// Why a page ended before every branch it covers was done.
@@ -87,16 +89,16 @@ pub(crate) struct ChangedPage {
 }
 
 /// Where a change goes on after a page.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NextPage {
-    /// With the branches whose fingerprints follow this one, in the same unit's task.
-    After(BranchKeyFingerprint),
+    /// With the branches whose positions follow this one, in the same unit's task.
+    After(BranchKeyPosition),
     /// Nowhere: the page covered the last branch of the range.
     Finished,
     /// Nowhere: the statement was called off.
     Stopped,
     /// With the branches after this position, once the unit runs again: its task ended.
-    UnitEnded { after: Option<BranchKeyFingerprint> },
+    UnitEnded { after: Option<BranchKeyPosition> },
 }
 
 /// What a page of the keys a unit held outside their partition did, and where the change goes on.
@@ -114,7 +116,7 @@ pub(crate) enum NextVisit {
     /// Without `through` the unit holds no further key outside its partition.
     Visited {
         visit: HolderVisit,
-        through: Option<BranchKeyFingerprint>,
+        through: Option<BranchKeyPosition>,
     },
     /// Nowhere: the unit holds no key outside its partition behind the page's position.
     Finished,
@@ -161,6 +163,8 @@ enum BranchEnd {
 struct PageBranch {
     /// Nothing for the one execution of an unparametrized graph node.
     key: Option<BranchKey>,
+    /// The branch's position in key order, or nothing for an unparametrized graph node.
+    position: Option<BranchKeyPosition>,
     /// Whether the unit's rows of the branch are its own, whatever other units have of the branch.
     own_rows: bool,
     /// How the branch's change ended, once it did.
@@ -168,9 +172,19 @@ struct PageBranch {
 }
 
 impl PageBranch {
-    fn of(key: Option<BranchKey>) -> Self {
+    fn of_execution() -> Self {
         Self {
-            key,
+            key: None,
+            position: None,
+            own_rows: false,
+            end: None,
+        }
+    }
+
+    fn of_walked(branch: WalkedBranch) -> Self {
+        Self {
+            key: Some(branch.key),
+            position: Some(branch.sort_key.position()),
             own_rows: false,
             end: None,
         }
@@ -181,10 +195,10 @@ impl PageBranch {
     }
 }
 
-/// The branches one page of a change covers, in fingerprint order.
+/// The branches one page of a change covers, in key order.
 pub(super) struct ChangePage {
-    /// The fingerprint the page's branches follow.
-    after: Option<BranchKeyFingerprint>,
+    /// The position the page's branches follow.
+    after: Option<BranchKeyPosition>,
     branches: Vec<PageBranch>,
     /// Whether no branch the change has to visit in this unit follows the page's.
     last: bool,
@@ -196,29 +210,29 @@ struct PageTally {
     failed: FailedBranchChanges,
 }
 
-/// A branch of a partition's table that may belong to the next page.
-struct Candidate {
-    fingerprint: BranchKeyFingerprint,
+/// A held key that may belong to the next misplaced page, ordered by its sort key.
+struct HeldCandidate {
+    sort_key: BranchSortKey,
     key: BranchKey,
 }
 
-impl PartialEq for Candidate {
+impl PartialEq for HeldCandidate {
     fn eq(&self, other: &Self) -> bool {
-        self.fingerprint == other.fingerprint
+        self.sort_key == other.sort_key
     }
 }
 
-impl Eq for Candidate {}
+impl Eq for HeldCandidate {}
 
-impl PartialOrd for Candidate {
+impl PartialOrd for HeldCandidate {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for Candidate {
+impl Ord for HeldCandidate {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.fingerprint.cmp(&other.fingerprint)
+        self.sort_key.cmp(&other.sort_key)
     }
 }
 
@@ -243,16 +257,33 @@ impl UnitTables<'_> {
         }
     }
 
-    /// The key of `branch` as a table lists it, which also knows what external partition an
-    /// inherited key came from.
-    fn listed(&self, branch: &BranchKey) -> Option<BranchKey> {
-        for table in &self.tables {
-            if let Some(key) = table.listed_key(branch) {
-                return Some(key.clone());
-            }
-        }
-        None
+    fn order(&self) -> Option<&BranchKeyOrder> {
+        Some(self.tables.first()?.order())
     }
+}
+
+/// The key range of `order` selected by `seek`, narrowed to the keys after `after` and up to
+/// `through`.
+fn narrowed_range(
+    order: &BranchKeyOrder,
+    seek: Option<&StateTableSeek>,
+    after: Option<&BranchKeyPosition>,
+    through: Option<&BranchKeyPosition>,
+) -> OrderRange {
+    let mut keys = match seek {
+        Some(seek) => match order.range(&seek.fixed, seek.lower.as_ref(), seek.upper.as_ref()) {
+            Some(range) => range,
+            None => order.full_range(),
+        },
+        None => order.full_range(),
+    };
+    if let Some(after) = after {
+        keys = keys.starting_at(KeyEdge::after(after));
+    }
+    if let Some(through) = through {
+        keys = keys.ending_at(KeyEdge::after(through));
+    }
+    keys
 }
 
 impl ChangePage {
@@ -260,24 +291,14 @@ impl ChangePage {
     pub(super) fn of_execution() -> Self {
         Self {
             after: None,
-            branches: vec![PageBranch::of(None)],
+            branches: vec![PageBranch::of_execution()],
             last: true,
         }
     }
 
-    /// The only page of a change that names one branch and goes on behind `after`: that branch, or
-    /// none when the change has nothing to do with it in this unit.
-    fn of_named(after: Option<BranchKeyFingerprint>, branch: Option<BranchKey>) -> Self {
-        let mut page = Self::empty(after);
-        if let Some(branch) = branch {
-            page.branches.push(PageBranch::of(Some(branch)));
-        }
-        page
-    }
-
     /// A page of no branch that follows `after`: one whose branches are not chosen yet, or the only
     /// page of a change that selects none.
-    pub(super) fn empty(after: Option<BranchKeyFingerprint>) -> Self {
+    pub(super) fn empty(after: Option<BranchKeyPosition>) -> Self {
         Self {
             after,
             branches: Vec::new(),
@@ -285,91 +306,104 @@ impl ChangePage {
         }
     }
 
-    /// The first branches of `range` that `tables` list for the unit, up to a page, or `named`
-    /// alone when the change can select no other branch.
+    /// The first branches of `range` within `seek` that `tables` list for the unit, up to a page,
+    /// in key order.
     ///
-    /// A table stands in the order of its keys' values, not of their fingerprints, so each page
-    /// looks at every entry and keeps the nearest ones. A page therefore needs memory for its own
-    /// branches only, and any node that holds the tables can go on from the fingerprint a page
-    /// ended at.
+    /// The tables already stand in key order, so the walk enters at the start of the range and
+    /// stops once it has one page and knows whether another branch follows.
     pub(super) async fn of_tables(
         tables: &UnitTables<'_>,
-        range: KeyRange,
-        named: Option<&BranchKey>,
+        range: &KeyRange,
+        seek: Option<&StateTableSeek>,
     ) -> Self {
-        if let Some(named) = named {
-            let covered = range.contains(named.fingerprint()) && tables.places(named);
-            let listed = if covered { tables.listed(named) } else { None };
-            return Self::of_named(range.after, listed);
-        }
-        let mut nearest = BinaryHeap::with_capacity(BRANCHES_PER_PAGE);
+        let Some(order) = tables.order() else {
+            return Self::empty(range.after.clone());
+        };
+        let keys = narrowed_range(order, seek, range.after.as_ref(), range.through.as_ref());
+        let walk = BranchWalk::over(tables.tables.iter().cloned(), keys);
+        let mut branches = Vec::new();
         let mut units = CooperativeUnits::new();
         let mut last = true;
-        for table in &tables.tables {
-            for key in table.keys() {
-                units.item().await;
-                let fingerprint = key.fingerprint();
-                if !range.contains(fingerprint) || !tables.places(key) {
-                    continue;
-                }
-                if nearest.len() == BRANCHES_PER_PAGE {
-                    last = false;
-                    let farthest: Option<&Candidate> = nearest.peek();
-                    if farthest.is_some_and(|farthest| fingerprint >= farthest.fingerprint) {
-                        continue;
-                    }
-                    nearest.pop();
-                }
-                nearest.push(Candidate {
-                    fingerprint,
-                    key: key.clone(),
-                });
+        for branch in walk {
+            units.item().await;
+            if !tables.places(&branch.key) {
+                continue;
             }
+            if branches.len() == BRANCHES_PER_PAGE {
+                last = false;
+                break;
+            }
+            branches.push(PageBranch::of_walked(branch));
         }
-        let mut nearest = nearest.into_sorted_vec();
-        // Two tables list a key whose entry is moving from one partition to the other.
-        nearest.dedup_by_key(|candidate| candidate.fingerprint);
         Self {
-            after: range.after,
-            branches: nearest
-                .into_iter()
-                .map(|candidate| PageBranch::of(Some(candidate.key)))
-                .collect(),
+            after: range.after.clone(),
+            branches,
             last,
         }
     }
 
-    /// The first keys behind `after` that the unit holds outside their partition, up to a page, or
-    /// `named` alone when the change can select no other branch.
-    pub(super) fn of_holdings(
+    /// The first keys behind `after` within `seek` that the unit holds outside their partition, up
+    /// to a page and within [`VISITED_BYTES_MAX`] bytes of visited keys, in key order.
+    pub(super) async fn of_holdings(
         holdings: &UnitHoldings,
-        after: Option<BranchKeyFingerprint>,
-        named: Option<&BranchKey>,
+        order: &BranchKeyOrder,
+        after: Option<&BranchKeyPosition>,
+        seek: Option<&StateTableSeek>,
     ) -> Self {
-        if let Some(named) = named {
-            let fingerprint = named.fingerprint();
-            let behind = KeyRange {
-                after,
-                through: None,
+        let keys = narrowed_range(order, seek, after, None);
+        let mut nearest = BinaryHeap::with_capacity(BRANCHES_PER_PAGE);
+        let mut units = CooperativeUnits::new();
+        let mut last = true;
+        for misplaced in holdings.misplaced.values() {
+            units.item().await;
+            let Some(sort_key) = order.sort_key(&misplaced.key) else {
+                continue;
             };
-            let mut held = None;
-            if behind.contains(fingerprint)
-                && let Some(misplaced) = holdings.misplaced.get(&fingerprint)
-            {
-                held = Some(misplaced.key.clone());
+            if !keys.contains(&sort_key) {
+                continue;
             }
-            return Self::of_named(after, held);
+            if nearest.len() == BRANCHES_PER_PAGE {
+                last = false;
+                let farthest: Option<&HeldCandidate> = nearest.peek();
+                if farthest.is_some_and(|farthest| sort_key >= farthest.sort_key) {
+                    continue;
+                }
+                nearest.pop();
+            }
+            nearest.push(HeldCandidate {
+                sort_key,
+                key: misplaced.key.clone(),
+            });
         }
-        let mut following = holdings.misplaced_after(after);
-        let branches = following
-            .by_ref()
-            .take(BRANCHES_PER_PAGE)
-            .map(|(_, misplaced)| PageBranch::of(Some(misplaced.key.clone())))
-            .collect();
+        let sorted = nearest.into_sorted_vec();
+        let mut branches = Vec::with_capacity(sorted.len());
+        let mut visit_bytes = 0usize;
+        for HeldCandidate { sort_key, key } in sorted {
+            let branch = PageBranch::of_walked(WalkedBranch { sort_key, key });
+            let pos_bytes = match &branch.position {
+                Some(position) => position.as_bytes().len(),
+                None => 0,
+            };
+            let key_bytes = VisitedKey::archived_bytes(pos_bytes);
+            // Count the end position (`through`) alongside the visited keys so the resulting
+            // `StateChangeRunEnding::Visited` always fits inside one frame of the drain exchange.
+            let next_bytes = visit_bytes
+                .checked_add(key_bytes)
+                .assured("the visited keys of one page in memory fit a usize");
+            let frame_bytes = next_bytes
+                .checked_add(pos_bytes)
+                .assured("one page's visited keys and end position fit a usize");
+            if !branches.is_empty() && frame_bytes > VISITED_BYTES_MAX {
+                last = false;
+                break;
+            }
+            visit_bytes = next_bytes;
+            branches.push(branch);
+        }
         Self {
-            after,
+            after: after.cloned(),
             branches,
-            last: following.next().is_none(),
+            last,
         }
     }
 
@@ -463,14 +497,20 @@ impl ChangePage {
         let PageTally { counts, failed } = self.tally(unit, &RangeVisits::default(), reached);
         let mut keys = Vec::with_capacity(reached);
         for branch in &self.branches[..reached] {
-            if let (Some(fingerprint), Some(end)) = (branch.fingerprint(), branch.end) {
+            if let (Some(position), Some(fingerprint), Some(end)) =
+                (&branch.position, branch.fingerprint(), branch.end)
+            {
                 let visit = match end {
                     BranchEnd::Changed { .. } | BranchEnd::Absent | BranchEnd::Failed(_) => {
                         KeyVisit::Settled
                     }
                     BranchEnd::Elsewhere => KeyVisit::Left,
                 };
-                keys.push(VisitedKey { fingerprint, visit });
+                keys.push(VisitedKey {
+                    position: position.clone(),
+                    fingerprint,
+                    visit,
+                });
             }
         }
         let every_key = self.last && reached == self.branches.len();
@@ -507,11 +547,11 @@ impl ChangePage {
         }
     }
 
-    /// The fingerprint a change goes on behind once the page's first `reached` branches are done.
-    fn position(&self, reached: usize) -> Option<BranchKeyFingerprint> {
+    /// The position a change goes on behind once the page's first `reached` branches are done.
+    fn position(&self, reached: usize) -> Option<BranchKeyPosition> {
         match self.branches[..reached].last() {
-            Some(branch) => branch.fingerprint(),
-            None => self.after,
+            Some(branch) => branch.position.clone(),
+            None => self.after.clone(),
         }
     }
 

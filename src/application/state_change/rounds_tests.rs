@@ -14,16 +14,26 @@ use std::num::NonZeroU16;
 
 use meticulous::ResultExt as _;
 use nervix_arbitrary::Entropy;
-use nervix_models::{CheckpointLineage, HolderStart, KeyVisit};
+use nervix_interconnect::state_change::VISITED_BYTES_MAX;
+use nervix_models::{
+    BranchKeyFingerprint, BranchKeyPosition, CheckpointLineage, HolderStart, KeyVisit,
+};
 use nonzero_ext::nonzero;
 
 use super::*;
 
-/// The key with this number. Keys sort by their numbers, and under `n` partitions the key `k`
-/// lies in partition `k mod n`.
-fn key(number: u8) -> BranchKeyFingerprint {
+/// The position of the key with this number. Keys sort by their numbers.
+fn pos(number: u8) -> BranchKeyPosition {
+    BranchKeyPosition::new(vec![number])
+}
+
+/// The fingerprint of the key with this number: under `n` partitions the key `k` lies in partition
+/// `k mod n`, while its fingerprint reverses the byte order from its key-order position so tests
+/// never confuse the two orders.
+fn fingerprint(number: u8) -> BranchKeyFingerprint {
     let mut digest = [0; 32];
     digest[0] = number;
+    digest[1] = u8::MAX - number;
     BranchKeyFingerprint::new(digest)
 }
 
@@ -47,6 +57,14 @@ fn moving(previous: u16, current: NonZeroU16) -> TargetUnits {
     }
 }
 
+fn visited_key(number: u8, visit: KeyVisit) -> VisitedKey {
+    VisitedKey {
+        position: pos(number),
+        fingerprint: fingerprint(number),
+        visit,
+    }
+}
+
 fn visit(holder: u32, keys: &[u8]) -> HolderVisit {
     HolderVisit {
         holder: Unit::partition(holder),
@@ -56,10 +74,7 @@ fn visit(holder: u32, keys: &[u8]) -> HolderVisit {
         },
         keys: keys
             .iter()
-            .map(|number| VisitedKey {
-                fingerprint: key(*number),
-                visit: KeyVisit::Settled,
-            })
+            .map(|number| visited_key(*number, KeyVisit::Settled))
             .collect(),
     }
 }
@@ -71,7 +86,7 @@ fn holding(holders: &[u32], after: Option<u8>) -> Option<Vec<UnitRun>> {
         runs.push(UnitRun {
             unit: Unit::partition(*holder),
             scope: StateChangeScope::Misplaced {
-                after: after.map(key),
+                after: after.map(pos),
             },
         });
     }
@@ -90,8 +105,8 @@ fn owning(
         runs.push(UnitRun {
             unit,
             scope: StateChangeScope::Placed {
-                after: after.map(key),
-                through: through.map(key),
+                after: after.map(pos),
+                through: through.map(pos),
                 visits,
             },
         });
@@ -111,7 +126,7 @@ fn units_whose_keys_stay_run_once_over_all_their_branches() {
         homes: units(2),
         ..TargetUnits::default()
     };
-    let mut rounds = ChangeRounds::over(&selected, 8);
+    let mut rounds = ChangeRounds::over(&selected, 8, VISITED_BYTES_MAX);
 
     assert_eq!(
         rounds.next_step(),
@@ -128,16 +143,16 @@ fn units_whose_keys_stay_run_once_over_all_their_branches() {
 
 #[test]
 fn a_statement_without_units_has_no_step() {
-    let mut rounds = ChangeRounds::over(&TargetUnits::default(), 8);
+    let mut rounds = ChangeRounds::over(&TargetUnits::default(), 8, VISITED_BYTES_MAX);
     assert_eq!(rounds.next_step(), None);
 }
 
 #[test]
 fn each_range_of_keys_is_done_where_they_are_held_before_the_units_they_belong_in() {
-    let mut rounds = ChangeRounds::over(&moving(2, nonzero!(4_u16)), 8);
+    let mut rounds = ChangeRounds::over(&moving(2, nonzero!(4_u16)), 8, VISITED_BYTES_MAX);
 
     assert_eq!(rounds.next_step(), holding(&[0, 1], None));
-    rounds.visited(Unit::partition(0), visit(0, &[2, 6]), Some(key(6)));
+    rounds.visited(Unit::partition(0), visit(0, &[2, 6]), Some(pos(6)));
     rounds.visited(Unit::partition(1), visit(1, &[3, 7, 11]), None);
 
     // Partition 1 went on to its last key, but partition 0 only told of the keys up to 6.
@@ -177,11 +192,11 @@ fn each_range_of_keys_is_done_where_they_are_held_before_the_units_they_belong_i
 
 #[test]
 fn a_unit_that_only_holds_keys_is_done_once_it_visited_its_last_one() {
-    let mut rounds = ChangeRounds::over(&moving(4, nonzero!(2_u16)), 8);
+    let mut rounds = ChangeRounds::over(&moving(4, nonzero!(2_u16)), 8, VISITED_BYTES_MAX);
 
     assert_eq!(rounds.next_step(), holding(&[0, 1, 2, 3], None));
     rounds.visited(Unit::partition(2), visit(2, &[2]), None);
-    rounds.visited(Unit::partition(3), visit(3, &[3]), Some(key(3)));
+    rounds.visited(Unit::partition(3), visit(3, &[3]), Some(pos(3)));
     assert!(rounds.is_done_in(Unit::partition(2)));
     assert!(!rounds.is_done_in(Unit::partition(3)));
     rounds.finished(Unit::partition(3));
@@ -194,7 +209,45 @@ fn a_unit_that_only_holds_keys_is_done_once_it_visited_its_last_one() {
 
 #[test]
 fn a_range_ends_before_more_visits_than_one_step_carries() {
-    let mut rounds = ChangeRounds::over(&moving(2, nonzero!(4_u16)), 2);
+    let mut rounds = ChangeRounds::over(&moving(2, nonzero!(4_u16)), 2, VISITED_BYTES_MAX);
+
+    assert_eq!(rounds.next_step(), holding(&[0, 1], None));
+    rounds.visited(Unit::partition(0), visit(0, &[2, 6]), None);
+    rounds.visited(Unit::partition(1), visit(1, &[3, 7]), None);
+
+    assert_eq!(
+        rounds.next_step(),
+        owning(
+            None,
+            Some(3),
+            vec![
+                Vec::new(),
+                Vec::new(),
+                vec![visit(0, &[2])],
+                vec![visit(1, &[3])],
+            ]
+        )
+    );
+    all_finish(&mut rounds, 4);
+    assert_eq!(
+        rounds.next_step(),
+        owning(
+            Some(3),
+            None,
+            vec![
+                Vec::new(),
+                Vec::new(),
+                vec![visit(0, &[6])],
+                vec![visit(1, &[7])],
+            ]
+        )
+    );
+}
+
+#[test]
+fn a_range_ends_before_more_visit_bytes_than_one_step_carries() {
+    let one_key_bytes = visited_key(2, KeyVisit::Settled).budget_bytes();
+    let mut rounds = ChangeRounds::over(&moving(2, nonzero!(4_u16)), 8, one_key_bytes * 2);
 
     assert_eq!(rounds.next_step(), holding(&[0, 1], None));
     rounds.visited(Unit::partition(0), visit(0, &[2, 6]), None);
@@ -239,7 +292,8 @@ fn all_visits_of_one_key_go_into_the_same_step() {
         (4, Some(1), None),
         (6, None, None),
     ] {
-        let mut rounds = ChangeRounds::over(&moving(3, nonzero!(1_u16)), most_visits);
+        let mut rounds =
+            ChangeRounds::over(&moving(3, nonzero!(1_u16)), most_visits, VISITED_BYTES_MAX);
         assert_eq!(rounds.next_step(), holding(&[0, 1, 2], None));
         for holder in 0..3 {
             rounds.visited(Unit::partition(holder), visit(holder, &[1, 5]), None);
@@ -264,11 +318,11 @@ fn all_visits_of_one_key_go_into_the_same_step() {
 
 #[test]
 fn a_unit_that_refuses_takes_no_further_part_but_its_visits_stand() {
-    let mut rounds = ChangeRounds::over(&moving(2, nonzero!(4_u16)), 8);
+    let mut rounds = ChangeRounds::over(&moving(2, nonzero!(4_u16)), 8, VISITED_BYTES_MAX);
 
     assert_eq!(rounds.next_step(), holding(&[0, 1], None));
     rounds.visited(Unit::partition(0), visit(0, &[2, 6, 10]), None);
-    rounds.visited(Unit::partition(1), visit(1, &[3]), Some(key(3)));
+    rounds.visited(Unit::partition(1), visit(1, &[3]), Some(pos(3)));
 
     assert_eq!(
         rounds.next_step(),
@@ -295,7 +349,7 @@ fn a_unit_that_refuses_takes_no_further_part_but_its_visits_stand() {
     assert_eq!(
         last[0].scope,
         StateChangeScope::Placed {
-            after: Some(key(3)),
+            after: Some(pos(3)),
             through: None,
             visits: vec![visit(0, &[6, 10])],
         }
@@ -304,11 +358,11 @@ fn a_unit_that_refuses_takes_no_further_part_but_its_visits_stand() {
 
 #[test]
 fn units_that_hold_keys_go_on_when_no_unit_takes_the_keys() {
-    let mut rounds = ChangeRounds::over(&moving(2, nonzero!(1_u16)), 8);
+    let mut rounds = ChangeRounds::over(&moving(2, nonzero!(1_u16)), 8, VISITED_BYTES_MAX);
 
     assert_eq!(rounds.next_step(), holding(&[0, 1], None));
     rounds.finished(Unit::partition(0));
-    rounds.visited(Unit::partition(1), visit(1, &[1]), Some(key(1)));
+    rounds.visited(Unit::partition(1), visit(1, &[1]), Some(pos(1)));
     assert_eq!(
         rounds.next_step(),
         owning(None, Some(1), vec![vec![visit(1, &[1])]])
@@ -327,7 +381,7 @@ fn a_key_whose_unit_only_a_record_tells_is_told_to_every_unit() {
     if let Some(moving) = &mut selected.moving {
         moving.placed_by = None;
     }
-    let mut rounds = ChangeRounds::over(&selected, 8);
+    let mut rounds = ChangeRounds::over(&selected, 8, VISITED_BYTES_MAX);
 
     assert_eq!(rounds.next_step(), holding(&[0, 1], None));
     rounds.visited(Unit::partition(0), visit(0, &[4]), None);
@@ -344,13 +398,14 @@ struct Units<'a> {
     entropy: Entropy<'a>,
     selected: TargetUnits,
     most_visits: usize,
+    most_visit_bytes: usize,
     /// The keys each unit still holds outside their partition.
     held: BTreeMap<Unit, BTreeSet<u8>>,
     refused: BTreeSet<Unit>,
     /// What each unit said of its keys, for every key that was not told to the key's own unit.
     untold: BTreeMap<Unit, BTreeMap<u8, KeyVisit>>,
     /// The statement is done with the keys up to this one.
-    done: Option<BranchKeyFingerprint>,
+    done: Option<BranchKeyPosition>,
     /// Whether the last keys had their turn.
     is_over: bool,
 }
@@ -374,10 +429,13 @@ impl<'a> Units<'a> {
             }
         }
         let most_visits = entropy.positive_count(nonzero!(7_usize));
+        let one_key_bytes = visited_key(0, KeyVisit::Settled).budget_bytes();
+        let most_visit_bytes = one_key_bytes * entropy.positive_count(nonzero!(7_usize));
         Self {
             entropy,
             selected,
             most_visits,
+            most_visit_bytes,
             held,
             refused: BTreeSet::new(),
             untold: BTreeMap::new(),
@@ -394,22 +452,18 @@ impl<'a> Units<'a> {
     }
 
     /// Goes on behind `after` when no unit is left that would change the keys before it.
-    fn pass_over(&mut self, after: Option<BranchKeyFingerprint>) {
+    fn pass_over(&mut self, after: Option<&BranchKeyPosition>) {
         if self.homes().is_empty() {
-            assert!(after >= self.done, "the statement never goes back");
-            self.done = after;
+            assert!(after >= self.done.as_ref(), "the statement never goes back");
+            self.done = after.cloned();
         }
     }
 
     /// Answers for `unit`, which visits its next keys behind `after`.
-    fn visit(
-        &mut self,
-        rounds: &mut ChangeRounds,
-        unit: Unit,
-        after: Option<BranchKeyFingerprint>,
-    ) {
+    fn visit(&mut self, rounds: &mut ChangeRounds, unit: Unit, after: Option<&BranchKeyPosition>) {
         assert_eq!(
-            after, self.done,
+            after,
+            self.done.as_ref(),
             "a unit is asked for the keys that come next"
         );
         assert!(!self.refused.contains(&unit));
@@ -429,8 +483,8 @@ impl<'a> Units<'a> {
         let mut follows = false;
         let page = self.entropy.positive_count(nonzero!(4_usize));
         for number in self.held.get(&unit).into_iter().flatten() {
-            let fingerprint = key(*number);
-            if after.is_some_and(|after| fingerprint <= after) {
+            let position = pos(*number);
+            if after.is_some_and(|after| &position <= after) {
                 continue;
             }
             if keys.len() == page {
@@ -442,10 +496,10 @@ impl<'a> Units<'a> {
             } else {
                 KeyVisit::Left
             };
-            keys.push(VisitedKey { fingerprint, visit });
+            keys.push(visited_key(*number, visit));
             untold.insert(*number, visit);
         }
-        let Some(last) = keys.last().copied() else {
+        let Some(last) = keys.last().cloned() else {
             rounds.finished(unit);
             return;
         };
@@ -453,24 +507,24 @@ impl<'a> Units<'a> {
             keys,
             ..visit_of(unit)
         };
-        rounds.visited(unit, visit, follows.then_some(last.fingerprint));
+        rounds.visited(unit, visit, follows.then_some(last.position));
     }
 
     /// Checks a step in which `runs` change the keys of one range in the units they belong in.
     fn change(&mut self, rounds: &mut ChangeRounds, runs: Vec<UnitRun>) {
-        let mut range = None;
+        let mut range: Option<Option<BranchKeyPosition>> = None;
         let mut asked = BTreeSet::new();
         for run in &runs {
             let StateChangeScope::Placed { after, through, .. } = &run.scope else {
                 panic!("the units of a step do the same kind of work: {runs:?}");
             };
-            assert_eq!(*after, self.done, "a range begins where the last one ended");
-            assert_eq!(*range.get_or_insert(*through), *through);
+            assert_eq!(after, &self.done, "a range begins where the last one ended");
+            assert_eq!(range.get_or_insert_with(|| through.clone()), through);
             assert!(asked.insert(run.unit));
         }
         assert_eq!(asked, self.homes());
         let through = range.flatten();
-        let expected = self.told(through);
+        let expected = self.told(through.as_ref());
         for run in runs {
             let StateChangeScope::Placed { visits, .. } = run.scope else {
                 return;
@@ -484,19 +538,20 @@ impl<'a> Units<'a> {
             }
         }
         self.done = through;
-        self.is_over = through.is_none();
+        self.is_over = self.done.is_none();
     }
 
     /// What each unit has to be told of the keys up to `through`, which leave the untold ones.
-    fn told(&mut self, through: Option<BranchKeyFingerprint>) -> BTreeMap<Unit, Vec<HolderVisit>> {
-        let done = self.done;
-        let is_within = |number: u8| through.is_none_or(|through| key(number) <= through);
+    fn told(&mut self, through: Option<&BranchKeyPosition>) -> BTreeMap<Unit, Vec<HolderVisit>> {
+        let done = self.done.clone();
+        let is_within = |number: u8| through.is_none_or(|through| &pos(number) <= through);
         let placed_by = match &self.selected.moving {
             Some(moving) => moving.placed_by,
             None => None,
         };
         let mut keys = BTreeSet::new();
-        let mut count = 0;
+        let mut count = 0usize;
+        let mut total_bytes = 0usize;
         let mut told = BTreeMap::new();
         for home in &self.selected.homes {
             told.insert(*home, Vec::new());
@@ -505,7 +560,7 @@ impl<'a> Units<'a> {
             let answered = self.untold.remove(holder).unwrap_or_default();
             if !self.refused.contains(holder) {
                 for number in held {
-                    let is_new = done.is_none_or(|done| key(*number) > done);
+                    let is_new = done.as_ref().is_none_or(|done| &pos(*number) > done);
                     assert!(
                         !(is_new && is_within(*number)) || answered.contains_key(number),
                         "key {number} of {holder:?} did not have its turn there first"
@@ -516,10 +571,9 @@ impl<'a> Units<'a> {
             let mut beyond = BTreeMap::new();
             for (number, visit) in answered {
                 if is_within(number) {
-                    within.push(VisitedKey {
-                        fingerprint: key(number),
-                        visit,
-                    });
+                    let item = visited_key(number, visit);
+                    total_bytes += item.budget_bytes();
+                    within.push(item);
                     keys.insert(number);
                     count += 1;
                 } else {
@@ -541,8 +595,8 @@ impl<'a> Units<'a> {
             }
         }
         assert!(
-            count <= self.most_visits || keys.len() == 1,
-            "a step carries {count} visits of {} keys",
+            (count <= self.most_visits && total_bytes <= self.most_visit_bytes) || keys.len() == 1,
+            "a step carries {count} visits ({total_bytes} bytes) of {} keys",
             keys.len()
         );
         told
@@ -566,7 +620,8 @@ fn bolero_every_key_has_its_turn_where_it_is_held_and_then_in_its_own_unit() {
         .with_max_len(192)
         .for_each(|bytes: &[u8]| {
             let mut units = Units::arbitrary(bytes);
-            let mut rounds = ChangeRounds::over(&units.selected, units.most_visits);
+            let mut rounds =
+                ChangeRounds::over(&units.selected, units.most_visits, units.most_visit_bytes);
             // Each unit has at most nine keys, so more steps than this do not come to an end.
             for _ in 0..200 {
                 let Some(runs) = rounds.next_step() else {
@@ -578,16 +633,21 @@ fn bolero_every_key_has_its_turn_where_it_is_held_and_then_in_its_own_unit() {
                 };
                 assert!(!runs.is_empty(), "a step has work for some unit");
                 let after = match &runs[0].scope {
-                    StateChangeScope::Misplaced { after } => *after,
+                    StateChangeScope::Misplaced { after } => after.clone(),
                     StateChangeScope::Placed { .. } => {
                         units.change(&mut rounds, runs);
                         continue;
                     }
                 };
-                units.pass_over(after);
+                units.pass_over(after.as_ref());
                 for run in runs {
-                    assert_eq!(run.scope, StateChangeScope::Misplaced { after });
-                    units.visit(&mut rounds, run.unit, after);
+                    assert_eq!(
+                        run.scope,
+                        StateChangeScope::Misplaced {
+                            after: after.clone()
+                        }
+                    );
+                    units.visit(&mut rounds, run.unit, after.as_ref());
                 }
             }
             panic!("the statement comes to no end");
