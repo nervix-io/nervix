@@ -365,7 +365,7 @@ Feature: Correcting a relay's materialized record while the graph keeps running
       """
     And the last command error contains
       """
-      tables that accept UPDATE: relay record
+      tables that accept UPDATE: inferencer state, relay record
       """
     And the last command carries no state change report
     When client "operator" submits this Plexus command request

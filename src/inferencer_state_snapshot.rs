@@ -1,5 +1,6 @@
 //! Layer: engines and infrastructure.
-//! Owns: the current inferencer snapshot frame, bit-exact tensor projection and its section bound.
+//! Owns: the current inferencer snapshot frame, the revisions it can be stored under, bit-exact
+//! tensor projection and its section bound.
 //! Depends on: rkyv, checked byte arithmetic and the execution cancellation token.
 //! Must not know: Models, ONNX sessions, placements, graph decisions or branch tasks.
 
@@ -35,6 +36,7 @@ pub(crate) struct BranchSnapshot<'a> {
 
 #[derive(Archive, Serialize, Deserialize)]
 pub(crate) struct Snapshot<'a> {
+    /// The revision this state was published at. The frame can be stored under a later one.
     pub(crate) revision: u64,
     pub(crate) branch: Option<BranchSnapshot<'a>>,
 }
@@ -45,6 +47,11 @@ pub(crate) enum SnapshotError {
     Format,
     #[error("inferencer snapshot is invalid; recreate the stored state")]
     Invalid,
+    #[error(
+        "inferencer snapshot was published at revision {published}, later than revision \
+         {stored_under} it is stored under; recreate the stored state"
+    )]
+    Revision { published: u64, stored_under: u64 },
     #[error("inferencer snapshot byte calculation overflowed")]
     Size,
     #[error(
@@ -187,9 +194,16 @@ impl Snapshot<'_> {
         Ok(framed)
     }
 
+    /// Reads the frame stored under revision `stored_under`.
+    ///
+    /// The frame names the revision its state was published at. An owner that takes the state over
+    /// from another owner can store the frame under a later revision, from which it goes on. No
+    /// owner stores a frame under an earlier revision than its own, so such a frame is refused.
+    ///
     /// Called on a bounded CPU worker. Length is checked before alignment and deserialization.
     pub(crate) fn decode(
         raw: Vec<u8>,
+        stored_under: u64,
         limit: u64,
         cancellation: &Cancellation,
     ) -> Result<Snapshot<'static>, Report<SnapshotError>> {
@@ -205,6 +219,13 @@ impl Snapshot<'_> {
         drop(raw);
         let archived = rkyv::access::<ArchivedSnapshot, rkyv::rancor::Error>(&aligned)
             .change_context(SnapshotError::Decode)?;
+        let published = archived.revision.to_native();
+        if published > stored_under {
+            return Err(Report::new(SnapshotError::Revision {
+                published,
+                stored_under,
+            }));
+        }
         // Inspect archived lengths before allocating any owned tensors. A compact frame with
         // many tiny tensors must pay for their native descriptors as well as their float bytes.
         check_bound(
@@ -329,6 +350,24 @@ mod tests {
         }
     }
 
+    /// Checks that a frame published at `published` was refused under `stored_under` for that
+    /// reason.
+    fn assert_published_later(
+        read: Result<Snapshot<'static>, Report<SnapshotError>>,
+        published: u64,
+        stored_under: u64,
+    ) {
+        let refusal = match read {
+            Ok(_) => panic!("a frame of revision {published} was read under {stored_under}"),
+            Err(refusal) => refusal,
+        };
+        assert!(matches!(
+            refusal.current_context(),
+            SnapshotError::Revision { published: own, stored_under: under }
+                if *own == published && *under == stored_under
+        ));
+    }
+
     #[nervix_primitives::test]
     async fn a_near_section_limit_frame_fits_the_existing_bulk_operation_window() {
         let executor = Executor::default();
@@ -365,7 +404,7 @@ mod tests {
                         .encode(section, cancellation)
                         .assured("the near-limit frame seals");
                     drop(current);
-                    let decoded = Snapshot::decode(encoded, section, cancellation)
+                    let decoded = Snapshot::decode(encoded, 71, section, cancellation)
                         .assured("the near-limit frame restores");
                     assert_eq!(decoded.revision, 71);
                     let branch = decoded.branch.expect("the frame carries its branch");
@@ -404,9 +443,28 @@ mod tests {
                         .encode(bound, cancellation)
                         .assured("the complete frame fits the derived bound");
                     assert!(u64::try_from(encoded.len()).expect("bounded encoding") <= bound);
-                    let restored = Snapshot::decode(encoded, bound, cancellation)
-                        .assured("a current frame decodes");
-                    assert_same(&current, &restored);
+                    for stored_under in [current.revision, u64::MAX] {
+                        let restored =
+                            Snapshot::decode(encoded.clone(), stored_under, bound, cancellation)
+                                .assured(
+                                    "a current frame decodes under a revision not before its own",
+                                );
+                        assert_same(&current, &restored);
+                    }
+                    if let Some(before) = current.revision.checked_sub(1) {
+                        for stored_under in [0, before] {
+                            assert_published_later(
+                                Snapshot::decode(
+                                    encoded.clone(),
+                                    stored_under,
+                                    bound,
+                                    cancellation,
+                                ),
+                                current.revision,
+                                stored_under,
+                            );
+                        }
+                    }
                     assert!(current.encode(bound - 1, cancellation).is_err());
                     let empty = Snapshot {
                         revision: u64::MAX,
@@ -417,8 +475,13 @@ mod tests {
                         .assured("the empty eviction frame fits");
                     assert_same(
                         &empty,
-                        &Snapshot::decode(payload, bound, cancellation)
+                        &Snapshot::decode(payload.clone(), u64::MAX, bound, cancellation)
                             .assured("the eviction frame decodes"),
+                    );
+                    assert_published_later(
+                        Snapshot::decode(payload, u64::MAX - 1, bound, cancellation),
+                        u64::MAX,
+                        u64::MAX - 1,
                     );
                 });
             });
@@ -443,13 +506,15 @@ mod tests {
                     let mut arbitrary = SIGNATURE.to_vec();
                     arbitrary.extend_from_slice(&raw);
                     for payload in [damaged, arbitrary, raw] {
-                        if let Ok(decoded) = Snapshot::decode(payload, 4096, cancellation) {
+                        // Stored under the latest revision, no frame is refused for its own one.
+                        if let Ok(decoded) = Snapshot::decode(payload, u64::MAX, 4096, cancellation)
+                        {
                             let encoded = decoded
                                 .encode(8192, cancellation)
                                 .assured("a bounded decoded frame reencodes");
                             assert_same(
                                 &decoded,
-                                &Snapshot::decode(encoded, 8192, cancellation)
+                                &Snapshot::decode(encoded, decoded.revision, 8192, cancellation)
                                     .assured("the reencoded frame decodes"),
                             );
                         }

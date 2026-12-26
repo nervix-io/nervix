@@ -101,6 +101,7 @@ impl ClaimantsNode {
             previous: RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Direct(
                 nonzero!(4u16),
             )),
+            holding: Default::default(),
             unit: CLAIMANT,
         };
         let partition = runtime.install_test_branch_partition_of_epoch(
@@ -376,6 +377,8 @@ async fn nobody_waits_for_the_word_of_an_owner_the_node_no_longer_follows() {
         tenant_order(),
         2,
         Default::default(),
+        node.runtime
+            .parametrizer_branch_changes(&subject.domain, &subject.parametrizer),
     );
     node.runtime.install_partition_service(&next);
     timeout(HANG_GUARD, answered)

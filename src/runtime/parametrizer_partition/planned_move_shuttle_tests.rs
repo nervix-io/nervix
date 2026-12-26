@@ -105,7 +105,7 @@ impl MovingPartition {
     fn owner() -> ParametrizerPartition {
         ParametrizerPartition::new(
             subject(),
-            NonZeroUsize::new(1024).expect("the check states a positive limit"),
+            Some(NonZeroUsize::new(1024).expect("the check states a positive limit")),
             std::time::Duration::from_secs(60),
             Vec::new(),
             tenant_order(),
@@ -116,14 +116,17 @@ impl MovingPartition {
     /// Installs on `runtime` the service of a schedule that gives the partition to `scheduled`.
     fn install(runtime: &Runtime, scheduled: &str, owner: Option<ParametrizerPartition>) {
         let freeze = OwnershipHandoffFreezeState::of_unit(runtime, partition_key(&subject()));
+        let subject = subject();
+        let changes = runtime.parametrizer_branch_changes(&subject.domain, &subject.parametrizer);
         runtime.install_partition_service(&ParametrizerPartitionService::new(
-            subject(),
+            subject,
             owner,
             node(scheduled),
             RelayPartitioning::Whole,
             tenant_order(),
             runtime.next_branch_place_request(),
             freeze,
+            changes,
         ));
     }
 

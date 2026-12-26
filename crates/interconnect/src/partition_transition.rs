@@ -6,10 +6,11 @@
 //!
 //! - **Owns.** The subject of a claim between two units of one entity, the claim exchange (the
 //!   release of one key, followed by a forget that can name several) with its typed outcomes, the
-//!   offer through which a holding unit has a key claimed that no record waits for, the catalog
-//!   shard a claimant reads from each unit of its entity, the request kinds a step of a claim
-//!   travels as and which stream carries each, the holdings a node reports for a parametrizer's
-//!   transition, and the drain question through which the leader waits for a node's units to settle.
+//!   offer through which a holding unit has a key claimed that no record waits for, the demand
+//!   through which a holding unit whose own records wait has a key claimed, the catalog shard a
+//!   claimant reads from each unit of its entity, the request kinds a step of a claim travels as
+//!   and which stream carries each, the holdings a node reports for a parametrizer's transition,
+//!   and the drain question through which the leader waits for a node's units to settle.
 //! - **Depends on.** The vocabulary a unit, a key and an epoch name, the runtime state envelopes,
 //!   the coordination identity a drain question carries, and the typed request contract.
 //! - **Must not know.** How a runtime parks input, stops a branch, stores the state it moves,
@@ -23,7 +24,7 @@
     )
 )]
 
-use std::{collections::BTreeSet, num::NonZeroUsize};
+use std::collections::BTreeSet;
 
 use meticulous::OptionExt as _;
 use nervix_models::{
@@ -35,8 +36,7 @@ use rkyv::{Archive, Deserialize, Serialize};
 
 use crate::{
     BranchPartitionSubject, InterconnectRequest, PoolClass, RemoteOperationFailure,
-    RemoteOperationSubject, RequestAnswer, RequestStream, RequestSubquota, UnansweredRequests,
-    connection::stream_slots::COMMANDS_STATE_CLAIM_STREAMS,
+    RemoteOperationSubject, RequestAnswer, RequestSubquota,
     runtime_state::{StatePlacementEnvelope, StateSnapshotEnvelope},
 };
 
@@ -223,41 +223,28 @@ pub struct BranchClaimRequest(pub PartitionTransitionRequest);
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct StateClaimRequest(pub PartitionTransitionRequest);
 
-/// Asks one unit of a processor to release a key to another unit, or to forget the outdated copy of
-/// a key that the other unit claims next.
+/// Asks one unit of a processor to release a key to another unit, or to forget a copy that something
+/// waits to be gone: the other unit's claim, which takes the key's latest state next, or input of
+/// the key that the asked unit itself keeps waiting.
 ///
 /// The unit answers a release once the key's branch has passed on everything it holds. That waits
 /// for room in the next relay, and whatever the unit is asked behind that release waits with it.
 /// What makes the room is the next processor, which may first need the answer to a claim of its own.
 /// So all of these requests from one node to another share a stream, and however many of them wait,
 /// the next one reaches its unit. A unit takes no further input while it holds a batch whose key it
-/// has yet to claim, so the units that take keys over bound how many wait.
+/// has yet to claim, or has yet to leave to another unit by a [`PartitionKeyDemandRequest`], so the
+/// units whose input waits bound how many wait.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct ProcessorClaimRequest(pub PartitionTransitionRequest);
 
 /// Asks one unit of a processor to forget keys that the asking unit took over and stored.
 ///
 /// The answer can wait behind a release, as the answer to a claim can, but nothing waits for it
-/// except the end of the transition. A node can owe one for every key it took over, so it leaves
-/// only some of them unanswered at another node. They share a stream apart from the claims, which
-/// therefore never wait behind them.
+/// except the end of the transition. Forgets travel on their own `StateForget` lane apart from
+/// `StateClaim`, so claims never wait behind them and HTTP/2 flow control provides natural
+/// backpressure. A forget that input waits for is a [`ProcessorClaimRequest`].
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct ProcessorForgetRequest(pub PartitionTransitionRequest);
-
-/// One save of a holder confirms every forget that waits when it starts, so forgets wait together.
-/// As many do as claims on state have streams.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the interconnect chapter lets one node leave as many forgets unanswered at \
-                  another as it reserves streams for the claims on state"
-    )
-)]
-const UNANSWERED_FORGETS: NonZeroUsize = match NonZeroUsize::new(COMMANDS_STATE_CLAIM_STREAMS) {
-    Some(forgets) => forgets,
-    None => panic!("a commands connection reserves streams for the claims on state"),
-};
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub enum PartitionTransitionAnswer {
@@ -363,7 +350,6 @@ impl InterconnectRequest for ProcessorClaimRequest {
     const NAME: &'static str = "processor_claim";
     const CLASS: PoolClass = PartitionTransitionRequest::CLASS;
     const SUBQUOTA: RequestSubquota = RequestSubquota::StateClaim;
-    const STREAM: RequestStream = RequestStream::Joint(UnansweredRequests::AsManyAsAsked);
 }
 
 impl InterconnectRequest for ProcessorForgetRequest {
@@ -371,9 +357,7 @@ impl InterconnectRequest for ProcessorForgetRequest {
 
     const NAME: &'static str = "processor_forget";
     const CLASS: PoolClass = PartitionTransitionRequest::CLASS;
-    const SUBQUOTA: RequestSubquota = RequestSubquota::StateClaim;
-    const STREAM: RequestStream =
-        RequestStream::Joint(UnansweredRequests::AtMost(UNANSWERED_FORGETS));
+    const SUBQUOTA: RequestSubquota = RequestSubquota::StateForget;
 }
 
 impl InterconnectRequest for PartitionHoldingsRequest {
@@ -432,6 +416,38 @@ impl InterconnectRequest for PartitionKeyOfferRequest {
     const ANSWER: RequestAnswer = RequestAnswer::Held;
 }
 
+/// Has the claimant take over a key now, because records of the key wait in its holder.
+///
+/// While external partitions change, records of one key can arrive in two partitions. The partition
+/// that took the key's branch over goes on with it, and an older record begins the key anew in the
+/// partition it left. The unit there still has the state of the branch that moved, which belongs to
+/// the claimant, so the older record waits until the claimant took that state over. No record has to
+/// reach the claimant for it to claim the key, so its holder says that it is waited for.
+///
+/// The claimant's node answers at once, without waiting until its unit takes the demand, and the
+/// holder learns from its own state that the claim ended. A demand for a key that the claimant is
+/// claiming already, or has, changes nothing there but that an outdated copy is forgotten, so it can
+/// be sent again.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
+pub struct PartitionKeyDemandRequest {
+    pub subject: PartitionClaimSubject,
+    pub key: nervix_models::RemoteBranchKey,
+}
+
+/// The answer to a [`PartitionKeyDemandRequest`]: the claimant's node hands its unit the demand, or
+/// why the unit takes none now.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
+pub struct PartitionKeyDemandResponse {
+    pub result: Result<(), RemoteOperationFailure>,
+}
+
+impl InterconnectRequest for PartitionKeyDemandRequest {
+    type Response = PartitionKeyDemandResponse;
+
+    // A command, because a claim is one: a key that can be claimed must fit into the demand for it.
+    const NAME: &'static str = "partition_key_demand";
+}
+
 /// What one unit of a branch-keyed entity publishes about its part of a partition transition on
 /// the answering node.
 #[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -479,8 +495,8 @@ pub struct ChangedUnitHoldings {
     pub holdings: UnitHoldingsRevision,
 }
 
-/// The units of a [`PartitionHoldingsAwaitedRequest`] whose holdings changed. Empty when the
-/// answering node stops before any changed, so the asking node asks its next run instead.
+/// The units of a [`PartitionHoldingsAwaitedRequest`] whose holdings changed. A node that stops
+/// answers too, as long as it runs.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PartitionHoldingsAwaitedResponse {
     pub changed: Vec<ChangedUnitHoldings>,
@@ -730,6 +746,17 @@ mod properties {
             }
         }
 
+        fn demand(&self) -> PartitionKeyDemandRequest {
+            PartitionKeyDemandRequest {
+                subject: self.subject(),
+                key: self.key(),
+            }
+        }
+
+        fn demand_answers(&self) -> [PartitionKeyDemandResponse; 2] {
+            [Ok(()), Err(self.refusal())].map(|result| PartitionKeyDemandResponse { result })
+        }
+
         fn offer_ends(&self) -> [PartitionKeyOfferResponse; 3] {
             [
                 Ok(PartitionKeyOfferEnd::Keep),
@@ -801,8 +828,8 @@ mod properties {
     /// production wire codec of its class: every lookup, release at either time, forget and catalog
     /// cursor under every kind of claim, every location, claim outcome with the start that released
     /// a key, confirmed forget and catalog page, including a refusal, the offer of a key with each of
-    /// its ends, the holdings question with its answer, and the held question about holding units'
-    /// holdings with its answer.
+    /// its ends, the demand for a key with its answers, the holdings question with its answer, and
+    /// the held question about holding units' holdings with its answer.
     #[test]
     fn bolero_partition_transition_messages_round_trip() {
         let runtime = nervix_primitives::runtime::Builder::new_current_thread()
@@ -842,6 +869,12 @@ mod properties {
                         nervix_primitives::task::consume_budget().await;
                         assert_round_trip(&executor, offers, end).await;
                     }
+                    let demands = PartitionKeyDemandRequest::CLASS;
+                    assert_round_trip(&executor, demands, case.demand()).await;
+                    for answer in case.demand_answers() {
+                        nervix_primitives::task::consume_budget().await;
+                        assert_round_trip(&executor, demands, answer).await;
+                    }
                     let holdings = PartitionHoldingsRequest::CLASS;
                     assert_round_trip(&executor, holdings, case.holdings_request()).await;
                     assert_round_trip(&executor, holdings, case.holdings()).await;
@@ -865,5 +898,16 @@ mod properties {
         assert_eq!(PartitionKeyOfferRequest::CLASS, PoolClass::Management);
         assert_eq!(PartitionKeyOfferRequest::SUBQUOTA, RequestSubquota::Shared);
         assert_eq!(PartitionKeyOfferRequest::ANSWER, RequestAnswer::Held);
+    }
+
+    /// The keys whose records wait can be demanded all at once, and each has its claim made. No
+    /// demand keeps its slot until that claim ends, or takes one that only claims have, and none
+    /// refuses a key as too long that a claim would carry.
+    #[test]
+    fn a_demand_carries_every_key_a_claim_does_and_waits_in_no_slot() {
+        assert_eq!(PartitionKeyDemandRequest::CLASS, StateClaimRequest::CLASS);
+        assert_eq!(PartitionKeyDemandRequest::SUBQUOTA, RequestSubquota::Shared);
+        assert_ne!(StateClaimRequest::SUBQUOTA, RequestSubquota::Shared);
+        assert_eq!(PartitionKeyDemandRequest::ANSWER, RequestAnswer::Immediate);
     }
 }

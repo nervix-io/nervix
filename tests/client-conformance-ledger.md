@@ -374,7 +374,10 @@ deletes the rest and reads every partition applied with the one row the failed b
 relay before the deduplicator keeps the four readings as its records, so the test then sets each
 reading to a hundred divided by itself: it reads `UPDATE`, the relay and its table, the one failed
 branch with `ASSIGNMENT_FAILED` and the three rows changed, and a `SHOW` finds the zero reading as it
-was and the other three corrected. `SHOW NODES` has no report. The tests are
+was and the other three corrected. Each host suite then opens a dedicated domain with a stateful
+inferencer, runs `UPDATE INFERENCER ... STATE state SET ...` and `DELETE INFERENCER ... STATE state
+WHERE ...`, and checks the typed `INFERENCER` / `state` / `UPDATE` and `DELETE` reports and `SHOW`
+row counts. `SHOW NODES` has no report. The tests are
 `test_a_state_change_report_says_what_each_partition_changed` (pytest and minitest),
 `aStateChangeReportSaysWhatEachPartitionChanged` (JUnit) and
 `test_state_change_report_says_what_each_partition_changed` (C and C++); the host guides include their

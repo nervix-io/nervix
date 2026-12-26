@@ -327,7 +327,7 @@ enum ShutdownDrainCordon {
 }
 
 /// Whether the release of a stopping node's drain cordon can commit without voters that are
-/// stopping too.
+/// stopping too, and so can the move of a unit to a node that stays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShutdownReleaseQuorum {
     /// The stopping node and the voters that are live and not terminating form a quorum, so the
@@ -1730,7 +1730,7 @@ impl SessionServiceImpl {
     }
 
     /// Whether this stopping node and the voters that are live and not terminating can commit the
-    /// release of its drain cordon.
+    /// release of its drain cordon, or who takes a unit over.
     async fn shutdown_release_quorum(
         &self,
         local_node_id: &ClusterNodeName,

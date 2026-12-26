@@ -78,8 +78,12 @@ async fn accepting_receiver(
     may_read: oneshot::Receiver<()>,
 ) -> Result<Vec<u8>, h2::Error> {
     let mut builder = server::Builder::new();
-    super::super::configure_server_builder(&mut builder, &options)
-        .expect("the default transport options configure an accepting connection");
+    super::super::configure_server_builder(
+        &mut builder,
+        &options,
+        super::super::stream_slots::RELAY_STREAMS_PER_CONNECTION,
+    )
+    .expect("the default transport options configure an accepting connection");
     let mut connection = builder.handshake::<_, Bytes>(io).await?;
     let (request, _respond) = connection
         .accept()

@@ -54,7 +54,6 @@ struct BulkDecodeRequest {
 impl InterconnectStreamRequest for BulkDecodeRequest {
     const NAME: &'static str = "test_bulk_decode";
     const CLASS: PoolClass = PoolClass::Bulk;
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Snapshot;
 }
 
 /// A stream request whose class has no room to decode it now waits for room instead of being
