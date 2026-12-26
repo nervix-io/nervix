@@ -6279,6 +6279,11 @@ test-chaos-interrupted-copy:
 test-chaos-stale-claim:
     exec bash scripts/chaos/tests/stale-claim-self-test.sh
 
+# Run the interrupted-takeover four-node option checks, its record generator, node roles, budget
+# installation check, placement/recovery parser, cut exercise rules and strict verdict without Docker.
+test-chaos-interrupted-takeover:
+    exec bash scripts/chaos/tests/interrupted-takeover-self-test.sh
+
 # Run the traded-keys option checks, its record generator, its expected pairs, the end of a change it
 # reads and its strict verdict without the other external harness checks.
 test-chaos-traded-keys:

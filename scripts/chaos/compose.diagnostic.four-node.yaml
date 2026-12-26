@@ -1,0 +1,12 @@
+# Added beside compose.diagnostic.yaml for four-node diagnostic runs so node-4 records its Deloxide
+# deadlock evidence in the run's own evidence directory.
+services:
+  nervix-4:
+    environment:
+      NERVIX_DEADLOCK_EVIDENCE_DIRECTORY: /var/lib/nervix-deadlock
+    volumes:
+      - type: bind
+        source: ${CHAOS_DEADLOCK_DIR:?CHAOS_DEADLOCK_DIR is required}/node-4
+        target: /var/lib/nervix-deadlock
+        bind:
+          create_host_path: false

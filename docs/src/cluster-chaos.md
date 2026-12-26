@@ -278,6 +278,7 @@ reference to one repository digest before shards start. A run builds and install
 | `fixtures/moved-rows.plexus`, `fixtures/generate-moved-rows.jq` | The [moved-rows](#moved-rows) domain's graph and its orders: a materialized relay that remembers the first order of every customer, a junction that names each second order after it, and a first and a second order for each customer, every customer a branch of its own |
 | `fixtures/interrupted-copy.plexus`, `fixtures/generate-interrupted-copy.jq` | The [interrupted-copy](#interrupted-copy) domain's graph and its payments: an acknowledged source, a deduplicator that remembers each payment by a key of 8 KiB, and an emitter, none of them with branches |
 | `fixtures/stale-claim.plexus`, `fixtures/generate-stale-claim.jq` | The [stale-claim](#stale-claim) domain's graph and its payments: an acknowledged source, a partitioned deduplicator that remembers each payment of branch `beta` by a key of 8 KiB, and an emitter |
+| `fixtures/interrupted-takeover.plexus`, `fixtures/generate-interrupted-copy.jq` | The [interrupted-takeover](#interrupted-takeover) domain's graph and its payments: an acknowledged source, a deduplicator that remembers each payment by a key of 8 KiB, and an emitter, none of them with branches |
 | `fixtures/paused-subscriber.plexus`, `fixtures/generate-paused-subscriber.jq` | The [paused-subscriber](#paused-subscriber) domain's graph, a Kafka reader, the relay a client follows and an emitter of the same records, and its numbered records |
 | `fixtures/traded-keys.plexus`, `fixtures/generate-traded-keys.jq` | The graph and the burst readings of [traded-keys](#traded-keys) and [new-keys](#new-keys): a window over two readings of each customer under a parametrizer of four partitions, an emitter that delivers each reading to the topic partition numbered like the parametrizer partition its key lies in, and 192 customers for each source whose keys take every way between four and six partitions and lie evenly in twelve, a quarter of them early and the others late |
 | `fixtures/reset-moving-keys.plexus` | The graph of [reset-moving-keys](#reset-moving-keys): a WASM processor that counts the readings of each customer under a parametrizer of four partitions, fed by an acknowledged and an unacknowledged Kafka source, and a relay beside it for greetings of the same customers |
@@ -362,11 +363,11 @@ A run needs a Linux Docker host with the following.
   mounts it into Pumba's container, after checking Pumba's version and its access with a dry run.
 - **Network fault support.** The partition, degraded-link, former-owner, backup-fault,
   restore-fault, graceful-stop, relocated-chain, stopped-confirmations, stopped-retry,
-  observed-handoff, moved-partition, moved-rows, interrupted-copy, stale-claim, hostname-handover,
-  kept-records and crowded-sender scenarios, the `owner-partition` and `voter-partition` faults and
-  mixed instability need a kernel that offers the `prio`, `sfq` and `netem` queueing disciplines and
-  `iptables` inside container network namespaces. Each run proves this on the worker before it
-  starts; see [Network
+  observed-handoff, moved-partition, moved-rows, interrupted-copy, stale-claim,
+  interrupted-takeover, hostname-handover, kept-records and crowded-sender scenarios, the
+  `owner-partition` and `voter-partition` faults and mixed instability need a kernel that offers the
+  `prio`, `sfq` and `netem` queueing disciplines and `iptables` inside container network namespaces.
+  Each run proves this on the worker before it starts; see [Network
   Preflight](#network-preflight).
   - GitHub-hosted `ubuntu-24.04` workers qualify once the job has loaded `sch_prio`, `sch_sfq` and
     `sch_netem`. The repository's CI shards run on them, and their job loads those modules before it
@@ -481,10 +482,11 @@ inspection where a verdict depends on them:
 
 | Setting | Default deployment | Changed for |
 | --- | --- | --- |
-| Raft heartbeat, and the election window derived from it | 250 ms, so 1.5 to 3 seconds | 1.5 seconds, so 9 to 18 seconds, for `pause-resume`, `replaced-owner`, `returned-replica`, `interrupted-copy`, `resumed-owner`, `stale-claim`, `--fault owner-pause` and other `--fault voter-pause` deployments outside `domain-time`; 1 second for the one refused process of `prerequisite-refusal` |
-| Node unavailability timeout | 10 seconds | 15 seconds for `pause-resume`, `replaced-owner`, `returned-replica`, `interrupted-copy`, `resumed-owner`, `stale-claim`, `--fault owner-pause` and `--fault voter-pause`; 30 seconds for `paused-subscriber`; 2 minutes for `moved-branch --fault holder-crash` |
+| Raft heartbeat, and the election window derived from it | 250 ms, so 1.5 to 3 seconds | 1.5 seconds, so 9 to 18 seconds, for `pause-resume`, `replaced-owner`, `returned-replica`, `interrupted-copy`, `stale-claim`, `interrupted-takeover`, `resumed-owner`, `--fault owner-pause` and other `--fault voter-pause` deployments outside `domain-time`; 1 second for the one refused process of `prerequisite-refusal` |
+| Node unavailability timeout | 10 seconds | 15 seconds for `pause-resume`, `replaced-owner`, `returned-replica`, `interrupted-copy`, `stale-claim`, `interrupted-takeover`, `resumed-owner`, `--fault owner-pause` and `--fault voter-pause`; 30 seconds for `paused-subscriber`; 2 minutes for `moved-branch --fault holder-crash` |
 | Raft snapshot entry threshold, covered log entries retained | 10,000; 1,000 | 64; 16 for `stale-follower` |
-| State snapshot interval, replica count | 30 seconds; 0 | 1 second, and on three nodes one replica, for `stateful`, `database-failure` and `lifetimes`; 1 second and one replica for `wasm-replica-loss`, `wasm-reset-owner-loss`, `interrupted-copy` and `stale-claim`; 1 second for `returning-branch` and `moved-branch`; 1 second and one replica for `replaced-state`; 1 hour and one replica for `replaced-owner` and `returned-replica`; one replica for `restore-fault` and `restore-volume` |
+| State snapshot interval, replica count | 30 seconds; 0 | 1 second, and on three nodes one replica, for `stateful`, `database-failure` and `lifetimes`; 1 second and one replica for `wasm-replica-loss`, `wasm-reset-owner-loss`, `interrupted-copy`, `stale-claim` and `interrupted-takeover`; 1 second for `returning-branch` and `moved-branch`; 1 second and one replica for `replaced-state`; 1 hour and one replica for `replaced-owner` and `returned-replica`; one replica for `restore-fault` and `restore-volume` |
+| Forced recovery budget (`OWNERSHIP_FORCED_RECOVERY_BUDGET`) | 5 seconds | 90 seconds for `interrupted-takeover` |
 | Branch expiration scan | The option's default, 30 seconds | 1 hour for `replaced-owner` and `returned-replica` |
 | Command retry validity | 15 minutes | 3 minutes for `restore-fault --fault reclamation-owner-crash` |
 | Interconnect relay receive bound | The executor's encoded relay limit | 8,192 bytes, node by node, for `capability-roll` |
@@ -5408,6 +5410,63 @@ parametrizer descriptions at each step, the loss evidence in `loss/`, the accept
 ledgers, negative-outcome snapshots and `verdict.json`. `just test-chaos-stale-claim` checks the
 option rules, the record generator, the nodes' parts, partition placement parsing and the verdict
 without Docker.
+
+### Interrupted Takeover
+
+```bash
+just chaos run interrupted-takeover --image nervix:al2023
+just chaos run interrupted-takeover --image <image of the base revision> \
+  --expect-failure payments-forgotten,takeover-reset
+```
+
+This is the four-node chaos reproduction of [State Replication: Ask a server again for its copy when
+the connection breaks while a lost server's work is taken over](https://app.clickup.com/t/1k5v1m79bpk).
+When an owner is lost and a taking-over server without a local copy fetches the newest copy from a
+surviving replica, cutting the connection mid-transfer used to abandon that copy and reset the state
+to empty (`state_recovery=reset`, `deduplicator:missing_checkpoint`), letting every repeated payment
+pass a second time even though the surviving replica still held the full copy.
+
+**The topology and graph.** Four nodes run through `compose.four-node.yaml` (and
+`compose.diagnostic.four-node.yaml` for diagnostic images) so three survivors keep a three-of-four
+Raft quorum and intact cluster membership across both the owner's loss and the link cut:
+
+- `relaying` is the leader; it runs the Kafka source, source relay and emitter and reaches every
+  surviving node throughout.
+- `owner` runs `takeover_dedup` (from `fixtures/interrupted-takeover.plexus` in domain
+  `chaos_takeover`) and its colocated relay `takeover_unique`, remembering each of 4,000 payments by
+  an 8,192-byte key (~32 MiB total).
+- `replica` receives the full ~32 MiB copy cleanly before any fault, then is cordoned so failover
+  cannot promote it while it keeps its surviving copy.
+- `destination` stays cordoned until `replica` holds the full copy, holds no local copy, and is the
+  only uncordoned survivor when `owner` dies, so forced recovery must transfer the copy from
+  `replica` to `destination`.
+
+**The cut.** After installing `OWNERSHIP_FORCED_RECOVERY_BUDGET = 90s` across all four nodes and
+replicating the full ~32 MiB copy to `replica`:
+
+1. `replica` is cordoned, `destination` is uncordoned, and `replica`'s egress toward `destination`
+   is delayed by 700 ms so the takeover copy takes roughly half a minute.
+2. SIGKILL kills `owner`. Once `destination` has received at least 262,144 bytes of the forced
+   recovery copy, `destination`'s egress toward `replica` drops 100% of packets for 15 seconds
+   (exceeding the 11.25-second silence timeout under the 15-second unavailability timeout) until the
+   bulk connection closes.
+3. Both faults heal, `destination` completes the takeover, and all 4,000 payments are sent again
+   alongside 200 new payments. Then `owner` restarts and the four-node cluster settles.
+
+**The verdict.** The cut must have ended a bulk connection while part of the takeover copy was in
+flight and before the full state arrived; otherwise the run fails as an observation failure. The
+verdict (`verify-interrupted-takeover.jq`) is strict:
+
+| Symptom | When |
+| --- | --- |
+| `takeover-reset` | `SHOW CLUSTER STATUS` reported `state_recovery=reset` for `takeover_dedup` after `destination` took over |
+| `payments-forgotten` | A repeated payment passed a second time; the verdict counts them and names up to twenty |
+| `missing-records`, `duplicate-records`, `changed-records`, `unexpected-records` | The first payment of each number (including the 200 new ones) did not pass exactly once with its content, or an unaccepted payment passed |
+| `negative-acknowledgements`, `emitter-failures` | A [negative-outcome counter](#negative-acknowledgements) of `takeover_reader` or `takeover_writer` rose |
+
+`just test-chaos-interrupted-takeover` checks the four-node option rules, record generator, role
+selection, budget installation parser, status parser, cut exercise rules and strict verdict without
+Docker.
 
 ### Traded Keys
 

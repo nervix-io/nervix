@@ -1,0 +1,66 @@
+BEGIN;
+
+CREATE SCHEMA takeover_payment (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  content STRING
+);
+CREATE SCHEMA takeover_seen (
+  payment STRING
+);
+
+CREATE WIRE JSON SCHEMA takeover_payment_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING
+);
+CREATE WIRE JSON CODEC takeover_payment_json
+  FROM WIRE SCHEMA takeover_payment_wire
+  TO SCHEMA takeover_payment;
+
+CREATE RELAY takeover_payments SCHEMA takeover_payment UNPARAMETRIZED CAPACITY 16;
+CREATE RELAY takeover_unique SCHEMA takeover_payment UNPARAMETRIZED CAPACITY 16;
+
+CREATE KAFKA CLIENT takeover_source
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  };
+CREATE KAFKA CLIENT takeover_destination
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+CREATE KAFKA TOPIC INGESTOR takeover_reader
+  FROM takeover_source TOPIC 'chaos_takeover_input' OFFSET BY CONSUMER GROUP 'chaos_takeover' START AT EARLIEST MODE ACK PARALLEL MAX 1024 BATCH TIMEOUT 100ms ACK TIMEOUT 1h RETRY POLICY BACKOFF 200ms MAX 1s ON QUIESCE SUSPEND
+  DECODE USING takeover_payment_json
+  TO takeover_payments
+    INHERIT ALL
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE;
+
+CREATE DEDUPLICATOR takeover_dedup
+  FROM takeover_payments
+  ATTACHED
+  DEDUPLICATE ON SCHEMA takeover_seen
+  SET payment = rpad(input.content, 8192, '.')
+  MAX TIME 1h
+  UNPARAMETRIZED
+  TO takeover_unique
+    INHERIT ALL
+    FLUSH IMMEDIATE;
+
+CREATE PLACEMENT takeover_pair FROM takeover_dedup TO takeover_unique REQUIRE COLOCATION;
+
+CREATE KAFKA TOPIC EMITTER takeover_writer
+  FROM takeover_unique
+  ATTACHED
+  TO takeover_destination TOPIC 'chaos_takeover_output'
+    MODE ACK PARALLEL MAX 16 ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING takeover_payment_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;
