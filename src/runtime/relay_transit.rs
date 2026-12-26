@@ -4,7 +4,8 @@
 //!
 //! - **Owns.** The admitted and handed-on totals of one relay on this node, the totals of the
 //!   deliveries this node makes to the relay's owner elsewhere, the guards that move a batch
-//!   through them, and the admission sequence a drain compares across its reads.
+//!   through them, the parts of batches that got through ahead of their rest, and the admission
+//!   sequence a drain compares across its reads.
 //! - **Depends on.** The primitive boundary's atomics and shared ownership.
 //! - **Must not know.** Relay channels, consumers, branches, routing, or why a drain reads.
 
@@ -48,6 +49,10 @@ pub(super) struct RelayTransit {
     /// ended. Nothing the relay holds here is in them, and no drain reads them.
     sends_begun: AtomicU64,
     sends_ended: AtomicU64,
+    /// The parts that got through ahead of the rest of their batch: handed on by the relay's owner
+    /// here, or taken by its owner on another node. The batch itself counts above until its last
+    /// row is through, so no drain reads this.
+    parts_through: AtomicU64,
     /// A partition also contributes to its relay's whole-node admission sequence. The parent
     /// outlives every partition counter and never points back to one of them.
     parent: Option<Arc<RelayTransit>>,
@@ -60,6 +65,7 @@ pub(super) struct RelayStanding {
     handed_on: u64,
     sends_begun: u64,
     sends_ended: u64,
+    parts_through: u64,
 }
 
 impl RelayStanding {
@@ -68,10 +74,12 @@ impl RelayStanding {
         self.admitted > self.handed_on || self.sends_begun > self.sends_ended
     }
 
-    /// Whether a batch got through the relay, or to its owner on another node, since `before` was
-    /// read.
+    /// Whether a batch, or a part of one, got through the relay, or to its owner on another node,
+    /// since `before` was read.
     pub(super) fn let_a_batch_through_since(self, before: Self) -> bool {
-        self.handed_on != before.handed_on || self.sends_ended != before.sends_ended
+        self.handed_on != before.handed_on
+            || self.sends_ended != before.sends_ended
+            || self.parts_through != before.parts_through
     }
 }
 
@@ -96,6 +104,15 @@ impl RelayTransit {
         self.handed_on.hand_on(Ordering::Release);
         if let Some(parent) = &self.parent {
             parent.hand_on();
+        }
+    }
+
+    /// Counts a part of a batch the relay's owner here handed on ahead of the rest of that batch,
+    /// which the relay still holds.
+    pub(super) fn hand_on_part(&self) {
+        self.parts_through.fetch_add(1, Ordering::Release);
+        if let Some(parent) = &self.parent {
+            parent.hand_on_part();
         }
     }
 
@@ -130,6 +147,7 @@ impl RelayTransit {
     /// How far the relay is on this node now. What left it is read first, so what waits is never
     /// missed.
     pub(super) fn standing(&self) -> RelayStanding {
+        let parts_through = self.parts_through.load(Ordering::Acquire);
         let sends_ended = self.sends_ended.load(Ordering::Acquire);
         let sends_begun = self.sends_begun.load(Ordering::Acquire);
         let (admitted, handed_on) = self.drain_progress();
@@ -138,6 +156,7 @@ impl RelayTransit {
             handed_on,
             sends_begun,
             sends_ended,
+            parts_through,
         }
     }
 
@@ -249,6 +268,11 @@ impl<'a> RelayOwnerSend<'a> {
     pub(super) fn begin(transit: &'a RelayTransit) -> Self {
         transit.sends_begun.fetch_add(1, Ordering::Release);
         Self { transit }
+    }
+
+    /// Counts a part of the batch the relay's owner took while the rest is still on its way there.
+    pub(super) fn part_ended(&self) {
+        self.transit.parts_through.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -404,6 +428,41 @@ mod tests {
         assert!(one.let_a_batch_through_since(both));
 
         drop(second);
+        assert!(!transit.standing().has_batches_waiting());
+    }
+
+    /// A drain goes on waiting for all of the batch, and a partition's part shows in its relay too.
+    #[test]
+    fn a_part_the_owner_here_handed_on_shows_while_the_rest_of_its_batch_waits() {
+        let relay = Arc::new(RelayTransit::default());
+        let partition = Arc::new(RelayTransit::within(relay.clone()));
+        RelayOwnerAdmission::new(partition.clone()).accept();
+        let transits = [&relay, &partition];
+        let before = transits.map(|transit| transit.standing());
+
+        partition.hand_on_part();
+        for (transit, before) in transits.into_iter().zip(before) {
+            let now = transit.standing();
+            assert!(now.let_a_batch_through_since(before));
+            assert!(now.has_batches_waiting());
+            assert_eq!(transit.held(), 1);
+            assert!(!transit.standing().let_a_batch_through_since(now));
+        }
+    }
+
+    #[test]
+    fn a_part_the_owner_elsewhere_took_shows_while_the_rest_is_on_its_way() {
+        let transit = Arc::new(RelayTransit::default());
+        let send = RelayOwnerSend::begin(&transit);
+        let before = transit.standing();
+
+        send.part_ended();
+        let now = transit.standing();
+        assert!(now.let_a_batch_through_since(before));
+        assert!(now.has_batches_waiting());
+
+        drop(send);
+        assert!(transit.standing().let_a_batch_through_since(now));
         assert!(!transit.standing().has_batches_waiting());
     }
 }

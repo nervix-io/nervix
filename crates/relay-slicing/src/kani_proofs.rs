@@ -6,15 +6,16 @@
 //!   size in bytes: which part is cut and what is left of it, which rows follow an admitted part,
 //!   and which bounds a refusal leaves. A new batch with rows is a position with rows left, and
 //!   every step from such a position leaves another one or the end of the batch, so the claims hold
-//!   after any number of steps: the admitted parts cover every row once and in order.
-//! - **Depends on.** The production cursor and the bounds a receiver names.
+//!   after any number of steps: the admitted parts cover every row once and in order. And the claim
+//!   of the record sizes for every room: how many rows a node can follow in it.
+//! - **Depends on.** The production cursor and record sizes, and the bounds a receiver names.
 //! - **Must not know.** What a row holds, how a part is encoded or how it travels.
 
 use std::num::NonZeroU64;
 
 use nervix_models::PeerReceiveBounds;
 
-use super::{RelayPartFit, RelaySliceCursor};
+use super::{RecordSizes, RelayPartFit, RelaySliceCursor};
 
 /// Any position in any batch that has rows left: the rows admitted so far, the length of the part
 /// that follows them, and the bounds the receiver named, if it named any.
@@ -267,4 +268,49 @@ fn a_refusal_only_tightens_the_bounds_of_a_batch() {
         case.bounds == Some(named),
         "a refusal repeats the bounds of the one before it"
     );
+}
+
+/// The records of the rows a room is said to hold fit in it, down to the last byte, and those of
+/// one row more do not. So a delivery of so many rows always finds the room its records need, and
+/// no batch is cut into more parts than it has to be.
+#[kani::proof]
+fn a_room_holds_the_records_of_exactly_the_rows_that_fit() {
+    let sizes = RecordSizes {
+        row: kani::any(),
+        beside_rows: kani::any(),
+    };
+    let room: u64 = kani::any();
+    let rows = sizes.rows_within(room);
+
+    let row = u128::from(sizes.row.get());
+    let records = u128::from(rows) * row;
+    let beside_rows = u128::from(sizes.beside_rows);
+    let room = u128::from(room);
+    if beside_rows <= room {
+        let left = room - beside_rows;
+        assert!(records <= left, "the records of the rows fit");
+        assert!(
+            left - records < row,
+            "the record of one row more does not fit"
+        );
+    } else {
+        assert!(
+            rows == 0,
+            "a room without space for what a delivery keeps beside its rows holds no row"
+        );
+    }
+
+    kani::cover!(
+        rows > 1 && beside_rows + records == room,
+        "the records take every byte of the room"
+    );
+    kani::cover!(
+        rows > 1 && beside_rows + records + row == room + 1,
+        "one byte is missing for one row more"
+    );
+    kani::cover!(
+        rows == 0 && beside_rows == room,
+        "what a delivery keeps beside its rows takes the whole room"
+    );
+    kani::cover!(rows == u64::MAX, "the largest room and the smallest record");
 }

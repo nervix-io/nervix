@@ -2685,6 +2685,7 @@ async fn a_three_destination_fanout_shares_one_encoded_body() {
                 unit: Unit::SINGLE,
                 consumer,
                 batch: &batch,
+                rows: 0..batch.acks.len(),
                 batch_ipc: body.clone(),
                 acks: vec![Some(RemoteAckRegistration {
                     ack_id: index.arch_into(),

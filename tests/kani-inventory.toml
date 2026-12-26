@@ -713,3 +713,15 @@ solver = "cadical"
 source = "crates/relay-slicing/src/kani_proofs.rs"
 timeout_seconds = 45
 witnesses = 3
+
+[[proof]]
+assumptions = "none: a room, one row's record and what a delivery keeps beside its records are each any number of bytes, a record at least one"
+bound = "every u64 room, every NonZeroU64 record size and every u64 size beside the records"
+harness = "kani_proofs::a_room_holds_the_records_of_exactly_the_rows_that_fit"
+id = "relay-part-records"
+invariant = "the records of the rows a room is said to hold, with what the delivery keeps beside them, fit in the room, and those of one row more do not; a room is said to hold no row exactly when not even one fits"
+package = "nervix-relay-slicing"
+solver = "cadical"
+source = "crates/relay-slicing/src/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 4
