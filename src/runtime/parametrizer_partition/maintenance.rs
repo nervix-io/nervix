@@ -477,7 +477,28 @@ impl Runtime {
                 // from its state. So none is removed until the units run on, and a scan that is due
                 // waits until then.
                 let removes_branches = !lifecycle.units_rest();
+                let ttl_deferred = owner.awaiting_activation
+                    || owner.activation_floor.is_some_and(|floor| {
+                        snapshot.as_ref().is_some_and(|snapshot| {
+                            snapshot
+                                .now()
+                                .duration_since(floor)
+                                .is_none_or(|elapsed| elapsed < owner.ttl)
+                        })
+                    });
+                if !owner.awaiting_activation
+                    && let Some(floor) = owner.activation_floor
+                    && snapshot.as_ref().is_some_and(|snapshot| {
+                        snapshot
+                            .now()
+                            .duration_since(floor)
+                            .is_some_and(|elapsed| elapsed >= owner.ttl)
+                    })
+                {
+                    owner.activation_floor = None;
+                }
                 if removes_branches
+                    && !ttl_deferred
                     && let Some(publication) =
                         snapshot.and_then(|snapshot| owner.expire(snapshot.now()))
                     && !runtime

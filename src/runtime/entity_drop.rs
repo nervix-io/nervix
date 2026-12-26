@@ -604,6 +604,11 @@ impl Runtime {
         for route in routes {
             route.stop(RouteStop::Finish).await;
         }
+        self.clear_carried_route_items_for_entity(
+            domain,
+            entity,
+            branch_runtime::UNNAMED_BRANCH_AT_ROUTE_STOP,
+        );
         released
     }
 
@@ -712,6 +717,11 @@ impl Runtime {
                 released.add(DiscardedWorkKind::RetainedPayloads, discarded.arch_into());
             }
         }
+        self.clear_carried_route_items_for_entity(
+            domain,
+            &dropped.node,
+            branch_runtime::UNNAMED_BRANCH_AT_ROUTE_STOP,
+        );
         released
     }
 

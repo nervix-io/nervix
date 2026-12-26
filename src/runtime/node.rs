@@ -112,6 +112,13 @@ pub(in crate::runtime) struct RuntimeInner {
         Arc<parametrizer_partition::ParametrizerPartitionService>,
         RandomState,
     >,
+    /// Unplaced or unacknowledged route input carried across an in-place swap of an ingestor or
+    /// reingestor unit, keyed by the route itself rather than by branch.
+    pub(in crate::runtime) carried_route_items: DashMap<
+        branch_runtime::CarriedRouteKey,
+        std::collections::VecDeque<branch_runtime::CarriedRouteItem>,
+        RandomState,
+    >,
     /// Distinguishes place requests from this node if its entry point is cancelled while waiting.
     pub(in crate::runtime) branch_place_sequence: AtomicU64,
     /// Stable per-domain publication handles retained across execution rebuilds. Data-plane tasks

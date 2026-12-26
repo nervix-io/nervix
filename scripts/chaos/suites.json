@@ -1155,6 +1155,13 @@
           "run": ["new-keys", "--nodes", "3"]
         },
         {
+          "id": "late-switch",
+          "shard": 7,
+          "budget_minutes": 12,
+          "note": "a chaos reproduction of Branch Ownership 32; budget estimated before the first CI measurement",
+          "run": ["late-switch", "--nodes", "3"]
+        },
+        {
           "id": "database-failure-consensus-volume",
           "shard": 12,
           "budget_minutes": 20,

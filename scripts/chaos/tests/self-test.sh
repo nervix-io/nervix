@@ -680,7 +680,7 @@ CHAOS_NODE_1_ADDRESS="10.213.7.11" \
 CHAOS_NODE_2_ADDRESS="10.213.7.12" \
 CHAOS_NODE_3_ADDRESS="10.213.7.13" \
     docker compose -f "${chaos_dir}/compose.yaml" --profile tools --profile three-node --profile rolling \
-    --profile stateful --profile paced --profile endpoints --profile paused-endpoint \
+    --profile stateful --profile paced --profile endpoints --profile paused-endpoint --profile late-switch \
     --profile stopped-requests --profile kept-connections --profile hostname-handover \
     --profile lifetimes --profile paused-subscriber --profile events --profile stopped-poll --profile stopped-retry \
     --profile credential-renewal config --format json \
@@ -712,12 +712,15 @@ jq -e --arg image "${placeholder_image}" \
     and .services["endpoint-load"].labels["io.nervix.chaos.role"] == "load"
     and .services["endpoint-websocket"].labels["io.nervix.chaos.role"] == "load"
     and .services["paused-endpoint-load"].labels["io.nervix.chaos.role"] == "load"
+    and .services["late-switch-load"].labels["io.nervix.chaos.role"] == "load"
+    and .services["late-switch-repeat"].labels["io.nervix.chaos.role"] == "load"
     and .services["stopped-requests-load"].labels["io.nervix.chaos.role"] == "load"
     and .services["kept-connections-load"].labels["io.nervix.chaos.role"] == "load"
     and .services["hostname-handover-held-load"].labels["io.nervix.chaos.role"] == "load"
     and .services["hostname-handover-connected-load"].labels["io.nervix.chaos.role"] == "load"
     and .services.prometheus.labels["io.nervix.chaos.role"] == "load"
     and ([.services["endpoint-load"], .services["endpoint-websocket"], .services["paused-endpoint-load"],
+          .services["late-switch-load"], .services["late-switch-repeat"],
           .services["stopped-requests-load"], .services["kept-connections-load"],
           .services["hostname-handover-held-load"], .services["hostname-handover-connected-load"],
           .services.prometheus]
@@ -752,11 +755,12 @@ jq -e --arg nervix "${placeholder_image}" \
         == [$kcat, $kcat, $kcat, $kcat, $kcat, $kcat]
     and [.services.probe.image, .services.observer.image] == [$probe, $probe]
     and [.services["endpoint-load"].image, .services["endpoint-websocket"].image,
-         .services["paused-endpoint-load"].image, .services["stopped-requests-load"].image,
+         .services["paused-endpoint-load"].image, .services["late-switch-load"].image,
+         .services["late-switch-repeat"].image, .services["stopped-requests-load"].image,
          .services["kept-connections-load"].image, .services["hostname-handover-held-load"].image,
          .services["hostname-handover-connected-load"].image, .services.prometheus.image,
          .services["certificate-probe"].image]
-        == [$python, $python, $python, $python, $python, $python, $python, $python, $python]
+        == [$python, $python, $python, $python, $python, $python, $python, $python, $python, $python, $python]
     and .services.postgres.image == $postgres
     and ([.services[].image] | all(. == $nervix or . == $kafka or . == $kcat or . == $probe or . == $python or . == $postgres))
 ' "${compose_json}" >/dev/null || fail "Compose does not start every tool service from its pinned image"
@@ -1126,6 +1130,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/interrupted-takeover-self-test.sh"
 "${script_dir}/traded-keys-self-test.sh"
 "${script_dir}/new-keys-self-test.sh"
+"${script_dir}/late-switch-self-test.sh"
 "${script_dir}/reset-moving-keys-self-test.sh"
 "${script_dir}/backup-moving-keys-self-test.sh"
 "${script_dir}/paused-endpoint-self-test.sh"

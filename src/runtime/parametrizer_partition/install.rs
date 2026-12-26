@@ -183,12 +183,14 @@ impl Runtime {
     /// An owner that rests for a move evicts nothing, also when it was built again meanwhile: the
     /// partition's next owner starts from a copy that names every branch here. If the move is given
     /// up, the next maintenance pass trims to the new share.
-    fn enforce_installed_partition_limit(
+    pub(super) fn enforce_installed_partition_limit(
         &self,
         owner: &mut ParametrizerPartition,
         service: Option<&Arc<ParametrizerPartitionService>>,
     ) -> error_stack::Result<(), BranchOwnershipError> {
-        if OwnershipHandoffFreezeState::of_unit(self, partition_key(&owner.subject)).is_copied() {
+        if owner.has_successor
+            || OwnershipHandoffFreezeState::of_unit(self, partition_key(&owner.subject)).is_copied()
+        {
             return Ok(());
         }
         let Some(publication) = owner.trim_to_limit(None) else {
@@ -226,7 +228,7 @@ impl Runtime {
             reason = "a committed schedule moves stale partition services once per installation"
         )
     )]
-    pub(super) fn move_stale_partition_services(
+    pub(super) async fn move_stale_partition_services(
         &self,
         domain: &DomainName,
         expected: &[DomainNodeUnitRef],
@@ -241,7 +243,8 @@ impl Runtime {
             .map(|service| service.key().clone())
             .collect::<Vec<_>>();
         for key in stale {
-            self.set_partition_service_aside(&key);
+            nervix_primitives::task::consume_budget().await;
+            self.set_partition_service_aside(&key).await;
         }
     }
 
@@ -389,6 +392,10 @@ impl Runtime {
             .get(&service_key)
             .map(|service| service.value().clone());
         let mut retained = None;
+        let mut rested_existing = false;
+        let replaces_epoch = existing
+            .as_ref()
+            .is_some_and(|existing| existing.subject != partition.subject);
         // Held until the next service is installed, so that no claim ends in an owner that no
         // longer decides.
         let mut _claiming = None;
@@ -414,18 +421,23 @@ impl Runtime {
                 }
             }
             _claiming = Some(existing.claims.lock().await);
-            let current = existing.owner.lock().await;
-            if existing.subject != partition.subject {
-                if let Some(current) = current.as_ref()
-                    && existing.scheduled_owner == partition.owner
-                {
-                    // A new epoch can be prepared before the old owner's next checkpoint. Carry
-                    // its current lifetime and origin metadata into the new owner on this node,
-                    // including the LRU order.
-                    retained = Some((
-                        current.registry.snapshot_entries(),
-                        current.registry.version(),
-                    ));
+            let mut current = existing.owner.lock().await;
+            if replaces_epoch {
+                if let Some(current) = current.as_mut() {
+                    if existing.scheduled_owner == partition.owner {
+                        // A new epoch can be prepared before the old owner's next checkpoint. Carry
+                        // its current lifetime and origin metadata into the new owner on this node,
+                        // including the LRU order.
+                        retained = Some((
+                            current.registry.snapshot_entries(),
+                            current.registry.version(),
+                        ));
+                    }
+                    // Rest the former owner in the same critical section as snapshotting its
+                    // registry so no late-switching node can place, report activity, or trigger
+                    // eviction after the successor's snapshot is taken.
+                    current.has_successor = true;
+                    rested_existing = true;
                 }
             } else {
                 if let Some(current) = current.as_ref() {
@@ -449,7 +461,25 @@ impl Runtime {
             }
         }
         let owner = if runs_here {
-            Some(self.build_partition_owner(partition, peers, retained)?)
+            match self.build_partition_owner(partition, peers, retained) {
+                Ok(mut owner) => {
+                    if replaces_epoch {
+                        owner.awaiting_activation = true;
+                    }
+                    Some(owner)
+                }
+                Err(error) => {
+                    if rested_existing && let Some(existing) = &existing {
+                        if let Some(current) = existing.owner.lock().await.as_mut() {
+                            current.has_successor = false;
+                        }
+                        self.inner
+                            .handoff_releases
+                            .announce(HandoffRelease::HoldEnded);
+                    }
+                    return Err(error);
+                }
+            }
         } else {
             None
         };
@@ -531,7 +561,7 @@ impl Runtime {
             }
             expected.push(key);
         }
-        self.move_stale_partition_services(domain, &expected);
+        self.move_stale_partition_services(domain, &expected).await;
         Ok(())
     }
 

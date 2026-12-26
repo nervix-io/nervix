@@ -285,7 +285,8 @@ impl Runtime {
         for (unit, service) in installed {
             nervix_primitives::task::consume_budget().await;
             if !kept.contains(&unit) {
-                self.set_partition_service_aside(&partition_key(&service.subject));
+                self.set_partition_service_aside(&partition_key(&service.subject))
+                    .await;
                 continue;
             }
             if let Some(owner) = service.owner.lock().await.as_mut()
@@ -309,7 +310,7 @@ impl Runtime {
                       schedules it"
         )
     )]
-    pub(super) fn set_partition_service_aside(&self, partition: &DomainNodeUnitRef) {
+    pub(super) async fn set_partition_service_aside(&self, partition: &DomainNodeUnitRef) {
         let installed = self
             .inner
             .parametrizer_partitions
@@ -318,6 +319,9 @@ impl Runtime {
         let Some(service) = installed else {
             return;
         };
+        if let Some(owner) = service.owner.lock().await.as_mut() {
+            owner.has_successor = true;
+        }
         self.inner
             .previous_parametrizer_partitions
             .insert((partition.clone(), service.subject.epoch), service);

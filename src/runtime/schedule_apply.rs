@@ -1447,9 +1447,13 @@ impl Runtime {
             installed,
             local_node_id,
         } = targets;
-        let replaced_ingestor_layouts =
-            Box::pin(self.stop_replaced_ingestor_layouts_for_swap(domain, revision, journal))
-                .await?;
+        let replaced_ingestor_layouts = Box::pin(self.stop_replaced_ingestor_layouts_for_swap(
+            domain,
+            revision,
+            local_node_id,
+            journal,
+        ))
+        .await?;
         // A smaller layout can keep every remaining unit on its previous assignment. Its
         // prepared state still needs to replace the placement before the readers start.
         let mut placement_changes = SortedSet::from_unsorted(reassignments.to_vec());
@@ -1616,6 +1620,7 @@ impl Runtime {
         &self,
         domain: &DomainName,
         desired: &ExecutionRevision,
+        local_node_id: Option<&ClusterNodeName>,
         journal: &mut EntitySwapJournal,
     ) -> error_stack::Result<Vec<IngestorName>, RuntimeError> {
         let layouts = self.replaced_ingestor_layouts(domain, Some(desired));
@@ -1624,7 +1629,9 @@ impl Runtime {
             let step = journal.record(IngestorSwap::new(ingestor.clone()));
             for unit in self.running_ingestor_units(domain, ingestor) {
                 nervix_primitives::task::consume_budget().await;
-                self.stop_ingestor_unit(domain, ingestor, unit, RouteStop::Finish)
+                let route_stop =
+                    Self::ingestor_swap_route_stop(desired, ingestor, unit, local_node_id);
+                self.stop_ingestor_unit(domain, ingestor, unit, route_stop)
                     .await?;
                 journal.step(step).record_stopped(unit);
             }

@@ -99,7 +99,7 @@ async fn a_failed_change_brings_a_staged_partition_back_without_a_gap() {
         Err(_) => false,
     };
     let snapshot = runtime.snapshot_parametrizer_partition_services(&domain);
-    runtime.move_stale_partition_services(&domain, &[]);
+    runtime.move_stale_partition_services(&domain, &[]).await;
     assert!(is_found(), "a staged service is found by its epoch");
     assert!(runtime.inner.parametrizer_partitions.is_empty());
 

@@ -6310,6 +6310,11 @@ test-chaos-traded-keys:
 test-chaos-new-keys:
     exec bash scripts/chaos/tests/new-keys-self-test.sh
 
+# Run the late-switch option checks, its record generator, its answer summaries, its change-ended
+# parsing and its strict verdict without the other external harness checks.
+test-chaos-late-switch:
+    exec bash scripts/chaos/tests/late-switch-self-test.sh
+
 # Run the reset-moving-keys option checks, its records and what it waits for, how it holds its readings
 # until the reset begins, how its rounds correct that time, which rounds without a reset follow, and its
 # strict verdict without the other external harness checks.
