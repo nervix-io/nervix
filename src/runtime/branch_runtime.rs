@@ -114,9 +114,9 @@ impl EntrypointBranchMetricGuard {
         )
     )]
     fn new(runtime: &Runtime, domain: &DomainName, template: &BranchTemplate) -> Self {
-        let handle = template.parametrizer.as_ref().map(|_| {
+        let handle = if template.parametrizer.is_some() {
             let physical_node_id = runtime.local_physical_node_id();
-            runtime.install_entrypoint_branches(
+            Some(runtime.install_entrypoint_branches(
                 crate::metrics::EntrypointBranchMetricKey {
                     domain: domain.clone(),
                     target_kind: template.owner.node.kind,
@@ -125,8 +125,10 @@ impl EntrypointBranchMetricGuard {
                     relay: template.root_relay.clone(),
                 },
                 physical_node_id,
-            )
-        });
+            ))
+        } else {
+            None
+        };
         Self {
             handle,
             last_reported: Some(0),
