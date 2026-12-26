@@ -142,6 +142,7 @@ pub(in crate::runtime) use preparation::{
     PreparedForcedRuntimeStateRecovery, PreparedRuntimeStateSnapshot,
 };
 pub(in crate::runtime) use published_branch_state::PublishedBranchState;
+use renewed_offers::{NamedReplicas, RenewedOffers};
 pub(in crate::runtime) use replica_acknowledgement::ReplicaAcknowledgementGates;
 use replica_acknowledgement::replica_told_to_stop;
 use replica_branch_checkpoints::{BranchStep, Held, ReplicaBranchCheckpoints, StepOutcome};
@@ -2843,6 +2844,7 @@ mod lifecycle;
 mod lifecycle_saves;
 mod owner_requests;
 mod rehearsal;
+mod renewed_offers;
 mod replica_acknowledgement;
 mod replica_branch_checkpoints;
 mod replica_catch_up;
@@ -2884,6 +2886,9 @@ mod held_rows_handoff_tests;
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod relay_writer_tests;
+
+#[cfg(test)]
+mod replica_and_owner_fixtures;
 
 #[cfg(test)]
 #[cfg_attr(

@@ -1010,6 +1010,7 @@ async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while
                     },
                     incarnation: 4,
                     last_activity: Timestamp::from_unix_nanos(1_000),
+                    checkpoint: None,
                 }),
                 offer: None,
             },

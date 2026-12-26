@@ -329,6 +329,9 @@ impl Runtime {
         };
         let mut steps = checkpoints.plan(named).into_iter();
         let mut running = FuturesUnordered::new();
+        // The newest history of the owner in which this round refused its later offers. One refusal
+        // covers every branch, however many copies of the round this node could not keep.
+        let mut refused = None;
         loop {
             nervix_primitives::task::consume_budget().await;
             while running.len() < self.inner.data_plane.catch_up_concurrency().arch_into() {
@@ -345,6 +348,13 @@ impl Runtime {
             let Some(settled) = running.next().await else {
                 return;
             };
+            let history = settled.step.target.lineage;
+            if let StepOutcome::NotKept(_) = settled.outcome
+                && refused < Some(history)
+            {
+                self.refuse_offers_for_good(owner.node(), branch_lru, history);
+                refused = Some(history);
+            }
             checkpoints.settle(settled.step, settled.outcome);
         }
     }
@@ -523,10 +533,10 @@ impl Runtime {
             Err(error) => {
                 warn!(error = %format_args!("{error:#}"), "failed to sync replicated branch state");
                 // No offer has this node fetch a copy again that arrived damaged or that its store
-                // failed to take: the replica stops taking the entity's offers. Only a sync that
-                // waits for the copy asks for it again.
+                // failed to take: the replica refuses later offers in this history. A sync that
+                // waits for the copy still asks for it again.
                 if StateReplicationError::declines_later_offers(&error) {
-                    self.say_not_ready(owner.node(), branch_lru);
+                    return StepOutcome::NotKept(held);
                 }
                 return StepOutcome::Failed(Some(held));
             }
@@ -551,39 +561,19 @@ impl Runtime {
             }
             Err(error) => {
                 warn!(error = %format_args!("{error:#}"), "failed to install replicated branch state checkpoint");
-                // A store that failed a write takes none after it, so this replica cannot take
-                // the owner's offers of the entity any more.
-                if matches!(
-                    error.current_context(),
-                    RuntimeStateOperationError::Persistence
-                ) {
-                    self.say_not_ready(owner.node(), branch_lru);
-                } else if self
+                // This node's store did not take the copy.
+                if let RuntimeStateOperationError::Persistence = error.current_context() {
+                    return StepOutcome::NotKept(held);
+                }
+                if self
                     .inner
                     .fault_injection
                     .state_replica_installation_fails()
                 {
-                    self.decline_while_installations_fail(owner.node(), branch_lru);
+                    self.answer_offer_let_go(owner.node(), branch_lru, step.target.lineage);
                 }
                 StepOutcome::Failed(Some(held))
             }
-        }
-    }
-}
-
-impl Runtime {
-    /// Decline `owner`'s offers of the entity `branch_lru` names after a scenario that has every
-    /// node refuse installations failed this replica's install. The node says it is ready again
-    /// once the scenario ends that, and at once when it ended before the decline was recorded, so
-    /// the owner offers the newest revision whenever the refusals end.
-    fn decline_while_installations_fail(
-        &self,
-        owner: &ClusterNodeName,
-        branch_lru: &RuntimeStatePlacement,
-    ) {
-        self.say_not_ready(owner, branch_lru);
-        if !self.inner.fault_injection.state_replicas_decline_offers() {
-            self.say_ready_if_declined(owner, branch_lru);
         }
     }
 }

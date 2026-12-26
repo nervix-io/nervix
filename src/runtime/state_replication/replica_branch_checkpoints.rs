@@ -145,6 +145,10 @@ pub(super) enum StepOutcome {
     /// The step failed before it completed. The branch is looked at again in the next round, with
     /// what this node was found to hold, when the step got that far.
     Failed(Option<Held>),
+    /// The copy the step fetched cannot be kept: it arrived damaged, or this node's store did not
+    /// take it. The branch is looked at again like one whose step failed, and the replica refuses
+    /// the owner's later offers of the entity. This node was found to hold this before.
+    NotKept(Held),
 }
 
 impl Held {
@@ -343,8 +347,10 @@ impl ReplicaBranchCheckpoints {
         let (held, looked_at_again) = match outcome {
             StepOutcome::Settled(held) => (Some(held), false),
             StepOutcome::Unscheduled => {
-                // An announcement does not wait with its branch. This node took it while its
-                // schedule named the announced state, so that state has ended.
+                // An announcement does not wait with its branch. The owner's catalog lists a branch
+                // with its state before anything of that state is announced, and the owner offers
+                // what changed there. So a state this node's schedule is yet to name waits by its
+                // entry, and one without an entry has ended.
                 if self.owner.contains_key(&step.branch) {
                     self.waiting(step.branch);
                     self.awaits_schedule = true;
@@ -356,6 +362,7 @@ impl ReplicaBranchCheckpoints {
                 (Some(held), true)
             }
             StepOutcome::Failed(held) => (held, true),
+            StepOutcome::NotKept(held) => (Some(held), true),
         };
         if let Some(held) = held {
             let state = step.state;

@@ -407,7 +407,11 @@ async fn a_declined_offer_keeps_no_copy_from_catching_up() {
         let copied = CopiedInMemory::Rows;
         let marks = server.marks(copied, 5);
         let placement = server.placement(&copied.unit(), copied.kind());
-        server.runtime.say_not_ready(&named(offering), &placement);
+        server.runtime.refuse_offers_for_good(
+            &named(offering),
+            &placement,
+            placement.checkpoint_lineage.current(),
+        );
 
         let mut readings = server.follow(copied.unit(), marks, false);
         assert_eq!(readings.next().await, UnitCopyStatus::Behind);

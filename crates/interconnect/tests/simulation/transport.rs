@@ -65,6 +65,8 @@ mod capabilities;
 mod client_endpoints;
 #[path = "connection_replacement.rs"]
 mod connection_replacement;
+#[path = "delayed_link.rs"]
+mod delayed_link;
 #[path = "entity_drop.rs"]
 mod entity_drop;
 #[path = "handoff_releases.rs"]

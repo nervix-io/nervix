@@ -754,6 +754,21 @@ pub(crate) fn value_mapping_items(
         .collect()
 }
 
+pub(crate) fn closed_value_mapping_items(
+    values: &[EmitterValueMapping],
+) -> error_stack::Result<Vec<String>, CanonicalPlexusError> {
+    values
+        .iter()
+        .map(|mapping| {
+            Ok(format!(
+                "{} = {}",
+                mapping.column,
+                expression_to_plexus(&mapping.expression)?
+            ))
+        })
+        .collect()
+}
+
 fn node_parametrization_to_plexus(parametrization: &NodeParametrization) -> String {
     match parametrization {
         NodeParametrization::ParametrizedBy { parametrizer } => {
@@ -3845,10 +3860,16 @@ fn emitter_destination_parts(
         EmitterBody::Client => {}
         EmitterBody::Values => {
             let mappings = destination.value_mappings();
-            clauses.push(Clause::braced(
-                "VALUES",
-                value_mapping_items(mappings.values)?,
-            ));
+            let kind = destination.kind();
+            let items = if crate::defined_names(kind.connector())
+                .values_for(kind)
+                .is_some()
+            {
+                closed_value_mapping_items(mappings.values)?
+            } else {
+                value_mapping_items(mappings.values)?
+            };
+            clauses.push(Clause::braced("VALUES", items));
             clauses.extend(presentation.payload_clauses());
         }
     }

@@ -53,6 +53,7 @@ Usage:
       [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run replaced-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run returned-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run restarted-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run replaced-state --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run surviving-copy --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run missing-copy --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -68,6 +69,8 @@ Usage:
   just chaos run moved-partition --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-rows --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run interrupted-copy --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run stale-claim --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run interrupted-takeover --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run traded-keys --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run new-keys --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run reset-moving-keys --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -273,8 +276,8 @@ correlator-comparison  Burst loads of orders from an acknowledged and an unackno
                        reported EVALUATION error for each payment whose key fails
                        topologies: one-node (--nodes 1), three-node (--nodes 3, default)
 window-result  A failed window calculation beside a good result, with exact output ledgers
-cbor-decimal   A CBOR payment and its float readings cross a Kafka relay unchanged
                and source replay checks for acknowledged and unacknowledged Kafka input (three-node)
+cbor-decimal   A CBOR payment and its float readings cross a Kafka relay unchanged
 inferencer-errors  Good and invalid model inputs from two Kafka sources on three nodes.
                    Both score destinations and the inferencer's own error ledger are exact.
 state-defaults  Readings from an acknowledged and an unacknowledged Kafka source that take the
@@ -304,6 +307,10 @@ replaced-owner  A window whose node is paused until another one replaces it, whi
 returned-replica  The same pause, return and loss of a window's node while another node keeps the
                   parametrizer's list of branches all along, so the returned node takes over a branch
                   that began while it was away, judged by an exact result ledger (three-node)
+restarted-replica  A replica that starts without a link to the leader, tells the owner of a window
+                   and of a source's position that it can't take their copies yet, and is
+                   restarted before it can take that back, and the loss of the owner after that,
+                   judged by exact ledgers of the window and of the source (three-node)
 replaced-state  A window whose readings get a field and lose it again while the domain runs, a
                 deduplicator that gets another key, an inferencer bound to another version of its
                 model and a guest whose state is reset, whose node is killed after that, so their
@@ -360,6 +367,15 @@ interrupted-copy  A deduplicator's first copy to its replica, cut again and agai
                   is on its way and no payment comes in, then a SIGKILL of the deduplicator's node
                   and every payment a second time, judged strictly: the first payment of each number
                   exactly once and no second one (three-node)
+stale-claim       A partition claim whose checkpoint fetch outlives a forced takeover of its own
+                  partition while its node returns as a replica of the new owner, then a SIGKILL of
+                  that new owner and every takeover payment a second time, judged strictly: no stale
+                  claim overwrites the newer replica copy (three-node)
+interrupted-takeover  A deduplicator's owner dies via SIGKILL and a fourth node without a local copy
+                      takes over from the surviving cordoned replica over a slowed link that is cut
+                      mid-transfer inside OWNERSHIP_FORCED_RECOVERY_BUDGET, then every payment a
+                      second time, judged strictly: no state reset, the first payment of each number
+                      exactly once and no second one (four-node)
 traded-keys  Changes of a partition count in which two partitions take keys over from each other,
              fed by an acknowledged and an unacknowledged Kafka source, judged strictly: every
              reading delivered exactly once from its own partition, every window whole across a
@@ -485,7 +501,10 @@ case "${command_name}" in
             stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | surviving-copy | missing-copy | equal-copies | replaced-replica | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows | crowded-links | crowded-sender)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            slow-replica | interrupted-copy)
+            slow-replica | interrupted-copy | stale-claim | interrupted-takeover)
+                exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
+                ;;
+            restarted-replica)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             hostname-handover)

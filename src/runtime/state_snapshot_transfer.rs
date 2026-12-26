@@ -79,5 +79,5 @@ pub(crate) struct FetchStateSnapshot {
 impl InterconnectStreamRequest for FetchStateSnapshot {
     const NAME: &'static str = "fetch_state_snapshot";
     const CLASS: PoolClass = PoolClass::Bulk;
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Snapshot;
+    const SUBQUOTA: RequestSubquota = RequestSubquota::Transfer;
 }

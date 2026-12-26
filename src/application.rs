@@ -2620,11 +2620,6 @@ impl Application {
                                 runtime_for_interconnect.apply_remote_ack(&message.peer_node_id, ack).await;
                             }
                             Envelope::Control(ControlEnvelope::Terminate) => {}
-                            Envelope::Control(
-                                ControlEnvelope::Request(_) | ControlEnvelope::Response(_),
-                            ) => {
-                                unreachable!("typed requests are consumed by the interconnect")
-                            }
                             Envelope::Control(ControlEnvelope::StateReplicationAck(ack)) => {
                                 let placement = match crate::runtime::RuntimeStatePlacement::from_remote(
                                     ack.placement,

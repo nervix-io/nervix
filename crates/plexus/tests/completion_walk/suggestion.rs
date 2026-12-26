@@ -12,8 +12,9 @@
 //! silently truncating the walk.
 
 use ahash_compile_time::HashMap;
-use nervix_models::{EmitterEntityKind, defined_names};
+use nervix_models::{ConnectorKind, EmitterEntityKind, defined_names};
 use nervix_plexus::{Token, lex};
+use strum::IntoEnumIterator as _;
 use thiserror::Error;
 
 /// Prefix for every synthesized name, chosen so it lexes as an unknown word and can never collide
@@ -179,7 +180,7 @@ impl SuggestionClass {
         }
         if label.starts_with("ref:") {
             Some(Self::Reference)
-        } else if first.is_ascii_uppercase() || is_declared_property_name(label) {
+        } else if first.is_ascii_uppercase() || is_declared_option_name(label) {
             Some(Self::Keyword)
         } else if first.is_ascii_lowercase() {
             Some(Self::Placeholder)
@@ -191,13 +192,20 @@ impl SuggestionClass {
     }
 }
 
-/// Whether `label` is a lower-case emitter `PROPERTIES` name declared through the connector
-/// contract. Such names are literal keywords rather than placeholders to synthesize.
-fn is_declared_property_name(label: &str) -> bool {
+/// Whether `label` is a lower-case emitter `PROPERTIES` or closed `VALUES` name declared through
+/// the connector contract. Such names are literal keywords rather than placeholders to synthesize.
+fn is_declared_option_name(label: &str) -> bool {
     EmitterEntityKind::all().any(|entity| {
         defined_names(entity.connector())
             .property(entity, label)
             .is_some()
+    }) || ConnectorKind::iter().any(|connector| {
+        defined_names(connector).values.iter().any(|values| {
+            values
+                .shapes
+                .iter()
+                .any(|shape| shape.fields.iter().any(|field| field.key == label))
+        })
     })
 }
 
