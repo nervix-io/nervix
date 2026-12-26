@@ -179,6 +179,8 @@ declare -A scenario_verdict_symptoms=(
         negative-acknowledgements emitter-failures'
     [held-rows]='missing-records duplicate-records changed-records unexpected-records order-broken'
     [resumed-owner]='missing-records duplicate-records changed-records unexpected-records'
+    [moved-relay-order]='missing-records duplicate-records changed-records unexpected-records
+        order-broken move-waited-for-reader'
     [relocated-chain]='chain-readings-lost direct-readings-lost moves-refused chain-results
         direct-results negative-acknowledgements emitter-failures'
     [moved-timers]='duplicate-records missing-records changed-records unexpected-records
@@ -193,6 +195,8 @@ declare -A scenario_verdict_symptoms=(
         duplicate-records missing-records changed-records unexpected-records
         negative-acknowledgements emitter-failures'
     [interrupted-copy]='payments-forgotten copy-abandoned duplicate-records missing-records
+        changed-records unexpected-records negative-acknowledgements emitter-failures'
+    [stale-claim]='payments-forgotten duplicate-records missing-records
         changed-records unexpected-records negative-acknowledgements emitter-failures'
     [interrupted-takeover]='payments-forgotten takeover-reset duplicate-records missing-records
         changed-records unexpected-records negative-acknowledgements emitter-failures'
@@ -372,7 +376,8 @@ while [[ "$#" -gt 0 ]]; do
                 record_count=1000
                 overall_timeout=2700
             elif [[ "${scenario}" == endpoints || "${scenario}" == binding-endpoints \
-                || "${scenario}" == held-rows || "${scenario}" == resumed-owner ]]; then
+                || "${scenario}" == held-rows || "${scenario}" == resumed-owner \
+                || "${scenario}" == moved-relay-order ]]; then
                 record_count=1000
                 overall_timeout=1800
             elif [[ "${scenario}" == lifetimes ]]; then
@@ -404,7 +409,7 @@ while [[ "$#" -gt 0 ]]; do
                 || "${scenario}" == unplaced-reader \
                 || "${scenario}" == new-keys || "${scenario}" == paused-endpoint \
                 || "${scenario}" == paused-subscriber || "${scenario}" == crowded-relays \
-                || "${scenario}" == interrupted-copy \
+                || "${scenario}" == interrupted-copy || "${scenario}" == stale-claim \
                 || "${scenario}" == interrupted-takeover \
                 || "${scenario}" == wasm-replica-loss \
                 || "${scenario}" == wasm-reset-owner-loss ]]; then
@@ -761,8 +766,8 @@ case "${scenario}" in
     many-rows) ;;
     reset-moving-keys) ;;
     crowded-links) ;;
-    held-rows | resumed-owner | backup-moving-keys) ;;
-    interrupted-copy | interrupted-takeover) ;;
+    held-rows | resumed-owner | moved-relay-order | backup-moving-keys) ;;
+    interrupted-copy | stale-claim | interrupted-takeover) ;;
     kept-connections | kept-records | node-file-failure) ;;
     *) setup_error "unknown scenario: ${scenario}" ;;
 esac
@@ -870,8 +875,8 @@ case "${scenario}" in
     many-rows) recovery_scenario=true ;;
     reset-moving-keys) recovery_scenario=true ;;
     crowded-links) recovery_scenario=true ;;
-    held-rows | resumed-owner) recovery_scenario=true ;;
-    interrupted-copy | interrupted-takeover) recovery_scenario=true ;;
+    held-rows | resumed-owner | moved-relay-order) recovery_scenario=true ;;
+    interrupted-copy | stale-claim | interrupted-takeover) recovery_scenario=true ;;
     kept-connections | kept-records) recovery_scenario=true ;;
 esac
 if [[ "${node_settings_scenario}" == true ]]; then
@@ -910,7 +915,7 @@ case "${scenario}" in
     many-rows) uses_pumba=false ;;
     reset-moving-keys) uses_pumba=false ;;
     crowded-links) uses_pumba=false ;;
-    kept-connections | node-file-failure) uses_pumba=false ;;
+    kept-connections | node-file-failure | moved-relay-order) uses_pumba=false ;;
 esac
 if [[ "${scenario}" != baseline && "${scenario}" != backup && "${scenario}" != backup-cycles && "${scenario}" != rolling-restart && "${scenario}" != leader-crash && "${scenario}" != cluster-restart && "${scenario}" != stateful && "${scenario}" != endpoints && "${scenario}" != binding-endpoints && "${scenario}" != lifetimes && "${scenario}" != domain-time && "${scenario}" != stopped-intake && "${scenario}" != stopped-rate-limit && "${scenario}" != stopped-poll && "${scenario}" != alteration-handover && "${scenario}" != correlator-comparison && "${scenario}" != returning-branch && "${scenario}" != moved-branch && "${scenario}" != traded-keys && "${scenario}" != reset-moving-keys && "${scenario}" != paused-endpoint && "${scenario}" != stopped-requests && "${scenario}" != iceberg-commit-drop && "${scenario}" != kept-connections \
     && "${scenario}" != cbor-decimal && "${scenario}" != interrupted-takeover && "${node_count}" != 3 ]]; then
@@ -1263,7 +1268,7 @@ export CHAOS_SCRIPT_DIR="${script_dir}"
 export CHAOS_NODE_COUNT="${node_count}"
 if [[ "${scenario}" == pause-resume || "${scenario}" == replaced-owner \
     || "${scenario}" == returned-replica || "${scenario}" == interrupted-copy \
-    || "${scenario}" == resumed-owner \
+    || "${scenario}" == resumed-owner || "${scenario}" == stale-claim \
     || "${scenario}" == interrupted-takeover \
     || "${fault}" == *-pause ]]; then
     export CHAOS_NODE_UNAVAILABILITY_TIMEOUT=15s
@@ -1334,11 +1339,15 @@ case "${scenario}" in
         # One record a second keeps the fixture flowing until the paused node has handed over.
         load_interval_ms=1000
         ;;
+    moved-relay-order)
+        # One record a second keeps the baseline fixture flowing through both relay moves.
+        load_interval_ms=1000
+        ;;
     crowded-links)
         # One record a second keeps the bounded fixture flowing until the client has ended.
         load_interval_ms=1000
         ;;
-    interrupted-copy | interrupted-takeover)
+    interrupted-copy | stale-claim | interrupted-takeover)
         # One record a second keeps the fixture flowing until every payment was sent again.
         load_interval_ms=1000
         ;;
@@ -1429,9 +1438,9 @@ if [[ "${scenario}" == wasm-replica-loss || "${scenario}" == wasm-reset-owner-lo
     export CHAOS_STATE_SNAPSHOT_INTERVAL=1s
     export CHAOS_REPLICA_COUNT=1
 fi
-if [[ "${scenario}" == interrupted-copy || "${scenario}" == interrupted-takeover ]]; then
-    # One state replica is the node whose copy the run interrupts, and a one-second snapshot interval
-    # saves the deduplicator's state before the run takes its node away.
+if [[ "${scenario}" == interrupted-copy || "${scenario}" == stale-claim || "${scenario}" == interrupted-takeover ]]; then
+    # One state replica is the node whose copy the run interrupts or overwrites, and a one-second
+    # snapshot interval saves the deduplicator's state before the run takes its node away.
     export CHAOS_STATE_SNAPSHOT_INTERVAL=1s
     export CHAOS_REPLICA_COUNT=1
 fi
@@ -1743,6 +1752,8 @@ elif [[ "${scenario}" == kept-connections ]]; then
     compose_args+=(--profile kept-connections)
 elif [[ "${scenario}" == kept-records ]]; then
     compose_args+=(--file "${script_dir}/compose.kept-records.yaml" --profile kept-records)
+elif [[ "${scenario}" == moved-relay-order ]]; then
+    compose_args+=(--file "${script_dir}/compose.moved-relay-order.yaml" --profile moved-relay-order)
 elif [[ "${scenario}" == binding-endpoints ]]; then
     compose_args+=(--profile binding)
 elif [[ "${scenario}" == crowded-links ]]; then
@@ -2233,7 +2244,7 @@ finish() {
         done < <(docker container ls --quiet --filter "label=io.nervix.chaos.run=${run_id}" \
             --filter label=io.nervix.chaos.role=node 2>/dev/null)
     fi
-    if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == moved-partition || "${scenario}" == moved-rows || "${scenario}" == relocated-chain || "${scenario}" == restarted-replica || "${scenario}" == stopped-confirmations || "${scenario}" == stopped-retry || "${scenario}" == hostname-handover || "${scenario}" == backup-moving-keys || "${scenario}" == kept-records || "${scenario}" == interrupted-copy || "${scenario}" == interrupted-takeover || "${scenario}" == crowded-sender ]]; then
+    if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == moved-partition || "${scenario}" == moved-rows || "${scenario}" == relocated-chain || "${scenario}" == restarted-replica || "${scenario}" == stopped-confirmations || "${scenario}" == stopped-retry || "${scenario}" == hostname-handover || "${scenario}" == backup-moving-keys || "${scenario}" == kept-records || "${scenario}" == interrupted-copy || "${scenario}" == stale-claim || "${scenario}" == interrupted-takeover || "${scenario}" == crowded-sender ]]; then
         local heal_prefix=network
         if [[ "${scenario}" == partition-recovery ]]; then
             heal_prefix=partition
@@ -2508,7 +2519,7 @@ finish() {
             || "${scenario}" == state-defaults || "${scenario}" == slow-replica \
             || "${scenario}" == credential-renewal || "${scenario}" == crowded-relays \
             || "${scenario}" == many-rows || "${scenario}" == crowded-links \
-            || "${scenario}" == interrupted-copy \
+            || "${scenario}" == interrupted-copy || "${scenario}" == stale-claim \
             || "${scenario}" == interrupted-takeover \
             || "${scenario}" == wasm-replica-loss || "${scenario}" == wasm-reset-owner-loss \
             || "${scenario}" == crowded-sender ]]; then
@@ -2526,7 +2537,7 @@ finish() {
             if ((${#expected_failure_symptoms[@]} > 0)); then
                 reproducer+="$(printf ' --expect-failure %q' "$(IFS=,; printf '%s' "${expected_failure_symptoms[*]}")")"
             fi
-        elif [[ "${scenario}" == held-rows || "${scenario}" == resumed-owner ]]; then
+        elif [[ "${scenario}" == held-rows || "${scenario}" == resumed-owner || "${scenario}" == moved-relay-order ]]; then
             # The held rows and a resumed owner run only on three nodes, and an expected failure is part
             # of their run.
             reproducer="$(printf 'just chaos run %q --image %q --records %q' \
@@ -2681,8 +2692,8 @@ finish() {
             for case_directory in stale former-owner restart stateful stateful/database-failure repartition endpoints lifetimes domain-time mixed graceful-stop \
                 stopped-intake stopped-rate-limit stopped-poll alteration-handover key-failures correlator-comparison window-result cbor-decimal window-terminal returning-branch moved-branch replaced-owner returned-replica replaced-state observed-handoff moved-partition moved-rows relocated-chain traded-keys new-keys reset-moving-keys backup-moving-keys paused-endpoint stopped-requests stopped-confirmations stopped-retry iceberg-commit-drop paused-subscriber inferencer-errors state-defaults slow-replica wasm-replica-loss wasm-reset-owner-loss crowded-relays crowded-sender capability-roll parameter-return \
                 restarted-replica \
-                many-rows crowded-links interrupted-copy interrupted-takeover \
-                parameter-live prerequisite-refusal credential-renewal kept-connections kept-records resumed-owner \
+                many-rows crowded-links interrupted-copy stale-claim interrupted-takeover \
+                parameter-live prerequisite-refusal credential-renewal kept-connections kept-records resumed-owner moved-relay-order \
                 resumed-owner/pause \
                 node-file-failure/upload node-file-failure/replica node-file-failure/restore moved-timers unplaced-reader; do
                 [[ -d "${artifact_dir}/${case_directory}" ]] || continue
@@ -3233,6 +3244,7 @@ fi
 if [[ "${scenario}" == endpoints || "${scenario}" == paused-endpoint || "${scenario}" == stopped-requests \
     || "${scenario}" == kept-connections \
     || "${scenario}" == stopped-poll || "${scenario}" == stopped-retry \
+    || "${scenario}" == moved-relay-order \
     || "${scenario}" == iceberg-commit-drop || "${scenario}" == hostname-handover \
     || ( "${scenario}" == leader-crash && "${node_count}" == "3" ) \
     || "${scenario}" == credential-renewal ]]; then
@@ -3260,7 +3272,7 @@ fi
 if [[ "${own_name_server}" == true ]]; then
     resolve_tool_image name_server "${CHAOS_NAME_SERVER_IMAGE}"
 fi
-if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == backup-fault || "${scenario}" == restore-fault || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == moved-partition || "${scenario}" == moved-rows || "${scenario}" == relocated-chain || "${scenario}" == restarted-replica || "${scenario}" == stopped-confirmations || "${scenario}" == stopped-retry || "${scenario}" == hostname-handover || "${scenario}" == backup-moving-keys || "${scenario}" == kept-records || "${scenario}" == interrupted-copy || "${scenario}" == interrupted-takeover || "${scenario}" == crowded-sender ]]; then
+if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == backup-fault || "${scenario}" == restore-fault || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == moved-partition || "${scenario}" == moved-rows || "${scenario}" == relocated-chain || "${scenario}" == restarted-replica || "${scenario}" == stopped-confirmations || "${scenario}" == stopped-retry || "${scenario}" == hostname-handover || "${scenario}" == backup-moving-keys || "${scenario}" == kept-records || "${scenario}" == interrupted-copy || "${scenario}" == stale-claim || "${scenario}" == interrupted-takeover || "${scenario}" == crowded-sender ]]; then
     resolve_tool_image nettools "${CHAOS_NETTOOLS_IMAGE}"
 fi
 # A recorded tool image is the one its recorded image ID names in a store of the recording kind, or
@@ -3343,7 +3355,7 @@ if [[ "${uses_pumba}" == true ]]; then
     elif [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${fault}" == *-partition \
         || "${scenario}" == mixed-instability || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == moved-partition || "${scenario}" == moved-rows || "${scenario}" == relocated-chain \
         || "${scenario}" == restarted-replica || "${scenario}" == stopped-confirmations || "${scenario}" == stopped-retry || "${scenario}" == hostname-handover || "${scenario}" == kept-records \
-        || "${scenario}" == interrupted-copy || "${scenario}" == interrupted-takeover || "${scenario}" == crowded-sender ]]; then
+        || "${scenario}" == interrupted-copy || "${scenario}" == stale-claim || "${scenario}" == interrupted-takeover || "${scenario}" == crowded-sender ]]; then
         pumba_preflight=(netem --duration 1s --target 192.0.2.1 loss --percent 100 impossible-chaos-preflight-target)
     fi
     run_bounded 30 docker run --rm \
@@ -3441,7 +3453,7 @@ elif [[ "${scenario}" == stateful || "${scenario}" == repartition || "${scenario
     update_manifest '.fault = $fault | .deployment = {replica_count: ($replicas | tonumber), state_snapshot_interval: $interval}' \
         --arg fault "${fault}" --arg replicas "${CHAOS_REPLICA_COUNT:-0}" \
         --arg interval "${CHAOS_STATE_SNAPSHOT_INTERVAL:-30s}"
-elif [[ "${scenario}" == held-rows || "${scenario}" == resumed-owner || "${scenario}" == moved-rows ]]; then
+elif [[ "${scenario}" == held-rows || "${scenario}" == resumed-owner || "${scenario}" == moved-relay-order || "${scenario}" == moved-rows ]]; then
     # The dollars in this jq filter are jq variables, not shell expansion.
     # shellcheck disable=SC2016
     update_manifest '.deployment = {replica_count: ($replicas | tonumber), state_snapshot_interval: $interval}' \
@@ -3641,6 +3653,8 @@ elif [[ "${scenario}" == held-rows ]]; then
     scenario_topics=(chaos_held_ack_input chaos_held_no_ack_input chaos_held_output)
 elif [[ "${scenario}" == resumed-owner ]]; then
     scenario_topics=(chaos_resumed_input chaos_resumed_output)
+elif [[ "${scenario}" == moved-relay-order ]]; then
+    scenario_topics=(chaos_moved_order_input)
 elif [[ "${scenario}" == relocated-chain ]]; then
     scenario_topics=(chaos_chain_ack_input chaos_chain_no_ack_input chaos_chain_direct_input
         chaos_chain_totals chaos_direct_totals)
@@ -3658,6 +3672,8 @@ elif [[ "${scenario}" == moved-rows ]]; then
     scenario_topics=(chaos_rows_input chaos_rows_output)
 elif [[ "${scenario}" == interrupted-copy ]]; then
     scenario_topics=(chaos_interrupted_input chaos_interrupted_output)
+elif [[ "${scenario}" == stale-claim ]]; then
+    scenario_topics=(chaos_stale_claim_input chaos_stale_claim_trigger chaos_stale_claim_output)
 elif [[ "${scenario}" == interrupted-takeover ]]; then
     scenario_topics=(chaos_takeover_input chaos_takeover_output)
 elif [[ "${scenario}" == traded-keys ]]; then
@@ -4210,6 +4226,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=resumed-owner-scenario.sh
         source "${script_dir}/resumed-owner-scenario.sh"
         run_resumed_owner
+    elif [[ "${scenario}" == moved-relay-order ]]; then
+        # shellcheck source=moved-relay-order-scenario.sh
+        source "${script_dir}/moved-relay-order-scenario.sh"
+        run_moved_relay_order
     elif [[ "${scenario}" == relocated-chain ]]; then
         # shellcheck source=relocated-chain-scenario.sh
         source "${script_dir}/relocated-chain-scenario.sh"
@@ -4238,6 +4258,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=interrupted-copy-scenario.sh
         source "${script_dir}/interrupted-copy-scenario.sh"
         run_interrupted_copy
+    elif [[ "${scenario}" == stale-claim ]]; then
+        # shellcheck source=stale-claim-scenario.sh
+        source "${script_dir}/stale-claim-scenario.sh"
+        run_stale_claim
     elif [[ "${scenario}" == interrupted-takeover ]]; then
         # shellcheck source=interrupted-takeover-scenario.sh
         source "${script_dir}/interrupted-takeover-scenario.sh"

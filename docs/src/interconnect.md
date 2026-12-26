@@ -710,8 +710,9 @@ keys, materialized records and other runtime values carry between nodes as their
 with its digits. A receiver refuses a value that holds more digits than its declared precision.
 
 The fingerprint also covers [state change runs](#state-change-runs): the change a run carries with
-its condition and the `SET` list of an update, the branches it visits, its end with its counts, failed
-branches and visited keys, and the start of the holding unit that a claimed key's release names.
+its condition and the `SET` list of an update, the key-ordered range of branches it visits with
+branch-key positions, its end with its counts, failed branches and visited key positions, and the
+start of the holding unit that a claimed key's release names.
 
 The fingerprint also covers bounded entity labels on configuration Models and the typed label edits
 retained in transactions, with their committed acceptance limits. It identifies the combined label,
@@ -5146,12 +5147,15 @@ run fail.
 
 While a parametrizer moves between partition counts, a run visits one of two sets of branches:
 
-- **The keys the unit holds outside their partition**, the next page of at most 1,024. The run ends
-  with a visit: the unit, the start of the unit's part in the transition, and for each key whether
-  the unit settled it or had given it away before. The largest visit fits one frame of the drain
-  exchange.
-- **The keys the current count places in the unit**, in one range of fingerprints. The request
-  carries the visits of that range that concern the unit, at most 1,024 keys in all, or the visits of
-  a single key that more units held.
+- **The keys the unit holds outside their partition**, the next page in key order within the range
+  the condition selects, of at most 1,024 keys and within the visit byte bound. The run ends with a
+  visit: the unit, the start of the unit's part in the transition, and for each key its key
+  position, fingerprint, and whether the unit settled it or had given it away before. The largest
+  visit fits one frame of the drain exchange.
+- **The keys the current count places in the unit**, in one range of branch-key positions. The
+  request carries the visits of that range that concern the unit, at most 1,024 keys within the
+  visit byte bound, or the visits of a single key that more units held.
 
-Keys cross as fingerprints alone, and no value of a row crosses at all.
+Cursors and visited-key positions carry branch-key positions between nodes as state-table reads do
+(sensitive key values remain sensitive and never appear in logs or errors), failed branches cross as
+fingerprints alone, and no value of a row crosses at all.

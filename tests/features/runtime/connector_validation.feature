@@ -13,7 +13,7 @@ Feature: Nervix refuses connector declarations that cannot execute
       """
       CREATE OTEL LOGS EMITTER outgoing FROM events TO destination
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
-        VALUES { 'time' = input.event_ts, 'body' = input.body }
+        VALUES { time = input.event_ts, body = input.body }
         RESOURCE { 'service.name' = input.body }
         BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;
       """
@@ -36,7 +36,7 @@ Feature: Nervix refuses connector declarations that cannot execute
       """
       CREATE OTEL LOGS EMITTER outgoing FROM events TO destination
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
-        VALUES { 'time' = input.event_ts, 'body' = input.body, 'severity_number' = input.severity }
+        VALUES { time = input.event_ts, body = input.body, severity_number = input.severity }
         ATTRIBUTES { 'codes' = [1, 2], 'service' = input.body }
         RESOURCE { 'service.name' = 'example', 'attempts' = [1, 2] }
         BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;
@@ -44,13 +44,13 @@ Feature: Nervix refuses connector declarations that cannot execute
       """
     Then the last command output contains
       """
-      'severity_number' = input.severity
+      severity_number = input.severity
       """
     When these Plexus statements fail with "VALUES key 'severity_number' requires I32, found Int64"
       """
       ALTER OTEL LOGS EMITTER outgoing SET TO destination
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
-        VALUES { 'time' = input.event_ts, 'body' = input.body, 'severity_number' = 9 };
+        VALUES { time = input.event_ts, body = input.body, severity_number = 9 };
       """
     And these Plexus statements are executed on the leader node
       """
@@ -58,7 +58,7 @@ Feature: Nervix refuses connector declarations that cannot execute
       """
     Then the last command output contains
       """
-      'severity_number' = input.severity
+      severity_number = input.severity
       """
 
     Examples:
@@ -139,7 +139,7 @@ Feature: Nervix refuses connector declarations that cannot execute
       """
       CREATE OTEL LOGS EMITTER outgoing FROM events TO destination
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
-        VALUES { 'time' = input.event_ts, 'body' = input.body, 'severity_number' = 9 }
+        VALUES { time = input.event_ts, body = input.body, severity_number = 9 }
         BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;
       """
 

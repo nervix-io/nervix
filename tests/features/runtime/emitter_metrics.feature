@@ -330,7 +330,7 @@ Feature: Emitter metrics
       };
       CREATE OTEL LOGS EMITTER refused_logs FROM events TO collector
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s GIVE UP AFTER 0s
-        VALUES { 'time' = now(), 'body' = 'event' } ATTRIBUTES { 'event.seq' = input.seq }
+        VALUES { time = now(), body = 'event' } ATTRIBUTES { 'event.seq' = input.seq }
         BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;
       START;
       """

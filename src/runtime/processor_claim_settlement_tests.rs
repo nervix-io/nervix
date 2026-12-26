@@ -110,6 +110,7 @@ fn installed_claim(key: &BranchKey, incarnation: u64) -> ClaimProgress {
             },
             incarnation,
             last_activity: Timestamp::from_unix_nanos(1_000),
+            checkpoint: None,
         }),
         offer: None,
     }
@@ -662,6 +663,7 @@ async fn seek(
         holder: HOLDER,
         start: holder_start(1),
         keys: vec![VisitedKey {
+            position: nervix_models::BranchKeyPosition::new(Vec::new()),
             fingerprint: key.fingerprint(),
             visit: KeyVisit::Left,
         }],

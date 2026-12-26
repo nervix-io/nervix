@@ -150,11 +150,30 @@ impl RelaySubscriptions {
         self.receivers.receiver_count()
     }
 
+    pub(in crate::runtime) fn take_turn(
+        &self,
+    ) -> super::relay_channel::RelayTurn<RelayRecordBatch> {
+        self.receivers.take_turn()
+    }
+
     pub(in crate::runtime) async fn broadcast(&self, batch: RelayRecordBatch) {
         self.receivers
             .broadcast(batch)
             .await
             .means_peer_left("relay subscription");
+    }
+
+    pub(in crate::runtime) async fn broadcast_with_turn(
+        &self,
+        batch: RelayRecordBatch,
+        turn: super::relay_channel::RelayTurn<RelayRecordBatch>,
+    ) {
+        self.receivers
+            .publication()
+            .broadcast_with_turn(Some(&turn), || batch)
+            .await
+            .means_peer_left("relay subscription");
+        drop(turn);
     }
 
     /// The fan-out itself, for tests that attach receivers without a declared definition or

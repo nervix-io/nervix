@@ -6233,6 +6233,11 @@ test-chaos-held-rows:
 test-chaos-resumed-owner:
     exec bash scripts/chaos/tests/resumed-owner-self-test.sh
 
+# Run the moved-relay-order option checks, its wave generator, and its per-branch ordering verdict
+# without the other external harness checks.
+test-chaos-moved-relay-order:
+    exec bash scripts/chaos/tests/moved-relay-order-self-test.sh
+
 # Run the relocated-chain option checks, its burst generator, its expected results, the readings it
 # names as lost and its strict verdict without the other external harness checks.
 test-chaos-relocated-chain:
@@ -6284,6 +6289,11 @@ test-chaos-moved-rows:
 # harness checks.
 test-chaos-interrupted-copy:
     exec bash scripts/chaos/tests/interrupted-copy-self-test.sh
+
+# Run the stale-claim option checks, its record generator, the parts it gives the nodes, how it
+# reads partition placement and its strict verdict without the other external harness checks.
+test-chaos-stale-claim:
+    exec bash scripts/chaos/tests/stale-claim-self-test.sh
 
 # Run the interrupted-takeover four-node option checks, its record generator, node roles, budget
 # installation check, placement/recovery parser, cut exercise rules and strict verdict without Docker.
