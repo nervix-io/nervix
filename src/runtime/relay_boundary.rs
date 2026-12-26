@@ -21,9 +21,13 @@
     )
 )]
 
+use std::collections::VecDeque;
+
 use nervix_primitives::time::uuid_v7;
 
 use super::{
+    domain_clock::DomainStopping,
+    reconnect_backoff::AcknowledgementKeepalive,
     relay_channel::{
         RelayAudience, RelayConsumerBacklog, RelayConsumerSelection, RelayPublication,
         RelayTryBroadcast,
@@ -47,7 +51,8 @@ mod remote_consumers;
 #[path = "relay_boundary_routed.rs"]
 mod routed;
 pub(super) use routed::{
-    RemoteRuntimeConsumer, RoutedDelivery, RuntimeConsumerDispatch, routed_payload,
+    RemoteRuntimeConsumer, RoutedDelivery, RuntimeConsumerDispatch, UnplacedRuntimeConsumers,
+    routed_payload,
 };
 
 #[path = "relay_boundary_owner_delivery.rs"]
@@ -397,6 +402,9 @@ pub(super) struct RelayConsumerFanout {
     /// Lifecycle-only registration. Delivery retains the selected audience in its services.
     unit_audiences:
         nervix_primitives::sync::blocking::Mutex<BTreeMap<Unit, Arc<UnitRuntimeAudiences>>>,
+    /// Relay units whose active, non-dropped consumer currently has no assigned cluster node.
+    /// Published when schedule installation or drop withdrawal updates consumer routes.
+    unplaced_consumers: watch::Sender<UnplacedRuntimeConsumers>,
 }
 
 #[derive(Debug)]
@@ -729,6 +737,7 @@ impl RelayConsumerFanout {
             attached_runtime_consumers: RelayBroadcast::with_capacity(dispatch_capacity),
             detached_runtime_consumers: RelayBroadcast::with_capacity(dispatch_capacity),
             unit_audiences: Default::default(),
+            unplaced_consumers: watch::channel(UnplacedRuntimeConsumers::default()).0,
         }
     }
 
@@ -918,6 +927,85 @@ impl RelayConsumerFanout {
             .held()
             .checked_add(self.runtime_consumer_buffer_len())
             .assured("both counts total batches this node already holds in memory")
+    }
+
+    /// Splits this relay's outstanding batches for a domain stop or local save into `(in_motion,
+    /// held)`: batches queued behind a unit with an unplaced consumer cannot move on during a
+    /// stop and count as held so the stop finishes cleanly rather than hanging, while batches of
+    /// placed units stay in motion and drain normally.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            observer,
+            reason = "a stop drain observes retained transit and unplaced consumer state"
+        )
+    )]
+    pub(super) fn outstanding_work_for_stop(&self) -> (usize, usize) {
+        let unplaced = self.unplaced_consumers.borrow().clone();
+        let runtime_buffers = self.runtime_consumer_buffer_len();
+        let transit_held = self.transit.held();
+        if unplaced.is_empty() {
+            return (
+                transit_held
+                    .checked_add(runtime_buffers)
+                    .assured("both counts total batches this node already holds in memory"),
+                0,
+            );
+        }
+        if unplaced.whole_relay {
+            return (runtime_buffers, transit_held);
+        }
+        let paused_transit = {
+            let audiences = self.unit_audiences.lock();
+            unplaced
+                .units
+                .iter()
+                .filter_map(|unit| audiences.get(unit))
+                .fold(0_usize, |acc, audience| {
+                    acc.checked_add(audience.transit.held())
+                        .assured("partition transits total batches this node already holds")
+                })
+        };
+        let held = paused_transit.min(transit_held);
+        let in_motion = transit_held
+            .saturating_sub(held)
+            .checked_add(runtime_buffers)
+            .assured("both counts total batches this node already holds in memory");
+        (in_motion, held)
+    }
+
+    pub(super) fn has_unplaced_consumer(&self, unit: Unit) -> bool {
+        self.unplaced_consumers.borrow().covers(unit)
+    }
+
+    pub(super) fn subscribe_unplaced_consumers(&self) -> watch::Receiver<UnplacedRuntimeConsumers> {
+        self.unplaced_consumers.subscribe()
+    }
+
+    pub(super) fn replace_unplaced_consumers(&self, next: UnplacedRuntimeConsumers) {
+        self.unplaced_consumers.send_if_modified(|current| {
+            if *current == next {
+                false
+            } else {
+                *current = next;
+                true
+            }
+        });
+    }
+
+    pub(super) fn withdraw_dropped_unplaced_consumers(&self, remaining: UnplacedRuntimeConsumers) {
+        self.unplaced_consumers.send_if_modified(|current| {
+            if *current == remaining || !remaining.is_subset_of(current) {
+                false
+            } else {
+                *current = remaining;
+                true
+            }
+        });
+    }
+
+    pub(super) fn clear_unplaced_consumers(&self) {
+        self.replace_unplaced_consumers(UnplacedRuntimeConsumers::default());
     }
 
     pub(super) fn runtime_consumer_broadcast_for_mode(
@@ -1275,6 +1363,31 @@ impl RelayBoundaryFanout {
         }
     }
 
+    pub(super) fn outstanding_work_for_stop(&self) -> (usize, usize) {
+        self.consumers().outstanding_work_for_stop()
+    }
+
+    pub(super) fn has_unplaced_consumer(&self, unit: Unit) -> bool {
+        self.consumers().has_unplaced_consumer(unit)
+    }
+
+    pub(super) fn subscribe_unplaced_consumers(&self) -> watch::Receiver<UnplacedRuntimeConsumers> {
+        self.consumers().subscribe_unplaced_consumers()
+    }
+
+    pub(super) fn replace_unplaced_consumers(&self, next: UnplacedRuntimeConsumers) {
+        self.consumers().replace_unplaced_consumers(next);
+    }
+
+    pub(super) fn withdraw_dropped_unplaced_consumers(&self, remaining: UnplacedRuntimeConsumers) {
+        self.consumers()
+            .withdraw_dropped_unplaced_consumers(remaining);
+    }
+
+    pub(super) fn clear_unplaced_consumers(&self) {
+        self.consumers().clear_unplaced_consumers();
+    }
+
     #[cfg(test)]
     pub(super) fn subscription_receiver(&self) -> RelaySubscriptionReceiver<RelayRecordBatch> {
         match self {
@@ -1503,6 +1616,39 @@ impl RelayBoundaryServices {
     /// gone or closed reads the mark set.
     pub(super) fn mark_dropped(&self) {
         self.dropped.store(true, Ordering::SeqCst);
+        self.fanout.clear_unplaced_consumers();
+    }
+
+    /// Publishes which units of this relay currently have an active, non-dropped consumer assigned
+    /// to no cluster node, waking any owner fan-out paused on those units when placement returns.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "schedule publication updates which relay units wait for unplaced consumers"
+        )
+    )]
+    pub(in crate::runtime) fn replace_unplaced_runtime_consumers(
+        &self,
+        unplaced: UnplacedRuntimeConsumers,
+    ) {
+        self.fanout.replace_unplaced_consumers(unplaced);
+    }
+
+    /// Withdraws unplaced-consumer entries for consumers a drop destroyed, waking any paused
+    /// owner fan-out once no active consumer of its unit remains unplaced.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a drop withdraws unplaced-consumer holds for the consumers it destroyed"
+        )
+    )]
+    pub(in crate::runtime) fn withdraw_dropped_unplaced_runtime_consumers(
+        &self,
+        remaining: UnplacedRuntimeConsumers,
+    ) {
+        self.fanout.withdraw_dropped_unplaced_consumers(remaining);
     }
 
     /// Whether a drop removed the relay, so a batch that still reaches it counts as done.
@@ -1838,6 +1984,11 @@ impl RelayBoundaryServices {
         OwnerBatchAdmission::Done(Ok(()))
     }
 
+    #[cfg(test)]
+    pub(super) fn begin_owner_admission(&self, unit: Unit) -> RelayOwnerAdmission {
+        RelayOwnerAdmission::new(self.transit_for_unit(unit).clone())
+    }
+
     pub(super) fn begin_owner_batch_completion(&self, unit: Unit) -> RelayOwnerBatchCompletion {
         RelayOwnerBatchCompletion::new(self.transit_for_unit(unit).clone())
     }
@@ -2142,14 +2293,83 @@ impl RelayBoundaryServices {
         }
     }
 
+    /// Waits until the relay's unplaced-consumer set changes, the domain begins stopping on this
+    /// node, or the owner is told to stop, while keeping the batch's acknowledgements alive so
+    /// sources do not expire during backpressure.
+    async fn wait_unplaced_consumer_or_stop(
+        &self,
+        unplaced_changes: &mut watch::Receiver<UnplacedRuntimeConsumers>,
+        owner_stop: &watch::Receiver<bool>,
+        domain_stopping: Option<&mut watch::Receiver<DomainStopping>>,
+        batch: &RelayRecordBatch,
+    ) -> UnplacedWaitOutcome {
+        if *owner_stop.borrow() {
+            return UnplacedWaitOutcome::OwnerStopped;
+        }
+        if domain_stopping
+            .as_deref()
+            .is_some_and(|stopping| *stopping.borrow() != DomainStopping::Nowhere)
+        {
+            return UnplacedWaitOutcome::DomainStopping;
+        }
+        let mut stop = owner_stop.clone();
+        self.remote_ack_timing
+            .keep_alive_while_pending(batch, async {
+                match domain_stopping {
+                    Some(stopping) => {
+                        nervix_primitives::select! {
+                            biased;
+                            stopped = stop.wait_for(|stopped| *stopped) => match stopped {
+                                Ok(_) | Err(_) => UnplacedWaitOutcome::OwnerStopped,
+                            },
+                            domain_stop = stopping.wait_for(|state| *state != DomainStopping::Nowhere) => {
+                                match domain_stop {
+                                    Ok(_) => UnplacedWaitOutcome::DomainStopping,
+                                    Err(_) => UnplacedWaitOutcome::ConsumersChanged,
+                                }
+                            },
+                            changed = unplaced_changes.changed() => {
+                                if changed.is_err() {
+                                    UnplacedWaitOutcome::OwnerStopped
+                                } else {
+                                    UnplacedWaitOutcome::ConsumersChanged
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        nervix_primitives::select! {
+                            biased;
+                            stopped = stop.wait_for(|stopped| *stopped) => match stopped {
+                                Ok(_) | Err(_) => UnplacedWaitOutcome::OwnerStopped,
+                            },
+                            changed = unplaced_changes.changed() => {
+                                if changed.is_err() {
+                                    UnplacedWaitOutcome::OwnerStopped
+                                } else {
+                                    UnplacedWaitOutcome::ConsumersChanged
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .await
+    }
+
     /// Hands a batch the owner accepted on to the relay's consumers.
     ///
     /// A swap that changes the routes this reads holds hand-on back, and the batch waits for the
     /// swap to end and then goes on with the routes the swap published: an accepted batch is never
-    /// refused because the relay is being changed. Only `owner_stop` ends that wait without a
-    /// delivery. A stopping owner cannot wait for a swap that waits for the owner to stop, so it
-    /// fails the batch's acknowledgements and its source delivers it again; carrying what a
-    /// stopping owner holds is the work of a relay that saves its content through a stop.
+    /// refused because the relay is being changed. When an active, non-dropped consumer of `unit`
+    /// currently has no assigned cluster node, the owner releases its hand-on permits and pauses
+    /// via backpressure until placement is restored (or the consumer or relay is dropped), so
+    /// schedule installation is never deadlocked and accepted records are never lost or falsely
+    /// confirmed. Only `owner_stop` ends either wait without a delivery. A stopping owner cannot
+    /// wait for a swap or placement that waits for the owner to stop, so it fails the batch's
+    /// acknowledgements and its source delivers it again; carrying what a stopping owner holds is
+    /// the work of a relay that saves its content through a stop.
+    #[cfg(test)]
     pub(super) async fn fanout_owner_batch(
         &self,
         domain: &DomainName,
@@ -2159,18 +2379,94 @@ impl RelayBoundaryServices {
         fault_injection: &ConfiguredFaultInjection,
         owner_stop: &watch::Receiver<bool>,
     ) -> RelayDispatchResult {
+        match self
+            .fanout_owner_batch_with_stopping(
+                OwnerFanoutTarget {
+                    domain,
+                    relay,
+                    unit,
+                },
+                batch,
+                fault_injection,
+                owner_stop,
+                None,
+            )
+            .await
+        {
+            OwnerFanoutOutcome::Completed(result) => result,
+            OwnerFanoutOutcome::HoldWhileStopping => {
+                unreachable!("without a domain stopping watcher, fan-out never yields to hold")
+            }
+        }
+    }
+
+    /// Hands a batch the owner accepted on to the relay's consumers, yielding
+    /// [`OwnerFanoutOutcome::HoldWhileStopping`] if a consumer is unplaced while the domain is
+    /// stopping on this node so the owner task can drain blocked upstream routes into its held
+    /// queue and let the node save or domain `STOP` finish cleanly.
+    pub(super) async fn fanout_owner_batch_with_stopping(
+        &self,
+        target: OwnerFanoutTarget<'_>,
+        batch: &RelayRecordBatch,
+        fault_injection: &ConfiguredFaultInjection,
+        owner_stop: &watch::Receiver<bool>,
+        mut domain_stopping: Option<&mut watch::Receiver<DomainStopping>>,
+    ) -> OwnerFanoutOutcome {
+        let OwnerFanoutTarget {
+            domain,
+            relay,
+            unit,
+        } = target;
         fault_injection
             .pause_owner_relay_fanout_if_armed(domain)
             .await;
         fault_injection
             .pause_owner_relay_partition_fanout_if_armed(domain, relay, unit)
             .await;
-        let _permits = match self.acquire_owner_hand_on(unit, Some(owner_stop)).await {
-            Ok(permits) => permits,
-            Err(refusal) => {
-                let refused = RelayRejection::refuse(batch, refusal.refusal());
+        let _permits = loop {
+            nervix_primitives::task::consume_budget().await;
+            let permits = match self.acquire_owner_hand_on(unit, Some(owner_stop)).await {
+                Ok(permits) => permits,
+                Err(refusal) => {
+                    let refused = RelayRejection::refuse(batch, refusal.refusal());
+                    batch.ack_success();
+                    return OwnerFanoutOutcome::Completed(refused);
+                }
+            };
+            if self.is_dropped() {
                 batch.ack_success();
-                return refused;
+                return OwnerFanoutOutcome::Completed(Ok(()));
+            }
+            if !self.fanout.has_unplaced_consumer(unit) {
+                break permits;
+            }
+            // Subscribe and mark unchanged before dropping the hand-on permits so a schedule swap
+            // that places or drops the consumer immediately after the gate opens cannot be missed.
+            let mut unplaced_changes = self.fanout.subscribe_unplaced_consumers();
+            unplaced_changes.mark_unchanged();
+            drop(permits);
+            match self
+                .wait_unplaced_consumer_or_stop(
+                    &mut unplaced_changes,
+                    owner_stop,
+                    domain_stopping.as_deref_mut(),
+                    batch,
+                )
+                .await
+            {
+                UnplacedWaitOutcome::ConsumersChanged => {}
+                UnplacedWaitOutcome::DomainStopping => {
+                    return OwnerFanoutOutcome::HoldWhileStopping;
+                }
+                UnplacedWaitOutcome::OwnerStopped => {
+                    if self.is_dropped() {
+                        batch.ack_success();
+                        return OwnerFanoutOutcome::Completed(Ok(()));
+                    }
+                    let refused = RelayRejection::refuse(batch, RelayRefusal::ConsumerUnplaced);
+                    batch.ack_success();
+                    return OwnerFanoutOutcome::Completed(refused);
+                }
             }
         };
         self.fanout_local_subscriptions(batch).await;
@@ -2181,13 +2477,13 @@ impl RelayBoundaryServices {
             .await
         {
             batch.ack_success();
-            return Err(failed);
+            return OwnerFanoutOutcome::Completed(Err(failed));
         }
         let result = self
             .dispatch_remote_runtime_consumers(domain, unit, batch)
             .await;
         batch.ack_success();
-        result
+        OwnerFanoutOutcome::Completed(result)
     }
 
     /// Hands a batch another node's relay owner routed here to the runtime consumers this node runs
@@ -2473,6 +2769,7 @@ impl Runtime {
         )
     }
 
+    #[cfg(test)]
     pub(super) async fn fanout_relay_owner_batch(
         &self,
         domain: &DomainName,
@@ -2482,11 +2779,45 @@ impl Runtime {
         branches: &mut RelayOwnerBranchState,
         batch: &RelayRecordBatch,
     ) -> RelayDispatchResult {
+        match self
+            .fanout_relay_owner_batch_with_stopping(
+                OwnerFanoutTarget {
+                    domain,
+                    relay,
+                    unit,
+                },
+                services,
+                branches,
+                batch,
+                None,
+            )
+            .await
+        {
+            OwnerFanoutOutcome::Completed(result) => result,
+            OwnerFanoutOutcome::HoldWhileStopping => {
+                unreachable!("without a domain stopping watcher, fan-out never yields to hold")
+            }
+        }
+    }
+
+    pub(super) async fn fanout_relay_owner_batch_with_stopping(
+        &self,
+        target: OwnerFanoutTarget<'_>,
+        services: &RelayBoundaryServices,
+        branches: &mut RelayOwnerBranchState,
+        batch: &RelayRecordBatch,
+        domain_stopping: Option<&mut watch::Receiver<DomainStopping>>,
+    ) -> OwnerFanoutOutcome {
+        let OwnerFanoutTarget {
+            domain,
+            relay,
+            unit,
+        } = target;
         // A drop removed the relay with every consumer of it, so what its owner still holds is
         // released as done rather than handed on.
         if services.is_dropped() {
             batch.ack_success();
-            return Ok(());
+            return OwnerFanoutOutcome::Completed(Ok(()));
         }
         let branch = match batch.key.as_ref() {
             Some(key) => self.follow_relay_owner_branch(domain, relay, unit, branches, key),
@@ -2506,16 +2837,18 @@ impl Runtime {
             batch.domain_timestamp(),
         );
         services.observe_owner_buffer_length(unit, &metrics);
-        let result = services
-            .fanout_owner_batch(
-                domain,
-                relay,
-                unit,
+        let outcome = services
+            .fanout_owner_batch_with_stopping(
+                target,
                 batch,
                 &self.inner.fault_injection,
                 &branches.owner_stop,
+                domain_stopping,
             )
             .await;
+        if matches!(outcome, OwnerFanoutOutcome::HoldWhileStopping) {
+            return outcome;
+        }
         self.inner
             .fault_injection
             .mark_owner_relay_fanout_complete(domain);
@@ -2524,7 +2857,7 @@ impl Runtime {
         if matches!(branch, RelayOwnerBatchBranch::Removed) {
             services.remove_branch_slots(&batch.key);
         }
-        result
+        outcome
     }
 
     /// The part of `key`'s branch in this relay owner: the part it holds, or, on the branch's
@@ -2690,6 +3023,10 @@ impl Runtime {
             owner_buffer: owner_buffer.clone(),
             armed: true,
         };
+        let mut domain_stopping = self
+            .domain_clock_lifecycle(&domain)
+            .ok()
+            .map(|clock| clock.follow_stopping());
         let task = nervix_primitives::task::spawn(async move {
             let mut release = release;
             let mut branches = RelayOwnerBranchState {
@@ -2699,8 +3036,33 @@ impl Runtime {
                 parametrizer,
                 owner_stop: shutdown_rx.clone(),
             };
+            let mut held_unplaced =
+                VecDeque::<(RelayRecordBatch, RelayOwnerBatchCompletion)>::new();
+            let target = OwnerFanoutTarget {
+                domain: &domain,
+                relay: &relay,
+                unit,
+            };
             loop {
                 nervix_primitives::task::consume_budget().await;
+                if !held_unplaced.is_empty() {
+                    let mut held_context = HeldUnplacedContext {
+                        runtime: &runtime,
+                        target,
+                        services: &services,
+                        branches: &mut branches,
+                        followed_parametrizer: followed_parametrizer.as_ref(),
+                        partition_changes: &mut partition_changes,
+                        shutdown_rx: &mut shutdown_rx,
+                        receiver: &mut receiver,
+                        domain_stopping: &mut domain_stopping,
+                        held_unplaced: &mut held_unplaced,
+                    };
+                    if matches!(held_context.step().await, HeldUnplacedLoop::Stop) {
+                        break;
+                    }
+                    continue;
+                }
                 nervix_primitives::select! {
                     biased;
                     changed = shutdown_rx.changed() => {
@@ -2721,21 +3083,28 @@ impl Runtime {
                         let Some(batch) = batch else {
                             break;
                         };
-                        let _completion = services.begin_owner_batch_completion(unit);
-                        runtime
-                            .fanout_relay_owner_batch(
-                                &domain,
-                                &relay,
-                                unit,
+                        let completion = services.begin_owner_batch_completion(unit);
+                        match runtime
+                            .fanout_relay_owner_batch_with_stopping(
+                                target,
                                 &services,
                                 &mut branches,
                                 &batch,
+                                domain_stopping.as_mut(),
                             )
                             .await
-                            .discarded(
-                                "the batch is acknowledged inside the fanout, and the owner task \
-                                 has no second consumer for a rejected copy",
-                            );
+                        {
+                            OwnerFanoutOutcome::Completed(result) => {
+                                result.discarded(
+                                    "the batch is acknowledged inside the fanout, and the owner \
+                                     task has no second consumer for a rejected copy",
+                                );
+                                drop(completion);
+                            }
+                            OwnerFanoutOutcome::HoldWhileStopping => {
+                                held_unplaced.push_back((batch, completion));
+                            }
+                        }
                     }
                 }
             }
@@ -2752,6 +3121,7 @@ impl Runtime {
                 .fault_injection
                 .delay_relay_owner_end_if_armed(&domain, &relay)
                 .await;
+            release_held_unplaced_batches(&services, &mut held_unplaced);
             loop {
                 nervix_primitives::task::consume_budget().await;
                 let batch = match receiver.receiver.try_recv() {
@@ -2761,20 +3131,21 @@ impl Runtime {
                     }
                 };
                 let _completion = services.begin_owner_batch_completion(unit);
-                runtime
-                    .fanout_relay_owner_batch(
-                        &domain,
-                        &relay,
-                        unit,
+                if let OwnerFanoutOutcome::Completed(result) = runtime
+                    .fanout_relay_owner_batch_with_stopping(
+                        target,
                         &services,
                         &mut branches,
                         &batch,
+                        None,
                     )
                     .await
-                    .discarded(
+                {
+                    result.discarded(
                         "the batch is acknowledged inside the fanout, and the owner task has no \
                          second consumer for a rejected copy",
                     );
+                }
             }
             services.observe_owner_buffer_length(unit, &branches.global_metrics);
             services.deactivate_owner_buffer(unit, &owner_buffer);
@@ -2787,6 +3158,209 @@ impl Runtime {
             release.armed = false;
         });
         Ok(RelayOwnerTask { shutdown, task })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct OwnerFanoutTarget<'a> {
+    domain: &'a DomainName,
+    relay: &'a RelayName,
+    unit: Unit,
+}
+
+#[cfg(test)]
+impl<'a> OwnerFanoutTarget<'a> {
+    pub(super) const fn new(domain: &'a DomainName, relay: &'a RelayName, unit: Unit) -> Self {
+        Self {
+            domain,
+            relay,
+            unit,
+        }
+    }
+}
+
+pub(super) enum OwnerFanoutOutcome {
+    Completed(RelayDispatchResult),
+    /// An active consumer of the unit is unplaced while the domain is stopping on this node, so
+    /// the owner task holds the batch (and drains remaining in-flight batches behind its buffer)
+    /// so upstream routes rest and teardown can cut them cleanly.
+    HoldWhileStopping,
+}
+
+enum UnplacedWaitOutcome {
+    ConsumersChanged,
+    OwnerStopped,
+    DomainStopping,
+}
+
+enum HeldUnplacedLoop {
+    Continue,
+    Stop,
+}
+
+enum HeldUnplacedWait {
+    Continue,
+    Stop,
+    Admit(RelayRecordBatch),
+}
+
+struct HeldUnplacedAcks<'a>(&'a VecDeque<(RelayRecordBatch, RelayOwnerBatchCompletion)>);
+
+impl AcknowledgementKeepalive for HeldUnplacedAcks<'_> {
+    fn keep_alive(&self) {
+        for (batch, _) in self.0 {
+            batch.keep_alive();
+        }
+    }
+
+    fn needs_keepalive(&self) -> bool {
+        self.0.iter().any(|(batch, _)| batch.needs_keepalive())
+    }
+}
+
+fn release_held_unplaced_batches(
+    services: &RelayBoundaryServices,
+    held: &mut VecDeque<(RelayRecordBatch, RelayOwnerBatchCompletion)>,
+) {
+    while let Some((batch, _completion)) = held.pop_front() {
+        if services.is_dropped() {
+            batch.ack_success();
+        } else {
+            let _ = RelayRejection::refuse(&batch, RelayRefusal::ConsumerUnplaced);
+            batch.ack_success();
+        }
+    }
+}
+
+async fn wait_domain_stopping_change(
+    domain_stopping: Option<&mut watch::Receiver<DomainStopping>>,
+) {
+    match domain_stopping {
+        Some(stopping) => {
+            let _ = stopping.changed().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+struct HeldUnplacedContext<'a> {
+    runtime: &'a Runtime,
+    target: OwnerFanoutTarget<'a>,
+    services: &'a RelayBoundaryServices,
+    branches: &'a mut RelayOwnerBranchState,
+    followed_parametrizer: Option<&'a ParametrizerName>,
+    partition_changes: &'a mut Option<watch::Receiver<u64>>,
+    shutdown_rx: &'a mut watch::Receiver<bool>,
+    receiver: &'a mut RelayRuntimeFanIn,
+    domain_stopping: &'a mut Option<watch::Receiver<DomainStopping>>,
+    held_unplaced: &'a mut VecDeque<(RelayRecordBatch, RelayOwnerBatchCompletion)>,
+}
+
+impl HeldUnplacedContext<'_> {
+    async fn step(&mut self) -> HeldUnplacedLoop {
+        let Self {
+            runtime,
+            target,
+            services,
+            branches,
+            followed_parametrizer,
+            partition_changes,
+            shutdown_rx,
+            receiver,
+            domain_stopping,
+            held_unplaced,
+        } = self;
+        let OwnerFanoutTarget { domain, unit, .. } = *target;
+        if services.is_dropped() {
+            release_held_unplaced_batches(services, held_unplaced);
+            return HeldUnplacedLoop::Continue;
+        }
+        if !services.fanout.has_unplaced_consumer(unit) {
+            if let Some((batch, completion)) = held_unplaced.pop_front() {
+                match runtime
+                    .fanout_relay_owner_batch_with_stopping(
+                        *target,
+                        services,
+                        branches,
+                        &batch,
+                        domain_stopping.as_mut(),
+                    )
+                    .await
+                {
+                    OwnerFanoutOutcome::Completed(result) => {
+                        result.discarded(
+                            "the batch is acknowledged inside the fanout, and the owner task has \
+                             no second consumer for a rejected copy",
+                        );
+                        drop(completion);
+                    }
+                    OwnerFanoutOutcome::HoldWhileStopping => {
+                        held_unplaced.push_front((batch, completion));
+                    }
+                }
+            }
+            return HeldUnplacedLoop::Continue;
+        }
+        let mut unplaced_changes = services.fanout.subscribe_unplaced_consumers();
+        unplaced_changes.mark_unchanged();
+        if services.is_dropped() || !services.fanout.has_unplaced_consumer(unit) {
+            return HeldUnplacedLoop::Continue;
+        }
+        if *shutdown_rx.borrow() {
+            return HeldUnplacedLoop::Stop;
+        }
+        let is_stopping = domain_stopping
+            .as_ref()
+            .is_some_and(|stopping| *stopping.borrow() != DomainStopping::Nowhere);
+        let step = services
+            .remote_ack_timing
+            .keep_alive_while_pending(&HeldUnplacedAcks(held_unplaced), async {
+                nervix_primitives::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            HeldUnplacedWait::Stop
+                        } else {
+                            HeldUnplacedWait::Continue
+                        }
+                    }
+                    changed = unplaced_changes.changed() => {
+                        if changed.is_err() {
+                            HeldUnplacedWait::Stop
+                        } else {
+                            HeldUnplacedWait::Continue
+                        }
+                    }
+                    () = until_branch_partition_change(
+                        runtime,
+                        domain,
+                        *followed_parametrizer,
+                        unit,
+                        partition_changes,
+                    ) => {
+                        branches.follow_partition(runtime, domain, unit, services);
+                        HeldUnplacedWait::Continue
+                    }
+                    batch = receiver.recv_held(), if is_stopping => match batch {
+                        Some(batch) => HeldUnplacedWait::Admit(batch),
+                        None => HeldUnplacedWait::Stop,
+                    },
+                    () = wait_domain_stopping_change(domain_stopping.as_mut()) => {
+                        HeldUnplacedWait::Continue
+                    }
+                }
+            })
+            .await;
+        match step {
+            HeldUnplacedWait::Admit(batch) => {
+                let completion = services.begin_owner_batch_completion(unit);
+                services.observe_owner_buffer_length(unit, &branches.global_metrics);
+                held_unplaced.push_back((batch, completion));
+                HeldUnplacedLoop::Continue
+            }
+            HeldUnplacedWait::Continue => HeldUnplacedLoop::Continue,
+            HeldUnplacedWait::Stop => HeldUnplacedLoop::Stop,
+        }
     }
 }
 

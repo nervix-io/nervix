@@ -34,6 +34,8 @@ pub(in crate::runtime) enum RelayRefusal {
     AttachedConsumerUnavailable,
     #[error("no attached consumer of the relay runs on the node the batch was routed to")]
     NoAttachedConsumerOnNode,
+    #[error("a consumer of the relay has no assigned node")]
+    ConsumerUnplaced,
     #[error("relay owner buffer is unavailable")]
     OwnerBufferUnavailable,
     #[error("relay partition routing changed before owner fan-out")]

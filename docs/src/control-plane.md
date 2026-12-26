@@ -1063,6 +1063,13 @@ still hold one of their records, so that entity cannot freeze while a record is 
 Every phase stays in force until the whole hold has drained, so what a phase froze stays frozen until
 the whole hold freezes it. A frozen unit holds nothing, so it answers each force flush at once,
 without releasing anything: a later step of the same hold can need the domain's next flush, which
+
+When failover or reconciliation leaves an active consumer unit assigned to no node because every
+remaining node is cordoned or stopping (`owner=-`), the committed schedule still records that unit
+as unplaced rather than dropped. Each relay owner that feeds an unplaced consumer unit pauses
+fan-out for that unit through backpressure (releasing its hand-on permits while waiting so the
+later schedule update that places or drops the unit installs cleanly) and resumes delivering the
+held batches automatically as soon as placement is restored.
 starts only once every participant answered the one before.
 A move without such a relay or entity closes everything at once.
 

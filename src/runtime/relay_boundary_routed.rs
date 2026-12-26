@@ -85,6 +85,43 @@ impl RemoteRuntimeConsumer {
     }
 }
 
+/// The relay units of one owned relay that have at least one active, non-dropped consumer
+/// (processor, emitter or reingestor) assigned to no cluster node in the current schedule.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(in crate::runtime) struct UnplacedRuntimeConsumers {
+    /// Whether at least one whole-relay consumer (covering every unit) has no assigned node.
+    pub(in crate::runtime) whole_relay: bool,
+    /// Specific partition units that have an unplaced consumer.
+    pub(in crate::runtime) units: BTreeSet<Unit>,
+}
+
+impl UnplacedRuntimeConsumers {
+    pub(in crate::runtime) fn is_empty(&self) -> bool {
+        !self.whole_relay && self.units.is_empty()
+    }
+
+    pub(in crate::runtime) fn covers(&self, unit: Unit) -> bool {
+        self.whole_relay || self.units.contains(&unit)
+    }
+
+    pub(in crate::runtime) fn record(&mut self, unit: Option<Unit>) {
+        match unit {
+            None => self.whole_relay = true,
+            Some(unit) => {
+                self.units.insert(unit);
+            }
+        }
+    }
+
+    /// Whether every unit `self` marks unplaced is also marked unplaced by `current`.
+    pub(in crate::runtime) fn is_subset_of(&self, current: &Self) -> bool {
+        if current.whole_relay {
+            return true;
+        }
+        !self.whole_relay && self.units.is_subset(&current.units)
+    }
+}
+
 /// How a batch reaches this node's runtime consumers of a relay, which decides what reaching no
 /// attached consumer here means.
 #[derive(Debug, Clone, Copy)]

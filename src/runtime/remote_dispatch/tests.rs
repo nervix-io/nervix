@@ -1097,6 +1097,402 @@ async fn a_stopping_owner_fails_a_batch_a_swap_holds_back() {
     drop(lease);
 }
 
+/// While a consumer of the relay is unplaced, the owner pauses without holding its dispatch gate
+/// permits so a schedule swap that places the consumer completes without deadlocking, and the
+/// original held batch is delivered once placement returns.
+#[nervix_primitives::test]
+async fn an_owner_batch_pauses_while_a_consumer_is_unplaced_and_delivers_once_placed() {
+    let services = test_relay_boundary_services();
+    let mut unplaced = UnplacedRuntimeConsumers::default();
+    unplaced.record(None);
+    services.replace_unplaced_runtime_consumers(unplaced);
+
+    let (acks, completion) = AckSet::root();
+    let mut batch = quiesce_test_batch();
+    batch.acks = vec![acks];
+    let (_owner_runs, owner_stop) = watch::channel(false);
+    let owner_services = services.clone();
+    let owner = nervix_primitives::task::spawn(async move {
+        owner_services
+            .fanout_owner_batch(
+                &domain("default"),
+                &named("orders"),
+                Unit::SINGLE,
+                &batch,
+                &ConfiguredFaultInjection::default(),
+                &owner_stop,
+            )
+            .await
+    });
+    nervix_primitives::task::yield_now().await;
+    assert!(
+        !owner.is_finished(),
+        "an owner batch waits while a consumer is unplaced"
+    );
+    let mut completion = std::pin::pin!(completion.wait());
+    assert!(
+        timeout(Duration::from_millis(20), &mut completion)
+            .await
+            .is_err(),
+        "the batch is never acknowledged while its consumer is unplaced"
+    );
+
+    // Schedule installation engages the relay dispatch gate while the owner is paused. Because
+    // the paused owner released its hand-on permits before waiting, the swap acquires the gate
+    // without deadlocking.
+    let mut lease = RelayDispatchGateLease::engage(
+        services.fanout.dispatch_gate(),
+        Instant::now() + Duration::from_secs(1),
+        "consumer placed onto this node",
+    );
+    assert!(
+        timeout(Duration::from_secs(1), lease.wait_quiescent())
+            .await
+            .expect("engaging the dispatch gate while paused must not deadlock"),
+        "the gate must become quiescent while the owner waits for placement"
+    );
+    let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
+    services.replace_unplaced_runtime_consumers(UnplacedRuntimeConsumers::default());
+    drop(lease);
+
+    timeout(Duration::from_secs(1), owner)
+        .await
+        .expect("placing the consumer wakes the paused owner")
+        .expect("the owner task joins")
+        .expect("the original held batch reaches the newly placed consumer");
+    consumer
+        .recv()
+        .await
+        .expect("the newly placed consumer receives the held batch")
+        .ack_success();
+    assert_eq!(
+        timeout(Duration::from_secs(1), &mut completion)
+            .await
+            .expect("delivering the held batch resolves its root ACK"),
+        AckOutcome::Ack
+    );
+}
+
+/// When a stopping owner tears down while a batch is paused for an unplaced consumer, the batch
+/// fails its acknowledgements with the dedicated refusal cause instead of confirming delivery.
+#[nervix_primitives::test]
+async fn a_stopping_owner_refuses_a_batch_paused_for_an_unplaced_consumer() {
+    let services = test_relay_boundary_services();
+    let mut unplaced = UnplacedRuntimeConsumers::default();
+    unplaced.record(None);
+    services.replace_unplaced_runtime_consumers(unplaced);
+
+    let (acks, completion) = AckSet::root();
+    let mut batch = quiesce_test_batch();
+    batch.acks = vec![acks];
+    let (stop, owner_stop) = watch::channel(false);
+    let owner_services = services.clone();
+    let owner = nervix_primitives::task::spawn(async move {
+        owner_services
+            .fanout_owner_batch(
+                &domain("default"),
+                &named("orders"),
+                Unit::SINGLE,
+                &batch,
+                &ConfiguredFaultInjection::default(),
+                &owner_stop,
+            )
+            .await
+    });
+    nervix_primitives::task::yield_now().await;
+    assert!(!owner.is_finished());
+
+    stop.send_replace(true);
+    let result = timeout(Duration::from_secs(1), owner)
+        .await
+        .expect("stopping the owner wakes the paused fan-out")
+        .expect("the owner task joins");
+    assert!(result.is_err());
+    let AckOutcome::NoAck(reason) = completion.wait().await else {
+        panic!("a stopping owner must refuse a paused batch rather than acknowledge it");
+    };
+    assert_eq!(reason, "a consumer of the relay has no assigned node");
+}
+
+/// When the domain begins stopping while a batch is paused for an unplaced consumer, fan-out
+/// yields `HoldWhileStopping` without settling the batch's ACK so the owner task can drain
+/// upstream routes into its held queue and either replay them if the stop is cancelled or refuse
+/// them at teardown.
+#[nervix_primitives::test]
+async fn a_domain_stop_yields_a_paused_unplaced_batch_to_hold_without_acking() {
+    let services = test_relay_boundary_services();
+    let mut unplaced = UnplacedRuntimeConsumers::default();
+    unplaced.record(None);
+    services.replace_unplaced_runtime_consumers(unplaced);
+
+    let (acks, completion) = AckSet::root();
+    let mut batch = quiesce_test_batch();
+    batch.acks = vec![acks];
+    let (_owner_runs, owner_stop) = watch::channel(false);
+    let (domain_stop_tx, mut domain_stop_rx) =
+        watch::channel(crate::runtime::domain_clock::DomainStopping::Nowhere);
+    let owner_services = services.clone();
+    let batch_for_owner = batch.clone();
+    let owner = nervix_primitives::task::spawn(async move {
+        let domain_name = domain("default");
+        let relay_name = named("orders");
+        owner_services
+            .fanout_owner_batch_with_stopping(
+                crate::runtime::relay_boundary::OwnerFanoutTarget::new(
+                    &domain_name,
+                    &relay_name,
+                    Unit::SINGLE,
+                ),
+                &batch_for_owner,
+                &ConfiguredFaultInjection::default(),
+                &owner_stop,
+                Some(&mut domain_stop_rx),
+            )
+            .await
+    });
+    nervix_primitives::task::yield_now().await;
+    assert!(!owner.is_finished());
+
+    domain_stop_tx.send_replace(crate::runtime::domain_clock::DomainStopping::EveryNode);
+    let outcome = timeout(Duration::from_secs(1), owner)
+        .await
+        .expect("domain stop must wake the paused fan-out")
+        .expect("the owner task joins");
+    assert!(matches!(
+        outcome,
+        crate::runtime::relay_boundary::OwnerFanoutOutcome::HoldWhileStopping
+    ));
+    let mut completion = std::pin::pin!(completion.wait());
+    assert!(
+        timeout(Duration::from_millis(20), &mut completion)
+            .await
+            .is_err(),
+        "yielding to hold must not acknowledge or refuse the batch prematurely"
+    );
+    drop(batch);
+}
+
+/// Dropping the unplaced consumer (or dropping the relay itself) wakes a paused owner batch and
+/// releases it as done.
+#[nervix_primitives::test]
+async fn dropping_an_unplaced_consumer_or_relay_releases_the_paused_batch() {
+    let services = test_relay_boundary_services();
+    let mut unplaced = UnplacedRuntimeConsumers::default();
+    unplaced.record(None);
+    services.replace_unplaced_runtime_consumers(unplaced);
+
+    let (acks, completion) = AckSet::root();
+    let mut batch = quiesce_test_batch();
+    batch.acks = vec![acks];
+    let (_owner_runs, owner_stop) = watch::channel(false);
+    let owner_services = services.clone();
+    let owner_stop_first = owner_stop.clone();
+    let owner = nervix_primitives::task::spawn(async move {
+        owner_services
+            .fanout_owner_batch(
+                &domain("default"),
+                &named("orders"),
+                Unit::SINGLE,
+                &batch,
+                &ConfiguredFaultInjection::default(),
+                &owner_stop_first,
+            )
+            .await
+    });
+    nervix_primitives::task::yield_now().await;
+    assert!(!owner.is_finished());
+
+    services.withdraw_dropped_unplaced_runtime_consumers(UnplacedRuntimeConsumers::default());
+    timeout(Duration::from_secs(1), owner)
+        .await
+        .expect("withdrawing the dropped consumer wakes the paused batch")
+        .expect("the owner task joins")
+        .expect("a dropped consumer leaves nothing to wait for");
+    assert_eq!(completion.wait().await, AckOutcome::Ack);
+
+    // Same when the relay itself is marked dropped while paused.
+    let mut unplaced = UnplacedRuntimeConsumers::default();
+    unplaced.record(None);
+    services.replace_unplaced_runtime_consumers(unplaced);
+    let (acks2, completion2) = AckSet::root();
+    let mut batch2 = quiesce_test_batch();
+    batch2.acks = vec![acks2];
+    let owner_services2 = services.clone();
+    let owner2 = nervix_primitives::task::spawn(async move {
+        owner_services2
+            .fanout_owner_batch(
+                &domain("default"),
+                &named("orders"),
+                Unit::SINGLE,
+                &batch2,
+                &ConfiguredFaultInjection::default(),
+                &owner_stop,
+            )
+            .await
+    });
+    nervix_primitives::task::yield_now().await;
+    assert!(!owner2.is_finished());
+
+    services.mark_dropped();
+    timeout(Duration::from_secs(1), owner2)
+        .await
+        .expect("marking the relay dropped wakes the paused batch")
+        .expect("the owner task joins")
+        .expect("a dropped relay releases its batch as done");
+    assert_eq!(completion2.wait().await, AckOutcome::Ack);
+}
+
+/// On a partitioned relay, an unplaced consumer on partition 1 pauses only partition 1 and reports
+/// partition 1's work as held for a stop, while partition 0 continues delivering normally.
+#[nervix_primitives::test]
+async fn an_unplaced_partition_pauses_only_its_unit_and_counts_as_held_for_stop() {
+    let partitioning = RelayPartitioning::of_partitions(
+        nervix_models::ResolvedParametrizerPartitions::Direct(nonzero_ext::nonzero!(2u16)),
+    );
+    let services = Arc::new(RelayBoundaryServices::new(
+        RelayBoundaryFanout::direct(
+            nonzero_ext::nonzero!(4usize),
+            &crate::runtime::relay_boundary::test_held_memory(),
+        ),
+        0,
+        0,
+        Vec::new(),
+        None,
+        partitioning,
+        Arc::new(AckRootTracker::default()),
+    ));
+    let p0 = Unit::partition(0);
+    let p1 = Unit::partition(1);
+    let mut consumer_p0 = services.add_local_unit_runtime_consumer(AckMode::Attached, p0);
+    let mut unplaced = UnplacedRuntimeConsumers::default();
+    unplaced.record(Some(p1));
+    services.replace_unplaced_runtime_consumers(unplaced);
+
+    // Partition 0 delivers immediately even while partition 1 is unplaced.
+    let (ack0, completion0) = AckSet::root();
+    let mut batch0 = quiesce_test_batch();
+    batch0.acks = vec![ack0];
+    let (_owner_runs, owner_stop) = watch::channel(false);
+    timeout(
+        Duration::from_secs(1),
+        services.fanout_owner_batch(
+            &domain("default"),
+            &named("orders"),
+            p0,
+            &batch0,
+            &ConfiguredFaultInjection::default(),
+            &owner_stop,
+        ),
+    )
+    .await
+    .expect("placed partition 0 must not pause")
+    .expect("partition 0 delivers");
+    consumer_p0
+        .recv()
+        .await
+        .expect("partition 0 consumer receives its batch")
+        .ack_success();
+    assert_eq!(completion0.wait().await, AckOutcome::Ack);
+
+    // Partition 1 pauses, and a stop observation classifies its transit batch as held rather than
+    // in motion.
+    services.begin_owner_admission(p1).accept();
+    let (ack1, completion1) = AckSet::root();
+    let mut batch1 = quiesce_test_batch();
+    batch1.acks = vec![ack1];
+    let owner_services = services.clone();
+    let owner1 = nervix_primitives::task::spawn(async move {
+        let _completion = owner_services.begin_owner_batch_completion(p1);
+        owner_services
+            .fanout_owner_batch(
+                &domain("default"),
+                &named("orders"),
+                p1,
+                &batch1,
+                &ConfiguredFaultInjection::default(),
+                &owner_stop,
+            )
+            .await
+    });
+    nervix_primitives::task::yield_now().await;
+    assert!(!owner1.is_finished());
+    assert_eq!(services.fanout.outstanding_work_for_stop(), (0, 1));
+
+    let mut consumer_p1 = services.add_local_unit_runtime_consumer(AckMode::Attached, p1);
+    services.replace_unplaced_runtime_consumers(UnplacedRuntimeConsumers::default());
+    timeout(Duration::from_secs(1), owner1)
+        .await
+        .expect("placing partition 1 wakes its paused batch")
+        .expect("the owner task joins")
+        .expect("partition 1 delivers once placed");
+    consumer_p1
+        .recv()
+        .await
+        .expect("partition 1 consumer receives its held batch")
+        .ack_success();
+    assert_eq!(completion1.wait().await, AckOutcome::Ack);
+}
+
+/// `unplaced_runtime_consumers_leaving_out` records unplaced reingestors and skips entities
+/// listed in `left_out` (dropped consumers).
+#[test]
+fn unplaced_runtime_consumers_leaving_out_records_unplaced_and_skips_dropped() {
+    let domain = domain("default");
+    let fixture = EntrypointTestDomain {
+        relays: &["incoming", "outgoing"],
+        fields: &[("value", nervix_models::ParseAsType::I64)],
+        branch_fields: &[],
+    };
+    let reingestor = nervix_models::CreateReingestor {
+        labels: Default::default(),
+        name: named("repartition"),
+        from: nervix_models::ProcessorInputs::single(named("incoming")),
+        output_routes: with_inherit_all(nervix_models::ProcessorOutputs::single(named("outgoing")))
+            .with_flush_policy(FlushPolicy::Immediate)
+            .with_parametrization(nervix_models::RouteParametrization::Unparametrized),
+        mode: AckMode::Attached,
+        materialized_state: Vec::new(),
+        filter_where: None,
+        error_arms: nervix_models::ErrorArms::NONE,
+    };
+    let plans = fixture.plans(
+        &domain,
+        vec![nervix_models::Model::Reingestor(reingestor.clone())],
+    );
+    let owner = ClusterNodeName::parse("node-1").assured("the fixture node name is valid");
+    let mut scheduled = plans.scheduled;
+    for (node, placement) in scheduled.placement.nodes_mut() {
+        if node.kind == ModelKind::Reingestor {
+            placement.place_every_unit(None, Vec::new());
+        } else {
+            placement.place_every_unit(Some(owner.clone()), vec![owner.clone()]);
+        }
+    }
+    let revision = ExecutionRevision::from_scheduled(&scheduled)
+        .assured("the fixture schedule resolves its complete execution plans");
+
+    let unplaced = Runtime::unplaced_runtime_consumers_for_revision(&revision, &owner);
+    assert!(
+        unplaced
+            .get(&named::<RelayName>("incoming"))
+            .is_some_and(|entry| entry.covers(Unit::SINGLE)),
+        "the owned relay must record its unplaced reingestor"
+    );
+    assert!(!unplaced.contains_key(&named::<RelayName>("outgoing")));
+
+    let left_out = [NodeRef::new(
+        ModelKind::Reingestor,
+        ModelName::from(&reingestor.name),
+    )]
+    .into_iter()
+    .collect::<HashSet<_>>();
+    let after_drop = Runtime::unplaced_runtime_consumers_leaving_out(&revision, &owner, &left_out);
+    assert!(
+        after_drop.is_empty(),
+        "a dropped consumer listed in left_out must not mark the relay unplaced"
+    );
+}
+
 /// The process epoch of the receiver run that admits the forwarded fixtures.
 const RECEIVER_RUN: u64 = 9;
 
