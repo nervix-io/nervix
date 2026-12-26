@@ -597,10 +597,7 @@ impl Runtime {
             {
                 return None;
             }
-            match execution.revision.partition_epochs.get(parametrizer) {
-                Some(epoch) => epoch.number,
-                None => PartitionEpochNumber::FIRST,
-            }
+            execution.revision.partition_epoch_of(parametrizer)
         };
         let subject = BranchPartitionSubject {
             domain: domain.clone(),

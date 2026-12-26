@@ -4349,6 +4349,13 @@ finds there is only to be forgotten: a key it holds, and also one that has ended
 since, which would begin there again otherwise. No catalog names an inherited key, which leaves its
 former partition by `TTL` then.
 
+For that, the first catalog a claimant reads has to name every key the former partition will have for
+it. A node builds the partitions of the new count before it goes by them. If it cannot install the
+rest of the plan, it goes back to the partitions of the count before. Those take new keys until the
+node applies the plan again. So a node refuses the catalog of a former partition until it has
+installed the plan, and the claimant asks again in its next maintenance pass. A record that waits for
+its key needs no catalog and is not held up by this.
+
 A claimant reads the catalogs one after another. One that it cannot read, because the partition's
 node is out of reach, keeps no key of the others from being taken over.
 

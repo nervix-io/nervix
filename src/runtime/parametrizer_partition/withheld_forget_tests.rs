@@ -8,12 +8,13 @@
 //!   key which cannot move yet keeps no other one from leaving; that a former partition which starts
 //!   again from an older copy forgets a key once more, that it is asked for that only once its owner
 //!   was heard from, that a key which ended meanwhile does not begin again, and that it ends no key
-//!   only because it was asked for it; that a former partition out of reach holds back only its own
-//!   keys; that the wait ends with the return of such a node; that it holds back nothing else, neither
-//!   a record nor a takeover, nor a key it has no state of, nor an older record that still arrives in
-//!   the former partition; that a node without state of the key holds nothing back; that the schedule
-//!   which replaces such a node names whom the partition waits for from then on; and that a key
-//!   counts only in the partition it lives in.
+//!   only because it was asked for it; that a key which began after its node failed to change the
+//!   count is not taken for such an ended one; that a former partition out of reach holds back only
+//!   its own keys; that the wait ends with the return of such a node; that it holds back nothing
+//!   else, neither a record nor a takeover, nor a key it has no state of, nor an older record that
+//!   still arrives in the former partition; that a node without state of the key holds nothing back;
+//!   that the schedule which replaces such a node names whom the partition waits for from then on;
+//!   and that a key counts only in the partition it lives in.
 //! - **Depends on.** The production schedule application and partition owner services of one node,
 //!   and the transports of two more.
 //! - **Must not know.** How a node tells from its tables that a key's state may go.
@@ -587,6 +588,91 @@ async fn a_key_that_ended_is_only_forgotten_where_it_came_back() {
         node.pending(&moving.epoch),
         0,
         "no partition holds a key to move"
+    );
+}
+
+/// A node builds the partitions of the next count before it goes by them. If it fails to change
+/// after that, it goes on with the count before and can take new keys. So what its next partitions
+/// said until then does not tell which keys they will have. The new partition of such a key takes it
+/// over once the node has changed after all.
+#[nervix_primitives::test]
+async fn a_key_moves_that_began_after_its_node_failed_to_change_the_count() {
+    let cluster = Cluster::start().await;
+    cluster.reaches(&[&cluster.second]);
+    let node = &cluster.node;
+    let former = TestNode::start().await;
+    cluster
+        .second
+        .transport
+        .register_handler::<BranchClaimRequest, _, _>({
+            let runtime = former.runtime.clone();
+            move |_context, BranchClaimRequest(request)| {
+                let runtime = runtime.clone();
+                async move {
+                    PartitionTransitionResponse {
+                        result: runtime.answer_partition_transition(request).await,
+                    }
+                }
+            }
+        })
+        .assured("the node hears claimants in this one place");
+    let (from, to) = (direct(4), direct(8));
+    let (holder, claimant) = (Unit::partition(1), Unit::partition(5));
+    let key = moved_tenants(from, holder, to, claimant)
+        .next()
+        .assured("some tenant of ten thousand moves between the two partitions");
+    let elsewhere = |epoch: &ParametrizerPartitionEpoch| {
+        with_partition_on(scheduled(epoch), holder, cluster.second.name.clone())
+    };
+    let (before, after) = (first_epoch(from), changed_epoch(from, to));
+    node.apply(&elsewhere(&before)).await;
+    former.apply(&scheduled(&before)).await;
+
+    let running = former
+        .runtime
+        .snapshot_parametrizer_partition_services(&domain("default"));
+    let revision = ExecutionRevision::from_scheduled(&scheduled(&after))
+        .assured("the change forms a complete revision");
+    former
+        .runtime
+        .install_parametrizer_partitions(&domain("default"), &revision, &local())
+        .await
+        .assured("the node builds the partitions of the change");
+    former.end_maintenance();
+    node.apply(&elsewhere(&after)).await;
+    node.activate().await;
+    let table_of_former = TestBranchPartition {
+        service: node.service(holder),
+    };
+    table_of_former
+        .receive_complete_table(1, None::<(BranchKey, u64)>)
+        .await;
+    node.take_keys_over(claimant).await;
+
+    former
+        .runtime
+        .restore_parametrizer_partition_services(&domain("default"), running)
+        .await;
+    let lifetime = former
+        .place(&key, at(1))
+        .await
+        .assured("the node still goes by the count before");
+    former.apply(&scheduled(&after)).await;
+    former.activate().await;
+    assert!(former.holds(holder, &key).await, "the key has yet to move");
+    table_of_former
+        .receive_complete_table(2, [(key.clone(), lifetime)])
+        .await;
+    for _ in 0..3 {
+        node.take_keys_over(claimant).await;
+    }
+    assert!(
+        node.holds(claimant, &key).await,
+        "the new partition took the key over"
+    );
+    assert!(
+        !former.holds(holder, &key).await,
+        "the former partition was told where the key lies"
     );
 }
 

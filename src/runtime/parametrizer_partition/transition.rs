@@ -112,10 +112,12 @@ enum ClaimCatalog {
     /// It has every key. Before it read the catalog, the owner of the other partition was `heard`
     /// from last.
     ///
-    /// That partition can start again later, from a copy of its branches that is older than the last
-    /// forget it confirmed. It keeps the keys which that copy still names, and the change cannot
-    /// end, until it is asked to forget them once more. Its next owner tells this node its complete
-    /// table as it begins. So the catalog is due again once that owner was heard from.
+    /// A node shows a catalog only once it goes by the current count for good, so the other partition
+    /// gets no further key for this one. But it can start again, from a copy of its branches that is
+    /// older than the last forget it confirmed. It keeps the keys which that copy still names, and
+    /// the change cannot end, until it is asked to forget them once more. Its next owner tells this
+    /// node its complete table as it begins. So the catalog is due again once that owner was heard
+    /// from.
     Finished { heard: Option<OwnersWord> },
 }
 

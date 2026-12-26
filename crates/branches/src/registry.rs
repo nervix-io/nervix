@@ -143,8 +143,8 @@ where
     /// What a checkpoint records of every branch, the least recently active first.
     ///
     /// It says nothing of the pins. So it lists a pinned branch where its own activity places it:
-    /// behind every other branch that was not active later. Whoever starts from it lets the same
-    /// branches leave first.
+    /// right before the first other branch that was active later. Whoever starts from it lets the
+    /// same branches leave first.
     pub fn snapshot_entries(&self) -> Vec<BranchSnapshotEntry<K>> {
         if self.pinned.is_empty() {
             return self
@@ -155,19 +155,19 @@ where
         }
         let mut pinned = self.pinned.iter().collect::<Vec<_>>();
         pinned.sort_by_key(|(_, entry)| entry.last_ingestion);
+        let mut pinned = pinned.into_iter().peekable();
         let mut listed = Vec::with_capacity(self.len());
-        for (key, entry) in self.entries.iter().rev() {
-            while let Some((key, later)) =
-                pinned.pop_if(|(_, pinned)| pinned.last_ingestion >= entry.last_ingestion)
+        for (key, entry) in &self.entries {
+            while let Some((key, earlier)) =
+                pinned.next_if(|(_, pinned)| pinned.last_ingestion < entry.last_ingestion)
             {
-                listed.push(later.recorded(key));
+                listed.push(earlier.recorded(key));
             }
             listed.push(entry.recorded(key));
         }
-        for (key, entry) in pinned.into_iter().rev() {
+        for (key, entry) in pinned {
             listed.push(entry.recorded(key));
         }
-        listed.reverse();
         listed
     }
 
@@ -1183,8 +1183,22 @@ mod tests {
         assert_eq!(listed(&registry), [2, 4, 5, 1, 3]);
     }
 
+    /// A branch that another registry gives away enters behind all others, with the older activity it
+    /// had there. A pinned one still leaves before those that were active after it.
     #[test]
-    fn a_snapshot_lists_a_pinned_branch_behind_every_branch_that_was_not_active_later() {
+    fn a_snapshot_lists_a_pinned_branch_before_the_first_one_that_was_active_later() {
+        let mut registry = BranchRegistry::new();
+        registry.insert_restored(1_u8, timestamp(10, 0), 1, 1);
+        registry.insert_restored(2, timestamp(40, 0), 2, 2);
+        registry.pin(&[1, 2]);
+        registry.get_or_create_with(3, timestamp(65, 0), |key| *key);
+        registry.get_or_create_with(4, timestamp(66, 0), |key| *key);
+        registry.insert_restored(5, timestamp(20, 0), 5, 5);
+        assert_eq!(listed(&registry), [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn a_snapshot_places_a_pinned_branch_among_equal_activities_and_around_a_clock_set_back() {
         let active_at = |seconds: [i64; 4]| {
             let mut registry = BranchRegistry::new();
             for (key, second) in (1_u8..).zip(seconds) {
@@ -1199,9 +1213,9 @@ mod tests {
 
         let mut around_a_clock_set_back = active_at([10, 7, 5, 3]);
         around_a_clock_set_back.pin(&[2]);
-        assert_eq!(listed(&around_a_clock_set_back), [1, 3, 4, 2]);
+        assert_eq!(listed(&around_a_clock_set_back), [2, 1, 3, 4]);
         around_a_clock_set_back.pin(&[4]);
-        assert_eq!(listed(&around_a_clock_set_back), [4, 1, 3, 2]);
+        assert_eq!(listed(&around_a_clock_set_back), [4, 2, 1, 3]);
     }
 
     #[test]
