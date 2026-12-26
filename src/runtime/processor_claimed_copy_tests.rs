@@ -159,7 +159,7 @@ async fn a_units_lists_say_which_copy_a_branch_was_claimed_with_while_it_stays_i
 #[nervix_primitives::test]
 async fn a_released_branch_keeps_the_copy_it_was_claimed_with() {
     let mut unit = RepartitionedUnit::replicated(&[]).await;
-    unit.inherit_partitions();
+    unit.decide_inherited_partitions();
     let beta = inherited_tenant_key("beta", 5, PartitionEpochNumber::FIRST);
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let claimed = unit.claimed_with(&beta, LEFT_BEHIND + 1);

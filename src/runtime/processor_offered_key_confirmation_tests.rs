@@ -202,7 +202,7 @@ async fn a_key_its_holder_got_back_is_forgotten_only_while_every_replica_has_it(
 async fn an_offered_copy_older_than_the_units_own_stays_until_the_replica_has_the_key() {
     let beta = inherited_tenant_key("beta", 5, PartitionEpochNumber::FIRST);
     let mut unit = RepartitionedUnit::replicated(&["node-2"]).await;
-    unit.inherit_partitions();
+    unit.decide_inherited_partitions();
     unit.store_claimed_window(&beta).await;
     let restored = unit.restored_branches(&[(&beta, 4)]).await;
     let mut claims = DrivenClaims::begin(&unit, restored);

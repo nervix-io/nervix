@@ -309,6 +309,21 @@ impl RepartitionedUnit {
         self.fixture.template.partition_transition = Some(self.transition.clone());
     }
 
+    /// Has an external producer place the keys under both counts, with every partition's table
+    /// owned on this node so lookups see them without waiting for remote tables.
+    fn decide_inherited_partitions(&mut self) {
+        self.inherit_partitions();
+        for unit in self.transition.units() {
+            self.runtime.install_test_owned_branch_partition_of_epoch(
+                &self.domain,
+                &self.transition.parametrizer,
+                unit,
+                self.transition.epoch,
+                named("node-1"),
+            );
+        }
+    }
+
     /// Has `unit` of the same processor run on this unit's node, where it takes what it is told
     /// through `commands`.
     fn run_beside(&self, unit: Unit, commands: mpsc::Sender<ProcessorNodeCommand>) {

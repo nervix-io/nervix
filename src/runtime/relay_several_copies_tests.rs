@@ -60,12 +60,22 @@ async fn grown_twice() -> ChangingRelay {
         )
     });
     let grown = ParametrizerPartitionEpoch::changed(None, two, three);
-    ChangingRelay::in_epoch(ParametrizerPartitionEpoch::changed(
+    let relay = ChangingRelay::in_epoch(ParametrizerPartitionEpoch::changed(
         Some(&grown),
         three,
         five,
     ))
-    .await
+    .await;
+    for unit in relay.transition(Unit::partition(0)).units() {
+        relay.runtime.install_test_owned_branch_partition_of_epoch(
+            &relay.domain,
+            &named("by_tenant"),
+            unit,
+            relay.epoch.number,
+            named(LOCAL),
+        );
+    }
+    relay
 }
 
 impl ChangingUnit {

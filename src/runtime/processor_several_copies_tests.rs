@@ -83,7 +83,7 @@ impl<'unit> DrivenClaims<'unit> {
 #[nervix_primitives::test]
 async fn every_copy_of_a_claimed_key_stays_until_the_replica_has_it_and_the_oldest_goes_first() {
     let mut unit = RepartitionedUnit::replicated(&["node-2"]).await;
-    unit.inherit_partitions();
+    unit.decide_inherited_partitions();
     let mut newest = AskedHolder::beside(&unit);
     let mut older = AskedHolder::at(&unit, EARLIER_HOLDER);
     let beta = beta();
@@ -112,7 +112,7 @@ async fn every_copy_of_a_claimed_key_stays_until_the_replica_has_it_and_the_olde
 #[nervix_primitives::test]
 async fn a_copy_that_cannot_be_forgotten_keeps_the_newer_one_beside_it() {
     let mut unit = RepartitionedUnit::replicated(&[]).await;
-    unit.inherit_partitions();
+    unit.decide_inherited_partitions();
     let mut newest = AskedHolder::beside(&unit);
     let mut older = AskedHolder::at(&unit, EARLIER_HOLDER);
     let beta = beta();
@@ -145,7 +145,7 @@ async fn a_copy_that_cannot_be_forgotten_keeps_the_newer_one_beside_it() {
 #[nervix_primitives::test]
 async fn the_older_copies_of_a_key_that_goes_on_here_stay_until_the_replica_has_it() {
     let mut unit = RepartitionedUnit::replicated(&["node-2"]).await;
-    unit.inherit_partitions();
+    unit.decide_inherited_partitions();
     let mut older = AskedHolder::beside(&unit);
     let beta = beta();
     unit.store_claimed_window(&beta).await;
@@ -180,7 +180,7 @@ async fn the_older_copies_of_a_key_that_goes_on_here_stay_until_the_replica_has_
 #[nervix_primitives::test]
 async fn a_key_whose_newest_copy_is_gone_goes_on_from_the_next_newest() {
     let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
-    unit.inherit_partitions();
+    unit.decide_inherited_partitions();
     let mut older = AskedHolder::at(&unit, EARLIER_HOLDER);
     let beta = beta();
     let mut claims =
@@ -207,7 +207,7 @@ async fn a_key_whose_newest_copy_is_gone_goes_on_from_the_next_newest() {
 #[nervix_primitives::test]
 async fn a_key_whose_newest_copy_is_gone_goes_on_from_the_units_own_older_one() {
     let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
-    unit.inherit_partitions();
+    unit.decide_inherited_partitions();
     let beta = beta();
     let copies = LocatedKey {
         holder: HOLDER,
@@ -231,7 +231,7 @@ async fn a_key_whose_newest_copy_is_gone_goes_on_from_the_units_own_older_one() 
 #[nervix_primitives::test]
 async fn a_key_that_comes_back_to_a_unit_goes_on_from_its_newest_copy() {
     let mut unit = RepartitionedUnit::replicated(&[]).await;
-    unit.inherit_partitions();
+    unit.decide_inherited_partitions();
     let beta = beta();
     let outdated = OpenBranch {
         key: Some(beta.clone()),
@@ -273,7 +273,7 @@ async fn a_key_that_comes_back_to_a_unit_goes_on_from_its_newest_copy() {
 #[nervix_primitives::test]
 async fn a_replica_with_the_end_of_an_outdated_branch_has_not_confirmed_the_newer_copy() {
     let mut unit = RepartitionedUnit::replicated(&["node-2"]).await;
-    unit.inherit_partitions();
+    unit.decide_inherited_partitions();
     let beta = beta();
     let outdated = || OpenBranch {
         key: Some(beta.clone()),

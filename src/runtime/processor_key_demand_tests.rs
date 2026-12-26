@@ -22,6 +22,7 @@ use nervix_interconnect::{
     InterconnectRequest, PartitionTransitionAnswer, PartitionTransitionRequest,
     PartitionTransitionResponse, ProcessorClaimRequest, ProcessorForgetRequest, Transport,
 };
+use nervix_models::{CheckpointLineage, CheckpointOwners};
 
 use super::*;
 use crate::{
@@ -96,6 +97,17 @@ impl HolderBeside {
             &unit.domain,
             revision,
             DomainRoutingSnapshot::default(),
+        );
+        unit.runtime.publish_unit_state_assignment(
+            unit.lifecycle_placement().unit_ref(),
+            unit_state_assignment(
+                Some(CheckpointOwners {
+                    primary: Some(here.clone()),
+                    executors: BTreeSet::from([here]),
+                    replicas: BTreeSet::new(),
+                }),
+                CheckpointLineage::new(0),
+            ),
         );
         Self {
             forgets,
