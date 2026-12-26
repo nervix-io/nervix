@@ -527,7 +527,8 @@ after release. Its deadline task may remove only that exact instance. An earlier
 therefore neither release nor erase a replacement lease occupying the same logical operation key.
 
 A domain's stop asks its nodes two kinds of question over the [drain exchange](#drain-exchange),
-from the leader that owns the stop. A stop drain question names the domain and one step of the
+from the leader that owns the stop. A stop drain question names the domain, the committed runtime
+revision at which the stop began (`began_at_revision`), and one step of the
 stop's drain, and the node's reading is its view of the stopping domain, entity by entity: work in
 motion (an ingestor still admitting or [finishing the read it was
 in](./data-plane-concurrency.md#when-an-ingestor-has-stopped-admitting), a generator still
@@ -808,8 +809,9 @@ node's teardown cut, the replicated command that calls off or forces through a w
 operation with the outcome its own record keeps, and the replicated commands that install and
 rotate the cluster's continuation secret, together with the `ROTATE CONTINUATION SECRET` statement
 the replicated command records keep. The current fingerprint also covers the offer of a branch key by
-the unit that holds it outside its partition, and the time at which a holder releases a branch, which
-can be only while it is at rest.
+the unit that holds it outside its partition, the demand by which such a unit has a key claimed that
+its own input waits for, and the time at which a holder releases a branch, which can be only while it
+is at rest.
 
 Emitter statements exchanged through the control plane use explicit `KEY` expressions and
 `PARTITION FROM BRANCH`, and SQS FIFO groups have one expression shape. The current
@@ -846,6 +848,7 @@ has its branch table confirmed, with the revision it holds, and the [drain
 exchange](#drain-exchange)'s questions of every kind, each step of an entity gate's drain with the
 hold it asks about, each step of a paused domain's with the revision that paused it, the processors
 whose state its change ends and what a node also reads while the domain's units rest, each step of a
+domain stop's with the revision at which the stop began, each step of a
 backup cut's, a drop's report and the delivery of the records an ingestor's hold waits for, with
 their readings and answers. It also covers the states a forced recovery reports it reset, among them
 those [no replica keeps](./control-plane.md#what-each-graph-node-keeps), with the `no_replica` cause,
@@ -1038,10 +1041,14 @@ Two commands wait for more than that, and neither can keep a stream from what it
 
 A processor's unit takes its steps in the order they arrive, so a forget can wait behind a release,
 and both can wait for a [planned move](data-plane-concurrency.md#moving-a-parametrizer-partition):
-a unit that holds a batch until such a move has ended takes no step before. A forget that a claim
-waits for, because an outdated copy of the key must go before its latest state is taken over,
-therefore travels on `state_claim` beside the releases. The forgets that follow a claim, for which
-only the end of the transition waits, travel on their own `state_forget` joint-stream lane.
+a unit that holds a batch until such a move has ended takes no step before. A forget that something
+else waits for therefore travels on `state_claim` beside the releases. A claim waits for one when an
+outdated copy of the key must go before its latest state is taken over. Input waits for one when the
+unit that is asked to forget a key [keeps older records of the key
+back](data-plane-concurrency.md#records-of-one-key-in-two-partitions): once that unit keeps as much
+as it may, the processor before it finds no room in the relay between them. The forgets that follow
+a claim, for which only the end of the transition waits, travel on their own `state_forget`
+joint-stream lane.
 
 Each command lane keeps the Commands payload bound, so large branch-table pages retain the same
 page size.
@@ -1070,6 +1077,13 @@ their caller's deadline when all slots of that subquota are leased. Every peer b
 connections, so a node's capacity for each subquota follows the peers it has, and a slow peer holds
 back only the work sent to it. Every admitted operation is counted in flight by direction and
 subquota until it resolves.
+
+A [demand for a partition key](data-plane-concurrency.md#records-of-one-key-in-two-partitions) travels
+on the `shared` command lane. Its answer waits for nothing: the receiving node answers at once, and
+the unit the demand names takes it and claims the key afterwards, on the `state_claim` lane. So
+however many keys the units of one node wait for, their demands keep none of those claims from
+starting. A demand has the payload bound of a claim, so every key that can be claimed can be
+demanded.
 
 An [offer of a partition key](data-plane-concurrency.md#keys-whose-records-never-arrive) travels on
 the `shared` management lane until the receiving unit has installed the key or given it up. A node
@@ -1486,8 +1500,10 @@ withdraws it:
   entities changes in their domain, with what it discarded, as the DROP report described under
   [Remote Relay Delivery](#remote-relay-delivery) collects it. A node that keeps a dropped ingestor
   for a hostname that passes to another domain settles after the hostname passed.
-- **Stop drain.** One step of a domain's stop drain: the release step stands, the confirming
-  force-flush generation settles at once, and the settling step settles once that generation
+- **Stop drain.** One step of a domain's stop drain, carrying the stop's `began_at_revision`: the
+  release step stands, the confirming step puts timed processor units to rest (unless the domain
+  already ran on at or after `began_at_revision`), reads the view and starts the confirming
+  force-flush generation before settling at once, and the settling step settles once that generation
   completed on the node, or as soon as the node holds work in motion again. The settling step reads
   the domain only after the application [applied what had
   arrived](#waiting-until-received-envelopes-are-applied). [A Domain's
@@ -4102,8 +4118,12 @@ nothing yet, no holdings published, or the revision of the holdings published th
 registration and publication of a unit's holdings advances. A unit that refused a forget because a
 planned move froze it publishes its holdings once more when the freeze ends, so the refused step is
 taken again even when the move was cancelled and nothing else changed. The owner answers as soon as
-what a named unit publishes differs from what the request names, at once when it differs now, and
-answers with no unit when it stops. A step waits at the node that owned the holder when it joined.
+what a named unit publishes differs from what the request names, at once when it differs now. It
+goes on answering while it [saves what it holds](shutdown.md#saving-what-the-node-holds) to stop,
+because the save can wait for a record that only the asking node's claim lets go on. Once all its
+units have ended, it answers every question that is still open without naming a unit, so none of them
+holds up the end of its connections, and the asking node then asks the owner's next run. A step waits
+at the node that owned the holder when it joined.
 Once a planned move gave the holder to another node and that one refuses the step as well, the step
 joins the wait there. The request has the lifetime, the retries and the one-per-pair bound of
 [Awaited Materialized Units](#awaited-materialized-units); a holder this node owns is waited for on

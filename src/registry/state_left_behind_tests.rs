@@ -1,11 +1,15 @@
+use std::collections::BTreeSet;
+
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     ClusterNodeName, ModelKind, ModelName, NodeRef, NodeSchedule, NodeUnitRef,
-    OwnershipStateRecoveryOutcome, OwnershipTransition, ScheduledDomain, SchemaFingerprint, Unit,
+    OwnershipStateRecoveryOutcome, OwnershipTransition, ParametrizerPartitionEpoch,
+    ResolvedParametrizerPartitions, ScheduledDomain, SchemaFingerprint, Unit,
 };
+use nonzero_ext::nonzero;
 
 use super::StateLeftBehind;
-use crate::registry::test_fixtures::example_graph_models;
+use crate::registry::test_fixtures::{example_graph_models, followed_topic, units_named};
 
 /// Two relays in front of whatever reads them, and one beside them for each kind of output.
 const BASE: &str = "
@@ -110,6 +114,32 @@ fn continued_elsewhere(
 }
 
 const LOST: Change = Change::Forced("node-3", OwnershipStateRecoveryOutcome::Unverified);
+
+/// Partition 1 of some graph nodes that follow a topic, which node-2 runs. `changed` and `rows` keep
+/// something for every key, the others nothing.
+const PARTITION: [(&str, u32); 4] = [("feeder", 1), ("input", 1), ("changed", 1), ("rows", 1)];
+
+/// The cluster took such a partition from node-2 and went on from what was left.
+const TAKEN: Change = Change::Forced("node-2", OwnershipStateRecoveryOutcome::Unverified);
+
+/// The epoch of a topic that grew from two partitions to four, while its keys move.
+fn growth() -> ParametrizerPartitionEpoch {
+    ParametrizerPartitionEpoch::changed(
+        None,
+        ResolvedParametrizerPartitions::Inherited(nonzero!(2u16)),
+        ResolvedParametrizerPartitions::Inherited(nonzero!(4u16)),
+    )
+}
+
+/// The units in which a row can wait in vain once `change` has moved `PARTITION`.
+fn waiting_in_vain(running: &ScheduledDomain, change: Change) -> BTreeSet<NodeUnitRef> {
+    let units = Vec::from_iter(units_named(running, &PARTITION));
+    let desired = moved(running, &units, change);
+    StateLeftBehind::between(running, &desired, &units)
+        .units_waiting_in_vain()
+        .cloned()
+        .collect()
+}
 
 fn window(mode: &str) -> String {
     format!(
@@ -399,4 +429,71 @@ fn a_unit_that_keeps_its_owner_keeps_its_state() {
         StateLeftBehind::between(&installed, &desired, &[reader]),
         StateLeftBehind::default()
     );
+}
+
+/// While the topic's keys move, a row waits in a unit that keeps something for its key until another
+/// unit has taken that over. Whoever does so turns to the unit's next owner, whatever that has of the
+/// state. A unit that keeps nothing for a key has no row waiting.
+#[test]
+fn a_row_waits_in_vain_in_a_unit_that_was_taken_away_while_keys_move() {
+    let running = followed_topic("taken away", "", Some(growth()));
+    let without_a_copy = Change::Forced("node-2", OwnershipStateRecoveryOutcome::Reset);
+    // Node-3 had taken the partition over and moved it on before node-2 learned of either.
+    let moved_on = Change::Planned("node-3");
+    for change in [TAKEN, without_a_copy, moved_on] {
+        assert_eq!(
+            waiting_in_vain(&running, change),
+            units_named(&running, &[("changed", 1), ("rows", 1)])
+        );
+    }
+}
+
+/// The cluster took the partition for lost and found no node that could go on with it. So nobody asks
+/// for its keys at all. Nobody goes on without the state node-2 has either.
+#[test]
+fn a_row_waits_in_vain_in_a_unit_that_no_node_owns_any_more() {
+    let running = followed_topic("unowned", "", Some(growth()));
+    let units = Vec::from_iter(units_named(&running, &PARTITION));
+    let mut desired = running.clone();
+    for unit in &units {
+        let unit = desired
+            .placement
+            .unit_mut(unit)
+            .assured("the fixture's graph has the unit");
+        unit.primary_node = None;
+        unit.assigned_nodes = Vec::new();
+    }
+    let left_behind = StateLeftBehind::between(&running, &desired, &units);
+    let waiting = left_behind.units_waiting_in_vain().cloned();
+    assert_eq!(
+        BTreeSet::from_iter(waiting),
+        units_named(&running, &[("changed", 1), ("rows", 1)])
+    );
+    assert_eq!(left_behind.confirming_units().next(), None);
+    assert_eq!(left_behind.units_continued_elsewhere().next(), None);
+}
+
+/// It waits for every row in its units before it takes them from their node.
+#[test]
+fn a_planned_move_leaves_no_row_waiting_in_vain() {
+    let running = followed_topic("planned", "", Some(growth()));
+    assert_eq!(
+        waiting_in_vain(&running, Change::Planned("node-2")),
+        BTreeSet::new()
+    );
+}
+
+/// No key moves before the topic grows or after its keys have settled. With declared counts, every
+/// record of a key goes where the key goes.
+#[test]
+fn no_row_waits_for_its_key_while_every_record_of_it_goes_to_one_partition() {
+    let declared = ParametrizerPartitionEpoch::changed(
+        None,
+        ResolvedParametrizerPartitions::Direct(nonzero!(2u16)),
+        ResolvedParametrizerPartitions::Direct(nonzero!(4u16)),
+    );
+    for epoch in [None, Some(growth().retired()), Some(declared)] {
+        let running = followed_topic("no key to wait for", "", epoch);
+        assert_eq!(waiting_in_vain(&running, TAKEN), BTreeSet::new());
+    }
 }

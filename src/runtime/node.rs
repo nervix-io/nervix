@@ -105,6 +105,14 @@ pub(in crate::runtime) struct RuntimeInner {
         Arc<parametrizer_partition::ParametrizerPartitionService>,
         RandomState,
     >,
+    /// One parametrizer-wide branch-removal and partition-replacement signal per parametrizer on
+    /// this node, shared across every partition service of that parametrizer and every entry-point
+    /// route that follows it.
+    pub(in crate::runtime) parametrizer_branch_changes: DashMap<
+        (DomainName, ParametrizerName),
+        Arc<parametrizer_partition::ParametrizerBranchChanges>,
+        RandomState,
+    >,
     /// A prepared revision keeps the previous epoch's service available until the cluster
     /// activates the revision. Old source tasks can still route records during that interval.
     pub(in crate::runtime) previous_parametrizer_partitions: DashMap<
@@ -318,6 +326,9 @@ pub(in crate::runtime) struct RuntimeInner {
     /// starts and withdraws it when it ends; claimants and observers read it. No record path
     /// reaches it.
     pub(in crate::runtime) partition_holdings: super::partition_holdings::PartitionHoldingsRegistry,
+    /// The units that a swap running now ends because the cluster took them from this node. The swap
+    /// names them, and input reads it that waits in such a unit until its key has moved.
+    pub(in crate::runtime) units_taken_away: super::units_taken_away::UnitsTakenAway,
     #[cfg_attr(
         nervix_lint,
         expect(

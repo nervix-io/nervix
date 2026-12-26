@@ -21,8 +21,11 @@ use nervix_interconnect::{
     FetchStateCheckpoint, PartitionTransitionAnswer, PartitionTransitionResponse,
     ProcessorClaimRequest, StreamHandlerError, StreamingResponse,
 };
-use nervix_models::{CheckpointLineage, ClusterNodeName};
+use nervix_models::{
+    CheckpointLineage, ClusterNodeName, ParametrizerPartitionEpoch, ResolvedParametrizerPartitions,
+};
 use nervix_primitives::time::timeout;
+use nonzero_ext::nonzero;
 
 use super::*;
 use crate::{
@@ -35,6 +38,7 @@ use crate::{
             attach_loopback_cluster_over, connect_transports, domain, holder_start,
             install_test_domain_revision, install_unpaced_test_domain, named, place_test_units,
             publish_unit_state_identity, string_branch_key, test_execution_revision,
+            test_unit_transition,
         },
     },
 };
@@ -51,6 +55,8 @@ struct ClaimFromAnotherNode {
     authority: TestCertificateAuthority,
     transport: nervix_interconnect::Transport,
     subject: PartitionClaimSubject,
+    /// What the claimant executes in: its parametrizer went from four partitions to eight.
+    transition: UnitPartitionTransition,
     key: BranchKey,
     /// The holder's placement of the key's state.
     holder_placement: RuntimeStatePlacement,
@@ -127,6 +133,11 @@ impl ClaimFromAnotherNode {
                 }
             })
             .expect("the holder answers claims once");
+        let grown = ParametrizerPartitionEpoch::changed(
+            None,
+            ResolvedParametrizerPartitions::Direct(nonzero!(4u16)),
+            ResolvedParametrizerPartitions::Direct(nonzero!(8u16)),
+        );
         Self {
             runtime,
             authority,
@@ -134,10 +145,11 @@ impl ClaimFromAnotherNode {
             subject: PartitionClaimSubject {
                 domain,
                 entity,
-                epoch: PartitionEpochNumber::FIRST.next(),
+                epoch: grown.number,
                 holder: HOLDER,
                 claimant: CLAIMANT,
             },
+            transition: test_unit_transition(&grown, CLAIMANT),
             key,
             holder_placement,
             placement,
@@ -210,6 +222,7 @@ impl ClaimFromAnotherNode {
         let claimed = claim_step(&self.runtime, domain, entity, ended, offered, || {
             self.runtime.claim_processor_key(
                 &self.subject,
+                &self.transition,
                 RuntimeStateKind::Deduplicator,
                 &self.key,
                 time,
@@ -689,6 +702,7 @@ async fn a_fetched_claim_dropped_before_supervisor_install_leaves_newer_copy_unt
         PATIENCE,
         claim.runtime.claim_processor_key(
             &claim.subject,
+            &claim.transition,
             RuntimeStateKind::Deduplicator,
             &claim.key,
             PartitionReleaseTime::WorkFinished,

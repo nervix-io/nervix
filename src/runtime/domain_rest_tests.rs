@@ -619,3 +619,142 @@ async fn a_rebuild_that_no_state_outlives_ends_the_units() {
         Courses::all(UnitCourse::Ends)
     );
 }
+
+impl PausedNode {
+    /// Installs `status` at committed runtime `revision`.
+    fn enter_at(&self, revision: u64, status: DomainStatus) {
+        let mut state = unpaced_domain_state(self.domain.as_str());
+        state.status = status;
+        let authority = DomainClockAuthority::assigned(
+            nervix_models::DomainClockAuthorityRevision::INITIAL,
+            nervix_models::ClusterNodeIdentity::new(
+                named("test-clock-authority"),
+                nervix_models::ClusterNodeIncarnation::new(1),
+            ),
+        );
+        self.runtime.sync_committed_domains(
+            revision,
+            &BTreeMap::from([(self.domain.clone(), state)]),
+            &BTreeMap::from([(self.domain.clone(), authority)]),
+        );
+    }
+}
+
+#[nervix_primitives::test]
+async fn confirming_a_stop_rests_only_timed_units_and_keeps_partitions_holding_branches() {
+    let node = PausedNode::new();
+    node.enter_at(10, DomainStatus::Stopping);
+    assert!(!node.units_rest());
+    assert_eq!(node.starting_courses(), Courses::all(UnitCourse::RunsOn));
+
+    let view = node.runtime.confirm_stopping_domain(&node.domain, 10);
+    assert!(!view.moving());
+    assert_eq!(node.courses(), Courses::at_rest());
+    assert!(node.units_rest());
+    assert_eq!(node.starting_courses(), Courses::at_rest());
+
+    // An older Running revision (< 10) must not wake units rested for stop 10.
+    node.runtime.let_units_run_on(&node.domain, Some(9));
+    assert_eq!(node.courses(), Courses::at_rest());
+
+    // Re-applying Stopping for the same stop keeps timed units resting.
+    node.runtime
+        .let_unrested_stopping_units_run_on(&node.domain, Some(10));
+    assert_eq!(node.courses(), Courses::at_rest());
+
+    // Cancelling the stop runs the domain on at rev 11, waking every unit and fencing late
+    // confirmations from the cancelled stop (rev 10).
+    node.enter_at(11, DomainStatus::Running);
+    node.runtime.let_units_run_on(&node.domain, Some(11));
+    assert_eq!(node.courses(), Courses::all(UnitCourse::RunsOn));
+    assert!(!node.units_rest());
+
+    let mut guest = node.flushes_of(&node.guest);
+    node.runtime.confirm_stopping_domain(&node.domain, 10);
+    assert_eq!(node.courses(), Courses::all(UnitCourse::RunsOn));
+    assert!(!node.units_rest());
+    assert!(!flushed(&mut guest));
+
+    // A later stop at rev 12 rests timed units again.
+    node.enter_at(12, DomainStatus::Stopping);
+    node.runtime.confirm_stopping_domain(&node.domain, 12);
+    assert_eq!(node.courses(), Courses::at_rest());
+    assert!(node.units_rest());
+}
+
+#[nervix_primitives::test]
+async fn a_lagging_follower_rests_timed_units_and_flushes_only_guests_before_applying_stop() {
+    let node = PausedNode::new();
+    node.enter_at(9, DomainStatus::Running);
+    let emitter = NodeRef::new(ModelKind::Emitter, named::<ModelName>("out"));
+    let mut emitter_flush = node.flushes_of(&emitter);
+    let mut window_flush = node.flushes_of(&node.window);
+    let mut guest_flush = node.flushes_of(&node.guest);
+    let mut reorderer_flush = node.flushes_of(&node.reorderer);
+
+    let view = node.runtime.confirm_stopping_domain(&node.domain, 10);
+    assert!(!view.moving());
+    assert_eq!(node.courses(), Courses::at_rest());
+    assert!(node.units_rest());
+    assert!(
+        flushed(&mut guest_flush),
+        "a newly rested WASM guest flushes even before the lagging follower applies Stopping"
+    );
+    assert!(
+        !flushed(&mut emitter_flush),
+        "a lagging follower must not force-flush emitters before applying Stopping"
+    );
+    assert!(!flushed(&mut window_flush));
+    assert!(!flushed(&mut reorderer_flush));
+
+    // A repeated confirm for the same stop does not flush an already-resting guest again.
+    node.runtime.confirm_stopping_domain(&node.domain, 10);
+    assert!(!flushed(&mut guest_flush));
+}
+
+#[nervix_primitives::test]
+async fn paused_to_stopping_clears_leftover_pause_courses_before_stop_confirmation() {
+    let node = PausedNode::new();
+    node.enter_at(7, DomainStatus::Paused);
+    node.begin(
+        7,
+        PausedDrainStep::Rest,
+        std::slice::from_ref(&node.reorderer),
+    );
+    assert_eq!(
+        node.courses(),
+        Courses {
+            window: UnitCourse::Rests,
+            guest: UnitCourse::Rests,
+            reorderer: UnitCourse::Ends,
+        }
+    );
+
+    // Transitioning Paused -> Stopping resets leftover pause courses without advancing
+    // units_run_on_since, so Confirm(10) still rests timed units afterwards.
+    node.enter_at(10, DomainStatus::Stopping);
+    node.runtime
+        .let_unrested_stopping_units_run_on(&node.domain, Some(10));
+    assert_eq!(node.courses(), Courses::all(UnitCourse::RunsOn));
+
+    node.runtime.confirm_stopping_domain(&node.domain, 10);
+    assert_eq!(node.courses(), Courses::at_rest());
+    assert!(node.units_rest());
+}
+
+#[nervix_primitives::test]
+async fn saving_rests_timed_units_and_resists_let_units_run_on() {
+    let node = PausedNode::new();
+    node.enter_at(1, DomainStatus::Running);
+    node.runtime.mark_node_saving(DomainsElsewhere::Every);
+    node.runtime.begin_saved_rest(&node.domain);
+    assert_eq!(node.courses(), Courses::at_rest());
+    assert!(node.units_rest());
+    assert_eq!(node.starting_courses(), Courses::at_rest());
+
+    node.runtime.let_units_run_on(&node.domain, Some(2));
+    assert_eq!(node.courses(), Courses::at_rest());
+    node.runtime
+        .let_unrested_stopping_units_run_on(&node.domain, Some(2));
+    assert_eq!(node.courses(), Courses::at_rest());
+}

@@ -92,7 +92,9 @@ impl Runtime {
 
     /// Answers another node's `materialized_units_awaited` request: once the branches of one of
     /// its units differ from what it names, at once when they do now. A request answered while
-    /// this node stops names no unit, so the asking node asks this node's next run instead.
+    /// this node stops names no unit, so the asking node asks this node's next run instead. Only
+    /// input that a `REQUIRED WAIT` dependency parks follows the answer, and no save waits for such
+    /// input.
     pub(crate) async fn materialized_units_changed(
         &self,
         request: MaterializedUnitsAwaitedRequest,
