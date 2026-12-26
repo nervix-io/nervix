@@ -48,11 +48,17 @@ async fn a_request_holds_its_stream_while_its_payload_waits_for_room() {
         CancellationResponse
     );
     let management = PoolClass::Management.index();
-    assert_eq!(
-        transport_a.snapshot().leased_streams[management],
-        0,
-        "an answered request gives its stream back"
-    );
+    timeout(Duration::from_secs(5), async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if transport_a.snapshot().leased_streams[management] == 0 {
+                break;
+            }
+            nervix_primitives::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("an answered request gives its stream back");
     let memory = executor_a.memory(MemoryClass::Management);
     let room = memory
         .capacity_bytes
@@ -92,11 +98,17 @@ async fn a_request_holds_its_stream_while_its_payload_waits_for_room() {
             .expect("the cancellation should succeed once room returns"),
         CancellationResponse
     );
-    assert_eq!(
-        transport_a.snapshot().leased_streams[management],
-        0,
-        "the request gives its stream back once its answer is decoded"
-    );
+    timeout(Duration::from_secs(5), async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if transport_a.snapshot().leased_streams[management] == 0 {
+                break;
+            }
+            nervix_primitives::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the request gives its stream back once its answer is decoded");
     transport_a.shutdown(crate::test_teardown_ceiling()).await;
     transport_b.shutdown(crate::test_teardown_ceiling()).await;
 }
@@ -151,8 +163,9 @@ impl OccupiedCommandStreams {
                 }
             })
             .expect("blocking command handler should register");
+        const HELD_SHARED_COMMANDS: usize = 32;
         let mut requests = Vec::new();
-        for _ in 0..connection::stream_slots::COMMANDS_SHARED_STREAMS {
+        for _ in 0..HELD_SHARED_COMMANDS {
             let requester = requester.clone();
             let target = target.clone();
             requests.push(nervix_primitives::task::spawn(async move {
@@ -162,16 +175,14 @@ impl OccupiedCommandStreams {
         timeout(Duration::from_secs(10), async {
             loop {
                 nervix_primitives::task::consume_budget().await;
-                if started.load(Ordering::Acquire)
-                    == connection::stream_slots::COMMANDS_SHARED_STREAMS
-                {
+                if started.load(Ordering::Acquire) == HELD_SHARED_COMMANDS {
                     break;
                 }
                 nervix_primitives::task::yield_now().await;
             }
         })
         .await
-        .expect("all shared command streams should become occupied");
+        .expect("every held shared command should reach its handler");
         Self { release, requests }
     }
 

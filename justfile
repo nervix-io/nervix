@@ -6211,6 +6211,12 @@ test-chaos-replaced-owner:
 test-chaos-returned-replica:
     exec bash scripts/chaos/tests/returned-replica-self-test.sh
 
+# Run the restarted-replica option checks, its deployment, its record generator, the parts it gives
+# the nodes, the answers it requires in the owner's log, its expected results and its strict verdict
+# without the other external harness checks.
+test-chaos-restarted-replica:
+    exec bash scripts/chaos/tests/restarted-replica-self-test.sh
+
 # Run the replaced-state option checks, its record generator, the parts it gives the nodes, the
 # statements that place its graph and replace every state, its expected results and its strict verdict
 # without the other external harness checks.
@@ -6278,6 +6284,11 @@ test-chaos-moved-rows:
 # harness checks.
 test-chaos-interrupted-copy:
     exec bash scripts/chaos/tests/interrupted-copy-self-test.sh
+
+# Run the interrupted-takeover four-node option checks, its record generator, node roles, budget
+# installation check, placement/recovery parser, cut exercise rules and strict verdict without Docker.
+test-chaos-interrupted-takeover:
+    exec bash scripts/chaos/tests/interrupted-takeover-self-test.sh
 
 # Run the traded-keys option checks, its record generator, its expected pairs, the end of a change it
 # reads and its strict verdict without the other external harness checks.

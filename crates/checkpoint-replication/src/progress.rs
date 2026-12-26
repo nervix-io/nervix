@@ -58,6 +58,14 @@ impl ReplicaProgress {
 trait RevisionLedger {
     type Replica;
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "each announcement step looks up what a replica reported in the caller-owned \
+                      ledger"
+        )
+    )]
     fn held(&self, replica: &Self::Replica) -> Option<u64>;
 
     #[cfg_attr(
@@ -90,10 +98,22 @@ trait RevisionLedger {
         true
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "each announcement step compares what a replica reported with its revision"
+        )
+    )]
     fn holds(&self, replica: &Self::Replica, revision: u64) -> bool {
         self.held(replica).is_some_and(|held| held >= revision)
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies the replicas and one synchronous \
+                                   visitor; their effects belong to that caller")
+    )]
     fn visit_awaiting<'a>(
         &self,
         replicas: impl IntoIterator<Item = &'a Self::Replica>,
