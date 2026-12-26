@@ -260,6 +260,7 @@ impl Runtime {
         self.inner
             .parametrizer_partitions
             .insert(partition_key(&service.subject), service.clone());
+        service.parametrizer_changes.announce_rescan();
         self.announce_partition_services();
     }
 
@@ -277,6 +278,7 @@ impl Runtime {
         key: &DomainNodeUnitRef,
     ) -> Option<Arc<ParametrizerPartitionService>> {
         let (_, service) = self.inner.parametrizer_partitions.remove(key)?;
+        service.parametrizer_changes.announce_rescan();
         self.announce_partition_services();
         Some(service)
     }
@@ -494,6 +496,10 @@ impl Runtime {
                 existing.clone(),
             );
         }
+        let changes = self.parametrizer_branch_changes(
+            &partition.subject.domain,
+            &partition.subject.parametrizer,
+        );
         let service = ParametrizerPartitionService::new(
             partition.subject.clone(),
             owner,
@@ -502,6 +508,7 @@ impl Runtime {
             partition.order.clone(),
             self.next_branch_place_request(),
             OwnershipHandoffFreezeState::of_unit(self, service_key),
+            changes,
         );
         if rested_existing
             && let Some(existing) = &existing

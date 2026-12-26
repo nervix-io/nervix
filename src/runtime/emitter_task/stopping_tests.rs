@@ -1017,7 +1017,7 @@ fn a_confirming_stop_rests_a_retrying_emitter_so_a_recovering_destination_starts
             )
             .await;
         let domain = emitter.domain.clone();
-        let confirming = emitter.runtime.confirm_stopping_domain(&domain);
+        let confirming = emitter.runtime.confirm_stopping_domain(&domain, 1);
         assert!(!confirming.moving());
         let settled = emitter
             .runtime
@@ -1066,7 +1066,7 @@ fn a_retrying_emitter_resumes_when_a_stop_is_called_off() {
             )
             .await;
         let domain = emitter.domain.clone();
-        let confirming = emitter.runtime.confirm_stopping_domain(&domain);
+        let confirming = emitter.runtime.confirm_stopping_domain(&domain, 1);
         assert!(!confirming.moving());
         let settled = emitter
             .runtime
@@ -1411,7 +1411,7 @@ mod shuttle_checks {
                 let_the_raced_work_go_on().await;
             }
             asked_before = true;
-            let confirming = runtime.confirm_stopping_domain(domain);
+            let confirming = runtime.confirm_stopping_domain(domain, 1);
             if !confirming.moving() {
                 let settled = runtime.settle_stopping_domain(domain, |_| {}).await;
                 if settled.rests_since(&confirming) {
@@ -1522,7 +1522,7 @@ mod shuttle_checks {
             }
             asked_before = true;
             let published_before_confirm = state_published.load(Ordering::Acquire);
-            let confirming = runtime.confirm_stopping_domain(domain);
+            let confirming = runtime.confirm_stopping_domain(domain, 1);
             if !confirming.moving() {
                 let settled = runtime.settle_stopping_domain(domain, |_| {}).await;
                 if settled.rests_since(&confirming) {

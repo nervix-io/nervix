@@ -16055,6 +16055,60 @@ fn when_background_reconciliation_is_released(world: &mut ScenarioWorld, node_id
         .release_background_reconciliation_hold(&crate::common::cluster::node_name(&node_id));
 }
 
+#[given(expr = "the stop of domain {string} holds at its settle step on node {string}")]
+fn given_stop_holds_at_settle_on_node(world: &mut ScenarioWorld, domain: String, node_id: String) {
+    let domain = expand_placeholders(world, &domain);
+    let domain = nervix_models::DomainName::try_from(domain.as_str())
+        .assured("the scenario domain is an identifier-shaped name");
+    let node_id = expand_placeholders(world, &node_id);
+    world.fault_injection.pause_domain_question_on(
+        crate::common::cluster::node_name(&node_id),
+        domain,
+        nervix_server::HeldDomainQuestion::StopDrain(
+            nervix_interconnect::domain_stop::StopDrainStep::Settle,
+        ),
+    );
+}
+
+#[then(expr = "the stop of domain {string} reaches its settle hold on node {string}")]
+async fn then_stop_reaches_settle_hold_on_node(
+    world: &mut ScenarioWorld,
+    domain: String,
+    node_id: String,
+) {
+    let domain = expand_placeholders(world, &domain);
+    let domain = nervix_models::DomainName::try_from(domain.as_str())
+        .assured("the scenario domain is an identifier-shaped name");
+    let node_id = expand_placeholders(world, &node_id);
+    nervix_primitives::time::timeout(
+        Duration::from_secs(60),
+        world.fault_injection.wait_for_domain_question_pause(
+            &crate::common::cluster::node_name(&node_id),
+            &domain,
+            nervix_server::HeldDomainQuestion::StopDrain(
+                nervix_interconnect::domain_stop::StopDrainStep::Settle,
+            ),
+        ),
+    )
+    .await
+    .expect("the stop did not reach its settle hold");
+}
+
+#[when(expr = "the stop of domain {string} settles on node {string}")]
+fn when_stop_settle_hold_is_released(world: &mut ScenarioWorld, domain: String, node_id: String) {
+    let domain = expand_placeholders(world, &domain);
+    let domain = nervix_models::DomainName::try_from(domain.as_str())
+        .assured("the scenario domain is an identifier-shaped name");
+    let node_id = expand_placeholders(world, &node_id);
+    world.fault_injection.release_domain_question_pause(
+        &crate::common::cluster::node_name(&node_id),
+        &domain,
+        nervix_server::HeldDomainQuestion::StopDrain(
+            nervix_interconnect::domain_stop::StopDrainStep::Settle,
+        ),
+    );
+}
+
 /// Holds the next runtime installation every node begins. A held installation keeps its node's
 /// installation sequence, so no later installation on that node proceeds until it is released.
 #[when("runtime installation on every node is paused")]

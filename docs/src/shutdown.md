@@ -199,7 +199,7 @@ aborts inside itself).
 
 | Fatal cause | Disposition | Exit status or signal | What can be lost or left uncertain | How to identify locally | Owning chapter |
 | --- | --- | --- | --- | --- | --- |
-| Unexpected ending of gossip or a public listener | Bounded fatal shutdown (`--shutdown-fatal-timeout`, default `30s`; `0s` exits immediately) | `1` | If cleanup finishes within the deadline, behaves like graceful shutdown; if the deadline expires, work in flight and unsaved volatile state are lost | Shutdown records naming the failed service, then either `shutdown terminal-teardown phase finished` or forced-exit record on stderr | [Cluster Interconnect](./interconnect.md), [Node Settings](./node-settings.md#the-shutdown-timeout), [Kubernetes Operator](./installation-kubernetes.md#shutdown-and-grace-periods) |
+| Unexpected ending of gossip or a public listener | Bounded fatal shutdown (`--shutdown-fatal-timeout`, default `30s`; `0s` exits immediately) | `1` | If cleanup finishes within the deadline, behaves like graceful shutdown; if the deadline expires, work in flight and unsaved volatile state are lost | Shutdown records naming the failed service, then either `shutdown terminal-teardown phase finished` or forced-exit record on stderr | [Cluster Interconnect](./interconnect.md), [Node Settings](./node-settings.md#control-plane-and-session-capabilities), [Kubernetes Operator](./installation-kubernetes.md#shutdown-and-grace-periods) |
 | Local node or consensus database open, read, iterate, write, sync, close or background failure | Immediate exit (no save, drain, handoff or ACK wait) | `1` | Work after the last durable checkpoint is lost; a write or sync that reported failure may still have reached disk and stays uncertain until recovery reads durable state | `fatal failure requires immediate process exit: cause=local node database failed ...` or `local consensus database failed ...` | [Errors And Diagnostics](./errors-and-diagnostics.md#local-database-failures), [Consensus Storage And Replication](./consensus-storage-and-replication.md#appended-batches), [External Cluster Chaos](./cluster-chaos.md#database-failure) |
 | Storage fault (`EIO`, `ENOSPC`, `EDQUOT`, `EROFS`, `ENXIO`, `ENODEV`, `ESTALE`, `EFBIG`, `EUCLEAN`, `EREMOTEIO`) on a node-owned resource store, staging or installed-resource consumer file | Immediate exit (no save) | `1` | Staged files and retained backups in staging are lost; in-flight work behaves as after a crash; committed models and previously verified resource versions survive on healthy storage | `fatal failure requires immediate process exit: cause=node-owned file failed: <operation> of <file>: <os error>` | [Errors And Diagnostics](./errors-and-diagnostics.md#node-owned-files), [Resource Versions And Bindings](./resource-versions.md#failure-semantics-and-recovery), [Backup And Restore Architecture](./backup-and-restore-architecture.md) |
 | Native panic on any thread, async task, blocking job or during shutdown; or a typed broken host invariant in resumed leader work | Immediate exit (no save, drain, handoff or teardown) | `1` | Work in motion and state modified after the last durable checkpoint are lost; acknowledged committed state survives | `fatal failure requires immediate process exit: cause=native panic ...` or `cause=broken invariant in <work>` on stderr | [Panics End The Process](./errors-and-diagnostics.md#panics-end-the-process), [Data-Plane Concurrency](./data-plane-concurrency.md) |
@@ -716,7 +716,8 @@ depends on whether the domain goes on without this node:
 
 Every domain goes on elsewhere while another node can take new work. When none can, because each of
 them is cordoned, lost or stopping too, or there is none, a domain goes on only where a node that
-stays runs a part of it, as a cordoned node goes on running the units it has. An ingestor that every
+stays runs a part of it, as a cordoned node goes on running the units it has. The same holds when
+too few of the cluster's voters stay to commit which node takes the work. An ingestor that every
 node runs, such as an endpoint's, is no such part, since the relays it fills end with this node. A
 request another node's endpoint takes in while this node saves therefore reaches those relays as
 usual, and the save cuts it with the rest.
@@ -840,7 +841,11 @@ Each domain therefore advances independently through three states:
 
 An installation that ended meanwhile sends every domain back to `Releasing`, and so does work in
 motion that becomes visible in a domain that rested, because the save goes on only once every domain
-rests at the same time.
+rests at the same time. Entering `Confirming` puts timed processor units (windows and WASM guests)
+to rest and holds branch expiration on this node until it stops: any timer turn that had already
+started before observing rest shows in the re-observed view and returns the domain to `Releasing`,
+while any result that falls due afterwards stays in the branch's saved state for whoever continues
+the domain.
 
 The save puts no time limit on this wait. A domain that never rests, because a step never returns
 or a disk stops answering, holds the save until the platform that supervises the node ends it. So
@@ -849,8 +854,21 @@ majority, because only the majority can say whether the move was committed. A re
 answer of another node waits while the connection to that node is broken, until it returns or the
 node leaves the cluster. The same holds for a partition of this node that takes a key over from
 another node, whichever node the key's record waits on: the save stores the partition's branches
-only after that. Two more kinds of record hold the save today, and each has a task that ends the
-wait:
+only after that.
+
+While a change of a Kafka or Pulsar topic's partition count moves keys, a record can also wait in a
+graph node until every node that runs a unit of it has said whether it has the record's key, and
+then until [the unit the key belongs
+to](data-plane-concurrency.md#records-of-one-key-in-two-partitions) has taken it over. The save
+waits for such a record as long as each of those nodes is there, or another one can still take its
+units over. Once one of them has left and no other node can, as when every node stops at once,
+nobody is sure to answer any more. The node then refuses the record: an ingestor with external
+acknowledgements redelivers it after the restart, and an ingestor in `MODE NO ACK` loses it. So do a
+relay's materialized state and a `DETACHED` graph node, which take a record without holding its
+acknowledgement back. What the node remembers of the key is saved with the rest, so the key can
+still move after the restart.
+
+Two more kinds of record hold the save today, and each has a task that ends the wait:
 
 - **A record of a branch whose partition's owner has left, while no other node takes the partition
   over.** This happens when every node stops at once: what is left of the cluster names no next
@@ -1294,9 +1312,11 @@ What the moved runtime still holds leaves along the routes it had before it stop
 matter. The new owner went on from an earlier copy, so nobody keeps what this node still adds. From
 when it starts to apply the schedule, the node therefore refuses each row that would end there, such
 as one a window would count or a WASM guest would save, and the row's source sends it again to the
-new owner. [The holds of a schedule swap](data-plane-concurrency.md#the-holds-of-a-schedule-swap)
-names the rows this covers and who refuses them. Rows the node confirmed before that are lost with
-its state, as after a crash.
+new owner. It also refuses a record that waits there for [its key to move to another
+partition](data-plane-concurrency.md#records-of-one-key-in-two-partitions), because that partition
+deals with the new owner from then on. [The holds of a schedule
+swap](data-plane-concurrency.md#the-holds-of-a-schedule-swap) names the rows this covers and who
+refuses them. Rows the node confirmed before that are lost with its state, as after a crash.
 
 Forced recovery is the path that publishes a schedule when the source cannot participate. It stages
 the destination's checkpoint inventory under the destination's process incarnation and the
@@ -1766,10 +1786,12 @@ while the graph and the domain clock keep running. The owner then drains across 
 rounds, as a backup cut does, asking every node at once over the [drain
 exchange](./interconnect.md#drain-exchange). First each node holds the release step: it releases
 the work in motion it holds with force-flush generations and announces each new view of the domain,
-until every node's newest view shows none. Every node then starts the generation that confirms
-nothing is still moving, and answers the settling step once that generation completed on it, or as
-soon as it holds work in motion again. The round rests when every settled view is quiet with every
-obligation complete, and no relay of any node admitted a batch, and no acknowledgement set out from
+until every node's newest view shows none. Every node then takes the confirming step: it puts its
+timed processor units (windows and WASM guests) to rest for the stop's `began_at_revision`, holds
+branch expiration across `Stopping` and `Stopped`, reads its view so any timer turn already under
+way shows as motion, and starts the generation that confirms nothing is still moving. It answers
+the settling step once that generation completed on it, or as soon as it holds work in motion
+again. The round rests when every settled view is quiet with every obligation complete, and no relay of any node admitted a batch, and no acknowledgement set out from
 any node, between its confirming view and its settled one; any other round starts again from the
 release step. An acknowledgement that crosses nodes shows on the node that sent it until the other
 node queued it, and on the other node once that node applied it, so a node that is asked to settle
@@ -1781,9 +1803,14 @@ with every owner of the domain's work, so it looks at the domain again only when
 or an owner came or went, never on a timer, and it starts a further generation only once work moved
 since it requested the previous one. A node that holds the release step before it applied the stop
 announces its view and releases nothing, starting no generation until it has applied the stop, which
-it does as soon as it applies the stopping record. Each of its ingestors that still admits holds the
+it does as soon as it applies the stopping record. On the confirming step before it applied the
+stop, it still rests its timed units (unless a revision at or after `began_at_revision` already let
+the domain run on after a cancelled stop) and flushes only newly rested WASM guests, leaving
+emitters untouched until it applies the stop. Each of its ingestors that still admits holds the
 drain open in that view, while a node with no intake and nothing in motion does not hold it open,
-even while its installation of the stop waits. A node whose question ends without an answer holds
+even while its installation of the stop waits. If a stop is called off, applying the running
+revision at or after `began_at_revision` wakes every resting unit and rejects any late confirming
+question of the cancelled stop. A node whose question ends without an answer holds
 the domain stopping, as one that holds work in motion does, and is asked again once it can answer: a
 node that left once it is live again, and any other once the run the question reached ended. A node
 the schedule assigns the domain's work holds the stop open while it does not answer, and a node that

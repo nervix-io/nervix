@@ -6248,6 +6248,12 @@ test-chaos-relocated-chain:
 test-chaos-moved-timers:
     exec bash scripts/chaos/tests/moved-timers-self-test.sh
 
+# Run the stopped-timers option checks, its load generator, its node placement, its target STOP
+# timing, its expected results, its count of windows due during round STOPs and its strict verdict
+# without the other external harness checks.
+test-chaos-stopped-timers:
+    exec bash scripts/chaos/tests/stopped-timers-self-test.sh
+
 # Run the unplaced-reader option checks, its fixture generator and its strict verdict without the
 # other external harness checks.
 test-chaos-unplaced-reader:
@@ -6314,6 +6320,12 @@ test-chaos-new-keys:
 # parsing and its strict verdict without the other external harness checks.
 test-chaos-late-switch:
     exec bash scripts/chaos/tests/late-switch-self-test.sh
+
+# Run the grown-topic option checks, its record generator, its deployment overlay, how it places a
+# burst, what it reads from a description of the parametrizer and its strict verdict without the other
+# external harness checks; rendering the overlay needs the Compose plugin but no daemon.
+test-chaos-grown-topic:
+    exec bash scripts/chaos/tests/grown-topic-self-test.sh
 
 # Run the reset-moving-keys option checks, its records and what it waits for, how it holds its readings
 # until the reset begins, how its rounds correct that time, which rounds without a reset follow, and its

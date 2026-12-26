@@ -342,6 +342,13 @@
           "run": ["stopped-confirmations", "--nodes", "3"]
         },
         {
+          "id": "stopped-timers",
+          "shard": 12,
+          "budget_minutes": 12,
+          "note": "domain STOPs while open windows behind a slow-flushing junction fall due between confirmation and teardown",
+          "run": ["stopped-timers", "--nodes", "3"]
+        },
+        {
           "id": "stopped-retry",
           "shard": 7,
           "budget_minutes": 12,
@@ -471,6 +478,13 @@
           "shard": 4,
           "budget_minutes": 4,
           "run": ["backup", "--nodes", "3"]
+        },
+        {
+          "id": "grown-topic",
+          "shard": 2,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Branch Ownership 24; budget estimated before the first CI measurement",
+          "run": ["grown-topic", "--nodes", "3"]
         },
         {
           "id": "mixed-rotating-temporary",
