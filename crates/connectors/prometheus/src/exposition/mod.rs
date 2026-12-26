@@ -627,12 +627,13 @@ fn extract_counter_value(column: &ArrayRef, row: usize) -> RowValueOutcome {
     }
 }
 
-fn extract_finite_f64(
-    column: &ArrayRef,
-    row: usize,
-    non_finite: RowValueRejection,
-    unexpected: fn(DataType) -> RowValueRejection,
-) -> Result<f64, RowValueRejection> {
+enum FiniteF64Outcome {
+    Value(f64),
+    NonFinite,
+    UnexpectedType(DataType),
+}
+
+fn extract_finite_f64(column: &ArrayRef, row: usize) -> FiniteF64Outcome {
     let value = match column.data_type() {
         DataType::Int8 => f64::from(
             column
@@ -695,36 +696,36 @@ fn extract_finite_f64(
                 .verified("data type narrowed to Float64")
                 .value(row);
             if !v.is_finite() {
-                return Err(non_finite);
+                return FiniteF64Outcome::NonFinite;
             }
             v
         }
-        ty => return Err(unexpected(ty.clone())),
+        ty => return FiniteF64Outcome::UnexpectedType(ty.clone()),
     };
-    Ok(value)
+    FiniteF64Outcome::Value(value)
 }
 
 fn extract_gauge_value(column: &ArrayRef, row: usize) -> RowValueOutcome {
-    match extract_finite_f64(
-        column,
-        row,
-        RowValueRejection::NonFiniteGaugeValue,
-        RowValueRejection::UnexpectedGaugeType,
-    ) {
-        Ok(value) => RowValueOutcome::Value(RowValue::Gauge(value)),
-        Err(reason) => RowValueOutcome::Invalid(reason),
+    match extract_finite_f64(column, row) {
+        FiniteF64Outcome::Value(value) => RowValueOutcome::Value(RowValue::Gauge(value)),
+        FiniteF64Outcome::NonFinite => {
+            RowValueOutcome::Invalid(RowValueRejection::NonFiniteGaugeValue)
+        }
+        FiniteF64Outcome::UnexpectedType(ty) => {
+            RowValueOutcome::Invalid(RowValueRejection::UnexpectedGaugeType(ty))
+        }
     }
 }
 
 fn extract_histogram_value(column: &ArrayRef, row: usize) -> RowValueOutcome {
-    match extract_finite_f64(
-        column,
-        row,
-        RowValueRejection::NonFiniteHistogramValue,
-        RowValueRejection::UnexpectedHistogramType,
-    ) {
-        Ok(value) => RowValueOutcome::Value(RowValue::Histogram(value)),
-        Err(reason) => RowValueOutcome::Invalid(reason),
+    match extract_finite_f64(column, row) {
+        FiniteF64Outcome::Value(value) => RowValueOutcome::Value(RowValue::Histogram(value)),
+        FiniteF64Outcome::NonFinite => {
+            RowValueOutcome::Invalid(RowValueRejection::NonFiniteHistogramValue)
+        }
+        FiniteF64Outcome::UnexpectedType(ty) => {
+            RowValueOutcome::Invalid(RowValueRejection::UnexpectedHistogramType(ty))
+        }
     }
 }
 

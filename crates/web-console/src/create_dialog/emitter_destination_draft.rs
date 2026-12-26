@@ -648,7 +648,7 @@ impl EmitterDestinationDraft {
                     }
                     let bound = trimmed
                         .parse::<f64>()
-                        .map_err(|_| Report::new(EmitterDraftError::Invalid("metric buckets")))?;
+                        .change_context(EmitterDraftError::Invalid("metric buckets"))?;
                     bounds.push(bound);
                 }
                 let buckets = vocabulary::PrometheusHistogramBuckets::parse(bounds)

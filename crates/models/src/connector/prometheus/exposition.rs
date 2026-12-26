@@ -102,6 +102,14 @@ external_names! {
 
 /// Why a Prometheus histogram's `BUCKETS (...)` declaration is invalid.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "histogram bucket construction returns pure bound and ordering validation \
+                  refusals"
+    )
+)]
 pub enum PrometheusHistogramBucketsError {
     #[error("Prometheus histogram BUCKETS must list at least one upper bound")]
     Empty,

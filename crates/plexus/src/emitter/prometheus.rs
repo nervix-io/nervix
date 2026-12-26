@@ -32,10 +32,10 @@ fn histogram_bucket_bound<'src>()
                 Some(prefix) => format!("{prefix}{raw}"),
                 None => raw,
             };
-            let value = signed.parse::<f64>().map_err(|_| {
+            let value = signed.parse::<f64>().map_err(|error| {
                 Rich::custom(
                     span,
-                    format!("invalid Prometheus histogram bucket bound '{signed}'"),
+                    format!("invalid Prometheus histogram bucket bound '{signed}': {error}"),
                 )
             })?;
             if value.is_infinite() && value.is_sign_positive() && !is_number {
