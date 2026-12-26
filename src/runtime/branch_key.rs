@@ -3,7 +3,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use error_stack::ResultExt as _;
 use nervix_models::{
     BranchShares, ExternalPartition, InheritedPartitionOrigin, InheritedRemoteBranchKey,
-    RemoteBranchKey, SchemaField,
+    PartitionEpochNumber, RemoteBranchKey, SchemaField,
 };
 use nervix_primitives::sync::{ArcUnion, ArcUnionBorrow};
 use serde::{
@@ -786,6 +786,48 @@ impl BranchKey {
     pub(super) fn same_origin(left: &Option<Self>, right: &Option<Self>) -> bool {
         left.as_ref().and_then(Self::inherited_origin)
             == right.as_ref().and_then(Self::inherited_origin)
+    }
+
+    /// Whether `self` carries an inherited origin from `epoch`.
+    ///
+    /// Under inherited partitioning, only a record or report bearing the partition's current epoch
+    /// confirms where a key belongs. Output a branch emitted on its own timer after a topic grew
+    /// still carries its earlier epoch's origin.
+    pub(super) fn is_of_epoch(&self, epoch: PartitionEpochNumber) -> bool {
+        self.inherited_origin()
+            .is_some_and(|origin| origin.epoch == epoch)
+    }
+
+    /// Whether `incoming` carries an inherited origin that may replace `self`'s stored origin.
+    ///
+    /// An origin from an earlier partition epoch never replaces a newer epoch's origin.
+    pub(super) fn origin_replaced_by(&self, incoming: &Self) -> bool {
+        let stored_origin = self.inherited_origin();
+        let incoming_origin = incoming.inherited_origin();
+        if stored_origin == incoming_origin {
+            return false;
+        }
+        match (stored_origin, incoming_origin) {
+            (Some(stored), Some(incoming)) => incoming.epoch >= stored.epoch,
+            (None, Some(_)) | (Some(_), None) => true,
+            (None, None) => false,
+        }
+    }
+
+    /// Whether `incoming` carries an inherited origin that may replace `stored`'s origin.
+    ///
+    /// An origin from an earlier partition epoch never replaces a newer epoch's origin.
+    pub(super) fn replaces_origin(stored: &Option<Self>, incoming: &Option<Self>) -> bool {
+        let stored_origin = stored.as_ref().and_then(Self::inherited_origin);
+        let incoming_origin = incoming.as_ref().and_then(Self::inherited_origin);
+        if stored_origin == incoming_origin {
+            return false;
+        }
+        match (stored_origin, incoming_origin) {
+            (Some(stored), Some(incoming)) => incoming.epoch >= stored.epoch,
+            (None, Some(_)) | (Some(_), None) => true,
+            (None, None) => false,
+        }
     }
 
     pub(crate) fn as_str(&self) -> &str {

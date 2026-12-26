@@ -313,3 +313,83 @@ async fn a_row_its_own_partition_keeps_is_released_to_no_claimant() {
     former.until_the_older_record_is_written().await;
     former.stop().await;
 }
+
+/// A timer row carrying the pre-growth origin can write to a materialized relay in the former
+/// partition after the topic grew. The row updates the branch, and the unit keeps listing it for a
+/// claimant instead of confirming it here.
+#[nervix_primitives::test]
+async fn an_earlier_epoch_row_runs_in_the_former_materialized_unit_without_confirming_the_key() {
+    let former = FormerUnit::start(FormerBranch::Pending).await;
+    let earlier = inherited_tenant_key("alpha", 1, PartitionEpochNumber::FIRST);
+    let batch = RelayRecordBatch::single(
+        former.holder.schema.clone(),
+        Some(earlier.clone()),
+        relay_row(2, 2),
+        AckSet::empty(),
+    )
+    .assured("the row builds");
+    hand_in(&former.runtime, &former.unit(), &former.holder.input, batch).await;
+    former
+        .report(RowClaimProgress::Located {
+            key: earlier.clone(),
+            result: Ok(Some(former.holder.subject.holder)),
+        })
+        .await;
+    former.until_the_older_record_is_written().await;
+
+    let holdings = former
+        .runtime
+        .unit_holdings(&former.unit())
+        .expect("the holding unit publishes its holdings");
+    assert_eq!(
+        holdings.misplaced.len(),
+        1,
+        "an earlier-epoch row must leave the materialized row listed for claimants"
+    );
+    assert_eq!(
+        former.claim_row().await,
+        Some(RuntimeValue::I64(2)),
+        "the claimant receives the updated row"
+    );
+    former.stop().await;
+}
+
+/// Once a current-epoch record has updated a materialized row in its partition, a late timer row
+/// from an earlier epoch with a newer timestamp may still write its value, but must not downgrade
+/// the stored key's origin back to the earlier epoch.
+#[nervix_primitives::test]
+async fn an_earlier_epoch_row_does_not_downgrade_a_materialized_rows_current_epoch_origin() {
+    let former = FormerUnit::start(FormerBranch::Kept).await;
+    former.hand_older_record().await;
+    former.locate().await;
+    former.until_the_older_record_is_written().await;
+    assert_eq!(former.epoch_of_row(), Some(former.holder.subject.epoch));
+
+    let earlier = inherited_tenant_key("alpha", 1, PartitionEpochNumber::FIRST);
+    let late = RelayRecordBatch::single(
+        former.holder.schema.clone(),
+        Some(earlier),
+        relay_row(3, 3),
+        AckSet::empty(),
+    )
+    .assured("the row builds");
+    former
+        .holder
+        .input
+        .broadcast(late)
+        .await
+        .assured("the state task takes the late earlier-epoch row");
+    timeout(BUDGET, async {
+        while former.value() != Some(RuntimeValue::I64(3)) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .assured("the late row writes its value");
+    assert_eq!(
+        former.epoch_of_row(),
+        Some(former.holder.subject.epoch),
+        "a late earlier-epoch row must not replace a current-epoch origin on the materialized row"
+    );
+    former.stop().await;
+}

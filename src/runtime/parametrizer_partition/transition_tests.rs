@@ -1359,6 +1359,127 @@ async fn a_key_that_input_confirmed_is_not_given_to_a_claimant_that_found_it_bef
     }
 }
 
+/// A branch in the former partition of a grown topic can still emit on its own timer, carrying its
+/// origin from before the topic grew. The downstream processor's activity report still keeps the
+/// branch active, but must neither confirm the key in the former partition nor keep the transition
+/// from retiring once the branch goes idle.
+#[nervix_primitives::test]
+async fn a_report_from_an_earlier_epoch_leaves_the_key_claimable_and_lets_the_change_end() {
+    let before = first_epoch(inherited(4));
+    let timer_row_key = inherited_tenant("acme", 1, &before);
+
+    // Part 1: an earlier-epoch report refreshes activity without confirming the key, so a claimant
+    // still finds and claims the branch.
+    let (node, moving) = KeyToMove::start_inherited().await;
+    node.report(moving.holder, &timer_row_key, at(2)).await;
+
+    let last_activity = node
+        .owner(moving.holder, |owner| {
+            owner.registry.last_activity_of(&moving.key)
+        })
+        .await;
+    assert_eq!(
+        last_activity,
+        Some(at(2)),
+        "an earlier-epoch timer row still counts as activity"
+    );
+    assert_eq!(
+        node.pending(&moving.epoch),
+        1,
+        "an earlier-epoch timer row must not confirm the key in its former partition"
+    );
+    let located = node
+        .ask(PartitionTransitionRequest::Locate {
+            subject: moving.claim_subject(),
+            fingerprint: moving.key.fingerprint(),
+        })
+        .await;
+    assert!(
+        matches!(located, Ok(PartitionTransitionAnswer::Located(Some(_)))),
+        "a claimant still finds the key after an earlier-epoch report: {located:?}"
+    );
+    let released = node.ask(moving.release()).await;
+    assert!(
+        matches!(
+            released,
+            Ok(PartitionTransitionAnswer::Claim(
+                PartitionClaimOutcome::Released { .. }
+            ))
+        ),
+        "a claimant still receives the branch after an earlier-epoch report: {released:?}"
+    );
+
+    // Part 2: if no record ever arrives after the timer output, the unconfirmed branch still
+    // expires once TTL passes and lets the partition transition end.
+    let (node, moving) = KeyToMove::start_inherited().await;
+    node.report(moving.holder, &timer_row_key, at(2)).await;
+    node.owner(moving.holder, |owner| {
+        assert!(
+            owner.expire(at(3)).is_none(),
+            "the branch stays alive during the first TTL window after the transition began"
+        );
+        let expired = owner.expire(lifetimes_after(at(3), 1));
+        assert!(
+            expired.is_some(),
+            "the branch expires once TTL passes after its last timer activity"
+        );
+    })
+    .await;
+    assert_eq!(
+        node.pending(&moving.epoch),
+        0,
+        "no pending key remains once the timer-only branch expires"
+    );
+}
+
+/// After a current-epoch record has confirmed a key in its former partition, a late timer row from
+/// before the topic grew may still report activity with a later timestamp. That report must not
+/// replace the stored current-epoch origin with the earlier epoch's origin.
+#[nervix_primitives::test]
+async fn a_report_from_an_earlier_epoch_does_not_downgrade_a_current_epoch_origin() {
+    let before = first_epoch(inherited(4));
+    let timer_row_key = inherited_tenant("acme", 1, &before);
+    let (node, moving) = KeyToMove::start_inherited().await;
+    let current = moving.named_by_an_older_record();
+
+    node.report(moving.holder, &current, at(2)).await;
+    assert_eq!(node.pending(&moving.epoch), 0);
+
+    node.report(moving.holder, &timer_row_key, at(5)).await;
+    let table_origin = node
+        .service(moving.holder)
+        .view
+        .load()
+        .branches
+        .get_key_value(&moving.key)
+        .and_then(|(key, _)| key.inherited_origin());
+    let (stored_origin, last_activity) = node
+        .owner(moving.holder, |owner| {
+            let stored = owner
+                .registry
+                .stored_key(&moving.key)
+                .and_then(BranchKey::inherited_origin);
+            let activity = owner.registry.last_activity_of(&moving.key);
+            (stored, activity)
+        })
+        .await;
+    assert_eq!(
+        stored_origin,
+        current.inherited_origin(),
+        "the registry must keep the current-epoch origin"
+    );
+    assert_eq!(
+        table_origin,
+        current.inherited_origin(),
+        "the published table must keep the current-epoch origin"
+    );
+    assert_eq!(
+        last_activity,
+        Some(at(5)),
+        "the late earlier-epoch report still counts as activity"
+    );
+}
+
 /// An older record keeps a key in the former partition of a grown topic, and the key's new partition
 /// then begins it anew for a newer one. Both branches run at the same time, and what one of them
 /// left behind can lie beside the other's. So the branch that began later has the higher lifetime,

@@ -596,13 +596,18 @@ Keys then move one at a time, when they are needed:
   for. A holder that is itself being moved to another node forgets no key until that move is over.
   Release and forget can be repeated.
 - After a topic grew, older records of a key can still arrive in its former partition while newer ones
-  already go to another. The first record that either partition reads decides where the key's branch
-  goes on. If it is a newer one, the branch moves with its state, and an older record begins a branch
-  of its own in the former partition. That record waits there until the state has left. If it is an
-  older one, the branch and its state stay, and a newer record begins a branch of its own in the new
-  partition. So a deduplicator drops a repeated record in the partition that has the key's state and
-  accepts it in the other one. [Records of one key in two
-  partitions](data-plane-concurrency.md#records-of-one-key-in-two-partitions) gives the protocol.
+  already go to another. Only a record read from a partition after the change — carrying the
+  partition's current epoch — decides where the key's branch goes on; the first such record either
+  partition reads keeps the branch or moves it. If it is a newer one, the branch moves with its state,
+  and an older record begins a branch of its own in the former partition. That record waits there until
+  the state has left. If it is an older one, the branch and its state stay, and a newer record begins
+  a branch of its own in the new partition. Output that a branch in the former partition sends on its
+  own timer (such as a closing time window or a WASM guest timeout) carries the earlier epoch: it runs
+  and counts as activity, leaves the key free to move to its new partition, never downgrades a newer
+  stored origin, and does not keep the change open past expiry. So a deduplicator drops a repeated
+  record in the partition that has the key's state and accepts it in the other one. [Records of one
+  key in two partitions](data-plane-concurrency.md#records-of-one-key-in-two-partitions) gives the
+  protocol.
 - A backup that pauses the domain can be made at any moment of the change and does not wait for it.
   From the moment a node copies its state for the backup until the domain runs again, the node begins
   to take over only keys that a record needs, and leaves every key it takes over in its former unit
