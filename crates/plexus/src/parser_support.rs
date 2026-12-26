@@ -40,7 +40,6 @@ use nervix_models::{
     SignalingProtocolName, SubscriptionName, TransactionOperationNumber, UdfName, UserName,
     VhostName, WasmProcessorName, WindowProcessorName, WireSchemaName,
 };
-use sorted_vec::SortedSet;
 
 use crate::{
     lexer::{Identifier, SpannedToken, Token, Word, lex},
@@ -2240,7 +2239,41 @@ pub fn current_word_prefix(input: &str) -> String {
     out
 }
 
-pub fn suggestions_from_errors(mut errors: Vec<ParseError<'_>>, prefix: &str) -> Vec<String> {
+/// One grammar expectation extracted from a furthest parse error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExpectedSuggestion {
+    /// A grammar label or identifier: uppercase keyword phrase, punctuation, `ref:*`, or a
+    /// lower-case placeholder.
+    Label(String),
+    /// An exact token expected literally, such as a lower-case declared option keyword.
+    Token(String),
+}
+
+impl ExpectedSuggestion {
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Label(text) | Self::Token(text) => text.as_str(),
+        }
+    }
+
+    pub(crate) fn into_text(self) -> String {
+        match self {
+            Self::Label(text) | Self::Token(text) => text,
+        }
+    }
+
+    pub(crate) fn label(&self) -> Option<&str> {
+        match self {
+            Self::Label(text) => Some(text.as_str()),
+            Self::Token(_) => None,
+        }
+    }
+}
+
+pub(crate) fn expected_suggestions_from_errors(
+    mut errors: Vec<ParseError<'_>>,
+    prefix: &str,
+) -> Vec<ExpectedSuggestion> {
     errors.sort_by_key(|e| {
         let s = e.span().into_range();
         (s.end, s.start)
@@ -2276,14 +2309,51 @@ pub fn suggestions_from_errors(mut errors: Vec<ParseError<'_>>, prefix: &str) ->
         if is_alter_operation_separator(pattern) {
             continue;
         }
-        let suggestion = expected_to_suggestion(pattern);
-        if !suggestion.is_empty() {
+        if let Some(suggestion) = expected_to_suggestion(pattern) {
             candidates.push(suggestion);
         }
     }
-    let candidates = SortedSet::from_unsorted(candidates).into_vec();
+    candidates.sort_by(|left, right| {
+        left.as_str().cmp(right.as_str()).then_with(|| {
+            matches!(left, ExpectedSuggestion::Label(_))
+                .cmp(&matches!(right, ExpectedSuggestion::Label(_)))
+        })
+    });
+    candidates.dedup_by(|left, right| left.as_str() == right.as_str());
 
-    filter_by_prefix(candidates, prefix)
+    filter_expected_by_prefix(candidates, prefix)
+}
+
+pub fn suggestions_from_errors(errors: Vec<ParseError<'_>>, prefix: &str) -> Vec<String> {
+    expected_suggestions_from_errors(errors, prefix)
+        .into_iter()
+        .map(ExpectedSuggestion::into_text)
+        .collect()
+}
+
+/// Whether `suggestion` survives filtering by a lower-cased `prefix`.
+fn matches_prefix(suggestion: &str, lower_prefix: &str) -> bool {
+    suggestion.starts_with("ref:")
+        || suggestion.ends_with("_expression")
+        || matches!(
+            suggestion,
+            "resource_version" | "completed_resource_version" | "set_assignments" | "invocations"
+        )
+        || suggestion.to_ascii_lowercase().starts_with(lower_prefix)
+}
+
+fn filter_expected_by_prefix(
+    suggestions: Vec<ExpectedSuggestion>,
+    prefix: &str,
+) -> Vec<ExpectedSuggestion> {
+    if prefix.is_empty() {
+        return suggestions;
+    }
+    let prefix = prefix.to_ascii_lowercase();
+    suggestions
+        .into_iter()
+        .filter(|suggestion| matches_prefix(suggestion.as_str(), &prefix))
+        .collect()
 }
 
 /// Keep only the suggestions the partial word could still grow into.
@@ -2297,18 +2367,7 @@ pub fn filter_by_prefix(suggestions: Vec<String>, prefix: &str) -> Vec<String> {
     let prefix = prefix.to_ascii_lowercase();
     suggestions
         .into_iter()
-        .filter(|suggestion| {
-            suggestion.starts_with("ref:")
-                || suggestion.ends_with("_expression")
-                || matches!(
-                    suggestion.as_str(),
-                    "resource_version"
-                        | "completed_resource_version"
-                        | "set_assignments"
-                        | "invocations"
-                )
-                || suggestion.to_ascii_lowercase().starts_with(&prefix)
-        })
+        .filter(|suggestion| matches_prefix(suggestion, &prefix))
         .collect()
 }
 
@@ -2372,16 +2431,15 @@ fn format_parse_error(err: &ParseError<'_>) -> String {
     }
 }
 
-fn expected_to_suggestion(pattern: &RichPattern<'_, Token>) -> String {
-    match pattern {
-        RichPattern::Label(label) => label.to_string(),
-        RichPattern::Identifier(identifier) => identifier.to_string(),
-        RichPattern::Token(token) => format_found_token(token),
-        RichPattern::Any => String::new(),
-        RichPattern::SomethingElse => String::new(),
-        RichPattern::EndOfInput => String::new(),
-        _ => String::new(),
-    }
+fn expected_to_suggestion(pattern: &RichPattern<'_, Token>) -> Option<ExpectedSuggestion> {
+    let suggestion = match pattern {
+        RichPattern::Label(label) => ExpectedSuggestion::Label(label.to_string()),
+        RichPattern::Identifier(identifier) => ExpectedSuggestion::Label(identifier.to_string()),
+        RichPattern::Token(token) => ExpectedSuggestion::Token(format_found_token(token)),
+        RichPattern::Any | RichPattern::SomethingElse | RichPattern::EndOfInput => return None,
+        _ => return None,
+    };
+    (!suggestion.as_str().is_empty()).then_some(suggestion)
 }
 
 /// Whether the grammar expects the comma that begins the next operation of an `ALTER` statement.

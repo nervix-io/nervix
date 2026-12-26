@@ -30,10 +30,10 @@ use nervix_models::{
 use crate::{
     lexer::{Identifier as Keyword, Token, Word},
     parser_support::{
-        LexedInput, ParseError, ParseFromSourceError, completion_context, completion_tokens,
-        domain_ref, filter_by_prefix, if_not_exists_clause, into_parse_error, junction_name, kw,
-        kw_phrase3, lex_input, relay_ref, schema_name, suggestions_from_errors, tok,
-        wire_schema_name,
+        ExpectedSuggestion, LexedInput, ParseError, ParseFromSourceError, completion_context,
+        completion_tokens, domain_ref, expected_suggestions_from_errors, filter_by_prefix,
+        if_not_exists_clause, into_parse_error, junction_name, kw, kw_phrase3, lex_input,
+        relay_ref, schema_name, tok, wire_schema_name,
     },
 };
 
@@ -576,25 +576,36 @@ impl ClientStatementGrammar {
     /// where that statement ends. Only the few parsers that read the statement's head, for the scope
     /// of its expressions and fields, are built for each completion.
     pub fn suggest_expectations(&self, input: &str, cursor: usize) -> Vec<CompletionExpectation> {
-        let (labels, tokens) = self.completion(input, cursor);
+        let (suggestions, tokens) = self.completion(input, cursor);
+        let labels: Vec<String> = suggestions
+            .iter()
+            .filter_map(|suggestion| suggestion.label().map(str::to_owned))
+            .collect();
         let schema = schema_field_context(&tokens);
         let expression = expression_completion::ExpressionCompletion::new(&tokens);
         let source = expression.ingestor_reference();
         let references = reference_completion::ReferenceCompletion::new(&tokens, &labels);
         let mut expectations = Vec::new();
-        for label in labels {
-            if let Some(offers) = expression.expectations(&label) {
-                expectations.extend(offers);
-                continue;
-            }
-            if let Some(expectation) = references.expectation(&label) {
-                expectations.push(expectation);
-                continue;
-            }
-            if let Some(expectation) =
-                CompletionExpectation::from_label(label, schema.as_ref(), source)
-            {
-                expectations.push(expectation);
+        for suggestion in suggestions {
+            match suggestion {
+                ExpectedSuggestion::Token(literal) => {
+                    expectations.push(CompletionExpectation::Literal(literal));
+                }
+                ExpectedSuggestion::Label(label) => {
+                    if let Some(offers) = expression.expectations(&label) {
+                        expectations.extend(offers);
+                        continue;
+                    }
+                    if let Some(expectation) = references.expectation(&label) {
+                        expectations.push(expectation);
+                        continue;
+                    }
+                    if let Some(expectation) =
+                        CompletionExpectation::from_label(label, schema.as_ref(), source)
+                    {
+                        expectations.push(expectation);
+                    }
+                }
             }
         }
         expectations
@@ -602,7 +613,11 @@ impl ClientStatementGrammar {
 
     /// The grammar labels completion offers at `cursor` in `input`.
     pub fn suggest_statement(&self, input: &str, cursor: usize) -> Vec<String> {
-        self.completion(input, cursor).0
+        self.completion(input, cursor)
+            .0
+            .into_iter()
+            .map(ExpectedSuggestion::into_text)
+            .collect()
     }
 
     /// Finds the local path being written at `cursor`, if this grammar expects one there.
@@ -677,9 +692,9 @@ impl ClientStatementGrammar {
             .verified("has_errors returned false above, so this parse produced output"))
     }
 
-    /// The labels completion offers at `cursor` in `input`, with the tokens of the statement up to
-    /// the cursor that they were read from.
-    fn completion(&self, input: &str, cursor: usize) -> (Vec<String>, Vec<Token>) {
+    /// The expectations completion offers at `cursor` in `input`, with the tokens of the statement
+    /// up to the cursor that they were read from.
+    fn completion(&self, input: &str, cursor: usize) -> (Vec<ExpectedSuggestion>, Vec<Token>) {
         let (source, prefix) = completion_context(input, cursor);
 
         let Some(mut tokens) = completion_tokens(&source) else {
@@ -692,10 +707,10 @@ impl ClientStatementGrammar {
         }
 
         let out = self.parser.get().parse(tokens.as_slice());
-        let labels = if out.has_errors() {
-            suggestions_from_errors(out.into_errors(), &prefix)
+        let suggestions = if out.has_errors() {
+            expected_suggestions_from_errors(out.into_errors(), &prefix)
         } else {
-            match out.into_output() {
+            let tail = match out.into_output() {
                 Some(ClientStatement::Server(Statement::Backup(backup))) => {
                     backup_tail(&backup, &source, &prefix)
                 }
@@ -709,12 +724,13 @@ impl ClientStatementGrammar {
                     describe_backup_tail(&describe, &tokens, &source, &prefix)
                 }
                 _ => Vec::new(),
-            }
+            };
+            tail.into_iter().map(ExpectedSuggestion::Label).collect()
         };
         if probed {
             let _ = tokens.pop();
         }
-        (labels, tokens)
+        (suggestions, tokens)
     }
 
     /// Whether this grammar expects a `local_path` right after `head`.

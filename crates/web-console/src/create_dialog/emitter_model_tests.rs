@@ -797,3 +797,52 @@ fn instances_are_offered_and_built_only_where_the_entity_runs_several() {
         })
     );
 }
+
+#[test]
+fn rabbitmq_and_mqtt_property_drafts_preview_unquoted_lower_case_names() {
+    let mut arbitrary =
+        nervix_arbitrary::Arbitrary::new(&[11; 4096], nervix_arbitrary::Domain::Plexus);
+    for (kind, property_name, expr) in [
+        (
+            EmitterEntityKind::RabbitMq(RabbitMqEmitterEntity::Queue),
+            "content_type",
+            "'application/json'",
+        ),
+        (
+            EmitterEntityKind::RabbitMq(RabbitMqEmitterEntity::Exchange),
+            "message_id",
+            "input.id",
+        ),
+        (
+            EmitterEntityKind::Mqtt(MqttEmitterEntity::Topic),
+            "response_topic",
+            "'replies/orders'",
+        ),
+    ] {
+        let model = arbitrary.create_emitter_to(kind);
+        let mut draft = filled(&model);
+        draft.envelope.properties = vec![ValueDraft {
+            name: property_name.to_owned(),
+            expression: expr.to_owned(),
+        }];
+        let built = draft
+            .build()
+            .assured("a declared lower-case property builds cleanly");
+        let preview =
+            Statement::Create(CreateStatement::new(Box::new(Model::Emitter(built)), false))
+                .to_canonical_plexus()
+                .assured("the console preview renders canonical Plexus");
+        assert!(
+            preview.contains(&format!("{property_name} = {expr}")),
+            "{kind}: {preview}"
+        );
+        assert!(
+            !preview.contains(&format!("'{property_name}' =")),
+            "{kind}: {preview}"
+        );
+        assert!(
+            parse_client_statement(&preview).is_ok(),
+            "{kind}: {preview}"
+        );
+    }
+}
