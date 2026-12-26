@@ -174,7 +174,29 @@ Feature: A swap hands a graph node's last records to a relay's new owner after i
       """
       CREATE SUBSCRIPTION observed TO result;
       """
-    And http payload is accepted within "30s" by node "node-1" with host "http-{{test_id}}-dead-local.example.com" path "/in"
+    When runtime installation on node "node-1" is paused
+    And node "node-3" is stopped
+    Then within "60s" node "node-2" reports no scheduled work on "node-3"
+    And node "node-2" eventually reports status containing "kind=relay name=between owner=node-1"
+    And node "node-1" reaches its runtime installation pause
+    Given every entity swap in domain "{{domain}}" on node "node-1" fails while replacing junction "z_later"
+    When these Plexus commands begin executing in the background on node "node-2" as "alter_a_first"
+      """
+      BEGIN;
+      ALTER JUNCTION a_first SET DETACHED, REPLACE ROUTE TO between INHERIT ALL FLUSH IMMEDIATE;
+      ALTER JUNCTION z_later SET DETACHED;
+      ALTER RELAY result SET CAPACITY 2;
+      COMMIT;
+      """
+    Then within "30s" node "node-2" eventually reports describe relay as "capacity: 2"
+      """
+      DESCRIBE RELAY result;
+      """
+    When runtime installation on node "node-1" is released
+    Then within "60s" background Plexus execution "alter_a_first" fails with "injected entity-level schedule apply failure"
+    When runtime installation on node "node-1" is paused
+    Then node "node-1" reaches its runtime installation pause
+    When http payload is accepted within "30s" by node "node-1" with host "http-{{test_id}}-dead-local.example.com" path "/in"
       """
       {"k":"u-1","branch":"acme","v":0}
       """
@@ -204,22 +226,9 @@ Feature: A swap hands a graph node's last records to a relay's new owner after i
       direction="received"
       relay="incoming"
       """
-    When runtime installation on node "node-1" is paused
-    And node "node-3" is stopped
-    Then within "60s" node "node-2" reports no scheduled work on "node-3"
-    And node "node-2" eventually reports status containing "kind=relay name=between owner=node-1"
-    And node "node-1" reaches its runtime installation pause
-    When these Plexus commands begin executing in the background
-      """
-      BEGIN;
-      ALTER JUNCTION a_first SET DETACHED, REPLACE ROUTE TO between INHERIT ALL FLUSH IMMEDIATE;
-      CREATE RELAY after_alter SCHEMA rec UNPARAMETRIZED;
-      COMMIT;
-      """
-    Then node "node-2" eventually reports status containing "kind=relay name=after_alter"
-    When runtime installation on node "node-1" is released
-    Then within "60s" the background Plexus execution reaches a successful outcome
-    And within "25s" the relay subscription receives exactly one payload for each fragment set
+    When entity swaps in domain "{{domain}}" on node "node-1" stop failing
+    And runtime installation on node "node-1" is released
+    Then within "25s" the relay subscription receives exactly one payload for each fragment set
       """
       key={"branch":"acme"} | "k":"u-1"
       key={"branch":"beta"} | "k":"a-1"

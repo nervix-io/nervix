@@ -1087,6 +1087,7 @@ tags = [
   "@client_foreign_execution",
   "@client_reply_kind",
   "@client_restore_reply_validation",
+  "@dead_relay_owner_swap",
 ]
 target = "test:scenarios"
 
