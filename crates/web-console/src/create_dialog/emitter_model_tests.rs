@@ -803,6 +803,75 @@ fn instances_are_offered_and_built_only_where_the_entity_runs_several() {
 }
 
 #[test]
+fn closed_values_previews_render_unquoted_keys_while_open_maps_stay_quoted() {
+    use nervix_models::{OtelEmitterEntity, PostgresEmitterEntity, PrometheusEmitterEntity};
+
+    let mut arbitrary =
+        nervix_arbitrary::Arbitrary::new(&[7; 4096], nervix_arbitrary::Domain::Plexus);
+    for kind in [
+        EmitterEntityKind::Otel(OtelEmitterEntity::Logs),
+        EmitterEntityKind::Otel(OtelEmitterEntity::Traces),
+        EmitterEntityKind::Otel(OtelEmitterEntity::Metrics),
+        EmitterEntityKind::Prometheus(PrometheusEmitterEntity::Exposition),
+    ] {
+        let emitter = arbitrary.create_emitter_to(kind);
+        let statement = Statement::Create(CreateStatement::new(
+            Box::new(Model::Emitter(emitter.clone())),
+            false,
+        ));
+        let source = statement
+            .to_canonical_plexus()
+            .assured("closed-VALUES emitter preview renders");
+        for mapping in emitter.connector.value_mappings().values {
+            let unquoted = format!("{} =", mapping.column);
+            let quoted = format!("'{}' =", mapping.column);
+            let values_section = source
+                .split("VALUES {")
+                .nth(1)
+                .assured("preview contains VALUES")
+                .split('}')
+                .next()
+                .assured("VALUES closes");
+            assert!(
+                values_section.contains(&unquoted),
+                "{kind}: expected unquoted `{unquoted}` in `{source}`"
+            );
+            assert!(
+                !values_section.contains(&quoted),
+                "{kind}: did not expect quoted `{quoted}` in `{source}`"
+            );
+        }
+        assert_eq!(
+            parse_client_statement(&source)
+                .assured("unquoted closed-VALUES preview parses back cleanly"),
+            ClientStatement::Server(statement),
+            "{source}"
+        );
+    }
+
+    let pg = arbitrary.create_emitter_to(EmitterEntityKind::Postgres(PostgresEmitterEntity::Table));
+    let pg_source = Statement::Create(CreateStatement::new(
+        Box::new(Model::Emitter(pg.clone())),
+        false,
+    ))
+    .to_canonical_plexus()
+    .assured("database emitter preview renders");
+    let pg_values = pg_source
+        .split("VALUES {")
+        .nth(1)
+        .assured("database preview contains VALUES")
+        .split('}')
+        .next()
+        .assured("VALUES closes");
+    for mapping in pg.connector.value_mappings().values {
+        assert!(
+            pg_values.contains(&format!("'{}' =", mapping.column)),
+            "database VALUES must stay quoted in `{pg_source}`"
+        );
+    }
+}
+
+#[test]
 fn rabbitmq_and_mqtt_property_drafts_preview_unquoted_lower_case_names() {
     let mut arbitrary =
         nervix_arbitrary::Arbitrary::new(&[11; 4096], nervix_arbitrary::Domain::Plexus);

@@ -4501,7 +4501,12 @@ each row once and samples the log records' `observed_time_unix_nano` from actual
 preparation, then encodes each request once.
 
 The OTEL vocabulary declares each log, span and metric field once, including its exact type,
-requiredness and record constraints. That declaration projects the type table consumed by both
+requiredness and record constraints. Plexus reads those closed `VALUES` names directly from
+`ConnectorDefinedNames` so OTEL (and any other connector declaring closed `VALUES`, such as
+`PROMETHEUS EXPOSITION`) accepts only unquoted, exact lower-case declared keys in `VALUES` and
+refuses unknown, wrong-case, repeated or quoted keys while parsing; `ATTRIBUTES`, `RESOURCE`,
+`LABELS` and database column `VALUES` remain quoted. That declaration also projects the type table
+consumed by both
 registry validation and the connector's schema admission. The registry also reads required keys
 and DELTA's required `start_time` from it. Histogram counts use U64, bucket counts use U64 arrays
 or vectors, and histogram sum/min/max use F32 or F64. The generated capability reference renders

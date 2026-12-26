@@ -1,0 +1,79 @@
+BEGIN;
+
+CREATE SCHEMA stale_claim_payment (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  content STRING
+);
+CREATE SCHEMA stale_claim_seen (
+  payment STRING
+);
+CREATE SCHEMA stale_claim_key (
+  tenant STRING
+);
+
+CREATE WIRE JSON SCHEMA stale_claim_payment_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING
+);
+CREATE WIRE JSON CODEC stale_claim_payment_json
+  FROM WIRE SCHEMA stale_claim_payment_wire
+  TO SCHEMA stale_claim_payment;
+
+CREATE PARAMETRIZER by_stale_claim_customer SCHEMA stale_claim_key TTL 1h PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
+
+CREATE RELAY stale_claim_payments SCHEMA stale_claim_payment PARAMETRIZED BY by_stale_claim_customer CAPACITY 16;
+CREATE RELAY stale_claim_unique SCHEMA stale_claim_payment PARAMETRIZED BY by_stale_claim_customer CAPACITY 16;
+
+CREATE KAFKA CLIENT stale_claim_source
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  };
+CREATE KAFKA CLIENT stale_claim_destination
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+CREATE KAFKA TOPIC INGESTOR stale_claim_reader
+  FROM stale_claim_source TOPIC 'chaos_stale_claim_input' OFFSET BY CONSUMER GROUP 'chaos_stale_claim' START AT EARLIEST MODE ACK PARALLEL MAX 1024 BATCH TIMEOUT 100ms ACK TIMEOUT 1h RETRY POLICY BACKOFF 200ms MAX 1s ON QUIESCE SUSPEND
+  DECODE USING stale_claim_payment_json
+  TO stale_claim_payments
+    INHERIT ALL
+    PARAMETRIZED BY by_stale_claim_customer SET tenant = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC INGESTOR stale_claim_trigger_reader
+  FROM stale_claim_source TOPIC 'chaos_stale_claim_trigger' OFFSET BY CONSUMER GROUP 'chaos_stale_claim_trigger' START AT EARLIEST MODE NO ACK ON QUIESCE SUSPEND
+  DECODE USING stale_claim_payment_json
+  TO stale_claim_payments
+    INHERIT ALL
+    PARAMETRIZED BY by_stale_claim_customer SET tenant = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE DEDUPLICATOR stale_claim_dedup
+  FROM stale_claim_payments
+  ATTACHED
+  DEDUPLICATE ON SCHEMA stale_claim_seen
+  SET payment = rpad(input.content, 8192, '.')
+  MAX TIME 1h
+  PARAMETRIZED BY by_stale_claim_customer
+  TO stale_claim_unique
+    INHERIT ALL
+    FLUSH IMMEDIATE;
+
+CREATE PLACEMENT stale_claim_pair FROM stale_claim_dedup TO stale_claim_unique REQUIRE COLOCATION;
+
+CREATE KAFKA TOPIC EMITTER stale_claim_writer
+  FROM stale_claim_unique
+  ATTACHED
+  TO stale_claim_destination TOPIC 'chaos_stale_claim_output'
+    MODE ACK PARALLEL MAX 16 ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING stale_claim_payment_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;

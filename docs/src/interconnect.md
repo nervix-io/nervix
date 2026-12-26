@@ -3540,14 +3540,34 @@ The owner of a placement offers its newest checkpoint once to each replica the c
 assigns that takes its offers and lacks the revision. The dispatcher sends the offer until it is
 delivered or the replica leaves; nothing offers it again on a timer. An offer that ends because
 membership dropped the replica is made again, with the newest checkpoint, once membership lists the
-replica as live again. A replica that cannot take an
-offer answers `StateReplicaReadiness` saying it is not ready, and the owner offers it nothing more
-until a newer `StateReplicaReadiness` of that replica says it is ready, which has the owner offer it
-its newest checkpoint. Each switch carries the replica run's incarnation and a number the run raises
-at every switch, so a late one never overrides a newer one. The announcement ends once nobody is
-left to offer the revision to, the node stops being the placement's primary, the
-placement's state goes away, or the node stops. A newer checkpoint taken meanwhile raises the
-revision on offer instead of starting a second offer. Each announcer retains the installed route
+replica as live again. An owner that installs a schedule offers its newest checkpoint once more to
+each replica the schedule names and the one before did not, because such a replica may have missed
+the schedule in between and asks for nothing.
+
+A replica that cannot take an offer answers `StateReplicaReadiness` saying it is not ready, and the
+owner offers it nothing more until a newer `StateReplicaReadiness` of that replica says it is ready,
+which has the owner offer it its newest checkpoint. The dispatcher sends an answer until the owner
+takes it or membership drops the owner. An owner that was dropped still needs it, because it would
+offer nothing for good. So the replica sends its newest answer again once membership lists the owner
+as live. Membership wakes that wait, and no timer runs.
+
+Each answer carries the incarnation of the replica's run and a number the run raises with every
+answer. Within a run the higher number is the newer answer, so one that arrives late or twice
+changes nothing. Between two runs the order of arrival decides. All answers travel in the
+replication class, which has one connection per peer, and the next run of a peer binds that
+connection's slot only once the peer's earlier connections in it have closed and their streams have
+ended. So everything one run said arrives before the first answer of the next one. The incarnation
+only tells the runs apart. It is the clock of the node's start, so a later run can have a lower one.
+
+A refusal counts only while the member list names the run that made it, and it is forgotten when the
+list begins to name another run of that node. A replica keeps what it refused in memory only, so its
+next run would never take it back. [Whether a replica takes
+offers](./data-plane-concurrency.md#whether-a-replica-takes-offers) owns this protocol.
+
+An announcement ends once nobody is left to offer the revision to, the node stops being the
+placement's primary, the placement's state goes away, or the node stops. A newer checkpoint taken
+meanwhile raises the revision on offer instead of starting a second offer. Each announcer retains
+the installed route
 and reads its primary and replica set from the same assignment slot used by checkpoint execution.
 Removal, a replaced identity or loss of primary ownership ends its next step. Terminal runtime
 teardown cancels a pending announcement dispatch after domain drain, then joins the announcers

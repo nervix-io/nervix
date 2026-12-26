@@ -1267,13 +1267,15 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `METRIC '<name>' [HELP '<text>'] (COUNTER | GAUGE | HISTOGRAM BUCKETS (<bound>, ...))` (buckets
   are required for `HISTOGRAM`, refused for `COUNTER`/`GAUGE`, non-empty, finite, strictly
   increasing, with no explicit `+Inf`), `MAX SERIES <n>` (documented histogram memory bound:
-  `MAX SERIES × (buckets + 3)` samples), closed `VALUES { 'value' = <expr> }`, and optional
+  `MAX SERIES × (buckets + 3)` samples), closed `VALUES { value = <expr> }`, and optional
   `LABELS { '<name>' = <expr>, ... }` (STRING only; `__`-prefixed, `domain`, and `emitter` are
   reserved, and `le` is additionally reserved on `HISTOGRAM`; emitters in one domain sharing a
   metric family must agree on kind, `HELP`, label names, and histogram buckets).
   Iceberg resolves its storage backend from its client; put required `NAMESPACE`, then `LOCATION`,
   `CATALOG` and `COMMIT EACH` before `MODE`. Put OTEL attributes, resource and scope with `VALUES`
-  after `MODE`, then the required `BATCH MAX MESSAGES <n> MAX SIZE <bytes>`.
+  after `MODE`, then the required `BATCH MAX MESSAGES <n> MAX SIZE <bytes>`. Write closed `VALUES`
+  keys (OTEL signal fields and Prometheus exposition `value`) without quotes in exact lower case;
+  keep `ATTRIBUTES`, `RESOURCE`, `LABELS`, and database column `VALUES` keys quoted.
   Use the stored kind in every emitter ALTER head. `SET TO` requires that entity's complete body,
   including its payload selection; changing the connector or entity requires drop and create. Change
   one part in place with `SET <locator>`, `SET|DROP <option>`, `SET MODE`, `SET|DROP <envelope
