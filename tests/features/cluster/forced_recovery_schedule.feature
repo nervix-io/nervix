@@ -51,6 +51,7 @@ Feature: Forced recovery during destination startup
       key={"tenant":"alpha"} | "tenant":"alpha" | "note":"even"
       """
 
+  @deloxide_stress_restore
   Scenario: A prepared takeover does not confirm newer guest saves to the former owner
     Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
     And the production sticky scheduler is configured
