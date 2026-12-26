@@ -14,6 +14,7 @@
     nervix::layer(language, reason = "owns the language boundary declared above")
 )]
 
+use meticulous::ResultExt as _;
 use strum::IntoEnumIterator as _;
 
 use super::*;
@@ -160,11 +161,24 @@ fn clause_value<'src>(
     clause_keywords(kind).ignore_then(clause_tail(kind)).boxed()
 }
 
-/// `PROPERTIES { '<key>' = <expression>, … }`, setting each of the `declared` keys at most once.
+/// The exact lower-case keyword token for one declared `PROPERTIES` key.
+fn declared_property_token(declaration: &PropertyDeclaration) -> Token {
+    let iden = declaration
+        .name
+        .parse::<Identifier>()
+        .assured("every declared PROPERTIES key belongs to the shared token definition");
+    Token::Word(Word::KnownWord {
+        iden,
+        raw: declaration.name.to_string(),
+    })
+}
+
+/// `PROPERTIES { <key> = <expression>, … }`, setting each of the `declared` keys at most once.
 ///
-/// The keys are a closed set. Each remaining key is offered as its exact literal, so completing
-/// another assignment cannot repeat a key already written. An unknown or repeated key is refused
-/// where it is written.
+/// The keys are a closed set of lower-case keywords matching their exact declared spelling. Each
+/// remaining key is offered as its exact token, so completing another assignment cannot repeat a
+/// key already written. A quoted key, a key in another letter case, or an unknown or repeated key
+/// is refused where it is written.
 fn properties_values<'src>(
     declared: &'static [PropertyDeclaration],
 ) -> impl Parser<'src, &'src [Token], Vec<EnvelopeProperty>, extra::Err<ParseError<'src>>> + Clone {
@@ -174,11 +188,14 @@ fn properties_values<'src>(
         input.parse(tok(Token::LBrace))?;
         // Every assignment consumes one distinct declared key, bounding the number of iterations.
         loop {
-            if let Some(Token::StringLiteral(name)) = input.peek_ref()
-                && properties.iter().any(|property| property.name == *name)
+            if let Some(Token::Word(Word::KnownWord { iden, raw })) = input.peek_ref()
+                && properties.iter().any(|property| property.name == *raw)
             {
-                let name = name.clone();
-                let token = Token::StringLiteral(name.clone());
+                let name = raw.clone();
+                let token = Token::Word(Word::KnownWord {
+                    iden: *iden,
+                    raw: name.clone(),
+                });
                 let duplicate = EnvelopeDeclarationError::DuplicateProperty { name };
                 return input.parse(
                     just(token)
@@ -194,7 +211,7 @@ fn properties_values<'src>(
                 })
                 .map(|declaration| {
                     let name = declaration.name.to_string();
-                    just(Token::StringLiteral(name.clone()))
+                    just(declared_property_token(declaration))
                         .to(Some(name))
                         .boxed()
                 })

@@ -19,10 +19,13 @@
     )
 )]
 
+use std::mem::size_of;
+
+use meticulous::OptionExt as _;
 use nervix_models::{
-    BranchKeyFingerprint, CoordinationIdentity, DomainName, Expression, FailedBranchChanges,
-    HolderStart, KeyVisit, NodeDefinitionFingerprint, PartitionEpochNumber, StateChangeCounts,
-    StateRowChange, StateTable, StateTableTarget, Unit,
+    BranchKeyFingerprint, BranchKeyPosition, CoordinationIdentity, DomainName, Expression,
+    FailedBranchChanges, HolderStart, KeyVisit, NodeDefinitionFingerprint, PartitionEpochNumber,
+    StateChangeCounts, StateRowChange, StateTable, StateTableTarget, Unit,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -39,6 +42,21 @@ use crate::{InterconnectRequest, PoolClass, RemoteOperationFailure, RequestSubqu
     )
 )]
 pub const VISITED_KEYS_MAX: usize = 1024;
+
+/// The most bytes of visited keys one holder visit carries, together with the end position of its
+/// range, and the most that travel together in one placed step.
+///
+/// Key positions carry the key's values and vary in length, so a byte bound keeps every run end
+/// inside one 64 KiB frame of the drain exchange beside up to 100 failed branches.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "a visit and its range's end position travel in one 64 KiB frame of the drain \
+                  exchange beside up to 100 failed branches and fixed run metadata"
+    )
+)]
+pub const VISITED_BYTES_MAX: usize = 48 * 1024;
 
 /// What a statement changes on every owner: the rows of one state table its condition selects.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -71,23 +89,24 @@ pub struct StateTableChange {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub enum StateChangeScope {
     /// The branches the current count places in the unit, behind `after` and up to `through` in
-    /// fingerprint order, or the one execution of an unparametrized graph node. A range without
-    /// `through` has no end.
+    /// key order, or the one execution of an unparametrized graph node. A range without `through`
+    /// has no end.
     Placed {
-        after: Option<BranchKeyFingerprint>,
-        through: Option<BranchKeyFingerprint>,
+        after: Option<BranchKeyPosition>,
+        through: Option<BranchKeyPosition>,
         /// What holding units did with the keys of the range that may belong to this unit. At most
-        /// [`VISITED_KEYS_MAX`] keys in all, and none outside a partition transition.
+        /// [`VISITED_KEYS_MAX`] keys and [`VISITED_BYTES_MAX`] bytes in all, unless more units
+        /// held one key, and none outside a partition transition.
         visits: Vec<HolderVisit>,
     },
     /// The keys the unit holds outside the partition the current count places them in, behind
-    /// `after` in fingerprint order. The run ends once it visited one page of them.
-    Misplaced { after: Option<BranchKeyFingerprint> },
+    /// `after` in key order. The run ends once it visited one page of them.
+    Misplaced { after: Option<BranchKeyPosition> },
 }
 
 impl StateChangeScope {
     /// The branch the run begins behind, or none where it begins with the first one.
-    pub const fn after(&self) -> Option<&BranchKeyFingerprint> {
+    pub const fn after(&self) -> Option<&BranchKeyPosition> {
         match self {
             Self::Placed { after, .. } | Self::Misplaced { after } => after.as_ref(),
         }
@@ -101,15 +120,41 @@ pub struct HolderVisit {
     /// The start of the unit's part in the transition under which it visited the keys. A key it
     /// released under this start or a later one left with what the visit did to it.
     pub start: HolderStart,
-    /// The keys, in fingerprint order, each once.
+    /// The keys, in key order, each once.
     pub keys: Vec<VisitedKey>,
 }
 
-/// One key a holding unit visited. Visited keys sort by fingerprint.
-#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+/// One key a holding unit visited. Visited keys sort by their position in key order.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct VisitedKey {
+    pub position: BranchKeyPosition,
     pub fingerprint: BranchKeyFingerprint,
     pub visit: KeyVisit,
+}
+
+impl VisitedKey {
+    /// The most archived bytes this key takes in a [`HolderVisit`], including alignment padding.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "rkyv aligns a VisitedKey and its position byte slice to at most 8 bytes"
+        )
+    )]
+    const PADDING_BYTES: usize = 8;
+
+    /// The most archived bytes one visited key whose position has `position_bytes` bytes takes.
+    pub fn archived_bytes(position_bytes: usize) -> usize {
+        size_of::<rkyv::Archived<Self>>()
+            .checked_add(position_bytes)
+            .and_then(|bytes| bytes.checked_add(Self::PADDING_BYTES))
+            .assured("a branch key in memory fits a usize with its archived metadata")
+    }
+
+    /// The most archived bytes this visited key takes.
+    pub fn budget_bytes(&self) -> usize {
+        Self::archived_bytes(self.position.as_bytes().len())
+    }
 }
 
 /// Starts one run of a change on the owner of `unit`. The owner answers as soon as it has the run,
@@ -174,7 +219,7 @@ pub enum StateChangeRunEnding {
     /// on behind `through`; without it the unit holds no further one.
     Visited {
         visit: HolderVisit,
-        through: Option<BranchKeyFingerprint>,
+        through: Option<BranchKeyPosition>,
     },
     /// The coordinator stopped the run before it reached every branch.
     Stopped,
@@ -185,12 +230,12 @@ pub enum StateChangeRunEnding {
     /// ends with [`Self::Visited`] instead.
     Moved {
         revision: u64,
-        after: Option<BranchKeyFingerprint>,
+        after: Option<BranchKeyPosition>,
     },
     /// The node is turning off and runs the unit no longer. The run is done with every branch of
     /// its scope up to `after`, and the process that runs the unit next, on this node or another
     /// one, goes on behind it.
-    NodeTurnsOff { after: Option<BranchKeyFingerprint> },
+    NodeTurnsOff { after: Option<BranchKeyPosition> },
     /// The schedule the node committed declares the graph node otherwise, places its keys in
     /// another epoch, or has no such graph node.
     TargetChanged,

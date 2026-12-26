@@ -362,6 +362,54 @@ impl Runtime {
     }
 }
 
+// Only the tests of resets that meet a claim use it, and a Shuttle build has none of them.
+#[cfg(not(feature = "shuttle"))]
+impl TestBranchPartition {
+    /// Has the owner on this node go on with `branches`, each in the lifetime it is given with, as
+    /// an owner does with what it stored, and gives this node's view the whole table.
+    pub(in crate::runtime) async fn restore(
+        &self,
+        branches: impl IntoIterator<Item = (BranchKey, u64)>,
+    ) {
+        let mut guard = self.service.owner.lock().await;
+        let owner = guard
+            .as_mut()
+            .expect("the test partition is owned by this node");
+        let mut version = owner.registry.version();
+        for (key, incarnation) in branches {
+            owner.restore_entry(ordered(&key), at(0), incarnation);
+            // The decision that began a lifetime gave it its number, so the owner decided at least
+            // that much.
+            version = version.max(incarnation);
+        }
+        owner.registry.set_version(version);
+        owner.table.version = version;
+        self.service
+            .replace_from_owner(owner, &FormerViews::default());
+    }
+
+    /// Has the owner on this node end each of its branches whose lifetime has passed by `now`, and
+    /// gives this node's view both the drain and the removal publications.
+    pub(in crate::runtime) async fn expire_at(&self, now: Timestamp) {
+        let mut owner = self.service.owner.lock().await;
+        let (draining, ended) = owner
+            .as_mut()
+            .expect("the unit's node owns the partition")
+            .expire_publications(now);
+        if let Some(draining) = draining {
+            assert!(
+                self.service.publish(&draining, &FormerViews::default()),
+                "the owner's drain decision applies to the table it published"
+            );
+        }
+        let ended = ended.expect("the partition has branches to end");
+        assert!(
+            self.service.publish(&ended, &FormerViews::default()),
+            "the owner's decision applies to the table it published"
+        );
+    }
+}
+
 /// One node that applies the test domain's schedules as the control plane does.
 pub(super) struct TestNode {
     pub(super) runtime: Runtime,

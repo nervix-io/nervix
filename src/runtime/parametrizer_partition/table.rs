@@ -270,6 +270,11 @@ impl BranchTableView {
         Some(listed)
     }
 
+    /// The order in which this table keeps its branches.
+    pub(in crate::runtime) fn order(&self) -> &BranchKeyOrder {
+        self.branches.order()
+    }
+
     /// The keys of the table's decided branches, in the order of the table.
     pub(in crate::runtime) fn keys(&self) -> impl Iterator<Item = &BranchKey> {
         self.branches.keys()

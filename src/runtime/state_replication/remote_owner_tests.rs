@@ -14,9 +14,10 @@ use std::collections::BTreeSet;
 
 use futures_util::FutureExt as _;
 use nervix_interconnect::{
-    BranchCheckpointListing, BranchCheckpointListingResponse, FetchStateCheckpoint, RequestError,
-    RetryEnd, StateCheckpointRead, StateSnapshotEnvelope, StateSyncRequest, StateSyncResponse,
-    StreamHandlerError, StreamingResponse, Transport,
+    BranchCheckpointListing, BranchCheckpointListingResponse, FetchStateCheckpoint,
+    RemoteOperationFailure, RemoteOperationSubject, RequestError, RetryEnd, StateCheckpointRead,
+    StateSnapshotEnvelope, StateSyncRequest, StateSyncResponse, StreamHandlerError,
+    StreamingResponse, Transport,
 };
 use nervix_models::NodeEndpoint;
 use nervix_primitives::{
@@ -46,9 +47,12 @@ fn rev(lsm: u64) -> nervix_models::CheckpointRevision {
 #[derive(Clone, Copy)]
 enum CheckpointStreamCase {
     Complete,
+    ChangeLocalOnDescription,
+    DescriptionNotReady,
+    StreamUnavailable,
     WrongDigest,
     WrongOpenedLength,
-    Truncated,
+    InterruptedStream,
     ExcessBytes,
     UnboundedLength,
 }
@@ -83,24 +87,46 @@ async fn observed_remote_owner(
         .expect("joining the loopback cluster attaches its dispatcher");
     let transport = &dispatcher.interconnect;
     transport.register_outbound_target(node.clone(), NodeEndpoint::from(transport.local_addr()));
+    let state_store = runtime
+        .inner
+        .state_store
+        .clone()
+        .expect("the loopback replica has a state store");
     transport
-        .register_handler::<StateSyncRequest, _, _>(move |_context, _request| async move {
-            sleep(answer_delay).await;
-            StateSyncResponse {
-                result: Ok(Some(StateSnapshotEnvelope {
-                    lineage: nervix_models::CheckpointLineage::new(0),
-                    lsm: 7,
-                    length: if matches!(stream_case, CheckpointStreamCase::UnboundedLength) {
-                        u64::MAX
+        .register_handler::<StateSyncRequest, _, _>(move |_context, request| {
+            let state_store = state_store.clone();
+            async move {
+                sleep(answer_delay).await;
+                if matches!(stream_case, CheckpointStreamCase::ChangeLocalOnDescription) {
+                    let placement = RuntimeStatePlacement::from_remote(request.placement.clone())
+                        .expect("the loopback placement decodes locally");
+                    state_store
+                        .persist_latest_snapshot(&placement, 8, &[4, 5, 6])
+                        .expect("a newer local copy replaces the described one");
+                }
+                StateSyncResponse {
+                    result: if matches!(stream_case, CheckpointStreamCase::DescriptionNotReady) {
+                        Err(RemoteOperationFailure::not_ready(
+                            RemoteOperationSubject::state(&request.placement),
+                        ))
                     } else {
-                        3
+                        Ok(Some(StateSnapshotEnvelope {
+                            lineage: nervix_models::CheckpointLineage::new(0),
+                            lsm: 7,
+                            length: if matches!(stream_case, CheckpointStreamCase::UnboundedLength)
+                            {
+                                u64::MAX
+                            } else {
+                                3
+                            },
+                            digest: if matches!(stream_case, CheckpointStreamCase::WrongDigest) {
+                                [0; 32]
+                            } else {
+                                *blake3::hash(&[1, 2, 3]).as_bytes()
+                            },
+                        }))
                     },
-                    digest: if matches!(stream_case, CheckpointStreamCase::WrongDigest) {
-                        [0; 32]
-                    } else {
-                        *blake3::hash(&[1, 2, 3]).as_bytes()
-                    },
-                })),
+                }
             }
         })
         .expect("the checkpoint handler registers once");
@@ -112,8 +138,14 @@ async fn observed_remote_owner(
             async move {
                 assert_eq!(request.lsm, 7);
                 assert_eq!(request.read, StateCheckpointRead::Published);
+                if matches!(stream_case, CheckpointStreamCase::StreamUnavailable) {
+                    return Err(Report::new(StreamHandlerError::new(
+                        "no longer holds checkpoint revision 7",
+                    )));
+                }
                 let payload = match stream_case {
-                    CheckpointStreamCase::WrongOpenedLength | CheckpointStreamCase::Truncated => {
+                    CheckpointStreamCase::WrongOpenedLength
+                    | CheckpointStreamCase::InterruptedStream => {
                         vec![1, 2]
                     }
                     CheckpointStreamCase::ExcessBytes => vec![1, 2, 3, 4],
@@ -624,7 +656,7 @@ async fn checkpoint_stream_requires_the_complete_declared_byte_count() {
             CheckpointStreamCase::WrongOpenedLength,
             Some("opened a 2-byte stream"),
         ),
-        (CheckpointStreamCase::Truncated, None),
+        (CheckpointStreamCase::InterruptedStream, None),
         (CheckpointStreamCase::ExcessBytes, None),
         (
             CheckpointStreamCase::UnboundedLength,
@@ -705,6 +737,643 @@ async fn a_live_source_that_misses_the_recovery_budget_fails_the_attempt() {
         "{failure:#}"
     );
     assert!(failure.current_context().is_budget_expiry());
+    owner
+        .runtime
+        .inner
+        .remote_dispatcher
+        .load_full()
+        .expect("attached dispatcher")
+        .interconnect
+        .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+        .await;
+}
+
+/// A live source that is not ready to describe its copy may still hold the only current state.
+/// The next attempt asks for the description again rather than resetting from an older copy.
+#[nervix_primitives::test]
+async fn a_live_source_that_cannot_supply_its_copy_retries_forced_recovery() {
+    let (owner, placement, _directory) =
+        remote_owner(Duration::ZERO, CheckpointStreamCase::DescriptionNotReady).await;
+    let failure = owner
+        .runtime
+        .forced_recovery_checkpoint(
+            &placement,
+            std::slice::from_ref(&owner.node),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .err()
+        .expect("a live source can still hold the only recoverable copy");
+    assert!(
+        matches!(
+            failure.current_context(),
+            OwnershipHandoffError::BudgetPassed
+        ),
+        "the recovery must retry while a live source has not supplied its copy: {failure:#}"
+    );
+    owner
+        .runtime
+        .inner
+        .remote_dispatcher
+        .load_full()
+        .expect("attached dispatcher")
+        .interconnect
+        .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+        .await;
+}
+
+/// A source whose opened stream length disagrees with its description, or whose completed bytes
+/// have a bad digest, supplies a provably damaged copy. An overlong HTTP/2 body instead fails at
+/// the transport boundary before the receiver can prove which copy is damaged.
+/// Recovery tries another replica or records an invalid checkpoint when no intact copy remains.
+#[nervix_primitives::test]
+async fn a_damaged_source_copy_is_skipped_for_forced_recovery() {
+    for stream_case in [
+        CheckpointStreamCase::WrongOpenedLength,
+        CheckpointStreamCase::WrongDigest,
+    ] {
+        let (owner, placement, _directory) = remote_owner(Duration::ZERO, stream_case).await;
+        let recovered = owner
+            .runtime
+            .forced_recovery_checkpoint(
+                &placement,
+                std::slice::from_ref(&owner.node),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .expect("a permanently damaged source copy cannot delay every attempt");
+        assert!(
+            recovered.copy.is_none(),
+            "a damaged copy is not recoverable"
+        );
+        assert_eq!(
+            recovered.reset_cause,
+            OwnershipStateResetCause::InvalidCheckpoint
+        );
+        owner
+            .runtime
+            .inner
+            .remote_dispatcher
+            .load_full()
+            .expect("attached dispatcher")
+            .interconnect
+            .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+            .await;
+    }
+}
+
+/// When an HTTP/2 stream ends before its declared byte count, the client sees a transport error:
+/// it cannot prove whether the source copy is damaged or the connection simply broke. Retry the
+/// selection instead of treating the copy as permanently invalid.
+#[nervix_primitives::test]
+async fn a_live_source_with_an_interrupted_stream_retries_forced_recovery() {
+    let (owner, placement, _directory) =
+        remote_owner(Duration::ZERO, CheckpointStreamCase::InterruptedStream).await;
+    let failure = owner
+        .runtime
+        .forced_recovery_checkpoint(
+            &placement,
+            std::slice::from_ref(&owner.node),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .err()
+        .expect("an interrupted stream does not prove its source copy is damaged");
+    assert!(failure.current_context().is_budget_expiry(), "{failure:#}");
+    owner
+        .runtime
+        .inner
+        .remote_dispatcher
+        .load_full()
+        .expect("attached dispatcher")
+        .interconnect
+        .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+        .await;
+}
+
+/// A live source whose described copy was replaced or is gone retries selection even when an older
+/// local copy exists, so a fresh selection can discover any newer copy. A provably damaged remote
+/// copy (`WrongDigest`, `WrongOpenedLength`, `UnboundedLength`) falls back to the older intact
+/// local copy instead.
+#[nervix_primitives::test]
+async fn forced_recovery_retries_on_unavailable_live_copy_and_passes_over_damaged_copy() {
+    for stream_case in [
+        CheckpointStreamCase::DescriptionNotReady,
+        CheckpointStreamCase::StreamUnavailable,
+    ] {
+        let (owner, placement, _directory) = remote_owner(Duration::ZERO, stream_case).await;
+        let store = owner
+            .runtime
+            .inner
+            .state_store
+            .as_ref()
+            .expect("the runtime has a state store");
+        store
+            .persist_latest_snapshot(&placement, 3, b"older")
+            .expect("the older local copy persists");
+        let failure = owner
+            .runtime
+            .forced_recovery_checkpoint(
+                &placement,
+                std::slice::from_ref(&owner.node),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .err()
+            .expect("a live source whose copy is not ready or replaced must retry selection");
+        assert!(
+            matches!(
+                failure.current_context(),
+                OwnershipHandoffError::BudgetPassed
+            ),
+            "unavailable live copy must retry forced recovery: {failure:#}"
+        );
+        owner
+            .runtime
+            .inner
+            .remote_dispatcher
+            .load_full()
+            .expect("attached dispatcher")
+            .interconnect
+            .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+            .await;
+    }
+
+    for stream_case in [
+        CheckpointStreamCase::WrongDigest,
+        CheckpointStreamCase::WrongOpenedLength,
+        CheckpointStreamCase::UnboundedLength,
+    ] {
+        let (owner, placement, _directory) = remote_owner(Duration::ZERO, stream_case).await;
+        let store = owner
+            .runtime
+            .inner
+            .state_store
+            .as_ref()
+            .expect("the runtime has a state store");
+        store
+            .persist_latest_snapshot(&placement, 3, b"older")
+            .expect("the older local copy persists");
+        let fallback = owner
+            .runtime
+            .forced_recovery_checkpoint(
+                &placement,
+                std::slice::from_ref(&owner.node),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .expect("a damaged newer copy falls back to an older intact copy");
+        let copy = fallback.copy.expect("the older intact local copy survives");
+        assert_eq!(copy.metadata().lsm, 3);
+        let (snapshot, _charge) = owner
+            .runtime
+            .read_prepared_copy(&placement, &copy)
+            .await
+            .expect("the recovered older copy reads back");
+        assert_eq!(snapshot.payload, b"older");
+        owner
+            .runtime
+            .inner
+            .remote_dispatcher
+            .load_full()
+            .expect("attached dispatcher")
+            .interconnect
+            .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+            .await;
+    }
+}
+
+struct DebugForcedRecovery(ForcedRecoveryCheckpoint);
+
+impl std::fmt::Debug for DebugForcedRecovery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForcedRecoveryCheckpoint")
+            .field(
+                "copy_lsm",
+                &self.0.copy.as_ref().map(|copy| copy.metadata().lsm),
+            )
+            .field("reset_cause", &self.0.reset_cause)
+            .finish()
+    }
+}
+
+/// A destination node recovering from a surviving replica on another node, with test controls that
+/// can hold either the description question (`StateSyncRequest`) or the checkpoint stream
+/// (`FetchStateCheckpoint`) and drop the connections under either.
+struct ForcedRecoveryPeer {
+    authority: TestCertificateAuthority,
+    runtime: Runtime,
+    placement: RuntimeStatePlacement,
+    source: CheckpointServer,
+    descriptions_asked: watch::Receiver<u64>,
+    answer_descriptions: watch::Sender<bool>,
+    _directory: tempfile::TempDir,
+}
+
+impl ForcedRecoveryPeer {
+    async fn start(hold_descriptions: bool) -> Self {
+        let directory = tempfile::tempdir().expect("the destination state directory opens");
+        let db = fjall::Database::builder(directory.path())
+            .open()
+            .expect("the destination state database opens");
+        let runtime = Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
+            .expect("the destination runtime opens its state store");
+        let authority = TestCertificateAuthority::generate();
+        let node = named::<ClusterNodeName>("node-1");
+        let transport = authority.interconnect("test", &node).await;
+        attach_loopback_cluster_over(&runtime, &node, transport.clone()).await;
+        let source = CheckpointServer::start(&authority, &transport, "node-2").await;
+        let (ask_tx, descriptions_asked) = watch::channel(0_u64);
+        let (answer_descriptions, answer_rx) = watch::channel(!hold_descriptions);
+        source
+            .transport
+            .register_handler::<StateSyncRequest, _, _>(move |_context, _request| {
+                let mut answer_rx = answer_rx.clone();
+                ask_tx.send_modify(|asked| *asked += 1);
+                async move {
+                    if answer_rx.wait_for(|ready| *ready).await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                    StateSyncResponse {
+                        result: Ok(Some(CheckpointServer::description())),
+                    }
+                }
+            })
+            .expect("the source describes its checkpoint once");
+        let domain = domain("default");
+        let identifier = named::<ModelName>("dedup_orders");
+        publish_state_identity(
+            &runtime,
+            &domain,
+            ModelKind::Deduplicator,
+            identifier.clone(),
+        );
+        let placement = runtime
+            .state_placement(
+                &domain,
+                RuntimeStateKind::BranchLru,
+                ModelKind::Deduplicator,
+                identifier,
+                None,
+            )
+            .expect("the published identity places the branch lifecycle");
+        Self {
+            authority,
+            runtime,
+            placement,
+            source,
+            descriptions_asked,
+            answer_descriptions,
+            _directory: directory,
+        }
+    }
+
+    fn persist_older_local_copy(&self) {
+        self.runtime
+            .inner
+            .state_store
+            .as_ref()
+            .expect("the destination runtime has a state store")
+            .persist_latest_snapshot(&self.placement, 3, b"older local copy")
+            .expect("the older local copy persists");
+    }
+
+    fn source_node(&self) -> ClusterNodeName {
+        self.source.transport.node_id().clone()
+    }
+
+    fn descriptions_asked(&self) -> u64 {
+        *self.descriptions_asked.borrow()
+    }
+
+    fn finish_descriptions(&self) {
+        self.answer_descriptions.send_replace(true);
+    }
+
+    async fn recover_with_deadline(
+        &self,
+        sources: &[ClusterNodeName],
+        deadline: Instant,
+    ) -> OwnershipHandoffResult<DebugForcedRecovery> {
+        self.runtime
+            .forced_recovery_checkpoint(&self.placement, sources, deadline)
+            .await
+            .map(DebugForcedRecovery)
+    }
+
+    async fn until_description_asked<T: std::fmt::Debug>(
+        &self,
+        recovery: std::pin::Pin<&mut impl std::future::Future<Output = T>>,
+    ) {
+        let mut asked = self.descriptions_asked.clone();
+        timeout(PATIENCE, async {
+            nervix_primitives::select! {
+                done = recovery => panic!("the source holds descriptions, found {done:?}"),
+                arrived = asked.wait_for(|count| *count > 0) => {
+                    arrived.expect("the source answers descriptions for as long as the test runs");
+                }
+            }
+        })
+        .await
+        .expect("forced recovery asked the surviving replica for its description");
+    }
+
+    async fn shut_down(self) {
+        self.source
+            .transport
+            .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+            .await;
+        self.runtime
+            .inner
+            .remote_dispatcher
+            .load_full()
+            .expect("attached dispatcher")
+            .interconnect
+            .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+            .await;
+    }
+}
+
+/// When the connection to a surviving replica breaks while forced recovery asks it to describe its
+/// copy, forced recovery asks again as soon as a connection returns within the recovery budget,
+/// and picks that replica's newer copy rather than falling back to an older local copy.
+#[nervix_primitives::test]
+async fn forced_recovery_asks_for_the_description_again_when_its_connection_breaks() {
+    let peer = ForcedRecoveryPeer::start(true).await;
+    peer.persist_older_local_copy();
+    let source_node = peer.source_node();
+    let deadline = Instant::now() + PATIENCE;
+    let mut recover =
+        Box::pin(peer.recover_with_deadline(std::slice::from_ref(&source_node), deadline));
+
+    peer.until_description_asked(recover.as_mut()).await;
+    peer.source.disconnect().await;
+    assert!(
+        recover.as_mut().now_or_never().is_none(),
+        "forced recovery must wait for a fresh connection within budget"
+    );
+
+    peer.finish_descriptions();
+    peer.source.finish_streams();
+    peer.source.connect();
+
+    let recovered = timeout(PATIENCE, recover)
+        .await
+        .expect("forced recovery completes once the link returns")
+        .expect("forced recovery succeeds from the retried description")
+        .0;
+    let copy = recovered
+        .copy
+        .expect("the surviving replica's newer copy wins over the older local copy");
+    assert_eq!(copy.metadata().lsm, CheckpointServer::description().lsm);
+    let (snapshot, _charge) = peer
+        .runtime
+        .read_prepared_copy(&peer.placement, &copy)
+        .await
+        .expect("the recovered newer copy reads back");
+    assert_eq!(snapshot.payload, CheckpointServer::checkpoint());
+    assert_eq!(peer.descriptions_asked(), 2);
+    assert_eq!(peer.source.opened_streams(), 1);
+    peer.shut_down().await;
+}
+
+/// When the connection to a surviving replica breaks midway through streaming the chosen copy,
+/// forced recovery fetches that copy again from its beginning within the recovery budget, and
+/// picks the newer copy rather than falling back to an older local copy.
+#[nervix_primitives::test]
+async fn forced_recovery_fetches_the_copy_again_when_its_connection_breaks() {
+    let peer = ForcedRecoveryPeer::start(false).await;
+    peer.persist_older_local_copy();
+    let source_node = peer.source_node();
+    let deadline = Instant::now() + PATIENCE;
+    let mut recover =
+        Box::pin(peer.recover_with_deadline(std::slice::from_ref(&source_node), deadline));
+
+    peer.source.until_opened(recover.as_mut()).await;
+    peer.source.disconnect().await;
+    assert!(
+        recover.as_mut().now_or_never().is_none(),
+        "forced recovery must wait for a fresh connection within budget"
+    );
+
+    peer.source.finish_streams();
+    peer.source.connect();
+
+    let recovered = timeout(PATIENCE, recover)
+        .await
+        .expect("forced recovery completes once the link returns")
+        .expect("forced recovery succeeds from the retried copy fetch")
+        .0;
+    let copy = recovered
+        .copy
+        .expect("the surviving replica's newer copy wins over the older local copy");
+    assert_eq!(copy.metadata().lsm, CheckpointServer::description().lsm);
+    let (snapshot, _charge) = peer
+        .runtime
+        .read_prepared_copy(&peer.placement, &copy)
+        .await
+        .expect("the recovered newer copy reads back");
+    assert_eq!(snapshot.payload, CheckpointServer::checkpoint());
+    assert_eq!(peer.descriptions_asked(), 1);
+    assert_eq!(peer.source.opened_streams(), 2);
+    peer.shut_down().await;
+}
+
+/// When the recovery budget passes while the taking-over server waits for a broken connection to
+/// return — under either the description question or the copy fetch — forced recovery fails as
+/// `BudgetPassed` and never silently falls back to an older copy or resets state.
+#[nervix_primitives::test]
+async fn forced_recovery_fails_as_budget_passed_when_disconnected_past_deadline() {
+    for break_during_description in [true, false] {
+        let peer = ForcedRecoveryPeer::start(break_during_description).await;
+        peer.persist_older_local_copy();
+        let source_node = peer.source_node();
+        let deadline = Instant::now() + Duration::from_millis(400);
+        let mut recover =
+            Box::pin(peer.recover_with_deadline(std::slice::from_ref(&source_node), deadline));
+
+        if break_during_description {
+            peer.until_description_asked(recover.as_mut()).await;
+        } else {
+            peer.source.until_opened(recover.as_mut()).await;
+        }
+        peer.source.disconnect().await;
+
+        let failure = timeout(PATIENCE, recover)
+            .await
+            .expect("the recovery budget ends the retry wait")
+            .expect_err("expiring budget while disconnected fails as BudgetPassed");
+        assert!(
+            matches!(
+                failure.current_context(),
+                OwnershipHandoffError::BudgetPassed
+            ),
+            "budget expiry while disconnected must fail as BudgetPassed: {failure:#}"
+        );
+        peer.shut_down().await;
+    }
+}
+
+/// If membership drops the surviving replica while forced recovery waits for its broken connection
+/// to return — under either the description question or the copy fetch — forced recovery stops
+/// waiting for it and continues with the next surviving copy (such as the local older copy).
+#[nervix_primitives::test]
+async fn forced_recovery_skips_a_source_that_leaves_after_its_connection_breaks() {
+    for break_during_description in [true, false] {
+        let peer = ForcedRecoveryPeer::start(break_during_description).await;
+        peer.persist_older_local_copy();
+        let source_node = peer.source_node();
+        let deadline = Instant::now() + PATIENCE;
+        let mut recover =
+            Box::pin(peer.recover_with_deadline(std::slice::from_ref(&source_node), deadline));
+
+        if break_during_description {
+            peer.until_description_asked(recover.as_mut()).await;
+        } else {
+            peer.source.until_opened(recover.as_mut()).await;
+        }
+        peer.source.disconnect().await;
+        peer.source.leaves();
+
+        let recovered = timeout(PATIENCE, recover)
+            .await
+            .expect("membership drop ends the retry wait")
+            .expect("forced recovery falls back to the surviving local copy once the peer leaves")
+            .0;
+        let copy = recovered
+            .copy
+            .expect("the older local copy survives after the peer leaves");
+        assert_eq!(copy.metadata().lsm, 3);
+        peer.shut_down().await;
+    }
+}
+
+/// When two live replicas advertise the same newest revision and one serves a damaged copy,
+/// forced recovery passes over the damaged copy and recovers the intact copy of that revision
+/// from the other replica.
+#[nervix_primitives::test]
+async fn forced_recovery_uses_another_replicas_intact_copy_when_one_copy_is_damaged() {
+    let peer = ForcedRecoveryPeer::start(false).await;
+    peer.source.finish_streams();
+
+    let local_transport = peer
+        .runtime
+        .inner
+        .remote_dispatcher
+        .load_full()
+        .expect("attached dispatcher")
+        .interconnect
+        .clone();
+    // Add a second surviving replica (`node-3`) whose description matches `node-2` (revision 7)
+    // but whose stream serves corrupted bytes, and list `node-3` first so forced recovery tries
+    // the damaged source before the intact one (`node-2`).
+    let damaged_node = named::<ClusterNodeName>("node-3");
+    let damaged_transport = peer.authority.interconnect("test", &damaged_node).await;
+    let executor = peer.runtime.inner.executor.clone();
+    damaged_transport
+        .register_handler::<StateSyncRequest, _, _>(|_context, _request| async {
+            StateSyncResponse {
+                result: Ok(Some(CheckpointServer::description())),
+            }
+        })
+        .expect("the damaged source describes its checkpoint once");
+    damaged_transport
+        .register_stream_handler::<FetchStateCheckpoint, _, _>(move |_context, _request| {
+            let executor = executor.clone();
+            async move {
+                let mut corrupted = CheckpointServer::checkpoint();
+                corrupted[0] ^= 0xff;
+                let chunk = executor
+                    .charge_owned(nervix_execution::MemoryClass::Bulk, corrupted)
+                    .await
+                    .map_err(StreamHandlerError::with_cause)?;
+                Ok(StreamingResponse::new(
+                    CheckpointServer::description().length,
+                    futures_util::stream::once(async move { Ok(chunk) }),
+                ))
+            }
+        })
+        .expect("the damaged source serves its stream once");
+    crate::runtime::test_fixtures::connect_transports(&local_transport, &damaged_transport);
+    let all_live = BTreeSet::from([
+        local_transport.node_id().clone(),
+        peer.source_node(),
+        damaged_node.clone(),
+    ]);
+    local_transport.replace_live_nodes(&all_live);
+    peer.source.transport.replace_live_nodes(&all_live);
+    damaged_transport.replace_live_nodes(&all_live);
+
+    let sources = vec![damaged_node, peer.source_node()];
+    let recovered = timeout(
+        PATIENCE,
+        peer.runtime.forced_recovery_checkpoint(
+            &peer.placement,
+            &sources,
+            Instant::now() + PATIENCE,
+        ),
+    )
+    .await
+    .expect("forced recovery completes from the intact replica")
+    .expect("forced recovery passes over the damaged copy and uses the intact peer");
+    let copy = recovered
+        .copy
+        .expect("the intact replica's copy of revision 7 succeeds");
+    assert_eq!(copy.metadata().lsm, CheckpointServer::description().lsm);
+    let (snapshot, _charge) = peer
+        .runtime
+        .read_prepared_copy(&peer.placement, &copy)
+        .await
+        .expect("the intact copy reads back");
+    assert_eq!(snapshot.payload, CheckpointServer::checkpoint());
+    damaged_transport
+        .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+        .await;
+    peer.shut_down().await;
+}
+
+/// Another source's copy of the described revision does not make a local copy's newer replacement
+/// safe to ignore. Selection must run again so it can discover that newer local revision.
+#[nervix_primitives::test]
+async fn a_replaced_local_copy_retries_even_when_a_peer_has_the_described_revision() {
+    let (owner, placement, _directory) = remote_owner(
+        Duration::ZERO,
+        CheckpointStreamCase::ChangeLocalOnDescription,
+    )
+    .await;
+    let store = owner
+        .runtime
+        .inner
+        .state_store
+        .as_ref()
+        .expect("the runtime has a state store");
+    store
+        .persist_latest_snapshot(&placement, 7, &[1, 2, 3])
+        .expect("the first local copy persists");
+
+    let failure = owner
+        .runtime
+        .forced_recovery_checkpoint(
+            &placement,
+            std::slice::from_ref(&owner.node),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .err()
+        .expect("a peer's older copy cannot replace the newer local save");
+    assert!(
+        failure.current_context().is_budget_expiry(),
+        "the changed local selection retries recovery: {failure:#}"
+    );
+    assert_eq!(
+        owner
+            .runtime
+            .stored_runtime_state_snapshot(&placement)
+            .expect("the current local copy can be read")
+            .expect("the current local copy still exists")
+            .lsm,
+        8
+    );
     owner
         .runtime
         .inner

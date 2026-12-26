@@ -48,17 +48,32 @@ impl ParametrizerPartition {
         &mut self,
         now: Timestamp,
     ) -> Option<BranchTablePublication> {
+        self.expire_publications(now).1
+    }
+
+    /// Run one whole expiry scan at `now`, whose nodes have nothing of any branch in motion. Returns
+    /// both the drain publication and the removal publication it produces.
+    pub(in crate::runtime::parametrizer_partition) fn expire_publications(
+        &mut self,
+        now: Timestamp,
+    ) -> (
+        Option<BranchTablePublication>,
+        Option<BranchTablePublication>,
+    ) {
         let asked = |branch: NamedBranch| AskedBranch {
             branch,
             answers: vec![FINISHED],
         };
         let quiet = self.quiet_branches(now).into_iter().map(asked).collect();
-        let (drained, _) = self.drain_idle_branches(now, quiet);
+        let (drained, drain_publication) = self.drain_idle_branches(now, quiet);
         let rounds = drained.into_iter().map(|before| {
             let now = asked(before.branch.clone());
             (before, now)
         });
-        self.settle_draining_branches(rounds).removal
+        (
+            drain_publication,
+            self.settle_draining_branches(rounds).removal,
+        )
     }
 }
 

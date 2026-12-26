@@ -181,7 +181,7 @@ async fn a_batch_of_a_removed_branch_is_delivered_and_ends_its_channels() {
     );
     let mut fanned_out = services.subscription_receiver();
     let (mut branches, _stop) = following_owner(&runtime, &domain, &relay);
-    let mut batch = RelayRecordBatch::single(
+    let batch = RelayRecordBatch::single(
         test_schema(&[]),
         acme.clone(),
         test_runtime_row([]),
@@ -196,7 +196,7 @@ async fn a_batch_of_a_removed_branch_is_delivered_and_ends_its_channels() {
             Unit::SINGLE,
             &services,
             &mut branches,
-            &mut batch,
+            batch,
         )
         .await
         .expect("the owner delivers a removed branch's batch");
@@ -235,7 +235,7 @@ async fn a_relay_owner_tells_a_session_elsewhere_that_the_branch_of_its_rows_end
         .expect("the branch lives");
     let mut acks = AckSet::empty();
     acks.hold(record);
-    let mut batch = RelayRecordBatch::single(
+    let batch = RelayRecordBatch::single(
         test_schema(&[("tenant", ParseAsType::String)]),
         Some(acme.clone()),
         test_runtime_row([(
@@ -271,7 +271,7 @@ async fn a_relay_owner_tells_a_session_elsewhere_that_the_branch_of_its_rows_end
             Unit::SINGLE,
             &services,
             &mut branches,
-            &mut batch,
+            batch,
         )
         .await
         .expect("the session has room for the rows");

@@ -7,10 +7,12 @@
 //! - **Owns.** Which sessions read a batch, handing it to them and to runtime consumers side by
 //!   side, taking a batch's remote delivery channels in the order its owner buffer holds the
 //!   batches, the delivery that keeps the batch's hand-on permits and the owner's count of it until
-//!   the remote consumers admitted it, and when the batch is answered and stops keeping its branch
-//!   alive.
+//!   the remote consumers admitted it, the parts a batch is handed on in, in order, when this node
+//!   can never hold all of its delivery to a remote consumer at once, the owner's refusal of the
+//!   rows of a unit whose state was left behind, when the batch is answered and stops keeping its
+//!   branch alive, and what follows the batch's whole fan-out.
 //! - **Depends on.** The relay boundary's services, its remote consumer channels, subscription
-//!   channels, and the owner's branch state.
+//!   channels, the owner's branch state, and the orders and the tenure the owner follows.
 //! - **Must not know.** Plexus text, transactions, consensus operations, session queues, or
 //!   connector internals.
 
@@ -27,7 +29,12 @@
     )
 )]
 
-use super::*;
+use super::{routed::RoutedDeliveryTurns, *};
+use crate::runtime::{
+    relay_batch::CutRelayBatch,
+    relay_batch_parts::{PartsOut, SentPart},
+    remote_dispatch::RemoteDispatchError,
+};
 
 /// Whom a batch is handed on to.
 #[derive(Debug, Clone, Copy)]
@@ -56,22 +63,120 @@ struct SubscribedNodes<'a> {
     channels: StdArc<SubscriptionChannels>,
 }
 
-/// What handing a batch on to this node's audiences left to do.
-pub(super) enum OwnerHandOn {
-    /// The batch was handed on, or refused, here, and nothing of it is on its way.
-    Done(RelayDispatchResult),
-    /// The batch still goes to the remote consumers whose delivery channels the hand-on took.
-    Remote(RemoteHandOn),
+/// What a relay's owner is told while it runs. It asks again for each part of a batch, since the
+/// answer can change between two of them.
+#[derive(Clone, Copy)]
+pub(super) struct ToldOwner<'a> {
+    /// Whether it hands on in spite of a hold that keeps hand-on back.
+    pub(super) orders: &'a watch::Receiver<RelayOwnerOrder>,
+    /// Whether the state the relay's rows end in here is left behind.
+    pub(super) tenure: &'a watch::Receiver<UnitTenure>,
 }
 
-/// A batch's delivery to the remote consumers of its unit, once its hand-on took the delivery
-/// channel of each destination. It keeps the batch's hand-on permits until those consumers
-/// admitted the batch, so a fence that waits for the relay's hand-on waits for this delivery.
+/// Rows of one batch whose turn it is to be handed on.
+pub(super) enum RowsToHandOn {
+    /// A whole batch, of which no audience has anything yet.
+    Batch(RelayRecordBatch),
+    /// The rows of a batch in parts that no part has taken yet.
+    Rest(RelayRecordBatch),
+}
+
+impl RowsToHandOn {
+    pub(super) fn batch(&self) -> &RelayRecordBatch {
+        match self {
+            Self::Batch(batch) | Self::Rest(batch) => batch,
+        }
+    }
+
+    fn into_batch(self) -> RelayRecordBatch {
+        match self {
+            Self::Batch(batch) | Self::Rest(batch) => batch,
+        }
+    }
+}
+
+/// What handing a batch on to this node's audiences left to do.
+pub(super) struct OwnerHandOn {
+    /// What became of the rows that were handed on: the whole batch, or its first part.
+    pub(super) part: PartHandOn,
+    /// The rows after that part, which no audience has yet, when this node can never hold the
+    /// batch's delivery to each of its remote consumers.
+    pub(super) rest: Option<RelayRecordBatch>,
+    /// What any remote consumer still has to answer for this part when the batch goes in parts
+    /// and sessions read the relay beside those consumers.
+    sent: SentPart,
+    /// Whether sessions read this part, so the owner checks whether their branch has ended.
+    left_to_sessions: bool,
+}
+
+/// Which relay unit's batch is being finished in parts, and which branch to report ended if its
+/// sessions read a part.
+pub(super) struct OwnerPartTarget<'a> {
+    pub(super) domain: &'a DomainName,
+    pub(super) relay: &'a RelayName,
+    pub(super) unit: Unit,
+    pub(super) fault_injection: &'a ConfiguredFaultInjection,
+    pub(super) ended: Option<EndedBranchNotice<'a>>,
+}
+
+/// What finishing a batch in parts needs to tell nodes with sessions if the branch ends.
+#[derive(Clone, Copy)]
+pub(super) struct EndedBranchNotice<'a> {
+    runtime: &'a Runtime,
+    parametrizer: &'a ParametrizerName,
+    key: &'a BranchKey,
+    branch: &'a crate::runtime::branch_work::BranchWork,
+}
+
+/// How far rows a hand-on took have come.
+pub(super) enum PartHandOn {
+    /// The rows were handed on, or refused, here, and none of them is on its way.
+    Done(RelayDispatchResult),
+    /// The rows still go to the remote consumers whose delivery channels the hand-on took.
+    Remote(Box<RemoteHandOn>),
+}
+
+/// The delivery of rows to the remote consumers of their unit, once their hand-on took the
+/// delivery channel of each destination. It keeps the hand-on permits until those consumers
+/// admitted the rows, so a fence that waits for the relay's hand-on waits for this delivery.
 pub(super) struct RemoteHandOn {
     domain: DomainName,
     unit: Unit,
+    rows: OwnedRows,
     _permits: OwnerHandOnPermits,
     channels: RemoteDeliveryChannels,
+}
+
+/// Rows the owner hands on, with what it answers for them itself once every reader has them.
+struct OwnedRows {
+    rows: RelayRecordBatch,
+    /// The shares of the rows that a unit whose state was left behind refuses.
+    refused: Option<Vec<AckSet>>,
+}
+
+impl OwnedRows {
+    /// The rows, as an owner of `tenure` answers for them from now on.
+    ///
+    /// Another node can have gone on without the state these rows end in here. They still reach
+    /// every reader, and beside the answers of those this owner gives one of its own, a refusal:
+    /// each row's source sends it again, and it reaches the state that goes on.
+    fn under(tenure: &watch::Receiver<UnitTenure>, rows: RelayRecordBatch) -> Self {
+        let refused = UnitTenure::loses_state(tenure).then(|| rows.attached_acks());
+        Self { rows, refused }
+    }
+
+    /// Answers the owner's shares of the rows, which every reader has by now.
+    fn answer(self) {
+        let Self { rows, refused } = self;
+        rows.ack_success();
+        let Some(refused) = refused else {
+            return;
+        };
+        let reason = RelayRefusal::StateLeftBehind.to_string();
+        for ack in &refused {
+            ack.no_ack(reason.clone());
+        }
+    }
 }
 
 /// What handing a batch of the owner buffer on left to do.
@@ -85,24 +190,19 @@ pub(super) enum RelayOwnerBatchHandOn {
 /// A batch of the owner buffer, of a branch the partition holds or of unparametrized work, on its
 /// way to remote consumers.
 pub(super) struct RelayOwnerRemoteHandOn {
-    remote: RemoteHandOn,
-    /// The shares of the batch's rows that a unit whose state was left behind refuses once every
-    /// reader has the batch.
-    refused: Option<Vec<AckSet>>,
+    remote: Box<RemoteHandOn>,
 }
 
 impl RelayOwnerRemoteHandOn {
-    /// Delivers `batch` to its remote consumers and finishes its fan-out.
+    /// Delivers the batch to its remote consumers and finishes its fan-out.
     pub(super) async fn deliver(
         self,
         runtime: &Runtime,
         services: &RelayBoundaryServices,
-        batch: &RelayRecordBatch,
     ) -> RelayDispatchResult {
-        let Self { remote, refused } = self;
-        let domain = remote.domain.clone();
-        let result = remote.deliver(services, batch).await;
-        runtime.finish_owner_batch(&domain, services, batch, false, refused);
+        let domain = self.remote.domain.clone();
+        let result = self.remote.deliver(services, None).await;
+        runtime.finish_owner_batch(&domain, services, &None);
         result
     }
 }
@@ -111,16 +211,15 @@ impl RelayOwnerRemoteHandOn {
 pub(super) struct RelayOwnerDelivery;
 
 impl RelayOwnerDelivery {
-    /// Delivers `batch` and keeps `completion`, the owner's count of the batch, until it ends, so
-    /// a drain sees the batch while it is on its way.
+    /// Delivers the batch of `remote` and keeps `completion`, the owner's count of the batch, until
+    /// it ends, so a drain sees the batch while it is on its way.
     pub(super) async fn run(
         remote: RelayOwnerRemoteHandOn,
         runtime: Runtime,
         services: Arc<RelayBoundaryServices>,
-        batch: RelayRecordBatch,
         completion: RelayOwnerBatchCompletion,
     ) {
-        remote.deliver(&runtime, &services, &batch).await.discarded(
+        remote.deliver(&runtime, &services).await.discarded(
             "the batch is acknowledged inside the fanout, and the owner task has no second \
              consumer for a rejected copy",
         );
@@ -129,44 +228,64 @@ impl RelayOwnerDelivery {
 }
 
 impl RemoteHandOn {
-    /// Delivers `batch`, the batch whose channels this hand-on took, and then answers the owner's
-    /// share of it, as the owner's fan-out does once every audience has the batch.
+    /// Delivers the rows whose channels this hand-on took, and then answers the owner's share of
+    /// them, as the owner's fan-out does once every audience has them. `part`, given for the rows of
+    /// a batch in parts, gets what each consumer was sent and has to answer.
     pub(super) async fn deliver(
         self,
         services: &RelayBoundaryServices,
-        batch: &RelayRecordBatch,
+        part: Option<&mut SentPart>,
     ) -> RelayDispatchResult {
         let Self {
             domain,
             unit,
+            rows,
             _permits,
             channels,
         } = self;
         let result = services
-            .deliver_through_channels(&domain, unit, batch, channels)
+            .deliver_through_channels(&domain, unit, &rows.rows, channels, part)
             .await;
-        batch.ack_success();
+        rows.answer();
         result
     }
 }
 
+impl PartHandOn {
+    /// Delivers the rows as [`RemoteHandOn::deliver`] does, when any of them is on its way.
+    async fn deliver(
+        self,
+        services: &RelayBoundaryServices,
+        part: Option<&mut SentPart>,
+    ) -> RelayDispatchResult {
+        match self {
+            Self::Done(result) => result,
+            Self::Remote(remote) => remote.deliver(services, part).await,
+        }
+    }
+}
+
 impl RelayBoundaryServices {
-    /// Hands `batch` on to this node's subscriptions and runtime consumers, and takes the delivery
-    /// channel of each remote consumer destination of its unit, in the order the destinations are
-    /// listed. A later batch of the same branch therefore reaches each destination after this one,
-    /// whenever the delivery to the remote consumers runs.
+    /// Hands the rows of `next` on to this node's subscriptions and runtime consumers, and takes the
+    /// delivery channel of each remote consumer destination of their unit, in the order the
+    /// destinations are listed. A later batch of the same branch therefore reaches each destination
+    /// after this one, whenever the delivery to the remote consumers runs.
     ///
-    /// When sessions read the relay, sessions and runtime consumers receive the batch side by
-    /// side: a session with room sees what a runtime consumer has no room for yet, and neither the
-    /// consumers nor the batch's branch wait for a session that stopped reading.
+    /// When sessions read the relay, sessions and runtime consumers receive the rows side by side:
+    /// a session with room sees what a runtime consumer has no room for yet, and neither the
+    /// consumers nor the rows' branch wait for a session that stopped reading.
+    ///
+    /// When this node can never hold the batch's delivery to one of its remote consumers, only its
+    /// first rows are handed on, to every audience alike, and the rows after them come back:
+    /// [`Self::finish_owner_hand_on`] hands them on.
     pub(super) async fn hand_owner_batch_on(
         &self,
         domain: &DomainName,
         relay: &RelayName,
         unit: Unit,
-        batch: &mut RelayRecordBatch,
+        next: RowsToHandOn,
         fault_injection: &ConfiguredFaultInjection,
-        orders: &watch::Receiver<RelayOwnerOrder>,
+        told: ToldOwner<'_>,
     ) -> OwnerHandOn {
         fault_injection
             .pause_owner_relay_fanout_if_armed(domain)
@@ -174,66 +293,295 @@ impl RelayBoundaryServices {
         fault_injection
             .pause_owner_relay_partition_fanout_if_armed(domain, relay, unit)
             .await;
-        let permits = nervix_primitives::select! {
-            biased;
-            permits = self.acquire_owner_hand_on(unit) => permits,
-            permits = self.acquire_ordered_hand_on(unit, orders) => permits,
-        };
+        let permits = self.acquire_hand_on(unit, told.orders).await;
+        // The permits keep the routes to the remote consumers, so what is decided for them here
+        // holds for the whole hand-on, and every audience gets the same rows from it.
+        let at_once = self.rows_handed_on_at_once(domain, unit, &next).await;
+        let in_parts = matches!(next, RowsToHandOn::Rest(_));
+        let mut batch = next.into_batch();
         // Only sessions read the relay when it took the batch, and a change has given it a
         // consumer since.
         if batch.is_left_to_sessions() && !self.only_sessions_read(unit) {
             batch.return_to_branch();
         }
-        let sessions = self.rows_for_sessions(HandOn::ToCluster { domain, relay }, unit, batch);
-        match sessions {
+        let (rows, rest) = if at_once < batch.acks.len() {
+            let CutRelayBatch { first, rest } = batch.cut_after(at_once);
+            debug!(
+                domain = domain.as_str(),
+                relay = relay.as_str(),
+                scope = %BranchScope::from(&first.key),
+                rows = at_once,
+                rows_after = rest.acks.len(),
+                "relay batch goes to its consumers in parts, as this node can never hold all of it \
+                 at once"
+            );
+            (first, Some(rest))
+        } else {
+            (batch, None)
+        };
+        let in_parts = in_parts || rest.is_some();
+        let mut owned = OwnedRows::under(told.tenure, rows);
+        // A consumer here without room for these rows, or an earlier delivery of the branch that
+        // holds a channel, can keep them for long. The owner holds the rows after them meanwhile
+        // too, so it reports those alive to their sources.
+        let after: &[AckSet] = match &rest {
+            Some(rest) => &rest.acks,
+            None => &[],
+        };
+        let sessions =
+            self.rows_for_sessions(HandOn::ToCluster { domain, relay }, unit, &owned.rows);
+        let left_to_sessions = sessions.is_some();
+        let mut sent = SentPart::default();
+        let part = match sessions {
             None => {
-                if let Err(failed) = self.dispatch_local_runtime_consumers(unit, batch).await {
-                    batch.ack_success();
-                    return OwnerHandOn::Done(Err(failed));
-                }
-                let Some(channels) = self.take_remote_delivery_channels(unit, batch).await else {
-                    batch.ack_success();
-                    return OwnerHandOn::Done(Ok(()));
+                let handed_on_here = {
+                    let handing_on = std::pin::pin!(async {
+                        let rows = &owned.rows;
+                        self.dispatch_local_runtime_consumers(unit, rows).await?;
+                        Ok(self.take_remote_delivery_channels(unit, rows).await)
+                    });
+                    self.remote_ack_timing
+                        .keep_alive_while_pending(after, handing_on)
+                        .await
                 };
-                OwnerHandOn::Remote(RemoteHandOn {
-                    domain: domain.clone(),
-                    unit,
-                    _permits: permits,
-                    channels,
-                })
+                match handed_on_here {
+                    Ok(Some(channels)) => PartHandOn::Remote(Box::new(RemoteHandOn {
+                        domain: domain.clone(),
+                        unit,
+                        rows: owned,
+                        _permits: permits,
+                        channels,
+                    })),
+                    Ok(None) => {
+                        owned.answer();
+                        PartHandOn::Done(Ok(()))
+                    }
+                    Err(failed) => {
+                        owned.answer();
+                        PartHandOn::Done(Err(failed))
+                    }
+                }
             }
             Some(sessions) => {
                 let _permits = permits;
-                let consumers = async {
-                    let dispatched = self
-                        .hand_cluster_runtime_consumers(domain, unit, batch)
+                let dispatched = {
+                    let handing_on = std::pin::pin!(async {
+                        let consumers = async {
+                            let dispatched = self
+                                .hand_cluster_runtime_consumers(
+                                    domain,
+                                    unit,
+                                    &owned.rows,
+                                    in_parts.then_some(&mut sent),
+                                )
+                                .await
+                                .map_err(RelayRejection::uncounted);
+                            owned.rows.leave_to_sessions();
+                            if let Some(refused) = &mut owned.refused {
+                                for ack in refused {
+                                    ack.leave_to_readers();
+                                }
+                            }
+                            dispatched
+                        };
+                        // Few relays are read by a session, and the tasks of the others keep no
+                        // room for it.
+                        let sessions = Box::pin(self.hand_to_sessions(unit, sessions, None));
+                        let ((), dispatched) =
+                            futures_util::future::join(sessions, consumers).await;
+                        dispatched
+                    });
+                    self.remote_ack_timing
+                        .keep_alive_while_pending(after, handing_on)
                         .await
-                        .map_err(RelayRejection::uncounted);
-                    batch.leave_to_sessions();
-                    dispatched
                 };
-                // Few relays are read by a session, and the tasks of the others keep no room for
-                // it.
-                let sessions = Box::pin(self.hand_to_sessions(unit, sessions));
-                let ((), dispatched) = futures_util::future::join(sessions, consumers).await;
-                batch.ack_success();
-                OwnerHandOn::Done(dispatched)
+                owned.answer();
+                PartHandOn::Done(dispatched)
             }
+        };
+        OwnerHandOn {
+            part,
+            rest,
+            sent,
+            left_to_sessions,
         }
     }
 
-    /// Hands a routed `batch` on to this node's sessions and runtime consumers side by side, and
-    /// answers it.
+    /// Finishes `hand_on`: delivers the rows it left on their way to their remote consumers and
+    /// then hands on the rows after them, part by part, until none is left. The result is that of
+    /// the first part that failed.
+    ///
+    /// Each part is a hand-on of its own, with the routes of its moment. A part that failed refuses
+    /// its own rows only, and the rows after it go on as the owner's next batch would. Two parts are
+    /// out at once, and the next one is handed on once the last row of either was answered, see
+    /// [`PartsOut`], so a batch in parts never keeps more of this node's relay memory than the
+    /// records of two parts take. Until then the rows after them hold no gate, no channel and no
+    /// relay memory, and a swap passes between two parts.
+    ///
+    /// The rows after the parts wait for as long as rows of those are answered. Once none was for
+    /// as long as a delivery may take, they fail, and the owner goes on with its next batch.
+    pub(super) async fn finish_owner_hand_on(
+        &self,
+        target: OwnerPartTarget<'_>,
+        hand_on: OwnerHandOn,
+        told: ToldOwner<'_>,
+    ) -> RelayDispatchResult {
+        let OwnerPartTarget {
+            domain,
+            relay,
+            unit,
+            fault_injection,
+            ended,
+        } = target;
+        let OwnerHandOn {
+            mut part,
+            mut rest,
+            mut sent,
+            mut left_to_sessions,
+        } = hand_on;
+        // A batch in parts leaves rows after its first one, and its last one is a part as well.
+        let in_parts = rest.is_some();
+        let mut out = PartsOut::default();
+        let mut handed_on = Ok(());
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let Some(after) = rest else {
+                let last = part.deliver(self, in_parts.then_some(&mut sent)).await;
+                if left_to_sessions && let Some(notice) = ended {
+                    notice
+                        .runtime
+                        .tell_readers_of_ended_branch(
+                            domain,
+                            relay,
+                            unit,
+                            Some(notice.parametrizer),
+                            Some(notice.key),
+                            Some(notice.branch),
+                        )
+                        .await;
+                }
+                return handed_on.and(last);
+            };
+            // The owner holds the rows after the part until it hands them on, so it reports them
+            // alive to their sources while the part is on its way and while they wait for it.
+            let (delivered, waited) = {
+                let turn = std::pin::pin!(async {
+                    let delivered = part.deliver(self, Some(&mut sent)).await;
+                    if left_to_sessions && let Some(notice) = ended {
+                        notice
+                            .runtime
+                            .tell_readers_of_ended_branch(
+                                domain,
+                                relay,
+                                unit,
+                                Some(notice.parametrizer),
+                                Some(notice.key),
+                                Some(notice.branch),
+                            )
+                            .await;
+                    }
+                    self.show_that_a_part_left(unit, told.orders);
+                    out.add(std::mem::take(&mut sent));
+                    let waited = self.until_next_part(unit, &mut out, told.orders).await;
+                    (delivered, waited)
+                });
+                self.remote_ack_timing.keep_alive_while(&after, turn).await
+            };
+            handed_on = handed_on.and(delivered);
+            if self.is_dropped() {
+                // A drop removed the relay with every consumer of it, so the rows no part took yet
+                // are released as done, like everything else its owner still held.
+                after.ack_success();
+                return handed_on;
+            }
+            if let Err(unanswered) = waited {
+                warn!(
+                    domain = domain.as_str(),
+                    relay = relay.as_str(),
+                    scope = %BranchScope::from(&after.key),
+                    rows = after.acks.len(),
+                    error = %format_args!("{unanswered:#}"),
+                    "failed the rest of a relay batch that goes to its consumers in parts"
+                );
+                let refused = RelayRejection::undelivered(
+                    after,
+                    unanswered,
+                    RelayRefusal::RemoteAcknowledgements,
+                );
+                return handed_on.and(Err(refused));
+            }
+            let next = RowsToHandOn::Rest(after);
+            let hand_on = self
+                .hand_owner_batch_on(domain, relay, unit, next, fault_injection, told)
+                .await;
+            part = hand_on.part;
+            rest = hand_on.rest;
+            sent = hand_on.sent;
+            left_to_sessions = hand_on.left_to_sessions;
+        }
+    }
+
+    /// Shows whoever waits for this owner, or for the relay, that a part of a batch left it. A swap
+    /// allows an owner it ends, and a relay it has yet to hold, a set time for each batch, and a
+    /// batch in parts can take longer than that in all.
+    fn show_that_a_part_left(&self, unit: Unit, orders: &watch::Receiver<RelayOwnerOrder>) {
+        self.transit_for_unit(unit).hand_on_part();
+        RelayOwnerOrder::part_left(orders);
+    }
+
+    /// Waits until the rows after the parts `out` can be handed on: until those parts let them go,
+    /// and the owner may hand on. It fails when the parts are answered no more.
+    ///
+    /// An owner told to hand on what it holds, or to end, waits for the parts as well. Every reader
+    /// of the relay runs until the owner holds nothing any more, so the answers still come.
+    async fn until_next_part(
+        &self,
+        unit: Unit,
+        out: &mut PartsOut,
+        orders: &watch::Receiver<RelayOwnerOrder>,
+    ) -> Result<(), Report<RemoteDispatchError>> {
+        let bound = self.remote_ack_timing.load().remote_relay_total_timeout;
+        out.until_next_may_go(bound).await?;
+        // The next part takes permits of its own, which it holds only while it is handed on.
+        drop(self.acquire_hand_on(unit, orders).await);
+        Ok(())
+    }
+
+    /// Takes the hand-on permits of `unit`'s gate and of the relay's gate for the relay's owner:
+    /// once no hold keeps hand-on back, or in spite of one that `orders` have it hand on under.
+    async fn acquire_hand_on(
+        &self,
+        unit: Unit,
+        orders: &watch::Receiver<RelayOwnerOrder>,
+    ) -> OwnerHandOnPermits {
+        nervix_primitives::select! {
+            biased;
+            permits = self.acquire_owner_hand_on(unit) => permits,
+            permits = self.acquire_ordered_hand_on(unit, orders) => permits,
+        }
+    }
+
+    /// Hands a routed `batch` on to this node's sessions and runtime consumers side by side,
+    /// honouring any turns taken before transport admission was acknowledged, and answers it.
     pub(super) async fn hand_routed_to_this_node(
         &self,
         unit: Unit,
         batch: &mut RelayRecordBatch,
+        turns: Option<RoutedDeliveryTurns>,
     ) -> RelayDispatchResult {
+        let (subscription_turn, attached_turn, detached_turn) = match turns {
+            Some(turns) => (
+                Some(turns.subscriptions),
+                Some(turns.attached),
+                Some(turns.detached),
+            ),
+            None => (None, None, None),
+        };
         let sessions = self.rows_for_sessions(HandOn::ToThisNode, unit, batch);
         let read_by_sessions = sessions.is_some();
         let consumers = async {
             let dispatched = self
-                .dispatch_routed_runtime_consumers(unit, batch)
+                .dispatch_routed_runtime_consumers(unit, batch, attached_turn, detached_turn)
                 .await
                 .map_err(RelayRejection::uncounted);
             if read_by_sessions {
@@ -242,9 +590,12 @@ impl RelayBoundaryServices {
             dispatched
         };
         let dispatched = match sessions {
-            None => consumers.await,
+            None => {
+                drop(subscription_turn);
+                consumers.await
+            }
             Some(sessions) => {
-                let sessions = Box::pin(self.hand_to_sessions(unit, sessions));
+                let sessions = Box::pin(self.hand_to_sessions(unit, sessions, subscription_turn));
                 let ((), dispatched) = futures_util::future::join(sessions, consumers).await;
                 dispatched
             }
@@ -259,9 +610,10 @@ impl RelayBoundaryServices {
         domain: &DomainName,
         unit: Unit,
         batch: &RelayRecordBatch,
+        part: Option<&mut SentPart>,
     ) -> RelayDispatchResult {
         self.dispatch_local_runtime_consumers(unit, batch).await?;
-        self.dispatch_remote_runtime_consumers(domain, unit, batch)
+        self.dispatch_remote_runtime_consumers_part(domain, unit, batch, part)
             .await
     }
 
@@ -306,9 +658,18 @@ impl RelayBoundaryServices {
     }
 
     /// Hands `sessions` their rows: those on this node first, then those on every other node.
-    async fn hand_to_sessions(&self, unit: Unit, sessions: SessionRows<'_>) {
+    async fn hand_to_sessions(
+        &self,
+        unit: Unit,
+        sessions: SessionRows<'_>,
+        subscription_turn: Option<RelayTurn<RelayRecordBatch>>,
+    ) {
         let SessionRows { rows, elsewhere } = sessions;
-        self.fanout_local_subscriptions(&rows).await;
+        if let Some(turn) = subscription_turn {
+            self.fanout_local_subscriptions_with_turn(&rows, turn).await;
+        } else {
+            self.fanout_local_subscriptions(&rows).await;
+        }
         if let Some(SubscribedNodes {
             domain,
             relay,
@@ -324,6 +685,10 @@ impl RelayBoundaryServices {
 impl Runtime {
     /// Hands one batch of the owner buffer on, as [`Self::fanout_relay_owner_batch`] does, up to
     /// its delivery to remote consumers, which it leaves to the caller once it took their channels.
+    ///
+    /// Two batches it finishes itself, so the owner takes no other batch before their last row was
+    /// handed on: one of a branch the partition has removed, whose end retires the branch's
+    /// channels, and one that goes in parts, whose rows the next batch must not overtake.
     pub(super) async fn hand_relay_owner_batch_on(
         &self,
         domain: &DomainName,
@@ -331,7 +696,7 @@ impl Runtime {
         unit: Unit,
         services: &RelayBoundaryServices,
         branches: &mut RelayOwnerBranchState,
-        batch: &mut RelayRecordBatch,
+        batch: RelayRecordBatch,
     ) -> RelayOwnerBatchHandOn {
         // A drop removed the relay with every consumer of it, so what its owner still holds is
         // released as done rather than handed on.
@@ -357,71 +722,92 @@ impl Runtime {
             batch.domain_timestamp(),
         );
         services.observe_owner_buffer_length(unit, &metrics);
-        // Another node has gone on without the state these rows end in here. They still reach every
-        // reader, and beside the answers of those this owner gives one of its own, a refusal: each
-        // row's source sends it again, and it reaches the state that goes on.
-        let refused = UnitTenure::loses_state(&branches.tenure).then(|| batch.attached_acks());
-        let removed = matches!(branch, RelayOwnerBatchBranch::Removed);
+        let removed = match branch {
+            RelayOwnerBatchBranch::Removed => batch.key.clone(),
+            RelayOwnerBatchBranch::Held(_) | RelayOwnerBatchBranch::Unparametrized => None,
+        };
+        let session_branch = branches
+            .parametrizer
+            .as_ref()
+            .and_then(|_| Some((batch.key.clone()?, batch.acks.branch()?.clone())));
+        let told = ToldOwner {
+            orders: &branches.orders,
+            tenure: &branches.tenure,
+        };
+        let faults = &self.inner.fault_injection;
+        let whole = RowsToHandOn::Batch(batch);
         let hand_on = services
-            .hand_owner_batch_on(
-                domain,
-                relay,
-                unit,
-                batch,
-                &self.inner.fault_injection,
-                &branches.orders,
-            )
+            .hand_owner_batch_on(domain, relay, unit, whole, faults, told)
             .await;
         match hand_on {
-            OwnerHandOn::Done(result) => {
-                self.finish_owner_batch(domain, services, batch, removed, refused);
-                self.tell_readers_of_ended_branch(
+            OwnerHandOn {
+                part: PartHandOn::Remote(remote),
+                rest: None,
+                ..
+            } if removed.is_none() => {
+                RelayOwnerBatchHandOn::Remote(RelayOwnerRemoteHandOn { remote })
+            }
+            OwnerHandOn {
+                part: PartHandOn::Done(result),
+                rest: None,
+                left_to_sessions,
+                ..
+            } => {
+                self.finish_owner_batch(domain, services, &removed);
+                if left_to_sessions && let Some((key, branch)) = &session_branch {
+                    self.tell_readers_of_ended_branch(
+                        domain,
+                        relay,
+                        unit,
+                        branches.parametrizer.as_ref(),
+                        Some(key),
+                        Some(branch),
+                    )
+                    .await;
+                }
+                RelayOwnerBatchHandOn::Done(result)
+            }
+            // Few batches get here, so what is left of one waits on the heap, and the task of every
+            // owner keeps no room for it.
+            hand_on => {
+                let ended = branches
+                    .parametrizer
+                    .as_ref()
+                    .zip(session_branch.as_ref())
+                    .map(|(parametrizer, (key, branch))| EndedBranchNotice {
+                        runtime: self,
+                        parametrizer,
+                        key,
+                        branch,
+                    });
+                let target = OwnerPartTarget {
                     domain,
                     relay,
                     unit,
-                    branches.parametrizer.as_ref(),
-                    batch,
-                )
-                .await;
+                    fault_injection: faults,
+                    ended,
+                };
+                let result = Box::pin(services.finish_owner_hand_on(target, hand_on, told)).await;
+                self.finish_owner_batch(domain, services, &removed);
                 RelayOwnerBatchHandOn::Done(result)
-            }
-            // A batch of a branch the partition has removed goes alone, as every batch once did:
-            // its end retires the branch's channels here, which a later batch of the branch
-            // waiting on them would otherwise find ended.
-            OwnerHandOn::Remote(remote) if removed => {
-                let result = remote.deliver(services, batch).await;
-                self.finish_owner_batch(domain, services, batch, removed, refused);
-                RelayOwnerBatchHandOn::Done(result)
-            }
-            OwnerHandOn::Remote(remote) => {
-                RelayOwnerBatchHandOn::Remote(RelayOwnerRemoteHandOn { remote, refused })
             }
         }
     }
 
-    /// What follows a batch's whole fan-out: the refusal of `refused`, the shares of a unit whose
-    /// state was left behind, the test hook that observes its end and, for a batch of a branch the
-    /// partition removed, the end of the channels its delivery bound here, which wait for no
-    /// removal this owner has already seen.
+    /// What follows a batch's whole fan-out: the test hook that observes its end and, for a batch
+    /// of `removed`, a branch the partition removed, the end of the channels its delivery bound
+    /// here, which wait for no removal this owner has already seen.
     fn finish_owner_batch(
         &self,
         domain: &DomainName,
         services: &RelayBoundaryServices,
-        batch: &RelayRecordBatch,
-        removed: bool,
-        refused: Option<Vec<AckSet>>,
+        removed: &Option<BranchKey>,
     ) {
-        if let Some(refused) = refused {
-            let reason = RelayRefusal::StateLeftBehind.to_string();
-            for ack in &refused {
-                ack.no_ack(reason.clone());
-            }
-        }
         self.inner
             .fault_injection
             .mark_owner_relay_fanout_complete(domain);
-        if removed {
-            services.remove_branch_slots(&batch.key);
+        if removed.is_some() {
+            services.remove_branch_slots(removed);
         }
     }
 }

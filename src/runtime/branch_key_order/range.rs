@@ -19,6 +19,7 @@ use std::{cmp::Ordering, ops::Bound};
 
 use arch_into::ArchInto as _;
 use equivalent::{Comparable, Equivalent};
+use meticulous::OptionExt as _;
 use nervix_models::BranchKeyPosition;
 
 use super::{BranchKeyOrder, BranchSortKey, SortBytes};
@@ -183,9 +184,20 @@ impl KeyRange {
     pub(in crate::runtime) fn reaches(&self, key: &BranchSortKey) -> bool {
         self.end.follows(key)
     }
+
+    /// Whether `key` lies strictly after the range's start and before its end.
+    pub(in crate::runtime) fn contains(&self, key: &BranchSortKey) -> bool {
+        self.start.compare(key) == Ordering::Less && self.reaches(key)
+    }
 }
 
 impl BranchKeyOrder {
+    /// Every key in this order.
+    pub(in crate::runtime) fn full_range(&self) -> KeyRange {
+        self.range(&[], Bound::Unbounded, Bound::Unbounded)
+            .assured("an unbounded range needs no field values")
+    }
+
     /// The keys whose first fields have the values `fixed`, in the order the schema declares them,
     /// and whose next field lies between `lower` and `upper`. Nothing when one of the values is not
     /// of its field's type or has no field.
@@ -256,7 +268,6 @@ mod tests {
     use std::slice;
 
     use imbl::{GenericOrdMap, shared_ptr::DefaultSharedPtr};
-    use meticulous::OptionExt as _;
     use nervix_arbitrary::{Arbitrary, Domain};
     use nervix_models::ParseAsType;
 

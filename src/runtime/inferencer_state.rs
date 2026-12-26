@@ -98,12 +98,13 @@ impl ReplicatedInferencerState {
                 CpuForm::Behind(CpuSemaphore::DataPath),
                 reservation,
                 move |_charge, cancellation| {
-                    let snapshot =
-                        Snapshot::decode(initial.payload, limit.min(snapshot_bytes), cancellation)
-                            .change_context(RuntimePersistenceError::InferencerSnapshot)?;
-                    if snapshot.revision != revision {
-                        return Err(Report::new(RuntimePersistenceError::InferencerSnapshot));
-                    }
+                    let snapshot = Snapshot::decode(
+                        initial.payload,
+                        revision,
+                        limit.min(snapshot_bytes),
+                        cancellation,
+                    )
+                    .change_context(RuntimePersistenceError::InferencerSnapshot)?;
                     let Some(branch) = snapshot.branch else {
                         return Ok(None);
                     };
@@ -119,6 +120,8 @@ impl ReplicatedInferencerState {
             )
             .await
             .change_context(RuntimePersistenceError::StorageExecution)??;
+        // The replicas know the copy by the revision it is stored under, so the branch goes on from
+        // that one, also when it published the copy at an earlier one in another partition.
         Ok(Self::from_generations(
             placement,
             PublishedGenerations::restored(revision, value),

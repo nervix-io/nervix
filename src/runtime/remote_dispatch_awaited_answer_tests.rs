@@ -132,20 +132,13 @@ async fn a_row_a_consumer_elsewhere_admitted_is_counted_by_the_consumer_alone() 
         }],
     );
     let acme = counted_branch("acme");
-    let (mut batch, source) = accepted_row(&acme);
+    let (batch, source) = accepted_row(&acme);
 
     let faults = receiver.dispatcher().fault_injection.clone();
     let (_owner, owner_stop) = watch::channel(RelayOwnerOrder::Serve);
     let domain = domain("default");
     let (handed_on, delivered) = tokio::join!(
-        services.fanout_owner_batch(
-            &domain,
-            &relay,
-            Unit::SINGLE,
-            &mut batch,
-            &faults,
-            &owner_stop,
-        ),
+        services.fanout_owner_batch(&domain, &relay, Unit::SINGLE, &batch, &faults, &owner_stop,),
         run.admit_next_batch(),
     );
     handed_on.assured("the consumer's node admits the batch");

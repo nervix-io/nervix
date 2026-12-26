@@ -52,7 +52,6 @@ impl UnitTenure {
     }
 
     /// Whether the unit was told that it ends.
-    #[cfg(test)]
     pub(in crate::runtime) fn ends(unit: &watch::Receiver<Self>) -> bool {
         match *unit.borrow() {
             Self::Stays => false,
@@ -61,7 +60,6 @@ impl UnitTenure {
     }
 
     /// Returns once the unit was told that it ends. A unit whose handle is gone is told nothing.
-    #[cfg(test)]
     pub(in crate::runtime) async fn until_it_ends(unit: &watch::Receiver<Self>) {
         let mut unit = unit.clone();
         let told = unit.wait_for(|tenure| *tenure != Self::Stays).await.is_ok();

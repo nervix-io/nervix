@@ -171,7 +171,7 @@ impl BranchTableView {
     }
 
     /// The view of a node that follows `owner`'s table of `entries` under `order`, at version 1.
-    pub(super) fn of_ordered_test_table(
+    pub(in crate::runtime) fn of_ordered_test_table(
         order: BranchKeyOrder,
         owner: ClusterNodeName,
         entries: Vec<BranchTableEntryWire>,

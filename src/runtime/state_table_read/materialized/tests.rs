@@ -303,14 +303,14 @@ async fn a_record_is_listed_once_the_relays_task_applied_it() {
         .fanout
         .runtime_consumer_receiver_for_mode(AckMode::Attached);
     let row = text_record("five", 5);
-    let mut batch = RelayRecordBatch::single(text_schema(), None, row, AckSet::empty())
+    let batch = RelayRecordBatch::single(text_schema(), None, row, AckSet::empty())
         .assured("one valid row forms a relay batch");
     services
         .fanout_owner_batch(
             &node.domain,
             &relay,
             Unit::SINGLE,
-            &mut batch,
+            &batch,
             &node.runtime.inner.fault_injection,
             &watch::channel(RelayOwnerOrder::Serve).1,
         )

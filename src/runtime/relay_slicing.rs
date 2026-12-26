@@ -13,6 +13,8 @@
     nervix::layer(data_plane, reason = "owns bounded relay re-slicing")
 )]
 
+use std::ops::Range;
+
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
@@ -43,6 +45,8 @@ use crate::runtime_schema::{
 /// for the batch in parts writes each part into the room the whole body held.
 pub(super) struct OutboundRelayBody<'a> {
     rows: &'a RuntimeRecordBatch,
+    /// Which row of the sender's batch the rows begin at.
+    first_row: usize,
     held: Option<HeldRelayBody>,
 }
 
@@ -61,8 +65,18 @@ pub(super) struct EncodedRelayBody {
 }
 
 impl<'a> OutboundRelayBody<'a> {
+    /// The body of `rows`, a whole batch.
     pub(super) fn new(rows: &'a RuntimeRecordBatch) -> Self {
-        Self { rows, held: None }
+        Self::of_part(rows, 0)
+    }
+
+    /// The body of `rows`, the part of a batch that begins at its row `first_row`.
+    pub(super) fn of_part(rows: &'a RuntimeRecordBatch, first_row: usize) -> Self {
+        Self {
+            rows,
+            first_row,
+            held: None,
+        }
     }
 
     /// The rows the body carries.
@@ -70,9 +84,23 @@ impl<'a> OutboundRelayBody<'a> {
         self.rows
     }
 
+    /// Which rows of the sender's batch the body carries.
+    pub(super) fn range(&self) -> Range<usize> {
+        let end = self
+            .first_row
+            .checked_add(self.rows.batch().num_rows())
+            .assured("a part ends within its batch");
+        self.first_row..end
+    }
+
     /// The relay memory encoding the rows starts from, which a delivery takes for its body.
     pub(super) fn estimate(&self, executor: &Executor) -> u64 {
         self.rows.arrow_ipc_estimate(executor)
+    }
+
+    /// The most relay memory encoding the rows takes, however little of it the batch needs.
+    pub(super) fn bound(&self, executor: &Executor) -> Result<u64, Report<ArrowBodyError>> {
+        self.rows.arrow_ipc_bound(executor)
     }
 
     /// The body this holds for the rows' destinations, when one is held.

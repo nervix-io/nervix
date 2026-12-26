@@ -27,9 +27,27 @@ pub(super) struct ReceiveWindows {
 }
 
 impl TransportState {
+    /// How many concurrent bulk transfer streams this node's `bulk_window` memory budget backs at
+    /// once without exceeding HTTP/2's connection receive window.
+    ///
+    /// Every open bulk stream reserves one [`Self::bulk_receive_window_bytes`] window from
+    /// `MemoryClass::BulkWindow`, and `validate_bulk_receive_window` guarantees at least one
+    /// window fits both the budget and HTTP/2's 31-bit window ceiling.
+    pub(crate) fn bulk_transfer_streams(&self) -> usize {
+        let window = self.bulk_receive_window_bytes();
+        let budget = self.executor.memory(MemoryClass::BulkWindow).capacity_bytes;
+        let by_budget = budget / window;
+        let by_http2 = crate::MAX_HTTP2_WINDOW_BYTES / window;
+        let streams = by_budget.min(by_http2).max(1);
+        usize::try_from(streams)
+            .unwrap_or(usize::MAX)
+            .min(Semaphore::MAX_PERMITS)
+    }
+
     /// The windows a client connection of `class` advertises. A bulk connection grants each of
-    /// its streams the bulk receive window, and itself room for all of them at once, so no stream
-    /// waits for another's credit; every other pool advertises the initial windows.
+    /// its streams the bulk receive window, and itself room for every stream its `bulk_window`
+    /// budget can open at once, so no stream waits for another's credit; every other pool
+    /// advertises the initial windows.
     pub(super) fn receive_windows(&self, class: PoolClass) -> ReceiveWindows {
         if !class.grants_bulk_receive_window() {
             return ReceiveWindows {
@@ -37,15 +55,12 @@ impl TransportState {
                 connection: self.options.initial_connection_window_bytes,
             };
         }
-        let stream = u32::try_from(self.bulk_receive_window_bytes()).assured(
-            "a resolved bulk receive window fits HTTP/2's window with every stream of its \
-             connection",
-        );
-        let streams = u32::try_from(class.stream_slots_per_connection())
-            .assured("a bulk connection carries a handful of streams");
+        let stream = u32::try_from(self.bulk_receive_window_bytes())
+            .assured("a resolved bulk receive window fits HTTP/2's 31-bit window");
+        let streams = u32::try_from(self.bulk_transfer_streams())
+            .assured("derived bulk transfer streams are bounded by MAX_HTTP2_WINDOW_BYTES");
         let connection = stream.checked_mul(streams).assured(
-            "a resolved bulk receive window fits HTTP/2's window with every stream of its \
-             connection",
+            "bulk transfer streams are bounded by MAX_HTTP2_WINDOW_BYTES divided by the window",
         );
         ReceiveWindows { stream, connection }
     }

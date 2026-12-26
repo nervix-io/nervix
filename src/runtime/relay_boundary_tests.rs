@@ -318,7 +318,7 @@ async fn a_batch_taken_for_sessions_alone_counts_again_for_a_consumer_that_joine
     );
 
     let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
-    let mut taken = owner_receiver
+    let taken = owner_receiver
         .recv()
         .await
         .expect("the owner buffer should retain the batch");
@@ -327,7 +327,7 @@ async fn a_batch_taken_for_sessions_alone_counts_again_for_a_consumer_that_joine
             &domain,
             &relay,
             Unit::SINGLE,
-            &mut taken,
+            &taken,
             &runtime.inner.fault_injection,
             &watch::channel(RelayOwnerOrder::Serve).1,
         )
@@ -2764,6 +2764,7 @@ async fn a_three_destination_fanout_shares_one_encoded_body() {
                 unit: Unit::SINGLE,
                 consumer,
                 batch: &batch,
+                rows: 0..batch.acks.len(),
                 batch_ipc: body.clone(),
                 acks: vec![Some(RemoteAckRegistration {
                     ack_id: index.arch_into(),

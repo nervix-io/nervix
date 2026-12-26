@@ -105,7 +105,7 @@ async fn hold_while_batches_are_on_their_way(
     let (_owner_runs, orders) = watch::channel(RelayOwnerOrder::Serve);
     let owner_task = nervix_primitives::task::spawn(async move {
         for _ in 0..BATCHES {
-            let mut batch = owner_receiver
+            let batch = owner_receiver
                 .recv()
                 .await
                 .assured("the owner buffer outlives the owner's loop");
@@ -114,7 +114,7 @@ async fn hold_while_batches_are_on_their_way(
                     &domain("default"),
                     &named("shared"),
                     Unit::SINGLE,
-                    &mut batch,
+                    &batch,
                     &ConfiguredFaultInjection::default(),
                     &orders,
                 )

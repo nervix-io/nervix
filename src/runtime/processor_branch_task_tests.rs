@@ -8,8 +8,8 @@ use std::time::Duration;
 use ahash::HashMap;
 use nervix_interconnect::{BranchTableEntryWire, BranchTableStanding};
 use nervix_models::{
-    CommandExecutionReference, CreateSchema, ModelKind, ModelName, NodeRef, ParseAsType, RelayName,
-    SchemaField,
+    CommandExecutionReference, CreateSchema, ModelKind, ModelName, NodeRef, ParseAsType,
+    PartitionEpochNumber, RelayName, SchemaField,
 };
 use nervix_primitives::{
     sync::{
@@ -19,12 +19,13 @@ use nervix_primitives::{
     },
     time::timeout,
 };
+use nonzero_ext::nonzero;
 
 use super::*;
 use crate::{
     runtime::{
-        parametrizer_partition::BranchTableView,
-        processor_wasm_state_reset::processor_reset_target_keys,
+        parametrizer_partition::BranchTableView, partition_claims::UnitPartitionTransition,
+        processor_wasm_state_reset::processor_reset_targets,
         scheduled_node::ScheduledNodeHandoffError,
     },
     runtime_ack::AckSet,
@@ -49,6 +50,26 @@ fn reset_target_template(entity_kind: ModelKind, parametrized: bool) -> BranchTe
     }
 }
 
+/// The keys of the branches a reset of `scope` reaches in the unit that holds `instances`.
+fn reset_target_keys(
+    processor: &ModelName,
+    template: &BranchTemplate,
+    instances: &ProcessorBranches,
+    scope: WasmStateResetScope,
+    branch_key: Option<BranchKey>,
+    published_view: Option<&BranchTableView>,
+) -> error_stack::Result<Vec<Option<BranchKey>>, WasmStateResetRuntimeError> {
+    let targets = processor_reset_targets(
+        processor,
+        template,
+        instances,
+        scope,
+        branch_key,
+        published_view,
+    )?;
+    Ok(targets.into_iter().map(|target| target.key).collect())
+}
+
 #[test]
 fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
     let processor = named::<ModelName>("counting_guest");
@@ -58,7 +79,7 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
     let alpha_scope = WasmStateResetScope::Branch(alpha.fingerprint());
 
     let not_wasm = reset_target_template(ModelKind::Deduplicator, false);
-    let error = processor_reset_target_keys(
+    let error = reset_target_keys(
         &processor,
         &not_wasm,
         &instances,
@@ -73,7 +94,7 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
     ));
 
     let unparametrized = reset_target_template(ModelKind::WasmProcessor, false);
-    let targets = processor_reset_target_keys(
+    let targets = reset_target_keys(
         &processor,
         &unparametrized,
         &instances,
@@ -85,7 +106,7 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
     assert_eq!(targets, vec![None]);
 
     let parametrized = reset_target_template(ModelKind::WasmProcessor, true);
-    let targets = processor_reset_target_keys(
+    let targets = reset_target_keys(
         &processor,
         &parametrized,
         &instances,
@@ -112,7 +133,7 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
             },
         ],
     );
-    let targets = processor_reset_target_keys(
+    let targets = reset_target_keys(
         &processor,
         &parametrized,
         &instances,
@@ -122,7 +143,7 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
     )
     .expect("a published reset recovers its key from the owner when the local branch is absent");
     assert_eq!(targets, vec![Some(alpha.clone())]);
-    let targets = processor_reset_target_keys(
+    let targets = reset_target_keys(
         &processor,
         &parametrized,
         &instances,
@@ -133,7 +154,7 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
     .expect("a published all-branches reset follows the owner's live branches");
     assert_eq!(targets, vec![Some(alpha.clone())]);
 
-    let error = processor_reset_target_keys(
+    let error = reset_target_keys(
         &processor,
         &parametrized,
         &instances,
@@ -146,6 +167,113 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
         error.current_context(),
         WasmStateResetRuntimeError::InvalidScope { .. }
     ));
+}
+
+/// The names of the branches a reset selected.
+fn selected(targets: Vec<Option<BranchKey>>) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for key in targets {
+        let key = key.expect("the fixture's branches have keys");
+        names.insert(key.as_str().to_string());
+    }
+    names
+}
+
+/// While `by_tenant` goes from four partitions to eight, `beta` and `zeta` move from partition 1 to
+/// partition 5, and `gamma` stays in partition 1. A reset reaches each key where it is held: in the
+/// unit that still holds a moving key, and in the unit it moves to only once that unit claimed it.
+/// The reset that claims it later would otherwise begin a lifetime beside the one that moves.
+#[test]
+fn a_reset_reaches_a_moving_key_in_the_unit_that_holds_it() {
+    let processor = named::<ModelName>("counting_guest");
+    let [beta, gamma, zeta] = ["beta", "gamma", "zeta"].map(|name| {
+        string_branch_key("tenant", name).expect("the fixture branch key must be present")
+    });
+    let names = |keys: &[&BranchKey]| {
+        keys.iter()
+            .map(|key| key.as_str().to_string())
+            .collect::<BTreeSet<_>>()
+    };
+    let unit_template = |unit| {
+        let mut template = reset_target_template(ModelKind::WasmProcessor, true);
+        template.owner = NodeUnitRef::new(template.owner.node.clone(), unit);
+        let partitions =
+            |count| RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Direct(count));
+        template.partition_transition = Some(UnitPartitionTransition {
+            parametrizer: named("by_tenant"),
+            epoch: PartitionEpochNumber::FIRST.next(),
+            current: partitions(nonzero!(8u16)),
+            previous: partitions(nonzero!(4u16)),
+            holding: Default::default(),
+            unit,
+        });
+        template
+    };
+    let holding = |keys: &[&BranchKey]| {
+        let mut instances = ProcessorBranches::new();
+        for key in keys {
+            instances.insert_restored(
+                Some((*key).clone()),
+                Timestamp::from_unix_nanos(1_000),
+                1,
+                ProcessorBranchSlot::Changing,
+            );
+        }
+        instances
+    };
+    let naming = |keys: &[&BranchKey]| {
+        let mut entries = Vec::new();
+        for key in keys {
+            entries.push(BranchTableEntryWire {
+                key: BranchKey::to_remote_key(&Some((*key).clone())),
+                incarnation: 1,
+                standing: BranchTableStanding::Living,
+            });
+        }
+        BranchTableView::of_test_table(named("node-1"), entries)
+    };
+    let select =
+        |template: &BranchTemplate, held: &[&BranchKey], view: Option<&BranchTableView>| {
+            let targets = reset_target_keys(
+                &processor,
+                template,
+                &holding(held),
+                WasmStateResetScope::AllBranches,
+                None,
+                view,
+            )
+            .expect("a reset of every branch selects the unit's branches");
+            selected(targets)
+        };
+
+    let holder = unit_template(Unit::partition(1));
+    let holders_table = naming(&[&gamma]);
+    for view in [None, Some(&holders_table)] {
+        assert_eq!(
+            select(&holder, &[&beta, &gamma], view),
+            names(&[&beta, &gamma]),
+            "the holder resets the key it still holds for partition 5"
+        );
+    }
+    assert_eq!(
+        select(&holder, &[], Some(&holders_table)),
+        names(&[&gamma]),
+        "a key both counts place in the unit begins there"
+    );
+
+    let mut claimant = unit_template(Unit::partition(5));
+    let claimants_table = naming(&[&beta, &zeta]);
+    assert_eq!(
+        select(&claimant, &[&zeta], Some(&claimants_table)),
+        names(&[&zeta]),
+        "the claimant leaves out the key that may still lie in partition 1"
+    );
+    claimant.partition_transition = None;
+    assert_eq!(
+        select(&claimant, &[], Some(&claimants_table)),
+        names(&[&beta, &zeta]),
+        "after the transition every key of the table begins here"
+    );
 }
 
 #[test]
@@ -168,8 +296,15 @@ fn reset_completion_rejects_a_different_fence_or_preparation() {
         nervix_models::WasmStateResetReason::Operator,
     ));
     let mut prepared = None;
-    let error = complete_processor_wasm_state_reset(&processor, &ready, &mut fence, &mut prepared)
-        .expect_err("a ready revision cannot clear another request's fence");
+    let mut instances = ProcessorBranches::new();
+    let error = complete_processor_wasm_state_reset(
+        &processor,
+        &mut instances,
+        &ready,
+        &mut fence,
+        &mut prepared,
+    )
+    .expect_err("a ready revision cannot clear another request's fence");
     assert!(matches!(
         error.current_context(),
         WasmStateResetRuntimeError::RequestConflict { .. }
@@ -185,9 +320,16 @@ fn reset_completion_rejects_a_different_fence_or_preparation() {
         scope: WasmStateResetScope::Unparametrized,
         published: true,
         unstarted: VecDeque::new(),
+        committed: true,
     });
-    let error = complete_processor_wasm_state_reset(&processor, &ready, &mut fence, &mut prepared)
-        .expect_err("a ready revision cannot clear another request's preparation");
+    let error = complete_processor_wasm_state_reset(
+        &processor,
+        &mut instances,
+        &ready,
+        &mut fence,
+        &mut prepared,
+    )
+    .expect_err("a ready revision cannot clear another request's preparation");
     assert!(matches!(
         error.current_context(),
         WasmStateResetRuntimeError::RequestConflict { .. }

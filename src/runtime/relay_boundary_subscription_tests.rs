@@ -28,12 +28,12 @@ impl HandedOnBy {
     async fn hand_on(
         self,
         services: &RelayBoundaryServices,
-        batch: &mut RelayRecordBatch,
+        mut batch: RelayRecordBatch,
     ) -> RelayDispatchResult {
         match self {
             Self::Owner => {
                 services
-                    .fanout_owner_batch(
+                    .fanout_owner_batch_owned(
                         &domain("default"),
                         &named("orders"),
                         Unit::SINGLE,
@@ -43,7 +43,11 @@ impl HandedOnBy {
                     )
                     .await
             }
-            Self::RoutedDelivery => services.inject_remote_message(Unit::SINGLE, batch).await,
+            Self::RoutedDelivery => {
+                services
+                    .inject_remote_message(Unit::SINGLE, &mut batch)
+                    .await
+            }
         }
     }
 }
@@ -57,7 +61,7 @@ async fn a_session_gets_the_batch_that_a_runtime_consumer_has_no_room_for() {
         let mut session = services.subscription_receiver();
         let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
         handed_on_by
-            .hand_on(&services, &mut quiesce_test_batch())
+            .hand_on(&services, quiesce_test_batch())
             .await
             .expect("both readers have room for a first batch");
         session
@@ -65,8 +69,8 @@ async fn a_session_gets_the_batch_that_a_runtime_consumer_has_no_room_for() {
             .await
             .expect("the session reads the first batch");
 
-        let mut second = quiesce_test_batch();
-        let mut handing_on = std::pin::pin!(handed_on_by.hand_on(&services, &mut second));
+        let second = quiesce_test_batch();
+        let mut handing_on = std::pin::pin!(handed_on_by.hand_on(&services, second));
         assert!(
             futures_util::poll!(&mut handing_on).is_pending(),
             "{handed_on_by:?}: the consumer has not taken the first batch yet"
@@ -100,7 +104,7 @@ async fn a_session_that_reads_nothing_holds_back_an_answer_but_no_consumer_and_n
         let mut session = services.subscription_receiver();
         let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
         handed_on_by
-            .hand_on(&services, &mut quiesce_test_batch())
+            .hand_on(&services, quiesce_test_batch())
             .await
             .expect("both readers have room for a first batch");
         consumer
@@ -114,14 +118,14 @@ async fn a_session_that_reads_nothing_holds_back_an_answer_but_no_consumer_and_n
             acme.start(WorkOrigin::Accepted)
                 .expect("a living branch takes input"),
         );
-        let mut second = RelayRecordBatch::single(
+        let second = RelayRecordBatch::single(
             test_schema(&[("value", ParseAsType::I64)]),
             string_branch_key("tenant", "acme"),
             test_runtime_row([("value".to_string(), RuntimeValue::I64(2))]),
             acks,
         )
         .expect("one row of the relay's schema forms a batch");
-        let mut handing_on = std::pin::pin!(handed_on_by.hand_on(&services, &mut second));
+        let mut handing_on = std::pin::pin!(handed_on_by.hand_on(&services, second));
         assert!(
             futures_util::poll!(&mut handing_on).is_pending(),
             "{handed_on_by:?}: the session has not read the first batch yet"

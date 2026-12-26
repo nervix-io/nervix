@@ -294,6 +294,13 @@ impl RowAcks {
         }
     }
 
+    pub(crate) fn split_off(&mut self, at: usize) -> Self {
+        Self {
+            rows: self.rows.split_off(at),
+            branch: self.branch.clone(),
+        }
+    }
+
     /// These rows with `select` applied to their sets, which picks or reorders them.
     #[cfg_attr(
         nervix_lint,

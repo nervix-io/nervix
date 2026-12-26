@@ -1007,7 +1007,7 @@ async fn an_owner_batch_waits_for_a_swap_and_reaches_the_consumer_it_installed()
                 &domain("default"),
                 &named("orders"),
                 Unit::SINGLE,
-                &mut batch,
+                &batch,
                 &ConfiguredFaultInjection::default(),
                 &orders,
             )
@@ -1062,7 +1062,7 @@ async fn a_producers_hold_lets_an_owner_batch_reach_its_consumer() {
             &domain("default"),
             &named("orders"),
             Unit::SINGLE,
-            &mut batch,
+            &batch,
             &ConfiguredFaultInjection::default(),
             &watch::channel(RelayOwnerOrder::Serve).1,
         ),
@@ -1103,7 +1103,7 @@ async fn a_stopping_owner_hands_on_a_batch_a_swap_holds_back() {
                 &domain("default"),
                 &named("orders"),
                 Unit::SINGLE,
-                &mut batch,
+                &batch,
                 &ConfiguredFaultInjection::default(),
                 &orders,
             )
@@ -1444,7 +1444,8 @@ async fn teardown_ends_the_acknowledgement_sweeps_after_the_overrunning_sweep_it
 }
 
 /// One fresh diagnostic process installs its detector before constructing the registry's
-/// tracked position guards, then ends overrunning acknowledgement sweeps through runtime teardown.
+/// tracked position guards, then ends the records a delivery waits for by a sweep and by a
+/// shutdown, and overrunning acknowledgement sweeps through runtime teardown.
 #[cfg(feature = "deloxide")]
 #[test]
 fn deloxide_remote_ack_sweeps() {
@@ -1453,5 +1454,6 @@ fn deloxide_remote_ack_sweeps() {
     nervix_deadlock::DiagnosticRun::start(directory)
         .assured("the acknowledgement sweep diagnostic process starts its detector once");
     crate::runtime::remote_ack_owner::policy_tests::policy_epochs();
+    crate::runtime::remote_ack_owner::part_properties::records_return_however_they_end();
     teardown_ends_the_acknowledgement_sweeps_after_the_overrunning_sweep_it_interrupts();
 }

@@ -35,8 +35,7 @@ use super::{
     *,
 };
 use crate::runtime::{
-    DomainRoutingSnapshot, RelayRecordBatch, SubscriptionInterestIndex,
-    remote_dispatch::RemoteDispatcher,
+    DomainRoutingSnapshot, SubscriptionInterestIndex, remote_dispatch::RemoteDispatcher,
 };
 
 /// What a partition's owner has to tell the nodes with sessions.
@@ -153,7 +152,7 @@ impl Runtime {
         AbortOnDropHandle::new(nervix_primitives::task::spawn(notices))
     }
 
-    /// Tell the other nodes with sessions that read `relay` if the branch of `batch`, which its
+    /// Tell the other nodes with sessions that read `relay` if `branch` of `key`, whose rows its
     /// owner on this node has just handed to them, takes nothing new any more.
     pub(in crate::runtime) async fn tell_readers_of_ended_branch(
         &self,
@@ -161,14 +160,10 @@ impl Runtime {
         relay: &RelayName,
         unit: Unit,
         parametrizer: Option<&ParametrizerName>,
-        batch: &RelayRecordBatch,
+        key: Option<&BranchKey>,
+        branch: Option<&BranchWork>,
     ) {
-        if !batch.is_left_to_sessions() {
-            return;
-        }
-        let (Some(parametrizer), Some(key), Some(branch)) =
-            (parametrizer, &batch.key, batch.acks.branch())
-        else {
+        let (Some(parametrizer), Some(key), Some(branch)) = (parametrizer, key, branch) else {
             return;
         };
         if branch.is_living() {
