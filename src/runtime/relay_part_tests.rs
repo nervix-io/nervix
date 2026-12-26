@@ -413,7 +413,7 @@ async fn a_part_that_stops_taking_still_delivers_what_it_took() {
 fn a_part_that_stops_taking_waits_for_no_session_elsewhere() {
     let unit = undivided_unit(2);
     let part = part_of(&unit, "acme", 1, None);
-    let subscriber = named("node-2");
+    let subscriber: ClusterNodeName = named("node-2");
     let target = ForwardTarget::sessions(subscriber.clone());
     for value in [1, 2] {
         store_for(&part, "acme", value, std::slice::from_ref(&subscriber));
@@ -449,7 +449,7 @@ fn a_reader_and_a_session_on_the_same_node_forward_independently() {
     let unit = undivided_unit(1);
     read_on(&unit, "node-2", AckMode::Attached);
     let part = part_of(&unit, "acme", 1, None);
-    let peer = named("node-2");
+    let peer: ClusterNodeName = named("node-2");
 
     let stored = store_for(&part, "acme", 1, std::slice::from_ref(&peer));
     assert_eq!(
