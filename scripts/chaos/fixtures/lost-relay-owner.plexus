@@ -1,0 +1,86 @@
+BEGIN;
+
+CREATE SCHEMA lost_order (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  content STRING
+);
+CREATE SCHEMA lost_key (
+  branch_name STRING
+);
+
+CREATE WIRE JSON SCHEMA lost_order_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING
+);
+CREATE WIRE JSON CODEC lost_order_json
+  FROM WIRE SCHEMA lost_order_wire
+  TO SCHEMA lost_order;
+
+CREATE PARAMETRIZER by_lost_key SCHEMA lost_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
+CREATE PLACEMENT keep_lost_branches DOMAIN WIDE PREFER NODES WHERE node.name = 'node-1';
+
+CREATE RELAY lost_incoming SCHEMA lost_order PARAMETRIZED BY by_lost_key CAPACITY 64;
+// Capacity 1 ensures a handful of batches behind a blocked downstream junction stall this relay's
+// owner fan-out while it holds its hand-on gate permit.
+CREATE RELAY lost_between SCHEMA lost_order PARAMETRIZED BY by_lost_key CAPACITY 1;
+CREATE RELAY lost_outgoing SCHEMA lost_order PARAMETRIZED BY by_lost_key CAPACITY 64;
+CREATE RELAY lost_side SCHEMA lost_order PARAMETRIZED BY by_lost_key CAPACITY 64;
+
+CREATE KAFKA CLIENT lost_source
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  };
+CREATE KAFKA CLIENT lost_destination
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+CREATE KAFKA TOPIC INGESTOR lost_orders
+  FROM lost_source TOPIC 'chaos_lost_owner_input' OFFSET BY CONSUMER GROUP 'chaos_lost_owner' START AT EARLIEST MODE NO ACK ON QUIESCE SUSPEND
+  DECODE USING lost_order_json
+  TO lost_incoming
+    INHERIT ALL
+    PARAMETRIZED BY by_lost_key SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE JUNCTION lost_first
+  FROM lost_incoming
+  ATTACHED
+  PARAMETRIZED BY by_lost_key
+  TO lost_between
+    INHERIT ALL
+    FLUSH IMMEDIATE;
+
+CREATE JUNCTION lost_second
+  FROM lost_between
+  ATTACHED
+  PARAMETRIZED BY by_lost_key
+  TO lost_outgoing
+    INHERIT ALL
+    FLUSH IMMEDIATE;
+
+// Placed on the node that dies alongside lost_outgoing so failover holds lost_between in an earlier
+// swap stage than lost_outgoing on node-1.
+CREATE JUNCTION lost_bystander
+  FROM lost_between
+  DETACHED
+  PARAMETRIZED BY by_lost_key
+  TO lost_side
+    INHERIT ALL
+    FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER lost_out
+  FROM lost_outgoing
+  ATTACHED
+  TO lost_destination TOPIC 'chaos_lost_owner_output'
+    MODE ACK PARALLEL MAX 16 ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING lost_order_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;
