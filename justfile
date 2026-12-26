@@ -6274,6 +6274,11 @@ test-chaos-moved-rows:
 test-chaos-interrupted-copy:
     exec bash scripts/chaos/tests/interrupted-copy-self-test.sh
 
+# Run the interrupted-takeover four-node option checks, its record generator, node roles, budget
+# installation check, placement/recovery parser, cut exercise rules and strict verdict without Docker.
+test-chaos-interrupted-takeover:
+    exec bash scripts/chaos/tests/interrupted-takeover-self-test.sh
+
 # Run the traded-keys option checks, its record generator, its expected pairs, the end of a change it
 # reads and its strict verdict without the other external harness checks.
 test-chaos-traded-keys:
@@ -6283,6 +6288,12 @@ test-chaos-traded-keys:
 # the steps it records and its strict verdict without the other external harness checks.
 test-chaos-new-keys:
     exec bash scripts/chaos/tests/new-keys-self-test.sh
+
+# Run the reset-moving-keys option checks, its records and what it waits for, how it holds its readings
+# until the reset begins, how its rounds correct that time, which rounds without a reset follow, and its
+# strict verdict without the other external harness checks.
+test-chaos-reset-moving-keys:
+    exec bash scripts/chaos/tests/reset-moving-keys-self-test.sh
 
 # Run the backup-moving-keys option checks, its record generator and expected orders, the placement
 # it relies on, the end of the change it reads and its strict verdict without the other external

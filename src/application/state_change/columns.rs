@@ -80,6 +80,7 @@ impl<'a> TableColumns<'a> {
                     );
                 (columns, record.len())
             }
+            TargetRows::InferencerState { fields, .. } => (fields.clone(), fields.len()),
         };
         Self { target, state, own }
     }
@@ -175,6 +176,26 @@ impl<'a> TableColumns<'a> {
                 ChangedTable::RelayRecord {
                     relay: relay.clone(),
                     fields: record.len(),
+                    change,
+                }
+            }
+            (TargetRows::InferencerState { inferencer, .. }, row_change) => {
+                let change = match row_change {
+                    StateRowChange::Delete => RecordChange::Drop,
+                    StateRowChange::Update(assignments) => {
+                        let assignments = CompiledStateRowUpdate::compile(
+                            assignments,
+                            self.row_columns(),
+                            functions,
+                            settings,
+                        )
+                        .map_err(Report::new)
+                        .change_context(UnitChangeError::Assignments)?;
+                        RecordChange::Update(Arc::new(RecordUpdate { assignments, now }))
+                    }
+                };
+                ChangedTable::InferencerState {
+                    inferencer: inferencer.clone(),
                     change,
                 }
             }

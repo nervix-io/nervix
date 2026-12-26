@@ -1,4 +1,4 @@
-//! Closed `PROPERTIES { '<key>' = <expression>, ... }` declarations for emitter entities.
+//! Closed `PROPERTIES { <key> = <expression>, ... }` declarations for emitter entities.
 //!
 //! Layer: connector declarations.
 //! - **Owns.** The exact types a transport property or typed header takes, one declared property

@@ -235,6 +235,18 @@ timeout_seconds = 45
 witnesses = 4
 
 [[proof]]
+assumptions = "a number that the unit kept in its own history has a next one, because its store counts each change it persists"
+bound = "all pairs of u64 history and u64 number for the released and the optional kept revision, and all u64 histories of the unit"
+harness = "takeover::kani_proofs::state_taken_over_is_newer_than_what_its_unit_kept"
+id = "taken-over-revision"
+invariant = "state taken over is in its new unit's history and newer than the state that unit kept in the same or an earlier one, and its number changes only to the one after the kept number"
+package = "nervix-checkpoint-replication"
+solver = "cadical"
+source = "crates/checkpoint-replication/src/takeover/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 6
+
+[[proof]]
 assumptions = "live relay, readers present, no queued writers, nonzero weight equal to the remaining room"
 bound = "all positive u64 limits and all used counts below the limit"
 harness = "budget::kani_proofs::a_live_relay_grants_every_exact_fit"
@@ -701,3 +713,15 @@ solver = "cadical"
 source = "crates/relay-slicing/src/kani_proofs.rs"
 timeout_seconds = 45
 witnesses = 3
+
+[[proof]]
+assumptions = "none: a room, one row's record and what a delivery keeps beside its records are each any number of bytes, a record at least one"
+bound = "every u64 room, every NonZeroU64 record size and every u64 size beside the records"
+harness = "kani_proofs::a_room_holds_the_records_of_exactly_the_rows_that_fit"
+id = "relay-part-records"
+invariant = "the records of the rows a room is said to hold, with what the delivery keeps beside them, fit in the room, and those of one row more do not; a room is said to hold no row exactly when not even one fits"
+package = "nervix-relay-slicing"
+solver = "cadical"
+source = "crates/relay-slicing/src/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 4
