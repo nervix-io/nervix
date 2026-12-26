@@ -250,7 +250,6 @@ struct PaddedStreamRequest {
 
 impl InterconnectStreamRequest for PaddedStreamRequest {
     const NAME: &'static str = "test_padded_stream";
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Resource;
 }
 
 /// A stream whose connection is lost before all of its request was sent is requested again. The
