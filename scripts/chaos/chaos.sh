@@ -67,6 +67,7 @@ Usage:
   just chaos run traded-keys --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run new-keys --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run grown-topic --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run reset-moving-keys --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run backup-moving-keys --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run paused-endpoint --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-requests --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -351,6 +352,11 @@ grown-topic  A Kafka topic that gets more partitions, and then the orders of 64 
              former and their new partition side by side, judged strictly: Nervix still remembers the
              first order and the row of every customer, every new order is delivered exactly once and
              the change of the partition count ends (one-node, three-node by default)
+reset-moving-keys  Resets of a WASM processor's state while the partitions of a changed count take
+                   customers over, and changes without a reset that bring customers back, fed by an
+                   acknowledged and an unacknowledged Kafka source, judged strictly: every customer's
+                   count begins again exactly once with each reset and never without one, every reading
+                   counted exactly once, and every change ended (one-node, three-node by default)
 backup-moving-keys  A backup with a pause while the partitions of a changed count take customers over
                     from each other, one node long before the others, and a copy restored from it,
                     judged strictly: the copy still knows every customer, both domains deliver every
@@ -391,10 +397,11 @@ kept-records  Alterations of an ingestor that reads an MQTT broker, while one no
 crowded-relays  A small server that owns sixteen relays takes a burst for all of them at once from an
                 acknowledged and an unacknowledged Kafka source on two other nodes, judged strictly:
                 every record exactly once and no negative acknowledgement (three-node)
-many-rows  A small server hands on a batch of 260,000 small records and takes another one, both longer
-           to describe than it can write or read at once, from an unacknowledged and an acknowledged
-           Kafka source, judged strictly: every record exactly once and no negative acknowledgement
-           (three-node)
+many-rows  A small server hands on a batch of 800,000 small records, more than it can follow at once,
+           and takes one of 260,000, longer to describe than it can read at once, and one of 16,000
+           records with lists, larger than it can take at once, from an unacknowledged, an
+           acknowledged and another unacknowledged Kafka source, judged strictly: every record
+           exactly once and no negative acknowledgement (three-node)
 crowded-links  A client on another node confirms deliveries and submits batches to a server whose memory
                for what other servers send is taken, judged strictly: every confirmation and every
                submission answered, and every record exactly once (three-node)
@@ -470,7 +477,7 @@ case "${command_name}" in
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal \
-                | held-rows | resumed-owner | backup-moving-keys)
+                | held-rows | resumed-owner | reset-moving-keys | backup-moving-keys)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             moved-timers)

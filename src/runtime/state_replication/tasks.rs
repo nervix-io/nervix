@@ -1356,6 +1356,11 @@ impl Runtime {
         &self,
         revision: &ExecutionRevision,
     ) {
+        // This swap can no longer roll back. A source replica in a forced takeover now stops
+        // confirming the former owner's history, even when it was not the takeover destination.
+        self.inner
+            .replica_acknowledgement_gates
+            .installed_for_revision(revision);
         let mut scheduled = HashSet::default();
         for node in revision.nodes.values() {
             let entity = node.identity().in_domain(&revision.domain);

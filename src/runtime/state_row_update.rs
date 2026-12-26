@@ -44,7 +44,7 @@ use super::{
     },
     vm_compile::runtime_udf_compile_options,
 };
-use crate::runtime_schema::{ReplacedColumn, RuntimeSchemaError};
+use crate::runtime_schema::ReplacedColumn;
 
 /// The columns a state table offers the `SET` list of a statement that updates its rows.
 #[derive(Debug, Clone, Copy)]
@@ -485,12 +485,10 @@ impl ComputedRows {
     /// built. A chunk whose copies the class can never hold is refused, and its rows can be
     /// computed in smaller chunks. One row cannot be divided, so a row whose values are larger than
     /// the class takes all of it: an update is never refused because memory is short.
-    pub(crate) async fn into_rows<T: Send + 'static>(
+    pub(crate) async fn into_rows<T: Send + 'static, E: error_stack::Context>(
         self,
         executor: &Executor,
-        build: impl Fn(usize, Vec<ReplacedColumn>) -> error_stack::Result<T, RuntimeSchemaError>
-        + Send
-        + 'static,
+        build: impl Fn(usize, Vec<ReplacedColumn>) -> error_stack::Result<T, E> + Send + 'static,
     ) -> error_stack::Result<Vec<Option<T>>, StateRowUpdateError> {
         let row_count = self.batch.row_count();
         let capacity = executor.memory(MemoryClass::Bulk).capacity_bytes;

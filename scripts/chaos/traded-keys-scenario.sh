@@ -147,11 +147,7 @@ traded_keys_change_ended() {
     local file="$2"
     local compose_call_timeout="${traded_keys_describe_bound}"
     traded_keys_cli 'DESCRIBE PARAMETRIZER by_traded_key;' >"${file}" 2>&1 || return 1
-    awk -F ': ' -v count="${count}" '
-        $1 == "partitions" { current = $2 }
-        $1 == "previous partitions" { changing = 1 }
-        END { exit !(current == count && !changing) }
-    ' "${file}"
+    recovery_count_change_ended "${file}" "${count}"
 }
 
 traded_keys_negative_snapshot() {

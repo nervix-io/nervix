@@ -859,16 +859,21 @@ Choose checks relevant to the configured graph:
   and `state.<column>`, masking `SENSITIVE` payload fields and branch-key fields in returned rows.
   `FOR ALL BRANCHES`, `FOR UNPARAMETRIZED`, and `FOR BRANCH KEY` apply only to `SHOW WASM PROCESSOR`
   and `RESET WASM PROCESSOR`.
-- `DELETE DEDUPLICATOR <name> STATE keys [WHERE <condition>] [CANCEL AFTER <duration>];` and
-  `DELETE RELAY <name> MATERIALIZED STATE record [WHERE <condition>] [CANCEL AFTER <duration>];`
-  remove the rows the same condition lists in a `SHOW`. Check the reply per partition, and run the
-  `SHOW` again to see what a cancelled or failed statement left.
+- `DELETE DEDUPLICATOR <name> STATE keys [WHERE <condition>] [CANCEL AFTER <duration>];`,
+  `DELETE RELAY <name> MATERIALIZED STATE record [WHERE <condition>] [CANCEL AFTER <duration>];`,
+  and `DELETE INFERENCER <name> STATE state [WHERE <condition>] [CANCEL AFTER <duration>];`
+  remove the rows the same condition lists in a `SHOW`. For an inferencer, deleting a branch's
+  carried record resets it so its next accepted message starts from `INITIALIZE`. Check the reply
+  per partition, and run the `SHOW` again to see what a cancelled or failed statement left.
 - `UPDATE RELAY <name> MATERIALIZED STATE record SET <field> = <expression>[, ...] [WHERE <condition>] [CANCEL AFTER <duration>];`
-  corrects fields of the records the condition selects. An expression reads `state.<field>`,
+  and `UPDATE INFERENCER <name> STATE state SET <field> = <expression>[, ...] [WHERE <condition>] [CANCEL AFTER <duration>];`
+  correct fields of the records the condition selects. An expression reads `state.<field>`,
   `branch.<field>` and constants. The rules for types, `OPTIONAL` and `SENSITIVE` fields are those of a
-  route's `SET`, and functions must be deterministic. A branch key field and the watermarks cannot be
-  set. Look at the values with a `SHOW` before you repeat an `UPDATE` whose answer was lost: no client
-  sends it again by itself, because a second `SET quota = state.quota + 1` raises a quota twice.
+  route's `SET`, and functions must be deterministic (for an inferencer, results keep exact `F32`
+  bits and declared shapes, and unadorned numeric literals take `F32`). A branch key field and the
+  watermarks cannot be set, and `header` stays read-only. Look at the values with a `SHOW` before
+  you repeat an `UPDATE` whose answer was lost: no client sends it again by itself, because a
+  second `SET quota = state.quota + 1` raises a quota twice.
 - `SHOW WASM PROCESSOR <processor> STATE;` reads guest-state lifetimes, resets, recoveries and, at
   each unit's owner, how far every selected branch's newest save has been copied to the owner's disk
   and to each replica, with the same selection and paging clauses, and the guest's own description

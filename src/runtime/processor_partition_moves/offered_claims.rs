@@ -36,7 +36,7 @@ use super::{
         entity_gate::NodeQuiesceWorkGuard, partition_claims::PartitionClaimError,
     },
     ClaimProgress, ClaimedKey, InstallSettlement, ProcessorBranchSlot, ProcessorBranches,
-    ProcessorPartitionMoves,
+    ProcessorPartitionMoves, is_installed,
 };
 
 /// A key that its holder offers the unit it belongs to now, because the key is in use and no record
@@ -263,10 +263,10 @@ impl ProcessorPartitionMoves {
         live && self.table_names(runtime, domain, instances, key)
     }
 
-    /// Gives up every offered claim in flight, before a WASM state reset prepares the branches the
-    /// unit runs: state that arrived after that would escape the reset. The keys stay in their
-    /// holders, and are offered again.
-    pub(in crate::runtime) fn give_up_offered_claims(&mut self) {
+    /// Gives up every offered claim in flight as a WASM state reset begins to replace guest state in
+    /// the unit. The keys stay in their holders, where their own resets cover them, and are offered
+    /// again.
+    pub(super) fn give_up_offered_claims(&mut self) {
         self.offers.given_up = self.offers.taken;
     }
 
@@ -391,10 +391,9 @@ impl ProcessorPartitionMoves {
     /// their keys. Their holders offer the keys once more, and are told to forget them then.
     pub(super) fn settle_unawaited(&mut self, instances: &ProcessorBranches) {
         let holdings = &self.holdings;
-        let settled = self.claimant.settle_unawaited(|key| {
-            let key = Some(key.clone());
-            instances.contains_key(&key) && !holdings.needs_confirmation(&key)
-        });
+        let settled = self
+            .claimant
+            .settle_unawaited(|key| is_installed(holdings, instances, key));
         if settled > 0 {
             self.holdings.claimed(settled);
             self.publish();

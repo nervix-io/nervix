@@ -199,6 +199,9 @@ declare -A scenario_verdict_symptoms=(
     [grown-topic]='forgotten-orders forgotten-rows records-stalled change-not-ended misplaced-records
         duplicate-records missing-records changed-records unexpected-records
         negative-acknowledgements emitter-failures'
+    [reset-moving-keys]='kept-state lost-state reset-failed records-stalled change-not-ended
+        duplicate-records missing-records changed-records unexpected-records
+        negative-acknowledgements emitter-failures'
     [backup-moving-keys]='forgotten-orders forgotten-rows forgotten-rows-only change-not-ended records-stalled
         duplicate-records missing-records changed-records unexpected-records
         negative-acknowledgements emitter-failures'
@@ -420,6 +423,11 @@ while [[ "$#" -gt 0 ]]; do
             elif [[ "${scenario}" == many-rows ]]; then
                 # The load, one record a second, outlasts the settle bound, which an image that
                 # loses the bursts uses up. The final boundary ends the load early.
+                record_count=1000
+                overall_timeout=1200
+            elif [[ "${scenario}" == reset-moving-keys ]]; then
+                # The load, one record a second, outlasts every round and the settle bound, which an
+                # image that loses readings uses up. The final boundary ends the load early.
                 record_count=1000
                 overall_timeout=1200
             elif [[ "${scenario}" == crowded-links ]]; then
@@ -741,6 +749,7 @@ case "${scenario}" in
     slow-replica) ;;
     moved-timers) ;;
     many-rows) ;;
+    reset-moving-keys) ;;
     crowded-links) ;;
     held-rows | resumed-owner | backup-moving-keys) ;;
     interrupted-copy) ;;
@@ -840,6 +849,7 @@ case "${scenario}" in
     slow-replica) recovery_scenario=true ;;
     moved-timers) recovery_scenario=true ;;
     many-rows) recovery_scenario=true ;;
+    reset-moving-keys) recovery_scenario=true ;;
     crowded-links) recovery_scenario=true ;;
     held-rows | resumed-owner) recovery_scenario=true ;;
     interrupted-copy) recovery_scenario=true ;;
@@ -878,10 +888,11 @@ case "${scenario}" in
     slow-replica) uses_pumba=false ;;
     moved-timers) uses_pumba=false ;;
     many-rows) uses_pumba=false ;;
+    reset-moving-keys) uses_pumba=false ;;
     crowded-links) uses_pumba=false ;;
     kept-connections | node-file-failure) uses_pumba=false ;;
 esac
-if [[ "${scenario}" != baseline && "${scenario}" != backup && "${scenario}" != backup-cycles && "${scenario}" != rolling-restart && "${scenario}" != leader-crash && "${scenario}" != cluster-restart && "${scenario}" != stateful && "${scenario}" != endpoints && "${scenario}" != binding-endpoints && "${scenario}" != lifetimes && "${scenario}" != domain-time && "${scenario}" != stopped-intake && "${scenario}" != stopped-rate-limit && "${scenario}" != stopped-poll && "${scenario}" != alteration-handover && "${scenario}" != correlator-comparison && "${scenario}" != returning-branch && "${scenario}" != moved-branch && "${scenario}" != traded-keys && "${scenario}" != grown-topic && "${scenario}" != paused-endpoint && "${scenario}" != stopped-requests && "${scenario}" != iceberg-commit-drop && "${scenario}" != kept-connections \
+if [[ "${scenario}" != baseline && "${scenario}" != backup && "${scenario}" != backup-cycles && "${scenario}" != rolling-restart && "${scenario}" != leader-crash && "${scenario}" != cluster-restart && "${scenario}" != stateful && "${scenario}" != endpoints && "${scenario}" != binding-endpoints && "${scenario}" != lifetimes && "${scenario}" != domain-time && "${scenario}" != stopped-intake && "${scenario}" != stopped-rate-limit && "${scenario}" != stopped-poll && "${scenario}" != alteration-handover && "${scenario}" != correlator-comparison && "${scenario}" != returning-branch && "${scenario}" != moved-branch && "${scenario}" != traded-keys && "${scenario}" != grown-topic && "${scenario}" != reset-moving-keys && "${scenario}" != paused-endpoint && "${scenario}" != stopped-requests && "${scenario}" != iceberg-commit-drop && "${scenario}" != kept-connections \
     && "${scenario}" != cbor-decimal && "${node_count}" != 3 ]]; then
     setup_error "${scenario} requires --nodes 3"
 fi
@@ -1279,11 +1290,15 @@ case "${scenario}" in
         load_interval_ms=1000
         ;;
     many-rows)
-        # One record a second keeps the fixture flowing until both bursts have settled.
+        # One record a second keeps the fixture flowing until the bursts have settled.
         load_interval_ms=1000
         ;;
     held-rows)
         # One record a second keeps the fixture flowing until the held notifications have left.
+        load_interval_ms=1000
+        ;;
+    reset-moving-keys)
+        # One record a second keeps the fixture flowing through every round.
         load_interval_ms=1000
         ;;
     resumed-owner)
@@ -2396,7 +2411,7 @@ finish() {
             || "${scenario}" == correlator-comparison || "${scenario}" == window-result || "${scenario}" == cbor-decimal \
             || "${scenario}" == window-terminal || "${scenario}" == returning-branch || "${scenario}" == moved-branch \
             || "${scenario}" == relocated-chain || "${scenario}" == traded-keys || "${scenario}" == new-keys \
-            || "${scenario}" == grown-topic \
+            || "${scenario}" == grown-topic || "${scenario}" == reset-moving-keys \
             || "${scenario}" == paused-endpoint || "${scenario}" == stopped-requests \
             || "${scenario}" == stopped-confirmations || "${scenario}" == stopped-retry || "${scenario}" == iceberg-commit-drop \
             || "${scenario}" == kept-connections || "${scenario}" == kept-records \
@@ -2617,7 +2632,7 @@ finish() {
             done
             local case_directory
             for case_directory in stale former-owner restart stateful stateful/database-failure repartition endpoints lifetimes domain-time mixed graceful-stop \
-                stopped-intake stopped-rate-limit stopped-poll alteration-handover key-failures correlator-comparison window-result cbor-decimal window-terminal returning-branch moved-branch replaced-owner returned-replica replaced-state observed-handoff moved-partition moved-rows relocated-chain traded-keys new-keys grown-topic backup-moving-keys paused-endpoint stopped-requests stopped-confirmations stopped-retry iceberg-commit-drop paused-subscriber inferencer-errors state-defaults slow-replica wasm-replica-loss wasm-reset-owner-loss crowded-relays crowded-sender capability-roll parameter-return \
+                stopped-intake stopped-rate-limit stopped-poll alteration-handover key-failures correlator-comparison window-result cbor-decimal window-terminal returning-branch moved-branch replaced-owner returned-replica replaced-state observed-handoff moved-partition moved-rows relocated-chain traded-keys new-keys grown-topic reset-moving-keys backup-moving-keys paused-endpoint stopped-requests stopped-confirmations stopped-retry iceberg-commit-drop paused-subscriber inferencer-errors state-defaults slow-replica wasm-replica-loss wasm-reset-owner-loss crowded-relays crowded-sender capability-roll parameter-return \
                 many-rows crowded-links interrupted-copy \
                 parameter-live prerequisite-refusal credential-renewal kept-connections kept-records resumed-owner \
                 resumed-owner/pause \
@@ -3593,6 +3608,9 @@ elif [[ "${scenario}" == grown-topic ]]; then
     scenario_topics=(chaos_grown_input chaos_grown_output)
     scenario_topic_partitions[chaos_grown_input]=4
     scenario_topic_partitions[chaos_grown_output]=8
+elif [[ "${scenario}" == reset-moving-keys ]]; then
+    scenario_topics=(chaos_reset_ack_input chaos_reset_no_ack_input chaos_reset_greeting_input
+        chaos_reset_counts chaos_reset_greetings)
 elif [[ "${scenario}" == backup-moving-keys ]]; then
     scenario_topics=(chaos_moving_input chaos_moving_accepted chaos_moving_recalled)
 elif [[ "${scenario}" == paused-endpoint ]]; then
@@ -3613,7 +3631,8 @@ elif [[ "${scenario}" == kept-records ]]; then
 elif [[ "${scenario}" == crowded-relays ]]; then
     scenario_topics=(chaos_crowded_acked_input chaos_crowded_unacked_input chaos_crowded_output)
 elif [[ "${scenario}" == many-rows ]]; then
-    scenario_topics=(chaos_many_rows_acked_input chaos_many_rows_unacked_input chaos_many_rows_output)
+    scenario_topics=(chaos_many_rows_acked_input chaos_many_rows_unacked_input chaos_many_rows_lists_input
+        chaos_many_rows_output)
 elif [[ "${scenario}" == crowded-sender ]]; then
     scenario_topics=(chaos_sender_acked_input chaos_sender_unacked_input chaos_sender_output)
 elif [[ "${scenario}" == hostname-handover ]]; then
@@ -4157,6 +4176,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=grown-topic-scenario.sh
         source "${script_dir}/grown-topic-scenario.sh"
         run_grown_topic
+    elif [[ "${scenario}" == reset-moving-keys ]]; then
+        # shellcheck source=reset-moving-keys-scenario.sh
+        source "${script_dir}/reset-moving-keys-scenario.sh"
+        run_reset_moving_keys
     elif [[ "${scenario}" == backup-moving-keys ]]; then
         # shellcheck source=backup-moving-keys-scenario.sh
         source "${script_dir}/backup-moving-keys-scenario.sh"
@@ -4349,8 +4372,8 @@ ledger_args=()
 # would give the node up, so it repeats nothing either. The node-settings scenarios crash no node.
 # Their graceful stops or parameter changes retain every accepted payload, so their ledger is strict
 # too, as is a credential renewal's, which only retires connections.
-# The kept connections, kept records, many rows and crowded links scenarios use their own domains as
-# well.
+# The kept connections, kept records, many rows, reset moving keys and crowded links scenarios use
+# their own domains as well.
 if [[ "${scenario}" == *-crash || "${scenario}" == pause-resume || "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${backup_graph}" == true || "${recovery_scenario}" == true ]] \
     && [[ "${scenario}" != graceful-stop && "${scenario}" != stopped-intake \
         && "${scenario}" != stopped-poll && "${scenario}" != stopped-rate-limit \
@@ -4366,6 +4389,7 @@ if [[ "${scenario}" == *-crash || "${scenario}" == pause-resume || "${scenario}"
         && "${scenario}" != kept-connections && "${scenario}" != kept-records \
         && "${scenario}" != crowded-relays \
         && "${scenario}" != many-rows && "${scenario}" != crowded-links \
+        && "${scenario}" != reset-moving-keys \
         && "${scenario}" != crowded-sender \
         && "${node_settings_scenario}" != true \
         && "${scenario}" != credential-renewal ]]; then

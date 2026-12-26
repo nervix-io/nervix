@@ -8,6 +8,7 @@
 
 use std::time::Duration;
 
+use futures_util::FutureExt as _;
 use nervix_interconnect::{EntityDrainRequest, EntityDrainStep, EntityGatePurpose};
 use nervix_models::{
     AckMode, ClusterNodeName, CoordinationIdentity, CreateEmitter, CreateRelay, EmitterEntity,
@@ -2039,4 +2040,153 @@ async fn a_held_gate_flushes_a_record_its_graph_node_took_in_after_the_flush() {
         let drained = drained.assured("nothing ends the hold while the test runs");
         assert!(drained.is_drained(), "{purpose:?}");
     }
+}
+
+/// Has `coordinator` hold `relays` around `processor` for `purpose`, until 30 seconds from now.
+async fn hold_processor(
+    runtime: &Runtime,
+    coordinator: &CoordinationIdentity,
+    domain: &DomainName,
+    relays: &[RelayName],
+    processor: &NodeRef,
+    purpose: EntityGatePurpose,
+) {
+    runtime
+        .engage_entity_gate_operation(
+            coordinator,
+            domain,
+            relays,
+            &EntityGateTargets::Entities(vec![processor.clone()]),
+            purpose,
+            EntityGateLease {
+                deadline: Instant::now() + Duration::from_secs(30),
+                reason: "a change of one processor",
+            },
+        )
+        .await
+        .expect("the hold closes the processor's relays");
+}
+
+/// A WASM processor's relays, which keep 2 and 3 batches for each of its units.
+fn counted_relays(runtime: &Runtime, domain: &DomainName) -> [RelayName; 2] {
+    [("orders", 2), ("returns", 3)].map(|(relay, capacity)| {
+        let relay = named::<RelayName>(relay);
+        runtime.inner.relay_boundary_fanouts.insert(
+            DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, relay.clone()),
+            RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(capacity)),
+        );
+        relay
+    })
+}
+
+/// A unit that a WASM state reset reaches finds the gate the reset keeps closed for it, with the
+/// batches its closed relays keep for it. It takes no other change's hold for it, and no reset of
+/// another scope or of another processor.
+#[nervix_primitives::test]
+async fn a_unit_finds_the_closed_gate_of_the_reset_that_reaches_it() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    let relays = counted_relays(&runtime, &domain);
+    let [counter, sibling] = ["counter", "sibling"]
+        .map(|processor| NodeRef::new(ModelKind::WasmProcessor, named::<ModelName>(processor)));
+    let [counter_unit, sibling_unit] = [&counter, &sibling].map(|processor| {
+        DomainNodeUnitRef::new(processor.clone().in_domain(&domain), Unit::partition(1))
+    });
+    let alpha = string_branch_key("tenant", "alpha").expect("the fixture key has one field");
+    let scope = WasmStateResetScope::Branch(alpha.fingerprint());
+    let alteration = coordination("leader", 1, 1);
+    hold_processor(
+        &runtime,
+        &alteration,
+        &domain,
+        &relays,
+        &counter,
+        EntityGatePurpose::ModelAlteration,
+    )
+    .await;
+    assert!(
+        runtime
+            .wasm_state_reset_gate(&counter_unit, scope)
+            .is_none(),
+        "an alteration's hold is no reset's gate"
+    );
+    let reset = coordination("leader", 1, 2);
+    hold_processor(
+        &runtime,
+        &reset,
+        &domain,
+        &relays,
+        &counter,
+        EntityGatePurpose::WasmStateReset(scope),
+    )
+    .await;
+
+    let gate = runtime
+        .wasm_state_reset_gate(&counter_unit, scope)
+        .expect("the reset keeps a gate closed for the unit");
+
+    assert_eq!(gate.capacity(), 5, "the relays keep 2 and 3 batches");
+    assert!(
+        runtime
+            .wasm_state_reset_gate(&counter_unit, WasmStateResetScope::AllBranches)
+            .is_none(),
+        "a reset of one branch is no reset of every branch"
+    );
+    assert!(
+        runtime
+            .wasm_state_reset_gate(&sibling_unit, scope)
+            .is_none(),
+        "the reset reaches no other processor"
+    );
+    assert!(
+        gate.until_open().now_or_never().is_none(),
+        "the gate stays closed while the reset goes on"
+    );
+    runtime
+        .release_entity_gate_operation(&reset, &domain)
+        .await
+        .expect("the reset releases its gate");
+    gate.until_open().await;
+    assert!(
+        runtime
+            .wasm_state_reset_gate(&counter_unit, scope)
+            .is_none(),
+        "the reset's gate is open"
+    );
+}
+
+/// A reset whose coordinator went away keeps its gate only until its time runs out. Its units learn
+/// that from the gate itself.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_resets_gate_opens_for_its_units_once_its_time_ran_out() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    let relays = counted_relays(&runtime, &domain);
+    let counter = NodeRef::new(ModelKind::WasmProcessor, named::<ModelName>("counter"));
+    let unit = DomainNodeUnitRef::new(counter.clone().in_domain(&domain), Unit::SINGLE);
+    let scope = WasmStateResetScope::AllBranches;
+    let engaged_at = Instant::now();
+    hold_processor(
+        &runtime,
+        &coordination("leader", 1, 1),
+        &domain,
+        &relays,
+        &counter,
+        EntityGatePurpose::WasmStateReset(scope),
+    )
+    .await;
+    let gate = runtime
+        .wasm_state_reset_gate(&unit, scope)
+        .expect("the reset keeps a gate closed for the unit");
+
+    gate.until_open().await;
+
+    assert!(
+        engaged_at.elapsed() >= Duration::from_secs(30),
+        "the gate opened before its time ran out"
+    );
+    assert!(
+        runtime.wasm_state_reset_gate(&unit, scope).is_none(),
+        "a gate whose time ran out holds nothing up"
+    );
 }

@@ -71,6 +71,8 @@ class Cluster:
     ca_certificate: bytes
     # A directory for backup archives, which the scenario removes.
     backups: Path
+    # Directory containing ONNX test fixtures (`running_sum.onnx`).
+    onnx_fixtures: Path
 
     @classmethod
     def from_environment(cls) -> Cluster:
@@ -91,6 +93,7 @@ class Cluster:
             domain=environment["NERVIX_PROBE_DOMAIN"],
             ca_certificate=authority,
             backups=Path(environment["NERVIX_SUITE_BACKUP_DIRECTORY"]),
+            onnx_fixtures=Path(environment["NERVIX_SUITE_ONNX_DIRECTORY"]),
         )
 
     def connect(self, server: str | None = None, domain: str | None = None) -> nx.Session:
@@ -116,6 +119,7 @@ CLUSTER_ENVIRONMENT = (
     "NERVIX_PROBE_DOMAIN",
     "NERVIX_SUITE_CA_CERTIFICATE",
     "NERVIX_SUITE_BACKUP_DIRECTORY",
+    "NERVIX_SUITE_ONNX_DIRECTORY",
 )
 
 
