@@ -291,13 +291,16 @@ yet. Repeating the same request rejoins that publication rather than appending a
 
 A fresh guest's first save is runtime state: the owner holds it in memory, and its copies follow to
 the replicas and the disk like those of every later save. Live replicas install the published
-generation before the owner starts the fresh branches. Reset preparation never publishes the
-temporary absence of a selected branch through the branch-lifecycle checkpoint, and reinserting the
-branch advances that checkpoint's revision. Once the owner holds the first save of every selected
+generation before the owner starts the fresh branches. The branch-lifecycle checkpoint names a
+selected branch all the while the reset replaces its guest, and the start of the fresh branch
+advances that checkpoint's revision. Once the owner holds the first save of every selected
 branch in memory, a second consensus mutation changes the same reset to `Ready`; it waits for no
 replica and no disk, because an owner lost before the first copy leaves the new generation without
-state, which is where a fresh guest starts. Success is returned only after every live node applies
-that phase while the selected relay scope remains fenced. A follower or offline replica that skips
+state, which is where a fresh guest starts. An applied response proves the application of the leader
+alone, so after each of the two mutations the coordinator waits until the owner's node has applied it
+too, before it asks the owner to act on it. The selected relay scope remains fenced until then, at
+most until its gate's deadline. Success is returned only after every live node has applied the
+command's outcome, and `Ready` before it. A follower or offline replica that skips
 the intermediate runtime activation still catches up through the ordered unit records and cannot
 accept a checkpoint from the replaced generation. Thus a pre-publication failure leaves the old
 schedule authoritative, while a post-publication failure is recovered as committed but not yet

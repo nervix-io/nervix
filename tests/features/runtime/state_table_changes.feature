@@ -824,7 +824,7 @@ Feature: Deleting rows of a state table while the graph keeps running
       """
     And the last command error contains
       """
-      tables that accept DELETE: relay record, deduplicator keys
+      tables that accept DELETE: inferencer state, relay record, deduplicator keys
       """
     And the last command carries no state change report
     When client "operator" submits this Plexus command request
@@ -837,7 +837,7 @@ Feature: Deleting rows of a state table while the graph keeps running
       """
     And the last command error contains
       """
-      tables that accept DELETE: relay record, deduplicator keys
+      tables that accept DELETE: inferencer state, relay record, deduplicator keys
       """
     And the last command carries no state change report
     When client "operator" submits this Plexus command request
@@ -850,7 +850,7 @@ Feature: Deleting rows of a state table while the graph keeps running
       """
     And the last command error contains
       """
-      tables that accept DELETE: relay record, deduplicator keys
+      tables that accept DELETE: inferencer state, relay record, deduplicator keys
       """
     And the last command carries no state change report
     When client "operator" submits this Plexus command request
@@ -863,7 +863,7 @@ Feature: Deleting rows of a state table while the graph keeps running
       """
     And the last command error contains
       """
-      tables that accept DELETE: relay record, deduplicator keys
+      tables that accept DELETE: inferencer state, relay record, deduplicator keys
       """
     And the last command carries no state change report
     When client "operator" submits this Plexus command request
@@ -876,7 +876,7 @@ Feature: Deleting rows of a state table while the graph keeps running
       """
     And the last command error contains
       """
-      tables that accept DELETE: relay record, deduplicator keys
+      tables that accept DELETE: inferencer state, relay record, deduplicator keys
       """
     And the last command carries no state change report
     # Neither is a name nobody declared, nor a condition that is none.

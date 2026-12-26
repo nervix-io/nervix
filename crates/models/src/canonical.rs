@@ -3911,7 +3911,7 @@ fn envelope_clause_to_plexus(
     Ok(text)
 }
 
-/// Each of `properties`, as `'<key>' = <expression>`, in written order.
+/// Each of `properties`, as `<key> = <expression>`, in written order.
 fn envelope_property_items(
     properties: &[crate::EnvelopeProperty],
 ) -> error_stack::Result<Vec<String>, CanonicalPlexusError> {
@@ -3919,7 +3919,7 @@ fn envelope_property_items(
     for property in properties {
         items.push(format!(
             "{} = {}",
-            string_literal(&property.name),
+            property.name,
             expression_to_plexus(&property.expression)?
         ));
     }

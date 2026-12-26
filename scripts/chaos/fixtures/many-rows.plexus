@@ -7,9 +7,29 @@ CREATE SCHEMA many_rows_record (
   content STRING
 );
 
+// A row of the batch the small server hands on. It is one number, so that far more rows than the server
+// can follow at once still make a small batch. Its emitter writes the whole record from that number.
+CREATE SCHEMA many_rows_number (
+  sequence I64
+);
+
+// A row whose size is its list: 128 numbers, counted up from the sequence of its record. Its emitter
+// writes the whole record from the first and the last of them.
+CREATE SCHEMA many_rows_list (
+  numbers VEC<I64>
+);
+
 CREATE JAQ JSON CODEC many_rows_unfold
   TO SCHEMA many_rows_record
   WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+
+CREATE JAQ JSON CODEC many_rows_unfold_numbers
+  TO SCHEMA many_rows_number
+  WITH JAQ TRANSFORMATIONS ON INGESTION '.[] | {sequence}';
+
+CREATE JAQ JSON CODEC many_rows_unfold_lists
+  TO SCHEMA many_rows_list
+  WITH JAQ TRANSFORMATIONS ON INGESTION '.[] | {numbers: [range(.sequence; .sequence + 128)]}';
 
 CREATE WIRE JSON SCHEMA many_rows_wire MODE STRICT (
   event_id STRING,
@@ -22,8 +42,9 @@ CREATE WIRE JSON CODEC many_rows_json
   FROM WIRE SCHEMA many_rows_wire
   TO SCHEMA many_rows_record;
 
-CREATE RELAY many_rows_from_small SCHEMA many_rows_record UNPARAMETRIZED CAPACITY 4;
+CREATE RELAY many_rows_from_small SCHEMA many_rows_number UNPARAMETRIZED CAPACITY 4;
 CREATE RELAY many_rows_to_small SCHEMA many_rows_record UNPARAMETRIZED CAPACITY 4;
+CREATE RELAY many_rows_lists_to_small SCHEMA many_rows_list UNPARAMETRIZED CAPACITY 4;
 
 CREATE KAFKA CLIENT many_rows_source
   CONFIG {
@@ -38,19 +59,29 @@ CREATE KAFKA CLIENT many_rows_destination
 
 CREATE KAFKA TOPIC INGESTOR many_rows_unacked
   FROM many_rows_source TOPIC 'chaos_many_rows_unacked_input' OFFSET BY CONSUMER GROUP 'chaos_many_rows_unacked' START AT EARLIEST MODE NO ACK ON QUIESCE SUSPEND
-  DECODE USING many_rows_unfold
+  DECODE USING many_rows_unfold_numbers
   TO many_rows_from_small
     INHERIT ALL
     UNPARAMETRIZED
     FLUSH EACH 20s MAX BATCH SIZE 10MiB;
 
+// It reads on only once the records of its last read are answered, so one read has to take the whole
+// burst. The read ends with the last of the 260 messages, however long that one takes to arrive.
 CREATE KAFKA TOPIC INGESTOR many_rows_acked
-  FROM many_rows_source TOPIC 'chaos_many_rows_acked_input' OFFSET BY CONSUMER GROUP 'chaos_many_rows_acked' START AT EARLIEST MODE ACK PARALLEL MAX 1024 BATCH TIMEOUT 100ms ACK TIMEOUT 3m RETRY POLICY BACKOFF 200ms MAX 1s ON QUIESCE SUSPEND
+  FROM many_rows_source TOPIC 'chaos_many_rows_acked_input' OFFSET BY CONSUMER GROUP 'chaos_many_rows_acked' START AT EARLIEST MODE ACK PARALLEL MAX 260 BATCH TIMEOUT 1m ACK TIMEOUT 3m RETRY POLICY BACKOFF 200ms MAX 1s ON QUIESCE SUSPEND
   DECODE USING many_rows_unfold
   TO many_rows_to_small
     INHERIT ALL
     UNPARAMETRIZED
     FLUSH EACH 20s MAX BATCH SIZE 10MiB;
+
+CREATE KAFKA TOPIC INGESTOR many_rows_lists
+  FROM many_rows_source TOPIC 'chaos_many_rows_lists_input' OFFSET BY CONSUMER GROUP 'chaos_many_rows_lists' START AT EARLIEST MODE NO ACK ON QUIESCE SUSPEND
+  DECODE USING many_rows_unfold_lists
+  TO many_rows_lists_to_small
+    INHERIT ALL
+    UNPARAMETRIZED
+    FLUSH EACH 20s MAX BATCH SIZE 24MiB;
 
 CREATE KAFKA TOPIC EMITTER many_rows_from_small_writer
   FROM many_rows_from_small
@@ -59,6 +90,9 @@ CREATE KAFKA TOPIC EMITTER many_rows_from_small_writer
     MODE ACK PARALLEL MAX 1024 ACK TIMEOUT 2m RETRY POLICY BACKOFF 200ms MAX 5s
     ENCODE USING many_rows_json
   INHERIT ALL
+  SET event_id = concat('u-', CAST::<STRING>(input.sequence)),
+      branch_name = 'u',
+      content = 'r'
   FLUSH IMMEDIATE;
 
 CREATE KAFKA TOPIC EMITTER many_rows_to_small_writer
@@ -68,6 +102,18 @@ CREATE KAFKA TOPIC EMITTER many_rows_to_small_writer
     MODE ACK PARALLEL MAX 1024 ACK TIMEOUT 2m RETRY POLICY BACKOFF 200ms MAX 5s
     ENCODE USING many_rows_json
   INHERIT ALL
+  FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER many_rows_lists_to_small_writer
+  FROM many_rows_lists_to_small
+  ATTACHED
+  TO many_rows_destination TOPIC 'chaos_many_rows_output'
+    MODE ACK PARALLEL MAX 1024 ACK TIMEOUT 2m RETRY POLICY BACKOFF 200ms MAX 5s
+    ENCODE USING many_rows_json
+  SET event_id = concat('l-', CAST::<STRING>(coalesce(first(input.numbers), 0))),
+      branch_name = 'l',
+      sequence = coalesce(last(input.numbers), 0) - 127,
+      content = 'r'
   FLUSH IMMEDIATE;
 
 COMMIT;

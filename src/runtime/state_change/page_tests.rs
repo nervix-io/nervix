@@ -280,6 +280,7 @@ fn transition(unit: Unit) -> UnitPartitionTransition {
         previous: RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Direct(
             nonzero!(2u16),
         )),
+        holding: Default::default(),
         unit,
     }
 }

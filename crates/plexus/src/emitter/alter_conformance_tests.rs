@@ -340,11 +340,11 @@ fn set_and_drop_write_each_declared_envelope_clause_and_refuse_the_others() {
 fn set_and_drop_write_the_declared_properties_and_refuse_them_elsewhere() {
     for kind in EmitterEntityKind::all() {
         let Some(property) = defined_names(kind.connector()).properties_for(kind).first() else {
-            assert_alter_refused(kind, "SET PROPERTIES {'content_type' = 'application/json'}");
+            assert_alter_refused(kind, "SET PROPERTIES {content_type = 'application/json'}");
             assert_alter_refused(kind, "DROP PROPERTIES");
             continue;
         };
-        let set = format!("SET PROPERTIES {{'{}' = 'value'}}", property.name);
+        let set = format!("SET PROPERTIES {{{} = 'value'}}", property.name);
         let created = Generated::of(kind);
 
         let emitter = altered(&created, &set);

@@ -320,8 +320,14 @@ fn an_initial_value_is_a_deterministic_constant_of_the_exact_field_type() {
             "INITIALIZE must be deterministic and side-effect-free",
         ),
         ("[CAST::<F32>(1)]", "INITIALIZE gives state field 'total'"),
-        ("[1.0, 2.0]", "INITIALIZE gives state field 'total'"),
-        ("[CAST::<F32>(1), NULL]", "failed to type-check INITIALIZE"),
+        (
+            "[CAST::<F64>(1.0), CAST::<F64>(2.0)]",
+            "INITIALIZE gives state field 'total'",
+        ),
+        (
+            "[CAST::<F32>(1), NULL]",
+            "INITIALIZE gives state field 'total'",
+        ),
     ] {
         let error = refusal(&statement(
             READS,
@@ -333,13 +339,11 @@ fn an_initial_value_is_a_deterministic_constant_of_the_exact_field_type() {
         ));
         assert!(error.to_string().starts_with(expected), "{total}: {error}");
     }
-    validate(&statement(
-        READS,
-        &paired(
-            "INITIALIZE { total = [CAST::<F32>(-0.0), CAST::<F32>(1)], count = CAST::<F32>(1) }",
-            SAVE,
-        ),
-        "",
-    ))
-    .assured("constants of each field's exact type are admitted");
+    for initialize in [
+        "INITIALIZE { total = [CAST::<F32>(-0.0), CAST::<F32>(1)], count = CAST::<F32>(1) }",
+        "INITIALIZE { total = [-0.0, 1.0], count = 1.0 }",
+    ] {
+        validate(&statement(READS, &paired(initialize, SAVE), ""))
+            .assured("constants of each field's exact type are admitted");
+    }
 }

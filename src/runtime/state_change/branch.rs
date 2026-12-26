@@ -25,6 +25,7 @@ use nervix_recovery::NoReceiver as _;
 use crate::runtime::{
     deduplicator::{DeduplicatorKeyspace, PublishedKeys},
     entity_gate::NodeQuiesceWorkGuard,
+    inferencer::{CarriedState, NativeGeneration},
     published_generation::Generation,
 };
 
@@ -47,6 +48,27 @@ pub(in crate::runtime) enum BranchStateChange {
     ForgetKeys {
         work: Arc<NodeQuiesceWorkGuard>,
         keys: ForgottenKeys,
+        ticket: ChangeTicket<u64>,
+    },
+    /// Read the carried generation an inferencer branch currently holds, or `None` when none is
+    /// populated.
+    CaptureInferencer {
+        work: Arc<NodeQuiesceWorkGuard>,
+        response: oneshot::Sender<Option<Arc<NativeGeneration>>>,
+    },
+    /// Clear an inferencer branch's carried record (optionally only if it still holds `expected`),
+    /// publish `None`, and answer how many rows were removed (0 or 1).
+    ClearInferencer {
+        work: Arc<NodeQuiesceWorkGuard>,
+        expected: Option<Arc<NativeGeneration>>,
+        ticket: ChangeTicket<u64>,
+    },
+    /// Replace an inferencer branch's carried record with `replacement` if it still holds
+    /// `expected`, publish the new generation, and answer how many rows changed (0 or 1).
+    ReplaceInferencer {
+        work: Arc<NodeQuiesceWorkGuard>,
+        expected: Arc<NativeGeneration>,
+        replacement: Arc<NativeGeneration>,
         ticket: ChangeTicket<u64>,
     },
 }
@@ -121,6 +143,51 @@ impl BranchStateChange {
                 begun.finish(forgotten);
                 drop(work);
             }
+            Self::CaptureInferencer { .. }
+            | Self::ClearInferencer { .. }
+            | Self::ReplaceInferencer { .. } => {}
+        }
+    }
+
+    /// Applies the change to an inferencer branch's carried state between two of its batches.
+    /// A change its statement no longer waits for is dropped.
+    pub(in crate::runtime) fn apply_to_inferencer(self, carried: &mut CarriedState) {
+        match self {
+            Self::CaptureInferencer { work, response } => {
+                if response.is_closed() {
+                    return;
+                }
+                response
+                    .send(carried.carried_record())
+                    .means_peer_left("state change that judges an inferencer branch's state");
+                drop(work);
+            }
+            Self::ClearInferencer {
+                work,
+                expected,
+                ticket,
+            } => {
+                let Some(begun) = ticket.begin() else {
+                    return;
+                };
+                let cleared = carried.clear(expected.as_ref());
+                begun.finish(cleared);
+                drop(work);
+            }
+            Self::ReplaceInferencer {
+                work,
+                expected,
+                replacement,
+                ticket,
+            } => {
+                let Some(begun) = ticket.begin() else {
+                    return;
+                };
+                let replaced = carried.replace(&expected, replacement);
+                begun.finish(replaced);
+                drop(work);
+            }
+            Self::CaptureKeys { .. } | Self::ForgetKeys { .. } => {}
         }
     }
 }

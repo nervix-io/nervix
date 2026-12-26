@@ -55,13 +55,16 @@ use super::{
 };
 use crate::registry::ExecutionNode;
 
+#[cfg(test)]
+#[path = "partition_claims_replaced_state_tests.rs"]
+mod replaced_state_tests;
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "partition_claims_shuttle_tests.rs"]
 mod shuttle_tests;
 
 /// The partition transition one unit of a branch-keyed processor executes in, as its plan carries
-/// it: present only while keys placed under the parametrizer's previous count may lie outside their
-/// partition.
+/// it: present only while keys placed under the parametrizer's previous count or an earlier one
+/// may lie outside their partition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct UnitPartitionTransition {
     pub(super) parametrizer: ParametrizerName,
@@ -70,6 +73,9 @@ pub(super) struct UnitPartitionTransition {
     pub(super) current: RelayPartitioning,
     /// How the previous count placed them.
     pub(super) previous: RelayPartitioning,
+    /// The units beyond the current count's that this node stays scheduled as for keys placed
+    /// under the previous count or an earlier one.
+    pub(super) holding: BTreeSet<Unit>,
     /// The unit this execution is.
     pub(super) unit: Unit,
 }
@@ -83,15 +89,18 @@ impl UnitPartitionTransition {
             epoch: transition.epoch,
             current: RelayPartitioning::of(node.resolved_parametrization.as_ref()),
             previous: RelayPartitioning::of_partitions(transition.previous),
+            holding: transition.holding.iter().copied().collect(),
             unit,
         })
     }
 
-    /// Every unit that the current or the previous count places keys in.
+    /// Every unit that may still hold a branch during this transition: the current count's units,
+    /// the previous count's units, and any holding unit kept from an earlier layout.
     pub(super) fn units(&self) -> BTreeSet<Unit> {
         let mut units = BTreeSet::new();
         units.extend(self.current.units());
         units.extend(self.previous.units());
+        units.extend(self.holding.iter().copied());
         units
     }
 
@@ -119,28 +128,27 @@ impl UnitPartitionTransition {
         self.current.is_inherited() || self.previous.is_inherited()
     }
 
-    /// The units of the previous count other than this one: every unit that may hold a key this
-    /// unit owns now, and so every unit this unit reads its catalog from.
+    /// The units of the previous count and any earlier holding units other than this one: every
+    /// unit that may hold a key this unit owns now, and so every unit this unit reads its catalog
+    /// from.
     pub(super) fn catalog_peers(&self) -> Vec<Unit> {
-        let mut peers = Vec::new();
-        for unit in self.previous.units() {
-            if unit != self.unit {
-                peers.push(unit);
-            }
-        }
-        peers
+        let mut peers = BTreeSet::new();
+        peers.extend(self.previous.units());
+        peers.extend(self.holding.iter().copied());
+        peers.remove(&self.unit);
+        peers.into_iter().collect()
     }
 
     /// Whether the current count schedules this unit, rather than keeping it only because the
-    /// previous count placed keys in it.
+    /// previous count or an earlier one placed keys in it.
     pub(super) fn is_current_unit(&self) -> bool {
         self.current.units().contains(&self.unit)
     }
 
-    /// Whether the previous count placed keys in this unit, so other units may claim some of them
-    /// and ask it to forget them.
+    /// Whether the previous count or an earlier retained layout placed keys in this unit, so other
+    /// units may claim some of them and ask it to forget them.
     pub(super) fn is_previous_unit(&self) -> bool {
-        self.previous.units().contains(&self.unit)
+        self.previous.units().contains(&self.unit) || self.holding.contains(&self.unit)
     }
 
     /// Whether the previous count placed `key` in another unit, so it may still lie there.
@@ -362,6 +370,45 @@ impl<I> PartitionClaimant<I> {
     /// holder. The key's first input claims it again.
     pub(super) fn abandon_offered(&mut self, key: &BranchKey) {
         self.claiming.shift_remove(key);
+    }
+
+    /// Takes the input parked for every key `selects` names, for a unit that answers it before the
+    /// keys settle. Each key keeps its place here without input and settles like one that a
+    /// statement asked for. `installed` says whether the claim of a key installed its state here.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the owner's predicates read only its own branch registry and the keys it is \
+                      given, which it holds exclusively"
+        )
+    )]
+    pub(super) fn take_parked(
+        &mut self,
+        selects: impl Fn(&BranchKey) -> bool,
+        installed: impl Fn(&BranchKey) -> bool,
+    ) -> Vec<I> {
+        let mut taken = Vec::new();
+        for (key, waiting) in &mut self.parked {
+            if !selects(key) {
+                continue;
+            }
+            let inputs = std::mem::take(waiting);
+            if installed(key) {
+                let counted = self.installed_inputs.min(inputs.len());
+                self.installed_inputs = self
+                    .installed_inputs
+                    .checked_sub(counted)
+                    .verified("the line above takes no more than the whole count");
+            }
+            taken.extend(inputs);
+        }
+        self.parked_inputs = self
+            .parked_inputs
+            .checked_sub(taken.len())
+            .verified("the parked count includes every input a key parked");
+        // Input of a key that the unit installed and lost again can still count as installed.
+        self.installed_inputs = self.installed_inputs.min(self.parked_inputs);
+        taken
     }
 
     /// Settles every claim whose key `installed` says has its state here while no input of the key
@@ -775,8 +822,10 @@ enum ClaimStepWait {
     /// The return of this owner of a holder, which left the membership, or the domain's next
     /// installed revision, which names the holder's next owner.
     Owner(ClusterNodeName),
-    /// The next state assignment this node publishes, which publishes the identities of states.
-    Assignment,
+    /// The next state assignment this node publishes, which publishes the identities of states, or
+    /// the domain's next installed revision. As a node applies a schedule it does both, in this
+    /// order, and publishes the previous assignments again when it can't apply it.
+    Application,
     /// A change of what one of these holding units publishes about the transition, or the
     /// domain's next installed revision, which can move them.
     Holders(BTreeSet<Unit>),
@@ -859,6 +908,16 @@ pub(super) enum PartitionClaimError {
     Fetch { unit: Unit, branch: BranchScope },
     #[error("the released state of {branch} could not be installed under this unit")]
     Install { branch: BranchScope },
+    #[error(
+        "unit {unit:?} released {branch} with WASM guest state of a lifetime that this node has \
+         yet to apply"
+    )]
+    UnappliedLifetime { unit: Unit, branch: BranchScope },
+    #[error(
+        "unit {unit:?} released {branch} with WASM guest state of a lifetime that this node knows \
+         to be replaced"
+    )]
+    ReplacedLifetime { unit: Unit, branch: BranchScope },
     #[error("the branch of a released key could not be restored here ({branch})")]
     Restore { branch: BranchScope },
     #[error("the released row of {branch} is not a row of the relay's schema")]
@@ -1388,13 +1447,15 @@ impl Runtime {
     /// Before each attempt the step subscribes to every announcement that ends a cause it may fail
     /// on, so one that comes while the attempt runs takes the step again. A topology that changed
     /// or a unit with no owner waits for the domain's next installed revision; a state identity
-    /// not published yet for the next published state assignment; a holder that cannot answer yet,
-    /// or holders that hold indistinguishable copies, for what those holders publish to change. A
-    /// request or fetch that fails on the way was sent again by the transport already, so one that
-    /// reaches here ended with its owner's run, taken again at once, or with its membership.
-    /// Membership can drop an owner for a moment and list it again while it stays the owner, so
-    /// such a step waits for the owner's return or for a revision that names the unit's next owner.
-    /// Every other failure fails the same way however often it is tried, so the step returns it.
+    /// not published yet, or WASM guest state of a lifetime that only the holder's node applied, for
+    /// this node to go on applying the schedule; a holder that cannot answer yet, one that released
+    /// WASM guest state which was replaced since, or holders that hold indistinguishable copies,
+    /// for what those holders publish to change. A request or fetch that fails on the way was sent
+    /// again by the transport already, so one that reaches here ended with its owner's run, taken
+    /// again at once, or with its membership. Membership can drop an owner for a moment and list it
+    /// again while it stays the owner, so such a step waits for the owner's return or for a revision
+    /// that names the unit's next owner. Every other failure fails the same way however often it is
+    /// tried, so the step returns it.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1466,10 +1527,11 @@ impl Runtime {
                         () = returned => true,
                     }
                 }
-                ClaimStepWait::Assignment => {
+                ClaimStepWait::Application => {
                     nervix_primitives::select! {
                         biased;
                         () = ended.cancelled() => false,
+                        () = revision_changed(&mut revisions) => true,
                         changed = assignments.changed() => {
                             changed.verified("the runtime that announces lives while it runs a unit");
                             true
@@ -1518,7 +1580,16 @@ impl Runtime {
             PartitionClaimError::TopologyChanged { .. }
             | PartitionClaimError::UnitUnowned { .. } => ClaimStepWait::Revision,
             PartitionClaimError::Install { .. } if error.contains::<StateIdentityError>() => {
-                ClaimStepWait::Assignment
+                ClaimStepWait::Application
+            }
+            PartitionClaimError::UnappliedLifetime { .. } => ClaimStepWait::Application,
+            // The released state was replaced, by a WASM state reset for example. Its holder answers
+            // the release again, with what it holds now.
+            PartitionClaimError::ReplacedLifetime { unit, .. } => {
+                ClaimStepWait::Holders(BTreeSet::from([*unit]))
+            }
+            PartitionClaimError::Fetch { unit, .. } if released_state_is_gone(error) => {
+                ClaimStepWait::Holders(BTreeSet::from([*unit]))
             }
             PartitionClaimError::Request { unit, .. } | PartitionClaimError::Fetch { unit, .. } => {
                 match RetryEnd::of(error) {
@@ -1611,6 +1682,18 @@ impl Runtime {
         }
         joined
     }
+}
+
+/// Whether a released checkpoint could not be fetched because its holder's node no longer serves the
+/// placement it was released under.
+fn released_state_is_gone(error: &Report<PartitionClaimError>) -> bool {
+    if let Some(request) = error.downcast_ref::<RequestError>() {
+        return request.is_stream_precondition_change();
+    }
+    matches!(
+        error.downcast_ref::<RemoteOperationFailure>(),
+        Some(RemoteOperationFailure::Unavailable { .. })
+    )
 }
 
 /// Resolves once the domain installs a revision after the subscription was taken or last seen;
@@ -2160,6 +2243,42 @@ mod tests {
         );
     }
 
+    /// A unit can take back the input of keys before their claims settle, to refuse it. The claims go
+    /// on: later input of the same keys waits for them as before, and no other key's input moves.
+    #[test]
+    fn input_taken_from_waiting_keys_frees_its_places_and_leaves_their_claims_in_flight() {
+        let mut claimant = PartitionClaimant::new(2);
+        let [beta, xi, zeta] = ["beta", "xi", "zeta"].map(tenant);
+        claimant.catalog_read(BTreeMap::from(
+            [&beta, &xi, &zeta].map(|key| (key.fingerprint(), Unit::partition(1))),
+        ));
+        claimant.admit(beta.clone(), 1);
+        claimant.claim_installed(&beta);
+        claimant.park_installed(beta.clone(), 2);
+        claimant.park_installed(beta.clone(), 3);
+        claimant.admit(zeta.clone(), 4);
+        claimant.admit(xi.clone(), 5);
+        assert!(claimant.is_full());
+
+        assert_eq!(
+            claimant.take_parked(|key| *key != zeta, |key| *key == beta),
+            vec![1, 2, 3, 5]
+        );
+        assert!(
+            !claimant.is_full(),
+            "the input that was taken holds no place"
+        );
+        assert_eq!(claimant.claiming(), 3, "a claim goes on without its input");
+        assert_eq!(claimant.waiting(), 3);
+
+        claimant.park_installed(beta.clone(), 6);
+        assert_eq!(claimant.installed_claim_settled(&beta), VecDeque::from([6]));
+        assert_eq!(claimant.claim_settled(&xi), VecDeque::new());
+        assert_eq!(claimant.claim_settled(&zeta), VecDeque::from([4]));
+        assert!(!claimant.is_full());
+        assert_eq!(claimant.waiting(), 0);
+    }
+
     #[test]
     fn a_read_catalog_names_a_keys_holder_until_the_key_is_claimed_or_its_holder_is_dropped() {
         let mut claimant = PartitionClaimant::new(4);
@@ -2518,6 +2637,7 @@ mod tests {
                 epoch: PartitionEpochNumber::FIRST.next(),
                 current: RelayPartitioning::Whole,
                 previous: RelayPartitioning::Whole,
+                holding: BTreeSet::new(),
                 unit: HOLDER,
             },
             [],
@@ -2550,6 +2670,7 @@ mod tests {
             epoch: PartitionEpochNumber::FIRST.next(),
             current: RelayPartitioning::of_partitions(partitions(current)),
             previous: RelayPartitioning::of_partitions(partitions(previous)),
+            holding: BTreeSet::new(),
             unit: Unit::partition(unit),
         };
         assert!(changing(8, 4, 3).is_current_unit());
@@ -2573,6 +2694,7 @@ mod tests {
             epoch: PartitionEpochNumber::FIRST.next(),
             current: RelayPartitioning::of_partitions(partitions(8)),
             previous: RelayPartitioning::of_partitions(partitions(4)),
+            holding: BTreeSet::new(),
             unit: Unit::partition(1),
         };
         let beta = Some(tenant("beta"));
@@ -2589,5 +2711,44 @@ mod tests {
             transition.catalog_peers(),
             vec![Unit::partition(0), Unit::partition(2), Unit::partition(3)]
         );
+    }
+
+    #[test]
+    fn a_lingering_holding_unit_joins_the_transitions_units_and_peers() {
+        let inherited = |count: u16| {
+            nervix_models::ResolvedParametrizerPartitions::Inherited(
+                std::num::NonZeroU16::new(count).assured("the test counts are positive"),
+            )
+        };
+        let transition = |unit| UnitPartitionTransition {
+            parametrizer: ParametrizerName::parse("by_tenant")
+                .assured("the test parametrizer name is valid"),
+            epoch: PartitionEpochNumber::FIRST.next().next(),
+            current: RelayPartitioning::of_partitions(inherited(8)),
+            previous: RelayPartitioning::of_partitions(inherited(4)),
+            holding: BTreeSet::from([Unit::SINGLE]),
+            unit,
+        };
+        let single = transition(Unit::SINGLE);
+        assert!(!single.is_current_unit());
+        assert!(single.is_previous_unit());
+        assert!(single.misplaces(&Some(tenant("quiet"))));
+        assert!(single.units().contains(&Unit::SINGLE));
+        assert_eq!(single.units().len(), 9);
+        assert_eq!(
+            single.catalog_peers(),
+            vec![
+                Unit::partition(0),
+                Unit::partition(1),
+                Unit::partition(2),
+                Unit::partition(3),
+            ]
+        );
+
+        let claimant = transition(Unit::partition(6));
+        assert!(claimant.is_current_unit());
+        assert!(!claimant.is_previous_unit());
+        assert!(claimant.units().contains(&Unit::SINGLE));
+        assert!(claimant.catalog_peers().contains(&Unit::SINGLE));
     }
 }

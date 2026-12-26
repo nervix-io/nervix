@@ -111,6 +111,67 @@ async fn forced_recovery_keeps_the_history_of_a_live_former_owner() {
     runtime.shutdown().await;
 }
 
+/// A local copy can change between being described and being held, especially while a restarted
+/// node installs its schedule. The old description is stale, not proof that the current copy is
+/// invalid; recovery must select again before it could publish a reset.
+#[nervix_primitives::test]
+async fn a_changed_local_checkpoint_retries_recovery_instead_of_resetting_guest_state() {
+    let dir = tempdir().expect("temporary runtime state directory should open");
+    let db = Database::builder(dir.path())
+        .open()
+        .expect("database should open");
+    let runtime = Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
+        .expect("runtime with persistence should open");
+    let domain = domain("default");
+    let branch = string_branch_key("tenant", "acme");
+    runtime.install_schedule_state_identities(&ScheduledDomain::new(
+        domain.clone(),
+        vec![wasm_processor_node()],
+        Vec::new(),
+    ));
+    let placement = guest_state_placement(&runtime, &domain, branch);
+    let store = runtime
+        .inner
+        .state_store
+        .as_ref()
+        .expect("the runtime has a state store");
+    store
+        .persist_latest_snapshot(&placement, 1, &[1])
+        .expect("the first guest save persists");
+    let descriptor = runtime
+        .capture_local_recovery_checkpoint(&placement)
+        .await
+        .expect("the first guest save can be described")
+        .expect("the first guest save exists")
+        .describe()
+        .await;
+    store
+        .persist_latest_snapshot(&placement, 2, &[2])
+        .expect("a newer guest save replaces the selected copy");
+
+    let candidate = RecoveryCandidate {
+        source: None,
+        descriptor,
+    };
+    let error = runtime
+        .forced_recovery_copy(&placement, &candidate)
+        .await
+        .expect_err("the stale description cannot authorize a reset from the older copy");
+    assert!(
+        error.current_context().is_budget_expiry(),
+        "a changed local selection retries recovery: {error:#}"
+    );
+    assert_eq!(
+        runtime
+            .stored_runtime_state_snapshot(&placement)
+            .expect("the current guest save can be read")
+            .expect("the current guest save still exists")
+            .lsm,
+        2
+    );
+    runtime.shutdown().await;
+}
+
 /// Forced recovery selects checkpoints only from the generation it recovers. A snapshot of a replaced
 /// generation stays on disk with a higher revision than anything current, and is still never
 /// selected.

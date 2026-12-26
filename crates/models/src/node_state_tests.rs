@@ -317,10 +317,14 @@ fn tables_accepting(operation: StateChangeOperation) -> Vec<(ModelKind, StateTab
 }
 
 #[test]
-fn exactly_a_deduplicators_keys_and_a_relays_record_accept_a_delete() {
+fn exactly_a_relays_record_a_deduplicators_keys_and_an_inferencers_state_accept_a_delete() {
     assert_eq!(
         tables_accepting(StateChangeOperation::Delete),
         [
+            (
+                ModelKind::Inferencer,
+                StateTable::Section(ProcessorStateSection::State)
+            ),
             (ModelKind::Relay, StateTable::Record),
             (
                 ModelKind::Deduplicator,
@@ -331,10 +335,16 @@ fn exactly_a_deduplicators_keys_and_a_relays_record_accept_a_delete() {
 }
 
 #[test]
-fn only_a_relays_record_accepts_an_update() {
+fn exactly_a_relays_record_and_an_inferencers_state_accept_an_update() {
     assert_eq!(
         tables_accepting(StateChangeOperation::Update),
-        [(ModelKind::Relay, StateTable::Record)]
+        [
+            (
+                ModelKind::Inferencer,
+                StateTable::Section(ProcessorStateSection::State)
+            ),
+            (ModelKind::Relay, StateTable::Record),
+        ]
     );
 }
 

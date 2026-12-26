@@ -32,8 +32,9 @@ struct ScheduledPartition<'revision> {
     partitioning: RelayPartitioning,
     /// The order in which the partition's tables keep its keys.
     order: BranchKeyOrder,
-    /// The partition's share of the branches the declaration allows.
-    limit: NonZeroUsize,
+    /// The partition's share of the branches the declaration allows, or none for a holding unit
+    /// kept from an earlier layout that takes no new keys.
+    limit: Option<NonZeroUsize>,
     ttl: Duration,
 }
 
@@ -64,10 +65,18 @@ impl<'revision> ScheduledPartition<'revision> {
                 .map(|transition| RelayPartitioning::of_partitions(transition.previous));
             for unit in node.units.keys().copied() {
                 // The declaration is one total. Each scheduled owner enforces only its share,
-                // including a retiring unit that still holds keys from the previous layout.
-                let limit = partitioning
-                    .unit_branch_share(previous_partitioning, declaration.max_branches, unit)
-                    .ok_or_else(|| Report::new(BranchOwnershipError::InvalidLimit))?;
+                // including a retiring unit that still holds keys from the previous layout. A
+                // holding unit kept from an earlier layout holds only keys waiting to move or
+                // expire and takes no new key, so no share applies to it.
+                let limit = match partitioning.unit_branch_share(
+                    previous_partitioning,
+                    declaration.max_branches,
+                    unit,
+                ) {
+                    Some(share) => Some(share),
+                    None if node.is_holding_unit(unit) => None,
+                    None => return Err(Report::new(BranchOwnershipError::InvalidLimit)),
+                };
                 let owner = node
                     .unit_execution_node(unit)
                     .cloned()
@@ -393,7 +402,7 @@ impl Runtime {
                 if runs_here && let Some(current) = current.as_mut() {
                     current.limit = partition.limit;
                     current.ttl = partition.ttl;
-                    current.limit_needs_trim = true;
+                    current.limit_needs_trim = current.limit.is_some();
                     // An ingress node can keep using an existing branch without another place
                     // request. Keep its publication subscription across a revision that leaves this
                     // owner in place.

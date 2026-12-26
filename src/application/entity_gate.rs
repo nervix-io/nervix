@@ -1200,7 +1200,7 @@ impl SessionServiceImpl {
     ///
     /// The leader of `tenure` records a barrier after what it proposed. Once another leadership
     /// follows, its first entry is that barrier, on this node as on every other.
-    async fn settle_proposed_move(&self, tenure: &LeaderTenure) -> Option<u64> {
+    pub(super) async fn settle_proposed_move(&self, tenure: &LeaderTenure) -> Option<u64> {
         // Subscribed before the settlement reads consensus, so an entry applied or a change of
         // leadership after a read wakes the wait that follows it.
         let mut applied = self.inner.consensus.subscribe_applied();

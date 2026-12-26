@@ -335,6 +335,13 @@
           "run": ["stopped-confirmations", "--nodes", "3"]
         },
         {
+          "id": "stopped-retry",
+          "shard": 7,
+          "budget_minutes": 12,
+          "note": "domain STOPs while a retrying emitter's destination recovers during teardown after the source closed",
+          "run": ["stopped-retry", "--nodes", "3"]
+        },
+        {
           "id": "iceberg-commit-drop-1",
           "shard": 15,
           "budget_minutes": 8,
@@ -678,6 +685,13 @@
           "run": ["traded-keys", "--nodes", "3"]
         },
         {
+          "id": "reset-moving-keys",
+          "shard": 2,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Branch Ownership 21; budget estimated before the first CI measurement",
+          "run": ["reset-moving-keys", "--nodes", "3"]
+        },
+        {
           "id": "interrupted-copy",
           "shard": 15,
           "budget_minutes": 15,
@@ -1005,7 +1019,7 @@
           "id": "many-rows",
           "shard": 9,
           "budget_minutes": 12,
-          "note": "the chaos reproduction of Node Memory 38",
+          "note": "the chaos reproduction of Node Memory 38 and 39",
           "run": ["many-rows"]
         },
         {

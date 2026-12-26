@@ -1251,6 +1251,7 @@ impl RelayNode {
             epoch: PartitionEpochNumber::FIRST.next(),
             current: partitions(nonzero!(4_u16)),
             previous: partitions(nonzero!(8_u16)),
+            holding: Default::default(),
             unit,
         };
         Self::keep(runtime, domain, state, unit, Some(transition), [beta()])

@@ -571,7 +571,7 @@ fn an_envelope_clause_or_property_the_entity_does_not_declare_is_refused() {
             .is_empty()
         {
             let generated = Generated {
-                envelope: Some("PROPERTIES {'content_type' = 'application/json'}"),
+                envelope: Some("PROPERTIES {content_type = 'application/json'}"),
                 ..Generated::of(kind)
             };
             generated.assert_refused("PROPERTIES");
