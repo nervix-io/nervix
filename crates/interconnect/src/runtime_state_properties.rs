@@ -1276,6 +1276,7 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
             let stop_drain = DrainWatch::StopDrain(StopDrainRequest {
                 coordination: coordination.clone(),
                 domain: domain.clone(),
+                began_at_revision: messages.number(),
                 step: stop_step,
             });
             let stop_report = DrainWatch::StopReport(StopReportRequest {

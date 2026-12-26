@@ -28,12 +28,13 @@ pub(super) async fn take_drain_step(
     runtime: &Runtime,
     applied: impl Future<Output = ()>,
     domain: &DomainName,
+    began_at_revision: u64,
     step: StopDrainStep,
     progress: impl FnMut(StopDrainStatus),
 ) -> StopDrainStatus {
     match step {
         StopDrainStep::Release => match runtime.release_stopping_domain(domain, progress).await {},
-        StopDrainStep::Confirm => runtime.confirm_stopping_domain(domain),
+        StopDrainStep::Confirm => runtime.confirm_stopping_domain(domain, began_at_revision),
         StopDrainStep::Settle => {
             applied.await;
             runtime.settle_stopping_domain(domain, progress).await
@@ -42,9 +43,10 @@ pub(super) async fn take_drain_step(
 }
 
 impl SessionServiceImpl {
-    /// Holds the `step` of `domain`'s stop drain that `coordinator` asks, once this node sees it
-    /// leading, announcing each new view to `progress`, and answers once the step settles. The
-    /// release step stands, so it answers only when its node stops observing the leadership.
+    /// Holds the `step` of `domain`'s stop drain that `coordinator` asks for the stop that began
+    /// at `began_at_revision`, once this node sees it leading, announcing each new view to
+    /// `progress`, and answers once the step settles. The release step stands, so it answers only
+    /// when its node stops observing the leadership.
     ///
     /// A node that has not applied the stopping record yet still runs its intake, so its view
     /// reports its ingestors as admitting and the drain cannot rest on its work.
@@ -52,13 +54,22 @@ impl SessionServiceImpl {
         &self,
         coordinator: &ClusterNodeName,
         domain: &DomainName,
+        began_at_revision: u64,
         step: StopDrainStep,
         progress: impl FnMut(StopDrainStatus),
     ) -> Result<StopDrainStatus, RemoteOperationFailure> {
         self.wait_for_leading_coordinator(coordinator, domain)
             .await?;
         let applied = self.inner.interconnect.wait_until_incoming_applied();
-        Ok(take_drain_step(&self.inner.runtime, applied, domain, step, progress).await)
+        Ok(take_drain_step(
+            &self.inner.runtime,
+            applied,
+            domain,
+            began_at_revision,
+            step,
+            progress,
+        )
+        .await)
     }
 
     /// Answers what this node's teardown cut for the stop that ended `domain` at `start_version`,
