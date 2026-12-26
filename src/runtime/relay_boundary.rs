@@ -47,9 +47,7 @@ mod remote_consumers;
 use remote_consumers::RemoteDeliveryChannels;
 #[path = "relay_boundary_routed.rs"]
 mod routed;
-pub(super) use routed::{
-    RemoteRuntimeConsumer, RoutedDelivery, RoutedDeliveryTurns, routed_payload,
-};
+pub(super) use routed::{RemoteRuntimeConsumer, RoutedDelivery, routed_payload};
 
 #[path = "relay_boundary_owner_delivery.rs"]
 mod owner_delivery;
@@ -1821,41 +1819,6 @@ impl RelayBoundaryServices {
 
     pub(super) async fn fanout_local_subscriptions(&self, batch: &RelayRecordBatch) {
         self.fanout.fanout_subscriptions(batch).await;
-    }
-
-    pub(super) fn begin_subscription_turn(&self) -> RelayTurn<RelayRecordBatch> {
-        self.fanout.consumers().subscriptions.take_turn()
-    }
-
-    pub(super) async fn fanout_local_subscriptions_with_turn(
-        &self,
-        batch: &RelayRecordBatch,
-        turn: RelayTurn<RelayRecordBatch>,
-    ) {
-        self.fanout
-            .consumers()
-            .fanout_subscriptions_with_turn(batch, turn)
-            .await;
-    }
-
-    pub(super) fn begin_routed_turns(&self, unit: Unit) -> RoutedDeliveryTurns {
-        let consumers = self.fanout.consumers();
-        let subscriptions = consumers.subscriptions.take_turn();
-        let (attached, detached) = match self.unit_runtime_consumers.get(&unit) {
-            Some(of_unit) => (
-                of_unit.audiences.attached.take_turn(),
-                of_unit.audiences.detached.take_turn(),
-            ),
-            None => (
-                consumers.attached_runtime_consumers.take_turn(),
-                consumers.detached_runtime_consumers.take_turn(),
-            ),
-        };
-        RoutedDeliveryTurns {
-            subscriptions,
-            attached,
-            detached,
-        }
     }
 
     pub(super) async fn fanout_remote_subscriptions(

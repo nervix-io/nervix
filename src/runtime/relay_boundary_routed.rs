@@ -124,6 +124,41 @@ pub(in crate::runtime) struct RoutedDeliveryTurns {
     )
 )]
 impl RelayBoundaryServices {
+    pub(in crate::runtime) fn begin_subscription_turn(&self) -> RelayTurn<RelayRecordBatch> {
+        self.fanout.consumers().subscriptions.take_turn()
+    }
+
+    pub(in crate::runtime) async fn fanout_local_subscriptions_with_turn(
+        &self,
+        batch: &RelayRecordBatch,
+        turn: RelayTurn<RelayRecordBatch>,
+    ) {
+        self.fanout
+            .consumers()
+            .fanout_subscriptions_with_turn(batch, turn)
+            .await;
+    }
+
+    pub(in crate::runtime) fn begin_routed_turns(&self, unit: Unit) -> RoutedDeliveryTurns {
+        let consumers = self.fanout.consumers();
+        let subscriptions = consumers.subscriptions.take_turn();
+        let (attached, detached) = match self.unit_runtime_consumers.get(&unit) {
+            Some(of_unit) => (
+                of_unit.audiences.attached.take_turn(),
+                of_unit.audiences.detached.take_turn(),
+            ),
+            None => (
+                consumers.attached_runtime_consumers.take_turn(),
+                consumers.detached_runtime_consumers.take_turn(),
+            ),
+        };
+        RoutedDeliveryTurns {
+            subscriptions,
+            attached,
+            detached,
+        }
+    }
+
     /// Hands a batch another node's owner of `unit` routed here to the runtime consumers this node
     /// runs for it, honouring any turns taken before transport admission was acknowledged.
     ///

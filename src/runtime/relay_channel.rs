@@ -1159,6 +1159,14 @@ impl<T> fmt::Debug for RelayTurn<T> {
 }
 
 impl<T> Drop for RelayTurn<T> {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "every confirmed routed batch releases its turn once delivery finishes or \
+                      cancels"
+        )
+    )]
     fn drop(&mut self) {
         self.fanout.release_turn(self.ticket);
     }
@@ -1170,6 +1178,14 @@ struct BorrowedRelayTurn<'fanout, T> {
 }
 
 impl<T> Drop for BorrowedRelayTurn<'_, T> {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "every local relay publication releases its turn once delivery finishes or \
+                      cancels"
+        )
+    )]
     fn drop(&mut self) {
         self.fanout.release_turn(self.ticket);
     }
@@ -1822,7 +1838,12 @@ impl<T> RelayFanout<T> {
     }
 
     fn allocate_turn(&self, scope: RelayTurnScope) -> u64 {
-        let mut turns = self.turns.lock();
+        let mut turns = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "bounded leaf mutex assigns one monotonic turn ticket and inserts it; never nested \
+             and never held across an await",
+            self.turns.lock(),
+        );
         let ticket = turns.next_ticket;
         turns.next_ticket = ticket
             .checked_add(1)
@@ -1849,7 +1870,12 @@ impl<T> RelayFanout<T> {
 
     fn release_turn(&self, ticket: u64) {
         let wake = {
-            let mut turns = self.turns.lock();
+            let mut turns = nervix_primitives::expect_lint!(
+                nervix::sync_acquisition,
+                "bounded leaf mutex removes one finished turn before notifying waiters; never \
+                 nested and never held across an await",
+                self.turns.lock(),
+            );
             let removed = turns.active.remove(&ticket).is_some();
             removed && !turns.active.is_empty()
         };
@@ -1859,7 +1885,12 @@ impl<T> RelayFanout<T> {
     }
 
     fn is_turn_at_front(&self, ticket: u64, consumer_audience: Option<RelayAudienceId>) -> bool {
-        let turns = self.turns.lock();
+        let turns = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "bounded leaf mutex checks whether any earlier active turn shares this consumer's \
+             audience; never nested and never held across an await",
+            self.turns.lock(),
+        );
         !turns
             .active
             .range(..ticket)
@@ -1867,7 +1898,12 @@ impl<T> RelayFanout<T> {
     }
 
     fn has_pending_turn(&self, consumer_audience: Option<RelayAudienceId>) -> bool {
-        let turns = self.turns.lock();
+        let turns = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "bounded leaf mutex checks whether any active turn targets this consumer's audience \
+             before fast-path admission; never nested and never held across an await",
+            self.turns.lock(),
+        );
         turns
             .active
             .values()
