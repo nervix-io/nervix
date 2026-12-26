@@ -32,53 +32,6 @@ use std::num::NonZeroU32;
 use nervix_models::{ClusterNodeName, CoordinationIdentity, DomainName, NodeRef, NodeUnitRef};
 use rkyv::{Archive, Deserialize, Serialize};
 
-use crate::{
-    CaptureOwnershipHandoffStateRequest, FetchStateCheckpoint, InterconnectRequest,
-    InterconnectStreamRequest, PoolClass, RequestSubquota,
-    connection::stream_slots::{BULK_SNAPSHOT_STREAMS, REPLICATION_SHARED_STREAMS},
-};
-
-/// How many captures of a planned handoff one node can have under way on another at the same time.
-/// Each is a request that keeps a shared stream of the replication pool until it is answered.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the shared stream slots that the interconnect chapter's pool layout gives the \
-                  replication connections to one peer, counted for the captures that take them"
-    )
-)]
-pub const HANDOFF_CAPTURES_PER_PEER: usize =
-    REPLICATION_SHARED_STREAMS * PoolClass::Replication.connections_per_peer();
-const _: () = assert!(
-    matches!(
-        CaptureOwnershipHandoffStateRequest::CLASS,
-        PoolClass::Replication
-    ) && matches!(
-        CaptureOwnershipHandoffStateRequest::SUBQUOTA,
-        RequestSubquota::Shared
-    ),
-    "a handoff's captures take the streams they are counted by",
-);
-
-/// How many saved checkpoints one node can fetch from another at the same time. Each fetch keeps a
-/// snapshot stream of the bulk pool until the checkpoint has arrived.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the snapshot stream slots that the interconnect chapter's pool layout gives the \
-                  bulk connections to one peer, counted for the fetches that take them"
-    )
-)]
-pub const CHECKPOINT_FETCHES_PER_PEER: usize =
-    BULK_SNAPSHOT_STREAMS * PoolClass::Bulk.connections_per_peer();
-const _: () = assert!(
-    matches!(FetchStateCheckpoint::CLASS, PoolClass::Bulk)
-        && matches!(FetchStateCheckpoint::SUBQUOTA, RequestSubquota::Snapshot),
-    "fetches of checkpoints take the streams they are counted by",
-);
-
 /// Whether the records that only wait on `REQUIRED WAIT` belong to the rehearsed publication's
 /// drain.
 #[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -119,8 +72,8 @@ pub enum PublicationRehearsalStep {
     },
     /// The node read one of `shares` equal shares of the state it saved for each of `units`, as
     /// `recipient` gets them to merge them: one checkpoint after another for each unit, and the units
-    /// beside each other. A recipient other than the node itself fetches at most
-    /// [`CHECKPOINT_FETCHES_PER_PEER`] of the checkpoints at the same time.
+    /// beside each other. A recipient other than the node itself fetches at most as many
+    /// checkpoints at the same time as the bulk transfer capacity backs.
     ReadState {
         units: Vec<NodeUnitRef>,
         shares: NonZeroU32,

@@ -61,8 +61,9 @@ async fn progress_work_cannot_consume_liveness_streams() {
         })
         .assured("the fresh test transport has no liveness handler with this name");
 
+    const HELD_PROGRESS_REQUESTS: usize = 32;
     let mut blocked = Vec::new();
-    for _ in 0..connection::stream_slots::MANAGEMENT_PROGRESS_STREAMS {
+    for _ in 0..HELD_PROGRESS_REQUESTS {
         let requester = transport_a.clone();
         let target = node_b.clone();
         blocked.push(nervix_primitives::task::spawn(async move {
@@ -71,11 +72,10 @@ async fn progress_work_cannot_consume_liveness_streams() {
     }
     timeout_at(
         observation_deadline,
-        progress_started_rx
-            .wait_for(|started| *started == connection::stream_slots::MANAGEMENT_PROGRESS_STREAMS),
+        progress_started_rx.wait_for(|started| *started == HELD_PROGRESS_REQUESTS),
     )
     .await
-    .assured("every reserved progress stream enters its handler within the test failsafe")
+    .assured("every held progress request enters its handler within the test failsafe")
     .assured("the registered progress handler retains its watch sender");
 
     let requester = transport_a.clone();

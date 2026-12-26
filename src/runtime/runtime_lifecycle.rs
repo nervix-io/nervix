@@ -200,6 +200,13 @@ impl Runtime {
             })
             .transpose()?
             .map(Arc::new);
+        let replica_acknowledgement_gates = ReplicaAcknowledgementGates::default();
+        if let Some(store) = state_store.as_ref() {
+            for (request, source_lineage) in store.forced_recovery_acknowledgement_holds()? {
+                replica_acknowledgement_gates
+                    .restore_acknowledgement_hold(&request, source_lineage);
+            }
+        }
         let prepared_runtime_state_handoffs = DashMap::default();
         if let Some(store) = state_store.as_ref() {
             let persisted_handoffs = store.handoff_preparations()?;
@@ -326,6 +333,7 @@ impl Runtime {
                 prepared_runtime_state_handoffs,
                 activated_runtime_state_handoffs: DashMap::default(),
                 prepared_forced_runtime_state_recoveries: DashMap::default(),
+                replica_acknowledgement_gates,
                 rejected_forced_recovery_round: watch::channel((0, 0)).0,
                 prepared_runtime_state_snapshots: DashMap::default(),
                 projected_ingestor_unit_copies: DashMap::default(),

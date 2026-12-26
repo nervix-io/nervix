@@ -141,7 +141,7 @@ mod tests {
     #[case("REPLY TO input.reply_queue")]
     #[case("MESSAGE ID input.id")]
     #[case("DEDUPLICATION ID input.id")]
-    #[case("PROPERTIES {'priority' = 1}")]
+    #[case("PROPERTIES {priority = 1}")]
     fn clauses_a_pulsar_message_does_not_carry_are_refused(#[case] clause: &str) {
         assert!(
             refused(&enveloped_statement(clause)),

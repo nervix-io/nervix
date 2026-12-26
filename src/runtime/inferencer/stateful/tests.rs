@@ -42,6 +42,14 @@ fn state_metrics() -> crate::metrics::InferencerStateMetrics {
     metrics.inferencer_state_metrics(&domain, &name, nervix_models::Unit::SINGLE, None)
 }
 
+#[cfg(feature = "shuttle")]
+fn empty_initial() -> Arc<PreparedInitial> {
+    let held = nervix_execution::Executor::default()
+        .held_memory()
+        .line(nervix_models::HeldMemoryHolder::State);
+    Arc::new(PreparedInitial::new(Vec::new(), &held, 0))
+}
+
 fn schema(dimensions: &[u32]) -> InferencerTensorSchema {
     InferencerTensorSchema {
         representation: InferencerTensorRepresentation::Dense,
@@ -118,6 +126,8 @@ fn shuttle_a_forced_inferencer_publication_holds_every_row_acknowledged_before_t
                             Some((generation, answer)) => {
                                 let current = CarriedState {
                                     generation,
+                                    initial: empty_initial(),
+                                    has_record: true,
                                     publication: branch_state.clone(),
                                     incarnation: 17,
                                     snapshot_bytes: 1024,
@@ -340,6 +350,8 @@ fn shuttle_inferencer_publication_keeps_captured_tensors_stable_through_handoff_
                             let Some(generation) = generation else { continue; };
                             let carried = CarriedState {
                                 generation,
+                                initial: empty_initial(),
+                                has_record: true,
                                 publication: branch_state.clone(),
                                 incarnation: 17,
                                 snapshot_bytes: crate::inferencer_state_snapshot::footprint([(1, 2)]).expect("bounded footprint"),
@@ -866,6 +878,97 @@ fn initial_tensor_bytes_follow_branches_and_readers_sharing_the_definition() {
     assert_eq!(memory.report().total_bytes, 0);
 }
 
+#[test]
+fn clear_and_replace_update_carried_state_publish_and_preserve_exact_float_bits() {
+    use meticulous::OptionExt as _;
+
+    const LIFETIME: u64 = 11;
+    let executor = Executor::default();
+    let line = executor
+        .held_memory()
+        .line(nervix_models::HeldMemoryHolder::State);
+    let plan = running_total_plan();
+    let snapshot_bytes = plan
+        .snapshot_bytes()
+        .assured("the bounded plan has a snapshot size");
+    let prepared = prepared_state(plan, &line);
+    let publication = Arc::new(ReplicatedInferencerState::from_generations(
+        carried_placement("acme"),
+        PublishedGenerations::restored(0, None),
+    ));
+
+    let mut branch = CarriedState::restore(
+        publication.clone(),
+        &prepared,
+        LIFETIME,
+        snapshot_bytes,
+        state_metrics(),
+    );
+    assert!(
+        branch.carried_record().is_none(),
+        "a fresh branch without a snapshot has no carried record yet"
+    );
+    assert_eq!(branch.clear(None), 0);
+
+    // Install a first model-call generation and publish it.
+    let first_tensor = Tensor::<f32>::from_array(([2], vec![3.5, 4.5]))
+        .assured("fixed F32 tensor")
+        .into_dyn();
+    let first = Arc::new(NativeGeneration::from_successors(vec![first_tensor]));
+    branch.install(first.clone());
+    branch.publish();
+    assert!(branch.carried_record().is_some());
+    assert_eq!(
+        published_tensors(&publication),
+        Some((LIFETIME, vec![3.5, 4.5]))
+    );
+
+    // Replace with exact float bits including -0.0 and a quiet NaN payload.
+    let exact = [f32::from_bits(0x8000_0000), f32::from_bits(0x7fc1_2345)];
+    let exact_bits: Vec<u32> = exact.iter().map(|v| v.to_bits()).collect();
+    let replacement = Arc::new(NativeGeneration::from_successors(vec![
+        Tensor::<f32>::from_array(([2], exact.to_vec()))
+            .assured("fixed F32 tensor")
+            .into_dyn(),
+    ]));
+    assert_eq!(branch.replace(&first, replacement.clone()), 1);
+    let published = publication.generations.load();
+    let carried = published
+        .value
+        .as_ref()
+        .assured("replace publishes the next generation");
+    let (_, values) = carried.generation.tensor(0).assured("state tensor");
+    assert_eq!(
+        values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        exact_bits,
+        "replace must preserve exact F32 bits"
+    );
+
+    // A stale expected generation must not replace or clear the newer generation.
+    let stale_replacement = Arc::new(NativeGeneration::from_successors(vec![
+        Tensor::<f32>::from_array(([2], vec![99.0, 99.0]))
+            .assured("fixed F32 tensor")
+            .into_dyn(),
+    ]));
+    assert_eq!(branch.replace(&first, stale_replacement), 0);
+    assert_eq!(branch.clear(Some(&first)), 0);
+    assert!(branch.carried_record().is_some());
+
+    // Clearing with the current generation removes the record, resets to INITIALIZE, and publishes None.
+    assert_eq!(branch.clear(Some(&replacement)), 1);
+    assert!(branch.carried_record().is_none());
+    assert_eq!(published_tensors(&publication), None);
+    let reset_generation = branch.generation();
+    let (_, reset_values) = reset_generation
+        .tensor(0)
+        .assured("initial tensor available for next message");
+    assert_eq!(reset_values, &[0.0, 0.0]);
+
+    // A subsequent checkpoint (e.g. planned move or stop) must keep None published.
+    branch.checkpoint();
+    assert_eq!(published_tensors(&publication), None);
+}
+
 #[cfg(feature = "shuttle")]
 #[test]
 fn shuttle_initial_tensor_bytes_follow_competing_branches() {
@@ -890,4 +993,252 @@ fn shuttle_initial_tensor_bytes_follow_competing_branches() {
             assert_eq!(memory.report().total_bytes, 0);
         });
     });
+}
+
+/// An operator `DELETE` (conditional or unconditional) or `UPDATE` races a model call and its
+/// publication on the inferencer branch task. Every change runs between two model calls, a stale
+/// captured generation never clobbers a newer model-call generation, a winning `UPDATE` feeds the
+/// next model call, and a winning `DELETE` publishes `None` (preserved across checkpoints) so the
+/// next model call starts from `INITIALIZE`.
+#[cfg(feature = "shuttle")]
+#[test]
+fn shuttle_an_inferencer_state_change_racing_a_model_call_and_publication_keeps_consistent_generations()
+ {
+    use meticulous::OptionExt as _;
+    use nervix_primitives::sync::{CancellationToken, mpsc, oneshot};
+
+    use crate::runtime::{
+        entity_gate::{NodeQuiesceCounters, NodeQuiesceWorkGuard},
+        state_change::branch::{BranchStateChange, ChangeEnd, change_ticket},
+    };
+
+    #[derive(Clone, Copy)]
+    enum ChangeKind {
+        DeleteUnconditional,
+        DeleteConditional,
+        Update,
+    }
+
+    let make_gen = |values: [f32; 2]| {
+        Arc::new(NativeGeneration::from_successors(vec![
+            Tensor::<f32>::from_array(([2], values.to_vec()))
+                .assured("fixed F32 tensor")
+                .into_dyn(),
+        ]))
+    };
+    let initial_tensor = Tensor::<f32>::from_array(([2], vec![1.0_f32, 10.0]))
+        .assured("initial tensor")
+        .into_dyn();
+    let seed = make_gen([10.0, 100.0]);
+    let updated = make_gen([50.0, 500.0]);
+    let after_initial = make_gen([2.0, 20.0]);
+    let after_seed = make_gen([11.0, 110.0]);
+    let after_updated = make_gen([51.0, 510.0]);
+    let initial_backing = Arc::new(PreparedInitial::new(
+        vec![initial_tensor],
+        &nervix_execution::HeldMemory::new().line(nervix_models::HeldMemoryHolder::State),
+        8,
+    ));
+
+    for kind in [
+        ChangeKind::DeleteUnconditional,
+        ChangeKind::DeleteConditional,
+        ChangeKind::Update,
+    ] {
+        let initial_backing = initial_backing.clone();
+        let seed = seed.clone();
+        let updated = updated.clone();
+        let after_initial = after_initial.clone();
+        let after_seed = after_seed.clone();
+        let after_updated = after_updated.clone();
+        nervix_model_harness::shuttle::check_interleavings(move || {
+            let initial_backing = initial_backing.clone();
+            let seed = seed.clone();
+            let updated = updated.clone();
+            let after_initial = after_initial.clone();
+            let after_seed = after_seed.clone();
+            let after_updated = after_updated.clone();
+            shuttle::future::block_on(async move {
+                let placement = carried_placement("acme");
+                let publication = Arc::new(ReplicatedInferencerState::from_generations(
+                    placement,
+                    PublishedGenerations::restored(0, None),
+                ));
+                let mut carried = CarriedState {
+                    generation: seed.clone(),
+                    initial: initial_backing,
+                    has_record: true,
+                    publication: publication.clone(),
+                    incarnation: 17,
+                    snapshot_bytes: 1024,
+                    bytes: state_metrics().track_branch(8),
+                };
+                carried.publish();
+
+                let (cmd_tx, mut cmd_rx) = mpsc::channel::<BranchStateChange>(2);
+                let (call_tx, mut call_rx) = mpsc::channel::<oneshot::Sender<f32>>(1);
+                let counters = Arc::new(NodeQuiesceCounters::default());
+
+                let branch = nervix_primitives::task::spawn(async move {
+                    let (mut cmds_open, mut calls_open) = (true, true);
+                    while cmds_open || calls_open {
+                        nervix_primitives::task::consume_budget().await;
+                        nervix_primitives::select! {
+                            biased;
+                            cmd = cmd_rx.recv(), if cmds_open => match cmd {
+                                Some(change) => change.apply_to_inferencer(&mut carried),
+                                None => cmds_open = false,
+                            },
+                            call = call_rx.recv(), if calls_open => match call {
+                                Some(reply) => {
+                                    let before = carried.generation();
+                                    let (_, vals) = before.tensor(0).assured("state tensor");
+                                    let (next, score) = if vals == [1.0, 10.0] {
+                                        (after_initial.clone(), 22.0_f32)
+                                    } else if vals == [10.0, 100.0] {
+                                        (after_seed.clone(), 121.0_f32)
+                                    } else if vals == [50.0, 500.0] {
+                                        (after_updated.clone(), 561.0_f32)
+                                    } else {
+                                        panic!("unexpected carried generation: {vals:?}");
+                                    };
+                                    nervix_primitives::task::yield_now().await;
+                                    carried.install(next);
+                                    carried.publish();
+                                    reply.send(score).assured("caller awaits model call");
+                                }
+                                None => calls_open = false,
+                            },
+                        }
+                    }
+                    // A checkpoint after the branch finishes must preserve None if deleted.
+                    carried.checkpoint();
+                });
+
+                let operator = nervix_primitives::task::spawn({
+                    let cmd_tx = cmd_tx.clone();
+                    let counters = counters.clone();
+                    let updated = updated.clone();
+                    async move {
+                        let work = || Arc::new(NodeQuiesceWorkGuard::begin(counters.clone()));
+                        let stop = CancellationToken::new();
+                        match kind {
+                            ChangeKind::DeleteUnconditional => {
+                                let (ticket, change) = change_ticket();
+                                cmd_tx
+                                    .send(BranchStateChange::ClearInferencer {
+                                        work: work(),
+                                        expected: None,
+                                        ticket,
+                                    })
+                                    .await
+                                    .assured("branch accepts clear");
+                                change.end(&stop).await
+                            }
+                            ChangeKind::DeleteConditional => {
+                                let (response, captured) = oneshot::channel();
+                                cmd_tx
+                                    .send(BranchStateChange::CaptureInferencer {
+                                        work: work(),
+                                        response,
+                                    })
+                                    .await
+                                    .assured("branch accepts capture");
+                                let captured = captured
+                                    .await
+                                    .assured("capture answered")
+                                    .assured("branch carries state");
+                                nervix_primitives::task::yield_now().await;
+                                let (ticket, change) = change_ticket();
+                                cmd_tx
+                                    .send(BranchStateChange::ClearInferencer {
+                                        work: work(),
+                                        expected: Some(captured),
+                                        ticket,
+                                    })
+                                    .await
+                                    .assured("branch accepts conditional clear");
+                                change.end(&stop).await
+                            }
+                            ChangeKind::Update => {
+                                let (response, captured) = oneshot::channel();
+                                cmd_tx
+                                    .send(BranchStateChange::CaptureInferencer {
+                                        work: work(),
+                                        response,
+                                    })
+                                    .await
+                                    .assured("branch accepts capture");
+                                let captured = captured
+                                    .await
+                                    .assured("capture answered")
+                                    .assured("branch carries state");
+                                nervix_primitives::task::yield_now().await;
+                                let (ticket, change) = change_ticket();
+                                cmd_tx
+                                    .send(BranchStateChange::ReplaceInferencer {
+                                        work: work(),
+                                        expected: captured,
+                                        replacement: updated,
+                                        ticket,
+                                    })
+                                    .await
+                                    .assured("branch accepts replace");
+                                change.end(&stop).await
+                            }
+                        }
+                    }
+                });
+
+                let (reply_tx, reply_rx) = oneshot::channel();
+                call_tx.send(reply_tx).await.assured("branch accepts call");
+                let score = reply_rx.await.assured("call completes");
+                let end = operator.await.assured("operator task joins");
+                drop(cmd_tx);
+                drop(call_tx);
+                branch.await.assured("branch task joins");
+
+                let final_published = published_tensors(&publication).map(|(_, v)| v);
+                match kind {
+                    ChangeKind::DeleteUnconditional => {
+                        assert_eq!(end, ChangeEnd::Applied(1));
+                        if score == 22.0 {
+                            assert_eq!(final_published, Some(vec![2.0, 20.0]));
+                        } else {
+                            assert_eq!(score, 121.0);
+                            assert_eq!(final_published, None);
+                        }
+                    }
+                    ChangeKind::DeleteConditional => match (end, score) {
+                        (ChangeEnd::Applied(1), 22.0) => {
+                            assert_eq!(final_published, Some(vec![2.0, 20.0]));
+                        }
+                        (ChangeEnd::Applied(0), 121.0) => {
+                            assert_eq!(final_published, Some(vec![11.0, 110.0]));
+                        }
+                        (ChangeEnd::Applied(1), 121.0) => {
+                            assert_eq!(final_published, None);
+                        }
+                        other => {
+                            panic!("inconsistent delete outcome: {other:?}, {final_published:?}")
+                        }
+                    },
+                    ChangeKind::Update => match (end, score) {
+                        (ChangeEnd::Applied(1), 561.0) => {
+                            assert_eq!(final_published, Some(vec![51.0, 510.0]));
+                        }
+                        (ChangeEnd::Applied(0), 121.0) => {
+                            assert_eq!(final_published, Some(vec![11.0, 110.0]));
+                        }
+                        (ChangeEnd::Applied(1), 121.0) => {
+                            assert_eq!(final_published, Some(vec![50.0, 500.0]));
+                        }
+                        other => {
+                            panic!("inconsistent update outcome: {other:?}, {final_published:?}")
+                        }
+                    },
+                }
+            });
+        });
+    }
 }

@@ -12,22 +12,14 @@
 )]
 
 use futures_util::FutureExt as _;
-use nervix_interconnect::{
-    ControlEnvelope, DescribeKafkaOffsets, IncomingEnvelopes, KafkaOffsetRevision,
-    StateReplicationAck, Transport, TransportOptions,
-};
-use nervix_models::NodeEndpoint;
+use nervix_interconnect::{ControlEnvelope, StateReplicationAck};
 use nervix_primitives::time::{sleep, timeout};
 
 use super::*;
-use crate::{
-    application::test_fixtures::{TestCertificateAuthority, test_teardown_ceiling},
-    runtime::{
-        kafka_offset_state::KafkaOffsetStateRead,
-        test_fixtures::{
-            attach_loopback_cluster_over, domain, named, publish_state_identity, string_branch_key,
-        },
-    },
+use crate::runtime::{
+    kafka_offset_state::KafkaOffsetStateRead,
+    state_replication::replica_and_owner_fixtures::ReplicaAndOwner,
+    test_fixtures::{domain, named, publish_state_identity, string_branch_key},
 };
 
 /// How long a test waits for something that has to happen.
@@ -37,69 +29,15 @@ fn rev(lsm: u64) -> CheckpointRevision {
     CheckpointRevision::new(nervix_models::CheckpointLineage::new(0), lsm)
 }
 
-/// A replica, and the owner of the state it copies on another node, joined by a real connection.
-struct ReplicaAndOwner {
-    runtime: Runtime,
-    replica: ClusterNodeName,
-    owner: ClusterNodeName,
-    replica_transport: Transport,
-    owner_transport: Transport,
-    /// What the owner's node receives.
-    received: IncomingEnvelopes,
-}
-
 impl ReplicaAndOwner {
-    /// Both nodes, each a member to the other. The owner answers every question about a Kafka
-    /// position with: this replica holds the newest one.
-    async fn connected() -> Self {
-        let authority = TestCertificateAuthority::generate();
-        let replica = named::<ClusterNodeName>("node-2");
-        let owner = named::<ClusterNodeName>("node-1");
-        let (owner_transport, received) = authority
-            .interconnect_at(
-                "test",
-                &owner,
-                "127.0.0.1:0"
-                    .parse()
-                    .assured("a loopback address with no port of its own parses"),
-                TransportOptions::default(),
-                nervix_execution::Executor::default(),
-            )
-            .await;
-        owner_transport
-            .register_handler::<DescribeKafkaOffsets, _, _>(|_context, _request| async {
-                Ok(KafkaOffsetRevision::Current)
-            })
-            .assured("the owner registers its handler once");
-        let replica_transport = authority.interconnect("test", &replica).await;
-        let runtime = Runtime::default();
-        attach_loopback_cluster_over(&runtime, &replica, replica_transport.clone()).await;
-        let nodes = Self {
-            runtime,
-            replica,
-            owner,
-            replica_transport,
-            owner_transport,
-            received,
-        };
-        nodes.name_the_owner();
-        nodes
-    }
-
-    /// Takes the owner out of the replica's membership, as a node that answers no more is.
-    fn drop_the_owner(&self) {
-        self.replica_transport
-            .replace_live_nodes(&BTreeSet::from([self.replica.clone()]));
-    }
-
-    /// Names the owner a member to the replica, at the address it serves.
-    fn name_the_owner(&self) {
-        self.replica_transport.register_outbound_target(
-            self.owner.clone(),
-            NodeEndpoint::from(self.owner_transport.local_addr()),
-        );
-        self.replica_transport
-            .replace_live_nodes(&BTreeSet::from([self.replica.clone(), self.owner.clone()]));
+    async fn with_persistence() -> (Self, tempfile::TempDir) {
+        let directory = tempfile::tempdir().expect("the replica storage directory opens");
+        let db = fjall::Database::builder(directory.path())
+            .open()
+            .expect("the replica state database opens");
+        let runtime = Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
+            .expect("the replica opens persisted state");
+        (Self::with_runtime(runtime).await, directory)
     }
 
     fn hold_acknowledgements(&self) {
@@ -142,22 +80,11 @@ impl ReplicaAndOwner {
 
     /// The next acknowledgement the owner's node receives, or nothing when none arrives in time.
     async fn next_acknowledgement(&mut self) -> Option<StateReplicationAck> {
-        let received = timeout(PATIENCE, self.received.recv()).await.ok()?;
-        let envelope = received
-            .expect("the owner's transport runs for as long as the test")
-            .envelope;
-        let Envelope::Control(ControlEnvelope::StateReplicationAck(acknowledgement)) = envelope
-        else {
-            panic!("the owner receives nothing but acknowledgements: {envelope:?}");
+        let heard = self.owner_hears(PATIENCE).await?;
+        let ControlEnvelope::StateReplicationAck(acknowledgement) = heard else {
+            panic!("the owner receives nothing but acknowledgements: {heard:?}");
         };
         Some(acknowledgement)
-    }
-
-    async fn shut_down(self) {
-        self.replica_transport
-            .shutdown(test_teardown_ceiling())
-            .await;
-        self.owner_transport.shutdown(test_teardown_ceiling()).await;
     }
 }
 
@@ -180,6 +107,32 @@ fn branch_placement(runtime: &Runtime) -> RuntimeStatePlacement {
             string_branch_key("tenant", "a"),
         )
         .expect("the published identity places the state of a branch")
+}
+
+fn recovery_request(
+    nodes: &ReplicaAndOwner,
+    placement: &RuntimeStatePlacement,
+    round_sequence: u64,
+) -> nervix_interconnect::PrepareForcedOwnershipRecoveryRequest {
+    nervix_interconnect::PrepareForcedOwnershipRecoveryRequest {
+        round: nervix_interconnect::ForcedOwnershipRecoveryRound {
+            leader_term: 1,
+            coordination: CoordinationIdentity::new(nodes.owner.clone(), 1, round_sequence),
+        },
+        recovery_budget: nervix_models::ClusterParameterDuration::try_from(
+            nervix_models::ClusterParameterValues::default().forced_recovery_budget(),
+        )
+        .assured("the default recovery budget fits the request"),
+        operation_id: format!("prepared-recovery-{round_sequence}"),
+        source: nodes.owner.clone(),
+        destination: nodes.replica.clone(),
+        destination_incarnation: ClusterNodeIncarnation::new(1),
+        domain: placement.domain.clone(),
+        unit: placement.unit,
+        entity: placement.entity().node,
+        base_schedule_fingerprint: [3; 32],
+        target_schedule_fingerprint: [4; 32],
+    }
 }
 
 /// The position of one Kafka ingestor: the owner that committed it, and the replica that holds the
@@ -425,6 +378,585 @@ async fn an_owner_that_is_back_learns_of_the_newest_copy_its_replica_holds() {
     assert_eq!(
         second.lsm, 9,
         "the replica acknowledges the newest copy it holds, not the one its owner missed"
+    );
+    nodes.shut_down().await;
+}
+
+/// The leader may prepare a replica's takeover while the former owner can still reach it.
+/// A copy saved after preparation must not be confirmed until that takeover is rejected.
+#[nervix_primitives::test]
+async fn a_prepared_recovery_holds_a_newer_replica_confirmation_until_discard() {
+    let mut nodes = ReplicaAndOwner::connected().await;
+    let placement = branch_placement(&nodes.runtime);
+    let entity = DomainNodeRef::node_in(
+        placement.domain.clone(),
+        placement.kind,
+        placement.identifier.clone(),
+    );
+    let request = recovery_request(&nodes, &placement, 1);
+    let transition = ForcedRuntimeStateRecoveryTransition::from_request(&request, &entity);
+    nodes
+        .runtime
+        .inner
+        .replica_acknowledgement_gates
+        .begin(
+            &request,
+            &nodes.runtime.inner.rejected_forced_recovery_round,
+            rev(7).lineage,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .assured("the replica fences confirmations before selecting copies");
+    nodes
+        .runtime
+        .stage_forced_recovery_preparation(&request.round, &transition, Vec::new())
+        .assured("the replica stages the older selection");
+
+    let runtime = nodes.runtime.clone();
+    let owner = nodes.owner.clone();
+    let acknowledging = nervix_primitives::task::spawn(async move {
+        runtime
+            .acknowledge_replica_copy(
+                &owner,
+                &placement,
+                rev(7),
+                || Some(rev(8)),
+                std::future::pending(),
+            )
+            .await;
+    });
+    assert!(
+        timeout(Duration::from_secs(1), nodes.received.recv())
+            .await
+            .is_err(),
+        "the former owner must not hear that a later copy is safe during preparation"
+    );
+    nodes
+        .runtime
+        .discard_forced_recovery_unit(&request)
+        .assured("discard removes the rejected preparation");
+    let resumed = nodes
+        .next_acknowledgement()
+        .await
+        .expect("discard sends the latest durable confirmation");
+    assert_eq!(resumed.lsm, 8);
+    timeout(PATIENCE, acknowledging)
+        .await
+        .expect("the resumed confirmation completes")
+        .expect("the acknowledgement task succeeds");
+    nodes.shut_down().await;
+}
+
+/// A failed preparation may still be followed by a reset publication. Only its exact discard or
+/// installation may reopen confirmations; returning an error alone must not do it.
+#[nervix_primitives::test]
+async fn a_preparation_error_keeps_confirmations_held_until_the_decision_is_discarded() {
+    let mut nodes = ReplicaAndOwner::connected().await;
+    let placement = branch_placement(&nodes.runtime);
+    let request = recovery_request(&nodes, &placement, 1);
+    nodes
+        .runtime
+        .inner
+        .replica_acknowledgement_gates
+        .begin(
+            &request,
+            &nodes.runtime.inner.rejected_forced_recovery_round,
+            rev(1).lineage,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .assured("preparation closes the confirmation path before its first read");
+    let gate = nodes
+        .runtime
+        .inner
+        .replica_acknowledgement_gates
+        .gate(placement.unit_ref());
+    let mut another_owner = nervix_primitives::task::spawn({
+        let gate = gate.clone();
+        async move {
+            let later_owner = named::<ClusterNodeName>("node-3");
+            gate.permit_for(&later_owner, rev(2).lineage, 0).await
+        }
+    });
+    // The preparation returns an error before it staged any selected copy. The leader has not
+    // chosen whether to discard this attempt or publish a reset yet.
+    let runtime = nodes.runtime.clone();
+    let owner = nodes.owner.clone();
+    let confirming = nervix_primitives::task::spawn(async move {
+        runtime
+            .acknowledge_replica_copy(
+                &owner,
+                &placement,
+                rev(2),
+                || Some(rev(3)),
+                std::future::pending(),
+            )
+            .await;
+    });
+    assert!(
+        timeout(Duration::from_millis(100), nodes.received.recv())
+            .await
+            .is_err(),
+        "an error before staging cannot release a newer confirmation"
+    );
+    assert!(
+        timeout(Duration::from_millis(100), &mut another_owner)
+            .await
+            .is_err(),
+        "a changing placement cannot confirm a different owner while selection is pending"
+    );
+    nodes
+        .runtime
+        .discard_forced_recovery_unit(&request)
+        .assured("the leader's discard resolves the failed preparation");
+    assert!(
+        timeout(PATIENCE, another_owner)
+            .await
+            .expect("the other owner's confirmation resumes")
+            .expect("the gate task succeeds")
+            .is_some()
+    );
+    assert_eq!(
+        nodes
+            .next_acknowledgement()
+            .await
+            .expect("discard sends the newest stored revision")
+            .lsm,
+        3
+    );
+    timeout(PATIENCE, confirming)
+        .await
+        .expect("the confirmation resumes")
+        .expect("the acknowledgement task succeeds");
+    nodes.shut_down().await;
+}
+
+/// Once installation has replaced the selected copies, a late task for the former owner's
+/// checkpoint history cannot confirm state that installation discarded. A later history for the
+/// same node name still sends its own confirmations.
+#[nervix_primitives::test]
+async fn an_installed_recovery_suppresses_only_the_former_owner_history() {
+    let mut nodes = ReplicaAndOwner::connected().await;
+    let placement = branch_placement(&nodes.runtime);
+    let entity = placement.entity();
+    let request = recovery_request(&nodes, &placement, 1);
+    let transition = ForcedRuntimeStateRecoveryTransition::from_request(&request, &entity);
+    nodes
+        .runtime
+        .inner
+        .replica_acknowledgement_gates
+        .begin(
+            &request,
+            &nodes.runtime.inner.rejected_forced_recovery_round,
+            rev(7).lineage,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .assured("the old source history is fenced before selection");
+    nodes
+        .runtime
+        .stage_forced_recovery_preparation(&request.round, &transition, Vec::new())
+        .assured("the prepared selection is staged");
+
+    let runtime = nodes.runtime.clone();
+    let owner = nodes.owner.clone();
+    let old_placement = placement.clone();
+    let late = nervix_primitives::task::spawn(async move {
+        runtime
+            .acknowledge_replica_copy(
+                &owner,
+                &old_placement,
+                rev(8),
+                || Some(rev(8)),
+                std::future::pending(),
+            )
+            .await;
+    });
+    nodes
+        .runtime
+        .inner
+        .replica_acknowledgement_gates
+        .installed(&transition);
+    nodes
+        .runtime
+        .inner
+        .replica_acknowledgement_gates
+        .discard(&request);
+    timeout(PATIENCE, late)
+        .await
+        .expect("an installed recovery ends the old confirmation")
+        .expect("the acknowledgement task succeeds");
+    assert!(
+        timeout(Duration::from_millis(100), nodes.received.recv())
+            .await
+            .is_err(),
+        "even a stale discard cannot send an old confirmation after installation"
+    );
+
+    let new_lineage = nervix_models::CheckpointLineage::new(1);
+    let new_revision = CheckpointRevision::new(new_lineage, 1);
+    let next_request = recovery_request(&nodes, &placement, 2);
+    let next_transition =
+        ForcedRuntimeStateRecoveryTransition::from_request(&next_request, &entity);
+    nodes
+        .runtime
+        .inner
+        .replica_acknowledgement_gates
+        .begin(
+            &next_request,
+            &nodes.runtime.inner.rejected_forced_recovery_round,
+            new_lineage,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .assured("a later placement of the same unit can prepare another recovery");
+    nodes
+        .runtime
+        .stage_forced_recovery_preparation(&next_request.round, &next_transition, Vec::new())
+        .assured("the later placement stages its own selection");
+    nodes
+        .runtime
+        .discard_forced_recovery_unit(&request)
+        .assured("a late discard of the first placement does not remove the next one");
+    let new_placement = RuntimeStatePlacement {
+        checkpoint_lineage: new_lineage.into(),
+        ..placement
+    };
+    let runtime = nodes.runtime.clone();
+    let owner = nodes.owner.clone();
+    let later = nervix_primitives::task::spawn(async move {
+        runtime
+            .acknowledge_replica_copy(
+                &owner,
+                &new_placement,
+                new_revision,
+                || Some(new_revision),
+                std::future::pending(),
+            )
+            .await;
+    });
+    assert!(
+        timeout(Duration::from_millis(100), nodes.received.recv())
+            .await
+            .is_err(),
+        "a stale discard cannot release a newer placement's confirmation"
+    );
+    nodes
+        .runtime
+        .discard_forced_recovery_unit(&next_request)
+        .assured("discard releases the exact later preparation");
+    let accepted = nodes
+        .next_acknowledgement()
+        .await
+        .expect("a later owner history can still be confirmed");
+    assert_eq!(accepted.lineage, new_lineage);
+    timeout(PATIENCE, later)
+        .await
+        .expect("the later confirmation is sent")
+        .expect("the acknowledgement task succeeds");
+    nodes.shut_down().await;
+}
+
+/// A crashed leader cannot send its discard. A later leader term must be able to select the unit
+/// again, while an old discard or cancelled preparation cannot release the new term's hold.
+#[nervix_primitives::test]
+async fn a_new_leader_term_supersedes_an_orphaned_recovery_hold() {
+    let mut nodes = ReplicaAndOwner::connected().await;
+    let placement = branch_placement(&nodes.runtime);
+    let entity = placement.entity();
+    let first = recovery_request(&nodes, &placement, 1);
+    let transition = ForcedRuntimeStateRecoveryTransition::from_request(&first, &entity);
+    nodes
+        .runtime
+        .inner
+        .replica_acknowledgement_gates
+        .begin(
+            &first,
+            &nodes.runtime.inner.rejected_forced_recovery_round,
+            rev(1).lineage,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .assured("the first leader closes the confirmation path");
+    nodes
+        .runtime
+        .stage_forced_recovery_preparation(&first.round, &transition, Vec::new())
+        .assured("the first leader stages its selection");
+
+    let next = nervix_interconnect::PrepareForcedOwnershipRecoveryRequest {
+        round: nervix_interconnect::ForcedOwnershipRecoveryRound {
+            leader_term: 2,
+            coordination: CoordinationIdentity::new(nodes.owner.clone(), 1, 2),
+        },
+        ..recovery_request(&nodes, &placement, 2)
+    };
+    let next_transition = ForcedRuntimeStateRecoveryTransition::from_request(&next, &entity);
+    nodes
+        .runtime
+        .inner
+        .replica_acknowledgement_gates
+        .begin(
+            &next,
+            &nodes.runtime.inner.rejected_forced_recovery_round,
+            rev(1).lineage,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .assured("a later leader term fences the orphaned preparation");
+    nodes
+        .runtime
+        .stage_forced_recovery_preparation(&next.round, &next_transition, Vec::new())
+        .assured("the later leader selects the unit under its round");
+    assert!(
+        *nodes.runtime.inner.rejected_forced_recovery_round.borrow()
+            >= (first.round.leader_term, first.round.coordination.sequence())
+    );
+    nodes
+        .runtime
+        .discard_forced_recovery_unit(&first)
+        .assured("a delayed old discard is idempotent");
+    let runtime = nodes.runtime.clone();
+    let owner = nodes.owner.clone();
+    let confirming = nervix_primitives::task::spawn(async move {
+        runtime
+            .acknowledge_replica_copy(
+                &owner,
+                &placement,
+                rev(2),
+                || Some(rev(2)),
+                std::future::pending(),
+            )
+            .await;
+    });
+    assert!(
+        timeout(Duration::from_millis(100), nodes.received.recv())
+            .await
+            .is_err(),
+        "the old round cannot release the later leader's confirmation hold"
+    );
+    nodes
+        .runtime
+        .discard_forced_recovery_unit(&next)
+        .assured("the later leader's exact discard releases its hold");
+    assert_eq!(
+        nodes
+            .next_acknowledgement()
+            .await
+            .expect("the latest confirmation resumes")
+            .lsm,
+        2
+    );
+    timeout(PATIENCE, confirming)
+        .await
+        .expect("the resumed confirmation completes")
+        .expect("the acknowledgement task succeeds");
+    nodes.shut_down().await;
+}
+
+/// A moved branch may arrive after the destination selected the older branch list. Its newer list
+/// and state stay unconfirmed until that selection is discarded. Once the former owner can use
+/// both confirmations to retire its copy, the next takeover keeps both copies together.
+#[nervix_primitives::test]
+async fn a_prepared_branch_list_and_its_states_remain_one_confirmed_selection() {
+    let (mut nodes, _directory) = ReplicaAndOwner::with_persistence().await;
+    let alpha = branch_placement(&nodes.runtime);
+    let beta = RuntimeStatePlacement {
+        branch_key: string_branch_key("tenant", "b"),
+        ..alpha.clone()
+    };
+    let lifecycle = nodes
+        .runtime
+        .state_placement(
+            &alpha.domain,
+            RuntimeStateKind::BranchLru,
+            alpha.kind,
+            alpha.identifier.clone(),
+            None,
+        )
+        .expect("the same unit has a branch list placement");
+    let store = nodes
+        .runtime
+        .inner
+        .state_store
+        .as_ref()
+        .expect("the replica has stable storage")
+        .clone();
+    let entries = |include_beta| {
+        let mut entries = vec![BranchSnapshotEntry {
+            key: alpha.branch_key.clone(),
+            last_ingestion: Timestamp::from_unix_nanos(1),
+            incarnation: 1,
+        }];
+        if include_beta {
+            entries.push(BranchSnapshotEntry {
+                key: beta.branch_key.clone(),
+                last_ingestion: Timestamp::from_unix_nanos(2),
+                incarnation: 1,
+            });
+        }
+        encode_branch_lru_snapshot(&entries).expect("the branch list encodes")
+    };
+    let initial = [
+        (lifecycle.clone(), entries(false)),
+        (alpha.clone(), b"alpha state".to_vec()),
+    ];
+    let mut prepared = Vec::new();
+    for (placement, payload) in &initial {
+        store
+            .persist_latest_snapshot(placement, 1, payload)
+            .expect("the first copy is durable");
+        let snapshot = PersistedRuntimeStateEntry {
+            lineage: rev(1).lineage,
+            lsm: 1,
+            payload: payload.clone(),
+        };
+        prepared.push((
+            placement.clone(),
+            store
+                .held_copy_of(placement, &snapshot)
+                .expect("the first copy is held for recovery"),
+        ));
+    }
+    let entity = alpha.entity();
+    let request = recovery_request(&nodes, &alpha, 1);
+    let transition = ForcedRuntimeStateRecoveryTransition::from_request(&request, &entity);
+    nodes
+        .runtime
+        .inner
+        .replica_acknowledgement_gates
+        .begin(
+            &request,
+            &nodes.runtime.inner.rejected_forced_recovery_round,
+            rev(1).lineage,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .assured("confirmation stops before selecting the list and state");
+    nodes
+        .runtime
+        .stage_forced_recovery_preparation(&request.round, &transition, prepared)
+        .assured("the earlier list and its state are staged together");
+
+    for (placement, payload) in [
+        (&lifecycle, entries(true)),
+        (&beta, b"moved beta state".to_vec()),
+    ] {
+        store
+            .persist_latest_snapshot(placement, 2, &payload)
+            .expect("the later copy is durable on the replica");
+    }
+    let mut waiting = Vec::new();
+    for placement in [lifecycle.clone(), beta.clone()] {
+        let runtime = nodes.runtime.clone();
+        let owner = nodes.owner.clone();
+        waiting.push(nervix_primitives::task::spawn(async move {
+            runtime
+                .acknowledge_replica_copy(
+                    &owner,
+                    &placement,
+                    rev(2),
+                    || Some(rev(2)),
+                    std::future::pending(),
+                )
+                .await;
+        }));
+    }
+    assert!(
+        timeout(Duration::from_millis(100), nodes.received.recv())
+            .await
+            .is_err(),
+        "neither the newer list nor the moved branch's state is confirmed"
+    );
+    nodes
+        .runtime
+        .discard_forced_recovery_unit(&request)
+        .assured("the stale selection is discarded before confirming the move");
+    for _ in 0..2 {
+        assert_eq!(
+            nodes
+                .next_acknowledgement()
+                .await
+                .expect("the former owner learns both later copies are safe")
+                .lsm,
+            2
+        );
+    }
+    for task in waiting {
+        timeout(PATIENCE, task)
+            .await
+            .expect("the confirmation resumes")
+            .expect("the acknowledgement task succeeds");
+    }
+
+    let next_request = recovery_request(&nodes, &alpha, 2);
+    let next_transition =
+        ForcedRuntimeStateRecoveryTransition::from_request(&next_request, &entity);
+    nodes
+        .runtime
+        .inner
+        .replica_acknowledgement_gates
+        .begin(
+            &next_request,
+            &nodes.runtime.inner.rejected_forced_recovery_round,
+            rev(2).lineage,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .assured("the next takeover selects only confirmed copies");
+    let mut selected = Vec::new();
+    for placement in [&lifecycle, &alpha, &beta] {
+        let snapshot = store
+            .latest_snapshot(placement)
+            .expect("the replica can read its saved copy")
+            .expect("the confirmed copy remains stored");
+        let copy = store
+            .held_copy_of(placement, &snapshot)
+            .expect("the confirmed copy can be held for takeover");
+        selected.push(((*placement).clone(), copy));
+    }
+    nodes
+        .runtime
+        .stage_forced_recovery_preparation(&next_request.round, &next_transition, selected)
+        .assured("the next takeover stages the branch list and both branch states");
+    store
+        .activate_forced_recovery(
+            &next_transition,
+            ForcedRuntimeStateRecoveryAuthorization::PreparedCheckpoints,
+            None,
+        )
+        .expect("installation selects the newer confirmed copies")
+        .expect("this recovery was not installed before");
+    nodes
+        .runtime
+        .inner
+        .replica_acknowledgement_gates
+        .installed(&next_transition);
+    let restored_list = store
+        .latest_snapshot(&lifecycle)
+        .expect("the branch list is readable")
+        .expect("the prepared branch list remains");
+    assert_eq!(restored_list.lsm, 2);
+    assert_eq!(
+        decode_branch_lru_snapshot(&restored_list.payload)
+            .expect("the restored list decodes")
+            .len(),
+        2
+    );
+    assert_eq!(
+        store
+            .latest_snapshot(&alpha)
+            .expect("the old branch is readable")
+            .expect("the old branch survives")
+            .lsm,
+        1
+    );
+    assert_eq!(
+        store
+            .latest_snapshot(&beta)
+            .expect("the moved branch is readable")
+            .expect("the confirmed moved branch survives")
+            .lsm,
+        2
     );
     nodes.shut_down().await;
 }
