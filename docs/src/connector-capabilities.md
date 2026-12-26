@@ -835,7 +835,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | Headers | Not offered: Exposition metrics carry labeled numeric samples in Prometheus text format on a domain PROMETHEUS ENDPOINT; transport headers are not a per-record mapping. |  |
 | Connector events | None declared. |  |
 | Instancing | single: expose one metric family per emitter |  |
-| Body | VALUES { '&lt;field&gt;' = &lt;expression&gt;, ... } |  |
+| Body | VALUES { &lt;field&gt; = &lt;expression&gt;, ... } |  |
 | BATCH | unavailable: update in-memory exposition series directly |  |
 | Protocol batch maximum | No additional protocol maximum is declared; general BATCH limits still apply. |  |
 | Batch transformation required | no |  |
@@ -861,7 +861,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | Headers | Not offered: The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity. |  |
 | Connector events | None declared. |  |
 | Instancing | INSTANCES &lt;count&gt; \| INSTANCES PER PARTITION |  |
-| Body | VALUES { '&lt;field&gt;' = &lt;expression&gt;, ... } |  |
+| Body | VALUES { &lt;field&gt; = &lt;expression&gt;, ... } |  |
 | BATCH | required |  |
 | Protocol batch maximum | No additional protocol maximum is declared; general BATCH limits still apply. |  |
 | Batch transformation required | no |  |
@@ -891,7 +891,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | Headers | Not offered: The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity. |  |
 | Connector events | None declared. |  |
 | Instancing | INSTANCES &lt;count&gt; \| INSTANCES PER PARTITION |  |
-| Body | VALUES { '&lt;field&gt;' = &lt;expression&gt;, ... } |  |
+| Body | VALUES { &lt;field&gt; = &lt;expression&gt;, ... } |  |
 | BATCH | required |  |
 | Protocol batch maximum | No additional protocol maximum is declared; general BATCH limits still apply. |  |
 | Batch transformation required | no |  |
@@ -921,7 +921,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | Headers | Not offered: The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity. |  |
 | Connector events | None declared. |  |
 | Instancing | INSTANCES &lt;count&gt; \| INSTANCES PER PARTITION |  |
-| Body | VALUES { '&lt;field&gt;' = &lt;expression&gt;, ... } |  |
+| Body | VALUES { &lt;field&gt; = &lt;expression&gt;, ... } |  |
 | BATCH | required |  |
 | Protocol batch maximum | No additional protocol maximum is declared; general BATCH limits still apply. |  |
 | Batch transformation required | no |  |

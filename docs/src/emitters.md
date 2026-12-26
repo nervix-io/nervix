@@ -3813,7 +3813,7 @@ CREATE OTEL LOGS EMITTER <name>
   FROM <relay>
   TO <client>
     MODE <mode>
-    VALUES { '<field>' = <expression>, ... }
+    VALUES { <field> = <expression>, ... }
   [ATTRIBUTES {'tenant' = 'eu'}]
   [RESOURCE {'service.name' = 'nervix'}]
   [SCOPE 'nervix' VERSION '1.0']
@@ -3833,7 +3833,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Headers | Not offered: The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity. |
 | Connector events | None declared. |
 | Instancing | INSTANCES &lt;count&gt; \| INSTANCES PER PARTITION |
-| Body | VALUES { '&lt;field&gt;' = &lt;expression&gt;, ... } |
+| Body | VALUES { &lt;field&gt; = &lt;expression&gt;, ... } |
 | BATCH | required |
 | Protocol batch maximum | No additional protocol maximum is declared; general BATCH limits still apply. |
 | Batch transformation required | no |
@@ -3862,7 +3862,7 @@ CREATE OTEL TRACES EMITTER <name>
   FROM <relay>
   TO <client>
     MODE <mode>
-    VALUES { '<field>' = <expression>, ... }
+    VALUES { <field> = <expression>, ... }
   [ATTRIBUTES {'tenant' = 'eu'}]
   [RESOURCE {'service.name' = 'nervix'}]
   [SCOPE 'nervix' VERSION '1.0']
@@ -3882,7 +3882,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Headers | Not offered: The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity. |
 | Connector events | None declared. |
 | Instancing | INSTANCES &lt;count&gt; \| INSTANCES PER PARTITION |
-| Body | VALUES { '&lt;field&gt;' = &lt;expression&gt;, ... } |
+| Body | VALUES { &lt;field&gt; = &lt;expression&gt;, ... } |
 | BATCH | required |
 | Protocol batch maximum | No additional protocol maximum is declared; general BATCH limits still apply. |
 | Batch transformation required | no |
@@ -3912,7 +3912,7 @@ CREATE OTEL METRICS EMITTER <name>
   TO <client>
   (METRIC 'temperature' UNIT 'Cel' GAUGE | METRIC 'requests' UNIT '1' SUM MONOTONIC DELTA | METRIC 'latency' UNIT 'ms' HISTOGRAM CUMULATIVE)
     MODE <mode>
-    VALUES { '<field>' = <expression>, ... }
+    VALUES { <field> = <expression>, ... }
   [ATTRIBUTES {'tenant' = 'eu'}]
   [RESOURCE {'service.name' = 'nervix'}]
   [SCOPE 'nervix' VERSION '1.0']
@@ -3932,7 +3932,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Headers | Not offered: The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity. |
 | Connector events | None declared. |
 | Instancing | INSTANCES &lt;count&gt; \| INSTANCES PER PARTITION |
-| Body | VALUES { '&lt;field&gt;' = &lt;expression&gt;, ... } |
+| Body | VALUES { &lt;field&gt; = &lt;expression&gt;, ... } |
 | BATCH | required |
 | Protocol batch maximum | No additional protocol maximum is declared; general BATCH limits still apply. |
 | Batch transformation required | no |
@@ -4017,12 +4017,12 @@ CREATE OTEL LOGS EMITTER audit_to_otel
   FROM audit_events
   TO otel_main
   MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
-    'time' = input.event_ts,
-    'severity_text' = input.level,
-    'severity_number' = input.level_num,
-    'body' = input.message,
-    'trace_id' = input.trace_id,
-    'span_id' = input.span_id
+    time = input.event_ts,
+    severity_text = input.level,
+    severity_number = input.level_num,
+    body = input.message,
+    trace_id = input.trace_id,
+    span_id = input.span_id
   }
   ATTRIBUTES {
     'user.id' = input.user_id,
@@ -4039,6 +4039,9 @@ CREATE OTEL LOGS EMITTER audit_to_otel
 
 The clause order is fixed: destination and metric options, `MODE`, required `VALUES`, optional
 `ATTRIBUTES`, optional `RESOURCE`, then optional `SCOPE '<name>' [VERSION '<version>']`.
+`VALUES` keys are unquoted lower-case Nervix-defined signal field names (unknown, wrong-case,
+repeated, or quoted keys are syntax errors at the key). `ATTRIBUTES` and `RESOURCE` keys are
+operator- or collector-defined and stay quoted.
 `RESOURCE` is literal-only and `SCOPE` is fixed, so every request an emitter sends carries the
 same resource and scope. Normal sensitivity rules apply to every expression, including
 `ATTRIBUTES`.
@@ -4060,9 +4063,9 @@ DESCRIPTION 'Completed HTTP requests'
 SUM MONOTONIC DELTA
 MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
 VALUES {
-  'time' = input.window_end,
-  'start_time' = input.window_start,
-  'value' = input.request_count
+  time = input.window_end,
+  start_time = input.window_start,
+  value = input.request_count
 }
 ATTRIBUTES { 'http.route' = input.route }
 RESOURCE { 'service.name' = 'checkout-pipeline' }
@@ -5576,7 +5579,7 @@ CREATE PROMETHEUS EXPOSITION EMITTER <name>
   TO <endpoint>
   (METRIC 'orders_total' HELP 'Completed orders' COUNTER | METRIC 'queue_depth' HELP 'Queue depth' GAUGE)
   (MAX SERIES 10000)
-    VALUES { '<field>' = <expression>, ... }
+    VALUES { <field> = <expression>, ... }
   [LABELS {'region' = region}]
   <construction>
   FLUSH IMMEDIATE;
@@ -5593,7 +5596,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Headers | Not offered: Exposition metrics carry labeled numeric samples in Prometheus text format on a domain PROMETHEUS ENDPOINT; transport headers are not a per-record mapping. |
 | Connector events | None declared. |
 | Instancing | single: expose one metric family per emitter |
-| Body | VALUES { '&lt;field&gt;' = &lt;expression&gt;, ... } |
+| Body | VALUES { &lt;field&gt; = &lt;expression&gt;, ... } |
 | BATCH | unavailable: update in-memory exposition series directly |
 | Protocol batch maximum | No additional protocol maximum is declared; general BATCH limits still apply. |
 | Batch transformation required | no |
@@ -5619,7 +5622,7 @@ CREATE PROMETHEUS EXPOSITION EMITTER orders_total
   TO orders_metrics
   METRIC 'orders_total' HELP 'Completed orders' COUNTER
   MAX SERIES 10000
-  VALUES { 'value' = 1 }
+  VALUES { value = 1 }
   LABELS { 'region' = input.region, 'status' = input.status }
   FLUSH IMMEDIATE
   ON REJECTED ERROR LOG;
@@ -5636,7 +5639,9 @@ endpoint (`TO <endpoint>`), takes no client, no codec, no `MODE`, no `BATCH`, an
 - `MAX SERIES <n>` bounds the number of distinct label sets the emitter holds in memory. A row
   that would introduce a new label set beyond `MAX SERIES` is rejected as a `LIMIT` message error
   under the emitter's error arms rather than failing the emitter.
-- `VALUES { 'value' = <expression> }` accepts an integer-family or `F64` expression. Counters add
+- `VALUES { value = <expression> }` takes the unquoted lower-case key `value` (unknown,
+  wrong-case, repeated, or quoted keys are syntax errors at the key) and accepts an integer-family
+  or `F64` expression. Counters add
   each non-negative value (`inc_by`); gauges replace the series value (`set`, last row wins within
   a write). Null values, non-finite floats (`NaN`, infinities), and negative counter increments are
   rejected as `VALIDATION` message errors.

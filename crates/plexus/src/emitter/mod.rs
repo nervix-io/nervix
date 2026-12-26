@@ -153,6 +153,75 @@ fn value_mappings<'src>()
         .delimited_by(tok(Token::LBrace), tok(Token::RBrace))
 }
 
+/// `VALUES { <key> = <expression>, … }` over a connector-declared closed key set.
+///
+/// Each declared key is matched as its exact lower-case `Identifier` token at most once.
+/// Completion offers only the remaining declared keys, and an unknown, wrong-case, quoted or
+/// repeated key is refused at that token.
+fn closed_value_mappings<'src>(
+    declared: &'static [ClosedValueField],
+) -> impl Parser<'src, &'src [Token], Vec<EmitterValueMapping>, extra::Err<ParseError<'src>>> + Clone
+{
+    let value = value_mapping_expression();
+    custom(move |input| {
+        use meticulous::ResultExt as _;
+        let mut mappings: Vec<EmitterValueMapping> = Vec::with_capacity(declared.len());
+        input.parse(tok(Token::LBrace))?;
+        // Every entry consumes one distinct declared key, bounding the loop by `declared.len()`.
+        loop {
+            if let Some(Token::Word(Word::KnownWord { iden, raw })) = input.peek_ref()
+                && declared.iter().any(|field| field.key == raw.as_str())
+                && mappings.iter().any(|mapping| mapping.column == *raw)
+            {
+                let iden = *iden;
+                let expected_raw = raw.clone();
+                let duplicate = raw.clone();
+                return input.parse(
+                    select! {
+                        Token::Word(Word::KnownWord { iden: got, raw: got_raw })
+                            if got == iden && got_raw == expected_raw => ()
+                    }
+                    .try_map(move |(), span| {
+                        Err(Rich::custom(
+                            span,
+                            format!("duplicate VALUES key '{duplicate}'"),
+                        ))
+                    }),
+                );
+            }
+            let mut next: Vec<_> = declared
+                .iter()
+                .filter(|field| !mappings.iter().any(|mapping| mapping.column == field.key))
+                .map(|field| {
+                    let iden = field.key.parse::<Identifier>().assured(
+                        "every declared closed VALUES key belongs to the shared token definition",
+                    );
+                    exact_kw(iden, field.key).to(Some(field.key)).boxed()
+                })
+                .collect();
+            if !mappings.is_empty() {
+                next.push(tok(Token::RBrace).to(None).boxed());
+            }
+            let Some(key) = input.parse(choice(next))? else {
+                return Ok(mappings);
+            };
+            input.parse(tok(Token::Eq))?;
+            let expression = input.parse(value.clone())?;
+            mappings.push(EmitterValueMapping {
+                column: key.to_owned(),
+                expression,
+            });
+            let more = input.parse(choice((
+                tok(Token::Comma).to(true),
+                tok(Token::RBrace).to(false),
+            )))?;
+            if !more {
+                return Ok(mappings);
+            }
+        }
+    })
+}
+
 fn batch_clause<'src>()
 -> impl Parser<'src, &'src [Token], EmitterBatchPolicy, extra::Err<ParseError<'src>>> + Clone {
     kw_phrase3(Identifier::Batch, Identifier::Max, Identifier::Messages)

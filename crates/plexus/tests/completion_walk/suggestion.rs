@@ -11,7 +11,9 @@
 //! silently truncating the walk.
 
 use ahash_compile_time::HashMap;
+use nervix_models::{ConnectorKind, defined_names};
 use nervix_plexus::{Token, lex};
+use strum::IntoEnumIterator as _;
 use thiserror::Error;
 
 /// Prefix for every synthesized name, chosen so it lexes as an unknown word and can never collide
@@ -176,7 +178,7 @@ impl SuggestionClass {
         }
         if label.starts_with("ref:") {
             Some(Self::Reference)
-        } else if first.is_ascii_uppercase() {
+        } else if first.is_ascii_uppercase() || is_declared_lowercase_keyword(label) {
             Some(Self::Keyword)
         } else if first.is_ascii_lowercase() {
             Some(Self::Placeholder)
@@ -186,6 +188,19 @@ impl SuggestionClass {
             None
         }
     }
+}
+
+/// Whether `label` is a connector-declared lower-case name written without quotes (such as an
+/// OTEL or Prometheus exposition closed `VALUES` key).
+fn is_declared_lowercase_keyword(label: &str) -> bool {
+    ConnectorKind::iter().any(|connector| {
+        defined_names(connector).values.iter().any(|values| {
+            values
+                .shapes
+                .iter()
+                .any(|shape| shape.fields.iter().any(|field| field.key == label))
+        })
+    })
 }
 
 /// Text the walker will append for one suggestion.

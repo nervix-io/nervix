@@ -212,6 +212,19 @@ pub(crate) fn unlabelled_kw<'src>(
     }
 }
 
+/// Reads an exact-case declared keyword token (for connector-defined names written without quotes
+/// in lower case). Diagnostics and completion carry `exact` verbatim.
+pub(crate) fn exact_kw<'src>(
+    iden: Identifier,
+    exact: &'static str,
+) -> impl Parser<'src, &'src [Token], (), extra::Err<ParseError<'src>>> + Clone {
+    select! {
+        Token::Word(Word::KnownWord { iden: got, raw }) if got == iden && raw == exact => ()
+    }
+    .labelled(exact)
+    .boxed()
+}
+
 /// The shared rendering choice for read-only inspection statements.
 pub fn inspection_format<'src>()
 -> impl Parser<'src, &'src [Token], InspectionFormat, extra::Err<ParseError<'src>>> + Clone {

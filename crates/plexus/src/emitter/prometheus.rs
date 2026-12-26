@@ -73,6 +73,16 @@ fn label_mappings<'src>()
         .delimited_by(tok(Token::LBrace), tok(Token::RBrace))
 }
 
+fn exposition_value_fields() -> &'static [ClosedValueField] {
+    defined_names(ConnectorKind::Prometheus)
+        .values_for(EmitterEntityKind::Prometheus(
+            PrometheusEmitterEntity::Exposition,
+        ))
+        .assured("PROMETHEUS EXPOSITION EMITTER declares its closed VALUES")
+        .shapes[0]
+        .fields
+}
+
 pub(super) fn exposition_body<'src>() -> impl Parser<
     'src,
     &'src [Token],
@@ -84,7 +94,7 @@ pub(super) fn exposition_body<'src>() -> impl Parser<
             .then(metric_clause())
             .then(max_series_clause())
             .then_ignore(kw(Identifier::Values))
-            .then(value_mappings())
+            .then(closed_value_mappings(exposition_value_fields()))
             .then(
                 kw(Identifier::Labels)
                     .ignore_then(label_mappings())
@@ -109,7 +119,7 @@ pub(super) fn change<'src>()
     let metric = metric_clause().map(PrometheusExpositionEmitterChange::Metric);
     let max_series = max_series_clause().map(PrometheusExpositionEmitterChange::MaxSeries);
     let values = kw(Identifier::Values)
-        .ignore_then(value_mappings())
+        .ignore_then(closed_value_mappings(exposition_value_fields()))
         .map(PrometheusExpositionEmitterChange::Values);
     let labels = kw(Identifier::Labels)
         .ignore_then(label_mappings())
@@ -152,20 +162,26 @@ mod tests {
         for source in [
             "CREATE PROMETHEUS EXPOSITION EMITTER orders_total FROM orders TO orders_metrics \
              METRIC 'orders_total' HELP 'Completed orders' COUNTER MAX SERIES 10000 VALUES { \
-             'value' = 1 } LABELS { 'region' = input.region, 'status' = input.status } FLUSH \
+             value = 1 } LABELS { 'region' = input.region, 'status' = input.status } FLUSH \
              IMMEDIATE ON REJECTED ERROR LOG;",
             "CREATE PROMETHEUS EXPOSITION EMITTER queue_depth FROM orders TO orders_metrics \
-             METRIC 'queue_depth' GAUGE MAX SERIES 64 VALUES { 'value' = input.depth } FLUSH \
+             METRIC 'queue_depth' GAUGE MAX SERIES 64 VALUES { value = input.depth } FLUSH \
              IMMEDIATE;",
         ] {
             let statement = parse_statement(source).assured("exposition emitter parses");
             assert_reads_back_canonically(&statement);
         }
 
+        let alter = parse_statement(
+            "ALTER PROMETHEUS EXPOSITION EMITTER orders_total SET VALUES { value = input.count };",
+        )
+        .assured("exposition ALTER SET VALUES parses");
+        assert_reads_back_canonically(&alter);
+
         let counter = created_exposition(
             "CREATE PROMETHEUS EXPOSITION EMITTER orders_total FROM orders TO orders_metrics \
              METRIC 'orders_total' HELP 'Completed orders' COUNTER MAX SERIES 10000 VALUES { \
-             'value' = 1 } LABELS { 'region' = input.region } FLUSH IMMEDIATE;",
+             value = 1 } LABELS { 'region' = input.region } FLUSH IMMEDIATE;",
         );
         assert_eq!(counter.endpoint.as_str(), "orders_metrics");
         assert_eq!(counter.metric.name.as_str(), "orders_total");
@@ -181,36 +197,45 @@ mod tests {
         for source in [
             // MODE is refused
             "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC 'm' COUNTER MAX \
-             SERIES 10 MODE NO ACK RETRY POLICY BACKOFF 1s MAX 5s VALUES { 'value' = 1 } FLUSH \
+             SERIES 10 MODE NO ACK RETRY POLICY BACKOFF 1s MAX 5s VALUES { value = 1 } FLUSH \
              IMMEDIATE;",
             // INSTANCES is refused
             "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders INSTANCES 2 TO ep METRIC 'm' \
-             COUNTER MAX SERIES 10 VALUES { 'value' = 1 } FLUSH IMMEDIATE;",
+             COUNTER MAX SERIES 10 VALUES { value = 1 } FLUSH IMMEDIATE;",
             // Empty HELP is refused
             "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC 'm' HELP '' COUNTER \
-             MAX SERIES 10 VALUES { 'value' = 1 } FLUSH IMMEDIATE;",
+             MAX SERIES 10 VALUES { value = 1 } FLUSH IMMEDIATE;",
             // Zero MAX SERIES is refused
             "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC 'm' COUNTER MAX \
-             SERIES 0 VALUES { 'value' = 1 } FLUSH IMMEDIATE;",
+             SERIES 0 VALUES { value = 1 } FLUSH IMMEDIATE;",
             // Invalid metric name
             "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC '1bad-name' COUNTER \
-             MAX SERIES 10 VALUES { 'value' = 1 } FLUSH IMMEDIATE;",
+             MAX SERIES 10 VALUES { value = 1 } FLUSH IMMEDIATE;",
             // Reserved and __-prefixed label names
             "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC 'm' COUNTER MAX \
-             SERIES 10 VALUES { 'value' = 1 } LABELS { 'domain' = input.a } FLUSH IMMEDIATE;",
+             SERIES 10 VALUES { value = 1 } LABELS { 'domain' = input.a } FLUSH IMMEDIATE;",
             "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC 'm' COUNTER MAX \
-             SERIES 10 VALUES { 'value' = 1 } LABELS { 'emitter' = input.a } FLUSH IMMEDIATE;",
+             SERIES 10 VALUES { value = 1 } LABELS { 'emitter' = input.a } FLUSH IMMEDIATE;",
             "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC 'm' COUNTER MAX \
-             SERIES 10 VALUES { 'value' = 1 } LABELS { '__name__' = input.a } FLUSH IMMEDIATE;",
+             SERIES 10 VALUES { value = 1 } LABELS { '__name__' = input.a } FLUSH IMMEDIATE;",
             "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC 'm' COUNTER MAX \
-             SERIES 10 VALUES { 'value' = 1 } LABELS { 'bad:label' = input.a } FLUSH IMMEDIATE;",
+             SERIES 10 VALUES { value = 1 } LABELS { 'bad:label' = input.a } FLUSH IMMEDIATE;",
+            // Closed VALUES refuses quoted, wrong-case, unknown and duplicate keys
+            "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC 'm' COUNTER MAX \
+             SERIES 10 VALUES { 'value' = 1 } FLUSH IMMEDIATE;",
+            "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC 'm' COUNTER MAX \
+             SERIES 10 VALUES { VALUE = 1 } FLUSH IMMEDIATE;",
+            "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC 'm' COUNTER MAX \
+             SERIES 10 VALUES { count = 1 } FLUSH IMMEDIATE;",
+            "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC 'm' COUNTER MAX \
+             SERIES 10 VALUES { value = 1, value = 2 } FLUSH IMMEDIATE;",
         ] {
             assert!(refused(source), "expected refusal for: {source}");
         }
         assert!(
             parse_create_emitter(
                 "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders INSTANCES 2 TO ep METRIC 'm' \
-                 COUNTER MAX SERIES 10 VALUES { 'value' = 1 } FLUSH IMMEDIATE;"
+                 COUNTER MAX SERIES 10 VALUES { value = 1 } FLUSH IMMEDIATE;"
             )
             .is_err()
         );
@@ -224,10 +249,16 @@ mod tests {
             )
             .is_err()
         );
+        assert!(
+            parse_alter_emitter(
+                "ALTER PROMETHEUS EXPOSITION EMITTER e SET VALUES { 'value' = 1 };"
+            )
+            .is_err()
+        );
     }
 
     #[test]
-    fn completion_never_offers_mode_or_instances() {
+    fn completion_never_offers_mode_or_instances_and_offers_declared_value_key() {
         let after_max_series = "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC \
                                 'm' COUNTER MAX SERIES 10 ";
         let suggestions = suggest_create_emitter(after_max_series, after_max_series.len());
@@ -236,6 +267,13 @@ mod tests {
             "{suggestions:?}"
         );
         assert!(!suggestions.contains(&"MODE".to_owned()), "{suggestions:?}");
+
+        let after_values_open = "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders TO ep METRIC \
+                                 'm' COUNTER MAX SERIES 10 VALUES { ";
+        assert_eq!(
+            suggest_create_emitter(after_values_open, after_values_open.len()),
+            vec!["value"]
+        );
 
         let after_from = "CREATE PROMETHEUS EXPOSITION EMITTER e FROM orders ";
         let suggestions = suggest_create_emitter(after_from, after_from.len());
