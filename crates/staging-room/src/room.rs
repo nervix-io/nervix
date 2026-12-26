@@ -1,6 +1,17 @@
 //! One staging area as its users see it: a wait for room, a promise of room, and a copy kept only
 //! while nobody needs its room.
 
+#![cfg_attr(
+    nervix_lint,
+    nervix::context(
+        bounded,
+        key = "one node's staging area",
+        bound = "one synchronous change of the ledger; the guard never crosses an await, and \
+                 waiters are woken and copies dropped after it is released",
+        reason = "every user of the area asks for room and gives it back through it"
+    )
+)]
+
 use std::{
     collections::{BTreeMap, VecDeque},
     fmt,
@@ -22,16 +33,6 @@ pub struct StagingRoom {
     area: Arc<Area>,
 }
 
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        bounded,
-        key = "one node's staging area",
-        bound = "one synchronous change of the ledger; the guard never crosses an await, and \
-                 waiters are woken and copies dropped after it is released",
-        reason = "every user of the area asks for room and gives it back through it"
-    )
-)]
 struct Area {
     state: Mutex<State>,
 }
@@ -135,6 +136,11 @@ impl fmt::Debug for StagingRoom {
 
 impl Area {
     /// Changes the ledger, then wakes whoever that gave room and drops the copies it gave up.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "this module supplies the synchronous change of the ledger; \
+                                   local callback bodies remain analyzed")
+    )]
     fn change<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
         let mut state = self.state.lock();
         let changed = change(&mut state);
@@ -161,6 +167,13 @@ impl Area {
         changed
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "this module supplies the synchronous request to the ledger; local callback \
+                      bodies remain analyzed"
+        )
+    )]
     fn ask(
         area: &Arc<Self>,
         request: impl FnOnce(&mut Ledger) -> Result<RequestId, RoomRefusal>,
@@ -184,6 +197,13 @@ impl<'a> Dropping<'a> {
         Self { area, ended: false }
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "drops one copy its owner can do without, outside the area's lock; giving \
+                      its room back is one more bounded change of the ledger"
+        )
+    )]
     fn run(mut self) {
         while let Some(copy) = self.next() {
             // A copy that is gone already gave its room back.

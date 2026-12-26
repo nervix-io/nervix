@@ -70,7 +70,11 @@ impl StagingNeed {
     /// last block of the largest area a `u64` counts ends one byte beyond it, and is named by that
     /// largest count, so [`Self::of_file`] of the answer is this need again.
     pub(crate) fn bytes(self) -> u64 {
-        self.blocks.saturating_mul(STAGING_BLOCK_BYTES)
+        nervix_primitives::expect_lint!(
+            nervix::clamped_arithmetic,
+            "the largest count names a last block that ends one byte beyond it",
+            self.blocks.saturating_mul(STAGING_BLOCK_BYTES)
+        )
     }
 
     /// Half of this room, in whole blocks, which is none for a single block.

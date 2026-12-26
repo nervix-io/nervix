@@ -125,6 +125,13 @@ impl<D: StagedDestination> StagedSnapshotWriter<D> {
     }
 
     /// Where `length` more bytes end, refusing bytes past the most the output may hold.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the destination compares one end with the most it may hold; each \
+                      destination's own body remains analyzed"
+        )
+    )]
     fn end_of(&self, length: u64) -> Result<u64, Report<SnapshotStagingError>> {
         let Some(end) = self.written.checked_add(length) else {
             return Err(Report::new(SnapshotStagingError::Unaddressable));
@@ -135,6 +142,13 @@ impl<D: StagedDestination> StagedSnapshotWriter<D> {
 
     /// Write one already-admitted chunk behind the bytes before it, refusing bytes past the length
     /// the source declared.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the destination takes one admitted chunk without a charge of its own; each \
+                      destination's own body remains analyzed"
+        )
+    )]
     pub(crate) async fn write_chunk(
         &mut self,
         chunk: impl AdmittedBytes,
@@ -182,6 +196,11 @@ impl<D: StagedDestination> StagedSnapshotWriter<D> {
     ///
     /// A file with a slot is read once for its digest, one chunk at a time charged through
     /// `executor`, which may draw from its caller's allowance.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the destination completes one output under its caller's \
+                                   allowance; each destination's own body remains analyzed")
+    )]
     pub(crate) async fn finish_written(
         self,
         executor: &Executor,

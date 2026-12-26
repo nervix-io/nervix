@@ -174,10 +174,12 @@ impl StagedVolumeWriter {
 
     /// Where the open part ends once it holds `more` bytes.
     fn end_with(&self, more: u64) -> Result<u64, Report<SnapshotStagingError>> {
+        let unaddressable = || Report::new(SnapshotStagingError::Unaddressable);
         self.written
             .checked_add(self.part.length)
-            .and_then(|end| end.checked_add(more))
-            .ok_or_else(|| Report::new(SnapshotStagingError::Unaddressable))
+            .ok_or_else(unaddressable)?
+            .checked_add(more)
+            .ok_or_else(unaddressable)
     }
 
     /// The claim the operation's files draw on. One that was promised nothing claims the room of

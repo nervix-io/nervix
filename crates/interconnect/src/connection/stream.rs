@@ -107,6 +107,13 @@ pub struct IncomingByteStream {
 
 /// One chunk of a stream that still lies in the stream's receive window, which already pays for
 /// it. [`IncomingByteStream::next_received`] hands it out.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "the reader of a stream takes each chunk where the receive window holds it"
+    )
+)]
 #[derive(Debug)]
 pub struct ReceivedChunk(Bytes);
 

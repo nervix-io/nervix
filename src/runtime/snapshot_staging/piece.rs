@@ -89,11 +89,21 @@ impl PieceOutput {
         Self { start, room, file }
     }
 
+    /// How many bytes the piece keeps of an output that reached `position`: none before the piece
+    /// starts, and never more than its room.
+    fn kept_before(&self, position: u64) -> u64 {
+        match position.checked_sub(self.start) {
+            Some(reached) => reached.min(self.room),
+            None => 0,
+        }
+    }
+
     /// Where the bytes the output writes from `position` on belong.
     fn placed(&self, position: u64) -> Placed {
-        // Either distance is none once the output is on the other side of the piece's start.
-        let before = self.start.saturating_sub(position);
-        let position = position.saturating_sub(self.start).min(self.room);
+        let (before, position) = match self.start.checked_sub(position) {
+            Some(before) => (before, 0),
+            None => (0, self.kept_before(position)),
+        };
         let room = self
             .room
             .checked_sub(position)
@@ -146,8 +156,7 @@ impl StagedDestination for PieceOutput {
         executor: &Executor,
         length: u64,
     ) -> Result<StagedPiece, Report<SnapshotStagingError>> {
-        // Nothing is left for a piece that starts behind the output's end.
-        let kept = length.saturating_sub(self.start).min(self.room);
+        let kept = self.kept_before(length);
         Ok(StagedPiece {
             output_length: length,
             file: self.file.finish(executor, kept).await?,
