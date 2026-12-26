@@ -600,14 +600,16 @@ impl MaterializedPartitionMoves {
         let transition = self.transition.clone();
         let commands = self.commands.clone();
         let ended = self.releases.clone();
-        let offered = self
-            .accepted_offer
-            .as_ref()
-            .filter(|offer| offer.key == key)
-            .map(|offer| UsedBranch {
+        let offered = if let Some(offer) = &self.accepted_offer
+            && offer.key == key
+        {
+            Some(UsedBranch {
                 unit: transition.unit,
                 incarnation: offer.incarnation,
-            });
+            })
+        } else {
+            None
+        };
         nervix_primitives::task::spawn(async move {
             let result = if let Some(branch) = offered {
                 ended
@@ -969,10 +971,13 @@ impl MaterializedPartitionMoves {
     ) {
         let NewestRow { key, copies } = newest;
         let offer = self.take_accepted_offer(&key);
-        let offer_end = offer
-            .as_ref()
-            .filter(|offer| !offer.demanded)
-            .map(|_| self.reserve_offer_forget());
+        let offer_end = if let Some(offer) = &offer
+            && !offer.demanded
+        {
+            Some(self.reserve_offer_forget())
+        } else {
+            None
+        };
         let claim = UnofferedClaim {
             key,
             copies,

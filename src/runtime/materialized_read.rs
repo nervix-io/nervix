@@ -844,25 +844,6 @@ impl Runtime {
         self.materialized_unit_values(&read, unit, unit).await
     }
 
-    /// The installed transition matching the relay's read routes, if this is an inherited read.
-    fn materialized_read_transition(
-        &self,
-        routing: &DomainRoutingSnapshot,
-        domain: &DomainName,
-        relay: &RelayName,
-        current: RelayPartitioning,
-        unit: Unit,
-    ) -> Option<UnitPartitionTransition> {
-        if !current.is_inherited() {
-            return None;
-        }
-        let previous = routing.relay_previous_partitioning(relay)?;
-        let execution = self.inner.executions.get(domain)?;
-        let relay = NodeRef::new(ModelKind::Relay, relay);
-        let transition = UnitPartitionTransition::of(execution.revision.nodes.get(&relay)?, unit)?;
-        (transition.current == current && transition.previous == previous).then_some(transition)
-    }
-
     /// An external publisher supplies no field-hash contract. Cold lookups and transition reads
     /// inspect the already bound unit publications. When the tables identify which branch a
     /// row belongs to, the reader's branch takes precedence over copies of other branches.
@@ -902,30 +883,15 @@ impl Runtime {
         }
         let partitioning = routing.relay_partitioning(relay);
         let current = partitioning.unit_of(key).ok();
-        let mut transition = current.and_then(|unit| {
-            self.materialized_read_transition(routing, domain, relay, partitioning, unit)
-        });
-        let continuing_branch =
-            transition
-                .as_ref()
-                .zip(key.as_ref())
-                .is_some_and(|(transition, key)| {
-                    self.transition_branch_incarnation(domain, transition, key)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|incarnation| {
-                            !EpochLifetimes::of(transition.epoch).include(incarnation)
-                                && self.goes_on(
-                                    domain,
-                                    transition,
-                                    key,
-                                    UsedBranch {
-                                        unit: transition.unit,
-                                        incarnation,
-                                    },
-                                )
-                        })
-                });
+        let mut transition = if partitioning.is_inherited()
+            && let Some(unit) = current
+            && let Some(plan) = routing.relay_transitions.get(relay)
+        {
+            Some(UnitPartitionTransition::for_unit(plan, partitioning, unit))
+        } else {
+            None
+        };
+        let continuing_branch = self.read_continues_branch(domain, transition.as_ref(), key);
         let units = routing.materialized_units(relay);
         let mut selected = None::<Candidate>;
         let mut ambiguous = false;
@@ -965,16 +931,16 @@ impl Runtime {
                 return Ok(Some(record));
             }
             let origin = record.branch.as_ref().and_then(BranchKey::inherited_origin);
-            let home =
-                transition
-                    .as_mut()
-                    .zip(record.branch.as_ref())
-                    .and_then(|(transition, stored)| {
-                        transition.unit = unit;
-                        let copy = HeldCopy::under(stored, transition);
-                        self.partition_using(domain, transition, stored, copy)
-                            .map(|placed| placed.unit)
-                    });
+            let home = if let (Some(transition), Some(stored)) =
+                (transition.as_mut(), record.branch.as_ref())
+            {
+                transition.unit = unit;
+                let copy = HeldCopy::under(stored, transition);
+                self.partition_using(domain, transition, stored, copy)
+                    .map(|placed| placed.unit)
+            } else {
+                None
+            };
             let reader_branch = home.is_some_and(|home| Some(home) == current);
             another_branch |= home.is_some_and(|home| Some(home) != current);
             several_rows |= selected.is_some();
@@ -1009,6 +975,32 @@ impl Runtime {
             }));
         }
         Ok(selected.map(|candidate| candidate.record))
+    }
+
+    /// Whether the read's partition goes on with a branch that began before this change.
+    fn read_continues_branch(
+        &self,
+        domain: &DomainName,
+        transition: Option<&UnitPartitionTransition>,
+        key: &Option<BranchKey>,
+    ) -> bool {
+        let (Some(transition), Some(key)) = (transition, key) else {
+            return false;
+        };
+        let Ok(Some(incarnation)) = self.transition_branch_incarnation(domain, transition, key)
+        else {
+            return false;
+        };
+        !EpochLifetimes::of(transition.epoch).include(incarnation)
+            && self.goes_on(
+                domain,
+                transition,
+                key,
+                UsedBranch {
+                    unit: transition.unit,
+                    incarnation,
+                },
+            )
     }
 
     /// The values `read` asks for, from the row `unit` of the relay holds for its key: locally,
