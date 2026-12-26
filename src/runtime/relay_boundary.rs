@@ -58,6 +58,11 @@ pub(super) use delivery_channel::RelayDeliveryChannel;
 #[path = "relay_boundary_owner_delivery.rs"]
 mod owner_delivery;
 pub(super) use owner_delivery::{DeliveryProducer, OwnerDelivery, OwnerEntry};
+#[path = "relay_boundary_swap_handoff.rs"]
+mod swap_handoff;
+pub(super) use swap_handoff::{
+    DeferredLocalAdmission, DeferredOwnerDeliveries, LostOwnerHandoffGuard,
+};
 #[path = "relay_boundary_hand_on.rs"]
 mod hand_on;
 use hand_on::{RelayOwnerBatchHandOn, RelayOwnerDelivery};
@@ -163,6 +168,10 @@ pub(super) struct RelayBoundaryServices {
     /// Record ACK roots retain this domain drain tracker after the relay service's borrow ends.
     pub(super) domain_ack_tracker: Arc<AckRootTracker>,
     channels: RelayChannels,
+    /// Deferred owner deliveries shared across repartitions of this relay on this node.
+    pub(super) deferred_owner_deliveries: Arc<DeferredOwnerDeliveries>,
+    /// Epoch of this `RelayBoundaryServices` instance within `deferred_owner_deliveries`.
+    pub(super) deferred_services_epoch: u64,
     /// Whether the last change to this node's attached consumers of the relay was a drop that
     /// removed some. A batch the relay's owner on another node routed here for a consumer the drop
     /// destroyed, before that owner applied the drop, finds no attached consumer: its share is
@@ -1522,66 +1531,13 @@ impl RelayBoundaryServices {
             .get(&unit)
             .map(|consumers| &consumers.audiences.dispatch_gate)
     }
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "execution binding retains all declared unit audiences and gates once"
-        )
-    )]
-    pub(super) fn new(
-        fanout: RelayBoundaryFanout,
-        attached_runtime_consumer_count: usize,
-        detached_runtime_consumer_count: usize,
-        remote_runtime_consumers: Vec<RemoteRuntimeConsumer>,
-        remote_dispatcher: Option<StdArc<RemoteDispatcher>>,
-        partitioning: RelayPartitioning,
-        domain_ack_tracker: Arc<AckRootTracker>,
-    ) -> Self {
-        let unit_runtime_consumers = partitioning
-            .units()
-            .into_iter()
-            .filter(|unit| *unit != Unit::SINGLE)
-            .map(|unit| {
-                (
-                    unit,
-                    UnitRuntimeConsumers {
-                        audiences: fanout.consumers().unit_audiences(unit),
-                        attached: AtomicUsize::new(0),
-                        detached: AtomicUsize::new(0),
-                    },
-                )
-            })
-            .collect();
-        // The dispatcher carries the timing its node installs. Services built without one reach no
-        // other node, so their deliveries keep the default timing a node holds before it installs
-        // its committed parameters.
-        let remote_ack_timing = match &remote_dispatcher {
-            Some(dispatcher) => dispatcher.registry.ack_timing().clone(),
-            None => SharedRemoteAckTiming::default(),
-        };
-        Self {
-            fanout,
-            attached_runtime_consumer_count: AtomicUsize::new(attached_runtime_consumer_count),
-            detached_runtime_consumer_count: AtomicUsize::new(detached_runtime_consumer_count),
-            unit_runtime_consumers,
-            remote_runtime_consumers: ArcSwap::from_pointee(remote_runtime_consumers),
-            remote_dispatcher,
-            remote_ack_timing,
-            partitioning,
-            owners: ArcSwap::from_pointee(RelayOwnerRoutes::default()),
-            domain_ack_tracker,
-            channels: RelayChannels::for_units(&partitioning.units()),
-            attached_consumers_dropped: AtomicBool::new(false),
-            dropped: AtomicBool::new(false),
-        }
-    }
 
     /// Records that a drop removed the relay. The drop marks the relay before it stops the owner
     /// tasks whose exit removes and closes their buffers, so a delivery that finds its owner buffer
     /// gone or closed reads the mark set.
     pub(super) fn mark_dropped(&self) {
         self.dropped.store(true, Ordering::SeqCst);
+        self.deferred_owner_deliveries.mark_dropped();
         self.fanout.clear_unplaced_consumers();
     }
 
@@ -1670,7 +1626,8 @@ impl RelayBoundaryServices {
         )
     )]
     pub(super) fn repartitioned(&self, partitioning: RelayPartitioning) -> Self {
-        let services = Self::new(
+        let epoch = self.deferred_owner_deliveries.allocate_repartition_epoch();
+        let services = Self::with_deferred_handoff(
             self.fanout.clone(),
             0,
             0,
@@ -1678,6 +1635,8 @@ impl RelayBoundaryServices {
             self.remote_dispatcher.clone(),
             partitioning,
             self.domain_ack_tracker.clone(),
+            self.deferred_owner_deliveries.clone(),
+            epoch,
         );
         services.replace_owner_routes(self.owners.load().as_ref().clone());
         services
@@ -1705,6 +1664,7 @@ impl RelayBoundaryServices {
         // Routes that keep every owner still take the revision that confirmed them, which the
         // deliveries that follow them name.
         self.owners.store(StdArc::new(routes));
+        self.deferred_owner_deliveries.notify_routes_changed();
     }
 
     /// A committed forced move cannot drain through its fenced former owner. Retire only a
@@ -1729,7 +1689,7 @@ impl RelayBoundaryServices {
         routes: &RelayOwnerRoutes,
         consumers: &[RemoteRuntimeConsumer],
         leaving: &BTreeSet<Unit>,
-    ) {
+    ) -> Vec<Unit> {
         let mut moved_owners = self.owners.load().changed_units(routes);
         moved_owners.retain(|unit| !leaving.contains(unit));
         let installed_consumers = self.remote_runtime_consumers.load();
@@ -1749,6 +1709,7 @@ impl RelayBoundaryServices {
         );
         self.channels
             .fence_routing_of(&changed, &moved_owners, &removed_consumers);
+        changed
     }
 
     /// Withdraws every consumer and subscriber node of the units `leaving` names from their owners
@@ -1866,6 +1827,8 @@ impl RelayBoundaryServices {
     }
 
     pub(super) fn retire_channels(&self) {
+        self.deferred_owner_deliveries
+            .retire_if_current(self.deferred_services_epoch);
         self.channels.retire_all();
     }
 
@@ -1897,6 +1860,13 @@ impl RelayBoundaryServices {
         unit: Unit,
         entry: OwnerEntry,
     ) -> RelayDispatchResult {
+        if entry == OwnerEntry::Produced {
+            // Preserve per-branch FIFO order after a dead-owner swap without holding any relay
+            // gate permit while deferred batches drain into the replacement owner.
+            self.deferred_owner_deliveries
+                .wait_until_drained(&batch.key)
+                .await;
+        }
         // Counted from the first time the batch finds no room until the relay takes it or the
         // attempt ends.
         let mut waiting = None;
