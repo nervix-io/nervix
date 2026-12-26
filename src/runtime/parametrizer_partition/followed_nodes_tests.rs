@@ -429,7 +429,7 @@ impl InstalledPartition {
         let service = self.service();
         let mut owner = service.owner.lock().await;
         let owner = owner.as_mut().expect("this node owns the partition");
-        owner.limit = NonZeroUsize::MIN;
+        owner.limit = Some(NonZeroUsize::MIN);
     }
 
     /// Has the owner on this node look at its branches between two scans.

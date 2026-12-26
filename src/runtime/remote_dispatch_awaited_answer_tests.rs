@@ -17,14 +17,15 @@
 use nervix_primitives::time::timeout;
 
 use super::{
-    receiver_restart_tests::{HANG_GUARD, ReceiverRun, RestartingReceiver},
+    receiver_restart_tests::{HANG_GUARD, RestartingReceiver},
     *,
 };
 use crate::{
     runtime::test_fixtures::{
         counted_branch, domain, install_test_domain_execution, install_unpaced_test_domain, named,
-        quiesce_test_batch, string_branch_key, tenant_parametrizer_schedule, test_parametrization,
-        test_relay_boundary_services, test_schema,
+        quiesce_test_batch, receiver_run::ReceiverRun, string_branch_key,
+        tenant_parametrizer_schedule, test_parametrization, test_relay_boundary_services,
+        test_schema,
     },
     runtime_ack::{AckCompletion, AckOutcome, AckRootTracker, AckSet},
     runtime_schema::{RuntimeValue, test_runtime_row},
@@ -106,7 +107,7 @@ async fn a_row_the_relays_owner_admitted_is_counted_by_the_owner_alone() {
     let relay = named("orders");
     let (delivery, delivered) = tokio::join!(
         services.dispatch_to_owner(&domain, &relay, &batch, Unit::SINGLE),
-        run.admit_next_payload(),
+        run.admit_next_batch(),
     );
     assert!(matches!(delivery, OwnerDelivery::Admitted), "{delivery:?}");
     batch.ack_success();
@@ -134,7 +135,7 @@ async fn a_row_a_consumer_elsewhere_admitted_is_counted_by_the_consumer_alone() 
     let (mut batch, source) = accepted_row(&acme);
 
     let faults = receiver.dispatcher().fault_injection.clone();
-    let (_owner, owner_stop) = watch::channel(false);
+    let (_owner, owner_stop) = watch::channel(RelayOwnerOrder::Serve);
     let domain = domain("default");
     let (handed_on, delivered) = tokio::join!(
         services.fanout_owner_batch(
@@ -145,7 +146,7 @@ async fn a_row_a_consumer_elsewhere_admitted_is_counted_by_the_consumer_alone() 
             &faults,
             &owner_stop,
         ),
-        run.admit_next_payload(),
+        run.admit_next_batch(),
     );
     handed_on.assured("the consumer's node admits the batch");
     drop(batch);

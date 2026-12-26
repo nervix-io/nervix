@@ -48,8 +48,8 @@ use super::{ObservedDomainTick, Runtime};
 
 #[path = "domain_lifecycle.rs"]
 mod lifecycle;
-use lifecycle::PausedCapture;
-pub(super) use lifecycle::{DomainStopping, DomainTaskState};
+pub(super) use lifecycle::{DomainStopping, DomainTaskState, PausedUnits};
+use lifecycle::{PauseNotes, PausedCapture};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub(crate) enum DomainClockAccessError {
@@ -137,7 +137,7 @@ enum DomainClockSource {
     /// The clock of a check: it reads exactly the instant the check holds it at, and moves only
     /// when the check holds it at another, whatever the time on the host. It paces nothing, so an
     /// observer and ingestion see it as unpaced.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "benchmarks"))]
     Held(Timestamp),
 }
 
@@ -145,7 +145,7 @@ impl DomainClockSource {
     fn now(&self, domain: &DomainName, wall_now: Timestamp) -> DomainClockAccessResult<Timestamp> {
         match self {
             Self::Unpaced => Ok(wall_now),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "benchmarks"))]
             Self::Held(instant) => Ok(*instant),
             Self::Paced { mapping, .. } => mapping.logical_time_at(wall_now).change_context(
                 DomainClockAccessError::Arithmetic {
@@ -167,7 +167,7 @@ impl DomainClockSource {
             // A held clock reaches `target` only when its check holds it there, and that replaces
             // the installation, which wakes every waiter. Until then a waiter reads it again after
             // the logical delta, as it reads an unpaced clock.
-            #[cfg(test)]
+            #[cfg(any(test, feature = "benchmarks"))]
             Self::Held(_) => Ok(target.duration_since(current).unwrap_or(Duration::ZERO)),
             Self::Paced { mapping, .. } => mapping
                 .wall_duration_until(current, target)
@@ -237,7 +237,7 @@ impl DomainClockInstallation {
                 generation: *generation,
                 state: DomainClockObservedState::Unpaced,
             }),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "benchmarks"))]
             Self::Installed {
                 generation,
                 source: DomainClockSource::Held(_),
@@ -308,9 +308,9 @@ struct DomainClockPublication {
     /// Where the domain stops on account of the save of the node this clock runs on: nowhere while
     /// that node serves. A saving node never serves again, so every replacement keeps the mark.
     node_save: DomainStopping,
-    /// Whether this node has begun to capture the domain for the backup that paused it. A
-    /// replacement keeps the mark only with the same `task_state`, so the mark ends with the pause.
-    capture: PausedCapture,
+    /// What this node notes about the domain's present pause. A replacement keeps the notes only
+    /// with the same `task_state`, so they end with the pause.
+    pause: PauseNotes,
     installation: DomainClockInstallation,
     /// Shared with a replacement only when that replacement keeps the same generation installed,
     /// so reads of that generation cannot decrease even when they race the replacement. Every
@@ -324,7 +324,7 @@ impl DomainClockPublication {
         Self {
             task_state: None,
             node_save: DomainStopping::Nowhere,
-            capture: PausedCapture::NotBegun,
+            pause: PauseNotes::at_the_beginning(),
             installation,
             watermark: Arc::new(DomainClockReadWatermark::new()),
         }
@@ -341,10 +341,10 @@ impl DomainClockPublication {
         if self.installation == *installation && keeps_state {
             return None;
         }
-        let capture = if keeps_state {
-            self.capture
+        let pause = if keeps_state {
+            self.pause
         } else {
-            PausedCapture::NotBegun
+            PauseNotes::at_the_beginning()
         };
         if let Some(generation) = self.installation.installed_generation()
             && installation.installed_generation() == Some(generation)
@@ -352,7 +352,7 @@ impl DomainClockPublication {
             return Some(Self {
                 task_state: task_state.clone(),
                 node_save: self.node_save,
-                capture,
+                pause,
                 installation: installation.clone(),
                 watermark: self.watermark.clone(),
             });
@@ -360,7 +360,7 @@ impl DomainClockPublication {
         let mut successor = Self::new(installation.clone());
         successor.task_state = task_state.clone();
         successor.node_save = self.node_save;
-        successor.capture = capture;
+        successor.pause = pause;
         Some(successor)
     }
 
@@ -374,16 +374,34 @@ impl DomainClockPublication {
         Some(Self {
             task_state: self.task_state.clone(),
             node_save,
-            capture: self.capture,
+            pause: self.pause,
             installation: self.installation.clone(),
             watermark: self.watermark.clone(),
         })
     }
 
     /// The publication that marks this one's paused domain as captured by its node from now on, or
-    /// `None` when this publication already carries the mark or its domain is not paused. It keeps
-    /// the installation, so it shares the watermark.
+    /// `None` when this publication already carries the mark or its domain is not paused.
     fn capturing(&self) -> Option<Self> {
+        self.noting(PauseNotes {
+            capture: PausedCapture::Begun,
+            ..self.pause
+        })
+    }
+
+    /// The publication that says what the units of this one's paused domain do on its node, or
+    /// `None` when this publication already says so or its domain is not paused.
+    fn with_units(&self, units: PausedUnits) -> Option<Self> {
+        self.noting(PauseNotes {
+            units,
+            ..self.pause
+        })
+    }
+
+    /// The publication with the notes `pause` about this one's paused domain, or `None` when it
+    /// would change nothing or the domain is not paused. It keeps the installation, so it shares the
+    /// watermark.
+    fn noting(&self, pause: PauseNotes) -> Option<Self> {
         let paused = matches!(
             &self.task_state,
             Some(DomainTaskState {
@@ -391,13 +409,13 @@ impl DomainClockPublication {
                 ..
             })
         );
-        if !paused || self.capture == PausedCapture::Begun {
+        if !paused || self.pause == pause {
             return None;
         }
         Some(Self {
             task_state: self.task_state.clone(),
             node_save: self.node_save,
-            capture: PausedCapture::Begun,
+            pause,
             installation: self.installation.clone(),
             watermark: self.watermark.clone(),
         })
@@ -537,7 +555,7 @@ impl DomainClockLifecycle {
 
     /// Installs generation one with its clock held at `instant`, for a check that needs nothing else
     /// of the clock's domain.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "benchmarks"))]
     pub(in crate::runtime) fn install_held(&self, instant: Timestamp) {
         self.replace(DomainClockInstallation::Installed {
             generation: 1,
@@ -669,7 +687,7 @@ impl DomainClockLifecycle {
     /// The successor is derived from the publication it replaces and stored only while that
     /// publication is still current, so an unchanged installation wakes no waiter and a watermark
     /// is shared only across the replacement it was derived for.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "benchmarks"))]
     fn replace(&self, installation: DomainClockInstallation) {
         let task_state = self.inner.published.load().task_state.clone();
         self.replace_with_task_state(installation, task_state);
@@ -685,7 +703,7 @@ impl DomainClockLifecycle {
             let Some(successor) = current.successor(&installation, &task_state) else {
                 return;
             };
-            let capture_ended = successor.capture != current.capture;
+            let capture_ended = successor.pause.capture != current.pause.capture;
             let previous = self
                 .inner
                 .published
@@ -822,7 +840,7 @@ impl DomainClock {
         let snapshot = self.observe(source, &published.watermark)?;
         let window = match source {
             DomainClockSource::Unpaced => None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "benchmarks"))]
             DomainClockSource::Held(_) => None,
             DomainClockSource::Paced {
                 mapping,

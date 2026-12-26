@@ -19,7 +19,15 @@ use std::{
 
 use nervix_primitives::{sync::StdArc, unmodeled::sync::OnceLock};
 
+pub(super) mod counting_guest;
+pub(super) mod node_worker_stack;
 mod owner_questions;
+pub(super) mod receiver_run;
+// The tests that change a running domain also fail and pause its swaps through the swap fault
+// injection, which only a test build carries.
+#[cfg(feature = "testing")]
+pub(super) mod running_domain;
+pub(super) mod scheduled_domains;
 
 pub(in crate::runtime) const STUPID_CHANNEL_CAPACITY_REMOVE_ME: NonZeroUsize = NonZeroUsize::MIN;
 
@@ -48,6 +56,7 @@ use nervix_wasm::{
     WasmAckSidecar, WasmEnvelope, WasmOutputColumnRef, WasmOutputRow, WasmRoutedOutput,
 };
 
+pub(super) use self::scheduled_domains::{scheduled_single_partition, scheduled_statements};
 use super::{
     branch_work::ViewGeneration,
     wasm_output::{WasmMaterializedOutput, WasmOutputError, WasmOutputValidator},
@@ -82,122 +91,33 @@ pub(super) fn scheduled_unit_without_reads(
 ) -> ScheduledNodeTask {
     let (reads, _unread) =
         mpsc::channel(crate::runtime::processor_branch_task::PROCESSOR_UNIT_READ_CAPACITY);
-    let (held_rows, _unit) = watch::channel(HeldRowOrdering::Continues);
-    let (_restore, restore) = watch::channel(UnitRestore::Done);
+    let (_restoring, restore) = watch::channel(UnitRestore::Finished);
+    let (course, _unit) = watch::channel(UnitCourse::RunsOn);
+    let (tenure, _unit) = watch::channel(UnitTenure::Stays);
     ScheduledNodeTask {
         commands,
         reads,
+        restore,
         change_turn: crate::runtime::state_change::ChangeTurn::default(),
         claim_turn: crate::runtime::partition_holdings::ClaimStepTurn::default(),
-        held_rows,
-        restore,
+        course,
+        tenure,
         task,
     }
 }
 
-/// The held-row ordering of a unit whose key never ends, for a test that dispatches a unit's input
-/// without the unit's handle: nothing publishes on it, so a branch reads `Continues` and stops
-/// watching.
-pub(super) fn continuing_held_rows() -> watch::Receiver<HeldRowOrdering> {
-    let (_unit, held_rows) = watch::channel(HeldRowOrdering::Continues);
-    held_rows
+/// The course of a unit that runs on for good, for a test that dispatches a unit's input without the
+/// unit's handle: nothing publishes on it, so a branch reads `RunsOn` and stops watching.
+pub(super) fn course_that_runs_on() -> watch::Receiver<UnitCourse> {
+    let (_unit, course) = watch::channel(UnitCourse::RunsOn);
+    course
 }
 
-/// A compiled guest of the unparametrized `counting_guest` processor, with what an instance of one
-/// of its branches starts from.
-pub(super) struct CountingGuest {
-    pub(super) compiled: super::WasmCompiledBranchProcessor,
-    pub(super) module: super::WasmBranchModule,
-    pub(super) limits: nervix_models::WasmProcessorLimits,
-    pub(super) init: nervix_wasm::WasmBranchInit,
-}
-
-impl CountingGuest {
-    /// Compiles a guest whose `nervix_load_state` and `nervix_dump_state` run `load` and `dump`.
-    /// Its every other export succeeds without emitting anything. Its memory starts with one page,
-    /// and its buffer begins at offset 1024.
-    pub(super) async fn compile(
-        executor: &nervix_execution::Executor,
-        load: &str,
-        dump: &str,
-    ) -> Self {
-        let wat = format!(
-            r#"
-            (module
-                (memory (export "memory") 1)
-                (func (export "nervix_buffer_ptr") (result i32) i32.const 1024)
-                (func (export "nervix_alloc") (param i32) (result i32) i32.const 1024)
-                (func (export "nervix_init") (param i32 i32) (result i32) i32.const 0)
-                (func (export "nervix_current_domain_time_nanos") (result i64) i64.const 0)
-                (func (export "nervix_process_batch") (param i32 i32) (result i32) i32.const 0)
-                (func (export "nervix_on_timeout") (param i64) (result i32) i32.const 0)
-                (func (export "nervix_flush") (result i32) i32.const 0)
-                (func (export "nervix_read_emit") (result i32) i32.const 0)
-                (func (export "nervix_dump_state") (result i32) {dump})
-                (func (export "nervix_load_state") (param i32 i32) (result i32) {load})
-                (func (export "nervix_reset_state") (result i32) i32.const 0)
-                (func (export "nervix_describe_state") (result i32) i32.const 0)
-                (func (export "nervix_global_error_ptr") (result i32) i32.const 2048)
-                (func (export "nervix_global_error_len") (result i32) i32.const 0)
-                (func (export "nervix_clear_global_error") (result i32) i32.const 0)
-            )
-            "#
-        );
-        let runtime = nervix_wasm::WasmRuntime::new(nervix_wasm::WasmRuntimeConfig::default())
-            .assured("the default WASM runtime configures");
-        let compiled = runtime
-            .compile_processor(executor, wat)
-            .await
-            .assured("the fixture module compiles");
-        Self {
-            compiled: super::WasmCompiledBranchProcessor {
-                compiled: Arc::new(compiled),
-            },
-            module: super::WasmBranchModule {
-                processor: named("counting_guest"),
-                branch: None,
-                resource: nervix_models::ResourceId::new(
-                    named("events"),
-                    named("counting_guest"),
-                    1,
-                ),
-                file: "guest.wasm".to_string(),
-            },
-            limits: nervix_models::WasmProcessorLimits {
-                max_fuel: nonzero_ext::nonzero!(1_000_000u64),
-                max_memory_bytes: nonzero_ext::nonzero!(16_777_216u64),
-                max_table_elements: 0,
-            },
-            init: nervix_wasm::WasmBranchInit {
-                domain_name: "events".to_string(),
-                domain_type: "runtime".to_string(),
-                branch_key: None,
-                input_schema: nervix_wasm::WasmProcessorSchema {
-                    name: "counts".to_string(),
-                    fields: Vec::new(),
-                },
-                output_schemas: Vec::new(),
-            },
-        }
-    }
-
-    /// An instance that starts without a saved state and takes its memory from `executor`.
-    pub(super) async fn instance(
-        &self,
-        executor: &nervix_execution::Executor,
-    ) -> super::WasmLiveInstance {
-        self.compiled
-            .instantiate_branch(
-                executor,
-                self.module.clone(),
-                self.limits,
-                self.init.clone(),
-                Timestamp::from_unix_nanos(0),
-                None,
-            )
-            .await
-            .assured("a guest whose exports succeed starts")
-    }
+/// The tenure of a unit that nobody asks to hand over, for a test that dispatches a unit's input
+/// without the unit's handle.
+pub(super) fn staying_unit() -> watch::Receiver<UnitTenure> {
+    let (_unit, tenure) = watch::channel(UnitTenure::Stays);
+    tenure
 }
 
 /// Duration text `humantime` panicked on instead of refusing: spans that add up to the last second
@@ -1601,17 +1521,20 @@ impl EntrypointTestDomain<'_> {
                 nervix_models::RelayParametrization::unparametrized()
             } else {
                 let parametrizer = named::<ParametrizerName>(&format!("by_{relay}"));
-                nodes.push(NodeSchedule::new(
-                    nervix_models::Model::Parametrizer(CreateParametrizer {
-                        labels: Default::default(),
-                        name: parametrizer.clone(),
-                        schema: named("entrypoint_branch"),
-                        ttl: "5m".to_string(),
-                        partitions: nervix_models::ParametrizerPartitions::ONE,
-                        max_branches: nonzero_ext::nonzero!(1024u64),
-                    }),
-                    fingerprint,
-                ));
+                nodes.push(
+                    NodeSchedule::new(
+                        nervix_models::Model::Parametrizer(CreateParametrizer {
+                            labels: Default::default(),
+                            name: parametrizer.clone(),
+                            schema: named("entrypoint_branch"),
+                            ttl: "5m".to_string(),
+                            partitions: nervix_models::ParametrizerPartitions::ONE,
+                            max_branches: nonzero_ext::nonzero!(1024u64),
+                        }),
+                        fingerprint,
+                    )
+                    .with_resolved_parametrization(Some(self.parametrization(relay))),
+                );
                 nervix_models::RelayParametrization::parametrized_by(parametrizer)
             };
             nodes.push(
@@ -1747,8 +1670,8 @@ pub(super) fn scheduled_model(model: nervix_models::Model) -> NodeSchedule {
         )
 }
 
-/// The graph node that `statement` creates, scheduled as [`scheduled_model`] schedules its Model.
-/// The statement names no resource.
+/// The graph node that `statement` creates, scheduled as [`scheduled_model`] schedules its Model. A
+/// statement that binds a resource names its version.
 pub(super) fn scheduled_statement(statement: &str) -> NodeSchedule {
     let Statement::Create(created) = nervix_plexus::statement::parse_statement(statement)
         .assured("the fixture uses complete current statements")
@@ -1756,36 +1679,12 @@ pub(super) fn scheduled_statement(statement: &str) -> NodeSchedule {
         panic!("the fixture only creates graph Models");
     };
     let model: nervix_models::Model = (*created.body)
-        .try_map_resource_versions(|_, _| -> Result<u64, std::convert::Infallible> {
-            unreachable!("these literal statements bind no resources")
+        .try_map_resource_versions(|resource, requested| match requested {
+            nervix_models::RequestedResourceVersion::Number(version) => Ok(version),
+            nervix_models::RequestedResourceVersion::Latest => Err(resource.clone()),
         })
-        .assured("models without resource references need no resolution");
+        .assured("the fixture's statement names the version of each resource it binds");
     scheduled_model(model)
-}
-
-/// `domain` with `by_tenant`, a parametrizer of one partition which `owner` owns.
-pub(super) fn scheduled_single_partition(domain: &DomainName, owner: &str) -> ScheduledDomain {
-    let owner = named::<ClusterNodeName>(owner);
-    let key_schema = scheduled_model(nervix_models::Model::Schema(CreateSchema {
-        labels: Default::default(),
-        name: named("tenant_key"),
-        fields: vec![SchemaField {
-            name: named("tenant"),
-            ty: ParseAsType::String,
-            optional: false,
-            sensitive: false,
-        }],
-    }));
-    let parametrizer = scheduled_model(nervix_models::Model::Parametrizer(CreateParametrizer {
-        labels: Default::default(),
-        name: named("by_tenant"),
-        schema: named("tenant_key"),
-        ttl: "1h".to_string(),
-        partitions: nervix_models::ParametrizerPartitions::ONE,
-        max_branches: nonzero_ext::nonzero!(64u64),
-    }))
-    .placed_on(Some(owner.clone()), vec![owner]);
-    ScheduledDomain::new(domain.clone(), vec![key_schema, parametrizer], Vec::new())
 }
 
 fn assert_unparametrized_schedule_fixture(
@@ -1973,6 +1872,7 @@ fn install_test_execution(
             parametrized_entrypoints: HashMap::default(),
             endpoint_routes: HashMap::default(),
             node_tasks: HashMap::default(),
+            units_run_on_since: None,
             emitter_tasks: HashMap::default(),
             generator_tasks: HashMap::default(),
             reingestor_tasks: HashMap::default(),
@@ -2094,54 +1994,7 @@ pub(super) fn test_repartitioning_revision(
     epoch: &nervix_models::ParametrizerPartitionEpoch,
     followers: impl IntoIterator<Item = nervix_models::Model>,
 ) -> Arc<ExecutionRevision> {
-    let parametrizer = named::<ParametrizerName>("by_tenant");
-    let key = CreateSchema {
-        labels: Default::default(),
-        name: named("tenant_key"),
-        fields: vec![SchemaField {
-            name: named("tenant"),
-            ty: ParseAsType::String,
-            optional: false,
-            sensitive: false,
-        }],
-    };
-    let declared = match epoch.partitions {
-        nervix_models::ResolvedParametrizerPartitions::Direct(count) => {
-            nervix_models::ParametrizerPartitions::Direct(count)
-        }
-        nervix_models::ResolvedParametrizerPartitions::Inherited(_) => {
-            nervix_models::ParametrizerPartitions::Inherited
-        }
-    };
-    let mut units = epoch.partitions.units();
-    units.extend(epoch.holding_units());
-    let divided = |model: nervix_models::Model| {
-        NodeSchedule::new(model, SchemaFingerprint::from_digest([1; 32]))
-            .with_resolved_parametrization(Some(ResolvedParametrization::parametrized(
-                parametrizer.clone(),
-                key.clone(),
-                epoch.partitions,
-            )))
-            .with_units(&units)
-            .placed_on(Some(named("node-1")), vec![named("node-1")])
-    };
-    let mut nodes = test_event_relays(&[]);
-    nodes.push(scheduled_model(nervix_models::Model::Schema(key.clone())));
-    nodes.push(divided(nervix_models::Model::Parametrizer(
-        CreateParametrizer {
-            labels: Default::default(),
-            name: parametrizer.clone(),
-            schema: key.name.clone(),
-            ttl: "5m".to_string(),
-            partitions: declared,
-            max_branches: nonzero_ext::nonzero!(1024u64),
-        },
-    )));
-    for follower in followers {
-        nodes.push(divided(follower));
-    }
-    let scheduled = ScheduledDomain::new(domain.clone(), nodes, Vec::new())
-        .with_partition_epochs(BTreeMap::from([(parametrizer.clone(), epoch.clone())]));
+    let scheduled = scheduled_domains::scheduled_repartitioning(domain, epoch, "node-1", followers);
     ExecutionRevision::from_scheduled(&scheduled)
         .assured("the test fixture schedules a complete domain revision")
 }
@@ -2494,6 +2347,7 @@ pub(super) fn emitter_context() -> EmitterConnectorContext {
         client_stop: nervix_connector::ClientReceiveStop::default(),
         cut_report: Arc::default(),
         lost_in_flight: None,
+        exposition_registry: None,
         runtime,
         clock: test_domain_clock(&domain),
         domain,

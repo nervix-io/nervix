@@ -382,6 +382,9 @@ pub enum BatchUnavailability {
     /// Every request carries exactly one record.
     #[strum(to_string = "send one request per record")]
     OneRequestPerRecord,
+    /// Every row updates in-memory exposition series directly without a wire batch.
+    #[strum(to_string = "update in-memory exposition series directly")]
+    InMemoryExposition,
 }
 
 #[cfg(test)]

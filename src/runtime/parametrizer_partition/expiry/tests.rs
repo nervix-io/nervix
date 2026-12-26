@@ -4,22 +4,23 @@ use std::{num::NonZeroU16, slice};
 
 use futures_util::FutureExt as _;
 use nervix_models::{
-    AckMode, CreateDeduplicator, CreateRelay, CreateReorderer, CreateSchema, ErrorArms, Model,
-    NodeParametrization, NodeSchedule, ParseAsType, ProcessorInputs, ProcessorOutputs,
-    RelayParametrization, ResolvedParametrizerPartitions, SchemaField, SchemaFingerprint,
+    AckMode, CreateDeduplicator, CreateRelay, CreateReorderer, CreateSchema, CreateWindowProcessor,
+    ErrorArms, Model, NodeParametrization, NodeSchedule, ParseAsType, ProcessorInputs,
+    ProcessorOutputs, RelayParametrization, ResolvedParametrizerPartitions, SchemaField,
+    SchemaFingerprint, WindowBound, WindowStateLimit,
 };
 use nervix_primitives::sync::mpsc;
 use nonzero_ext::nonzero;
 
 use super::{
-    super::tests::{clock_at, subject, tenant},
+    super::tests::{clock_at, ordered, subject, tenant},
     *,
 };
 use crate::runtime::{
     DomainRoutingSnapshot, UnitRestore,
     test_fixtures::{
         install_test_domain_execution, named, scheduled_model, scheduled_unit_without_reads,
-        test_execution_revision, test_key_declaration,
+        test_execution_revision, test_key_declaration, window_outputs,
     },
 };
 
@@ -32,10 +33,10 @@ fn second(second: i64) -> Timestamp {
 fn owner_of(limit: usize) -> ParametrizerPartition {
     ParametrizerPartition::new(
         subject(),
-        NonZeroUsize::new(limit).expect("a positive limit"),
+        Some(NonZeroUsize::new(limit).expect("a positive limit")),
         TTL,
         Vec::new(),
-        BranchRegistry::new(),
+        tenant_order(),
         nervix_models::CheckpointLineage::new(1).into(),
     )
 }
@@ -128,8 +129,8 @@ pub(in crate::runtime::parametrizer_partition) fn remove_drained(
 fn a_branch_that_was_idle_for_its_ttl_drains_and_is_then_removed() {
     let mut owner = owner_of(4);
     let (acme, beta) = (tenant("acme"), tenant("beta"));
-    owner.place(acme.clone(), second(1));
-    owner.place(beta.clone(), second(4));
+    owner.place(ordered(&acme), second(1));
+    owner.place(ordered(&beta), second(4));
     let branch = branch_of(&owner, &acme);
     assert_eq!(
         owner.quiet_branches(second(5)),
@@ -168,8 +169,8 @@ fn a_branch_that_was_idle_for_its_ttl_drains_and_is_then_removed() {
 fn a_branch_counts_its_ttl_from_the_last_message_a_node_finished() {
     let mut owner = owner_of(4);
     let (acme, beta) = (tenant("acme"), tenant("beta"));
-    owner.place(acme.clone(), second(1));
-    owner.place(beta.clone(), second(1));
+    owner.place(ordered(&acme), second(1));
+    owner.place(ordered(&beta), second(1));
     let (acme, beta) = (branch_of(&owner, &acme), branch_of(&owner, &beta));
     let finished = NodeWork {
         finished_at: Some(second(8)),
@@ -205,7 +206,7 @@ fn a_branch_counts_its_ttl_from_the_last_message_a_node_finished() {
 fn output_a_branch_made_by_itself_does_not_keep_it_from_draining() {
     let mut owner = owner_of(4);
     let acme = tenant("acme");
-    owner.place(acme.clone(), second(1));
+    owner.place(ordered(&acme), second(1));
     let branch = branch_of(&owner, &acme);
     let emitting = NodeWork {
         generated: true,
@@ -245,7 +246,7 @@ fn output_a_branch_made_by_itself_does_not_keep_it_from_draining() {
 fn input_that_arrives_while_the_nodes_answer_keeps_the_branch() {
     let mut owner = owner_of(4);
     let acme = tenant("acme");
-    let incarnation = owner.place(acme.clone(), second(1)).incarnation;
+    let incarnation = owner.place(ordered(&acme), second(1)).incarnation;
     let quiet = owner.quiet_branches(second(6));
     assert_eq!(quiet.len(), 1);
 
@@ -260,8 +261,8 @@ fn input_that_arrives_while_the_nodes_answer_keeps_the_branch() {
 fn a_draining_branch_takes_no_input_and_keeps_its_place() {
     let mut owner = owner_of(2);
     let (acme, beta, gamma) = (tenant("acme"), tenant("beta"), tenant("gamma"));
-    let incarnation = owner.place(acme.clone(), second(1)).incarnation;
-    owner.place(beta.clone(), second(4));
+    let incarnation = owner.place(ordered(&acme), second(1)).incarnation;
+    owner.place(ordered(&beta), second(4));
     let branch = branch_of(&owner, &acme);
     let round = asked(&branch, [NodeWork::UNKNOWN; 2]);
     let (_, drain) = owner.drain_idle_branches(second(6), vec![round]);
@@ -271,7 +272,7 @@ fn a_draining_branch_takes_no_input_and_keeps_its_place() {
         !owner.report(&acme, incarnation, second(6)).0,
         "the entry point has to wait for the key's next branch"
     );
-    let placed = owner.place(gamma, second(6));
+    let placed = owner.place(ordered(&gamma), second(6));
     let changes = placed.publication.expect("a new branch is published");
     assert_eq!(
         kinds(&changes)[0],
@@ -284,8 +285,8 @@ fn a_draining_branch_takes_no_input_and_keeps_its_place() {
 fn a_key_that_moved_while_the_nodes_answered_is_left_to_its_new_partition() {
     let mut owner = owner_of(4);
     let (acme, beta) = (tenant("acme"), tenant("beta"));
-    owner.place(acme.clone(), second(1));
-    owner.place(beta.clone(), second(1));
+    owner.place(ordered(&acme), second(1));
+    owner.place(ordered(&beta), second(1));
     let (quiet, draining) = (branch_of(&owner, &acme), branch_of(&owner, &beta));
     let round = asked(&draining, [NodeWork::UNKNOWN; 2]);
     let (beta_drains, _) = owner.drain_idle_branches(second(6), vec![round]);
@@ -296,6 +297,7 @@ fn a_key_that_moved_while_the_nodes_answered_is_left_to_its_new_partition() {
         epoch: subject().epoch,
         current: RelayPartitioning::of_partitions(two),
         previous: RelayPartitioning::Whole,
+        holding: BTreeSet::new(),
         unit: Unit::SINGLE,
     };
     owner.transition = Some(OwnerTransition::begin(
@@ -334,8 +336,8 @@ fn a_key_that_moved_while_the_nodes_answered_is_left_to_its_new_partition() {
 fn an_owner_lists_each_branch_that_drains_and_each_one_it_removes() {
     let mut owner = owner_of(2);
     let (acme, beta) = (tenant("acme"), tenant("beta"));
-    owner.place(acme.clone(), second(1));
-    owner.place(beta.clone(), second(4));
+    owner.place(ordered(&acme), second(1));
+    owner.place(ordered(&beta), second(4));
     let (acme, beta) = (branch_of(&owner, &acme), branch_of(&owner, &beta));
     assert_eq!(owner.ended, []);
 
@@ -347,16 +349,16 @@ fn an_owner_lists_each_branch_that_drains_and_each_one_it_removes() {
         "rows of the branch can reach a session after its node heard of the drain"
     );
 
-    owner.place(tenant("gamma"), second(7));
+    owner.place(ordered(&tenant("gamma")), second(7));
     let gamma = branch_of(&owner, &tenant("gamma"));
-    owner.place(tenant("delta"), second(8));
+    owner.place(ordered(&tenant("delta")), second(8));
     assert_eq!(
         std::mem::take(&mut owner.ended),
         [beta],
         "the limit ends the branch that was idle for longest"
     );
 
-    owner.limit = NonZeroUsize::MIN;
+    owner.limit = Some(NonZeroUsize::MIN);
     assert!(owner.trim_to_limit(None).is_some());
     assert_eq!(owner.ended, [gamma]);
 }
@@ -365,7 +367,7 @@ fn an_owner_lists_each_branch_that_drains_and_each_one_it_removes() {
 fn a_draining_branch_waits_for_a_node_that_missed_the_decision_or_took_something() {
     let mut owner = owner_of(4);
     let acme = tenant("acme");
-    owner.place(acme.clone(), second(1));
+    owner.place(ordered(&acme), second(1));
     let branch = branch_of(&owner, &acme);
     let round = asked(&branch, [NodeWork::UNKNOWN; 2]);
     let (mut draining, _) = owner.drain_idle_branches(second(6), vec![round]);
@@ -394,14 +396,14 @@ fn a_node_names_a_finished_branch_once_and_again_after_it_took_in_the_whole_tabl
     let former = FormerViews::default();
     let mut owner = owner_of(4);
     let (acme, beta) = (tenant("acme"), tenant("beta"));
-    owner.place(acme.clone(), second(1));
-    owner.place(beta.clone(), second(1));
+    owner.place(ordered(&acme), second(1));
+    owner.place(ordered(&beta), second(1));
     let (acme, beta) = (branch_of(&owner, &acme), branch_of(&owner, &beta));
     let follower = ParametrizerPartitionService::new(
         subject(),
         None,
         node("node-1"),
-        RelayPartitioning::Whole,
+        tenant_order(),
         1,
         clock_at(second(10)),
         ServiceOrigin::default(),
@@ -456,7 +458,7 @@ fn a_node_without_a_table_names_each_branch_that_finishes_after_the_owners_quest
         subject(),
         None,
         named("node-1"),
-        RelayPartitioning::Whole,
+        tenant_order(),
         1,
         clock_at(second(10)),
         ServiceOrigin::default(),
@@ -653,8 +655,29 @@ fn deduplicator_model(name: &str) -> Model {
     })
 }
 
-/// Only a reorderer comes back with rows that are in motion, and only its unit for the partition can
-/// hold rows of the partition's branches.
+fn window_model(name: &str) -> Model {
+    let one_message = || WindowBound {
+        messages: Some(1),
+        duration: None,
+    };
+    Model::WindowProcessor(CreateWindowProcessor {
+        labels: Default::default(),
+        name: named(name),
+        from: ProcessorInputs::single(named("incoming")),
+        output_routes: window_outputs("outgoing", "SET rank = SUM(input.rank)"),
+        parametrized_by: NodeParametrization::unparametrized(),
+        width: one_message(),
+        step: one_message(),
+        state_limit: WindowStateLimit::Unbounded,
+        mode: AckMode::Attached,
+        filter_where: None,
+        materialized_state: Vec::new(),
+        error_arms: ErrorArms::NONE,
+    })
+}
+
+/// A reorderer comes back with rows that are in motion, and a window processor with a result that can
+/// be due. Only their units for the partition can have something of the partition's branches.
 #[test]
 fn an_owner_names_the_units_that_come_back_with_rows_of_its_partition() {
     let revision = revision_with(vec![
@@ -664,6 +687,7 @@ fn an_owner_names_the_units_that_come_back_with_rows_of_its_partition() {
             "tenants",
             ["node-2", "node-2"],
         ),
+        scheduled_by(window_model("totals"), "tenants", ["node-2", "node-1"]),
         scheduled_by(reorderer_model("foreign"), "regions", ["node-2", "node-2"]),
     ]);
     let partition = |index| BranchPartitionSubject {
@@ -673,19 +697,23 @@ fn an_owner_names_the_units_that_come_back_with_rows_of_its_partition() {
     let holders =
         |index| RowHolders::scheduled(&revision, &partition(index)).expect("every unit has a node");
     let (first, second) = (named("node-1"), named("node-2"));
+    let window = |unit| {
+        let processor = NodeRef::new(ModelKind::WindowProcessor, named::<ModelName>("totals"));
+        NodeUnitRef::new(processor, unit)
+    };
     assert_eq!(
         holders(0).on(&first),
         [reorderer("ordered", Unit::partition(0))]
     );
-    assert!(holders(0).on(&second).is_empty());
-    assert!(holders(1).on(&first).is_empty());
+    assert_eq!(holders(0).on(&second), [window(Unit::partition(0))]);
+    assert_eq!(holders(1).on(&first), [window(Unit::partition(1))]);
     assert_eq!(
         holders(1).on(&second),
         [reorderer("ordered", Unit::partition(1))]
     );
     assert!(
         holders(2).0.is_empty(),
-        "a partition of the count before has no unit of the reorderer"
+        "a partition of the count before has no unit of either"
     );
 
     let mut nowhere = scheduled_by(reorderer_model("ordered"), "tenants", ["node-1", "node-2"]);
@@ -774,7 +802,7 @@ async fn a_node_answers_about_branches_once_its_reorderers_have_their_rows_back(
         .node_tasks
         .insert(ordered.clone(), unit);
     assert_eq!(ask(holders), still_without_rows);
-    restore.send_replace(UnitRestore::Done);
+    restore.send_replace(UnitRestore::Finished);
     assert_eq!(ask(holders), nothing_in_motion);
 }
 

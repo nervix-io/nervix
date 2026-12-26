@@ -16,16 +16,17 @@ use rstest::rstest;
 
 use super::*;
 use crate::{
-    ClientConfigEntry, ClientConfigFile, ClientConfigOwner, ClientConfigPresence,
-    ClientConfigSchemaError, ClientConfigValue, ClientPooling, CreateClientSqs, EmitterEntityKind,
-    EmitterPublishingModeKind, HeaderNames, IngestDeliveryKind, IngestQuiesceKind,
-    IngestorEntityKind,
+    ClientConfigEntry, ClientConfigFile, ClientConfigKey, ClientConfigOwner, ClientConfigPresence,
+    ClientConfigSchemaError, ClientConfigValue, ClientPooling, CreateClientSqs,
+    EmitterEntityCapabilities, EmitterEntityKind, EmitterPublishingModeKind, HeaderNames,
+    IngestDeliveryKind, IngestQuiesceKind, IngestorEntityCapabilities, IngestorEntityKind,
+    SqsEmitterEntity, SqsIngestorEntity, defined_names,
 };
 
 #[test]
 fn queue_declarations_match_the_acknowledged_transport() {
-    let ingest = IngestorEntityKind::Sqs(SqsIngestorEntity::Queue).capabilities();
-    let emit = EmitterEntityKind::Sqs(SqsEmitterEntity::Queue).capabilities();
+    let ingest = IngestorEntityCapabilities::of(IngestorEntityKind::Sqs(SqsIngestorEntity::Queue));
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Sqs(SqsEmitterEntity::Queue));
 
     assert_eq!(
         ingest.delivery,
@@ -66,8 +67,8 @@ fn queue_declarations_match_the_acknowledged_transport() {
 
 #[test]
 fn both_queue_directions_share_the_queue_rule_and_the_client() {
-    let ingest = IngestorEntityKind::Sqs(SqsIngestorEntity::Queue).capabilities();
-    let emit = EmitterEntityKind::Sqs(SqsEmitterEntity::Queue).capabilities();
+    let ingest = IngestorEntityCapabilities::of(IngestorEntityKind::Sqs(SqsIngestorEntity::Queue));
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Sqs(SqsEmitterEntity::Queue));
     let queue = Some(LocatorDeclaration {
         keywords: "QUEUE",
         name: LocatorName::External(SqsQueueName::DECLARATION),
@@ -92,8 +93,8 @@ fn both_queue_directions_share_the_queue_rule_and_the_client() {
 
 #[test]
 fn queue_declares_message_attributes_as_headers_with_a_delay_and_a_deduplication_id() {
-    let ingest = IngestorEntityKind::Sqs(SqsIngestorEntity::Queue).capabilities();
-    let emit = EmitterEntityKind::Sqs(SqsEmitterEntity::Queue).capabilities();
+    let ingest = IngestorEntityCapabilities::of(IngestorEntityKind::Sqs(SqsIngestorEntity::Queue));
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Sqs(SqsEmitterEntity::Queue));
 
     assert_eq!(
         ingest.headers,
@@ -130,12 +131,16 @@ fn queue_declares_message_attributes_as_headers_with_a_delay_and_a_deduplication
             EnvelopeClauseKind::DeduplicationId
         ]
     );
-    assert!(emit.properties.is_empty());
+    assert!(
+        defined_names(ConnectorKind::Sqs)
+            .properties_for(EmitterEntityKind::Sqs(SqsEmitterEntity::Queue))
+            .is_empty()
+    );
 }
 
 #[test]
 fn emitted_attributes_carry_strings_integers_and_bytes_as_their_sqs_data_types() {
-    let emit = EmitterEntityKind::Sqs(SqsEmitterEntity::Queue).capabilities();
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Sqs(SqsEmitterEntity::Queue));
     let Some(attributes) = emit.headers else {
         panic!("an SQS queue emitter writes message attributes");
     };
@@ -155,7 +160,7 @@ fn emitted_attributes_carry_strings_integers_and_bytes_as_their_sqs_data_types()
 
 #[test]
 fn fifo_group_is_an_optional_expression() {
-    let emit = EmitterEntityKind::Sqs(SqsEmitterEntity::Queue).capabilities();
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Sqs(SqsEmitterEntity::Queue));
     let [fifo_group, _] = emit.options else {
         panic!("an SQS queue emitter declares its FIFO GROUP, then its SEND");
     };
@@ -174,7 +179,7 @@ fn fifo_group_is_an_optional_expression() {
 
 #[test]
 fn send_is_a_required_choice_between_one_request_per_message_and_batch_requests() {
-    let emit = EmitterEntityKind::Sqs(SqsEmitterEntity::Queue).capabilities();
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Sqs(SqsEmitterEntity::Queue));
     let [_, send] = emit.options else {
         panic!("an SQS queue emitter declares its FIFO GROUP, then its SEND");
     };
@@ -197,7 +202,7 @@ fn a_delay_is_at_most_the_fifteen_minutes_sqs_gives_a_message() {
 
 #[test]
 fn batching_is_optional_up_to_the_largest_message_sqs_accepts() {
-    let emit = EmitterEntityKind::Sqs(SqsEmitterEntity::Queue).capabilities();
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Sqs(SqsEmitterEntity::Queue));
     let EmitterBatchLegality::Optional {
         maximum: Some(maximum),
     } = emit.batch
@@ -211,17 +216,20 @@ fn batching_is_optional_up_to_the_largest_message_sqs_accepts() {
 
 #[test]
 fn both_directions_declare_queue_key_and_credential_refusals_as_the_operators_to_repair() {
-    let emit = EmitterEntityKind::Sqs(SqsEmitterEntity::Queue).capabilities();
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Sqs(SqsEmitterEntity::Queue));
     let external_code = emit
         .external_code
         .verified("the SQS queue emitter names the queue service's codes");
     assert_eq!(external_code.outcomes, SQS_EMITTER_OUTCOMES);
     let ingest = IngestorEntityKind::Sqs(SqsIngestorEntity::Queue);
     assert_eq!(
-        ingest.external_outcomes(),
+        IngestorEntityCapabilities::external_outcomes_of(ingest),
         <SqsQueueIngestor as IngestorDeclaration>::EXTERNAL_OUTCOMES
     );
-    for declared in [SQS_EMITTER_OUTCOMES, ingest.external_outcomes()] {
+    for declared in [
+        SQS_EMITTER_OUTCOMES,
+        IngestorEntityCapabilities::external_outcomes_of(ingest),
+    ] {
         for code in [
             "AccessDenied",
             "AccessDeniedException",
@@ -266,7 +274,7 @@ fn both_directions_declare_queue_key_and_credential_refusals_as_the_operators_to
             );
         }
     }
-    for rule in ingest.external_outcomes() {
+    for rule in IngestorEntityCapabilities::external_outcomes_of(ingest) {
         assert_ne!(
             rule.outcome,
             ConnectorOutcome::RecordRejection,
@@ -321,10 +329,10 @@ fn the_emitter_tells_a_refused_message_from_a_refused_deduplication_by_the_refus
 
 #[test]
 fn every_request_of_both_directions_is_bounded_by_timeout_ms() {
-    let ingest = IngestorEntityKind::Sqs(SqsIngestorEntity::Queue).capabilities();
-    let emit = EmitterEntityKind::Sqs(SqsEmitterEntity::Queue).capabilities();
+    let ingest = IngestorEntityCapabilities::of(IngestorEntityKind::Sqs(SqsIngestorEntity::Queue));
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Sqs(SqsEmitterEntity::Queue));
     let timeout = WaitBound::Key {
-        key: DeadlineKey::Timeout,
+        key: ClientConfigKey::TIMEOUT,
         omitted: OmittedDeadline::Unbounded,
     };
 
@@ -348,7 +356,10 @@ fn every_request_of_both_directions_is_bounded_by_timeout_ms() {
         }
     );
     assert!(emit.bounds.buffers.is_empty());
-    assert_eq!(ingest.bounds.deadline_keys(), vec![DeadlineKey::Timeout]);
+    assert_eq!(
+        ingest.bounds.deadline_keys(),
+        vec![ClientConfigKey::TIMEOUT]
+    );
     let ingest_waits: Vec<WaitBound> = ingest.bounds.waits.iter().map(|wait| wait.bound).collect();
     assert_eq!(
         ingest_waits,
@@ -359,7 +370,7 @@ fn every_request_of_both_directions_is_bounded_by_timeout_ms() {
             timeout
         ]
     );
-    assert_eq!(emit.bounds.deadline_keys(), vec![DeadlineKey::Timeout]);
+    assert_eq!(emit.bounds.deadline_keys(), vec![ClientConfigKey::TIMEOUT]);
     let emit_waits: Vec<WaitBound> = emit.bounds.waits.iter().map(|wait| wait.bound).collect();
     assert_eq!(emit_waits, vec![WaitBound::Driver("3.1 s"), timeout]);
 }

@@ -96,12 +96,13 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
         commands: command_rx,
         mut reads,
         mut claim_reports,
-        restore: unit_restore,
+        restore: restore_state,
     } = channels;
     let ProcessorRuntimeContext {
         runtime_handle,
         domain,
-        held_rows,
+        course,
+        tenure,
     } = context;
     // Builds that wait for capacity go on on tasks of their own, which share the template rather
     // than copy it.
@@ -154,12 +155,14 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
     // the restore would resume. An attempt that makes progress keeps every command waiting behind
     // it; one that waits for a CPU permit, or for room in a memory class, keeps
     // its place in line while the task answers its commands as unrestored.
-    // Every branch this unit starts reads the unit's own publication of whether the key its held
-    // rows were admitted under ends with the unit.
+    // Every branch this unit starts reads the unit's own publications, whether a restore, a first
+    // batch, a claimed key or a reset of its guest's state starts it: what becomes of the unit, and
+    // whether anybody goes on from its state.
     let restore_context = ProcessorRuntimeContext {
         runtime_handle: runtime_handle.clone(),
         domain: domain.clone(),
-        held_rows,
+        course,
+        tenure,
     };
     let mut pending_restore = Some(PendingProcessorBranchRestore::new(restored_handoffs));
     let mut restore_attempt = None::<ProcessorBranchRestoreAttempt>;
@@ -329,8 +332,8 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             match installed {
                 Ok(restored) => {
                     pending_restore = None;
-                    unit_restore.send_replace(UnitRestore::Done);
                     confirmation = restored.confirmation;
+                    restore_state.send_replace(UnitRestore::Finished);
                     lifecycle_offers.resumed(instances.appearances());
                     if restored.copies_await_list && template.parametrizer.is_some() {
                         copies_await_list = true;
@@ -761,16 +764,12 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             }
         };
         let taken = match event {
-            UnitEvent::Read(Some(ProcessorUnitRead::SelectStateBranches {
-                selection,
-                response,
-            })) => {
-                SelectedStateBranches::answer(
-                    response,
-                    &instances,
-                    selection,
-                    pending_restore.is_some(),
-                );
+            UnitEvent::Read(Some(ProcessorUnitRead::ListStateBranches { response })) => {
+                SelectedStateBranch::answer_all(response, &instances, pending_restore.is_some());
+                continue;
+            }
+            UnitEvent::Read(Some(ProcessorUnitRead::FindStateBranch { key, response })) => {
+                SelectedStateBranch::answer(response, &instances, key, pending_restore.is_some());
                 continue;
             }
             UnitEvent::Read(Some(ProcessorUnitRead::LocateBranches(lookup))) => {
@@ -792,11 +791,8 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         finish_checkpoint(&instances, checkpointed);
                     }
                     StepDone::Prepared(prepared) => {
-                        let reset_context = ProcessorWasmStateResetContext::new(
-                            &runtime_handle,
-                            &domain,
-                            &template,
-                        );
+                        let reset_context =
+                            ProcessorWasmStateResetContext::new(&restore_context, &template);
                         let end = reset_context
                             .finish_prepare(&mut instances, &mut prepared_reset, prepared)
                             .await;
@@ -866,8 +862,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     domain: &domain,
                     template: &template,
                     domain_clock: &domain_clock,
-                    held_rows: &restore_context.held_rows,
+                    course: &restore_context.course,
                     stop: &stop,
+                    tenure: &restore_context.tenure,
                 };
                 let branches = instances.len();
                 nervix_primitives::expect_lint!(
@@ -1006,8 +1003,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         domain: &domain,
                         template: &template,
                         domain_clock: &domain_clock,
-                        held_rows: &restore_context.held_rows,
+                        course: &restore_context.course,
                         stop: &stop,
+                        tenure: &restore_context.tenure,
                     },
                     &mut instances,
                     input.relay,
@@ -1022,7 +1020,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 match dispatched {
                     DispatchedInput::Done => {}
                     DispatchedInput::Building(pending) => pending_build = Some(pending),
-                    DispatchedInput::Changing(input) => {
+                    DispatchedInput::Held(held) => {
+                        let input =
+                            held.park(&restore_context, &template, &mut instances, &mut steps);
                         waiting = Some(ParkedEvent {
                             at: progress,
                             event: WaitingEvent::Input(input),
@@ -1321,7 +1321,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         moves.give_up_offered_claims();
                     }
                     let reset_context =
-                        ProcessorWasmStateResetContext::new(&runtime_handle, &domain, &template);
+                        ProcessorWasmStateResetContext::new(&restore_context, &template);
                     if let Some(command) = reset_context
                         .start_preparation(
                             &mut instances,
@@ -1353,8 +1353,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 }
                 ProcessorNodeCommand::AbortWasmStateReset { request, response } => {
                     let result = abort_processor_wasm_state_reset(
-                        &runtime_handle,
-                        &domain,
+                        &restore_context,
                         &template,
                         &mut instances,
                         &request,
@@ -1390,11 +1389,8 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                             if let Some(moves) = moves.as_mut() {
                                 moves.give_up_offered_claims();
                             }
-                            let reset_context = ProcessorWasmStateResetContext::new(
-                                &runtime_handle,
-                                &domain,
-                                &template,
-                            );
+                            let reset_context =
+                                ProcessorWasmStateResetContext::new(&restore_context, &template);
                             let started = reset_context
                                 .begin_commit(&mut instances, reset, &mut prepared_reset, response)
                                 .await;
@@ -1451,8 +1447,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     domain: &domain,
                     template: &template,
                     domain_clock: &domain_clock,
-                    held_rows: &restore_context.held_rows,
+                    course: &restore_context.course,
                     stop: &stop,
+                    tenure: &restore_context.tenure,
                 },
                 &mut instances,
                 input.relay,
@@ -1464,7 +1461,8 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             if template.parametrizer.is_none() && instances.len() > branches {
                 eviction_due = true;
             }
-            if let Some(input) = held {
+            if let Some(held) = held {
+                let input = held.park(&restore_context, &template, &mut instances, &mut steps);
                 released.push_front(input);
                 waiting = Some(ParkedEvent {
                     at: progress,
@@ -1539,8 +1537,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
-            held_rows: &restore_context.held_rows,
+            course: &restore_context.course,
             stop: &stop,
+            tenure: &restore_context.tenure,
         };
         nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
@@ -1579,8 +1578,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                                 domain: &domain,
                                 template: &template,
                                 domain_clock: &domain_clock,
-                                held_rows: &restore_context.held_rows,
+                                course: &restore_context.course,
                                 stop: &stop,
+                                tenure: &restore_context.tenure,
                             },
                             &mut instances,
                             input,

@@ -57,6 +57,11 @@ const ACCOUNTING_TURNS: usize = 1024;
 
 struct FakeRequestConnector(oneshot::Sender<EndpointIngestBinding>);
 
+impl nervix_connector::ConnectorDeclarations for FakeRequestConnector {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        nervix_models::defined_names(Self::KIND.connector());
+}
+
 impl IngestorConnector for FakeRequestConnector {
     const KIND: nervix_models::IngestorEntityKind =
         nervix_models::IngestorEntityKind::Http(nervix_models::HttpIngestorEntity::Endpoint);
@@ -155,7 +160,9 @@ async fn batch_request(runtime: &Runtime, intake: &RequestIntake) -> AckOutcome 
                 user: &user,
                 batch: row.one_row_batch(),
                 payload_bytes: 8,
-                acks: root.attached(),
+                acks: root
+                    .attach_client_batch(std::num::NonZeroU32::MIN)
+                    .row_sets(),
                 ingested_at: Timestamp::from_unix_nanos(1),
             },
         )

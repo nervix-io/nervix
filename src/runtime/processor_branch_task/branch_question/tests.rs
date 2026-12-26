@@ -44,7 +44,8 @@ struct GrowingUnit {
     epoch: PartitionEpochNumber,
     template: Arc<BranchTemplate>,
     domain_clock: DomainClock,
-    held_rows: watch::Receiver<HeldRowOrdering>,
+    course: watch::Receiver<UnitCourse>,
+    tenure: watch::Receiver<UnitTenure>,
     stopping: watch::Sender<bool>,
     stop: watch::Receiver<bool>,
     owner: SilentOwner,
@@ -74,6 +75,7 @@ impl GrowingUnit {
                 epoch: epoch.number,
                 current: RelayPartitioning::of_partitions(current),
                 previous: RelayPartitioning::of_partitions(previous),
+                holding: BTreeSet::new(),
                 unit: Self::UNIT,
             }),
             ..junction_branch_template("route_orders", "orders")
@@ -82,13 +84,16 @@ impl GrowingUnit {
             .bind_domain_clock(&domain)
             .expect("the fixture installs a running unpaced clock");
         let (stopping, stop) = watch::channel(false);
+        let (_, course) = watch::channel(UnitCourse::RunsOn);
+        let (_, tenure) = watch::channel(UnitTenure::Stays);
         Self {
             runtime,
             domain,
             epoch: epoch.number,
             template,
             domain_clock,
-            held_rows: continuing_held_rows(),
+            course,
+            tenure,
             stopping,
             stop,
             owner,
@@ -134,8 +139,9 @@ impl GrowingUnit {
             domain: &self.domain,
             template: &self.template,
             domain_clock: &self.domain_clock,
-            held_rows: &self.held_rows,
+            course: &self.course,
             stop: &self.stop,
+            tenure: &self.tenure,
         };
         timeout(
             WAIT,

@@ -14,7 +14,8 @@ use leptos::prelude::*;
 use meticulous::ResultExt as _;
 use nervix_client_wire::{ChoiceTarget, ChoiceValue};
 use nervix_models::{
-    DomainName, EmitterEntityKind, FieldName, HttpEmitterEntity, ModelKind, ModelName, NodeRef,
+    DomainName, EmitterEntityCapabilities, EmitterEntityKind, FieldName, HttpEmitterEntity,
+    ModelKind, ModelName, NodeRef,
 };
 
 use super::{
@@ -73,12 +74,22 @@ fn every_declared_emitter_renders_its_entity_options_body_modes_and_policies() {
                 "create-emitter-construction",
                 "create-emitter-flush",
                 "create-error-arm-add",
-                "create-emitter-retry-backoff",
-                "create-emitter-retry-max",
             ] {
                 assert!(rendered.contains(control), "{}: {control}", kind.phrase());
             }
-            for option in kind.capabilities().options {
+            let capabilities = EmitterEntityCapabilities::of(kind);
+            if !capabilities.publishing_modes.is_empty() {
+                for control in ["create-emitter-retry-backoff", "create-emitter-retry-max"] {
+                    assert!(rendered.contains(control), "{}: {control}", kind.phrase());
+                }
+            } else {
+                assert!(
+                    !rendered.contains("create-emitter-retry-backoff"),
+                    "{} declares no publishing modes",
+                    kind.phrase()
+                );
+            }
+            for option in capabilities.options {
                 assert!(
                     rendered.contains(option.keywords),
                     "{}: {}",
@@ -86,7 +97,7 @@ fn every_declared_emitter_renders_its_entity_options_body_modes_and_policies() {
                     option.keywords
                 );
             }
-            for mode in kind.capabilities().publishing_modes {
+            for mode in capabilities.publishing_modes {
                 assert!(
                     rendered.contains(&format!("data-mode=\"{}\"", mode.kind.label())),
                     "{}: {}",
@@ -94,14 +105,14 @@ fn every_declared_emitter_renders_its_entity_options_body_modes_and_policies() {
                     mode.kind.label()
                 );
             }
-            if kind.capabilities().batch.is_available() {
+            if capabilities.batch.is_available() {
                 assert!(
                     rendered.contains("create-emitter-batch-enabled"),
                     "{}",
                     kind.phrase()
                 );
             }
-            if kind.capabilities().writes_headers() {
+            if capabilities.writes_headers() {
                 assert!(
                     rendered.contains("create-emitter-add-invocation"),
                     "{}",

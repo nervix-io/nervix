@@ -288,6 +288,11 @@ impl CorrelatorBranchState {
             .assured("records a node holds in memory are fewer than usize::MAX")
     }
 
+    /// Whether one of the waiting records still owes its source an answer.
+    pub(in crate::runtime) fn owes_an_answer(&self) -> bool {
+        self.unanswered != 0
+    }
+
     /// When the first waiting record times out, `max_time` after it arrived.
     pub(in crate::runtime) fn next_timeout(&self, max_time: Duration) -> Option<Timestamp> {
         self.every_waiting()
@@ -350,6 +355,12 @@ impl CorrelatorBranchState {
         mut pending: CorrelatorPendingMessage,
     ) {
         self.hold_inputs(&pending.materialized_state);
+        if !pending.message.acks.is_empty() {
+            self.unanswered = self
+                .unanswered
+                .checked_add(1)
+                .assured("records a node holds in memory are fewer than usize::MAX");
+        }
         let line = self.line.clone();
         let (waiting, held) = match side {
             CorrelatorSide::Left => (&mut self.left, &mut self.held_left),
@@ -413,6 +424,12 @@ impl CorrelatorBranchState {
         pending: &CorrelatorPendingMessage,
     ) {
         self.release_inputs(&pending.materialized_state);
+        if !pending.message.acks.is_empty() {
+            self.unanswered = self
+                .unanswered
+                .checked_sub(1)
+                .assured("the record counted when it started waiting, with the same shares");
+        }
         let held = match side {
             CorrelatorSide::Left => &mut self.held_left,
             CorrelatorSide::Right => &mut self.held_right,
@@ -448,6 +465,7 @@ impl CorrelatorBranchState {
         self.held_right.clear();
         self.waiting_inputs.clear();
         self.waiting_input_bytes = 0;
+        self.unanswered = 0;
         released
     }
 }

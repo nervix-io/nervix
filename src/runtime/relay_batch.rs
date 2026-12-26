@@ -765,6 +765,14 @@ impl RelayRecordBatch {
         }
     }
 
+    /// The copy of this batch a relay hands its detached runtime consumers, which stays in the
+    /// relay until each of them has taken it.
+    pub(super) fn detached_for_consumers(&self) -> Self {
+        let mut detached = self.detached();
+        detached.relay_hold = self.relay_hold.clone();
+        detached
+    }
+
     pub(super) fn attached(&self) -> Self {
         Self {
             key: self.key.clone(),
@@ -775,6 +783,11 @@ impl RelayRecordBatch {
             relay_hold: None,
             claimed: self.claimed,
         }
+    }
+
+    /// A share of each row's acknowledgement for one more holder, without a copy of the rows.
+    pub(super) fn attached_acks(&self) -> Vec<AckSet> {
+        self.acks.iter().map(AckSet::attached).collect::<Vec<_>>()
     }
 
     pub(super) fn attached_for_receivers(&self, receivers: usize) -> Self {

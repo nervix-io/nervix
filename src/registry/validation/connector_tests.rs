@@ -703,7 +703,7 @@ fn otel_literal_domains_are_admitted_by_the_registry_with_typed_refusals() {
                     issue: OtelMappingIssue::LiteralValue {
                         signal: OtelMappingSignal::Logs,
                         key: "severity_number",
-                        rule: nervix_models::OtelValueRule::SeverityNumber
+                        rule: nervix_models::ValueFieldRule::SeverityNumber
                     }
                 }
             );

@@ -54,7 +54,7 @@ properties = "This entity declares no typed PROPERTIES block; any encoded record
 [entity."PROMETHEUS QUERY"]
 ingest_headers = "An HTTP response's headers describe a whole answer rather than one of its samples, and each sample's labels travel in its payload under metric, so a query ingestor reads no transport headers."
 ingest_locator = "QUERY is a PromQL expression option rather than an external entity name."
-mirror = "The Prometheus query API is polled for samples; no Prometheus remote-write emitter is declared."
+mirror = "The Prometheus query API is polled for samples; Prometheus exposition is served on a domain PROMETHEUS ENDPOINT by PROMETHEUS EXPOSITION emitters rather than remote-write."
 
 [entity."ZEROMQ PULL"]
 ingest_headers = "The PULL listener receives payload frames and the PUSH socket sends them; neither has a broker acknowledgement or header map."
@@ -160,6 +160,14 @@ emit_headers = "The protocol writes structured values or rows; transport headers
 envelope = "This implementation maps payloads; it declares no additional per-record envelope clauses for this entity."
 mirror = "The Iceberg connector stages data files and commits through an object store and catalog; it declares no table-scanning ingestor."
 properties = "This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping."
+
+[entity."PROMETHEUS EXPOSITION"]
+emit_headers = "Exposition metrics carry labeled numeric samples in Prometheus text format on a domain PROMETHEUS ENDPOINT; transport headers are not a per-record mapping."
+emit_locator = "The referenced PROMETHEUS ENDPOINT owns the host and path scraped by Prometheus, and METRIC names the exposed metric family; this body has no separate external-name locator."
+envelope = "This implementation updates in-memory Prometheus series directly from VALUES and LABELS; it declares no per-record envelope clauses."
+external_code = "Rows are validated and applied in memory to the endpoint's Prometheus registry; no external service answers with a code."
+mirror = "PROMETHEUS EXPOSITION exposes counter and gauge families on a domain PROMETHEUS ENDPOINT for scraping; PROMETHEUS QUERY polls an external Prometheus HTTP query API."
+properties = "This entity declares no typed PROPERTIES block; metric values and labels are declared in VALUES and LABELS."
 
 [position]
 broker_redelivered = "The host retains the positions, suspends the ingestor, and resumes it. Once the resume succeeds it discards the retained positions, counts them in `nervix_ingestor_transport_redeliveries_total`, and reads again: the broker redelivers everything the lost connection did not acknowledge, and the new connection can neither acknowledge nor reject a delivery of the old one."

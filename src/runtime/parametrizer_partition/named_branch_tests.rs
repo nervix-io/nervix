@@ -50,10 +50,13 @@ fn install_partition(
         subject.clone(),
         None,
         ClusterNodeName::parse("node-1").expect("valid owner"),
-        two_partitions(),
+        tenant_order(),
         1,
         clock_at(at(0)),
-        ServiceOrigin::on(runtime, &subject),
+        ServiceOrigin {
+            partitioning: two_partitions(),
+            ..ServiceOrigin::on(runtime, &subject)
+        },
     );
     runtime.install_partition_service(&service);
     let partition = TestBranchPartition { service };
@@ -93,6 +96,7 @@ fn incarnation_in_transition(runtime: &Runtime, unit: Unit, key: &BranchKey) -> 
         epoch,
         current: two_partitions(),
         previous: two_partitions(),
+        holding: BTreeSet::new(),
         unit,
     };
     runtime

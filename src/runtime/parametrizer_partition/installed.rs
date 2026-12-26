@@ -17,6 +17,8 @@
 
 use std::hash::Hash;
 
+use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
+
 use super::*;
 
 type Services<K> =
@@ -48,7 +50,7 @@ impl<K: Clone + Eq + Hash> InstalledPartitions<K> {
                       partitions"
         )
     )]
-    pub(super) fn get(&self, key: &K) -> Option<Arc<ParametrizerPartitionService>> {
+    pub(in crate::runtime) fn get(&self, key: &K) -> Option<Arc<ParametrizerPartitionService>> {
         self.published.load().get(key).cloned()
     }
 

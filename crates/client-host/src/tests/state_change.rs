@@ -31,6 +31,7 @@ fn failure(failure: StateChangeFailure) -> nervix_models::StateChangeFailure {
         StateChangeFailure::RowsTooLarge => nervix_models::StateChangeFailure::RowsTooLarge,
         StateChangeFailure::Interrupted => nervix_models::StateChangeFailure::Interrupted,
         StateChangeFailure::Refused => nervix_models::StateChangeFailure::Refused,
+        StateChangeFailure::AssignmentFailed => nervix_models::StateChangeFailure::AssignmentFailed,
     }
 }
 
@@ -53,6 +54,7 @@ fn rebuilt(report: &StateChangeReport) -> nervix_models::StateChangeReport {
         .assured("a view names a table of its graph node's kind");
     let operation = match report.operation() {
         StateChangeOperation::Delete => nervix_models::StateChangeOperation::Delete,
+        StateChangeOperation::Update => nervix_models::StateChangeOperation::Update,
     };
     let mut partitions = Vec::new();
     for change in report.partitions() {

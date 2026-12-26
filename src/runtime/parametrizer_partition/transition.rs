@@ -196,7 +196,7 @@ impl Runtime {
             if view.owner.as_ref() != Some(&service.scheduled_owner) {
                 continue;
             }
-            let (Some(stored), Some(entry)) = (view.listed(key), view.entry(key)) else {
+            let (Some(stored), Some(entry)) = (view.listed_key(key), view.entry(key)) else {
                 continue;
             };
             if !entry.is_living() {

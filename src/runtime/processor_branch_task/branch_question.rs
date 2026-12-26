@@ -185,11 +185,11 @@ impl ProcessorNodeDispatchContext<'_> {
     async fn follow_owner(&self, parametrizer: &ParametrizerName, key: &BranchKey) -> Option<u64> {
         loop {
             nervix_primitives::task::consume_budget().await;
-            if let Ok(Some(incarnation)) =
+            if let Ok(Some(followed)) =
                 self.runtime_handle
                     .kept_branch_incarnation(self.domain, parametrizer, key)
             {
-                return Some(incarnation);
+                return Some(followed);
             }
             if self.ask_owner(parametrizer, key).await
                 && let Ok(decision) =

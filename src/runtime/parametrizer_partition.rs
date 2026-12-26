@@ -2,7 +2,8 @@
 //!
 //! Layer: data plane.
 //! - **Owns.** One registry's lifetime, its immutable table and one view per cluster node.
-//! - **Depends on.** Scheduled partition identity, pure admission decisions and typed reports.
+//! - **Depends on.** Scheduled partition identity, the order of its parametrizer's keys, pure
+//!   admission decisions and typed reports.
 //! - **Must not know.** Plexus text, message payloads or another partition's registry.
 
 #![cfg_attr(
@@ -28,9 +29,12 @@ mod followers;
 mod install;
 mod installed;
 mod lifecycle_offers;
+mod linked_branches;
 mod maintenance;
 #[cfg(test)]
 mod named_branch_tests;
+#[cfg(test)]
+mod owned_view_tests;
 #[cfg(test)]
 mod paused_takeover_tests;
 mod planned_move;
@@ -41,6 +45,9 @@ mod requests;
 mod service_restore;
 #[cfg(test)]
 mod service_restore_tests;
+mod table;
+#[cfg(test)]
+mod table_tests;
 #[cfg(test)]
 mod test_fixtures;
 mod transition;
@@ -50,15 +57,21 @@ mod transition_shuttle_tests;
 pub(super) mod transition_tests;
 #[cfg(test)]
 mod unfollowed_node_tests;
+mod walk;
 
 use arch_into::ArchInto as _;
-use counted_view::{
-    BranchViewEntry, BranchViewMap, ChangedView, CountDecision, DecidedBranch, FormerViews,
-    ViewCounts, ViewUpdates,
-};
+#[cfg(test)]
+use counted_view::BranchViewEntry;
+pub(super) use counted_view::FormerViews;
+#[cfg(feature = "benchmarks")]
+pub(super) use counted_view::UnnamedLifetimes;
+#[cfg(any(test, feature = "benchmarks"))]
+pub(super) use counted_view::ViewCounts;
+use counted_view::ViewUpdates;
 use error_stack::{Report, ResultExt as _};
+#[cfg(feature = "benchmarks")]
+pub(super) use expiry::AskedBranch;
 use expiry::NamedBranch;
-use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
 pub(in crate::runtime) use installed::InstalledPartitions;
 use meticulous::OptionExt as _;
 use nervix_interconnect::{
@@ -84,8 +97,10 @@ use nervix_primitives::{
 use nervix_recovery::Reported as _;
 use planned_move::{InstalledOwner, OwnerReadiness};
 use publication::OwnReading;
+pub(super) use table::{BranchTable, BranchTableEntry, BranchTableView, OwnersTable};
 #[cfg(test)]
-pub(super) use test_fixtures::{TestBranchPartition, test_table_view};
+pub(super) use test_fixtures::{TestBranchPartition, tenant_order, test_table_view};
+pub(super) use walk::{BranchWalk, WalkedBranch};
 
 use self::{
     confirmation::TableConfirmation,
@@ -100,6 +115,7 @@ pub(super) use self::{
 use super::{
     BranchKey, BranchRegistry, BranchSnapshotEntry, CheckpointLineageHandle,
     OwnershipHandoffFreezeState, PersistedRuntimeStateEntry, RelayPartitioning, Runtime,
+    branch_key_order::{BranchKeyOrder, OrderedBranchKey},
     branch_lru_state::{BranchLruSnapshotError, encode_branch_lru_snapshot},
     branch_work::{BranchHold, BranchWork, ViewGeneration, WorkOrigin},
     domain_clock::DomainClockLifecycle,
@@ -114,8 +130,6 @@ use crate::{
     },
 };
 
-type BranchMap = GenericHashMap<BranchKey, BranchTableEntry, ahash::RandomState, DefaultSharedPtr>;
-
 /// What the partition that takes a key over asks of the one that holds it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PartitionClaimStep {
@@ -126,295 +140,13 @@ pub(super) enum PartitionClaimStep {
     Forget,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct BranchTableEntry {
-    pub(super) incarnation: u64,
-    standing: BranchTableStanding,
-    /// The partition this owner took the branch over from, until that partition confirms it forgot
-    /// the branch. The branch stays here at least until then. Only an owner in a partition
-    /// transition reads it.
-    pending_forget: Option<Unit>,
-    /// Whether this node was following the table as the branch came into it. One that came with a
-    /// complete table may have been in it for long. Only a follower's view reads this.
-    witnessed: bool,
-}
-
-impl BranchTableEntry {
-    /// A branch that takes input, whose table says nothing else about it.
-    fn living(incarnation: u64) -> Self {
-        Self {
-            incarnation,
-            standing: BranchTableStanding::Living,
-            pending_forget: None,
-            witnessed: false,
-        }
-    }
-
-    /// Whether the branch takes input here: it neither drains nor goes to another partition.
-    pub(super) fn is_living(&self) -> bool {
-        self.standing == BranchTableStanding::Living
-    }
-}
-
-/// The owner's immutable publication. Only the owner constructs its next value.
-#[derive(Clone, Default)]
-pub(super) struct BranchTable {
-    pub(super) branches: BranchMap,
-    pub(super) version: u64,
-}
-
-impl BranchTable {
-    /// The table whose pages carried `entries`. `None` when one of them names no branch.
-    fn from_wire(version: u64, entries: Vec<BranchTableEntryWire>) -> Option<Self> {
-        let mut branches = BranchMap::default();
-        for entry in entries {
-            let key = BranchKey::from_remote_key(entry.key).ok().flatten()?;
-            branches.insert(
-                key,
-                BranchTableEntry {
-                    incarnation: entry.incarnation,
-                    standing: entry.standing,
-                    pending_forget: None,
-                    witnessed: false,
-                },
-            );
-        }
-        Some(Self { branches, version })
-    }
-
-    /// Whether a claimant took the branch of `key` over, so that it only waits to be forgotten.
-    fn is_released(&self, key: &BranchKey) -> bool {
-        self.branches
-            .get(key)
-            .is_some_and(|entry| entry.standing == BranchTableStanding::Released)
-    }
-
-    /// Whether the partition the branch of `key` was taken over from has yet to forget it.
-    fn awaits_forget(&self, key: &BranchKey) -> bool {
-        self.branches
-            .get(key)
-            .is_some_and(|entry| entry.pending_forget.is_some())
-    }
-}
-
-/// A partition's complete table as `owner` published it, for a node that follows it.
-pub(super) struct OwnersTable {
-    owner: ClusterNodeName,
-    table: BranchTable,
-}
-
-/// The one view this cluster node keeps of a partition's published table. It has no eviction
-/// method and receives only the owner's typed decisions or its complete resynchronization. Beside
-/// each branch the table holds, it keeps the count of what the branch has in motion on this node.
-#[derive(Clone, Default)]
-pub(super) struct BranchTableView {
-    branches: BranchViewMap,
-    /// How many branches the owner's table holds. `branches` has more keys while this node counts
-    /// a branch that the table does not name.
-    held: usize,
-    pub(super) version: u64,
-    /// Whose table this view holds. `None` for a view that has yet to get one, or that gave back
-    /// the one it had, whose entries go on showing what that table said last.
-    owner: Option<ClusterNodeName>,
-    /// How many times the owner's news changed this node's view of the partition. Two tables of an
-    /// owner that started again can have the same version, and this tells them apart.
-    heard: u64,
-    /// This view does not look for counts nobody uses before it has so many keys that the table
-    /// does not name.
-    next_sweep: usize,
-}
-
-impl BranchTableView {
-    pub(super) fn entry(&self, key: &BranchKey) -> Option<BranchTableEntry> {
-        self.branches.get(key)?.decision()
-    }
-
-    /// What the owner decided about `key`'s branch, unless the partition gave the branch away. The
-    /// table still lists such a branch, and the partition that claimed the key decides about it.
-    fn kept(&self, key: &BranchKey) -> Option<BranchTableEntry> {
-        let entry = self.entry(key)?;
-        (entry.standing != BranchTableStanding::Released).then_some(entry)
-    }
-
-    /// `key` as the table lists it, if it does. A listed key also knows what external partition an
-    /// inherited key came from last.
-    pub(super) fn listed(&self, key: &BranchKey) -> Option<&BranchKey> {
-        let (listed, entry) = self.branches.get_key_value(key)?;
-        entry.decision().map(|_| listed)
-    }
-
-    /// Every branch the table holds, with what the owner decided about it.
-    pub(super) fn decided(&self) -> impl Iterator<Item = (&BranchKey, BranchTableEntry)> {
-        self.branches
-            .iter()
-            .filter_map(|(key, entry)| Some((key, entry.decision()?)))
-    }
-
-    /// The count of what `key`'s branch of `incarnation` has in motion on this node, when this
-    /// view knows that lifetime.
-    pub(super) fn work(&self, key: &BranchKey, incarnation: u64) -> Option<&BranchWork> {
-        self.branches.get(key)?.work(incarnation)
-    }
-
-    /// The count of `key`'s branch, if the table holds one that takes input.
-    fn living(&self, key: &BranchKey) -> Option<&BranchWork> {
-        self.held_as(key, BranchTableStanding::Living)
-    }
-
-    /// The count of `key`'s branch, if the table holds one that drains.
-    fn draining(&self, key: &BranchKey) -> Option<&BranchWork> {
-        self.held_as(key, BranchTableStanding::Draining)
-    }
-
-    /// The count of `key`'s branch, if the table holds one of this `standing`.
-    fn held_as(&self, key: &BranchKey, standing: BranchTableStanding) -> Option<&BranchWork> {
-        let DecidedBranch { decision, work } = self.branches.get(key)?.decided.as_ref()?;
-        (decision.standing == standing).then_some(work)
-    }
-
-    /// This view after `publication`, or `None` when the change does not lead on from this view. A
-    /// view at another revision than the one the change follows either missed a change before it or
-    /// already has it.
-    fn apply(
-        &self,
-        publication: &BranchTablePublication,
-        counts: &ViewCounts<'_>,
-    ) -> Option<ChangedView> {
-        if publication.follows != self.version {
-            return None;
-        }
-        let mut view = self.clone();
-        let mut decisions = Vec::with_capacity(publication.changes.len());
-        for change in &publication.changes {
-            let key = BranchKey::from_remote_key(change.key.clone())
-                .ok()
-                .flatten()?;
-            match change.kind {
-                BranchDecisionKind::Create => {
-                    let before = view.branches.get(&key);
-                    let work = counts.named(&key, before, change.incarnation);
-                    let awaited = counts.unnamed_by_table(
-                        before,
-                        Some(change.incarnation),
-                        publication.version,
-                        &mut decisions,
-                    );
-                    let mut decision = BranchTableEntry::living(change.incarnation);
-                    decision.witnessed = true;
-                    decisions.push(CountDecision::Held(work.clone(), decision.standing));
-                    view.set(key, BranchViewEntry::holding(decision, work, awaited));
-                }
-                BranchDecisionKind::Keep => {
-                    // The key of an inherited branch names the external shard it came from last,
-                    // which is no part of its identity, so the entry is stored under the new key.
-                    let kept = view.branches.remove(&key)?;
-                    if kept.decision()?.incarnation != change.incarnation {
-                        return None;
-                    }
-                    view.branches.insert(key, kept);
-                }
-                BranchDecisionKind::Release | BranchDecisionKind::Drain => {
-                    let DecidedBranch { decision, work } =
-                        view.branches.get_mut(&key)?.decided.as_mut()?;
-                    if decision.incarnation != change.incarnation {
-                        return None;
-                    }
-                    decision.standing = if change.kind == BranchDecisionKind::Drain {
-                        BranchTableStanding::Draining
-                    } else {
-                        // What the branch has in motion here goes on, and the partition that
-                        // claims the key decides about the branch next.
-                        BranchTableStanding::Released
-                    };
-                    decisions.push(CountDecision::Held(work.clone(), decision.standing));
-                }
-                BranchDecisionKind::Remove => {
-                    let held = view
-                        .entry(&key)
-                        .is_some_and(|entry| entry.incarnation == change.incarnation);
-                    if held {
-                        let awaited = counts.unnamed_by_table(
-                            view.branches.get(&key),
-                            None,
-                            publication.version,
-                            &mut decisions,
-                        );
-                        view.set(key, BranchViewEntry::awaiting(awaited));
-                    }
-                }
-            }
-        }
-        view.version = publication.version;
-        view.heard = self.heard_once_more();
-        Some(ChangedView { view, decisions })
-    }
-
-    fn heard_once_more(&self) -> u64 {
-        self.heard
-            .checked_add(1)
-            .assured("a node hears fewer than 2^64 changes of one partition")
-    }
-
-    /// The view that holds exactly what `followed` does, and keeps this one's counts.
-    fn following(&self, followed: &OwnersTable, counts: &ViewCounts<'_>) -> ChangedView {
-        let table = &followed.table;
-        let mut view = Self {
-            branches: BranchViewMap::default(),
-            held: table.branches.len(),
-            version: table.version,
-            owner: Some(followed.owner.clone()),
-            heard: self.heard_once_more(),
-            next_sweep: 0,
-        };
-        let mut decisions = Vec::new();
-        for (key, decision) in &table.branches {
-            let before = self.branches.get(key);
-            let work = counts.named(key, before, decision.incarnation);
-            let held = Some(decision.incarnation);
-            let awaited = counts.unnamed_by_table(before, held, table.version, &mut decisions);
-            decisions.push(CountDecision::Held(work.clone(), decision.standing));
-            let entry = BranchViewEntry::holding(*decision, work, awaited);
-            view.branches.insert(key.clone(), entry);
-        }
-        for (key, before) in &self.branches {
-            if table.branches.contains_key(key) {
-                continue;
-            }
-            let before = Some(before);
-            let awaited = counts.unnamed_by_table(before, None, table.version, &mut decisions);
-            if !awaited.is_empty() {
-                let entry = BranchViewEntry::awaiting(awaited);
-                view.branches.insert(key.clone(), entry);
-            }
-        }
-        ChangedView { view, decisions }
-    }
-
-    /// The branches this view counts, for a view installed after it. What their partition decides
-    /// about them is known there only once its table arrives.
-    fn awaiting_its_table(&self) -> Self {
-        let mut branches = BranchViewMap::default();
-        for (key, entry) in &self.branches {
-            branches.insert(key.clone(), entry.awaiting_its_table());
-        }
-        Self {
-            branches,
-            held: 0,
-            version: 0,
-            owner: None,
-            heard: 0,
-            next_sweep: 0,
-        }
-    }
-}
-
 /// The only mutable branch registry for one scheduled partition. Its value is unit because the
 /// branch's actual runtime parts remain with their follower units until the later migration tasks.
 pub(super) struct ParametrizerPartition {
     pub(super) registry: BranchRegistry<BranchKey, ()>,
     pub(super) table: BranchTable,
     pub(super) subject: BranchPartitionSubject,
-    pub(super) limit: NonZeroUsize,
+    pub(super) limit: Option<NonZeroUsize>,
     pub(super) ttl: std::time::Duration,
     /// Every node that hears this owner's decisions before the owner answers anybody: those the
     /// schedule has run a part of the domain's graph, and those whose entry points placed a branch.
@@ -515,6 +247,14 @@ impl ParametrizerPartition {
             .filter(|key| !self.table.is_released(key))
     }
 
+    /// How many of [`Self::active_branches`] there are, without walking them.
+    fn active_count(&self) -> usize {
+        self.registry
+            .len()
+            .checked_sub(self.table.released())
+            .verified("every branch of the table is one of the registry")
+    }
+
     /// Evicts the branch of `key` to make room for another one. Where this owner still owes a forget
     /// for it, the branch stays, and the partition holds more than its share until a later trim finds
     /// the branch forgotten.
@@ -529,7 +269,7 @@ impl ParametrizerPartition {
             .verified("the least recent branch came from this partition's registry");
         self.registry.remove(key);
         self.refresh_holdings();
-        self.table.branches.remove(key);
+        self.table.remove(key);
         self.ended.push(NamedBranch {
             key: key.clone(),
             incarnation,
@@ -551,7 +291,9 @@ impl ParametrizerPartition {
         }
         self.transition.is_some()
             && !self.registry.contains_key(key)
-            && self.registry.len() >= self.limit.get()
+            && self
+                .limit
+                .is_some_and(|limit| self.registry.len() >= limit.get())
     }
 
     /// The transition under which another partition may hold `key`, so that this owner claims the
@@ -564,26 +306,19 @@ impl ParametrizerPartition {
         Some(transition)
     }
 
+    /// An owner that holds no branch yet. Its table keeps the parametrizer's keys in `order`, and it
+    /// forms its registry in the history `checkpoint_lineage`.
     pub(super) fn new(
         subject: BranchPartitionSubject,
-        limit: NonZeroUsize,
+        limit: Option<NonZeroUsize>,
         ttl: std::time::Duration,
         followers: Vec<ClusterNodeName>,
-        registry: BranchRegistry<BranchKey, ()>,
+        order: BranchKeyOrder,
         checkpoint_lineage: CheckpointLineageHandle,
     ) -> Self {
-        let mut table = BranchTable {
-            version: registry.version(),
-            ..BranchTable::default()
-        };
-        for entry in registry.snapshot_entries() {
-            table
-                .branches
-                .insert(entry.key, BranchTableEntry::living(entry.incarnation));
-        }
         Self {
-            registry,
-            table,
+            registry: BranchRegistry::new(),
+            table: BranchTable::empty(order),
             subject,
             limit,
             ttl,
@@ -623,13 +358,16 @@ impl ParametrizerPartition {
 
     /// Restore one lifetime directly into the partition owner's registry and published table.
     /// [`Self::finish_restore`] follows the checkpoint's final entry.
-    fn restore_entry(&mut self, key: BranchKey, last_ingestion: Timestamp, incarnation: u64) {
-        self.limit_needs_trim = true;
+    fn restore_entry(
+        &mut self,
+        key: OrderedBranchKey,
+        last_ingestion: Timestamp,
+        incarnation: u64,
+    ) {
+        self.limit_needs_trim = self.limit.is_some();
         self.registry
-            .insert_restored(key.clone(), last_ingestion, incarnation, ());
-        self.table
-            .branches
-            .insert(key, BranchTableEntry::living(incarnation));
+            .insert_restored(key.key().clone(), last_ingestion, incarnation, ());
+        self.table.admit(key, incarnation, None);
     }
 
     /// Install the revision of a checkpoint whose every branch has been restored.
@@ -640,10 +378,7 @@ impl ParametrizerPartition {
     }
 
     fn is_living(&self, key: &BranchKey) -> bool {
-        self.table
-            .branches
-            .get(key)
-            .is_none_or(BranchTableEntry::is_living)
+        self.table.entry(key).is_none_or(|entry| entry.is_living())
     }
 
     /// Give the registry its next revision, for a decision that changes a branch's standing alone.
@@ -682,10 +417,8 @@ impl ParametrizerPartition {
     /// owner still owes a forget for leaves with a later trim, once its former partition forgot it.
     fn trim_to_limit(&mut self, protected: Option<&BranchKey>) -> Option<BranchTablePublication> {
         self.limit_needs_trim = false;
-        let excess = self
-            .active_branches()
-            .count()
-            .checked_sub(self.limit.get())?;
+        let limit = self.limit?;
+        let excess = self.active_count().checked_sub(limit.get())?;
         if excess == 0 {
             return None;
         }
@@ -720,7 +453,6 @@ impl ParametrizerPartition {
             .map(|(key, _)| {
                 let incarnation = self
                     .table
-                    .branches
                     .remove(&key)
                     .verified("the retired branch has one published table entry")
                     .incarnation;
@@ -757,9 +489,9 @@ impl ParametrizerPartition {
     /// Decide synchronously from this partition's registry, then publish removal and creation as
     /// one immutable revision. The entry point still holds the source record while the caller
     /// distributes that revision.
-    pub(super) fn place(&mut self, key: BranchKey, accepted_at: Timestamp) -> PlacedBranch {
+    pub(super) fn place(&mut self, key: OrderedBranchKey, accepted_at: Timestamp) -> PlacedBranch {
         if self.limit_needs_trim {
-            let protected = key.clone();
+            let protected = key.key().clone();
             let mut placed = self.place_decided(key, accepted_at);
             placed.publication = self.append_limit_removals(placed.publication, Some(&protected));
             placed
@@ -768,7 +500,8 @@ impl ParametrizerPartition {
         }
     }
 
-    fn place_decided(&mut self, key: BranchKey, accepted_at: Timestamp) -> PlacedBranch {
+    fn place_decided(&mut self, ordered: OrderedBranchKey, accepted_at: Timestamp) -> PlacedBranch {
+        let key = ordered.key().clone();
         let present = self.registry.contains_key(&key);
         let origin_changed = present
             && self
@@ -783,21 +516,18 @@ impl ParametrizerPartition {
         if let Some(transition) = self.transition.as_mut() {
             transition.confirm(&key);
         }
-        let decision =
-            if present || (self.transition.is_none() && self.registry.len() < self.limit.get()) {
-                // A present key is always kept. For a new key below the limit, the registry length
-                // is an upper bound on the places taken, including any branch released to another
-                // partition. In either case no eviction candidate or full scan is needed.
-                decide_branch_placement(present, self.registry.len(), self.limit, None)
-            } else {
-                decide_branch_placement(
-                    present,
-                    self.active_branches().count(),
-                    self.limit,
-                    self.active_branches().next(),
-                )
-            };
-        match decision {
+        let limit = self.limit.verified(
+            "only a partition with a branch share places branches; holding units reject place \
+             requests",
+        );
+        let active = self.active_count();
+        // A present key is always kept, and a new key below the limit retires no other.
+        let candidate = if present || active < limit.get() {
+            None
+        } else {
+            self.active_branches().next()
+        };
+        match decide_branch_placement(present, active, limit, candidate) {
             BranchPlacementDecision::Keep => {
                 self.refresh_activity(&key, accepted_at);
                 let incarnation = self
@@ -805,12 +535,7 @@ impl ParametrizerPartition {
                     .incarnation_of(&key)
                     .verified("the branch found by the decision remains in this registry");
                 let publication = origin_changed.then(|| {
-                    let entry = self
-                        .table
-                        .branches
-                        .remove(&key)
-                        .verified("the kept branch has one published table entry");
-                    self.table.branches.insert(key.clone(), entry);
+                    self.table.replace_key(ordered);
                     self.publish_changes(vec![BranchDecisionChange {
                         key: BranchKey::to_remote_key(&Some(key.clone())),
                         incarnation,
@@ -832,9 +557,7 @@ impl ParametrizerPartition {
                     .registry
                     .incarnation_of(&key)
                     .verified("the branch was inserted into this registry");
-                self.table
-                    .branches
-                    .insert(key.clone(), BranchTableEntry::living(incarnation));
+                self.table.admit(ordered, incarnation, None);
                 changes.push(BranchDecisionChange {
                     key: BranchKey::to_remote_key(&Some(key)),
                     incarnation,
@@ -852,15 +575,19 @@ impl ParametrizerPartition {
     /// outside its new place counts toward this holder's share until it moves or leaves.
     fn admit_claimed(
         &mut self,
-        key: BranchKey,
+        ordered: OrderedBranchKey,
         last_activity: Timestamp,
         incarnation: u64,
         holder: Unit,
     ) -> BranchTablePublication {
-        let retire = if self.active_branches().count() >= self.limit.get() {
-            self.active_branches().next().cloned()
-        } else {
+        let limit = self.limit.verified(
+            "only a partition with a branch share claims branches; holding units take no keys",
+        );
+        let key = ordered.key().clone();
+        let retire = if self.active_count() < limit.get() {
             None
+        } else {
+            self.active_branches().next().cloned()
         };
         let mut changes = Vec::new();
         if let Some(retired) = retire {
@@ -875,13 +602,7 @@ impl ParametrizerPartition {
                 .checked_add(1)
                 .verified("a moved branch has room for its next registry revision"),
         );
-        self.table.branches.insert(
-            key.clone(),
-            BranchTableEntry {
-                pending_forget: Some(holder),
-                ..BranchTableEntry::living(incarnation)
-            },
-        );
+        self.table.admit(ordered, incarnation, Some(holder));
         if let Some(transition) = self.transition.as_mut() {
             transition.claimed_one();
         }
@@ -921,12 +642,11 @@ impl ParametrizerPartition {
                 .is_some_and(|stored| stored.inherited_origin() != key.inherited_origin());
         if origin_changed {
             self.registry.replace_key(key.clone());
-            let entry = self
+            let ordered = self
                 .table
-                .branches
-                .remove(key)
-                .verified("the reported branch has one published table entry");
-            self.table.branches.insert(key.clone(), entry);
+                .ordered(key.clone())
+                .verified("the registry holds an equal key, which this table's order describes");
+            self.table.replace_key(ordered);
         }
         self.refresh_activity(key, at);
         if let Some(transition) = self.transition.as_mut() {
@@ -988,9 +708,7 @@ impl ParametrizerPartition {
         if decision == BranchLifetimeDecision::Keep {
             return (outcome, None);
         }
-        if let Some(table_entry) = self.table.branches.get_mut(key) {
-            table_entry.standing = BranchTableStanding::Released;
-        }
+        self.table.release(key);
         if let Some(transition) = self.transition.as_mut() {
             transition.gave_one();
         }
@@ -1018,7 +736,7 @@ impl ParametrizerPartition {
         let incarnation = incarnation.verified("the removal decision found this branch");
         self.registry.remove(key);
         self.refresh_holdings();
-        self.table.branches.remove(key);
+        self.table.remove(key);
         Some(self.publish_changes(vec![BranchDecisionChange {
             key: BranchKey::to_remote_key(&Some(key.clone())),
             incarnation,
@@ -1073,12 +791,24 @@ pub(super) struct ParametrizerPartitionService {
 
 /// What a partition's service continues on this node: the keys that can move to or from the
 /// partition, the service it is installed in place of, and the freeze of the partition's unit.
-#[derive(Default)]
 pub(super) struct ServiceOrigin<'a> {
+    pub(super) partitioning: RelayPartitioning,
     pub(super) transition: Option<UnitPartitionTransition>,
     pub(super) replaced: Option<&'a ParametrizerPartitionService>,
     pub(super) former: FormerViews,
     pub(super) freeze: Arc<OwnershipHandoffFreezeState>,
+}
+
+impl Default for ServiceOrigin<'_> {
+    fn default() -> Self {
+        Self {
+            partitioning: RelayPartitioning::Whole,
+            transition: None,
+            replaced: None,
+            former: FormerViews::default(),
+            freeze: Arc::default(),
+        }
+    }
 }
 
 impl ParametrizerPartitionService {
@@ -1086,12 +816,13 @@ impl ParametrizerPartitionService {
         subject: BranchPartitionSubject,
         owner: Option<ParametrizerPartition>,
         scheduled_owner: ClusterNodeName,
-        partitioning: RelayPartitioning,
+        order: BranchKeyOrder,
         generation: u64,
         clock: DomainClockLifecycle,
         origin: ServiceOrigin<'_>,
     ) -> Arc<Self> {
         let ServiceOrigin {
+            partitioning,
             transition,
             replaced,
             former,
@@ -1101,8 +832,8 @@ impl ParametrizerPartitionService {
         // answers a query. An empty starting view must not authorize removing retained
         // branch state after a schedule handoff.
         let view = match replaced {
-            Some(replaced) => replaced.begin_next(&subject, ViewGeneration(generation)),
-            None => BranchTableView::default(),
+            Some(replaced) => replaced.begin_next(&subject, order, ViewGeneration(generation)),
+            None => BranchTableView::empty(order),
         };
         let mut service = Self {
             subject,
@@ -1137,6 +868,27 @@ impl ParametrizerPartitionService {
 
     fn drains(&self) -> watch::Receiver<u64> {
         self.drains.subscribe()
+    }
+
+    /// This node's view of the partition, once it shows a table of the scheduled owner.
+    fn followed_view(&self) -> Option<StdArc<BranchTableView>> {
+        let view = self.view.load_full();
+        (view.owner.as_ref() == Some(&self.scheduled_owner)).then_some(view)
+    }
+
+    /// Whether this service still stands for `subject` under the same owner.
+    fn stands_for(
+        &self,
+        subject: &BranchPartitionSubject,
+        scheduled_owner: &ClusterNodeName,
+    ) -> bool {
+        self.subject == *subject && self.scheduled_owner == *scheduled_owner
+    }
+
+    /// `key` in the order of this partition's table, or nothing when its parametrizer declares other
+    /// key fields here.
+    fn ordered(&self, key: BranchKey) -> Option<OrderedBranchKey> {
+        self.view.load().branches.order().ordered(key)
     }
 
     /// The claim this partition makes of a key that the partition `holder` holds.
@@ -1176,6 +928,12 @@ impl ParametrizerPartitionService {
             };
             self.store_view(changed);
         }
+        self.announce(publication);
+        true
+    }
+
+    /// Tell whoever waits for the decision `publication`, which this node's view already shows.
+    fn announce(&self, publication: &BranchTablePublication) {
         // Only a removal or a release can make a follower's retained handle stale. A create
         // already answers its waiting entry point; waking every follower to scan all its handles
         // would make admitting many distinct keys quadratic.
@@ -1201,7 +959,6 @@ impl ParametrizerPartitionService {
                 .filter(|change| change.kind == BranchDecisionKind::Create)
                 .count(),
         );
-        true
     }
 
     /// Wake whoever retains a branch of this node's view, to look whether the view still names it.
@@ -1270,7 +1027,8 @@ impl ParametrizerPartitionService {
             .branches
             .iter()
             .filter(|(key, entry)| {
-                missed.entry(key).map(|held| held.incarnation) != Some(entry.incarnation)
+                let held = missed.entry(key);
+                held.map(|held| held.incarnation) != Some(entry.incarnation)
             })
             .count();
         self.replace_view(self.table_of(owner), former);
@@ -1300,6 +1058,8 @@ pub(super) enum FollowedBranch {
 pub(super) enum BranchOwnershipError {
     #[error("the scheduled parametrizer partition is not available")]
     Unavailable,
+    #[error("the partition's owner has yet to send this node its table, or to confirm it")]
+    TablePending,
     #[error("the key does not belong to the scheduled parametrizer partition")]
     WrongPartition,
     #[error("the parametrizer's declared limit does not fit this node")]
@@ -1308,6 +1068,8 @@ pub(super) enum BranchOwnershipError {
     InvalidTtl,
     #[error("the domain has no clock to count a branch's idle time by")]
     Clock,
+    #[error("the parametrizer's key schema is not resolved")]
+    UnresolvedKeySchema,
     #[error("the partition's lifecycle state cannot be placed")]
     StatePlacement,
     #[error("the partition's lifecycle state cannot be restored")]
@@ -2014,12 +1776,9 @@ impl Runtime {
         parametrizer: &ParametrizerName,
         unit: Unit,
     ) -> error_stack::Result<StdArc<BranchTableView>, BranchOwnershipError> {
-        let service = self.installed_partition_service(domain, parametrizer, unit)?;
-        let view = service.view.load_full();
-        if view.owner.as_ref() != Some(&service.scheduled_owner) {
-            return Err(Report::new(BranchOwnershipError::Unavailable));
-        }
-        Ok(view)
+        self.installed_partition_service(domain, parametrizer, unit)?
+            .followed_view()
+            .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))
     }
 
     /// The service this node installed for one unit of `parametrizer`, whether or not the domain's
@@ -2163,7 +1922,7 @@ impl Runtime {
 
     /// [`Self::refresh_branch_partition_view`] for the installed partition `unit`, whatever keys
     /// it holds.
-    pub(super) async fn refresh_unit_partition_view(
+    async fn refresh_unit_partition_view(
         &self,
         domain: &DomainName,
         parametrizer: &ParametrizerName,
@@ -2268,7 +2027,9 @@ impl Runtime {
                 return Err(Report::new(BranchOwnershipError::UnexpectedAnswer));
             }
             if received == page_total {
-                let table = BranchTable::from_wire(page_version, entries)
+                let service = self.branch_partition_service(subject)?;
+                let order = service.view.load().branches.order().clone();
+                let table = BranchTable::from_wire(order, page_version, entries)
                     .ok_or_else(|| Report::new(BranchOwnershipError::UnexpectedAnswer))?;
                 return Ok(OwnersTable { owner, table });
             }
@@ -2597,19 +2358,16 @@ impl Runtime {
         let page = ForgetPage::of(key, holder);
         self.request_partition_forget(&claim, &page, ForgetAwaitedBy::Transition)
             .await?;
-        if let Some(owner) = service.owner.lock().await.as_mut()
-            && let Some(entry) = owner.table.branches.get_mut(key)
-            && entry.pending_forget == Some(holder)
-        {
-            entry.pending_forget = None;
+        if let Some(owner) = service.owner.lock().await.as_mut() {
+            owner.table.confirm_forgotten(key, holder);
         }
         Ok(FormerPartitionForget::Confirmed)
     }
 
-    /// Takes `key` over from the partition that may still hold it outside its place, so that this
-    /// partition goes on with the key's branch rather than starting the key afresh. The branch
-    /// keeps its incarnation and its activity; the acceptance at `accepted_at` of a record that
-    /// asks for the key counts as activity too.
+    /// Takes the key `ordered` over from the partition that may still hold it outside its place, so
+    /// that this partition goes on with the key's branch rather than starting the key afresh. The
+    /// branch keeps its incarnation and its activity; the acceptance at `accepted_at` of a record
+    /// that asks for the key counts as activity too.
     ///
     /// Returns the partition that gave the branch away, which the caller then has forget it. The
     /// branch stays here at least until that is done, so a record that asked for it finds it.
@@ -2630,9 +2388,10 @@ impl Runtime {
         &self,
         service: &ParametrizerPartitionService,
         _turn: &MutexGuard<'_, ()>,
-        key: &BranchKey,
+        ordered: &OrderedBranchKey,
         accepted_at: Option<Timestamp>,
     ) -> Result<Option<Unit>, RemoteOperationFailure> {
+        let key = ordered.key();
         let not_ready = || RemoteOperationFailure::not_ready(subject_failure(&service.subject));
         let transition = {
             let mut installed = match self.partition_owner_readiness(service).await {
@@ -2668,7 +2427,7 @@ impl Runtime {
         let Some(released) = released else {
             return Ok(None);
         };
-        self.admit_released_branch(service, owner, key, &released, accepted_at)
+        self.admit_released_branch(service, owner, ordered, &released, accepted_at)
             .await?;
         Ok(Some(released.holder))
     }
@@ -2735,7 +2494,7 @@ impl Runtime {
         &self,
         service: &ParametrizerPartitionService,
         owner: &mut ParametrizerPartition,
-        key: &BranchKey,
+        ordered: &OrderedBranchKey,
         released: &ReleasedFromPartition,
         accepted_at: Option<Timestamp>,
     ) -> Result<(), RemoteOperationFailure> {
@@ -2745,7 +2504,7 @@ impl Runtime {
             None => released.branch.last_activity,
         };
         let publication = owner.admit_claimed(
-            key.clone(),
+            ordered.clone(),
             last_activity,
             released.branch.incarnation,
             released.holder,

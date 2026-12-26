@@ -82,7 +82,11 @@ impl TestBranchPartition {
         let owner = guard
             .as_mut()
             .expect("the test partition is owned by this node");
-        let placed = owner.place(key.clone(), at);
+        let ordered = owner
+            .table
+            .ordered(key.clone())
+            .expect("a test key names one tenant");
+        let placed = owner.place(ordered, at);
         if let Some(publication) = &placed.publication {
             assert!(
                 self.service.publish(publication, &FormerViews::default()),
@@ -107,6 +111,16 @@ impl ParametrizerPartitionService {
     }
 }
 
+/// The order of the keys a test partition holds: one text field, `tenant`.
+pub(in crate::runtime) fn tenant_order() -> BranchKeyOrder {
+    BranchKeyOrder::of(&[nervix_models::SchemaField {
+        name: nervix_models::FieldName::parse("tenant").expect("valid test field"),
+        ty: nervix_models::ParseAsType::String,
+        optional: false,
+        sensitive: false,
+    }])
+}
+
 /// `owner`'s complete table of `branches`, at `version`.
 pub(super) fn owners_test_table(
     owner: ClusterNodeName,
@@ -124,6 +138,7 @@ pub(super) fn test_table(
     branches: impl IntoIterator<Item = (BranchKey, u64)>,
 ) -> BranchTable {
     BranchTable::from_wire(
+        tenant_order(),
         version,
         branches
             .into_iter()
@@ -152,7 +167,17 @@ impl BranchTableView {
         owner: ClusterNodeName,
         entries: Vec<BranchTableEntryWire>,
     ) -> Self {
-        let table = BranchTable::from_wire(1, entries).expect("the test table holds valid keys");
+        Self::of_ordered_test_table(tenant_order(), owner, entries)
+    }
+
+    /// The view of a node that follows `owner`'s table of `entries` under `order`, at version 1.
+    pub(super) fn of_ordered_test_table(
+        order: BranchKeyOrder,
+        owner: ClusterNodeName,
+        entries: Vec<BranchTableEntryWire>,
+    ) -> Self {
+        let table =
+            BranchTable::from_wire(order, 1, entries).expect("the test table holds valid keys");
         Self::following_test_table(&OwnersTable { owner, table })
     }
 
@@ -167,7 +192,9 @@ impl BranchTableView {
             former: &former,
             unnamed: counted_view::UnnamedLifetimes::OverOncePassed,
         };
-        Self::default().following(followed, &counts).view
+        Self::empty(followed.table.branches.order().clone())
+            .following(followed, &counts)
+            .view
     }
 }
 
@@ -264,7 +291,7 @@ impl Runtime {
             subject.clone(),
             registry,
             owner,
-            RelayPartitioning::Whole,
+            tenant_order(),
             1,
             self.test_partition_clock(&subject.domain),
             ServiceOrigin::on(self, &subject),

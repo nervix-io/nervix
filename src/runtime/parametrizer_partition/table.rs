@@ -1,0 +1,491 @@
+//! What the owner of a partition decided for its branches, as it publishes them.
+//!
+//! Layer: data plane.
+//!
+//! - **Owns.** The table a partition's owner publishes and the view a cluster node keeps of it: what
+//!   was decided for each branch, the number of released branches, and how a view takes a published
+//!   change or a complete table while keeping this node's branch work counts.
+//! - **Depends on.** One table's linked branches, branch work views, and the change and table
+//!   records owners send their followers.
+//! - **Must not know.** How a branch is found or sorted, what makes an owner decide about one, how a
+//!   change travels, what a read looks for, or Plexus text.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
+)]
+
+use meticulous::OptionExt as _;
+use nervix_interconnect::{
+    BranchDecisionKind, BranchTableEntryWire, BranchTablePublication, BranchTableStanding,
+};
+use nervix_models::{ClusterNodeName, RemoteBranchKey, Unit};
+
+use super::{
+    counted_view::{BranchViewEntry, ChangedView, CountDecision, DecidedBranch, ViewCounts},
+    linked_branches::LinkedBranches,
+};
+use crate::runtime::{
+    BranchKey,
+    branch_key_order::{BranchKeyOrder, OrderedBranchKey},
+    branch_work::BranchWork,
+};
+
+/// What the owner decided for one branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::runtime) struct BranchTableEntry {
+    pub(in crate::runtime) incarnation: u64,
+    pub(in crate::runtime) standing: BranchTableStanding,
+    /// The partition this owner took the branch over from, until that partition confirms it forgot
+    /// the branch. The branch stays here at least until then. Only an owner in a partition
+    /// transition reads it.
+    pub(super) pending_forget: Option<Unit>,
+    /// Whether this node was following the table as the branch came into it. One that came with a
+    /// complete table may have been in it for long. Only a follower's view reads this.
+    pub(super) witnessed: bool,
+}
+
+impl BranchTableEntry {
+    /// A branch that takes input, whose table says nothing else about it.
+    pub(super) fn living(incarnation: u64) -> Self {
+        Self {
+            incarnation,
+            standing: BranchTableStanding::Living,
+            pending_forget: None,
+            witnessed: false,
+        }
+    }
+
+    pub(in crate::runtime) fn is_living(&self) -> bool {
+        self.standing == BranchTableStanding::Living
+    }
+
+    pub(super) fn is_released(&self) -> bool {
+        self.standing == BranchTableStanding::Released
+    }
+}
+
+/// The complete table of one partition's owner, as read from it or copied on its own node.
+#[derive(Clone)]
+pub(in crate::runtime) struct OwnersTable {
+    pub(in crate::runtime) owner: ClusterNodeName,
+    pub(in crate::runtime) table: BranchTable,
+}
+
+/// The owner's immutable publication. Only the owner constructs its next value.
+#[derive(Clone)]
+pub(in crate::runtime) struct BranchTable {
+    pub(in crate::runtime) branches: LinkedBranches<BranchTableEntry>,
+    /// How many of `branches` were released to another partition. Only a partition transition
+    /// releases a branch, so an owner that counts them asks about single branches only while one
+    /// lasts.
+    released: usize,
+    pub(in crate::runtime) version: u64,
+}
+
+impl BranchTable {
+    pub(super) fn empty(order: BranchKeyOrder) -> Self {
+        Self {
+            branches: LinkedBranches::empty(order),
+            released: 0,
+            version: 0,
+        }
+    }
+
+    /// `key` in this table's order, or nothing when its parametrizer declares other key fields.
+    pub(in crate::runtime) fn ordered(&self, key: BranchKey) -> Option<OrderedBranchKey> {
+        self.branches.order().ordered(key)
+    }
+
+    pub(super) fn entry(&self, key: &BranchKey) -> Option<BranchTableEntry> {
+        self.branches.get(key).copied()
+    }
+
+    /// How many branches a claimant took over, so that they only wait to be forgotten.
+    pub(super) fn released(&self) -> usize {
+        self.released
+    }
+
+    /// Whether a claimant took the branch of `key` over, so that it only waits to be forgotten.
+    pub(super) fn is_released(&self, key: &BranchKey) -> bool {
+        self.released > 0 && self.entry(key).is_some_and(|entry| entry.is_released())
+    }
+
+    /// Whether the partition the branch of `key` was taken over from has yet to forget it.
+    pub(super) fn awaits_forget(&self, key: &BranchKey) -> bool {
+        self.entry(key)
+            .is_some_and(|entry| entry.pending_forget.is_some())
+    }
+
+    /// Withdraws the mark that `holder` has yet to forget the branch of `key`.
+    pub(super) fn confirm_forgotten(&mut self, key: &BranchKey, holder: Unit) {
+        if let Some(entry) = self.branches.get_mut(key)
+            && entry.pending_forget == Some(holder)
+        {
+            entry.pending_forget = None;
+        }
+    }
+
+    /// Adds the branch that begins its lifetime `incarnation` under `key`.
+    pub(super) fn admit(
+        &mut self,
+        key: OrderedBranchKey,
+        incarnation: u64,
+        pending_forget: Option<Unit>,
+    ) {
+        let mut entry = BranchTableEntry::living(incarnation);
+        entry.pending_forget = pending_forget;
+        let replaced = self.branches.insert(key, entry);
+        self.uncount_released(replaced);
+    }
+
+    /// Marks the branch of `key` as released to a claimant partition.
+    pub(super) fn release(&mut self, key: &BranchKey) {
+        if let Some(entry) = self.branches.get_mut(key)
+            && !entry.is_released()
+        {
+            entry.standing = BranchTableStanding::Released;
+            self.released = self
+                .released
+                .checked_add(1)
+                .verified("the table counts at most its own entries");
+        }
+    }
+
+    /// Marks the branch of `key` as draining for expiry (it still belongs to this partition and
+    /// counts toward its limit until removed).
+    pub(super) fn drain_for_expiry(&mut self, key: &BranchKey) {
+        if let Some(entry) = self.branches.get_mut(key) {
+            let was_released = entry.is_released();
+            entry.standing = BranchTableStanding::Draining;
+            if was_released {
+                self.released = self
+                    .released
+                    .checked_sub(1)
+                    .verified("the entry was counted when it was released");
+            }
+        }
+    }
+
+    pub(super) fn remove(&mut self, key: &BranchKey) -> Option<BranchTableEntry> {
+        let removed = self.branches.remove(key);
+        self.uncount_released(removed);
+        removed
+    }
+
+    /// Forgets that the branch `gone` was released, when it was, after it left the table.
+    fn uncount_released(&mut self, gone: Option<BranchTableEntry>) {
+        if gone.is_some_and(|gone| gone.is_released()) {
+            self.released = self
+                .released
+                .checked_sub(1)
+                .verified("the entry was counted when it was released");
+        }
+    }
+
+    /// Stores `key` in place of the equal one, whose external origin it replaces.
+    pub(super) fn replace_key(&mut self, key: OrderedBranchKey) {
+        let entry = self
+            .entry(key.key())
+            .verified("the registry replaced the origin of a branch this table holds");
+        self.branches
+            .replace(key, entry)
+            .verified("the table held the branch in the step above");
+    }
+
+    /// The table at `version` whose branches are `entries`, in `order`, or nothing when one of them
+    /// has no key of the parametrizer.
+    pub(in crate::runtime) fn from_wire(
+        order: BranchKeyOrder,
+        version: u64,
+        entries: Vec<BranchTableEntryWire>,
+    ) -> Option<Self> {
+        let mut table = Self::empty(order);
+        for held in entries {
+            let key = BranchKey::from_remote_key(held.key).ok().flatten()?;
+            let ordered = table.ordered(key)?;
+            let mut entry = BranchTableEntry::living(held.incarnation);
+            entry.standing = held.standing;
+            let released = entry.is_released();
+            let replaced = table.branches.insert(ordered, entry);
+            table.uncount_released(replaced);
+            if released {
+                table.released = table
+                    .released
+                    .checked_add(1)
+                    .verified("the table counts at most its own entries");
+            }
+        }
+        table.version = version;
+        Some(table)
+    }
+}
+
+/// The one view this cluster node keeps of a partition's published table, together with this node's
+/// work counts for its branches. It has no eviction method and receives only the owner's typed
+/// decisions or its complete resynchronization.
+#[derive(Clone)]
+pub(in crate::runtime) struct BranchTableView {
+    pub(super) branches: LinkedBranches<BranchViewEntry>,
+    pub(in crate::runtime) version: u64,
+    pub(super) owner: Option<ClusterNodeName>,
+    /// How often the owner's news or a lack of a table changed this view. Only rises, so a task
+    /// that read a complete table tells whether the view heard from the owner since it began.
+    pub(super) heard: u64,
+    /// When the next sweep of unused unnamed branch counts runs.
+    pub(super) next_sweep: usize,
+}
+
+impl BranchTableView {
+    /// The view of a node that no table of the partition's owner has reached.
+    pub(in crate::runtime) fn empty(order: BranchKeyOrder) -> Self {
+        Self {
+            branches: LinkedBranches::empty(order),
+            version: 0,
+            owner: None,
+            heard: 0,
+            next_sweep: 0,
+        }
+    }
+
+    pub(in crate::runtime) fn len(&self) -> usize {
+        self.branches.len()
+    }
+
+    pub(in crate::runtime) fn entry(&self, key: &BranchKey) -> Option<BranchTableEntry> {
+        self.branches.get(key)?.decision()
+    }
+
+    /// The branch of `key` if the table still holds it (living or draining), rather than having
+    /// released it to another partition.
+    pub(super) fn kept(&self, key: &BranchKey) -> Option<BranchTableEntry> {
+        self.entry(key).filter(|entry| !entry.is_released())
+    }
+
+    /// `key` as the table lists it, which also knows what external partition an inherited key came
+    /// from. Returns nothing for keys kept only as unnamed counts.
+    pub(in crate::runtime) fn listed_key(&self, key: &BranchKey) -> Option<&BranchKey> {
+        let (listed, entry) = self.branches.get_key_value(key)?;
+        entry.decided.as_ref()?;
+        Some(listed)
+    }
+
+    /// The keys of the table's decided branches, in the order of the table.
+    pub(in crate::runtime) fn keys(&self) -> impl Iterator<Item = &BranchKey> {
+        self.branches.keys()
+    }
+
+    /// Every decided branch beside its entry, in no order a caller may rely on.
+    pub(in crate::runtime) fn decided(
+        &self,
+    ) -> impl Iterator<Item = (&BranchKey, BranchTableEntry)> {
+        self.branches
+            .iter()
+            .filter_map(|(key, entry)| Some((key, entry.decision()?)))
+    }
+
+    /// The count of what `key`'s branch of `incarnation` has in motion on this node, when this
+    /// view knows that lifetime.
+    pub(super) fn work(&self, key: &BranchKey, incarnation: u64) -> Option<&BranchWork> {
+        self.branches.get(key)?.work(incarnation)
+    }
+
+    /// The count of `key`'s branch, if the table holds one that takes input.
+    pub(in crate::runtime) fn living(&self, key: &BranchKey) -> Option<&BranchWork> {
+        self.held_as(key, BranchTableStanding::Living)
+    }
+
+    /// The count of `key`'s branch, if the table holds one that drains.
+    pub(super) fn draining(&self, key: &BranchKey) -> Option<&BranchWork> {
+        self.held_as(key, BranchTableStanding::Draining)
+    }
+
+    /// The count of `key`'s branch, if the table holds one of this `standing`.
+    pub(super) fn held_as(
+        &self,
+        key: &BranchKey,
+        standing: BranchTableStanding,
+    ) -> Option<&BranchWork> {
+        let DecidedBranch { decision, work } = self.branches.get(key)?.decided.as_ref()?;
+        (decision.standing == standing).then_some(work)
+    }
+
+    /// A change's key in this view's order, or nothing when it is no key of the parametrizer.
+    fn decoded(&self, key: RemoteBranchKey) -> Option<OrderedBranchKey> {
+        let key = BranchKey::from_remote_key(key).ok().flatten()?;
+        self.branches.order().ordered(key)
+    }
+
+    pub(super) fn heard_once_more(&self) -> u64 {
+        self.heard
+            .checked_add(1)
+            .assured("a view changes far fewer than 2^64 times")
+    }
+
+    /// Replaces what this view knows about `key` for a decided branch.
+    fn set_decided(&mut self, key: OrderedBranchKey, entry: BranchViewEntry) {
+        self.branches.insert(key, entry);
+    }
+
+    /// Replaces what this view knows about `key` when the table no longer names it.
+    fn set_undecided(&mut self, key: BranchKey, entry: BranchViewEntry) {
+        if entry.is_empty() {
+            self.branches.remove_any(&key);
+        } else {
+            self.branches.set_unordered(key, entry);
+        }
+    }
+
+    /// This view after `publication`, or nothing when the change does not lead on from this view.
+    /// A view at another revision than the one the change follows either missed a change before it
+    /// or already has it.
+    pub(super) fn apply(
+        &self,
+        publication: &BranchTablePublication,
+        counts: &ViewCounts<'_>,
+    ) -> Option<ChangedView> {
+        if publication.follows != self.version {
+            return None;
+        }
+        let mut view = self.clone();
+        let mut decisions = Vec::with_capacity(publication.changes.len());
+        for change in &publication.changes {
+            let key = view.decoded(change.key.clone())?;
+            match change.kind {
+                BranchDecisionKind::Create => {
+                    let before = view.branches.get(key.key());
+                    let work = counts.named(key.key(), before, change.incarnation);
+                    let awaited = counts.unnamed_by_table(
+                        before,
+                        Some(change.incarnation),
+                        publication.version,
+                        &mut decisions,
+                    );
+                    let mut decision = BranchTableEntry::living(change.incarnation);
+                    decision.witnessed = true;
+                    decisions.push(CountDecision::Held(work.clone(), decision.standing));
+                    view.set_decided(key, BranchViewEntry::holding(decision, work, awaited));
+                }
+                BranchDecisionKind::Keep => {
+                    // The key of an inherited branch names the external shard it came from last,
+                    // which is no part of its identity, so the entry is stored under the new key.
+                    let kept = view.branches.get(key.key())?.clone();
+                    if kept.decision()?.incarnation != change.incarnation {
+                        return None;
+                    }
+                    view.branches.replace(key, kept);
+                }
+                BranchDecisionKind::Release | BranchDecisionKind::Drain => {
+                    let DecidedBranch { decision, work } =
+                        view.branches.get_mut(key.key())?.decided.as_mut()?;
+                    if decision.incarnation != change.incarnation {
+                        return None;
+                    }
+                    decision.standing = if change.kind == BranchDecisionKind::Drain {
+                        BranchTableStanding::Draining
+                    } else {
+                        // What the branch has in motion here goes on, and the partition that
+                        // claims the key decides about the branch next.
+                        BranchTableStanding::Released
+                    };
+                    decisions.push(CountDecision::Held(work.clone(), decision.standing));
+                }
+                BranchDecisionKind::Remove => {
+                    let held = view
+                        .entry(key.key())
+                        .is_some_and(|entry| entry.incarnation == change.incarnation);
+                    if held {
+                        let awaited = counts.unnamed_by_table(
+                            view.branches.get(key.key()),
+                            None,
+                            publication.version,
+                            &mut decisions,
+                        );
+                        let raw_key = key.into_parts().1;
+                        view.set_undecided(raw_key, BranchViewEntry::awaiting(awaited));
+                    }
+                }
+            }
+        }
+        view.version = publication.version;
+        view.heard = self.heard_once_more();
+        Some(ChangedView { view, decisions })
+    }
+
+    /// This view brought to the owner's complete table `followed`, carrying forward this node's
+    /// counts for every branch it names and keeping or ending those it does not.
+    pub(in crate::runtime) fn following(
+        &self,
+        followed: &OwnersTable,
+        counts: &ViewCounts<'_>,
+    ) -> ChangedView {
+        let mut decisions = Vec::new();
+        let mut view = Self {
+            branches: LinkedBranches::with_order_of(&followed.table.branches),
+            version: followed.table.version,
+            owner: Some(followed.owner.clone()),
+            heard: self.heard_once_more(),
+            next_sweep: 0,
+        };
+        for (key, decision) in followed.table.branches.iter() {
+            let before = self.branches.get(key);
+            let work = counts.named(key, before, decision.incarnation);
+            let awaited = counts.unnamed_by_table(
+                before,
+                Some(decision.incarnation),
+                followed.table.version,
+                &mut decisions,
+            );
+            decisions.push(CountDecision::Held(work.clone(), decision.standing));
+            view.branches.insert_entry_only(
+                key.clone(),
+                BranchViewEntry::holding(*decision, work, awaited),
+            );
+        }
+        for (key, before) in self.branches.iter() {
+            if followed.table.branches.get(key).is_some() {
+                continue;
+            }
+            let awaited =
+                counts.unnamed_by_table(Some(before), None, followed.table.version, &mut decisions);
+            let entry = BranchViewEntry::awaiting(awaited);
+            if !entry.is_empty() {
+                view.branches.insert_entry_only(key.clone(), entry);
+            }
+        }
+        ChangedView { view, decisions }
+    }
+
+    /// This view with every decided branch moved to unnamed counts, for a newly installed service
+    /// whose owner's table has not arrived yet.
+    pub(super) fn awaiting_its_table(&self, order: BranchKeyOrder) -> Self {
+        let mut view = Self::empty(order);
+        for (key, entry) in self.branches.iter() {
+            let awaiting = entry.awaiting_its_table();
+            if !awaiting.is_empty() {
+                view.branches.insert_entry_only(key.clone(), awaiting);
+            }
+        }
+        view
+    }
+
+    /// At most `count` of this table's decided branches after its first `start`, as the owner sends
+    /// them to a node that asks for the whole table. [`BranchTable::from_wire`] reads them.
+    ///
+    /// The pages are cut from the order of the keys. So they fit together even when the owner's
+    /// node built its table anew between two of them, at the version it had.
+    pub(super) fn wire_entries(&self, start: usize, count: usize) -> Vec<BranchTableEntryWire> {
+        let mut entries = Vec::new();
+        for key in self.keys().skip(start).take(count) {
+            let entry = self
+                .entry(key)
+                .assured("the table finds each branch it lists by the branch's key");
+            entries.push(BranchTableEntryWire {
+                key: BranchKey::to_remote_key(&Some(key.clone())),
+                incarnation: entry.incarnation,
+                standing: entry.standing,
+            });
+        }
+        entries
+    }
+}

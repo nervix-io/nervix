@@ -21,6 +21,7 @@ native = [
   "dep:libc",
   "dep:nervix-primitives-macros",
   "dep:parking_lot",
+  "dep:pin-project-lite",
   "dep:tokio",
   "dep:socket2",
   "dep:tokio-stream",
@@ -92,6 +93,7 @@ socket2 = { workspace = true, optional = true, features = ["all"] }
 # Silences Deloxide's start-up banner: standard output carries a node's logs and completion scripts.
 nix = { workspace = true, features = ["fs"], optional = true }
 parking_lot = { workspace = true, optional = true }
+pin-project-lite = { workspace = true, optional = true }
 shuttle = { workspace = true, optional = true }
 shuttle-dashmap = { workspace = true, optional = true }
 shuttle-parking-lot = { workspace = true, optional = true }

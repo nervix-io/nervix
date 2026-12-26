@@ -16,7 +16,7 @@ use nervix_primitives::{
 };
 
 use super::{
-    super::tests::{clock_at, subject, tenant},
+    super::tests::{clock_at, ordered, subject, tenant},
     *,
 };
 
@@ -87,14 +87,14 @@ impl TwoNodes {
         };
         let mut partition = ParametrizerPartition::new(
             subject(),
-            NonZeroUsize::new(4).assured("a positive limit"),
+            Some(NonZeroUsize::new(4).assured("a positive limit")),
             TTL,
             followers,
-            BranchRegistry::new(),
+            tenant_order(),
             nervix_models::CheckpointLineage::new(1).into(),
         );
         let key = tenant("acme");
-        let incarnation = partition.place(key.clone(), second(1)).incarnation;
+        let incarnation = partition.place(ordered(&key), second(1)).incarnation;
         let table = OwnersTable {
             owner: node("node-1"),
             table: partition.table.clone(),
@@ -104,7 +104,7 @@ impl TwoNodes {
                 subject(),
                 owner,
                 node("node-1"),
-                RelayPartitioning::Whole,
+                tenant_order(),
                 1,
                 clock_at(second(10)),
                 ServiceOrigin::default(),

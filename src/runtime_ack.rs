@@ -17,7 +17,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use std::time::Duration;
+use std::{num::NonZeroU32, time::Duration};
 
 use meticulous::OptionExt as _;
 use nervix_primitives::sync::{
@@ -34,8 +34,11 @@ use crate::{
     runtime_drain_count::DrainCount,
 };
 
+mod client_batch;
 pub(crate) mod older_roots;
 
+use client_batch::ClientRowAck;
+pub(crate) use client_batch::{ClientBatchAcks, UnresolvedClientRow};
 use older_roots::{JoinedRoots, OlderRootsWaits};
 
 const ACK_SHARES_FIT_IN_MEMORY: &str =
@@ -160,24 +163,22 @@ enum AckSetParts {
     Neither,
     /// One share, and no branch counts the message through this set.
     Share(AckHandle),
+    /// One client row share, and no branch counts or awaits the row through this set.
+    ClientRow(ClientRowAck),
     /// The message is counted, and nobody waits for its answer.
     Work(BranchHolds),
-    /// A share of a counted message, or the shares of several messages.
+    /// A mix of shares, client rows, awaited client-row branches, or branch holds.
     Both(Box<SharesAndWork>),
 }
 
 #[derive(Debug, Clone)]
 struct SharesAndWork {
-    shares: AckShares,
+    roots: Vec<AckHandle>,
+    rows: Vec<ClientRowAck>,
+    /// Branches waiting for the answer of `rows` when a client row leaves a branch on an attached
+    /// path.
+    rows_awaited_by: Vec<AwaitingBranches>,
     work: BranchHolds,
-}
-
-/// The shares of a set that has any.
-#[derive(Debug, Clone)]
-enum AckShares {
-    One(AckHandle),
-    /// One answer resolves the shares of several messages.
-    Several(Vec<AckHandle>),
 }
 
 #[derive(Debug, Default)]
@@ -190,6 +191,10 @@ pub struct AckRootTracker {
     /// Where a wait for the roots counted at one moment registers. The tasks of the ingestor that
     /// begins the roots keep a reference of their own beside this tracker's.
     older_roots: Arc<OlderRootsWaits>,
+    /// Every row that the domain's graph ever started itself, which only rises.
+    new_rows: AtomicU64,
+    /// The shares of the domain's roots that are parked now, each in an [`AckRequiredWait`].
+    parked_shares: AtomicUsize,
 }
 
 /// Where one root counts from its beginning until it is released.
@@ -242,7 +247,16 @@ pub(crate) struct AckConfirmationReading {
 /// the shares active again, so a holder unparks a share before it acknowledges it.
 #[derive(Debug)]
 pub(crate) struct AckParkGuard {
-    handles: Vec<AckHandle>,
+    parked: AckSet,
+}
+
+/// The wait of one message on `REQUIRED WAIT`, for a state that only another record brings.
+///
+/// It parks the message's shares for as long as it lives, and shows the domain that they are
+/// parked, for [`AckRootTracker::holds_parked_share`].
+#[derive(Debug)]
+pub(crate) struct AckRequiredWait {
+    parked: AckParkGuard,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -299,8 +313,8 @@ struct AckHandoffTracking(AtomicUsize);
 
 #[derive(Debug)]
 struct AckState {
-    /// Zero is terminal. Attaching a share reserves it here before publishing it as active below.
-    /// An attachment that finds zero reserves nothing, yet still returns a handle to this root.
+    /// Zero records success. `REJECTED_ROOT` records a negative acknowledgement. Attaching a
+    /// share reserves it here before publishing it as active below.
     pending: AtomicUsize,
     /// The pending shares that are not parked. Completing the root closes this tracking, so a
     /// racing unpark or attachment cannot reactivate it.
@@ -556,6 +570,29 @@ impl AckRootTracker {
         &self.confirmations.confirmed
     }
 
+    /// Every row that the domain's graph ever started itself, each with a root of its own. It only
+    /// rises, so two readings that agree had no such row start between them, although its root may
+    /// have resolved again.
+    ///
+    /// A row counts here once its root has begun. A reader takes this count before it takes the roots
+    /// with [`Self::outstanding`]: a row whose root begins after that reading of the roots acquires
+    /// it, so the row counts later than this. The count itself orders nothing. Whoever reads it to
+    /// learn what a graph node started finds that node at rest first, which acquires what it did.
+    pub(crate) fn new_rows(&self) -> u64 {
+        self.new_rows.load(Ordering::Relaxed)
+    }
+
+    /// Whether a share of a root that counts in this domain is parked: some record waits on
+    /// `REQUIRED WAIT` for a state that only another record brings.
+    ///
+    /// The count orders nothing itself. Whoever begins an [`AckRequiredWait`] lets go of the work it
+    /// counted the record as only afterwards, so a reader that acquired the end of that work finds
+    /// the share. The record's outcome can be known before its wait ends, when another share failed
+    /// the root.
+    pub(crate) fn holds_parked_share(&self) -> bool {
+        self.parked_shares.load(Ordering::Relaxed) != 0
+    }
+
     /// Where a wait for the roots this tracker counts registers, for the tasks that begin them.
     pub(crate) fn older_roots(&self) -> Arc<OlderRootsWaits> {
         self.older_roots.clone()
@@ -580,6 +617,16 @@ impl AckRootTracker {
     /// Stops counting a root that finished.
     fn finish(&self) {
         self.release_from(&self.outstanding);
+    }
+
+    /// Counts a share that parked.
+    fn count_parked_share(&self) {
+        self.parked_shares.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Stops counting a parked share that is about to become active again.
+    fn uncount_parked_share(&self) {
+        self.parked_shares.fetch_sub(1, Ordering::Relaxed);
     }
 
     /// Counts a root that resolved and waits for its owner to confirm the outcome.
@@ -622,6 +669,16 @@ impl RootCounts {
 
     fn is_tracked(&self) -> bool {
         !matches!(self, Self::Untracked)
+    }
+
+    /// The tracker of the domain the root counts in.
+    fn domain(&self) -> Option<&AckRootTracker> {
+        match self {
+            Self::Untracked => None,
+            Self::Domain(domain) | Self::Ingestor { domain, .. } | Self::Joined { domain, .. } => {
+                Some(domain)
+            }
+        }
     }
 
     /// Counts the root as it begins, with its own share active.
@@ -745,6 +802,19 @@ impl AckCompletion {
 }
 
 impl AckHandle {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "the root share count reserves its maximum value for terminal rejection"
+        )
+    )]
+    const REJECTED_ROOT: usize = usize::MAX;
+
+    fn pending(word: usize) -> bool {
+        word != 0 && word != Self::REJECTED_ROOT
+    }
+
     pub fn root() -> (Self, AckCompletion) {
         Self::new_root(RootCounts::Untracked, TrackerRelease::AtResolution, None)
     }
@@ -813,11 +883,12 @@ impl AckHandle {
     fn reserve_pending_shares(&self, shares: usize) -> bool {
         let mut current = self.root.pending.load(Ordering::Acquire);
         loop {
-            if current == 0 {
+            if !Self::pending(current) {
                 return false;
             }
             let next = current
                 .checked_add(shares)
+                .filter(|count| *count != Self::REJECTED_ROOT)
                 .assured(ACK_SHARES_FIT_IN_MEMORY);
             match self.root.pending.compare_exchange_weak(
                 current,
@@ -834,7 +905,7 @@ impl AckHandle {
     fn resolve_pending_share(&self) -> AckShareResolution {
         let mut current = self.root.pending.load(Ordering::Acquire);
         loop {
-            if current == 0 {
+            if !Self::pending(current) {
                 return AckShareResolution::AlreadyComplete;
             }
             let next = current
@@ -854,7 +925,12 @@ impl AckHandle {
     }
 
     fn claim_completion(&self) -> bool {
-        self.root.pending.swap(0, Ordering::AcqRel) != 0
+        self.root
+            .pending
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
+                Self::pending(pending).then_some(Self::REJECTED_ROOT)
+            })
+            .is_ok()
     }
 
     /// Publishes `shares` the caller reserved a tracker count for, releasing that reservation
@@ -993,7 +1069,7 @@ impl AckHandle {
 
     /// Whether every share of this root has resolved, which is terminal.
     fn is_resolved(&self) -> bool {
-        self.root.pending.load(Ordering::Acquire) == 0
+        !Self::pending(self.root.pending.load(Ordering::Acquire))
     }
 
     pub fn ack_alive(&self) {
@@ -1006,7 +1082,7 @@ impl AckHandle {
     fn publish_progress(&self) {
         let sequence = self.root.alive_counter.fetch_add(1, Ordering::AcqRel) + 1;
         let parked = self.root.counts.is_tracked()
-            && self.root.pending.load(Ordering::Acquire) != 0
+            && !self.is_resolved()
             && matches!(
                 self.root.handoff.state(),
                 AckHandoffState::Tracking { active_shares: 0 }
@@ -1071,7 +1147,7 @@ impl Drop for AckConfirmation {
 
 impl Drop for AckState {
     fn drop(&mut self) {
-        if self.pending.load(Ordering::Acquire) != 0 && self.counts.is_tracked() {
+        if AckHandle::pending(self.pending.load(Ordering::Acquire)) && self.counts.is_tracked() {
             let handoff = self.handoff.state();
             self.counts.finish();
             if handoff.holds_active_shares() {
@@ -1104,66 +1180,97 @@ impl AckParkGuard {
         )
     )]
     pub(crate) fn new<'a>(sets: impl IntoIterator<Item = &'a AckSet>) -> Self {
-        let mut handles = Vec::new();
+        let mut roots = Vec::new();
+        let mut parked_rows = Vec::new();
         for set in sets {
-            for handle in set.handles() {
+            let (handles, rows) = set.parts();
+            for handle in handles {
                 if handle.park_share() {
-                    handles.push(handle.clone());
+                    roots.push(handle.clone());
+                }
+            }
+            for row in rows {
+                if row.park() {
+                    parked_rows.push(row.clone());
                 }
             }
         }
-        Self { handles }
+        Self {
+            parked: AckSet::from_parts(roots, parked_rows),
+        }
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the required wait counts the same parked shares at entry and at drop"
+        )
+    )]
+    fn for_each_parked_domain(&self, mut visit: impl FnMut(&AckRootTracker)) {
+        let (roots, rows) = self.parked.parts();
+        for root in roots {
+            if let Some(domain) = root.root.counts.domain() {
+                visit(domain);
+            }
+        }
+        for row in rows {
+            if let Some(domain) = row.domain() {
+                visit(domain);
+            }
+        }
     }
 }
 
 impl Drop for AckParkGuard {
     fn drop(&mut self) {
-        for handle in &self.handles {
+        let (handles, rows) = self.parked.parts();
+        for handle in handles {
             handle.unpark_share();
+        }
+        for row in rows {
+            row.unpark();
         }
     }
 }
 
-impl AckShares {
-    fn handles(&self) -> &[AckHandle] {
-        match self {
-            Self::One(handle) => std::slice::from_ref(handle),
-            Self::Several(handles) => handles,
-        }
+impl AckRequiredWait {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the caller supplies iteration over the acknowledgement sets of the message \
+                      that waits"
+        )
+    )]
+    pub(crate) fn new<'a>(sets: impl IntoIterator<Item = &'a AckSet>) -> Self {
+        let parked = AckParkGuard::new(sets);
+        parked.for_each_parked_domain(AckRootTracker::count_parked_share);
+        Self { parked }
     }
+}
 
-    fn handles_mut(&mut self) -> &mut [AckHandle] {
-        match self {
-            Self::One(handle) => std::slice::from_mut(handle),
-            Self::Several(handles) => handles,
-        }
+impl Drop for AckRequiredWait {
+    /// The guard makes the shares active again right after this.
+    fn drop(&mut self) {
+        self.parked
+            .for_each_parked_domain(AckRootTracker::uncount_parked_share);
     }
+}
 
-    /// Further shares of the same messages, one of each for each of `receivers` consumers.
-    fn attached_for_receivers(&self, receivers: usize) -> Self {
-        match self {
-            Self::One(handle) => Self::One(handle.clone_attached_for_receivers(receivers)),
-            Self::Several(handles) => Self::Several(
-                handles
-                    .iter()
-                    .map(|handle| handle.clone_attached_for_receivers(receivers))
-                    .collect(),
-            ),
-        }
-    }
-
-    /// Takes in the shares of further messages, which the same answer resolves from now on.
-    fn join(&mut self, further: Self) {
-        let mut handles = match std::mem::replace(self, Self::Several(Vec::new())) {
-            Self::One(handle) => vec![handle],
-            Self::Several(handles) => handles,
-        };
-        match further {
-            Self::One(handle) => handles.push(handle),
-            Self::Several(further) => handles.extend(further),
-        }
-        *self = Self::Several(handles);
-    }
+fn extend_awaiting(
+    before: Option<AwaitingBranches>,
+    hold: &BranchHold,
+    latest: &mut Option<AwaitingBranches>,
+) -> AwaitingBranches {
+    let shared = latest
+        .as_ref()
+        .filter(|awaiting| awaiting.names(hold, before.as_ref()))
+        .cloned();
+    let awaiting = match shared {
+        Some(shared) => shared,
+        None => AwaitingBranches::new(hold.clone(), before),
+    };
+    *latest = Some(awaiting.clone());
+    awaiting
 }
 
 impl AckSet {
@@ -1171,51 +1278,70 @@ impl AckSet {
         Self::default()
     }
 
-    fn of_handle(handle: AckHandle) -> Self {
+    pub(super) fn of_handle(handle: AckHandle) -> Self {
         Self(AckSetParts::Share(handle))
     }
 
-    fn of_parts(shares: Option<AckShares>, work: BranchHolds) -> Self {
-        Self(match (shares, work) {
-            (None, BranchHolds::None) => AckSetParts::Neither,
-            (None, work) => AckSetParts::Work(work),
-            (Some(AckShares::One(handle)), BranchHolds::None) => AckSetParts::Share(handle),
-            (Some(shares), work) => AckSetParts::Both(Box::new(SharesAndWork { shares, work })),
-        })
+    fn of_client_row(row: ClientRowAck) -> Self {
+        Self(AckSetParts::ClientRow(row))
     }
 
-    fn into_parts(self) -> (Option<AckShares>, BranchHolds) {
-        match self.0 {
-            AckSetParts::Neither => (None, BranchHolds::None),
-            AckSetParts::Share(handle) => (Some(AckShares::One(handle)), BranchHolds::None),
-            AckSetParts::Work(work) => (None, work),
-            AckSetParts::Both(both) => {
-                let SharesAndWork { shares, work } = *both;
-                (Some(shares), work)
+    fn of_parts(
+        mut roots: Vec<AckHandle>,
+        mut rows: Vec<ClientRowAck>,
+        rows_awaited_by: Vec<AwaitingBranches>,
+        work: BranchHolds,
+    ) -> Self {
+        let parts = match (roots.len(), rows.len(), rows_awaited_by.is_empty(), &work) {
+            (0, 0, true, BranchHolds::None) => AckSetParts::Neither,
+            (0, 0, true, _) => AckSetParts::Work(work),
+            (1, 0, true, BranchHolds::None) => {
+                AckSetParts::Share(roots.pop().assured("one root was collected"))
             }
-        }
+            (0, 1, true, BranchHolds::None) => {
+                AckSetParts::ClientRow(rows.pop().assured("one row was collected"))
+            }
+            _ => AckSetParts::Both(Box::new(SharesAndWork {
+                roots,
+                rows,
+                rows_awaited_by,
+                work,
+            })),
+        };
+        Self(parts)
     }
 
-    fn handles(&self) -> &[AckHandle] {
-        match &self.0 {
-            AckSetParts::Neither | AckSetParts::Work(_) => &[],
-            AckSetParts::Share(handle) => std::slice::from_ref(handle),
-            AckSetParts::Both(both) => both.shares.handles(),
-        }
-    }
-
-    fn handles_mut(&mut self) -> &mut [AckHandle] {
-        match &mut self.0 {
-            AckSetParts::Neither | AckSetParts::Work(_) => &mut [],
-            AckSetParts::Share(handle) => std::slice::from_mut(handle),
-            AckSetParts::Both(both) => both.shares.handles_mut(),
+    fn into_parts(
+        self,
+    ) -> (
+        Vec<AckHandle>,
+        Vec<ClientRowAck>,
+        Vec<AwaitingBranches>,
+        BranchHolds,
+    ) {
+        match self.0 {
+            AckSetParts::Neither => (Vec::new(), Vec::new(), Vec::new(), BranchHolds::None),
+            AckSetParts::Share(handle) => (vec![handle], Vec::new(), Vec::new(), BranchHolds::None),
+            AckSetParts::ClientRow(row) => (Vec::new(), vec![row], Vec::new(), BranchHolds::None),
+            AckSetParts::Work(work) => (Vec::new(), Vec::new(), Vec::new(), work),
+            AckSetParts::Both(both) => {
+                let SharesAndWork {
+                    roots,
+                    rows,
+                    rows_awaited_by,
+                    work,
+                } = *both;
+                (roots, rows, rows_awaited_by, work)
+            }
         }
     }
 
     /// The branches that count the message this set stands for, while it is outside a batch.
     pub(crate) fn work(&self) -> &BranchHolds {
         match &self.0 {
-            AckSetParts::Neither | AckSetParts::Share(_) => &BranchHolds::None,
+            AckSetParts::Neither | AckSetParts::Share(_) | AckSetParts::ClientRow(_) => {
+                &BranchHolds::None
+            }
             AckSetParts::Work(work) => work,
             AckSetParts::Both(both) => &both.work,
         }
@@ -1231,14 +1357,14 @@ impl AckSet {
 
     /// Keep the message counted in the branch `hold` counts it in.
     pub(crate) fn hold(&mut self, hold: BranchHold) {
-        let (shares, mut work) = std::mem::take(self).into_parts();
+        let (roots, rows, rows_awaited_by, mut work) = std::mem::take(self).into_parts();
         work.add(hold);
-        *self = Self::of_parts(shares, work);
+        *self = Self::of_parts(roots, rows, rows_awaited_by, work);
     }
 
     pub(crate) fn take_work(&mut self) -> BranchHolds {
-        let (shares, work) = std::mem::take(self).into_parts();
-        *self = Self::of_parts(shares, BranchHolds::None);
+        let (roots, rows, rows_awaited_by, work) = std::mem::take(self).into_parts();
+        *self = Self::of_parts(roots, rows, rows_awaited_by, BranchHolds::None);
         work
     }
 
@@ -1249,25 +1375,42 @@ impl AckSet {
         hold: &BranchHold,
         latest: &mut Option<AwaitingBranches>,
     ) {
-        for handle in self.handles_mut() {
-            let before = handle.awaited_by.take();
-            let shared = latest
-                .as_ref()
-                .filter(|awaiting| awaiting.names(hold, before.as_ref()))
-                .cloned();
-            let awaiting = match shared {
-                Some(shared) => shared,
-                None => AwaitingBranches::new(hold.clone(), before),
-            };
-            *latest = Some(awaiting.clone());
-            handle.awaited_by = Some(awaiting);
+        match &mut self.0 {
+            AckSetParts::Neither | AckSetParts::Work(_) => {}
+            AckSetParts::Share(handle) => {
+                let before = handle.awaited_by.take();
+                handle.awaited_by = Some(extend_awaiting(before, hold, latest));
+            }
+            AckSetParts::ClientRow(_) => {
+                let AckSetParts::ClientRow(row) = std::mem::take(&mut self.0) else {
+                    unreachable!("matched ClientRow above");
+                };
+                let awaiting = extend_awaiting(None, hold, latest);
+                *self = Self(AckSetParts::Both(Box::new(SharesAndWork {
+                    roots: Vec::new(),
+                    rows: vec![row],
+                    rows_awaited_by: vec![awaiting],
+                    work: BranchHolds::None,
+                })));
+            }
+            AckSetParts::Both(both) => {
+                for handle in &mut both.roots {
+                    let before = handle.awaited_by.take();
+                    handle.awaited_by = Some(extend_awaiting(before, hold, latest));
+                }
+                if !both.rows.is_empty() {
+                    let before = both.rows_awaited_by.pop();
+                    both.rows_awaited_by
+                        .push(extend_awaiting(before, hold, latest));
+                }
+            }
         }
     }
 
     /// The message without its acknowledgement, for a consumer that answers none. It stays counted
     /// in its branch.
     pub(crate) fn detached(&self) -> Self {
-        Self::of_parts(None, self.work().clone())
+        Self::of_parts(Vec::new(), Vec::new(), Vec::new(), self.work().clone())
     }
 
     pub fn root() -> (Self, AckCompletion) {
@@ -1278,6 +1421,17 @@ impl AckSet {
     pub fn tracked_root(tracker: Arc<AckRootTracker>) -> (Self, AckCompletion) {
         let (handle, completion) = AckHandle::tracked_root(tracker);
         (Self::of_handle(handle), completion)
+    }
+
+    /// The acknowledgement set of a row that the graph of `tracker`'s domain starts itself, such as a
+    /// window's result. It carries no share of the rows the new one was made from, and nobody waits
+    /// for its outcome.
+    pub(crate) fn new_row(tracker: &Arc<AckRootTracker>) -> Self {
+        let (acks, _unobserved) = Self::tracked_root(Arc::clone(tracker));
+        // The root begins first, so a reader that finds no trace of it takes the row for one that
+        // has yet to start. A billion rows a second take over five centuries to reach the limit.
+        tracker.new_rows.fetch_add(1, Ordering::Relaxed);
+        acks
     }
 
     /// A root counted where `counts` names, which releases it as it resolves.
@@ -1322,7 +1476,8 @@ impl AckSet {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.handles().is_empty()
+        let (handles, rows) = self.parts();
+        handles.is_empty() && rows.is_empty()
     }
 
     pub fn attached(&self) -> Self {
@@ -1341,9 +1496,26 @@ impl AckSet {
     /// shares, but no branch does.
     pub(crate) fn leave_to_readers(&mut self) {
         self.take_work();
-        for handle in self.handles_mut() {
-            handle.awaited_by = None;
+        match &mut self.0 {
+            AckSetParts::Neither | AckSetParts::ClientRow(_) | AckSetParts::Work(_) => {}
+            AckSetParts::Share(handle) => {
+                handle.awaited_by = None;
+            }
+            AckSetParts::Both(both) => {
+                for handle in &mut both.roots {
+                    handle.awaited_by = None;
+                }
+                both.rows_awaited_by.clear();
+            }
         }
+    }
+
+    /// Gives each row of an admitted client batch its own shares under the one tracked root.
+    pub(crate) fn attach_client_batch(&self, rows: NonZeroU32) -> ClientBatchAcks {
+        let ([root], []) = self.parts() else {
+            unreachable!("a client batch was admitted under exactly one tracked root");
+        };
+        ClientBatchAcks::attach(root, rows)
     }
 
     /// Splits this set into `shares` sets that each resolve one share of its acknowledgement, and
@@ -1378,9 +1550,16 @@ impl AckSet {
             AckSetParts::Share(handle) => {
                 AckSetParts::Share(handle.clone_attached_for_receivers(receivers))
             }
+            AckSetParts::ClientRow(row) => AckSetParts::ClientRow(row.attach(receivers)),
             AckSetParts::Work(work) => AckSetParts::Work(work.clone()),
             AckSetParts::Both(both) => AckSetParts::Both(Box::new(SharesAndWork {
-                shares: both.shares.attached_for_receivers(receivers),
+                roots: both
+                    .roots
+                    .iter()
+                    .map(|handle| handle.clone_attached_for_receivers(receivers))
+                    .collect(),
+                rows: both.rows.iter().map(|row| row.attach(receivers)).collect(),
+                rows_awaited_by: both.rows_awaited_by.clone(),
                 work: both.work.clone(),
             })),
         })
@@ -1400,30 +1579,37 @@ impl AckSet {
     where
         I: IntoIterator<Item = Self>,
     {
-        let mut shares: Option<AckShares> = None;
+        let mut roots = Vec::new();
+        let mut rows = Vec::new();
+        let mut rows_awaited_by = Vec::new();
         let mut work = BranchHolds::None;
         for set in sets {
-            let (further, counted) = set.into_parts();
-            if let Some(further) = further {
-                match &mut shares {
-                    Some(shares) => shares.join(further),
-                    None => shares = Some(further),
-                }
-            }
+            let (further_roots, further_rows, further_awaited, counted) = set.into_parts();
+            roots.extend(further_roots);
+            rows.extend(further_rows);
+            rows_awaited_by.extend(further_awaited);
             work.extend(counted);
         }
-        Self::of_parts(shares, work)
+        Self::of_parts(roots, rows, rows_awaited_by, work)
     }
 
     pub fn ack_success(&self) {
-        for handle in self.handles() {
+        let (handles, rows) = self.parts();
+        for handle in handles {
             handle.ack_success();
+        }
+        for row in rows {
+            row.ack_success();
         }
     }
 
     pub fn ack_alive(&self) {
-        for handle in self.handles() {
+        let (handles, rows) = self.parts();
+        for handle in handles {
             handle.ack_alive();
+        }
+        for row in rows {
+            row.ack_alive();
         }
     }
 
@@ -1433,10 +1619,29 @@ impl AckSet {
                                    retained acknowledgement handles")
     )]
     pub fn no_ack(&self, reason: impl Into<String>) {
-        let reason = reason.into();
-        for handle in self.handles() {
-            handle.no_ack(reason.clone());
+        let (handles, rows) = self.parts();
+        if !handles.is_empty() {
+            let reason = reason.into();
+            for handle in handles {
+                handle.no_ack(reason.clone());
+            }
         }
+        for row in rows {
+            row.no_ack();
+        }
+    }
+
+    fn parts(&self) -> (&[AckHandle], &[ClientRowAck]) {
+        match &self.0 {
+            AckSetParts::Neither | AckSetParts::Work(_) => (&[], &[]),
+            AckSetParts::Share(root) => (std::slice::from_ref(root), &[]),
+            AckSetParts::ClientRow(row) => (&[], std::slice::from_ref(row)),
+            AckSetParts::Both(both) => (&both.roots, &both.rows),
+        }
+    }
+
+    fn from_parts(roots: Vec<AckHandle>, rows: Vec<ClientRowAck>) -> Self {
+        Self::of_parts(roots, rows, Vec::new(), BranchHolds::None)
     }
 }
 
@@ -1446,7 +1651,10 @@ mod tests {
 
     use nervix_primitives::{sync::Arc, time::timeout};
 
-    use super::{AckOutcome, AckProgress, AckRootTracker, AckSet, AckWaitOutcome, RootCounts};
+    use super::{
+        AckOutcome, AckProgress, AckRequiredWait, AckRootTracker, AckSet, AckWaitOutcome,
+        RootCounts,
+    };
 
     const STOPPED_WAITING: &str = "node stopped while waiting for required materialized state";
 
@@ -1527,6 +1735,59 @@ mod tests {
         );
         assert_eq!(tracker.outstanding(), 0);
         assert_eq!(tracker.outstanding_for_ownership_handoff(), 0);
+    }
+
+    /// One record can reach a consumer in two batches, of which the second queues behind the one that
+    /// waits. So the domain tells whether a share waits, not whether every share of a root does.
+    #[nervix_primitives::test]
+    async fn a_domain_shows_a_parked_share_whatever_the_others_of_its_root_do() {
+        let domain = Arc::new(AckRootTracker::default());
+        let ingestor = Arc::new(AckRootTracker::default());
+        let (first, completion) = AckSet::tracked_roots(RootCounts::Ingestor {
+            domain: domain.clone(),
+            ingestor: ingestor.clone(),
+        });
+        let second = first.attached();
+        assert!(!domain.holds_parked_share());
+
+        let first_wait = AckRequiredWait::new([&first]);
+        assert_eq!(domain.outstanding_for_ownership_handoff(), 1);
+        assert!(domain.holds_parked_share());
+        assert!(
+            !ingestor.holds_parked_share(),
+            "a share counts once, in the domain"
+        );
+        let second_wait = AckRequiredWait::new([&second]);
+        drop(first_wait);
+        assert!(domain.holds_parked_share());
+        drop(second_wait);
+        assert!(!domain.holds_parked_share());
+
+        first.ack_success();
+        second.ack_success();
+        assert_eq!(completion.wait().await, AckOutcome::Ack);
+    }
+
+    /// Another share can fail the root while this one waits. The wait then goes on for a record whose
+    /// source has the answer, and ends the count it began.
+    #[test]
+    fn a_share_that_waits_beyond_the_outcome_of_its_root_stays_parked_until_its_wait_ends() {
+        let tracker = Arc::new(AckRootTracker::default());
+        let (waiting, _completion) = AckSet::tracked_root(tracker.clone());
+        let failing = waiting.attached();
+        let wait = AckRequiredWait::new([&waiting]);
+
+        failing.no_ack("emitter rejected the message");
+        assert_eq!(tracker.outstanding(), 0);
+        assert!(tracker.holds_parked_share());
+        drop(wait);
+        assert!(!tracker.holds_parked_share());
+
+        let _wait_without_a_share = AckRequiredWait::new([&waiting]);
+        assert!(
+            !tracker.holds_parked_share(),
+            "a root whose outcome is known has no share left to park"
+        );
     }
 
     #[nervix_primitives::test]
@@ -1823,8 +2084,8 @@ mod shuttle_tests {
     };
 
     use super::{
-        AckCompletion, AckHandle, AckHandoffState, AckOutcome, AckParkGuard, AckRootTracker,
-        AckSet, Ordering, RootCounts,
+        AckCompletion, AckHandle, AckHandoffState, AckOutcome, AckParkGuard, AckRequiredWait,
+        AckRootTracker, AckSet, Ordering, RootCounts,
     };
 
     // Models with more than three tasks have too many interleavings to enumerate, so they sample
@@ -1858,7 +2119,8 @@ mod shuttle_tests {
         fn tracked(counts: RootCounts) -> (AckSet, Self) {
             let (root, completion) = AckSet::tracked_roots(counts);
             let observer = root
-                .handles()
+                .parts()
+                .0
                 .first()
                 .assured("a root set holds the handle of the root it creates")
                 .clone();
@@ -1900,13 +2162,18 @@ mod shuttle_tests {
         fn assert_quiescent(&mut self, parked_shares: usize) {
             let pending = self.pending_shares();
             let handoff = self.handoff_state();
-            if pending == 0 {
+            if !AckHandle::pending(pending) {
                 assert_eq!(
                     handoff,
                     AckHandoffState::Complete,
                     "a resolved root must have closed handoff tracking"
                 );
                 self.observe_single_outcome();
+                assert_eq!(
+                    matches!(self.outcome(), Some(AckOutcome::NoAck(_))),
+                    pending == AckHandle::REJECTED_ROOT,
+                    "the delivered outcome must agree with the terminal root state"
+                );
                 return;
             }
 
@@ -2397,7 +2664,7 @@ mod shuttle_tests {
                     output
                 });
                 let parking = thread::spawn(move || {
-                    let required_wait = AckParkGuard::new([&fanned_payload]);
+                    let required_wait = AckRequiredWait::new([&fanned_payload]);
                     (fanned_payload, required_wait)
                 });
                 let fan_out = thread::spawn(move || {
@@ -2414,6 +2681,7 @@ mod shuttle_tests {
                 failing.assert_quiescent(0);
                 fanned.assert_quiescent(1);
                 trackers.assert_counts(&[&batched, &fanned], &[&failing]);
+                assert!(trackers.domain.holds_parked_share());
 
                 let output_consumer = thread::spawn(move || output.ack_success());
                 let connector = thread::spawn(move || {
@@ -2439,6 +2707,7 @@ mod shuttle_tests {
                 failing.assert_quiescent(0);
                 fanned.assert_quiescent(0);
                 trackers.assert_counts(&[&batched, &fanned], &[&failing]);
+                assert!(!trackers.domain.holds_parked_share());
                 assert_eq!(batched.outcome(), Some(&AckOutcome::Ack));
                 assert_eq!(fanned.outcome(), Some(&AckOutcome::Ack));
                 match failing.outcome() {

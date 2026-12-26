@@ -146,7 +146,9 @@ fn branch_inversions_point_to_each_resolved_collection_declaration() {
             "BTreeSet<BranchKey>",
             "BranchDirectory",
             "Lookup<BranchIncarnation, u32>",
+            "Lookup<BranchSortKey, u32>",
             "Lookup<Option<BranchKeyWrapper>, u32>",
+            "Option<LinkedBranches>",
             "Vec<(BranchTask, PayloadRow)>",
             "Vec<(BranchTask, StoredPayload)>",
             "Vec<BranchTask>",
@@ -407,6 +409,65 @@ fn connector_implementations_are_refused_in_decisions() {
             "missing diagnostic for {expected}: {snippets:?}",
         );
     }
+}
+
+#[test]
+fn connector_declarations_are_admitted_while_implementations_are_refused_in_inner_layers() {
+    Case::new("architecture_connector_declaration").allowed();
+    Case::new("architecture_connector_declaration_allowed").allowed();
+    let refused = Case::new("architecture_connector_declaration_use_refused");
+    refused.refused("nervix::connector_dependency");
+    let snippets = refused.snippets("nervix::connector_dependency");
+    for expected in [
+        "callee::Plan as DriverPlan",
+        "callee::plan()",
+        "callee::Plan",
+    ] {
+        assert!(
+            snippets.iter().any(|snippet| snippet.contains(expected)),
+            "missing diagnostic for {expected}: {snippets:?}",
+        );
+    }
+    let invalid = Case::new("architecture_connector_declaration_contract_invalid");
+    invalid.refused("nervix::invalid_contract");
+    let mut lines = BTreeSet::new();
+    for finding in invalid.diagnostics("nervix::invalid_contract") {
+        for span in finding["spans"]
+            .as_array()
+            .assured("the diagnostic has spans")
+        {
+            if span["is_primary"] == true {
+                lines.insert(
+                    span["line_start"]
+                        .as_u64()
+                        .assured("the primary line is present"),
+                );
+            }
+        }
+    }
+    assert_eq!(lines, BTreeSet::from([4, 8, 12, 15]));
+}
+
+#[test]
+fn undeclared_client_config_reads_are_refused_at_each_site_in_connector_implementations() {
+    Case::new("architecture_client_config_read_allowed").allowed();
+    let case = Case::new("architecture_client_config_read_refused");
+    case.refused("nervix::undeclared_client_config_read");
+    case.refused("expectation is unfulfilled");
+    case.refused("covers 2 distinct operations");
+    assert_eq!(
+        case.snippets("nervix::undeclared_client_config_read"),
+        [
+            "$entry.key",
+            "AliasKey::optional",
+            "callee::Key { name: \"ad_hoc\" }",
+            "callee::Key::TIMEOUT.as_defaulted(\"5\")",
+            "callee::Key::optional",
+            "entry.key",
+            "entry.key",
+            "key",
+        ]
+    );
 }
 
 #[test]

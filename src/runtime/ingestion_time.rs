@@ -335,9 +335,10 @@ mod tests {
         let time = runtime
             .ingestion_time(&domain, &ingestor)
             .assured("fixture clock is installed");
-        let declared = IngestorEntityKind::Http(HttpIngestorEntity::Request)
-            .capabilities()
-            .metadata;
+        let declared = nervix_models::IngestorEntityCapabilities::of(IngestorEntityKind::Http(
+            HttpIngestorEntity::Request,
+        ))
+        .metadata;
         let polled = Timestamp::from_unix_nanos(1_234);
         let answered = RetainedIngestMetadata::from_values(
             0,

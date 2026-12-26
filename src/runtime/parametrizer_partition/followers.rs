@@ -295,7 +295,8 @@ impl ParametrizerPartition {
         nervix::context(
             lifecycle,
             reason = "a follower asks once for each time its node restored branches that this \
-                      table decides about"
+                      table decides about, and once for the records its relays kept of branches \
+                      they could not ask about"
         )
     )]
     pub(super) async fn confirm_follower(
@@ -376,3 +377,7 @@ pub(super) mod tests;
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "follower_round_shuttle_tests.rs"]
 mod shuttle_tests;
+
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "published_table_shuttle_tests.rs"]
+mod read_shuttle_tests;

@@ -24,7 +24,7 @@ use super::{
             FollowerNews,
             tests::{Stored, complete_table, node, owner_from, owning, service},
         },
-        tests::{at, tenant},
+        tests::{at, ordered, tenant},
     },
     *,
 };
@@ -76,8 +76,12 @@ impl Nodes {
 
     /// The owner places the branch of `name`, whose first record came at `accepted_at`.
     async fn place(&self, name: &str, accepted_at: i64) {
-        self.decide(|owner| owner.place(tenant(name), at(accepted_at)).publication)
-            .await;
+        self.decide(|owner| {
+            owner
+                .place(ordered(&tenant(name)), at(accepted_at))
+                .publication
+        })
+        .await;
     }
 
     /// The branch of `name`, which the owner's table holds.

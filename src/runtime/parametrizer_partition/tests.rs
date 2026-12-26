@@ -12,6 +12,13 @@ pub(super) fn tenant(name: &str) -> BranchKey {
     .assured("one field forms a branch key")
 }
 
+/// `key` as the table of a test partition holds it.
+pub(super) fn ordered(key: &BranchKey) -> OrderedBranchKey {
+    tenant_order()
+        .ordered(key.clone())
+        .assured("a test key names one tenant")
+}
+
 pub(super) fn at(millis: i64) -> Timestamp {
     Timestamp::from_unix_nanos(millis * 1_000_000)
 }
@@ -51,11 +58,10 @@ fn after(view: &BranchTableView, publication: &BranchTablePublication) -> Branch
 fn followed_after<'a>(
     publications: impl IntoIterator<Item = &'a BranchTablePublication>,
 ) -> BranchTableView {
-    publications
-        .into_iter()
-        .fold(BranchTableView::default(), |view, publication| {
-            after(&view, publication)
-        })
+    publications.into_iter().fold(
+        BranchTableView::empty(tenant_order()),
+        |view, publication| after(&view, publication),
+    )
 }
 
 #[test]
@@ -66,7 +72,7 @@ fn promoted_owner_replaces_a_followers_newer_but_obsolete_table() {
         subject(),
         None,
         lost_owner.clone(),
-        RelayPartitioning::Whole,
+        tenant_order(),
         1,
         clock_at(at(0)),
         ServiceOrigin::default(),
@@ -106,19 +112,19 @@ fn promoted_owner_replaces_a_followers_newer_but_obsolete_table() {
 fn capacity_eviction_and_creation_are_one_partition_table_revision() {
     let mut owner = ParametrizerPartition::new(
         subject(),
-        NonZeroUsize::new(2).expect("positive limit"),
+        Some(NonZeroUsize::new(2).expect("positive limit")),
         std::time::Duration::from_secs(60),
         Vec::new(),
-        BranchRegistry::new(),
+        tenant_order(),
         nervix_models::CheckpointLineage::new(1).into(),
     );
     let a = tenant("A");
     let b = tenant("B");
     let c = tenant("C");
-    let created_a = owner.place(a.clone(), at(1));
-    let created_b = owner.place(b.clone(), at(2));
-    owner.place(a.clone(), at(3));
-    let created_c = owner.place(c.clone(), at(4));
+    let created_a = owner.place(ordered(&a), at(1));
+    let created_b = owner.place(ordered(&b), at(2));
+    owner.place(ordered(&a), at(3));
+    let created_c = owner.place(ordered(&c), at(4));
     assert_eq!(owner.registry.len(), 2);
     assert!(owner.registry.contains_key(&a));
     assert!(!owner.registry.contains_key(&b));
@@ -143,21 +149,30 @@ fn capacity_eviction_and_creation_are_one_partition_table_revision() {
 fn lowering_a_partition_share_removes_its_oldest_branches_without_another_record() {
     let mut owner = ParametrizerPartition::new(
         subject(),
-        NonZeroUsize::new(3).expect("positive limit"),
+        Some(NonZeroUsize::new(3).expect("positive limit")),
         std::time::Duration::from_secs(60),
         Vec::new(),
-        BranchRegistry::new(),
+        tenant_order(),
         nervix_models::CheckpointLineage::new(1).into(),
     );
     let a = tenant("A");
     let b = tenant("B");
     let c = tenant("C");
     let created = [
-        owner.place(a.clone(), at(1)).publication.expect("A is new"),
-        owner.place(b.clone(), at(2)).publication.expect("B is new"),
-        owner.place(c.clone(), at(3)).publication.expect("C is new"),
+        owner
+            .place(ordered(&a), at(1))
+            .publication
+            .expect("A is new"),
+        owner
+            .place(ordered(&b), at(2))
+            .publication
+            .expect("B is new"),
+        owner
+            .place(ordered(&c), at(3))
+            .publication
+            .expect("C is new"),
     ];
-    owner.limit = NonZeroUsize::new(1).expect("positive share");
+    owner.limit = Some(NonZeroUsize::new(1).expect("positive share"));
     owner.limit_needs_trim = true;
     let removed = owner
         .trim_to_limit(None)
@@ -185,21 +200,21 @@ fn lowering_a_partition_share_removes_its_oldest_branches_without_another_record
 fn a_record_at_a_lowered_share_keeps_its_branch_and_removes_older_branches() {
     let mut owner = ParametrizerPartition::new(
         subject(),
-        NonZeroUsize::new(3).expect("positive limit"),
+        Some(NonZeroUsize::new(3).expect("positive limit")),
         std::time::Duration::from_secs(60),
         Vec::new(),
-        BranchRegistry::new(),
+        tenant_order(),
         nervix_models::CheckpointLineage::new(1).into(),
     );
     let a = tenant("A");
     let b = tenant("B");
     let c = tenant("C");
-    owner.place(a.clone(), at(1));
-    owner.place(b.clone(), at(2));
-    owner.place(c.clone(), at(3));
-    owner.limit = NonZeroUsize::new(1).expect("positive share");
+    owner.place(ordered(&a), at(1));
+    owner.place(ordered(&b), at(2));
+    owner.place(ordered(&c), at(3));
+    owner.limit = Some(NonZeroUsize::new(1).expect("positive share"));
     owner.limit_needs_trim = true;
-    let kept = owner.place(a.clone(), at(4));
+    let kept = owner.place(ordered(&a), at(4));
     let changes = kept.publication.expect("the older branches are removed");
     assert_eq!(changes.changes.len(), 2);
     assert!(
@@ -218,22 +233,22 @@ fn a_record_at_a_lowered_share_keeps_its_branch_and_removes_older_branches() {
 fn equal_timestamp_activity_still_moves_a_branch_to_the_back_of_lru() {
     let mut owner = ParametrizerPartition::new(
         subject(),
-        NonZeroUsize::new(2).expect("positive limit"),
+        Some(NonZeroUsize::new(2).expect("positive limit")),
         std::time::Duration::from_secs(60),
         Vec::new(),
-        BranchRegistry::new(),
+        tenant_order(),
         nervix_models::CheckpointLineage::new(1).into(),
     );
     let a = tenant("A");
     let b = tenant("B");
-    owner.place(a.clone(), at(1));
-    let b_incarnation = owner.place(b.clone(), at(1)).incarnation;
-    owner.place(a.clone(), at(1));
-    owner.place(tenant("C"), at(1));
+    owner.place(ordered(&a), at(1));
+    let b_incarnation = owner.place(ordered(&b), at(1)).incarnation;
+    owner.place(ordered(&a), at(1));
+    owner.place(ordered(&tenant("C")), at(1));
     assert!(owner.registry.contains_key(&a));
     assert!(!owner.registry.contains_key(&b));
 
-    owner.place(b.clone(), at(2));
+    owner.place(ordered(&b), at(2));
     assert!(!owner.report(&b, b_incarnation, at(3)).0);
     assert_eq!(owner.registry.last_activity_of(&b), Some(at(2)));
 }
@@ -259,15 +274,15 @@ fn an_inherited_key_keeps_its_lifetime_when_its_external_shard_changes() {
     };
     let mut owner = ParametrizerPartition::new(
         subject(),
-        NonZeroUsize::new(2).expect("positive limit"),
+        Some(NonZeroUsize::new(2).expect("positive limit")),
         std::time::Duration::from_secs(60),
         Vec::new(),
-        BranchRegistry::new(),
+        tenant_order(),
         nervix_models::CheckpointLineage::new(1).into(),
     );
     let old = key(7, 1);
     let new = key(13, 2);
-    let created = owner.place(old, at(1));
+    let created = owner.place(ordered(&old), at(1));
     let (reported, publication) = owner.report(&new, created.incarnation, at(2));
     assert!(reported);
     assert_eq!(owner.registry.len(), 1);
@@ -284,31 +299,27 @@ fn an_inherited_key_keeps_its_lifetime_when_its_external_shard_changes() {
         &created.publication.expect("creation was published"),
         &publication,
     ]);
-    assert_eq!(
-        follower
-            .decided()
-            .map(|(key, _)| key.inherited_origin())
-            .collect::<Vec<_>>(),
-        [new.inherited_origin()],
-    );
+    let kept = follower.branches.checked();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].0.inherited_origin(), new.inherited_origin());
 }
 
 #[test]
 fn a_delayed_older_report_does_not_change_lru_order() {
     let mut owner = ParametrizerPartition::new(
         subject(),
-        NonZeroUsize::new(2).expect("positive limit"),
+        Some(NonZeroUsize::new(2).expect("positive limit")),
         std::time::Duration::from_secs(60),
         Vec::new(),
-        BranchRegistry::new(),
+        tenant_order(),
         nervix_models::CheckpointLineage::new(1).into(),
     );
     let a = tenant("A");
     let b = tenant("B");
-    let a_incarnation = owner.place(a.clone(), at(1)).incarnation;
-    owner.place(b.clone(), at(2));
+    let a_incarnation = owner.place(ordered(&a), at(1)).incarnation;
+    owner.place(ordered(&b), at(2));
     assert!(owner.report(&a, a_incarnation, at(0)).0);
-    owner.place(tenant("C"), at(3));
+    owner.place(ordered(&tenant("C")), at(3));
     assert!(!owner.registry.contains_key(&a));
     assert!(owner.registry.contains_key(&b));
 }
@@ -322,7 +333,7 @@ fn a_draining_branch_wakes_only_what_makes_output_by_itself() {
             subject(),
             None,
             ClusterNodeName::parse("node-1").expect("valid node"),
-            RelayPartitioning::Whole,
+            tenant_order(),
             1,
             clock_at(at(0)),
             ServiceOrigin::default(),
@@ -365,29 +376,25 @@ fn a_draining_branch_wakes_only_what_makes_output_by_itself() {
 fn a_claimed_branch_keeps_its_incarnation_and_evicts_only_this_partitions_lru() {
     let mut owner = ParametrizerPartition::new(
         subject(),
-        NonZeroUsize::new(2).expect("positive limit"),
+        Some(NonZeroUsize::new(2).expect("positive limit")),
         std::time::Duration::from_secs(60),
         Vec::new(),
-        BranchRegistry::new(),
+        tenant_order(),
         nervix_models::CheckpointLineage::new(1).into(),
     );
     let a = tenant("A");
     let b = tenant("B");
     let c = tenant("C");
-    owner.place(a.clone(), at(1));
-    owner.place(b.clone(), at(2));
-    let publication = owner.admit_claimed(c.clone(), at(3), 100, Unit::SINGLE);
+    owner.place(ordered(&a), at(1));
+    owner.place(ordered(&b), at(2));
+    let publication = owner.admit_claimed(ordered(&c), at(3), 100, Unit::SINGLE);
     assert_eq!(publication.changes[0].kind, BranchDecisionKind::Remove);
     assert_eq!(publication.changes[1].kind, BranchDecisionKind::Create);
     assert!(!owner.registry.contains_key(&a));
     assert!(owner.registry.contains_key(&b));
     assert_eq!(owner.registry.incarnation_of(&c), Some(100));
     assert_eq!(
-        owner
-            .table
-            .branches
-            .get(&c)
-            .and_then(|entry| entry.pending_forget),
+        owner.table.entry(&c).and_then(|entry| entry.pending_forget),
         Some(Unit::SINGLE)
     );
 }
@@ -411,6 +418,7 @@ fn a_moving_key_is_held_while_any_view_of_either_partition_count_holds_it() {
         epoch: subject.epoch,
         current: partitioning(3),
         previous: partitioning(2),
+        holding: BTreeSet::new(),
         unit: Unit::partition(2),
     };
     let holds = |key: &BranchKey| {

@@ -149,6 +149,39 @@ impl SilentOwner {
                 .node_id()
                 .clone()]));
     }
+
+    /// From now on the owner confirms its table to everybody who asks or has asked about it. The
+    /// test has put the table in place by then, as an owner does before it confirms one.
+    pub(in crate::runtime) fn confirm_table(&self) {
+        self.late_answer
+            .send_replace(Some(LateAnswer::TableConfirmed));
+    }
+
+    /// From now on the owner answers nothing again. Whatever it answered so far stays answered.
+    #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
+    pub(in crate::runtime) fn fall_silent(&self) {
+        self.late_answer.send_replace(None);
+    }
+
+    /// Waits until this owner was asked whether the table of the node beside it is still its own.
+    pub(in crate::runtime) async fn until_asked_about_its_table(&mut self) {
+        self.until_asked_about_its_table_times(1).await;
+    }
+
+    /// The same until it was asked `times` times in all.
+    pub(in crate::runtime) async fn until_asked_about_its_table_times(&mut self, times: u64) {
+        timeout(
+            Duration::from_secs(30),
+            self.asked.wait_for(|asked| asked.about_table >= times),
+        )
+        .await
+        .expect("the partition's owner is asked about its table")
+        .expect("the owner keeps its handler");
+    }
+
+    pub(in crate::runtime) fn was_asked_about_its_table(&self) -> bool {
+        self.asked.borrow().about_table > 0
+    }
 }
 
 /// A planned move of a partition whose owner is on this node, from the copy of the owner's registry

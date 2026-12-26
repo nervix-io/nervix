@@ -38,8 +38,8 @@ use super::{
     HeldRowsJournal, HeldRowsSnapshot, KeyPartErrors, PendingMaterializedBatch,
     RelayBoundaryServices, RelayMessage, RelayRecordBatch, ReplicatedWasmProcessorState,
     ReplicatedWindowProcessorState, RowAcks, RuntimeFlushPolicy, RuntimeInputCollectPolicy,
-    RuntimeInputCollector, SharedRemoteAckTiming, WasmGuestStateResetFence, WasmLiveInstance,
-    WindowAccumulatorPlan, WindowProcessorState, WorkOrigin,
+    RuntimeInputCollector, SharedRemoteAckTiming, UnitCourse, WasmGuestStateResetFence,
+    WasmLiveInstance, WindowAccumulatorPlan, WindowProcessorState, WorkOrigin,
     inferencer::{InferenceSession, PreparedInference},
 };
 use crate::{
@@ -144,11 +144,19 @@ pub(super) struct NewRowRoots {
     tracker: Arc<AckRootTracker>,
     /// What the branch has in motion on this node. A branch no parametrizer made has no count.
     work: Option<BranchWork>,
+    /// Counts a result that is due and has to wait, because the unit rests or a move holds it, or
+    /// because the branch has only just come back with it. Such a result is in motion like a
+    /// message: the branch isn't drained before it left, and sends it even if it drains meanwhile.
+    owed: Option<BranchHold>,
 }
 
 impl NewRowRoots {
     pub(super) fn new(tracker: Arc<AckRootTracker>, work: Option<BranchWork>) -> Self {
-        Self { tracker, work }
+        Self {
+            tracker,
+            work,
+            owed: None,
+        }
     }
 
     /// Count what the branch is about to make at a time of its own, with no input at hand, for as
@@ -157,6 +165,9 @@ impl NewRowRoots {
         let Some(work) = &self.work else {
             return OwnOutput::Begun(None);
         };
+        if self.owed.is_some() {
+            return OwnOutput::Begun(None);
+        }
         match work.start(origin) {
             Some(making) => OwnOutput::Begun(Some(making)),
             None => OwnOutput::Refused,
@@ -165,12 +176,22 @@ impl NewRowRoots {
 
     /// Whether [`Self::begin`] would let the branch make something now.
     pub(super) fn may_begin(&self) -> bool {
-        self.work.as_ref().is_none_or(BranchWork::is_living)
+        self.owed.is_some() || self.work.as_ref().is_none_or(BranchWork::is_living)
+    }
+
+    /// Counts a result the branch owes, made of what `result` names, until it owes none any more.
+    /// A branch that drains already makes nothing new, so it owes nothing either.
+    pub(super) fn owe(&mut self, result: Option<WorkOrigin>) {
+        match (result, &self.work) {
+            (Some(origin), Some(work)) if self.owed.is_none() => self.owed = work.start(origin),
+            (Some(_), _) => {}
+            (None, _) => self.owed = None,
+        }
     }
 
     /// The acknowledgement set of one new row, made of what `origin` names.
     pub(super) fn start(&self, origin: WorkOrigin) -> AckSet {
-        let (mut acks, _unobserved) = AckSet::tracked_root(Arc::clone(&self.tracker));
+        let mut acks = AckSet::new_row(&self.tracker);
         if let Some(work) = &self.work {
             acks.hold(work.carry_on(origin));
         }
@@ -224,6 +245,12 @@ impl WasmHeldInputs {
             inputs: WasmAckMap::default(),
             ending: WasmBranchEnded { processor, branch },
         }
+    }
+
+    /// Whether one of the held inputs still owes its source an answer. An input that a `DETACHED`
+    /// consumer took in owes none. This goes through every input the guest holds.
+    pub(super) fn owe_an_answer(&self) -> bool {
+        self.inputs.values().any(|input| !input.acks.is_empty())
     }
 }
 
@@ -753,6 +780,61 @@ impl RelayProcessorOperationNode {
             | Self::Junction { .. }
             | Self::Inferencer { .. }
             | Self::WasmProcessor { .. } => 0,
+        }
+    }
+
+    /// Whether the operation holds a record that waits for what only other input brings, while its
+    /// source waits for the answer: a correlator until the partner arrives, or a WASM guest that has
+    /// not decided its input. A resting unit can have left that other input, so a paused domain's
+    /// drain needs to know. What a reorderer holds leaves at its own time, whatever else arrives.
+    ///
+    /// A guest is only looked at on the courses its unit can be on while a paused domain drains,
+    /// because that goes through every input it holds.
+    pub(super) fn holds_waiting_record(&self, course: UnitCourse) -> bool {
+        match self {
+            Self::Correlator { state, .. } => state.owes_an_answer(),
+            Self::WasmProcessor { ack_map, .. } => match course {
+                UnitCourse::Rests | UnitCourse::Ends => ack_map.owe_an_answer(),
+                UnitCourse::RunsOn
+                | UnitCourse::Replaced
+                | UnitCourse::HandedOver
+                | UnitCourse::Dropped => false,
+            },
+            Self::Deduplicator { .. }
+            | Self::WindowProcessor { .. }
+            | Self::Junction { .. }
+            | Self::Reorderer { .. }
+            | Self::Inferencer { .. } => false,
+        }
+    }
+
+    /// Whether the operation's WASM guest took input in since it was last asked to flush, so it can
+    /// hold rows that nothing else of the operation shows.
+    pub(super) fn has_unflushed_guest(&self) -> bool {
+        match self.live_guest() {
+            Some(live) => live.took_input_since_its_flush(),
+            None => false,
+        }
+    }
+
+    /// Whether anything ran the operation's WASM guest since it was last asked to flush, so a flush
+    /// can release something.
+    pub(super) fn guest_ran_since_its_flush(&self) -> bool {
+        match self.live_guest() {
+            Some(live) => live.ran_since_its_flush(),
+            None => false,
+        }
+    }
+
+    fn live_guest(&self) -> Option<&WasmLiveInstance> {
+        match self {
+            Self::WasmProcessor { instance, .. } => instance.as_deref(),
+            Self::Deduplicator { .. }
+            | Self::WindowProcessor { .. }
+            | Self::Junction { .. }
+            | Self::Reorderer { .. }
+            | Self::Correlator { .. }
+            | Self::Inferencer { .. } => None,
         }
     }
 
@@ -1729,15 +1811,60 @@ mod tests {
     use nervix_models::{
         Expression, FieldName, FieldReference, FieldScope, ParseAsType, UnaryOperator,
     };
+    use nervix_primitives::sync::{Arc, Notify};
     use nervix_vm::SchemaSensitivity as VmSchemaSensitivity;
 
-    use crate::runtime::expression_reads_sensitive_source;
+    use super::{NewRowRoots, OwnOutput};
+    use crate::{
+        runtime::{
+            branch_work::{BranchStanding, ViewGeneration, WorkOrigin},
+            expression_reads_sensitive_source,
+            test_fixtures::counted_branch,
+        },
+        runtime_ack::AckRootTracker,
+    };
 
     fn input_field(name: &str) -> Expression {
         Expression::Field(FieldReference::scoped(
             FieldScope::Input,
             FieldName::parse(name).assured("the test field names use the language name alphabet"),
         ))
+    }
+
+    /// A result a branch owes is in motion, so the branch isn't drained before it left. It leaves
+    /// even if the branch drains meanwhile. After that the branch makes nothing new.
+    #[test]
+    fn a_draining_branch_makes_only_the_result_it_owed_before() {
+        let branch = counted_branch("acme");
+        let tracker = Arc::new(AckRootTracker::default());
+        let mut roots = NewRowRoots::new(Arc::clone(&tracker), Some(branch.clone()));
+        let drain = || {
+            branch.decide(
+                ViewGeneration(1),
+                BranchStanding::Draining(Arc::new(Notify::new())),
+            );
+        };
+
+        roots.owe(Some(WorkOrigin::Accepted));
+        roots.owe(Some(WorkOrigin::Accepted));
+        assert_eq!(branch.read().taken, 1, "the branch owes one result once");
+        assert!(branch.read().accepted);
+        drain();
+        assert!(roots.may_begin());
+        assert!(matches!(
+            roots.begin(WorkOrigin::Accepted),
+            OwnOutput::Begun(None)
+        ));
+
+        roots.owe(None);
+        assert!(!branch.read().accepted, "the result has left");
+        roots.owe(Some(WorkOrigin::Accepted));
+        assert!(!roots.may_begin());
+        assert!(matches!(
+            roots.begin(WorkOrigin::Accepted),
+            OwnOutput::Refused
+        ));
+        assert_eq!(branch.read().taken, 1, "a branch that drains owes nothing");
     }
 
     /// An inferencer tensor mapped through a negation or a conversion is as sensitive as the

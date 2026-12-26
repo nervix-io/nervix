@@ -642,6 +642,43 @@ impl RelayProcessorNode {
         }
     }
 
+    /// Whether this processor, in a unit on `course`, leaves the results that fall due in it to
+    /// whoever goes on from the unit's state.
+    ///
+    /// A window keeps its rows and their deadlines in its state. Whoever goes on from the state sends
+    /// what is due, so a window that ends or rests sends nothing itself: sent by both, the result
+    /// would arrive twice, and sent into relays that end too, never.
+    ///
+    /// A guest keeps its totals in its state, but never a timeout it requested: the guest that goes
+    /// on requests it again. After a move copied the state, nothing that another callback did would
+    /// reach that guest. While its domain rests, a guest is still called at its timeouts as long as a
+    /// source waits for an input it has not decided, because the domain's drain waits for it too.
+    ///
+    /// No state of a reorderer or a correlator carries the rows it holds on together with what their
+    /// sources still wait for, so only the unit that holds them can send them. The other kinds start
+    /// nothing as time passes.
+    pub(super) fn leaves_due_results(&self, course: UnitCourse) -> bool {
+        match &self.operation {
+            RelayProcessorOperationNode::WindowProcessor { .. } => match course {
+                UnitCourse::RunsOn | UnitCourse::Ends | UnitCourse::Dropped => false,
+                UnitCourse::Rests | UnitCourse::Replaced | UnitCourse::HandedOver => true,
+            },
+            RelayProcessorOperationNode::WasmProcessor { ack_map, .. } => match course {
+                UnitCourse::RunsOn
+                | UnitCourse::Ends
+                | UnitCourse::Replaced
+                | UnitCourse::Dropped => false,
+                UnitCourse::Rests => !ack_map.owe_an_answer(),
+                UnitCourse::HandedOver => true,
+            },
+            RelayProcessorOperationNode::Reorderer { .. }
+            | RelayProcessorOperationNode::Correlator { .. }
+            | RelayProcessorOperationNode::Deduplicator { .. }
+            | RelayProcessorOperationNode::Junction { .. }
+            | RelayProcessorOperationNode::Inferencer { .. } => false,
+        }
+    }
+
     /// The signal that lets this processor pass on the rows it holds, while it waits for it.
     pub(super) fn awaited_listing(&self) -> Option<super::branch_listing::BranchListing> {
         let RelayProcessorOperationNode::Reorderer { held_copy, .. } = &self.operation else {
@@ -1894,9 +1931,12 @@ impl RelayProcessorNode {
         })
     }
 
+    /// Runs what is due: the output its collectors and routes hold, and the results that fall due in
+    /// it, unless a unit on `course` leaves those.
     pub(super) fn tick<'a>(
         &'a mut self,
         branch: &'a mut BranchRuntime,
+        course: UnitCourse,
         snapshot: &'a DomainExecutionSnapshot,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
@@ -1924,6 +1964,9 @@ impl RelayProcessorNode {
                     now,
                 )
                 .await;
+            }
+            if self.leaves_due_results(course) {
+                return;
             }
             let domain_clock = branch.domain_clock.clone();
             match &mut self.operation {
@@ -2120,6 +2163,7 @@ impl RelayProcessorNode {
                             // had requested ended with it.
                             break;
                         };
+                        live.runs_a_timeout();
                         let timeout_result = live
                             .guest
                             .on_timeout_in_context(
@@ -2259,9 +2303,12 @@ impl RelayProcessorNode {
             else {
                 return;
             };
-            if instance.is_none() {
+            let Some(live) = instance.as_mut() else {
                 return;
-            }
+            };
+            // Asked from here on, also where the flush ends before it reaches the guest: asking it
+            // again would end the same way, and a planned move would ask for ever.
+            live.is_asked_to_flush();
             if output_routes.routes.is_empty() {
                 return;
             }
@@ -2274,9 +2321,6 @@ impl RelayProcessorNode {
             ) else {
                 return;
             };
-            let live = instance
-                .as_mut()
-                .verified("the is_none check above returned unless this branch holds an instance");
             let flush_result = live
                 .guest
                 .flush_in_context(nervix_wasm::WasmExecutionContext::new(execution_now))
@@ -2628,7 +2672,35 @@ impl RelayProcessorNode {
         SpawnedSnapshotTask { task, requests }
     }
 
-    pub(super) fn next_deadline(&self) -> Option<Timestamp> {
+    /// Has the branch count a result it can't send yet as work in motion: one that is due by `now`,
+    /// or any that can fall due while the unit `waits`, at rest or in a move.
+    pub(super) fn count_owed_results(&mut self, now: Timestamp, waits: bool) {
+        let owes = self
+            .next_deadline(UnitCourse::RunsOn)
+            .is_some_and(|deadline| waits || deadline <= now);
+        match &mut self.operation {
+            RelayProcessorOperationNode::WindowProcessor {
+                state,
+                result_roots,
+                ..
+            } => result_roots.owe(owes.then(|| state.results_origin())),
+            RelayProcessorOperationNode::WasmProcessor { result_roots, .. } => {
+                result_roots.owe(owes.then_some(WorkOrigin::Generated));
+            }
+            RelayProcessorOperationNode::Deduplicator { .. }
+            | RelayProcessorOperationNode::Junction { .. }
+            | RelayProcessorOperationNode::Reorderer { .. }
+            | RelayProcessorOperationNode::Correlator { .. }
+            | RelayProcessorOperationNode::Inferencer { .. } => {}
+        }
+    }
+
+    /// The next time this processor acts on its own, in a unit on `course`. A result it leaves is
+    /// nothing it waits for.
+    pub(super) fn next_deadline(&self, course: UnitCourse) -> Option<Timestamp> {
+        if self.leaves_due_results(course) {
+            return None;
+        }
         match &self.operation {
             RelayProcessorOperationNode::Deduplicator { .. } => None,
             RelayProcessorOperationNode::WindowProcessor {

@@ -328,3 +328,56 @@ fn every_branch_on_the_way_waits_for_the_one_answer() {
     drop(rows);
     assert!(!branches.iter().any(is_busy));
 }
+
+#[nervix_primitives::test]
+async fn client_row_acks_carry_await_and_release_branch_holds() {
+    use std::num::NonZeroU32;
+
+    use nervix_models::{ClientProcessingFailure, ClientRowResult, ClientSubmissionOutcome};
+
+    use crate::runtime_ack::AckOutcome;
+
+    let tracker = Arc::new(AckRootTracker::default());
+    let (root, completion) = AckSet::tracked_root(tracker.clone());
+    let batch = root.attach_client_batch(NonZeroU32::new(2).expect("two rows"));
+    root.ack_success();
+
+    let (acme, beta) = (counted_branch("acme"), counted_branch("beta"));
+    let mut rows = RowAcks::new(batch.row_sets(), Some(start(&acme, WorkOrigin::Accepted)));
+    rows.pass_on();
+    rows.count_in(start(&beta, WorkOrigin::Accepted));
+
+    let mut reader_copy = rows.attached();
+    let for_readers = rows.attached_for_readers();
+    assert!(for_readers.are_left_to_readers());
+    assert!(is_busy(&acme) && is_busy(&beta));
+
+    reader_copy.leave_to_readers();
+    rows[0].ack_success();
+    rows[1].no_ack("rejected");
+    drop(rows);
+    assert!(
+        !is_busy(&acme) && !is_busy(&beta),
+        "reader shares keep client rows pending without keeping either branch alive"
+    );
+    assert_eq!(tracker.outstanding(), 1);
+
+    for row in &reader_copy {
+        row.ack_success();
+    }
+    for row in &for_readers {
+        row.ack_success();
+    }
+    assert_eq!(completion.wait().await, AckOutcome::Ack);
+    assert_eq!(tracker.outstanding(), 0);
+    assert_eq!(
+        batch.completed(),
+        ClientSubmissionOutcome::from_row_results(
+            [
+                None,
+                Some(ClientRowResult::failed(ClientProcessingFailure::Rejected)),
+            ]
+            .into_iter(),
+        )
+    );
+}

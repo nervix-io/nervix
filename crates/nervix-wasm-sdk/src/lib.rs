@@ -62,8 +62,8 @@ mod snapshot_properties;
 mod column_properties;
 
 pub use nervix_wasm_protocol::{
-    AckSidecar, AckToken, AckTokenSet, MessageErrorSet, NackSet, OutputColumnRef, OutputRow,
-    ProcessorField, ProcessorSchema, ProcessorType, StateResetRequestAnswer,
+    AckSidecar, AckToken, AckTokenSet, DecimalDigits, MessageErrorSet, NackSet, OutputColumnRef,
+    OutputRow, ProcessorField, ProcessorSchema, ProcessorType, StateResetRequestAnswer,
 };
 
 pub use crate::{

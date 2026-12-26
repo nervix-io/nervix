@@ -2,8 +2,9 @@
 //!
 //! Layer: data plane.
 //! - **Owns.** Numbering the rows of a page's branches, evaluating the condition over them in
-//!   chunks that can hold rows of several branches, dividing a chunk that is too large to hold, and
-//!   telling the branches whose rows the condition decided from those it failed on.
+//!   chunks that can hold rows of several branches, dividing a chunk that is too large to hold,
+//!   telling the branches whose rows the condition decided from those it failed on, and telling a
+//!   chunk that was not evaluated because the node stops from one that cannot be evaluated.
 //! - **Depends on.** The compiled condition and the executor's admission.
 //! - **Must not know.** What the rows are, how they are changed, or which task keeps them.
 
@@ -18,7 +19,7 @@ use arch_into::ArchInto as _;
 use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
 use error_stack::Report;
 use meticulous::OptionExt as _;
-use nervix_execution::{AdmissionError, Executor, HeldBytes};
+use nervix_execution::{AdmissionError, ExecutionError, Executor, HeldBytes};
 use nervix_models::{StateChangeFailure, Timestamp};
 use nervix_primitives::sync::Arc;
 use nervix_vm::TypedArray;
@@ -161,7 +162,7 @@ impl Judgement {
     }
 }
 
-/// Why a condition gave no judgement of a page: the node's executor admits no more work, because
+/// Why nothing was evaluated over a page's rows: the node's executor admits no more work, because
 /// the node is stopping.
 pub(super) struct ExecutorClosed;
 
@@ -260,7 +261,7 @@ impl UnitCondition {
 }
 
 /// Why a chunk of rows was not evaluated.
-enum ChunkRefusal {
+pub(super) enum ChunkRefusal {
     /// The chunk needs more memory than its class ever has.
     TooLarge,
     /// The executor admits no more work.
@@ -269,7 +270,10 @@ enum ChunkRefusal {
 }
 
 impl ChunkRefusal {
-    fn of(error: &Report<StateTableFilterError>) -> Self {
+    pub(super) fn of<C>(error: &Report<C>) -> Self {
+        if let Some(ExecutionError::PoolClosed { .. }) = error.downcast_ref::<ExecutionError>() {
+            return Self::Closed;
+        }
         match error.downcast_ref::<AdmissionError>() {
             Some(AdmissionError::ExceedsBudget { .. }) => Self::TooLarge,
             Some(AdmissionError::BudgetClosed { .. }) => Self::Closed,

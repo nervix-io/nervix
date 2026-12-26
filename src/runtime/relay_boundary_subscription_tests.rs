@@ -39,7 +39,7 @@ impl HandedOnBy {
                         Unit::SINGLE,
                         batch,
                         &ConfiguredFaultInjection::default(),
-                        &watch::channel(false).1,
+                        &watch::channel(RelayOwnerOrder::Serve).1,
                     )
                     .await
             }

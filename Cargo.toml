@@ -81,6 +81,7 @@ shuttle = [
   "nervix-connector-nats/shuttle",
   "nervix-connector-otel/shuttle",
   "nervix-connector-postgres/shuttle",
+  "nervix-connector-prometheus/shuttle",
   "nervix-connector-pulsar/shuttle",
   "nervix-connector-rabbitmq/shuttle",
   "nervix-connector-redis/shuttle",
@@ -155,6 +156,7 @@ ciborium = { workspace = true }
 ciborium-ll = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }
 clap_complete = { workspace = true }
+equivalent = { workspace = true }
 error-stack = { workspace = true }
 eventsource-stream = { workspace = true }
 faster-hex = { workspace = true }
@@ -380,6 +382,11 @@ required-features = ["benchmarks"]
 
 [[bench]]
 harness = false
+name = "branch_table"
+required-features = ["benchmarks"]
+
+[[bench]]
+harness = false
 name = "state_units"
 required-features = ["benchmarks"]
 
@@ -422,26 +429,46 @@ members = [
   "crates/client-wire",
   "crates/columnar-json",
   "crates/connector",
+  "crates/connector/declarations",
   "crates/connector-fake",
   "crates/connectors/clickhouse",
+  "crates/connectors/clickhouse/declarations",
   "crates/connectors/http",
+  "crates/connectors/http/declarations",
   "crates/connectors/iceberg",
+  "crates/connectors/iceberg/declarations",
   "crates/connectors/kafka",
+  "crates/connectors/kafka/declarations",
   "crates/connectors/mongodb",
+  "crates/connectors/mongodb/declarations",
   "crates/connectors/mqtt",
+  "crates/connectors/mqtt/declarations",
   "crates/connectors/mysql",
+  "crates/connectors/mysql/declarations",
   "crates/connectors/nats",
+  "crates/connectors/nats/declarations",
   "crates/connectors/otel",
+  "crates/connectors/otel/declarations",
   "crates/connectors/postgres",
+  "crates/connectors/postgres/declarations",
   "crates/connectors/prometheus",
+  "crates/connectors/prometheus/declarations",
   "crates/connectors/pulsar",
+  "crates/connectors/pulsar/declarations",
   "crates/connectors/rabbitmq",
+  "crates/connectors/rabbitmq/declarations",
   "crates/connectors/redis",
+  "crates/connectors/redis/declarations",
   "crates/connectors/sentry",
+  "crates/connectors/sentry/declarations",
   "crates/connectors/sqs",
+  "crates/connectors/sqs/declarations",
   "crates/connectors/syslog",
+  "crates/connectors/syslog/declarations",
   "crates/connectors/websockets",
+  "crates/connectors/websockets/declarations",
   "crates/connectors/zeromq",
+  "crates/connectors/zeromq/declarations",
   "crates/consensus",
   "crates/crypto",
   "crates/crypto/policy",
@@ -594,6 +621,7 @@ bigdecimal = { version = "0.4.11", default-features = false, features = [
   "std",
 ] }
 blake3 = "1"
+bnum = { version = "0.13.0", default-features = false }
 # The newest generator derive requires indexmap 2.11.2 exactly. The workspace needs newer IndexMap.
 bolero = "0.13.4"
 byte-unit = "5.2"
@@ -621,6 +649,7 @@ data-encoding = "2.11"
 # The deadlock detector of the `deloxide` diagnostic mode. Qualify release updates through the
 # nervix-primitives adapter and the Deloxide lanes.
 deloxide = { version = "1.1.0", default-features = false }
+equivalent = "1"
 # Product signatures use the Result alias and context contracts of 0.5.
 error-stack = "0.5"
 # The maintained fork strips the full UTF-8 BOM; upstream 0.2.3 slices inside that character.
@@ -736,25 +765,45 @@ nervix-client-wire = { package = "nervix-client-wire", path = "crates/client-wir
 nervix-columnar-json = { package = "nervix-columnar-json", path = "crates/columnar-json" }
 nervix-connector = { package = "nervix-connector", path = "crates/connector" }
 nervix-connector-clickhouse = { package = "nervix-connector-clickhouse", path = "crates/connectors/clickhouse" }
+nervix-connector-clickhouse-declarations = { package = "nervix-connector-clickhouse-declarations", path = "crates/connectors/clickhouse/declarations" }
+nervix-connector-declarations = { package = "nervix-connector-declarations", path = "crates/connector/declarations" }
 nervix-connector-fake = { package = "nervix-connector-fake", path = "crates/connector-fake" }
 nervix-connector-http = { package = "nervix-connector-http", path = "crates/connectors/http" }
+nervix-connector-http-declarations = { package = "nervix-connector-http-declarations", path = "crates/connectors/http/declarations" }
 nervix-connector-iceberg = { package = "nervix-connector-iceberg", path = "crates/connectors/iceberg" }
+nervix-connector-iceberg-declarations = { package = "nervix-connector-iceberg-declarations", path = "crates/connectors/iceberg/declarations" }
 nervix-connector-kafka = { package = "nervix-connector-kafka", path = "crates/connectors/kafka" }
+nervix-connector-kafka-declarations = { package = "nervix-connector-kafka-declarations", path = "crates/connectors/kafka/declarations" }
 nervix-connector-mongodb = { package = "nervix-connector-mongodb", path = "crates/connectors/mongodb" }
+nervix-connector-mongodb-declarations = { package = "nervix-connector-mongodb-declarations", path = "crates/connectors/mongodb/declarations" }
 nervix-connector-mqtt = { package = "nervix-connector-mqtt", path = "crates/connectors/mqtt" }
+nervix-connector-mqtt-declarations = { package = "nervix-connector-mqtt-declarations", path = "crates/connectors/mqtt/declarations" }
 nervix-connector-mysql = { package = "nervix-connector-mysql", path = "crates/connectors/mysql" }
+nervix-connector-mysql-declarations = { package = "nervix-connector-mysql-declarations", path = "crates/connectors/mysql/declarations" }
 nervix-connector-nats = { package = "nervix-connector-nats", path = "crates/connectors/nats" }
+nervix-connector-nats-declarations = { package = "nervix-connector-nats-declarations", path = "crates/connectors/nats/declarations" }
 nervix-connector-otel = { package = "nervix-connector-otel", path = "crates/connectors/otel" }
+nervix-connector-otel-declarations = { package = "nervix-connector-otel-declarations", path = "crates/connectors/otel/declarations" }
 nervix-connector-postgres = { package = "nervix-connector-postgres", path = "crates/connectors/postgres" }
+nervix-connector-postgres-declarations = { package = "nervix-connector-postgres-declarations", path = "crates/connectors/postgres/declarations" }
 nervix-connector-prometheus = { package = "nervix-connector-prometheus", path = "crates/connectors/prometheus" }
+nervix-connector-prometheus-declarations = { package = "nervix-connector-prometheus-declarations", path = "crates/connectors/prometheus/declarations" }
 nervix-connector-pulsar = { package = "nervix-connector-pulsar", path = "crates/connectors/pulsar" }
+nervix-connector-pulsar-declarations = { package = "nervix-connector-pulsar-declarations", path = "crates/connectors/pulsar/declarations" }
 nervix-connector-rabbitmq = { package = "nervix-connector-rabbitmq", path = "crates/connectors/rabbitmq" }
+nervix-connector-rabbitmq-declarations = { package = "nervix-connector-rabbitmq-declarations", path = "crates/connectors/rabbitmq/declarations" }
 nervix-connector-redis = { package = "nervix-connector-redis", path = "crates/connectors/redis" }
+nervix-connector-redis-declarations = { package = "nervix-connector-redis-declarations", path = "crates/connectors/redis/declarations" }
 nervix-connector-sentry = { package = "nervix-connector-sentry", path = "crates/connectors/sentry" }
+nervix-connector-sentry-declarations = { package = "nervix-connector-sentry-declarations", path = "crates/connectors/sentry/declarations" }
 nervix-connector-sqs = { package = "nervix-connector-sqs", path = "crates/connectors/sqs" }
+nervix-connector-sqs-declarations = { package = "nervix-connector-sqs-declarations", path = "crates/connectors/sqs/declarations" }
 nervix-connector-syslog = { package = "nervix-connector-syslog", path = "crates/connectors/syslog" }
+nervix-connector-syslog-declarations = { package = "nervix-connector-syslog-declarations", path = "crates/connectors/syslog/declarations" }
 nervix-connector-websockets = { package = "nervix-connector-websockets", path = "crates/connectors/websockets" }
+nervix-connector-websockets-declarations = { package = "nervix-connector-websockets-declarations", path = "crates/connectors/websockets/declarations" }
 nervix-connector-zeromq = { package = "nervix-connector-zeromq", path = "crates/connectors/zeromq" }
+nervix-connector-zeromq-declarations = { package = "nervix-connector-zeromq-declarations", path = "crates/connectors/zeromq/declarations" }
 nervix-consensus = { package = "nervix-consensus", path = "crates/consensus" }
 nervix-crypto = { package = "nervix-crypto", path = "crates/crypto" }
 nervix-crypto-policy = { path = "crates/crypto/policy" }

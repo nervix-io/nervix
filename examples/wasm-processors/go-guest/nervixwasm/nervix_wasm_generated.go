@@ -27,6 +27,7 @@ const (
 	ProcessorTypeKindVec      ProcessorTypeKind = 14
 	ProcessorTypeKindBytes    ProcessorTypeKind = 15
 	ProcessorTypeKindDuration ProcessorTypeKind = 16
+	ProcessorTypeKindDecimal  ProcessorTypeKind = 17
 )
 
 var EnumNamesProcessorTypeKind = map[ProcessorTypeKind]string{
@@ -47,6 +48,7 @@ var EnumNamesProcessorTypeKind = map[ProcessorTypeKind]string{
 	ProcessorTypeKindVec:      "Vec",
 	ProcessorTypeKindBytes:    "Bytes",
 	ProcessorTypeKindDuration: "Duration",
+	ProcessorTypeKindDecimal:  "Decimal",
 }
 
 var EnumValuesProcessorTypeKind = map[string]ProcessorTypeKind{
@@ -67,6 +69,7 @@ var EnumValuesProcessorTypeKind = map[string]ProcessorTypeKind{
 	"Vec":      ProcessorTypeKindVec,
 	"Bytes":    ProcessorTypeKindBytes,
 	"Duration": ProcessorTypeKindDuration,
+	"Decimal":  ProcessorTypeKindDecimal,
 }
 
 func (v ProcessorTypeKind) String() string {
@@ -211,8 +214,32 @@ func (rcv *ProcessorType) MutateArrayLen(n uint32) bool {
 	return rcv._tab.MutateUint32Slot(8, n)
 }
 
+func (rcv *ProcessorType) DecimalPrecision() byte {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(10))
+	if o != 0 {
+		return rcv._tab.GetByte(o + rcv._tab.Pos)
+	}
+	return 0
+}
+
+func (rcv *ProcessorType) MutateDecimalPrecision(n byte) bool {
+	return rcv._tab.MutateByteSlot(10, n)
+}
+
+func (rcv *ProcessorType) DecimalScale() byte {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(12))
+	if o != 0 {
+		return rcv._tab.GetByte(o + rcv._tab.Pos)
+	}
+	return 0
+}
+
+func (rcv *ProcessorType) MutateDecimalScale(n byte) bool {
+	return rcv._tab.MutateByteSlot(12, n)
+}
+
 func ProcessorTypeStart(builder *flatbuffers.Builder) {
-	builder.StartObject(3)
+	builder.StartObject(5)
 }
 func ProcessorTypeAddKind(builder *flatbuffers.Builder, kind ProcessorTypeKind) {
 	builder.PrependByteSlot(0, byte(kind), 0)
@@ -222,6 +249,12 @@ func ProcessorTypeAddElement(builder *flatbuffers.Builder, element flatbuffers.U
 }
 func ProcessorTypeAddArrayLen(builder *flatbuffers.Builder, arrayLen uint32) {
 	builder.PrependUint32Slot(2, arrayLen, 0)
+}
+func ProcessorTypeAddDecimalPrecision(builder *flatbuffers.Builder, decimalPrecision byte) {
+	builder.PrependByteSlot(3, decimalPrecision, 0)
+}
+func ProcessorTypeAddDecimalScale(builder *flatbuffers.Builder, decimalScale byte) {
+	builder.PrependByteSlot(4, decimalScale, 0)
 }
 func ProcessorTypeEnd(builder *flatbuffers.Builder) flatbuffers.UOffsetT {
 	return builder.EndObject()
@@ -1666,7 +1699,7 @@ type Message struct {
 	_tab flatbuffers.Table
 }
 
-const MessageIdentifier = "NVWZ"
+const MessageIdentifier = "NVXA"
 
 func GetRootAsMessage(buf []byte, offset flatbuffers.UOffsetT) *Message {
 	n := flatbuffers.GetUOffsetT(buf[offset:])

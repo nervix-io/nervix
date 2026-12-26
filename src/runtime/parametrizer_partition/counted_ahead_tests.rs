@@ -24,7 +24,7 @@ use nonzero_ext::nonzero;
 
 use super::{
     BranchDecisionKind::{Create, Drain, Release, Remove},
-    tests::{at, clock_at, tenant},
+    tests::{at, clock_at, ordered, tenant},
     *,
 };
 use crate::runtime::test_fixtures::{
@@ -93,10 +93,11 @@ impl ScheduledPartition {
             self.subject,
             self.owner,
             self.scheduled_owner,
-            self.partitioning,
+            tenant_order(),
             runtime.next_branch_place_request(),
             clock_at(at(0)),
             ServiceOrigin {
+                partitioning: self.partitioning,
                 transition: self.transition,
                 replaced: replaced.as_deref(),
                 former,
@@ -513,6 +514,7 @@ fn growing_partition(unit: Unit, scheduled_owner: ClusterNodeName) -> ScheduledP
             epoch: second_epoch(),
             current,
             previous,
+            holding: BTreeSet::new(),
             unit,
         }),
     }
@@ -664,13 +666,13 @@ async fn an_owner_answers_with_the_branches_of_its_table_alone() {
     let mut claimant = growing_partition(GrowingCount::CLAIMANT, local);
     let mut owner = ParametrizerPartition::new(
         claimant.subject.clone(),
-        nonzero!(8usize),
+        Some(nonzero!(8usize)),
         std::time::Duration::from_secs(60),
         Vec::new(),
-        BranchRegistry::new(),
+        tenant_order(),
         nervix_models::CheckpointLineage::new(1).into(),
     );
-    owner.place(tenant("acme"), at(1));
+    owner.place(ordered(&tenant("acme")), at(1));
     claimant.owner = Some(owner);
     let subject = claimant.subject.clone();
     let service = claimant.install(&runtime);

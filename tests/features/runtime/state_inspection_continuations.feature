@@ -128,7 +128,9 @@ Feature: Sealed state inspection continuations
     And the inspection continuation is saved with its complete counts and rows
     When node "node-2" is stopped
     And node "node-2" is started
-    And client "restarted" connects to node "node-2"
+    # The restarted node reads the relay through its owner, so it has to know that owner again first.
+    Then within "30s" a client of every node sees relay "events" hold 3 materialized rows
+    When client "restarted" connects to node "node-2"
     And inspection client "restarted" resumes relay "events" with the saved continuation
     Then the last typed inspection has 1 returned rows and 3 complete rows
     When client "witness" connects to node "node-3"

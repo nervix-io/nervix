@@ -76,3 +76,35 @@ Feature: CLI completion offers the codecs and relays a statement can accept
       | cluster_size |
       | 1            |
       | 3            |
+
+  Scenario Outline: Completion inside a state update offers what its SET list names on <cluster_size> nodes
+    Given a <cluster_size> node nervix cluster is started
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA profile ( quota I64, label STRING );
+      CREATE SCHEMA profile_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA profile_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY profiles SCHEMA profile PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      """
+    Then the current leader node is saved as placeholder "leader"
+    And the CLI completion after each input on node "{{leader}}" offers exactly
+      | input                                                          | offers       |
+      | UPDATE RELAY profiles MATERIALIZED STATE                       | record       |
+      | UPDATE RELAY profiles MATERIALIZED STATE record                | SET          |
+      | UPDATE RELAY profiles MATERIALIZED STATE record SET            | label, quota |
+      | UPDATE RELAY profiles MATERIALIZED STATE record SET quota = 1, | label, quota |
+      | UPDATE DEDUPLICATOR seen STATE                                 |              |
+    And the CLI completion of the word ending each input on node "{{leader}}" offers exactly
+      | input                                                                           | offers                                                              |
+      | UPDATE RELAY profiles MATERIALIZED STATE record SET quota = state.              | ingested_at_high_watermark, ingested_at_low_watermark, label, quota |
+      | UPDATE RELAY profiles MATERIALIZED STATE record SET quota = state.q             | quota                                                               |
+      | UPDATE RELAY profiles MATERIALIZED STATE record SET label = branch.             | tenant                                                              |
+      | UPDATE RELAY profiles MATERIALIZED STATE record SET label = low                 | lower                                                               |
+      | UPDATE RELAY profiles MATERIALIZED STATE record SET label = uuid_               |                                                                     |
+      | UPDATE RELAY profiles MATERIALIZED STATE record SET quota = 1 WHERE state.label | label                                                               |
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |

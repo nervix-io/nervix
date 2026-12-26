@@ -10,7 +10,7 @@ use std::num::NonZeroU64;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    IngestorEntityKind, IngestorExternalPartitions, IngestorInstances,
+    IngestorEntityCapabilities, IngestorEntityKind, IngestorExternalPartitions, IngestorInstances,
     IngestorInstancingCapability, OptionDeclaration, OptionForm,
 };
 
@@ -92,7 +92,7 @@ fn instancing_count_preserves_the_complete_positive_u64_range() {
 #[test]
 fn only_entities_with_transport_partitions_offer_the_transport_partition_form() {
     for kind in IngestorEntityKind::all() {
-        let declared = kind.capabilities();
+        let declared = IngestorEntityCapabilities::of(kind);
         let enumerated = matches!(
             declared.external_partitions,
             IngestorExternalPartitions::Enumerated(_)
@@ -147,7 +147,7 @@ fn only_entities_with_transport_partitions_offer_the_transport_partition_form() 
 #[test]
 fn a_transport_partition_requirement_names_choices_its_entity_declares() {
     for kind in IngestorEntityKind::all() {
-        let declared = kind.capabilities();
+        let declared = IngestorEntityCapabilities::of(kind);
         let IngestorInstancingCapability::PerTransportPartition { requires, .. } =
             declared.instancing
         else {
@@ -173,7 +173,7 @@ fn a_competing_count_requirement_names_choices_its_entity_declares() {
     assert!(!IngestorInstances::ONE.competes());
     assert!(!IngestorInstances::PerTransportPartition.competes());
     for kind in IngestorEntityKind::all() {
-        let declared = kind.capabilities();
+        let declared = IngestorEntityCapabilities::of(kind);
         assert!(
             declared
                 .instancing
@@ -200,7 +200,7 @@ fn a_competing_count_requirement_names_choices_its_entity_declares() {
 /// option declares. The vocabulary then refuses the form beside every other choice of that option,
 /// naming the form and the choice the statement makes, and requires nothing of one instance.
 fn assert_names_declared_choices(kind: IngestorEntityKind, instances: IngestorInstances) {
-    let declared = kind.capabilities();
+    let declared = IngestorEntityCapabilities::of(kind);
     let requires = declared.instancing.requires(instances);
     for requirement in requires {
         let Some(option) = declared.option(requirement.option) else {

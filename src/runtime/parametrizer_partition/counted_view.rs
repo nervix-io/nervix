@@ -29,14 +29,11 @@ use std::collections::BTreeMap;
 
 use nervix_branches::NodeWork;
 
-use super::{expiry::NamedBranch, *};
+use super::{expiry::NamedBranch, linked_branches::LinkedBranches, *};
 use crate::runtime::{
     DomainClockLifecycle,
     branch_work::{BranchStanding, BranchWork, ViewGeneration},
 };
-
-pub(super) type BranchViewMap =
-    GenericHashMap<BranchKey, BranchViewEntry, ahash::RandomState, DefaultSharedPtr>;
 
 /// One key in this node's view of a partition. A lifetime of the key is in one of the two fields,
 /// never in both.
@@ -164,7 +161,7 @@ impl FormerViews {
 ///
 /// The partition numbers each lifetime by the revision of its table that creates it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum UnnamedLifetimes {
+pub(in crate::runtime) enum UnnamedLifetimes {
     /// The view of the owner's own node holds the owner's table as it is, so whatever it does not
     /// name is over.
     Over,
@@ -190,13 +187,13 @@ impl UnnamedLifetimes {
 
 /// How a view finds the counts of the branches its table holds, and which of its counts end with a
 /// table that does not name them.
-pub(super) struct ViewCounts<'a> {
+pub(in crate::runtime) struct ViewCounts<'a> {
     /// The view whose table it is.
-    pub(super) view: ViewGeneration,
+    pub(in crate::runtime) view: ViewGeneration,
     /// The clock of the partition's domain.
-    pub(super) clock: &'a DomainClockLifecycle,
-    pub(super) former: &'a FormerViews,
-    pub(super) unnamed: UnnamedLifetimes,
+    pub(in crate::runtime) clock: &'a DomainClockLifecycle,
+    pub(in crate::runtime) former: &'a FormerViews,
+    pub(in crate::runtime) unnamed: UnnamedLifetimes,
 }
 
 impl ViewCounts<'_> {
@@ -266,35 +263,12 @@ pub(super) enum CountDecision {
 }
 
 /// A view's next value, with what it tells the counts before a reader can load it.
-pub(super) struct ChangedView {
-    pub(super) view: BranchTableView,
+pub(in crate::runtime) struct ChangedView {
+    pub(in crate::runtime) view: BranchTableView,
     pub(super) decisions: Vec<CountDecision>,
 }
 
 impl BranchTableView {
-    /// Replaces what this view knows about `key` and stores it under this very key: the key of an
-    /// inherited branch names the external shard it came from last, which is no part of its
-    /// identity.
-    pub(super) fn set(&mut self, key: BranchKey, entry: BranchViewEntry) {
-        if let Some(before) = self.branches.remove(&key)
-            && before.decided.is_some()
-        {
-            self.held = self
-                .held
-                .checked_sub(1)
-                .verified("the branch was counted when this view took it in");
-        }
-        if entry.decided.is_some() {
-            self.held = self
-                .held
-                .checked_add(1)
-                .assured("the branches are entries of one map in memory, so their count fits");
-        }
-        if !entry.is_empty() {
-            self.branches.insert(key, entry);
-        }
-    }
-
     /// What this node has in motion of each of `branches`, as this view counts it, or one of the
     /// `former` ones.
     pub(super) fn in_motion(
@@ -328,7 +302,7 @@ impl BranchTableView {
 
     /// Keep `work` as the count of a lifetime of `key` that the table does not name.
     fn await_name(&mut self, key: &BranchKey, work: BranchWork) {
-        let entry = self.branches.entry(key.clone()).or_default();
+        let entry = self.branches.entry_unordered_mut(key.clone());
         entry.awaited.insert(work.incarnation(), work);
     }
 
@@ -342,8 +316,8 @@ impl BranchTableView {
     /// How many keys this view keeps only for counts that the table does not name.
     fn unnamed_keys(&self) -> usize {
         self.branches
-            .len()
-            .checked_sub(self.held)
+            .entries_len()
+            .checked_sub(self.branches.len())
             .verified("each branch the table holds has an entry in the map")
     }
 
@@ -355,19 +329,23 @@ impl BranchTableView {
     /// looks at every key, so it waits until those that are kept only for counts are as many as the
     /// branches of the table, and twice as many as were left the last time.
     fn before_a_further_count(&self) -> Self {
-        if self.unnamed_keys() < self.next_sweep.max(self.held) {
+        let held = self.branches.len();
+        if self.unnamed_keys() < self.next_sweep.max(held) {
             return self.clone();
         }
         // A map of its own. One that is changed in place copies the handles beside each changed
         // key, and a count with a second handle looks used.
         let mut swept = Self {
-            branches: BranchViewMap::default(),
-            ..self.clone()
+            branches: LinkedBranches::with_order_of(&self.branches),
+            version: self.version,
+            owner: self.owner.clone(),
+            heard: self.heard,
+            next_sweep: 0,
         };
-        for (key, entry) in &self.branches {
+        for (key, entry) in self.branches.iter() {
             let entry = entry.without_unused_counts();
             if !entry.is_empty() {
-                swept.branches.insert(key.clone(), entry);
+                swept.branches.insert_entry_only(key.clone(), entry);
             }
         }
         swept.next_sweep = swept
@@ -476,6 +454,7 @@ impl ParametrizerPartitionService {
     pub(super) fn begin_next(
         &self,
         subject: &BranchPartitionSubject,
+        order: BranchKeyOrder,
         next: ViewGeneration,
     ) -> BranchTableView {
         let is_replaced = self.subject == *subject;
@@ -492,7 +471,7 @@ impl ParametrizerPartitionService {
             if is_replaced {
                 *used = ViewUse::GivenUp;
             }
-            view.awaiting_its_table()
+            view.awaiting_its_table(order)
         };
         if is_replaced {
             // Whoever waits for news of this view gets none any more.

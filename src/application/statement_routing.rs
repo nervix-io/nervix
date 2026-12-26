@@ -58,7 +58,7 @@ pub(in crate::application) fn requires_existing_domain(statement: &Statement) ->
     match statement {
         Statement::MutateEntityLabels(edit) => return edit.entity.requires_selected_domain(),
         Statement::ShowLabels(show) => return show.entity.requires_selected_domain(),
-        Statement::DeleteState(_) => return false,
+        Statement::ChangeState(_) => return false,
         _ => {}
     }
     !matches!(
@@ -127,7 +127,7 @@ pub(in crate::application) fn requires_leader(statement: &Statement) -> bool {
             | Statement::ShowRelayMaterializedState(_)
             | Statement::ShowProcessorState(_)
             | Statement::ShowWasmProcessorState(_)
-            | Statement::DeleteState(_)
+            | Statement::ChangeState(_)
     )
 }
 
@@ -144,7 +144,7 @@ pub(in crate::application) fn waits_for_admitted_view(statement: &Statement) -> 
                 | Statement::DescribeCluster(_)
                 | Statement::DescribeLicense(_)
                 | Statement::ShowTransactions(_)
-                | Statement::DeleteState(_)
+                | Statement::ChangeState(_)
         )
 }
 
@@ -188,9 +188,9 @@ mod tests {
 
     use meticulous::ResultExt as _;
     use nervix_models::{
-        AlterCluster, ClientName, ClusterParameterChange, ClusterParameterUpdates, DeleteState,
+        AlterCluster, ChangeState, ClientName, ClusterParameterChange, ClusterParameterUpdates,
         DescribeClient, DescribeCluster, EntityLabelTarget, FieldName, InspectionFormat, ModelKind,
-        ModelName, NodeRef, RelayName, ShowLabels, StateTableTarget,
+        ModelName, NodeRef, RelayName, ShowLabels, StateRowChange, StateTableTarget,
     };
 
     use super::*;
@@ -223,11 +223,12 @@ mod tests {
 
     #[test]
     fn a_change_of_state_rows_runs_on_any_node_and_leaves_nothing_to_replay() {
-        let statement = Statement::DeleteState(DeleteState {
+        let statement = Statement::ChangeState(ChangeState {
             target: StateTableTarget::MaterializedRelay(
                 RelayName::parse("profiles").assured("profiles is a valid relay name"),
             ),
             table: FieldName::parse("record").assured("record is a valid table name"),
+            change: StateRowChange::Delete,
             where_clause: None,
             cancel_after: None,
         });

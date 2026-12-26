@@ -219,7 +219,7 @@ fn ingestor_event_engine_keeps_exact_unit_history_after_read_retirement() {
         )
     };
     // The event engine takes the caller's typed declaration, independent of an entity's driver.
-    let declarations = redis().capabilities().events;
+    let declarations = nervix_models::EmitterEntityCapabilities::of(redis()).events;
     let register = |unit| {
         let reads = metrics.register_ingestor_reads(&domain, &name, unit, Some(&node), kind);
         metrics.series.connector.events.ingestor(

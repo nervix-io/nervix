@@ -50,6 +50,16 @@ use super::{
     *,
 };
 
+/// Whether a processor task runs every branch it restores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UnitRestore {
+    /// A branch the task has yet to restore can have state this node does not show.
+    Pending,
+    /// Every branch the task restored runs, and the state it retained is published. A task restores
+    /// its branches once, so this never changes back.
+    Finished,
+}
+
 /// Where the branches a processor task restores come from.
 enum ProcessorBranchRestoreSource {
     /// The branches the processor's branch lifecycle checkpoint names, whether a transfer left it
@@ -629,7 +639,7 @@ impl BuiltBranches {
             };
             let mut task = built.branch.start(pending_materialized);
             if continued_from.is_some() {
-                task.continued_copy = Some(ContinuedCopy::Window);
+                task.continued_copy = Some(ContinuedCopy::window());
             } else if task.continued_copy.is_some() {
                 continued_with_rows = continued_with_rows
                     .checked_add(1)

@@ -70,7 +70,10 @@ impl EmitterUnits {
             return Ok(Self::Single);
         }
         let entity = emitter.connector.kind();
-        if let Some(refused) = entity.capabilities().instancing.refusal(entity) {
+        if let Some(refused) = nervix_models::EmitterEntityCapabilities::of(entity)
+            .instancing
+            .refusal(entity)
+        {
             return Err(refusal(EmitterInstancingError::SingleInstance(refused)));
         }
         let parametrization = Self::shared_input_parametrization(domain, emitter, models)?;

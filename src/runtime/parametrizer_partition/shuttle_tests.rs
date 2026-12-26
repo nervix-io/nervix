@@ -6,7 +6,7 @@ use nervix_model_harness::shuttle::check_interleavings;
 
 use super::{
     counted_ahead_tests::{ScheduledPartition, by_tenant, hear, hear_table, node},
-    tests::{at, clock_at, subject, tenant},
+    tests::{at, clock_at, ordered, subject, tenant},
     *,
 };
 use crate::runtime::test_fixtures::{domain, schedule_parametrizer};
@@ -20,19 +20,19 @@ fn shuttle_a_follower_sees_whole_eviction_and_a_late_report_cannot_revive_it() {
                 let b = tenant("B");
                 let mut owner = ParametrizerPartition::new(
                     subject(),
-                    NonZeroUsize::new(1).expect("positive limit"),
+                    Some(NonZeroUsize::new(1).expect("positive limit")),
                     std::time::Duration::from_secs(60),
                     Vec::new(),
-                    BranchRegistry::new(),
+                    tenant_order(),
                     nervix_models::CheckpointLineage::new(1).into(),
                 );
-                let first = owner.place(a.clone(), at(1));
+                let first = owner.place(ordered(&a), at(1));
                 let old = first.incarnation;
                 let service = ParametrizerPartitionService::new(
                     subject(),
                     Some(owner),
                     ClusterNodeName::parse("node-1").expect("valid owner"),
-                    RelayPartitioning::Whole,
+                    tenant_order(),
                     1,
                     clock_at(at(0)),
                     ServiceOrigin::default(),
@@ -43,7 +43,7 @@ fn shuttle_a_follower_sees_whole_eviction_and_a_late_report_cannot_revive_it() {
                 let publishing = nervix_primitives::task::spawn(async move {
                     let mut guard = writer.owner.lock().await;
                     let owner = guard.as_mut().expect("this node owns the partition");
-                    let placed = owner.place(b_writer, at(2));
+                    let placed = owner.place(ordered(&b_writer), at(2));
                     writer.publish(
                         &placed.publication.expect("capacity changes the table"),
                         &FormerViews::default(),

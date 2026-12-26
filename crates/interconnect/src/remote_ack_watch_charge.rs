@@ -32,13 +32,15 @@ use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{AdmissionError, Reservation};
 
-/// The relay memory one acknowledgement watch holds: its row's poll future, its queue node, its ACK
-/// root and its registration fit within it.
+/// The relay memory one acknowledgement watch holds. A row that waits for its next report keeps the
+/// future of that wait and its queue node; a row whose report is under way keeps the report's place
+/// in line instead. Its ACK root and its registration fit beside either.
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
         fixed,
-        reason = "one admitted watch reserves its poll future queue node and acknowledgement root"
+        reason = "one admitted watch reserves its poll future or its report under way, and its \
+                  acknowledgement root"
     )
 )]
 const WATCH_BYTES: u64 = 1024;

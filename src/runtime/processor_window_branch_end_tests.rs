@@ -3,7 +3,7 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Tests of the rows a removed branch takes along and the counter that names them, and
-//!   of a window that closes by time only while its branch lives.
+//!   of a window that closes by time only while its branch lives, or for a result it owed before.
 //! - **Depends on.** The window fixture of the processor restore tests, the production branch task
 //!   and the runtime's test partition.
 //! - **Must not know.** How a partition decides that a branch drains or ends.
@@ -157,6 +157,72 @@ async fn a_window_closes_by_time_once_its_draining_branch_lives_again() {
     })
     .await
     .expect("the window closes once its branch lives again");
+    fixture
+        .end_branch(
+            &runtime,
+            &domain,
+            &branch.key,
+            &task,
+            ProcessorBranchStopMode::Evict,
+        )
+        .await;
+}
+
+/// A window whose unit rests leaves the result that falls due to whoever goes on. That result is still
+/// in motion, so the partition doesn't find the branch drained. An owner that decided just before can
+/// drain the branch all the same, and the result leaves once the unit runs on.
+#[nervix_primitives::test]
+async fn a_window_at_rest_keeps_its_branch_until_its_result_has_left() {
+    let mut fixture = OpenWindowFixture::new();
+    fixture.close_by_time(Duration::from_millis(1));
+    let directory = tempfile::tempdir().expect("the state directory opens");
+    let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
+    attach_loopback_cluster(&runtime, &named::<ClusterNodeName>("node-1")).await;
+    let partition = parametrize(&mut fixture, &runtime, &domain);
+    let _output = fixture.start_output(&runtime, &domain);
+    let key = string_branch_key("tenant", "acme");
+    let acme = key.clone().expect("the fixture's branch has a key");
+    let incarnation = partition.place(&acme, Timestamp::from_unix_nanos(10)).await;
+    let branch = OpenBranch {
+        key,
+        incarnation,
+        latency: 10,
+    };
+    fixture
+        .store_checkpoints(&runtime, &domain, 5, std::slice::from_ref(&branch))
+        .await;
+    let work = runtime
+        .branch_work(&domain, &named("by_tenant"), &acme, incarnation)
+        .expect("the node counts the branch its partition holds");
+    let (unit, course) = watch::channel(UnitCourse::Rests);
+    let mut context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
+    context.course = course;
+    let task = PreparedProcessorBranch::prepare(
+        context,
+        &fixture.template,
+        branch.key.clone(),
+        ProcessorBranchLifetime::Restored,
+        incarnation,
+        &RetainedStateOpening::OnNodeExecutor,
+    )
+    .await
+    .expect("the window branch builds")
+    .start(VecDeque::new());
+    assert!(
+        work.read().accepted,
+        "the due result counts as soon as the branch is back"
+    );
+
+    partition.publish(2, [(acme, incarnation, BranchDecisionKind::Drain)]);
+    assert_eq!(work.read().taken, 1, "the window at rest sent nothing");
+    UnitCourse::RunsOn.publish(&unit);
+    timeout(WAIT, async {
+        while work.read().taken == 1 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the draining branch sends the result it owed");
     fixture
         .end_branch(
             &runtime,

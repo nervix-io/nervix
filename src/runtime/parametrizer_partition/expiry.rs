@@ -26,7 +26,8 @@
 //!
 //! A reorderer that starts again continues with the rows of its last copies, and those rows are in
 //! motion too. So the owner names the reorderers it knows on each node, and a node answers for its
-//! branches only once every one of them runs there and has its rows back.
+//! branches only once every one of them runs there and has its rows back. A window processor can
+//! start again with a result that is due, which is in motion as well, so the owner names those too.
 
 #![cfg_attr(
     nervix_lint,
@@ -43,7 +44,10 @@ use nervix_models::{
 };
 
 use super::*;
-use crate::runtime::{ScheduledNodeTask, remote_dispatch::RemoteDispatcher};
+use crate::{
+    registry::ExecutionNode,
+    runtime::{ScheduledNodeTask, remote_dispatch::RemoteDispatcher},
+};
 
 /// What an owner keeps from one expiry scan to the next about the nodes it asks.
 pub(super) struct BranchExpiry {
@@ -61,9 +65,9 @@ pub(super) struct BranchExpiry {
 
 /// One branch: its key, and the incarnation the partition gave it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct NamedBranch {
-    pub(super) key: BranchKey,
-    pub(super) incarnation: u64,
+pub(in crate::runtime) struct NamedBranch {
+    pub(in crate::runtime) key: BranchKey,
+    pub(in crate::runtime) incarnation: u64,
 }
 
 /// One run of a node, which the owner asks about branches.
@@ -87,8 +91,9 @@ struct AskedNodes {
     own_row_holders: Vec<NodeUnitRef>,
 }
 
-/// The units that hold rows of one partition's branches, and start with the rows of their last
-/// copies when they start again, each with the node it runs on.
+/// The units that start again with something of one partition's branches in motion, each with the
+/// node it runs on: a reorderer with the rows of its last copies, and a window processor with a
+/// result that is due.
 struct RowHolders(Vec<(ClusterNodeName, NodeUnitRef)>);
 
 /// The branches one scan looks at, and the nodes it asks about them.
@@ -101,15 +106,15 @@ struct ExpiryScan {
 }
 
 /// A branch with what every asked node said about it in one round.
-struct AskedBranch {
-    branch: NamedBranch,
-    answers: Vec<NodeWork>,
+pub(in crate::runtime) struct AskedBranch {
+    pub(in crate::runtime) branch: NamedBranch,
+    pub(in crate::runtime) answers: Vec<NodeWork>,
 }
 
 /// What two rounds of answers settled about draining branches.
-struct SettledBranches {
+pub(in crate::runtime) struct SettledBranches {
     /// The removal of those that are drained.
-    removal: Option<BranchTablePublication>,
+    pub(in crate::runtime) removal: Option<BranchTablePublication>,
     /// Those that something passed through between the rounds.
     moving: Vec<NamedBranch>,
     /// Whether a node had not heard that one of them is draining.
@@ -243,7 +248,7 @@ impl RowHolders {
                 .as_ref()
                 .and_then(ResolvedParametrization::parametrizer);
             if parametrizer != Some(&subject.parametrizer)
-                || !node.keeps(OwnershipStateComponent::ReordererRows)
+                || !Self::brings_something_back(node)
                 || !node.units.contains_key(&subject.unit)
             {
                 continue;
@@ -255,6 +260,12 @@ impl RowHolders {
             ));
         }
         Some(Self(holders))
+    }
+
+    /// Whether a unit of `node` can start with something in motion that it had before.
+    fn brings_something_back(node: &ExecutionNode) -> bool {
+        node.keeps(OwnershipStateComponent::ReordererRows)
+            || node.keeps(OwnershipStateComponent::WindowProcessor)
     }
 
     /// Those that run on `node`.
@@ -333,7 +344,7 @@ impl ParametrizerPartition {
     /// outside its partition that nothing claims leaves too, and a claimant that comes later finds
     /// it gone and starts it afresh. Each call begins one scan of the owner's part in a change of
     /// the partition count.
-    fn quiet_branches(&mut self, now: Timestamp) -> Vec<NamedBranch> {
+    pub(in crate::runtime) fn quiet_branches(&mut self, now: Timestamp) -> Vec<NamedBranch> {
         let ttl = self.ttl;
         let held_keys_stay = self
             .transition
@@ -352,7 +363,7 @@ impl ParametrizerPartition {
             .collect()
     }
 
-    fn draining_branches(&self) -> Vec<NamedBranch> {
+    pub(super) fn draining_branches(&self) -> Vec<NamedBranch> {
         self.table
             .branches
             .iter()
@@ -374,7 +385,7 @@ impl ParametrizerPartition {
     /// Settle what the nodes said after `now` was read about branches that were quiet then. A
     /// branch that had accepted work in hand counts its idle time on from there, and the others
     /// drain. Returns those, with the decision for the nodes to hear.
-    fn drain_idle_branches(
+    pub(in crate::runtime) fn drain_idle_branches(
         &mut self,
         now: Timestamp,
         quiet: Vec<AskedBranch>,
@@ -400,9 +411,7 @@ impl ParametrizerPartition {
             match decide_quiet_branch(now, self.ttl, asked.answers.iter().copied()) {
                 QuietBranch::IdleSince(at) => self.registry.count_idle_from(&branch.key, at),
                 QuietBranch::Expired => {
-                    if let Some(entry) = self.table.branches.get_mut(&branch.key) {
-                        entry.standing = BranchTableStanding::Draining;
-                    }
+                    self.table.drain_for_expiry(&branch.key);
                     changes.push(branch.change(BranchDecisionKind::Drain));
                     self.ended.push(branch.clone());
                     draining.push(asked);
@@ -422,7 +431,7 @@ impl ParametrizerPartition {
         nervix_lint,
         nervix::dispatch(reason = "the scan pairs the answers it already holds of its two rounds")
     )]
-    fn settle_draining_branches(
+    pub(in crate::runtime) fn settle_draining_branches(
         &mut self,
         rounds: impl IntoIterator<Item = (AskedBranch, AskedBranch)>,
     ) -> SettledBranches {
@@ -443,7 +452,7 @@ impl ParametrizerPartition {
             match decision {
                 DrainingBranch::Drained => {
                     self.registry.remove(&branch.key);
-                    self.table.branches.remove(&branch.key);
+                    self.table.remove(&branch.key);
                     changes.push(branch.change(BranchDecisionKind::Remove));
                     // Rows of the branch can have reached a session after its node was told of the
                     // drain, when the node that sent them heard of it later. By now all have.
@@ -474,7 +483,7 @@ impl ParametrizerPartitionService {
         self.view_updates.wait_out();
         let view = self.view.load();
         let mut finished = Vec::new();
-        for (key, entry) in &view.branches {
+        for (key, entry) in view.branches.iter() {
             // Without the owner's table, a count alone knows whether its branch drains.
             if view.owner.is_some() && !entry.may_drain() {
                 continue;

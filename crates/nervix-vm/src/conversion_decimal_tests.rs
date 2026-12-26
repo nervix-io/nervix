@@ -190,6 +190,38 @@ fn decimal_to_float_checks_overflow_and_nonzero_underflow() {
     assert_eq!(wide_huge.messages, [None, None]);
 }
 
+/// An `F64` holds every integer up to 2^53 and every power of ten up to the 22nd. A value of more
+/// units, or of more digits after the point, would be rounded twice if it were divided as well.
+#[test]
+fn a_decimal_casts_to_the_closest_float_on_either_side_of_the_exact_integers() {
+    const LAST_WITHOUT_A_GAP: i64 = 1 << 53;
+    for (precision, scales) in [(38, [0, 1, 2, 22, 23, 38]), (76, [0, 1, 2, 22, 23, 76])] {
+        for scale in scales {
+            let decimal = DecimalType::new(precision, scale).expect("the scale fits the precision");
+            for magnitude in [
+                0,
+                1,
+                3,
+                LAST_WITHOUT_A_GAP - 1,
+                LAST_WITHOUT_A_GAP,
+                LAST_WITHOUT_A_GAP + 1,
+                LAST_WITHOUT_A_GAP + 3,
+                i64::MAX,
+            ] {
+                for units in [i256::from(magnitude), i256::from(-magnitude)] {
+                    let written = write_scaled(&units.to_string(), usize::from(decimal.scale()));
+                    let closest = written.parse::<f64>().expect("a decimal is numeric text");
+                    let result =
+                        outcome(&decimal_column(decimal, Some(units)), RegisterType::Float64);
+                    let column = result.column.as_float64().expect("F64 result");
+                    assert_eq!(column.value(0).to_bits(), closest.to_bits(), "{written}");
+                    assert_eq!(result.messages, [None, None]);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn bolero_decimal_casts_and_exact_text_match_a_digit_reference() {
     bolero::check!()

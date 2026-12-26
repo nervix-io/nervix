@@ -28,7 +28,7 @@ use futures_util::{StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::LeaderTenure;
 use nervix_interconnect::{
-    DomainDrainStatusEnvelope, EmitterPublishingDrainStateEnvelope,
+    DomainDrainStatusEnvelope, DomainRestEnvelope, EmitterPublishingDrainStateEnvelope,
     EmitterPublishingDrainStatusEnvelope, EntityDrainRequest, EntityDrainStatusEnvelope,
     EntityDrainStep, EntityGatePurpose, EntityGateReleaseRequest as RemoteEntityGateReleaseRequest,
     EntityGateReleaseResponse as RemoteEntityGateReleaseResponse,
@@ -56,7 +56,9 @@ use crate::{
         EntityGateEngagementOrder, EntityHoldDrain, EntityHoldOrder, EntityHoldPhase,
         RecordCarriers,
     },
-    runtime::{DomainDrainStatus, EntityDrainStatus, EntityGateLease, HeldEntityDrain},
+    runtime::{
+        DomainDrainStatus, DomainRestStatus, EntityDrainStatus, EntityGateLease, HeldEntityDrain,
+    },
 };
 
 mod drain_exchange;
@@ -129,11 +131,16 @@ impl std::fmt::Display for DrainOutstanding {
         };
         match reading {
             PendingReading::Holds(status) => {
+                let unit_work = match &status.rest {
+                    Some(rest) => rest.unit_work,
+                    None => 0,
+                };
                 let total = [
                     status.active_ingestors,
                     status.active_generators,
                     status.outstanding_acks,
                     status.buffered_emitter_messages,
+                    unit_work,
                 ]
                 .into_iter()
                 .try_fold(0_u64, u64::checked_add)
@@ -142,12 +149,19 @@ impl std::fmt::Display for DrainOutstanding {
                     formatter,
                     "timed out draining domain '{domain}' on node '{node}': {total} outstanding \
                      work item(s) (ingestors={}, generators={}, acknowledgements={}, \
-                     emitter_buffers={}{})",
+                     emitter_buffers={}",
                     status.active_ingestors,
                     status.active_generators,
                     status.outstanding_acks,
                     status.buffered_emitter_messages,
-                    emitter_publishing_drain_summary(&status.emitter_publishing),
+                )?;
+                if status.rest.is_some() {
+                    write!(formatter, ", unit_work={unit_work}")?;
+                }
+                write!(
+                    formatter,
+                    "{})",
+                    emitter_publishing_drain_summary(&status.emitter_publishing)
                 )
             }
             PendingReading::Unannounced => write!(
@@ -211,6 +225,15 @@ pub(in crate::application) fn domain_drain_status_envelope(
         outstanding_acks: status.outstanding_acks.arch_into(),
         buffered_emitter_messages: status.buffered_emitter_messages.arch_into(),
         emitter_publishing,
+        rest: status.rest.map(domain_rest_envelope),
+    }
+}
+
+fn domain_rest_envelope(rest: DomainRestStatus) -> DomainRestEnvelope {
+    DomainRestEnvelope {
+        unit_work: rest.unit_work.arch_into(),
+        waiting_record: rest.waiting_record,
+        new_rows: rest.new_rows,
     }
 }
 
