@@ -1111,6 +1111,86 @@ impl<T> RelayConsumerSet<T> {
 #[derive(Clone, Copy)]
 pub(in crate::runtime) struct AllRelayConsumers;
 
+/// Which consumers a turn on a [`RelayFanout`] orders against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum RelayTurnScope {
+    /// Global consumers only (an unpartitioned relay or whole-relay broadcast).
+    All,
+    /// Global consumers plus one fixed partition audience.
+    Audience(RelayAudienceId),
+}
+
+impl RelayTurnScope {
+    /// Whether a publication in `self` delivers to a consumer belonging to `consumer_audience`.
+    const fn includes(self, consumer_audience: Option<RelayAudienceId>) -> bool {
+        match (self, consumer_audience) {
+            // Every publication delivers to global consumers.
+            (_, None) => true,
+            (Self::Audience(turn_audience), Some(audience)) => turn_audience.0 == audience.0,
+            (Self::All, Some(_)) => false,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct FanoutTurns {
+    next_ticket: u64,
+    /// Active turns in ascending ticket order, from before transport admission is acknowledged
+    /// (or the start of a local publication) until the batch has been pushed into every selected
+    /// consumer's queue or the turn is dropped.
+    active: BTreeMap<u64, RelayTurnScope>,
+}
+
+/// A publisher's place in line at a relay fan-out, taken before the receiving node confirms
+/// transport admission and held until the batch has been pushed into every selected consumer's
+/// queue. Dropping it early removes the turn and wakes later publishers.
+pub(in crate::runtime) struct RelayTurn<T> {
+    fanout: Arc<RelayFanout<T>>,
+    ticket: u64,
+}
+
+impl<T> fmt::Debug for RelayTurn<T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RelayTurn")
+            .field("ticket", &self.ticket)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T> Drop for RelayTurn<T> {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "every confirmed routed batch releases its turn once delivery finishes or \
+                      cancels"
+        )
+    )]
+    fn drop(&mut self) {
+        self.fanout.release_turn(self.ticket);
+    }
+}
+
+struct BorrowedRelayTurn<'fanout, T> {
+    fanout: &'fanout RelayFanout<T>,
+    ticket: u64,
+}
+
+impl<T> Drop for BorrowedRelayTurn<'_, T> {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "every local relay publication releases its turn once delivery finishes or \
+                      cancels"
+        )
+    )]
+    fn drop(&mut self) {
+        self.fanout.release_turn(self.ticket);
+    }
+}
+
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -1121,11 +1201,16 @@ pub(in crate::runtime) struct AllRelayConsumers;
 )]
 pub(in crate::runtime) trait RelayConsumerSelection<T>: Copy {
     fn select(self, registrations: &RelayConsumerSet<T>) -> &[Arc<RelayConsumerQueue<T>>];
+    fn turn_scope(self) -> RelayTurnScope;
 }
 
 impl<T> RelayConsumerSelection<T> for AllRelayConsumers {
     fn select(self, registrations: &RelayConsumerSet<T>) -> &[Arc<RelayConsumerQueue<T>>] {
         &registrations.global
+    }
+
+    fn turn_scope(self) -> RelayTurnScope {
+        RelayTurnScope::All
     }
 }
 
@@ -1140,6 +1225,10 @@ impl<T> RelayConsumerSelection<T> for RelayAudienceId {
             .get(&self)
             .assured("an audience remains installed until its fan-out ends")
             .publication
+    }
+
+    fn turn_scope(self) -> RelayTurnScope {
+        RelayTurnScope::Audience(self)
     }
 }
 
@@ -1163,9 +1252,12 @@ struct RelayFanout<T> {
     /// is admitted, and when the publisher's comes first the consumer's acquires it and reads this
     /// count raised, so it wakes the publisher.
     waiting_publishers: AtomicUsize,
-    /// Wakes waiting publishers when a consumer frees admission, capacity changes, or a consumer
-    /// leaves.
+    /// Wakes waiting publishers when a consumer frees admission, capacity changes, a turn ends,
+    /// or a consumer leaves.
     admission: Notify,
+    /// Active delivery turns in confirmation order. Always a leaf lock: never held across an
+    /// await and never nested with another lock or notification call.
+    turns: Mutex<FanoutTurns>,
 }
 
 /// One consumer's share of a relay fan-out.
@@ -1183,6 +1275,8 @@ pub(in crate::runtime) struct RelayConsumerQueue<T> {
     /// batch as done, and the batches delivered before the close go back to the departing
     /// consumer, which releases them.
     released_on_departure: AtomicBool,
+    /// Which fixed audience owns this consumer, or `None` for a common consumer.
+    audience: Option<RelayAudienceId>,
 }
 
 /// The consumers one publication selected that left the fan-out releasing their share as done, as
@@ -1310,13 +1404,19 @@ impl<T> RelayBroadcast<T> {
                 capacity: AtomicUsize::new(capacity.get()),
                 waiting_publishers: AtomicUsize::new(0),
                 admission: Notify::new(),
+                turns: Mutex::new(FanoutTurns::default()),
             }),
         }
     }
 
+    /// Takes a turn for a future whole-relay publication before transport admission is confirmed.
+    pub(in crate::runtime) fn take_turn(&self) -> RelayTurn<T> {
+        RelayFanout::take_owned_turn(&self.fanout, RelayTurnScope::All)
+    }
+
     /// Adds a consumer that receives every batch whose publishing begins after this call.
     pub(crate) fn new_receiver(&self) -> RelayReceiver<T> {
-        let consumer = Arc::new(RelayConsumerQueue::new());
+        let consumer = Arc::new(RelayConsumerQueue::new(None));
         self.fanout.register(&consumer, None);
         RelayReceiver {
             consumer,
@@ -1427,7 +1527,7 @@ impl<T> RelayAudience<T> {
     }
 
     pub(in crate::runtime) fn new_receiver(&self) -> RelayReceiver<T> {
-        let consumer = Arc::new(RelayConsumerQueue::new());
+        let consumer = Arc::new(RelayConsumerQueue::new(Some(self.id)));
         self.fanout.register(&consumer, Some(self.id));
         if !self.fanout.audience_registration_is_live() {
             consumer.batches.close();
@@ -1436,6 +1536,12 @@ impl<T> RelayAudience<T> {
             consumer,
             fanout: self.fanout.clone(),
         }
+    }
+
+    /// Takes a turn for a future publication to this audience before transport admission is
+    /// confirmed.
+    pub(in crate::runtime) fn take_turn(&self) -> RelayTurn<T> {
+        RelayFanout::take_owned_turn(&self.fanout, RelayTurnScope::Audience(self.id))
     }
 
     pub(in crate::runtime) fn publication(&self) -> RelayPublication<'_, T, RelayAudienceId> {
@@ -1562,7 +1668,7 @@ impl<T: Clone, Selection: RelayConsumerSelection<T>> RelayPublication<'_, T, Sel
         let capacity = fanout.capacity.load(Ordering::Acquire);
         let mut first_full = None;
         for (index, consumer) in selected.iter().enumerate() {
-            if !consumer.try_admit(capacity) {
+            if fanout.has_pending_turn(consumer.audience) || !consumer.try_admit(capacity) {
                 first_full = Some(index);
                 break;
             }
@@ -1591,7 +1697,7 @@ impl<T: Clone, Selection: RelayConsumerSelection<T>> RelayPublication<'_, T, Sel
                 departures.count(consumer.departure());
                 continue;
             }
-            if !consumer.try_admit(capacity) {
+            if fanout.has_pending_turn(consumer.audience) || !consumer.try_admit(capacity) {
                 return Err(RelayTryBroadcast::Full);
             }
             admitted.consumers.push(consumer);
@@ -1631,16 +1737,50 @@ impl<T: Clone, Selection: RelayConsumerSelection<T>> RelayPublication<'_, T, Sel
         self,
         build: impl FnOnce() -> T,
     ) -> Result<RelayDepartures, RelayFanoutClosed<T>> {
+        self.broadcast_with_turn(None, build).await
+    }
+
+    /// Delivers the batch `build` makes to every consumer this publication counted, honouring a
+    /// pre-acquired [`RelayTurn`] (taken before transport admission was acknowledged) or taking a
+    /// new turn for the duration of this publication.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies the batch it delivers; local callback \
+                                   bodies remain analyzed")
+    )]
+    pub(in crate::runtime) async fn broadcast_with_turn(
+        self,
+        turn: Option<&RelayTurn<T>>,
+        build: impl FnOnce() -> T,
+    ) -> Result<RelayDepartures, RelayFanoutClosed<T>> {
         let Self {
             fanout,
             consumers,
             selection,
         } = self;
         let selected = selection.select(&consumers);
+        if selected.is_empty() {
+            return Err(RelayFanoutClosed { batch: build() });
+        }
+        let local_turn;
+        let ticket = match turn {
+            Some(pre_acquired) => {
+                debug_assert!(
+                    std::ptr::eq(Arc::as_ptr(&pre_acquired.fanout), fanout),
+                    "a relay turn must belong to the fan-out being published to"
+                );
+                pre_acquired.ticket
+            }
+            None => {
+                local_turn = fanout.take_borrowed_turn(selection.turn_scope());
+                local_turn.ticket
+            }
+        };
         let capacity = fanout.capacity.load(Ordering::Acquire);
         let mut first_full = None;
         for (index, consumer) in selected.iter().enumerate() {
-            if !consumer.try_admit(capacity) {
+            if !fanout.is_turn_at_front(ticket, consumer.audience) || !consumer.try_admit(capacity)
+            {
                 first_full = Some(index);
                 break;
             }
@@ -1654,8 +1794,8 @@ impl<T: Clone, Selection: RelayConsumerSelection<T>> RelayPublication<'_, T, Sel
             .map_err(|batch| RelayFanoutClosed { batch });
         };
 
-        // A consumer is at capacity and the wait may be long, so the consumer list is held by
-        // reference count rather than through the short-lived load guard. Admissions already
+        // A consumer is at capacity or an earlier turn is still ahead, so the consumer list is held
+        // by reference count rather than through the short-lived load guard. Admissions already
         // reserved stay held while the remaining consumers are admitted in registration order.
         let consumers = Guard::into_inner(consumers);
         let (reserved, remaining) = selection.select(&consumers).split_at(first_full);
@@ -1665,7 +1805,7 @@ impl<T: Clone, Selection: RelayConsumerSelection<T>> RelayPublication<'_, T, Sel
         };
         let mut departures = RelayDepartures::default();
         for consumer in remaining {
-            if fanout.admit(consumer).await {
+            if fanout.admit_with_turn(consumer, ticket).await {
                 admitted.consumers.push(consumer);
             } else {
                 departures.count(consumer.departure());
@@ -1697,6 +1837,79 @@ impl<T> RelayFanout<T> {
         self.capacity.fetch_add(0, Ordering::AcqRel) != 0
     }
 
+    fn allocate_turn(&self, scope: RelayTurnScope) -> u64 {
+        let mut turns = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "bounded leaf mutex assigns one monotonic turn ticket and inserts it; never nested \
+             and never held across an await",
+            self.turns.lock(),
+        );
+        let ticket = turns.next_ticket;
+        turns.next_ticket = ticket
+            .checked_add(1)
+            .assured("a relay fan-out cannot issue 2^64 turns on one node");
+        turns.active.insert(ticket, scope);
+        ticket
+    }
+
+    fn take_owned_turn(fanout: &Arc<Self>, scope: RelayTurnScope) -> RelayTurn<T> {
+        let ticket = fanout.allocate_turn(scope);
+        RelayTurn {
+            fanout: Arc::clone(fanout),
+            ticket,
+        }
+    }
+
+    fn take_borrowed_turn(&self, scope: RelayTurnScope) -> BorrowedRelayTurn<'_, T> {
+        let ticket = self.allocate_turn(scope);
+        BorrowedRelayTurn {
+            fanout: self,
+            ticket,
+        }
+    }
+
+    fn release_turn(&self, ticket: u64) {
+        let wake = {
+            let mut turns = nervix_primitives::expect_lint!(
+                nervix::sync_acquisition,
+                "bounded leaf mutex removes one finished turn before notifying waiters; never \
+                 nested and never held across an await",
+                self.turns.lock(),
+            );
+            let removed = turns.active.remove(&ticket).is_some();
+            removed && !turns.active.is_empty()
+        };
+        if wake {
+            self.admission.notify_waiters();
+        }
+    }
+
+    fn is_turn_at_front(&self, ticket: u64, consumer_audience: Option<RelayAudienceId>) -> bool {
+        let turns = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "bounded leaf mutex checks whether any earlier active turn shares this consumer's \
+             audience; never nested and never held across an await",
+            self.turns.lock(),
+        );
+        !turns
+            .active
+            .range(..ticket)
+            .any(|(_, scope)| scope.includes(consumer_audience))
+    }
+
+    fn has_pending_turn(&self, consumer_audience: Option<RelayAudienceId>) -> bool {
+        let turns = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "bounded leaf mutex checks whether any active turn targets this consumer's audience \
+             before fast-path admission; never nested and never held across an await",
+            self.turns.lock(),
+        );
+        turns
+            .active
+            .values()
+            .any(|scope| scope.includes(consumer_audience))
+    }
+
     /// Reserves one admission on `consumer`, waiting while it is at capacity.
     ///
     /// Returns `false` once the consumer has left the fan-out. The wait keeps every admission the
@@ -1712,6 +1925,32 @@ impl<T> RelayFanout<T> {
                 return false;
             }
             if consumer.try_admit_while_waiting(&wait, self.capacity.load(Ordering::Acquire)) {
+                return true;
+            }
+            admission.await;
+        }
+    }
+
+    /// Reserves one admission on `consumer` once `ticket` is at the front of the turn order for
+    /// `consumer` and `consumer` has capacity.
+    ///
+    /// Returns `false` once the consumer has left the fan-out. Because `admission.enable()` runs
+    /// before inspecting `self.turns`, any earlier turn that finishes afterwards acquires
+    /// `self.turns` after this check and calls `self.admission.notify_waiters()`, so this waiter
+    /// cannot miss its turn.
+    async fn admit_with_turn(&self, consumer: &RelayConsumerQueue<T>, ticket: u64) -> bool {
+        let wait = RelayAdmissionWait::begin(self);
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let admission = self.admission.notified();
+            tokio::pin!(admission);
+            admission.as_mut().enable();
+            if consumer.batches.is_closed() {
+                return false;
+            }
+            if self.is_turn_at_front(ticket, consumer.audience)
+                && consumer.try_admit_while_waiting(&wait, self.capacity.load(Ordering::Acquire))
+            {
                 return true;
             }
             admission.await;
@@ -1747,12 +1986,13 @@ impl<T> RelayFanout<T> {
 }
 
 impl<T> RelayConsumerQueue<T> {
-    fn new() -> Self {
+    fn new(audience: Option<RelayAudienceId>) -> Self {
         Self {
             batches: ConcurrentQueue::unbounded(),
             admitted: AtomicUsize::new(0),
             delivered: AtomicWaker::new(),
             released_on_departure: AtomicBool::new(false),
+            audience,
         }
     }
 
@@ -2599,6 +2839,109 @@ mod tests {
             assert_eq!(receiver.recv().await, Some(expected));
         }
         assert_eq!(channel.len(), 0);
+    }
+
+    #[nervix_primitives::test]
+    async fn pre_acquired_turns_deliver_in_turn_order_while_consumer_is_full_or_open() {
+        let channel = RelayBroadcast::with_capacity(capacity(1));
+        let mut receiver = channel.new_receiver();
+
+        // Fill the single slot with batch 0.
+        channel.broadcast(0).await.assured("consumer has room");
+
+        // Take two turns before either publication reaches the queue (as two owners confirmed
+        // before and after a relay move do).
+        let first_turn = channel.take_turn();
+        let second_turn = channel.take_turn();
+
+        // Free the slot, then poll the later turn first: it must wait for the earlier turn even
+        // though the consumer now has room.
+        assert_eq!(receiver.try_recv(), RelayTryRecv::Batch(0));
+        let third_pub = channel.broadcast(3);
+        tokio::pin!(third_pub);
+        {
+            let second_pub = channel
+                .publication()
+                .broadcast_with_turn(Some(&second_turn), || 2);
+            tokio::pin!(second_pub);
+            assert!(
+                futures_util::poll!(second_pub.as_mut()).is_pending(),
+                "a later turn must wait for an earlier turn even when the queue has room"
+            );
+
+            // An unconfirmed local broadcast racing behind both turns also waits.
+            assert!(futures_util::poll!(third_pub.as_mut()).is_pending());
+
+            // Deliver the earlier turn and release it.
+            channel
+                .publication()
+                .broadcast_with_turn(Some(&first_turn), || 1)
+                .await
+                .assured("the first turn enters the free slot");
+            drop(first_turn);
+
+            assert_eq!(receiver.try_recv(), RelayTryRecv::Batch(1));
+            second_pub
+                .await
+                .assured("the second turn enters once the first finishes and room opens");
+        }
+        drop(second_turn);
+
+        assert_eq!(receiver.try_recv(), RelayTryRecv::Batch(2));
+        third_pub
+            .await
+            .assured("the local broadcast enters after both earlier turns");
+        assert_eq!(receiver.try_recv(), RelayTryRecv::Batch(3));
+    }
+
+    #[nervix_primitives::test]
+    async fn dropping_an_earlier_turn_wakes_and_admits_the_next_turn() {
+        let channel = RelayBroadcast::with_capacity(capacity(1));
+        let mut receiver = channel.new_receiver();
+
+        let abandoned = channel.take_turn();
+        let follower = channel.take_turn();
+        {
+            let delivery = channel
+                .publication()
+                .broadcast_with_turn(Some(&follower), || 42);
+            tokio::pin!(delivery);
+            assert!(futures_util::poll!(delivery.as_mut()).is_pending());
+
+            drop(abandoned);
+            delivery
+                .await
+                .assured("dropping the earlier turn unblocks the follower");
+        }
+        drop(follower);
+        assert_eq!(receiver.try_recv(), RelayTryRecv::Batch(42));
+    }
+
+    #[nervix_primitives::test]
+    async fn audience_turns_do_not_block_unrelated_audiences_on_dedicated_consumers() {
+        let channel = RelayBroadcast::with_capacity(capacity(1));
+        let audience_a = channel.new_audience().assured("first audience");
+        let audience_b = channel.new_audience().assured("second audience");
+        let mut dedicated_a = audience_a.new_receiver();
+        let mut dedicated_b = audience_b.new_receiver();
+
+        let held_a = audience_a.take_turn();
+        let turn_b = audience_b.take_turn();
+        audience_b
+            .publication()
+            .broadcast_with_turn(Some(&turn_b), || 200)
+            .await
+            .assured("audience B is not blocked by an active turn on unrelated audience A");
+        drop(turn_b);
+        assert_eq!(dedicated_b.try_recv(), RelayTryRecv::Batch(200));
+
+        audience_a
+            .publication()
+            .broadcast_with_turn(Some(&held_a), || 100)
+            .await
+            .assured("audience A delivers when ready");
+        drop(held_a);
+        assert_eq!(dedicated_a.try_recv(), RelayTryRecv::Batch(100));
     }
 }
 

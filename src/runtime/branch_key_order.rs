@@ -24,7 +24,7 @@ use crate::runtime_schema::RuntimeValue;
 
 mod range;
 
-pub(super) use range::{AfterKey, KeyEdge, KeyRange};
+pub(in crate::runtime) use range::{AfterKey, KeyEdge, KeyRange};
 
 /// Ends a text. It sorts before every byte the text could go on with.
 const TEXT_END: [u8; 2] = [0, 1];

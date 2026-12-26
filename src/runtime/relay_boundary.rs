@@ -26,7 +26,7 @@ use nervix_primitives::{task::JoinSet, time::uuid_v7};
 use super::{
     relay_channel::{
         RelayAudience, RelayConsumerBacklog, RelayConsumerSelection, RelayPublication,
-        RelayTryBroadcast,
+        RelayTryBroadcast, RelayTurn,
     },
     relay_held_messages::{RelayHeldMessages, RelayMessageHold},
     *,
@@ -984,6 +984,20 @@ impl RelayConsumerFanout {
             return;
         }
         self.subscriptions.broadcast(batch.detached()).await;
+    }
+
+    pub(super) async fn fanout_subscriptions_with_turn(
+        &self,
+        batch: &RelayRecordBatch,
+        turn: RelayTurn<RelayRecordBatch>,
+    ) {
+        if self.subscriptions.receiver_count() == 0 {
+            drop(turn);
+            return;
+        }
+        self.subscriptions
+            .broadcast_with_turn(batch.detached(), turn)
+            .await;
     }
 }
 
@@ -2023,17 +2037,27 @@ impl RelayBoundaryServices {
         match self.unit_runtime_consumers.get(&unit) {
             Some(of_unit) => {
                 let audiences = &of_unit.audiences;
-                self.hand_to_attached(Some(of_unit), || audiences.attached.publication(), batch)
-                    .await?;
-                self.hand_to_detached(Some(of_unit), || audiences.detached.publication(), batch)
-                    .await;
+                self.hand_to_attached(
+                    Some(of_unit),
+                    || audiences.attached.publication(),
+                    batch,
+                    None,
+                )
+                .await?;
+                self.hand_to_detached(
+                    Some(of_unit),
+                    || audiences.detached.publication(),
+                    batch,
+                    None,
+                )
+                .await;
             }
             None => {
                 let consumers = self.fanout.consumers();
                 let attached = || consumers.attached_runtime_consumers.publication();
                 let detached = || consumers.detached_runtime_consumers.publication();
-                self.hand_to_attached(None, attached, batch).await?;
-                self.hand_to_detached(None, detached, batch).await;
+                self.hand_to_attached(None, attached, batch, None).await?;
+                self.hand_to_detached(None, detached, batch, None).await;
             }
         }
         Ok(())
@@ -2055,6 +2079,7 @@ impl RelayBoundaryServices {
         of_unit: Option<&UnitRuntimeConsumers>,
         publication: impl Fn() -> RelayPublication<'a, RelayRecordBatch, Selection>,
         batch: &RelayRecordBatch,
+        turn: Option<&RelayTurn<RelayRecordBatch>>,
     ) -> Result<usize, Box<RelayRejection>> {
         let counted = self.counted_runtime_consumers(AckMode::Attached, of_unit);
         // The shares reserved for the attached consumers and the deliveries to them come from the
@@ -2070,7 +2095,7 @@ impl RelayBoundaryServices {
         }
         if found > 0 {
             let shares = || batch.attached_for_receivers(found);
-            match publication.broadcast_with(shares).await {
+            match publication.broadcast_with_turn(turn, shares).await {
                 // A consumer a drop destroyed after this publication selected it leaves its share
                 // to the publisher, which releases it as done.
                 Ok(departures) => batch.release_shares_as_done(departures.released),
@@ -2100,6 +2125,7 @@ impl RelayBoundaryServices {
         of_unit: Option<&UnitRuntimeConsumers>,
         publication: impl Fn() -> RelayPublication<'a, RelayRecordBatch, Selection>,
         batch: &RelayRecordBatch,
+        turn: Option<&RelayTurn<RelayRecordBatch>>,
     ) -> usize {
         let counted = self.counted_runtime_consumers(AckMode::Detached, of_unit);
         // Observation and publication are separate reads, so a consumer joining between the count
@@ -2110,7 +2136,7 @@ impl RelayBoundaryServices {
         }
         if found > 0 {
             let copy = || batch.detached_for_consumers();
-            if let Err(error) = publication().broadcast_with(copy).await {
+            if let Err(error) = publication().broadcast_with_turn(turn, copy).await {
                 warn!(
                     error = %error,
                     "detached runtime consumer relay broadcast failed"
@@ -2375,9 +2401,11 @@ impl RelayBoundaryServices {
         batch: &'a RelayRecordBatch,
     ) -> impl std::future::Future<Output = RelayDispatchResult> + 'a {
         let received = self.begin_received_admission(unit);
+        let turns = self.begin_routed_turns(unit);
         async move {
             let _received = received;
-            self.dispatch_routed_message(unit, batch).await
+            self.dispatch_routed_message_with_turns(unit, batch, Some(turns))
+                .await
         }
     }
 
