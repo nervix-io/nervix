@@ -33,7 +33,7 @@ impl Runtime {
         &self,
         service: &ParametrizerPartitionService,
         replaced: &ParametrizerPartitionService,
-    ) {
+    ) -> bool {
         let reached = match replaced.owner.lock().await.as_ref() {
             Some(replaced) => replaced.registry.version(),
             // The change had another node decide about the partition, in a history of its own.
@@ -41,12 +41,13 @@ impl Runtime {
         };
         let mut guard = service.owner.lock().await;
         let Some(owner) = guard.as_mut() else {
-            return;
+            return false;
         };
         let latest = owner.registry.version().max(reached);
         owner.registry.set_version(latest);
         owner.renew_registry();
-        owner.has_successor = false;
+        let was_rested = std::mem::replace(&mut owner.has_successor, false);
+        owner.successor = None;
         let _backup_publication = self.backup_publication(&owner.subject.domain);
         if let Err(error) = self.persist_partition_registry(owner) {
             // The partition's maintenance stores it.
@@ -58,6 +59,7 @@ impl Runtime {
                 "failed to store a parametrizer partition's branches after a failed change"
             );
         }
+        was_rested
     }
 
     #[cfg_attr(
@@ -118,33 +120,53 @@ impl Runtime {
                 .parametrizer_partitions
                 .get(&key)
                 .map(|installed| installed.value().clone());
+            let mut unrested = false;
             if let Some(installed) = installed {
                 if Arc::ptr_eq(&installed, &service) {
                     continue;
                 }
                 self.retire_parametrizer_partition_service_handle(installed.clone(), false)
                     .await;
-                self.return_partition_registry(&service, &installed).await;
+                unrested |= self.return_partition_registry(&service, &installed).await;
             }
             let staged = (key, service.subject.epoch);
             let was_staged = self
                 .inner
                 .previous_parametrizer_partitions
                 .contains_key(&staged);
-            if !was_staged && let Some(owner) = service.owner.lock().await.as_ref() {
-                self.register_branch_lifecycle_metrics(domain, Some(&owner.subject.parametrizer));
-                for entry in owner.registry.snapshot_entries() {
-                    self.observe_owned_branch_created(
-                        domain,
-                        &owner.subject.parametrizer,
-                        &entry.key,
-                    );
+            let has_owner = {
+                let mut guard = service.owner.lock().await;
+                if let Some(owner) = guard.as_mut() {
+                    if !was_staged {
+                        self.register_branch_lifecycle_metrics(
+                            domain,
+                            Some(&owner.subject.parametrizer),
+                        );
+                        for entry in owner.registry.snapshot_entries() {
+                            self.observe_owned_branch_created(
+                                domain,
+                                &owner.subject.parametrizer,
+                                &entry.key,
+                            );
+                        }
+                    } else if owner.has_successor {
+                        owner.has_successor = false;
+                        owner.successor = None;
+                        unrested = true;
+                    }
+                    true
+                } else {
+                    false
                 }
-            }
-            let has_owner = service.owner.lock().await.is_some();
+            };
             self.install_partition_service(&service);
             if was_staged {
                 self.inner.previous_parametrizer_partitions.remove(&staged);
+            }
+            if unrested {
+                self.inner
+                    .handoff_releases
+                    .announce(nervix_interconnect::HandoffRelease::HoldEnded);
             }
             if has_owner && service.maintenance.lock().is_none() {
                 self.start_parametrizer_partition_maintenance(&service);

@@ -135,13 +135,26 @@ pub(super) struct ParametrizerPartition {
     /// What became of the last save of this owner's registry, or nothing before the first. The one
     /// a restarted owner began with was offered to no replica since.
     last_save: Option<RegistrySave>,
-    /// Whether the partition's owner in the next epoch has gone on from this one on this node. Both
-    /// count the revisions of the registry on from the same one, so only the later owner stores it
-    /// from then on. This one decides for the nodes that still run the schedule before.
-    has_successor: bool,
     /// A changed share, a restored registry or a branch that could not leave yet needs one capacity
     /// pass before its next publication.
     pub(super) limit_needs_trim: bool,
+    /// Whether this node has built a later epoch's owner for this partition. Both count the
+    /// revisions of the registry on from the same one, so once set, this former owner rests for
+    /// new placements, skips TTL expiry, branch-limit eviction, and registry persistence, and
+    /// forwards activity reports for known branches to its local `successor`.
+    pub(super) has_successor: bool,
+    /// Retained handle to the later epoch's partition service on this node while `has_successor`
+    /// is set, used to mirror activity reports from late-switching nodes into the successor before
+    /// answering. Cleared on rollback.
+    pub(super) successor: Option<Arc<ParametrizerPartitionService>>,
+    /// Whether this owner replaced an earlier epoch's owner and still waits for cluster activation
+    /// to retire the prior epoch. Branch TTL expiry waits until activation so activity waiting at
+    /// a late-switching node is not expired before it arrives.
+    pub(super) awaiting_activation: bool,
+    /// Domain time at which cluster activation retired this owner's prior epoch. No branch expires
+    /// before a full TTL has elapsed from this floor, giving activity carried across a late node's
+    /// swap a full window to refresh its branch.
+    pub(super) activation_floor: Option<Timestamp>,
     /// This owner's part in its parametrizer's partition transition, until the transition retires.
     transition: Option<OwnerTransition>,
     /// Retained memory of the partition's live branch registry and published table entries,
@@ -292,8 +305,11 @@ impl ParametrizerPartition {
             checkpoint_lineage,
             last_persisted_lsm: 0,
             last_save: None,
-            has_successor: false,
             limit_needs_trim: false,
+            has_successor: false,
+            successor: None,
+            awaiting_activation: false,
+            activation_floor: None,
             transition: None,
             held_branches: None,
         }
@@ -2245,6 +2261,34 @@ impl Runtime {
             if let Some((_, service)) = self.inner.previous_parametrizer_partitions.remove(&key) {
                 self.retire_parametrizer_partition_service_handle(service, false)
                     .await;
+            }
+        }
+        // Cluster activation ends the window during which another node could still be waiting to
+        // switch from an earlier partition epoch. Release deferred TTL expiry on every active
+        // successor and anchor one full TTL grace window from activation so activity carried
+        // across a late node's swap refreshes its branch before any expiry scan runs.
+        if domain.is_none() {
+            let active = self
+                .inner
+                .parametrizer_partitions
+                .iter()
+                .map(|service| service.value().clone())
+                .collect::<Vec<_>>();
+            for service in active {
+                nervix_primitives::task::consume_budget().await;
+                let mut guard = service.owner.lock().await;
+                if let Some(owner) = guard.as_mut()
+                    && owner.awaiting_activation
+                {
+                    owner.awaiting_activation = false;
+                    owner.activation_floor = match self.bind_domain_clock(&owner.subject.domain) {
+                        Ok(clock) => match clock.snapshot() {
+                            Ok(snapshot) => Some(snapshot.now()),
+                            Err(_) => None,
+                        },
+                        Err(_) => None,
+                    };
+                }
             }
         }
     }

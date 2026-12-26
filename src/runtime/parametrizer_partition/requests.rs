@@ -217,8 +217,22 @@ impl Runtime {
             .ok()
             .flatten()
             .ok_or_else(|| RemoteOperationFailure::rejected(subject_failure(&subject)))?;
-        let mut owner = self.partition_owner_for_request(&service).await?;
-        let owner = &mut *owner;
+        let mut installed = self
+            .installed_partition_owner(&service)
+            .await
+            .ok_or_else(|| RemoteOperationFailure::rejected(subject_failure(&subject)))?;
+        if service.freeze.is_copied() {
+            return Err(service.resting_refusal());
+        }
+        let successor = if installed.has_successor {
+            let Some(successor) = installed.successor.clone() else {
+                return Err(service.resting_refusal());
+            };
+            Some(successor)
+        } else {
+            None
+        };
+        let owner = &mut *installed;
         let _backup_publication = self.backup_publication(&subject.domain);
         if source != BranchActivitySource::GeneratorOutput {
             let (reported, publication) = owner.report(&key, incarnation, accepted_at);
@@ -235,6 +249,13 @@ impl Runtime {
                 )
                 .await?;
             }
+        }
+        drop(installed);
+        if let Some(successor) = successor
+            && source != BranchActivitySource::GeneratorOutput
+            && let Some(mut next_owner) = self.installed_partition_owner(&successor).await
+        {
+            let _ = next_owner.report(&key, incarnation, accepted_at);
         }
         Ok(BranchOwnershipAnswer::Reported)
     }

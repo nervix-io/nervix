@@ -182,12 +182,14 @@ impl Runtime {
     /// An owner that rests for a move evicts nothing, also when it was built again meanwhile: the
     /// partition's next owner starts from a copy that names every branch here. If the move is given
     /// up, the next maintenance pass trims to the new share.
-    fn enforce_installed_partition_limit(
+    pub(super) fn enforce_installed_partition_limit(
         &self,
         owner: &mut ParametrizerPartition,
         service: Option<&Arc<ParametrizerPartitionService>>,
     ) -> error_stack::Result<(), BranchOwnershipError> {
-        if OwnershipHandoffFreezeState::of_unit(self, partition_key(&owner.subject)).is_copied() {
+        if owner.has_successor
+            || OwnershipHandoffFreezeState::of_unit(self, partition_key(&owner.subject)).is_copied()
+        {
             return Ok(());
         }
         let Some(publication) = owner.trim_to_limit(None) else {
@@ -435,10 +437,14 @@ impl Runtime {
             .parametrizer_partitions
             .get(&service_key)
             .map(|service| service.value().clone());
-        // A new epoch can be prepared before the old owner's next checkpoint. So the new owner on
-        // this node goes on from the old one, with its current lifetime and origin metadata, the
-        // LRU order and what it has under way with other partitions.
+        // A new epoch can be prepared before the old owner's next checkpoint. Hold the old owner's
+        // lock across building the successor so no late-switching node can place a new branch or
+        // trigger eviction after the successor carries over its current lifetime/origin metadata,
+        // LRU order, and owed forgets.
         let mut former = None;
+        let replaces_epoch = existing
+            .as_ref()
+            .is_some_and(|existing| existing.subject != partition.subject);
         // Held until the next service is installed, so that no claim ends in an owner that no
         // longer decides.
         let mut _claiming = None;
@@ -465,7 +471,7 @@ impl Runtime {
             }
             _claiming = Some(existing.claims.lock().await);
             let current = existing.owner.lock().await;
-            if existing.subject != partition.subject {
+            if replaces_epoch {
                 if existing.scheduled_owner == partition.owner {
                     former = Some(current);
                 }
@@ -491,22 +497,20 @@ impl Runtime {
             }
         }
         let owner = if runs_here {
-            Some(self.build_partition_owner(
+            let mut owner = self.build_partition_owner(
                 partition,
                 peers,
                 former.as_deref().and_then(Option::as_ref),
-            )?)
+            )?;
+            if replaces_epoch {
+                owner.awaiting_activation = true;
+            }
+            Some(owner)
         } else {
             None
         };
-        if let Some(mut former) = former
-            && let Some(former) = former.as_mut()
-        {
-            // The next owner is sure to take its place by now, and stores the registry from here on.
-            former.has_successor = true;
-        }
         if let Some(existing) = &existing
-            && existing.subject != partition.subject
+            && replaces_epoch
         {
             // Another node may still run the previous schedule while this one prepares the next. Its
             // old entry points need this exact epoch's owner and table until cluster activation,
@@ -531,6 +535,14 @@ impl Runtime {
             OwnershipHandoffFreezeState::of_unit(self, service_key),
             changes,
         );
+        if let Some(mut former) = former
+            && let Some(former) = former.as_mut()
+        {
+            // The next owner is sure to take its place by now: rest the former owner, mirror
+            // activity reports to the successor, and let only the successor persist the registry.
+            former.has_successor = true;
+            former.successor = Some(service.clone());
+        }
         self.install_partition_service(&service);
         if runs_here {
             self.start_parametrizer_partition_maintenance(&service);
