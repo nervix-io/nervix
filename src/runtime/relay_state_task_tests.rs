@@ -458,6 +458,7 @@ impl ClaimantFixture {
             holder: Unit::partition(1),
             start: holder_start(1),
             keys: vec![VisitedKey {
+                position: nervix_models::BranchKeyPosition::new(Vec::new()),
                 fingerprint: key.fingerprint(),
                 visit: KeyVisit::Left,
             }],

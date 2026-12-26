@@ -31,14 +31,14 @@ use crate::runtime_schema::RuntimeValue;
 /// The condition is still evaluated for every row of these branches. A conjunct that says nothing
 /// here therefore makes a read longer, and never adds or leaves out a row.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct BranchSeek {
+pub(in crate::application) struct BranchSeek {
     /// The values the condition fixes for the key's first fields, in the order its schema declares
     /// them.
-    pub(super) fixed: Vec<RuntimeValue>,
+    pub(in crate::application) fixed: Vec<RuntimeValue>,
     /// The least value the field after them may hold.
-    pub(super) lower: Bound<RuntimeValue>,
+    pub(in crate::application) lower: Bound<RuntimeValue>,
     /// The greatest value that field may hold.
-    pub(super) upper: Bound<RuntimeValue>,
+    pub(in crate::application) upper: Bound<RuntimeValue>,
 }
 
 impl BranchSeek {
@@ -46,7 +46,10 @@ impl BranchSeek {
     ///
     /// It goes into the key for as long as the condition fixes one field after another, and ends
     /// with what the condition asks of the first field it leaves open.
-    pub(super) fn of(condition: Option<&Expression>, fields: &[SchemaField]) -> Self {
+    pub(in crate::application) fn of(
+        condition: Option<&Expression>,
+        fields: &[SchemaField],
+    ) -> Self {
         let mut conjuncts = Vec::new();
         if let Some(condition) = condition {
             collect_conjuncts(condition, &mut conjuncts);
