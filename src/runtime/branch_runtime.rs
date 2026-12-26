@@ -98,64 +98,6 @@ pub(super) const ENFORCED_ROUTE_STOP: &str =
 pub(super) const UNNAMED_BRANCH_AT_ROUTE_STOP: &str =
     "the parametrized route stopped before it knew the branch of this batch";
 
-/// Keeps the `nervix_entrypoint_branches` gauge and `DESCRIBE` entry-point branch count in sync
-/// with a parametrized route's retained branches and withdraws the series when the route ends.
-struct EntrypointBranchMetricGuard {
-    handle: Option<crate::metrics::EntrypointBranchMetricHandle>,
-    last_reported: Option<usize>,
-}
-
-impl EntrypointBranchMetricGuard {
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "installs one retained entry-point branch gauge handle at route startup"
-        )
-    )]
-    fn new(runtime: &Runtime, domain: &DomainName, template: &BranchTemplate) -> Self {
-        let handle = if template.parametrizer.is_some() {
-            let physical_node_id = runtime.local_physical_node_id();
-            Some(runtime.install_entrypoint_branches(
-                crate::metrics::EntrypointBranchMetricKey {
-                    domain: domain.clone(),
-                    target_kind: template.owner.node.kind,
-                    target: ModelName::from(&template.owner.node.identifier),
-                    unit: template.owner.unit,
-                    relay: template.root_relay.clone(),
-                },
-                physical_node_id,
-            ))
-        } else {
-            None
-        };
-        Self {
-            handle,
-            last_reported: Some(0),
-        }
-    }
-
-    fn record(&mut self, count: usize) {
-        let Some(handle) = &self.handle else {
-            return;
-        };
-        if self.last_reported == Some(count) {
-            return;
-        }
-        handle.set(count);
-        self.last_reported = Some(count);
-    }
-}
-
-async fn wait_for_entrypoint_branch_table_change(
-    receiver: &mut Option<super::parametrizer_partition::ParametrizerBranchChangesReceiver>,
-) -> super::parametrizer_partition::ParametrizerBranchChange {
-    match receiver {
-        Some(receiver) => receiver.next_change().await,
-        None => std::future::pending().await,
-    }
-}
-
 /// Every way a parametrized entrypoint fails to take one input into the branch it belongs to,
 /// before the input's routes buffer it. The ingestor or reingestor names itself when it reports
 /// the failure, and the acknowledgements of the input fail with it.
@@ -1449,119 +1391,12 @@ impl BranchRuntime {
 
 mod entrypoint;
 mod owner_question;
+mod table_following;
 use entrypoint::{refuse_batch_for_stop, refuse_unnamed_batch};
 use owner_question::{OwnerQuestion, ReportedActivity, RouteBranch};
+use table_following::{EntrypointBranchMetricGuard, wait_for_entrypoint_branch_table_change};
 
 impl BranchExecutionRuntime {
-    /// Applies one parametrizer-wide branch-table change to the route's retained branches: an
-    /// individual removal inspects only that key in O(1), while a rescan (after a partition
-    /// replacement, whole-table install, or ring wrap) reconciles all retained branches in one
-    /// linear pass.
-    async fn handle_entrypoint_branch_table_change(
-        runtime: &Runtime,
-        domain: &DomainName,
-        template: &BranchTemplate,
-        instances: &mut EntrypointBranches,
-        change: super::parametrizer_partition::ParametrizerBranchChange,
-    ) {
-        match change {
-            super::parametrizer_partition::ParametrizerBranchChange::Removed(branch_key) => {
-                Self::remove_branch_if_absent_from_owner(
-                    runtime,
-                    domain,
-                    template,
-                    instances,
-                    &branch_key,
-                )
-                .await;
-            }
-            super::parametrizer_partition::ParametrizerBranchChange::Rescan => {
-                Self::remove_branches_absent_from_owner(runtime, domain, template, instances).await;
-            }
-        }
-    }
-
-    /// Ends one branch when its partition's owner no longer holds it in the lifetime this entry
-    /// point runs, unless a dispatch still delivers it.
-    async fn remove_branch_if_absent_from_owner(
-        runtime: &Runtime,
-        domain: &DomainName,
-        template: &BranchTemplate,
-        instances: &mut EntrypointBranches,
-        branch_key: &BranchKey,
-    ) {
-        let Some(parametrizer) = template.parametrizer.as_ref() else {
-            return;
-        };
-        let key = Some(branch_key.clone());
-        if instances.get(&key).is_some_and(|state| !state.delivers())
-            && Self::absent_from_owner(runtime, domain, parametrizer, instances, &key)
-        {
-            Self::end_branch(instances, &key).await;
-        }
-    }
-
-    /// Ends every branch whose partition's owner no longer holds it in the lifetime this entry
-    /// point runs, as the parametrizer's limit, its TTL or a claim retires it, unless a dispatch
-    /// still delivers it. Ending a branch whose delivery is in hand would refuse that batch and
-    /// the batches queued behind it, and an acknowledging source would send them all again. Such a
-    /// branch ends when its last dispatch completes (`finish_dispatch`), or a batch for its key
-    /// replaces it then.
-    async fn remove_branches_absent_from_owner(
-        runtime: &Runtime,
-        domain: &DomainName,
-        template: &BranchTemplate,
-        instances: &mut EntrypointBranches,
-    ) {
-        let Some(parametrizer) = template.parametrizer.as_ref() else {
-            return;
-        };
-        let removed = instances.remove_matching_states(|key, incarnation, state| {
-            let Some(branch_key) = key.as_ref() else {
-                return false;
-            };
-            !state.delivers()
-                && runtime
-                    .entrypoint_branch_incarnation(domain, parametrizer, branch_key)
-                    .is_ok_and(|owner| owner != Some(incarnation))
-        });
-        for state in removed {
-            Self::evict_branch_state(state).await;
-        }
-    }
-
-    /// Whether the partition's owner holds `key`'s branch in another lifetime than the one this
-    /// entry point runs, or in none. A view this node cannot read decides nothing.
-    fn absent_from_owner(
-        runtime: &Runtime,
-        domain: &DomainName,
-        parametrizer: &ParametrizerName,
-        instances: &EntrypointBranches,
-        key: &Option<BranchKey>,
-    ) -> bool {
-        let Some(branch_key) = key.as_ref() else {
-            return false;
-        };
-        runtime
-            .entrypoint_branch_incarnation(domain, parametrizer, branch_key)
-            .is_ok_and(|owner| owner != instances.incarnation_of(key))
-    }
-
-    /// Removes `key`'s branch from the route and ends it: its delivery lifetime, then its state.
-    /// No dispatch holds it, so nothing it took is refused.
-    async fn end_branch(instances: &mut EntrypointBranches, key: &Option<BranchKey>) {
-        let Some(state) = instances.remove(key) else {
-            return;
-        };
-        Self::evict_branch_state(state).await;
-    }
-
-    async fn evict_branch_state(state: Arc<BranchLaneRuntime>) {
-        state.delivery_lifetime.cancel();
-        let mut branch = state.lock().await;
-        branch.evict().await;
-    }
-
     #[cfg_attr(
         nervix_lint,
         nervix::context(
