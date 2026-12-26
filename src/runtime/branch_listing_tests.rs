@@ -104,6 +104,7 @@ impl Node {
             epoch: epoch.number,
             current: RelayPartitioning::of_partitions(epoch.partitions),
             previous: RelayPartitioning::of_partitions(direct(previous)),
+            holding: Default::default(),
             unit,
         };
         ChangingNode {

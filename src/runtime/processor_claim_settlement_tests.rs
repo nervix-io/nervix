@@ -226,6 +226,7 @@ impl RepartitionedUnit {
             previous: RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Direct(
                 FORMER_PARTITIONS,
             )),
+            holding: Default::default(),
             unit,
         };
         fixture.enter(&transition);

@@ -574,9 +574,10 @@ domain the epoch begins at the commit, and the next `START` builds the new parti
 
 Keys then move one at a time, when they are needed:
 
-- While keys placed under the previous count may still lie outside their partition, the epoch keeps
-  a **transition**. A unit the previous count scheduled and the new one does not stays scheduled as
-  a **holding unit**, which takes no input.
+- While keys placed under the previous count or an earlier retained layout may still lie outside
+  their partition, the epoch keeps a **transition**. A unit an earlier count scheduled and the new
+  one does not stays scheduled as a **holding unit**, which takes no input and needs no share of
+  `MAX BRANCHES` once neither the current nor the previous count schedules it.
 - Every unit that keeps state per key publishes its **key catalog**: the keys it holds that the
   current count places in another unit, a key it gave away included until it has saved that, the
   keys it claimed in the epoch, the claims it has in flight and the keys whose input waits in it.
@@ -621,8 +622,11 @@ Keys then move one at a time, when they are needed:
   the change reached its partition or that partition last started again, and not while other keys are
   still being claimed from there, since a record of it may be on its way to its new partition.
 - An inherited key is found by its origin and epoch. Holding units stay scheduled across later
-  topology changes, and a claim takes the newest copy of the key. The outdated copies in other
-  units are forgotten with it, the oldest first.
+  topology changes (including a lingering unit such as the original single partition after a topic
+  grows from 1 to 4 to 8 partitions), keep their existing keys without accepting new placements or
+  requiring a branch-limit share, remain included in key lookup, branch-listing checks, state
+  table reads and transition retirement, and a claim takes the newest copy of the key. The outdated
+  copies in other units are forgotten with it, the oldest first.
 - When a topic grew, the external partition that a key has left can still hold older records of it.
   Such a record waits until the key's new partition has the branch. Then it begins a branch of its
   own in the former partition. See [Older Records Of A Moved

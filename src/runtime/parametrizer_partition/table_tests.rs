@@ -238,7 +238,7 @@ impl Partition {
         };
         let owner = ParametrizerPartition::new(
             subject,
-            LIMIT,
+            Some(LIMIT),
             std::time::Duration::from_millis(TTL.into()),
             Vec::new(),
             order(),
@@ -452,7 +452,7 @@ fn a_table_of_many_branches_keeps_their_order_while_most_of_them_go() {
     const BRANCHES: usize = 700;
     let mut owner = ParametrizerPartition::new(
         subject(),
-        nonzero!(BRANCHES),
+        Some(nonzero!(BRANCHES)),
         std::time::Duration::from_millis(500),
         Vec::new(),
         tenant_order(),

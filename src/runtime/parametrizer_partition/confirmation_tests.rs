@@ -437,6 +437,7 @@ fn transition(
         epoch: epoch.number,
         current: RelayPartitioning::of_partitions(epoch.partitions),
         previous: RelayPartitioning::of_partitions(from),
+        holding: Default::default(),
         unit,
     }
 }

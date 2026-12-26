@@ -1386,3 +1386,125 @@ Feature: Parametrizers inherit their external producers' partitions
       | cluster_size |
       | 1            |
       | 3            |
+
+  # A Kafka topic that starts with 1 partition and grows twice (1 -> 4 -> 8) while keys from the
+  # original single partition are still idle keeps Unit::SINGLE scheduled as a lingering holding
+  # unit that belongs to neither the current count (8) nor the previous count (4). Every node must
+  # install the second growth, read all partitions, keep an idle key's state when it returns, and
+  # retire the transition once remaining idle keys expire.
+  Scenario Outline: A Kafka topic that began with one partition grows twice while a key stays idle on <cluster_size> nodes
+    Given Kafka is running
+    And branch expiration scan interval is configured as "100ms"
+    And runtime replication is configured with replica count <replicas> and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "twice_input_{{test_id}}" exists with 1 partitions
+    And Kafka topic "twice_output_{{test_id}}" exists with 8 partitions
+    And Kafka topic "twice_output_{{test_id}}" is observed
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30s PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR inherited_reader
+        FROM broker TOPIC 'twice_input_{{test_id}}'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE SCHEMA distinct_events_key (seq I64);
+      CREATE DEDUPLICATOR distinct_events FROM events
+        DEDUPLICATE ON SCHEMA distinct_events_key INHERIT seq MAX TIME 10m PARAMETRIZED BY by_tenant
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC EMITTER inherited_writer FROM unique_events INSTANCES PER PARTITION
+        TO broker TOPIC 'twice_output_{{test_id}}'
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ENCODE USING event_codec PARTITION FROM BRANCH INHERIT ALL
+        FLUSH IMMEDIATE;
+      START;
+      """
+    Then within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
+    And the current leader node is saved as placeholder "topology_reader"
+    When Kafka message is published to topic "twice_input_{{test_id}}" partition 0
+      """
+      {"tenant":"quiet","seq":1}
+      """
+    And Kafka message is published to topic "twice_input_{{test_id}}" partition 0
+      """
+      {"tenant":"dormant","seq":1}
+      """
+    Then within "30s" the observed broker receives payloads keeping the order of each key
+      """
+      "tenant":"quiet" | "seq":1
+      "tenant":"dormant" | "seq":1
+      """
+    When Kafka topic "twice_input_{{test_id}}" partition count is changed to 4
+    Then within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{topology_reader}}" contains
+      """
+      partitions: 4
+      external partitions: 4
+      partition epoch: 2
+      previous partitions: 1
+      """
+    And within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
+    When Kafka message is published to topic "twice_input_{{test_id}}" partition 3
+      """
+      {"tenant":"alpha","seq":1}
+      """
+    Then within "30s" the observed broker receives payloads keeping the order of each key
+      """
+      "tenant":"alpha" | "seq":1
+      """
+    When Kafka topic "twice_input_{{test_id}}" partition count is changed to 8
+    Then within "90s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{topology_reader}}" contains
+      """
+      partitions: 8
+      external partitions: 8
+      partition epoch: 3
+      previous partitions: 4
+      """
+    And within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
+    When Kafka message is published to topic "twice_input_{{test_id}}" partition 6
+      """
+      {"tenant":"gamma","seq":1}
+      """
+    And Kafka message is published to topic "twice_input_{{test_id}}" partition 3
+      """
+      {"tenant":"alpha","seq":2}
+      """
+    Then within "30s" the observed broker receives payloads keeping the order of each key
+      """
+      "tenant":"gamma" | "seq":1
+      "tenant":"alpha" | "seq":2
+      """
+    # quiet stayed idle in Unit::SINGLE across both growths; returning to partition 6 must carry its
+    # deduplicator state so seq 1 is dropped and seq 2 arrives.
+    When Kafka message is published to topic "twice_input_{{test_id}}" partition 6
+      """
+      {"tenant":"quiet","seq":1}
+      """
+    And Kafka message is published to topic "twice_input_{{test_id}}" partition 6
+      """
+      {"tenant":"quiet","seq":2}
+      """
+    Then within "30s" the observed broker receives exactly these partitioned messages
+      | payload                    | key base64 | partition |
+      | {"tenant":"quiet","seq":2} | none       | 6         |
+    And the observed broker does not receive a payload within "500ms"
+    # dormant stays idle in Unit::SINGLE until its TTL passes and lets the transition retire.
+    And within "120s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{topology_reader}}" reports no partition transition
+
+    Examples:
+      | cluster_size | replicas |
+      | 1            | 0        |
+      | 3            | 1        |

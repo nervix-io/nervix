@@ -164,6 +164,7 @@ impl ChangingRelay {
             epoch: self.epoch.number,
             current: RelayPartitioning::of_partitions(self.epoch.partitions),
             previous: RelayPartitioning::of_partitions(change.previous),
+            holding: Default::default(),
             unit,
         }
     }

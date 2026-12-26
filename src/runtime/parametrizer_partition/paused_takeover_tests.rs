@@ -544,7 +544,7 @@ async fn a_partition_removes_no_branch_while_the_units_of_its_domain_rest() {
             node.begin_branch(Unit::SINGLE, key, accepted_at).await;
         }
         node.owner(Unit::SINGLE, |owner| {
-            owner.limit = nonzero!(1usize);
+            owner.limit = Some(nonzero!(1usize));
             owner.limit_needs_trim = true;
         })
         .await;

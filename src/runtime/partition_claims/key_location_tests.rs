@@ -105,6 +105,7 @@ impl GrownTopic {
             epoch: epoch.number,
             current: RelayPartitioning::of_partitions(fourth),
             previous: RelayPartitioning::of_partitions(third),
+            holding: Default::default(),
             unit,
         };
         let mut holdings = Vec::new();

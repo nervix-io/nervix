@@ -26,10 +26,11 @@ impl ParametrizerPartitionService {
         // This node may have prepared a newer epoch than the source still runs.
         // Validate against the requested service's layout, not the node's newest
         // execution, while the old service remains available.
-        let belongs = self
-            .partitioning
-            .unit_of(&Some(key.clone()))
-            .is_ok_and(|unit| unit == subject.unit);
+        let belongs = owner.limit.is_some()
+            && self
+                .partitioning
+                .unit_of(&Some(key.clone()))
+                .is_ok_and(|unit| unit == subject.unit);
         if !belongs {
             return Err(RemoteOperationFailure::rejected(subject_failure(subject)));
         }

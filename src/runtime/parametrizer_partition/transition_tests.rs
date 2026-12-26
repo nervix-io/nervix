@@ -141,6 +141,7 @@ pub(super) fn begin_transition(
             epoch: subject.epoch,
             current: RelayPartitioning::of_partitions(to),
             previous: RelayPartitioning::of_partitions(from),
+            holding: Default::default(),
             unit: subject.unit,
         },
         &owner.registry,
@@ -319,7 +320,7 @@ impl Runtime {
         };
         let registry = ParametrizerPartition::new(
             subject.clone(),
-            nonzero!(64usize),
+            Some(nonzero!(64usize)),
             Duration::from_secs(3600),
             Vec::new(),
             tenant_order(),
@@ -1558,7 +1559,7 @@ async fn a_full_partition_keeps_a_branch_until_its_former_partition_forgot_it() 
         }
         node.apply(&scheduled(&epoch)).await;
         let follower = node.follow_silently(claimant).await;
-        node.owner(claimant, |owner| owner.limit = NonZeroUsize::MIN)
+        node.owner(claimant, |owner| owner.limit = Some(NonZeroUsize::MIN))
             .await;
         let placed = follower.cut_short(node.place(&taken_over, at(2))).await;
         assert!(
@@ -1610,7 +1611,7 @@ async fn a_record_that_asks_again_finds_the_branch_it_had_taken_over() {
         .assured("the partition places a key of its own");
     node.apply(&scheduled(&changed_epoch(from, to))).await;
     let follower = node.follow_silently(claimant).await;
-    node.owner(claimant, |owner| owner.limit = NonZeroUsize::MIN)
+    node.owner(claimant, |owner| owner.limit = Some(NonZeroUsize::MIN))
         .await;
     let placed = follower.cut_short(node.place(&moving, at(2))).await;
     assert!(
@@ -1691,7 +1692,7 @@ async fn a_smaller_share_removes_a_branch_once_its_former_partition_forgot_it() 
     node.owner(moving.claimant, |owner| {
         owner.place(ordered(&settled), at(3));
         owner.place(ordered(&recent), at(4));
-        owner.limit = NonZeroUsize::MIN;
+        owner.limit = Some(NonZeroUsize::MIN);
         let removal = owner
             .trim_to_limit(None)
             .expect("a smaller share removes a branch");
@@ -1739,7 +1740,7 @@ async fn a_new_key_evicts_no_branch_that_an_earlier_request_waits_for() {
         .await
         .assured("the partition places a key of its own");
     node.apply(&scheduled(&epoch)).await;
-    node.owner(claimant, |owner| owner.limit = NonZeroUsize::MIN)
+    node.owner(claimant, |owner| owner.limit = Some(NonZeroUsize::MIN))
         .await;
 
     let (asking, asked) = (node.service(claimant), node.service(holder));
@@ -1944,7 +1945,7 @@ async fn a_claim_that_evicts_a_branch_held_for_another_partition_withdraws_it() 
     }
     node.apply(&scheduled(&epoch)).await;
     assert_eq!(node.pending(&epoch), 2, "the change moves both keys");
-    node.owner(first, |owner| owner.limit = NonZeroUsize::MIN)
+    node.owner(first, |owner| owner.limit = Some(NonZeroUsize::MIN))
         .await;
 
     node.place(&into_first, at(2))
@@ -2020,4 +2021,253 @@ async fn a_retired_shrink_sets_its_dropped_partitions_aside_until_activation() {
         assert_eq!(node.partitions_set_aside(), BTreeSet::new());
         assert_eq!(node.installed_partitions(), kept);
     }
+}
+
+/// [`scheduled`], where the parametrizer also keeps the units `kept`.
+fn scheduled_with_kept(epoch: &ParametrizerPartitionEpoch, kept: &[Unit]) -> ScheduledDomain {
+    let key = CreateSchema {
+        labels: Default::default(),
+        name: named("tenant_key"),
+        fields: vec![SchemaField {
+            name: named("tenant"),
+            ty: ParseAsType::String,
+            optional: false,
+            sensitive: false,
+        }],
+    };
+    let fingerprint = SchemaFingerprint::from_digest([1; 32]);
+    let parametrization = || {
+        Some(ResolvedParametrization::parametrized(
+            by_tenant(),
+            key.clone(),
+            epoch.partitions,
+        ))
+    };
+    let declared = match epoch.partitions {
+        ResolvedParametrizerPartitions::Direct(count) => ParametrizerPartitions::Direct(count),
+        ResolvedParametrizerPartitions::Inherited(_) => ParametrizerPartitions::Inherited,
+    };
+    let mut units = epoch.partitions.units();
+    units.extend(epoch.holding_units());
+    units.extend(kept.iter().copied());
+    let parametrizer = NodeSchedule::new(
+        Model::Parametrizer(CreateParametrizer {
+            labels: Default::default(),
+            name: by_tenant(),
+            schema: key.name.clone(),
+            ttl: format!("{}s", TTL.as_secs()),
+            partitions: declared,
+            max_branches: nonzero!(1024u64),
+        }),
+        fingerprint,
+    )
+    .with_resolved_parametrization(parametrization())
+    .with_units(&units)
+    .placed_on(Some(local()), vec![local()]);
+    let events = NodeSchedule::new(
+        Model::Relay(CreateRelay {
+            labels: Default::default(),
+            name: named("tenant_events"),
+            schema: named("event"),
+            buffer: nonzero!(2usize),
+            parametrization: RelayParametrization::parametrized_by(by_tenant()),
+            materialized_state: None,
+        }),
+        fingerprint,
+    )
+    .with_resolved_parametrization(parametrization())
+    .placed_on(Some(local()), vec![local()]);
+    let mut nodes = test_event_relays(&["orders", "copies"]);
+    nodes.push(NodeSchedule::new(Model::Schema(key.clone()), fingerprint));
+    nodes.push(parametrizer);
+    nodes.push(events);
+    nodes.push(test_junction("copy_orders", "orders", "copies"));
+    ScheduledDomain::new(domain("default"), nodes, Vec::new())
+        .with_partition_epochs(BTreeMap::from([(by_tenant(), epoch.clone())]))
+}
+
+/// A topic that began with `counts[0]` partitions grows twice before the keys of the first change
+/// have all moved. The scheduler decides which units the plan of the second growth keeps, and this
+/// node installs that plan and goes on with keys from the original and new partitions.
+async fn assert_node_installs_second_growth(
+    counts: [u16; 3],
+) -> (TestNode, ParametrizerPartitionEpoch, Vec<Unit>) {
+    let [first, second, third] = counts.map(inherited);
+    let initial = first_epoch(first);
+    let grown = changed_epoch(first, second);
+    let node = TestNode::start().await;
+    node.apply(&scheduled(&initial)).await;
+
+    let quiet = inherited_tenant("quiet", 0, &initial);
+    let quiet_incarnation = node
+        .place(&quiet, at(1))
+        .await
+        .assured("the initial partition places a quiet branch");
+
+    let in_force = scheduled(&grown);
+    node.apply(&in_force).await;
+    node.activate().await;
+
+    let decided = crate::registry::partition_epochs::PartitionEpochs::decide(
+        Some(&in_force),
+        &BTreeMap::from([(by_tenant(), third)]),
+        &nervix_models::PartitionTopology::default(),
+        &BTreeSet::new(),
+        &BTreeSet::from([by_tenant()]),
+    );
+    let kept = decided.holding_units(&by_tenant());
+    let grown_again = ParametrizerPartitionEpoch::changed(Some(&grown), second, third);
+    let plan = scheduled_with_kept(&grown_again, &kept);
+    node.runtime
+        .apply_cluster_schedule(&local(), &ClusterSchedule::from_iter([plan.clone()]))
+        .await
+        .assured("the node installs the plan of the second growth");
+    node.activate().await;
+
+    // A new branch lands on the newly added partition right after the second growth.
+    let gamma = inherited_tenant("gamma", 6, &grown_again);
+    node.place(&gamma, at(2))
+        .await
+        .assured("a new partition places branches immediately after the second growth");
+
+    // The idle key from the initial layout is still listed across the transition's units and keeps
+    // its original lifetime when claimed into a partition of the third layout.
+    let unit_transition = node
+        .owner(Unit::partition(6), |owner| {
+            owner
+                .transition
+                .as_ref()
+                .assured("the new partition is in the second growth's transition")
+                .unit
+                .clone()
+        })
+        .await;
+    for unit in &kept {
+        assert!(
+            unit_transition.units().contains(unit),
+            "every lingering holding unit belongs to transition.units()"
+        );
+        assert!(
+            unit_transition.catalog_peers().contains(unit),
+            "every lingering holding unit belongs to transition.catalog_peers()"
+        );
+    }
+    assert_eq!(
+        node.runtime.branch_partition_views_hold_key(
+            &domain("default"),
+            &by_tenant(),
+            &unit_transition,
+            &quiet,
+        ),
+        Some(true),
+        "branch listing sees the quiet key kept in its original partition"
+    );
+
+    let quiet_moved = inherited_tenant("quiet", 6, &grown_again);
+    let moved_incarnation = node
+        .place(&quiet_moved, at(3))
+        .await
+        .assured("a new partition claims the quiet key from its lingering holding unit");
+    assert_eq!(
+        moved_incarnation, quiet_incarnation,
+        "claiming the quiet key preserves its branch lifetime"
+    );
+    assert_eq!(
+        node.pending(&grown_again),
+        0,
+        "no unit still holds a pending key once quiet has moved"
+    );
+
+    // Retiring the transition drops every lingering holding unit.
+    node.apply(&plan.with_partition_transition_retired(&by_tenant()))
+        .await;
+    node.activate().await;
+    let current_units = third.units().into_iter().collect::<BTreeSet<_>>();
+    assert_eq!(node.installed_partitions(), current_units);
+    (node, grown_again, kept)
+}
+
+#[nervix_primitives::test]
+async fn a_node_installs_the_second_growth_of_a_topic_that_began_with_one_partition() {
+    let [first, second, third] = [1u16, 4, 8].map(inherited);
+    let initial = first_epoch(first);
+    let grown = changed_epoch(first, second);
+    let node = TestNode::start().await;
+    node.apply(&scheduled(&initial)).await;
+
+    let dormant = inherited_tenant("dormant", 0, &initial);
+    node.place(&dormant, at(1))
+        .await
+        .assured("the single partition places a dormant key");
+
+    let in_force = scheduled(&grown);
+    node.apply(&in_force).await;
+    node.activate().await;
+
+    let decided = crate::registry::partition_epochs::PartitionEpochs::decide(
+        Some(&in_force),
+        &BTreeMap::from([(by_tenant(), third)]),
+        &nervix_models::PartitionTopology::default(),
+        &BTreeSet::new(),
+        &BTreeSet::from([by_tenant()]),
+    );
+    let kept = decided.holding_units(&by_tenant());
+    assert_eq!(kept, vec![Unit::SINGLE]);
+
+    let grown_again = ParametrizerPartitionEpoch::changed(Some(&grown), second, third);
+    let plan = scheduled_with_kept(&grown_again, &kept);
+    node.runtime
+        .apply_cluster_schedule(&local(), &ClusterSchedule::from_iter([plan]))
+        .await
+        .assured("the node installs the second growth from one partition");
+    node.activate().await;
+
+    // Unit::SINGLE has no share of MAX BRANCHES, keeps its existing key, and rejects new placements.
+    node.owner(Unit::SINGLE, |owner| {
+        assert_eq!(owner.limit, None);
+        assert!(owner.registry.contains_key(&dormant));
+        assert!(owner.trim_to_limit(None).is_none());
+        let transition = &owner
+            .transition
+            .as_ref()
+            .assured("the lingering single unit stays in the transition")
+            .unit;
+        assert!(!transition.is_current_unit());
+        assert!(transition.is_previous_unit());
+    })
+    .await;
+
+    let rejected = node
+        .runtime
+        .answer_branch_ownership(
+            &local(),
+            BranchOwnershipRequest::Place {
+                subject: BranchPartitionSubject {
+                    domain: domain("default"),
+                    parametrizer: by_tenant(),
+                    unit: Unit::SINGLE,
+                    epoch: grown_again.number,
+                },
+                key: BranchKey::to_remote_key(&Some(inherited_tenant("newcomer", 0, &grown_again))),
+                source: local(),
+                request: 1,
+                mode: BranchPlaceMode::EvictBusy,
+                accepted_at: at(2),
+            },
+        )
+        .await;
+    assert!(
+        matches!(rejected, Err(RemoteOperationFailure::Rejected { .. })),
+        "a lingering holding unit accepts no new placements: {rejected:?}"
+    );
+
+    // Run the full install + claim + retirement flow for 1 -> 4 -> 8.
+    let (_node, _epoch, kept) = assert_node_installs_second_growth([1, 4, 8]).await;
+    assert_eq!(kept, vec![Unit::SINGLE]);
+}
+
+#[nervix_primitives::test]
+async fn a_node_installs_the_second_growth_of_a_topic_that_began_with_two_partitions() {
+    let (_node, _epoch, kept) = assert_node_installs_second_growth([2, 4, 8]).await;
+    assert!(kept.is_empty());
 }
