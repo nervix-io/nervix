@@ -807,6 +807,13 @@
           "run": ["repartition", "--partitioning", "inherited-group", "--fault", "claimant-crash"]
         },
         {
+          "id": "stale-claim",
+          "shard": 7,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of a stale partition claim overwriting a newer replica copy after forced takeover; budget estimated before the first CI measurement",
+          "run": ["stale-claim"]
+        },
+        {
           "id": "lifetimes-1",
           "shard": 13,
           "budget_minutes": 20,

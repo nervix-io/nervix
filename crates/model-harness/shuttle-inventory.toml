@@ -566,6 +566,7 @@ checks = [
   "runtime::processor_partition_moves::shuttle_tests::shuttle_a_claimed_keys_input_and_forget_follow_a_stored_lifecycle_that_names_it",
   "runtime::processor_partition_moves::shuttle_tests::shuttle_an_offered_keys_holder_forgets_it_only_after_a_stored_lifecycle_names_it",
   "runtime::processor_partition_moves::shuttle_tests::shuttle_a_forget_is_confirmed_only_once_the_stored_lifecycle_no_longer_names_its_key",
+  "runtime::processor_partition_moves::shuttle_tests::shuttle_a_fetch_stops_when_its_holder_moves_or_its_unit_ends",
   "runtime::processor_partition_moves::shuttle_tests::shuttle_a_release_refused_during_a_reset_is_answered_once_the_reset_let_go",
   "runtime::processor_state_inspection::shuttle_tests::shuttle_a_branch_answers_an_inspection_and_takes_a_stop_while_its_batch_waits_for_room",
   "runtime::published_generation::shuttle_tests::shuttle_a_branch_change_racing_the_snapshot_task_wait_is_never_missed",

@@ -28,7 +28,7 @@ use nervix_interconnect::{
     state_change::{StateChangeRunEnd, StateChangeRunEnding, StateChangeScope, StateTableChange},
 };
 use nervix_models::{
-    BranchKeyFingerprint, FailedBranchChanges, OwnershipTransition, StateChangeCounts, Unit,
+    BranchKeyPosition, FailedBranchChanges, OwnershipTransition, StateChangeCounts, Unit,
 };
 use nervix_primitives::sync::{Arc, CancellationToken};
 use tracing::warn;
@@ -118,7 +118,7 @@ enum RunBranches {
         visits: Arc<RangeVisits>,
     },
     /// The next page of the keys the unit holds outside their partition, behind `after`.
-    Misplaced { after: Option<BranchKeyFingerprint> },
+    Misplaced { after: Option<BranchKeyPosition> },
 }
 
 impl RunBranches {
@@ -136,11 +136,11 @@ impl RunBranches {
         }
     }
 
-    /// The fingerprint behind which the run goes on.
-    fn after(&self) -> Option<BranchKeyFingerprint> {
+    /// The position behind which the run goes on.
+    fn after(&self) -> Option<BranchKeyPosition> {
         match self {
-            Self::Placed { range, .. } => range.after,
-            Self::Misplaced { after } => *after,
+            Self::Placed { range, .. } => range.after.clone(),
+            Self::Misplaced { after } => after.clone(),
         }
     }
 }
@@ -347,7 +347,7 @@ impl UnitRun<'_> {
             match &mut self.branches {
                 RunBranches::Placed { range, visits } => {
                     let page = task
-                        .change_placed_page(rows, *range, visits, self.stop)
+                        .change_placed_page(rows, range, visits, self.stop)
                         .await;
                     self.counts.add(page.counts);
                     self.failed.merge(&page.failed);
@@ -362,7 +362,9 @@ impl UnitRun<'_> {
                     }
                 }
                 RunBranches::Misplaced { after } => {
-                    let page = task.change_misplaced_page(rows, *after, self.stop).await;
+                    let page = task
+                        .change_misplaced_page(rows, after.as_ref(), self.stop)
+                        .await;
                     self.counts.add(page.counts);
                     self.failed.merge(&page.failed);
                     return match page.next {
