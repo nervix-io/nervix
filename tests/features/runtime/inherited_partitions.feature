@@ -1757,7 +1757,7 @@ Feature: Parametrizers inherit their external producers' partitions
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 55s PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30s PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY totals SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
@@ -1775,7 +1775,7 @@ Feature: Parametrizers inherit their external producers' partitions
         DEDUPLICATE ON SCHEMA distinct_key INHERIT seq MAX TIME 10m PARAMETRIZED BY by_tenant
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR summing FROM events
-        WIDTH 35s DURATION STEP 35s DURATION MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant
+        WIDTH 25s DURATION STEP 25s DURATION MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant
         TO totals SET tenant = FIRST(input.tenant), seq = LAST(input.seq) + 1000;
       CREATE DEDUPLICATOR distinct_totals FROM totals
         DEDUPLICATE ON SCHEMA distinct_key INHERIT seq MAX TIME 10m PARAMETRIZED BY by_tenant
