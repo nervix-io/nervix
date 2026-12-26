@@ -384,7 +384,7 @@ impl ProcessorBranchesRead {
         };
         let branches = view
             .into_iter()
-            .flat_map(|view| view.held.values().map(|entry| entry.parts().clone()));
+            .flat_map(|view| view.branches.held().map(|(_, entry)| entry.parts().clone()));
         single.into_iter().chain(branches).filter_map(|parts| {
             let parts = parts.holding(node)?;
             parts.with_part(node, |part| {

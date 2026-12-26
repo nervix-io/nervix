@@ -455,9 +455,10 @@ impl SelectedStateBranch {
     /// step of the unit is changing, since its task is stopping for that step.
     #[cfg_attr(
         nervix_lint,
-        nervix::dispatch(reason = "the read walks the partition's published view once per \
-                                   count of the unit, bounded by the partition's branches, and \
-                                   takes each branch's short lock")
+        nervix::dispatch(
+            reason = "the read walks the partition's published view once per count of the unit, \
+                      bounded by the partition's branches, and takes each branch's short lock"
+        )
     )]
     fn all_running(parts: &ProcessorParts) -> Vec<Self> {
         let mut branches = Vec::new();

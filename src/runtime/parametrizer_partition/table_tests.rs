@@ -567,6 +567,7 @@ fn bolero_a_view_takes_exactly_the_keys_its_parametrizer_declares() {
                 BranchDecisionKind::Create,
                 BranchDecisionKind::Keep,
                 BranchDecisionKind::Drain,
+                BranchDecisionKind::Record,
                 BranchDecisionKind::Remove,
             ] {
                 let change = |key: RemoteBranchKey, kind| BranchDecisionChange {
@@ -589,9 +590,9 @@ fn bolero_a_view_takes_exactly_the_keys_its_parametrizer_declares() {
                 let holds = |key: &BranchKey| *key == first || *key == last;
                 let applies = match kind {
                     BranchDecisionKind::Create | BranchDecisionKind::Remove => declared.is_some(),
-                    BranchDecisionKind::Keep | BranchDecisionKind::Drain => {
-                        declared.as_ref().is_some_and(holds)
-                    }
+                    BranchDecisionKind::Keep
+                    | BranchDecisionKind::Drain
+                    | BranchDecisionKind::Record => declared.as_ref().is_some_and(holds),
                 };
                 assert_eq!(taken.is_some(), applies, "{kind:?} of {key:?}");
             }

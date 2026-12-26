@@ -2112,7 +2112,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/branch_ownership__properties__bolero_damaged_branch_table_records_fail_typed/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "branch-table-records-malformed"
 invariant = "A change of a partition's table or a page of it whose encoded bytes were cut short or altered is refused with a typed error, or is read as a message the production codec then keeps bit for bit. It never panics, and a refused one gives back the memory it was read into."

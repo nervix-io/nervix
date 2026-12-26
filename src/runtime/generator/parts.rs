@@ -68,8 +68,8 @@ impl GeneratorBranches {
             decided: true,
         });
         let branches = view.into_iter().flat_map(|view| {
-            view.held.iter().map(|(key, entry)| GeneratorBranch {
-                key: Some(key.key().clone()),
+            view.branches.held().map(|(key, entry)| GeneratorBranch {
+                key: Some(key.clone()),
                 parts: entry.parts().clone(),
                 decided: entry.decision().is_some(),
             })
@@ -143,16 +143,16 @@ impl GeneratorParts {
             return;
         }
         let previous = std::mem::replace(followed, view.clone());
-        for change in previous.held.diff(&view.held) {
+        for change in previous.branches.diff(&view.branches) {
             nervix_primitives::task::consume_budget().await;
             let (key, entry) = match change {
-                DiffItem::Add(key, entry)
+                DiffItem::Add(_, entry)
                 | DiffItem::Update {
-                    new: (key, entry), ..
-                } => (key.key(), entry),
+                    new: (_, entry), ..
+                } => (entry.key(), entry),
                 DiffItem::Remove(..) => continue,
             };
-            if entry.decision().is_some() {
+            if entry.is_decided() {
                 end_earlier_parts(&self.node, entry.parts());
                 entry.parts().with_part_or_install(
                     &self.node,
@@ -278,10 +278,10 @@ impl Drop for GeneratorParts {
         let Some(view) = partition.view() else {
             return;
         };
-        for (key, entry) in view.held.iter() {
+        for (key, entry) in view.branches.held() {
             end_parts(&self.node, entry.parts());
             if entry.decision().is_none() {
-                partition.release_removed(key.key());
+                partition.release_removed(key);
             }
         }
     }

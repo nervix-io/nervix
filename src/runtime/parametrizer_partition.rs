@@ -27,9 +27,9 @@ mod linked_branches;
 mod maintenance;
 #[cfg(test)]
 mod named_branch_tests;
-mod parts;
 #[cfg(test)]
 mod owned_view_tests;
+mod parts;
 #[cfg(test)]
 mod paused_takeover_tests;
 mod planned_move;
@@ -82,7 +82,7 @@ use nervix_recovery::Reported as _;
 pub(super) use parts::{BranchParts, NodePart};
 use planned_move::{InstalledOwner, OwnerReadiness};
 pub(super) use planned_move::{PartitionMove, PartitionMoveWait};
-pub(super) use table::{BranchTable, BranchTableEntry, BranchTableView, BranchViewEntry, ViewKey};
+pub(super) use table::{BranchTable, BranchTableEntry, BranchTableView};
 pub(super) use walk::{BranchWalk, WalkedBranch};
 
 use self::{
@@ -1041,8 +1041,9 @@ impl ParametrizerPartitionService {
     /// the one the decision follows has missed one before it, whose registry may not be stored yet,
     /// and stays as it is.
     ///
-    /// The view takes the decision into the parts it holds, which visits only what the decision
-    /// changed, and then shares the table's branches, so the node keeps each of them once.
+    /// When this node's view already shares its containers with the owner's table and the decision
+    /// drops no held part, the view clones the owner's updated table directly so the node keeps
+    /// each branch once. Otherwise it applies the decision to preserve local stopping parts.
     pub(super) fn publish_own(
         &self,
         owner: &ParametrizerPartition,
@@ -1052,14 +1053,20 @@ impl ParametrizerPartitionService {
             return false;
         }
         let taken = std::cell::Cell::new(false);
-        self.view.rcu(|current| match current.apply(publication) {
-            Some(next) => {
+        self.view.rcu(|current| {
+            if current.can_share_owner_table(publication) {
                 taken.set(true);
-                StdArc::new(next.sharing_branches_of(&owner.table))
+                return StdArc::new(current.sharing_owner_table(&owner.table));
             }
-            None => {
-                taken.set(false);
-                current.clone()
+            match current.apply(publication) {
+                Some(next) => {
+                    taken.set(true);
+                    StdArc::new(next)
+                }
+                None => {
+                    taken.set(false);
+                    current.clone()
+                }
             }
         });
         if taken.get() {
@@ -1160,38 +1167,27 @@ impl ParametrizerPartitionService {
         self.count_created(created);
     }
 
-    /// The container of `key`'s branch in the lifetime `incarnation`. One the view does not name
-    /// joins it without a decision: a unit restores or claims a lifetime before the owner's table
-    /// reaches this node, or keeps one whose key moved to another partition.
-    pub(super) fn hold(&self, key: &BranchKey, incarnation: u64) -> BranchParts {
-        let view_key = ViewKey(key.clone());
+    /// The container of `key`'s branch in the lifetime `incarnation`, or nothing when `key` does
+    /// not match this partition's key schema. One the view does not name joins it without a
+    /// decision: a unit restores or claims a lifetime before the owner's table reaches this node,
+    /// or keeps one whose key moved to another partition.
+    pub(super) fn hold(&self, key: &BranchKey, incarnation: u64) -> Option<BranchParts> {
         let mut held = None;
         self.view.rcu(|current| {
-            let existing = current.held.get(&view_key);
-            if let Some(parts) = existing.and_then(|entry| entry.parts.lifetime(incarnation)) {
+            if let Some(parts) = current.branches.hold_in_place(key, incarnation) {
                 held = Some(parts);
                 return current.clone();
             }
-            // The owner's decision about another lifetime of the key stands: the held one is behind
-            // it, where its unit finds it to stop it.
-            if let Some(entry) = existing.filter(|entry| entry.decision.is_some()) {
-                held = Some(entry.parts.link_earlier(incarnation));
-                return current.clone();
-            }
-            let earlier = existing.map(|entry| &entry.parts);
-            let parts = BranchParts::new(incarnation, earlier);
-            held = Some(parts.clone());
             let mut next = BranchTableView::clone(current);
-            next.held.insert(
-                view_key.clone(),
-                BranchViewEntry {
-                    decision: None,
-                    parts,
-                },
-            );
+            let Some(parts) = next.branches.hold_undecided(key, incarnation) else {
+                held = None;
+                return current.clone();
+            };
+            next.diverge_from_owner();
+            held = Some(parts);
             StdArc::new(next)
         });
-        held.assured("every attempt of the update above records the container it publishes")
+        held
     }
 
     /// Let `key`'s entry leave this node's view once the owner removed it and its last part has

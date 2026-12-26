@@ -16,7 +16,6 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use imbl::{GenericOrdMap, shared_ptr::DefaultSharedPtr};
 use meticulous::OptionExt as _;
 use nervix_interconnect::{BranchDecisionKind, BranchTableEntryWire, BranchTablePublication};
 use nervix_models::{BranchWasmStates, ClusterNodeName, RemoteBranchKey, Unit};
@@ -124,10 +123,7 @@ impl BranchTable {
     }
 
     pub(super) fn drain(&mut self, key: &BranchKey) {
-        if let Some(entry) = self.branches.get_mut(key)
-            && !entry.draining
-        {
-            entry.draining = true;
+        if self.branches.drain(key) {
             self.draining = self
                 .draining
                 .checked_add(1)
@@ -169,31 +165,6 @@ impl BranchTable {
     }
 }
 
-/// A branch key in one partition's view of the parts this node holds, ordered by its fingerprint
-/// and then its canonical text. Every key of one view has its parametrizer's key schema, whose field
-/// types are fixed, so the canonical text identifies the typed key and this order agrees with key
-/// equality.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::runtime) struct ViewKey(pub(super) BranchKey);
-
-impl ViewKey {
-    pub(in crate::runtime) fn key(&self) -> &BranchKey {
-        &self.0
-    }
-}
-
-impl Ord for ViewKey {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0.identity_order(&other.0)
-    }
-}
-
-impl PartialOrd for ViewKey {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 /// One branch whose parts this node holds: the owner's decision, and the parts this node runs for
 /// it.
 #[derive(Clone, Debug)]
@@ -221,22 +192,18 @@ impl PartialEq for BranchViewEntry {
     }
 }
 
-/// The branches whose parts this node holds, with the owner's decision about each. A unit compares
-/// two versions of it, which visits only what changed between them.
-pub(in crate::runtime) type BranchViewMap = GenericOrdMap<ViewKey, BranchViewEntry, DefaultSharedPtr>;
-
 /// The one view this cluster node keeps of a partition's published table. It has no eviction
-/// method and receives only the owner's typed decisions or its complete resynchronization. Beside
-/// the owner's decisions, which a record's lookup and a read use, it holds the parts this node runs
-/// for each branch.
+/// method and receives only the owner's typed decisions or its complete resynchronization. Each
+/// entry holds the owner's decision beside the parts this node runs for the branch.
 #[derive(Clone)]
 pub(in crate::runtime) struct BranchTableView {
     pub(in crate::runtime) branches: LinkedBranches,
-    /// Every branch the owner decided about, with the parts this node holds of it, and every
-    /// branch the owner removed while a part of it remains here.
-    pub(in crate::runtime) held: BranchViewMap,
     pub(in crate::runtime) version: u64,
     pub(super) owner: Option<ClusterNodeName>,
+    /// Whether `branches` shares its containers directly with the local owner's table and holds no
+    /// undecided branches, so a subsequent decision that drops no held part can clone the owner's
+    /// table in O(1).
+    owner_aligned: bool,
 }
 
 impl BranchTableView {
@@ -244,9 +211,9 @@ impl BranchTableView {
     pub(super) fn empty(order: BranchKeyOrder) -> Self {
         Self {
             branches: LinkedBranches::empty(order),
-            held: BranchViewMap::new(),
             version: 0,
             owner: None,
+            owner_aligned: false,
         }
     }
 
@@ -255,135 +222,89 @@ impl BranchTableView {
         Self::empty(BranchKeyOrder::of(&[]))
     }
 
-    /// The view that shares `table`, the publication of its owner `owner`, with a new container
-    /// for each of its branches.
+    /// The view that shares `table`, the publication of its owner `owner`.
     pub(super) fn of_table(table: &BranchTable, owner: ClusterNodeName) -> Self {
-        let mut held = BranchViewMap::new();
-        for (key, entry) in table.branches.iter() {
-            held.insert(
-                ViewKey(key.clone()),
-                BranchViewEntry {
-                    decision: Some(entry.clone()),
-                    parts: BranchParts::new(entry.incarnation, None),
-                },
-            );
-        }
         Self {
             branches: table.branches.clone(),
-            held,
             version: table.version,
             owner: Some(owner),
+            owner_aligned: true,
         }
     }
 
-    /// This view with the branches of `table`, whose decisions this view already shows, so the
-    /// node keeps each of them once.
-    pub(super) fn sharing_branches_of(mut self, table: &BranchTable) -> Self {
-        self.branches = table.branches.clone();
-        self
+    /// Whether `publication` leads on from this owner-aligned view without removing or replacing
+    /// any branch that still holds a local part, so the view can share the owner's updated table
+    /// directly.
+    pub(super) fn can_share_owner_table(&self, publication: &BranchTablePublication) -> bool {
+        if !self.owner_aligned || publication.follows != self.version {
+            return false;
+        }
+        publication.changes.iter().all(|change| {
+            if !matches!(
+                change.kind,
+                BranchDecisionKind::Remove | BranchDecisionKind::Create
+            ) {
+                return true;
+            }
+            BranchKey::from_remote_key(change.key.clone())
+                .ok()
+                .flatten()
+                .is_some_and(|key| self.parts(&key).is_none_or(|parts| parts.is_empty()))
+        })
     }
 
-    /// Every branch the owner holds, draining or not, with its decision, in the order of the table.
-    pub(in crate::runtime) fn decided(&self) -> impl Iterator<Item = (&BranchKey, &BranchTableEntry)> {
+    /// This view updated to share `table` directly on the owner's node.
+    pub(super) fn sharing_owner_table(&self, table: &BranchTable) -> Self {
+        Self {
+            branches: table.branches.clone(),
+            version: table.version,
+            owner: self.owner.clone(),
+            owner_aligned: true,
+        }
+    }
+
+    /// Every branch the owner holds, draining or not, with its decision, in no particular order.
+    pub(in crate::runtime) fn decided(
+        &self,
+    ) -> impl Iterator<Item = (&BranchKey, &BranchTableEntry)> {
         self.branches.iter()
     }
 
     /// The branch's parts on this node, also while a removed branch's parts are still stopping.
     pub(in crate::runtime) fn parts(&self, key: &BranchKey) -> Option<BranchParts> {
-        Some(self.held.get(&ViewKey(key.clone()))?.parts.clone())
-    }
-
-    /// Record `decision` for `key` beside the parts this node holds, keeping the parts of the same
-    /// incarnation and linking those of an earlier one that this node still holds.
-    fn hold_decision(&mut self, key: &BranchKey, decision: BranchTableEntry) {
-        let key = ViewKey(key.clone());
-        // The key decided takes the place of an equal one held, which may name another external
-        // partition.
-        let parts = match self.held.remove(&key) {
-            Some(existing) if existing.parts.incarnation() == decision.incarnation => {
-                existing.parts.clone()
-            }
-            Some(existing) => BranchParts::new(decision.incarnation, Some(&existing.parts)),
-            None => BranchParts::new(decision.incarnation, None),
-        };
-        self.held.insert(
-            key,
-            BranchViewEntry {
-                decision: Some(decision),
-                parts,
-            },
-        );
-    }
-
-    /// Remove `key`'s decision from the parts this node holds. Its entry stays, without a decision,
-    /// while this node still holds a part of it.
-    fn release_decision(&mut self, key: &BranchKey) {
-        let key = ViewKey(key.clone());
-        let Some(entry) = self.held.get_mut(&key) else {
-            return;
-        };
-        if entry.parts.is_empty() {
-            self.held.remove(&key);
-        } else {
-            entry.decision = None;
-        }
-    }
-
-    /// Show the owner's present decision about `key`, or its absence, beside the parts this node
-    /// holds.
-    fn follow_decision(&mut self, key: &BranchKey) {
-        match self.branches.get(key).cloned() {
-            Some(decision) => self.hold_decision(key, decision),
-            None => self.release_decision(key),
-        }
+        self.branches.parts(key)
     }
 
     /// This complete table, holding the parts `previous` held: a branch of the same incarnation
     /// keeps its container, a new incarnation links the earlier one's parts, and a branch this
     /// table no longer names stays, without a decision, while a part of it remains.
     pub(super) fn adopting_parts(mut self, previous: &BranchTableView) -> Self {
-        for (key, entry) in previous.held.iter() {
-            match self.held.get_mut(key) {
-                Some(next) if next.parts.incarnation() == entry.parts.incarnation() => {
-                    next.parts = entry.parts.clone();
-                }
-                Some(next) => {
-                    if !entry.parts.is_empty() {
-                        next.parts = BranchParts::new(next.parts.incarnation(), Some(&entry.parts));
-                    }
-                }
-                None => {
-                    if !entry.parts.is_empty() {
-                        self.held.insert(
-                            key.clone(),
-                            BranchViewEntry {
-                                decision: None,
-                                parts: entry.parts.clone(),
-                            },
-                        );
-                    }
-                }
-            }
+        if self.branches.adopt_parts(&previous.branches) {
+            self.owner_aligned = false;
         }
         self
+    }
+
+    /// Marks this view as holding local parts that diverged from the owner's table.
+    pub(super) fn diverge_from_owner(&mut self) {
+        self.owner_aligned = false;
     }
 
     /// This view without `key`'s parts, for a follower that visits the key again in its next pass.
     pub(in crate::runtime) fn without(&self, key: &BranchKey) -> Self {
         let mut next = self.clone();
-        next.held.remove(&ViewKey(key.clone()));
+        next.branches.without(key);
+        next.owner_aligned = false;
         next
     }
 
     /// This view without `key`'s entry once the owner removed it and its last part left.
     pub(super) fn without_released(&self, key: &BranchKey) -> Option<Self> {
-        let key = ViewKey(key.clone());
-        let entry = self.held.get(&key)?;
-        if entry.decision.is_some() || !entry.parts.is_empty() {
+        if !self.branches.is_released(key) {
             return None;
         }
         let mut next = self.clone();
-        next.held.remove(&key);
+        next.branches.without_released(key);
         Some(next)
     }
 
@@ -417,9 +338,9 @@ impl BranchTableView {
             return None;
         }
         let mut next = self.clone();
+        next.owner_aligned = false;
         for change in &publication.changes {
             let key = next.decoded(change.key.clone())?;
-            let plain = key.key().clone();
             match change.kind {
                 BranchDecisionKind::Create => {
                     let mut created = BranchTableEntry::live(change.incarnation);
@@ -439,11 +360,11 @@ impl BranchTableView {
                     next.branches.replace(key, kept);
                 }
                 BranchDecisionKind::Drain => {
-                    let entry = next.branches.get_mut(key.key())?;
-                    if entry.incarnation != change.incarnation {
+                    let held = next.entry(key.key())?;
+                    if held.incarnation != change.incarnation {
                         return None;
                     }
-                    entry.draining = true;
+                    next.branches.drain(key.key());
                 }
                 BranchDecisionKind::Record => {
                     let entry = next.branches.get_mut(key.key())?;
@@ -455,11 +376,10 @@ impl BranchTableView {
                 BranchDecisionKind::Remove => {
                     let held = next.branches.get(key.key());
                     if held.is_some_and(|entry| entry.incarnation == change.incarnation) {
-                        next.branches.remove(key.key());
+                        next.branches.release_decision(key.key());
                     }
                 }
             }
-            next.follow_decision(&plain);
         }
         next.version = publication.version;
         Some(next)
@@ -497,12 +417,10 @@ impl BranchTableView {
         let mut next = Self::empty(order);
         for held in entries {
             let key = next.decoded(held.key)?;
-            let plain = key.key().clone();
             let mut entry = BranchTableEntry::live(held.incarnation);
             entry.draining = held.draining;
             entry.wasm = held.wasm;
             next.branches.insert(key, entry);
-            next.follow_decision(&plain);
         }
         next.version = version;
         next.owner = Some(owner);

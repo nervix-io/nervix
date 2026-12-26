@@ -708,12 +708,14 @@ mod properties {
                 BranchDecisionKind::Create,
                 BranchDecisionKind::Keep,
                 BranchDecisionKind::Drain,
+                BranchDecisionKind::Record,
                 BranchDecisionKind::Remove,
             ]);
             changes.push(BranchDecisionChange {
                 key: arbitrary.remote_branch_key(),
                 incarnation: arbitrary.entropy().any_u64(),
                 kind,
+                wasm: arbitrary.branch_wasm_states(),
             });
         }
         BranchPublicationRequest::Publish(BranchTablePublication {
@@ -732,6 +734,7 @@ mod properties {
                 key: arbitrary.remote_branch_key(),
                 incarnation: arbitrary.entropy().any_u64(),
                 draining: arbitrary.entropy().flag(),
+                wasm: arbitrary.branch_wasm_states(),
             });
         }
         BranchOwnershipResponse {

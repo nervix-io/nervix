@@ -1415,13 +1415,11 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
         work: dequeued_work,
     };
     if let Some(report) = owed_report {
-        let state = context
-            .branch_for_input(parts, &key, accepted_at)
-            .verified(
-                "a report is owed only to the branch the unit holds at the incarnation it \
-                 follows, which neither the removal of a replaced lifetime above nor a new key \
-                 origin takes from the unit",
-            );
+        let state = context.branch_for_input(parts, &key, accepted_at).verified(
+            "a report is owed only to the branch the unit holds at the incarnation it follows, \
+             which neither the removal of a replaced lifetime above nor a new key origin takes \
+             from the unit",
+        );
         let input = BranchTaskInput {
             input,
             report: Some(report),

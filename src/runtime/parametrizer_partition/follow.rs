@@ -104,7 +104,7 @@ impl FollowedPartition {
         key: &BranchKey,
         incarnation: u64,
     ) -> Option<BranchParts> {
-        Some(self.service()?.hold(key, incarnation))
+        self.service()?.hold(key, incarnation)
     }
 
     /// Wait until the followed view changed, or its service was replaced, since [`Self::view`]
