@@ -254,7 +254,7 @@ fn shuttle_a_stops_view_never_overlooks_a_batch_a_graph_node_takes_from_its_rela
             let counters = runtime.node_quiesce_counters(&domain, emitter_node("out"));
             let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
             services
-                .dispatch_routed_message(Unit::SINGLE, &quiesce_test_batch())
+                .dispatch_routed_message_with_turns(Unit::SINGLE, &quiesce_test_batch(), None)
                 .await
                 .assured("the consumer's queue has room for its first batch");
 
