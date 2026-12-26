@@ -261,7 +261,11 @@ which pauses only the entities its parametrizer reaches: the schedule's next par
 replaces the parametrizer's relays, the processors and generators it divides into partitions and
 every node that reads, writes in whichever way or reads the materialized state of one of those
 relays in an `ENTITY_PAUSE` swap, and a stopped domain
-plans it as `DYNAMIC`; see [Relay Partitions](./relay.md#changing-the-partition-count). The leader's
+plans it as `DYNAMIC`; see [Relay Partitions](./relay.md#changing-the-partition-count). Any
+`ENTITY_PAUSE` hold — a partition count change or an alteration covering a generator together with
+the writers of the relay it samples — closes the sampled relay once every writer of it has drained,
+so the generator flushes its buffered rows and pauses while relays strictly downstream of it stay
+open. The leader's
 retirement of a transition is an automatic `DYNAMIC` schedule change: every unit that keeps running
 ends its claims in place, and the holding units, which hold nothing by then, end without pausing
 anything. In a stopped domain, a model or resource rebinding has no running work to pause and
