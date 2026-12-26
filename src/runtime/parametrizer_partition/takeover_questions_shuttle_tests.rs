@@ -58,7 +58,7 @@ fn owner_of(partition: u32, epoch: &ParametrizerPartitionEpoch) -> ParametrizerP
             unit: Unit::partition(partition),
             epoch: epoch.number,
         },
-        NonZeroUsize::new(64).assured("64 is positive"),
+        Some(NonZeroUsize::new(64).assured("64 is positive")),
         Duration::from_secs(3600),
         Vec::new(),
         tenant_order(),

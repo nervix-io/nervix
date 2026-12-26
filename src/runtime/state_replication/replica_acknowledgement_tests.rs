@@ -18,14 +18,11 @@ use nervix_primitives::time::{sleep, timeout};
 
 use super::*;
 use crate::{
-    application::test_fixtures::{TestCertificateAuthority, test_teardown_ceiling},
     runtime::{
         kafka_offset_state::KafkaOffsetStateRead,
         state_replication::replica_and_owner_fixtures::ReplicaAndOwner,
         state_snapshot_transfer::DescribedStateSnapshot,
-        test_fixtures::{
-            attach_loopback_cluster_over, domain, named, publish_state_identity, string_branch_key,
-        },
+        test_fixtures::{domain, named, publish_state_identity, string_branch_key},
     },
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
@@ -802,7 +799,7 @@ async fn a_prepared_branch_list_and_its_states_remain_one_confirmed_selection() 
                 incarnation: 1,
             });
         }
-        encode_branch_lru_snapshot(&entries).expect("the branch list encodes")
+        encode_branch_lru_snapshot(&entries, None).expect("the branch list encodes")
     };
     let initial = [
         (lifecycle.clone(), entries(false)),
