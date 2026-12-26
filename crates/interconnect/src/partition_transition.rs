@@ -23,7 +23,7 @@
     )
 )]
 
-use std::{collections::BTreeSet, num::NonZeroUsize};
+use std::collections::BTreeSet;
 
 use meticulous::OptionExt as _;
 use nervix_models::{
@@ -35,8 +35,7 @@ use rkyv::{Archive, Deserialize, Serialize};
 
 use crate::{
     BranchPartitionSubject, InterconnectRequest, PoolClass, RemoteOperationFailure,
-    RemoteOperationSubject, RequestAnswer, RequestStream, RequestSubquota, UnansweredRequests,
-    connection::stream_slots::COMMANDS_STATE_CLAIM_STREAMS,
+    RemoteOperationSubject, RequestAnswer, RequestSubquota,
     runtime_state::{StatePlacementEnvelope, StateSnapshotEnvelope},
 };
 
@@ -238,26 +237,11 @@ pub struct ProcessorClaimRequest(pub PartitionTransitionRequest);
 /// Asks one unit of a processor to forget keys that the asking unit took over and stored.
 ///
 /// The answer can wait behind a release, as the answer to a claim can, but nothing waits for it
-/// except the end of the transition. A node can owe one for every key it took over, so it leaves
-/// only some of them unanswered at another node. They share a stream apart from the claims, which
-/// therefore never wait behind them.
+/// except the end of the transition. Forgets travel on their own `StateForget` lane apart from
+/// `StateClaim`, so claims never wait behind them and HTTP/2 flow control provides natural
+/// backpressure.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct ProcessorForgetRequest(pub PartitionTransitionRequest);
-
-/// One save of a holder confirms every forget that waits when it starts, so forgets wait together.
-/// As many do as claims on state have streams.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the interconnect chapter lets one node leave as many forgets unanswered at \
-                  another as it reserves streams for the claims on state"
-    )
-)]
-const UNANSWERED_FORGETS: NonZeroUsize = match NonZeroUsize::new(COMMANDS_STATE_CLAIM_STREAMS) {
-    Some(forgets) => forgets,
-    None => panic!("a commands connection reserves streams for the claims on state"),
-};
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub enum PartitionTransitionAnswer {
@@ -363,7 +347,6 @@ impl InterconnectRequest for ProcessorClaimRequest {
     const NAME: &'static str = "processor_claim";
     const CLASS: PoolClass = PartitionTransitionRequest::CLASS;
     const SUBQUOTA: RequestSubquota = RequestSubquota::StateClaim;
-    const STREAM: RequestStream = RequestStream::Joint(UnansweredRequests::AsManyAsAsked);
 }
 
 impl InterconnectRequest for ProcessorForgetRequest {
@@ -371,9 +354,7 @@ impl InterconnectRequest for ProcessorForgetRequest {
 
     const NAME: &'static str = "processor_forget";
     const CLASS: PoolClass = PartitionTransitionRequest::CLASS;
-    const SUBQUOTA: RequestSubquota = RequestSubquota::StateClaim;
-    const STREAM: RequestStream =
-        RequestStream::Joint(UnansweredRequests::AtMost(UNANSWERED_FORGETS));
+    const SUBQUOTA: RequestSubquota = RequestSubquota::StateForget;
 }
 
 impl InterconnectRequest for PartitionHoldingsRequest {

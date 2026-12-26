@@ -28,10 +28,13 @@ pub use enabled::{CommandWrite, LeaseRefusal, LicensingWrite};
 
 #[cfg(any(test, feature = "testing"))]
 mod enabled {
-    use nervix_models::{CommandExecutionReference, DomainName};
+    use nervix_models::{
+        CommandExecutionReference, DomainName, UnitWrite, WasmStateReset, WasmStateResetPhase,
+    };
     use nervix_primitives::sync::{Arc, Mutex};
 
     use super::*;
+    use crate::DomainChange;
 
     /// A write of a command execution a test harness names: the proposal a refusal is armed for, or
     /// the committed entry whose application is held back.
@@ -47,6 +50,10 @@ mod enabled {
         DomainMutationRelease,
         /// The conditional proposal that releases an orphaned model-alteration pause.
         PauseRecovery,
+        /// The proposal that begins the guest-state lifetime the execution's WASM reset creates.
+        WasmResetPublication,
+        /// The proposal that records the execution's WASM reset as ready.
+        WasmResetReadiness,
     }
 
     /// A licensing write a test harness names: the proposal a refusal is armed for, or the committed
@@ -139,6 +146,14 @@ mod enabled {
                     };
                     (reference, CommandWrite::PauseRecovery)
                 }
+                ConsensusCommand::ChangeDomainSchedule { change, .. } => {
+                    let reset = placed_wasm_reset(change)?;
+                    let write = match reset.phase() {
+                        WasmStateResetPhase::Publishing => CommandWrite::WasmResetPublication,
+                        WasmStateResetPhase::Ready => CommandWrite::WasmResetReadiness,
+                    };
+                    (reset.request(), write)
+                }
                 ConsensusCommand::EndDomainStop { domain_id, .. } => {
                     return Some(Self::DomainStopEnding {
                         domain: domain_id.clone(),
@@ -151,6 +166,15 @@ mod enabled {
                 write,
             })
         }
+    }
+
+    /// The WASM reset recorded in the units `change` places. A unit keeps its latest reset, so a
+    /// later change of the same unit names it too.
+    fn placed_wasm_reset(change: &DomainChange) -> Option<&WasmStateReset> {
+        change.writes.units.values().find_map(|write| match write {
+            UnitWrite::Place(unit) => unit.wasm_state_reset.as_ref(),
+            UnitWrite::Remove => None,
+        })
     }
 
     /// The refusal a test harness armed for one proposal on this node.
@@ -222,11 +246,20 @@ mod enabled {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use meticulous::ResultExt as _;
-    use nervix_models::{CommandExecutionReference, DomainName, StopEnding, Timestamp, UserName};
+    use nervix_models::{
+        CommandExecutionReference, DomainName, DomainWrites, ModelKind, ModelName, ModelsWrite,
+        NodeRef, NodeUnitRef, ScheduledUnit, StopEnding, Timestamp, Unit, UnitWrite, UserName,
+        WasmStateReset, WasmStateResetReason, WasmStateResetScope,
+    };
 
     use super::{CommandWrite, LeaseRefusal, LicensingWrite, NamedWrite};
-    use crate::{CommandExecutionDisposition, CommandExecutionResult, ConsensusCommand};
+    use crate::{
+        CommandExecutionDisposition, CommandExecutionResult, ConsensusCommand, DomainChange,
+        StateMachineData,
+    };
 
     fn reference(index: u64) -> CommandExecutionReference {
         CommandExecutionReference::parse(format!("018bcfe5-6800-7000-8000-{index:012x}"))
@@ -258,6 +291,66 @@ mod tests {
                 stop_report: None,
             }),
         }
+    }
+
+    /// The change that leaves the one unit of a WASM processor with `reset` in its record.
+    fn guest_state_change(reset: Option<WasmStateReset>) -> ConsensusCommand {
+        let domain = DomainName::try_from("tenant").assured("the test domain is valid");
+        let processor = ModelName::parse("counter").assured("the test processor name is valid");
+        let unit = NodeUnitRef::new(
+            NodeRef::new(ModelKind::WasmProcessor, processor),
+            Unit::SINGLE,
+        );
+        let placed = ScheduledUnit {
+            primary_node: None,
+            assigned_nodes: Vec::new(),
+            ownership_transition: None,
+            wasm_state_generations: None,
+            wasm_state_reset: reset,
+            wasm_state_recoveries: None,
+        };
+        let inputs = StateMachineData::default().domain_planning_inputs(&domain);
+        ConsensusCommand::ChangeDomainSchedule {
+            tenure: None,
+            change: Box::new(DomainChange {
+                reads: inputs.planning_reads(),
+                writes: DomainWrites {
+                    models: ModelsWrite::Keep,
+                    units: BTreeMap::from([(unit, UnitWrite::Place(Box::new(placed)))]),
+                },
+            }),
+            mutation: None,
+        }
+    }
+
+    #[test]
+    fn a_wasm_reset_is_named_by_its_request_and_by_the_phase_its_units_record() {
+        let request = reference(1);
+        let named = |write| {
+            Some(NamedWrite::Command {
+                reference: request.clone(),
+                write,
+            })
+        };
+        let mut reset = WasmStateReset::publishing(
+            request.clone(),
+            WasmStateResetScope::AllBranches,
+            WasmStateResetReason::Transaction,
+        );
+        assert_eq!(
+            NamedWrite::for_proposal(&guest_state_change(Some(reset.clone()))),
+            named(CommandWrite::WasmResetPublication)
+        );
+        reset.mark_ready();
+        assert_eq!(
+            NamedWrite::for_proposal(&guest_state_change(Some(reset))),
+            named(CommandWrite::WasmResetReadiness)
+        );
+        assert_eq!(
+            NamedWrite::for_proposal(&guest_state_change(None)),
+            None,
+            "a harness cannot name a change whose units record no reset"
+        );
     }
 
     #[nervix_primitives::test]

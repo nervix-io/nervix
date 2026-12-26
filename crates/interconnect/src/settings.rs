@@ -25,8 +25,6 @@ use nervix_models::{NodeCapabilities, PeerReceiveBounds, Setting, SettingDefinit
 use thiserror::Error;
 use ubyte::ByteUnit;
 
-use crate::PoolClass;
-
 mod deadlines;
 pub use deadlines::*;
 mod liveness;
@@ -219,15 +217,10 @@ pub enum BulkReceiveWindowError {
     #[error("{name} must be greater than zero", name = BulkReceiveWindow::NAME)]
     Empty,
     #[error(
-        "{name} ({window}) for each of the {streams} streams of a bulk connection exceeds the \
-         {maximum}-byte window HTTP/2 can advertise for the connection",
+        "{name} ({window}) exceeds the {maximum}-byte window HTTP/2 can advertise for a stream",
         name = BulkReceiveWindow::NAME
     )]
-    AboveHttp2Window {
-        window: ByteUnit,
-        streams: u64,
-        maximum: u64,
-    },
+    AboveHttp2Window { window: ByteUnit, maximum: u64 },
 }
 
 /// The bulk data a node accepts ahead of one reader: the HTTP/2 receive window each stream of the
@@ -236,8 +229,10 @@ pub enum BulkReceiveWindowError {
 /// Resource archives, runtime checkpoints and snapshots arrive as bulk responses. A sender moves
 /// at most one window of a response per round trip, and on a loaded node every round trip waits
 /// for several scheduled tasks on both sides, so a window of a few chunks paces a large response
-/// by round trips rather than by bandwidth. The connection grants every one of its streams this
-/// window at once, and each stream backs its window with a reservation for as long as it is open.
+/// by round trips rather than by bandwidth. A bulk connection's concurrent transfer streams and
+/// connection receive window follow how many of these windows the node's `bulk_window` memory
+/// budget can back within HTTP/2's connection window limit, and each open stream backs its window
+/// with a reservation for as long as it is open.
 pub struct BulkReceiveWindow;
 
 impl SettingDefinition for BulkReceiveWindow {
@@ -257,20 +252,11 @@ impl SettingDefinition for BulkReceiveWindow {
         if window.as_u64() == 0 {
             return Err(Report::new(BulkReceiveWindowError::Empty));
         }
-        let streams = u64::try_from(PoolClass::Bulk.stream_slots_per_connection())
-            .assured("a bulk connection carries a handful of streams");
-        let refusal = || {
-            Report::new(BulkReceiveWindowError::AboveHttp2Window {
+        if window.as_u64() > MAX_HTTP2_WINDOW_BYTES {
+            return Err(Report::new(BulkReceiveWindowError::AboveHttp2Window {
                 window: *window,
-                streams,
                 maximum: MAX_HTTP2_WINDOW_BYTES,
-            })
-        };
-        let Some(connection) = window.as_u64().checked_mul(streams) else {
-            return Err(refusal());
-        };
-        if connection > MAX_HTTP2_WINDOW_BYTES {
-            return Err(refusal());
+            }));
         }
         Ok(())
     }
@@ -324,29 +310,23 @@ mod tests {
     }
 
     #[test]
-    fn a_window_must_fit_http2_for_every_stream_of_its_connection() {
-        let streams = u64::try_from(PoolClass::Bulk.stream_slots_per_connection())
-            .assured("a bulk connection carries a handful of streams");
-        let largest = MAX_HTTP2_WINDOW_BYTES
-            .checked_div(streams)
-            .assured("a bulk connection carries at least one stream");
-        let accepted = BulkReceiveWindow::resolve(Some(ByteUnit::Byte(largest)))
-            .assured("the largest window whose connection window fits HTTP/2 is valid");
-        assert_eq!(accepted.value().as_u64(), largest);
+    fn a_window_must_fit_http2_for_a_stream() {
+        let accepted = BulkReceiveWindow::resolve(Some(ByteUnit::Byte(MAX_HTTP2_WINDOW_BYTES)))
+            .assured("the largest window HTTP/2 can advertise is valid");
+        assert_eq!(accepted.value().as_u64(), MAX_HTTP2_WINDOW_BYTES);
 
         let above = ByteUnit::Byte(
-            largest
+            MAX_HTTP2_WINDOW_BYTES
                 .checked_add(1)
                 .assured("one byte above the largest window fits in u64"),
         );
         let error = BulkReceiveWindow::resolve(Some(above))
             .err()
-            .assured("a window whose connection window exceeds HTTP/2 is refused");
+            .assured("a window exceeding HTTP/2 is refused");
         assert_eq!(
             error.current_context(),
             &BulkReceiveWindowError::AboveHttp2Window {
                 window: above,
-                streams,
                 maximum: MAX_HTTP2_WINDOW_BYTES,
             }
         );

@@ -744,7 +744,7 @@ fn emitter_template(kind: EmitterEntityKind, body: &str) -> String {
         .properties_for(kind)
         .is_empty()
     {
-        body_clause.push_str("\n    [PROPERTIES { '<key>' = <expression>, ... }]");
+        body_clause.push_str("\n    [PROPERTIES { <key> = <expression>, ... }]");
     }
     let batch = match declared.batch {
         EmitterBatchLegality::Required { .. } => "\n  BATCH MAX MESSAGES <count> MAX SIZE <bytes>",

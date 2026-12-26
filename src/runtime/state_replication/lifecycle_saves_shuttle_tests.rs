@@ -199,7 +199,7 @@ fn a_lifecycle_saved_as_a_later_owner_history_begins(held_before: HeldBefore) {
             .expect("the node offered the saved lifecycle in the later history");
         assert_eq!(announcer.lineage(), Some(LATER_HISTORY));
         assert_eq!(
-            announcer.next(&BTreeSet::from([replica.clone()])),
+            announcer.next(|| BTreeSet::from([replica.clone()])),
             AnnouncerStep::Offer {
                 revision: SAVED,
                 lagging: BTreeSet::from([replica]),

@@ -1171,6 +1171,11 @@ impl RelayBoundaryFanout {
         }
     }
 
+    /// The `CAPACITY` of each unit owner's buffer, in batches.
+    pub(super) fn owner_capacity(&self) -> usize {
+        self.consumers().owner_capacity.load(Ordering::Acquire)
+    }
+
     /// Lifecycle binding of the fixed dispatch fence for one partition. Record delivery retains
     /// this gate through its services and never returns to the audience registry.
     #[cfg_attr(
@@ -1598,10 +1603,7 @@ impl RelayBoundaryServices {
 
     /// The `CAPACITY` of each unit owner's buffer, in batches.
     pub(super) fn owner_capacity(&self) -> usize {
-        self.fanout
-            .consumers()
-            .owner_capacity
-            .load(Ordering::Acquire)
+        self.fanout.owner_capacity()
     }
 
     /// Whether the partition count these services place keys by schedules `unit`.
@@ -2640,10 +2642,7 @@ impl ConcreteRelayRuntime {
 impl RelayBoundaryBuilder {
     /// The `CAPACITY` of each unit owner's buffer, in batches.
     pub(super) fn owner_capacity(&self) -> usize {
-        self.fanout
-            .consumers()
-            .owner_capacity
-            .load(Ordering::Acquire)
+        self.fanout.owner_capacity()
     }
 
     /// The input of a consumer unit that holds only keys its parametrizer's previous partition
