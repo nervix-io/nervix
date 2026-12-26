@@ -909,8 +909,17 @@ impl GeneratedAlteration {
         for node in &self.affected {
             taken_from.extend(self.intake(node));
         }
+        let mut sampled_by_affected = BTreeSet::new();
+        for node in &self.affected {
+            if node.kind == ModelKind::Generator {
+                sampled_by_affected.extend(self.intake(node));
+            }
+        }
         let mut written_by_affected_alone = BTreeSet::new();
         for relay in &taken_from {
+            if sampled_by_affected.contains(relay) {
+                continue;
+            }
             let mut writers = Vec::new();
             for node in self.schedule.nodes.values() {
                 let access = node.config.relay_access();

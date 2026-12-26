@@ -2413,3 +2413,82 @@ Feature: Changing a running parametrizer's partition count
       | cluster_size |
       | 1            |
       | 3            |
+
+  Scenario Outline: A running domain with a generator changes its partition count
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY samples SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge repartition-gen-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/ingest';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE JUNCTION feeder FROM incoming PARAMETRIZED BY by_tenant
+        TO events INHERIT ALL FLUSH IMMEDIATE;
+      CREATE GENERATOR sampler USING MATERIALIZED STATE events EACH 200ms
+        PARAMETRIZED BY by_tenant
+        TO samples SET tenant = relay_state.events.tenant, seq = relay_state.events.seq
+        FLUSH EACH 500ms MAX BATCH SIZE 1MiB;
+      CREATE SUBSCRIPTION observed TO samples;
+      START;
+      """
+    And http payload is posted to node "node-1" with host "repartition-gen-{{test_id}}.example.com" path "/ingest"
+      """
+      {"tenant":"eta","seq":1}
+      """
+    And http payload is posted to node "node-1" with host "repartition-gen-{{test_id}}.example.com" path "/ingest"
+      """
+      {"tenant":"beta","seq":1}
+      """
+    Then within "15s" the relay subscription receives payloads containing all fragments
+      """
+      "tenant":"eta" | "seq":1
+      "tenant":"beta" | "seq":1
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
+      """
+    Then within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" contains
+      """
+      partitions: 8
+      partition epoch: 2
+      """
+    When http payload is posted to node "node-1" with host "repartition-gen-{{test_id}}.example.com" path "/ingest"
+      """
+      {"tenant":"beta","seq":2}
+      """
+    And http payload is posted to node "node-1" with host "repartition-gen-{{test_id}}.example.com" path "/ingest"
+      """
+      {"tenant":"lambda","seq":1}
+      """
+    And http payload is posted to node "node-1" with host "repartition-gen-{{test_id}}.example.com" path "/ingest"
+      """
+      {"tenant":"eta","seq":2}
+      """
+    Then within "15s" the relay subscription receives payloads containing all fragments
+      """
+      "tenant":"beta" | "seq":2
+      "tenant":"lambda" | "seq":1
+      "tenant":"eta" | "seq":2
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
