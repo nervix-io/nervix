@@ -78,6 +78,7 @@ use nervix_interconnect::domain_stop::StopDrainStatus;
 use nervix_models::StopCuts;
 
 use super::{
+    domain_clock::StoppingEmitters,
     domain_drain::DrainRun,
     domain_stop::{RetainedPayloads, StopTeardown},
     runtime_lifecycle::ExecutionsStop,
@@ -460,6 +461,15 @@ impl Runtime {
                 false
             }
             SaveDrainStep::Confirm => {
+                // Rest retrying emitters before taking the confirming motion and starting the
+                // confirming generation, so no new retry starts after the save confirms rest.
+                self.note_stopping_emitters(domain, StoppingEmitters::Rest);
+                let view = self.observe_stopping_domain(domain);
+                if view.moving() {
+                    self.release_saved_work(domain, passes);
+                    *drain = SaveDrain::Releasing;
+                    return false;
+                }
                 // The motion is the one of a view that showed nothing moving, so whatever arrives
                 // before the generation starts still counts as movement.
                 let mut motion = view.motion;
@@ -656,6 +666,49 @@ mod tests {
             "a domain with nothing in motion and no participant rests in the pass that confirms it"
         );
         assert_eq!(drain, SaveDrain::Rested);
+    }
+
+    #[test]
+    fn a_save_rests_emitters_at_confirmation_and_keeps_them_rested() {
+        let runtime = Runtime::default();
+        let domain = domain("default");
+        crate::runtime::install_test_domain_status(
+            &runtime,
+            &domain,
+            nervix_models::DomainStatus::Running,
+        );
+        runtime.mark_node_saving(DomainsElsewhere::NONE);
+        let lifecycle = runtime
+            .domain_clock_lifecycle(&domain)
+            .assured("the test domain owns a clock lifecycle");
+        assert!(
+            !lifecycle.emitters_rest(),
+            "a save lets retrying emitters run until confirmation"
+        );
+
+        let mut drain = SaveDrain::Releasing;
+        let mut passes = SavePasses::default();
+        assert!(runtime.advance_save_drain(&domain, &mut drain, &mut passes));
+        assert_eq!(drain, SaveDrain::Rested);
+        assert!(
+            lifecycle.emitters_rest(),
+            "confirming a save rests retrying emitters"
+        );
+
+        // Once rested at confirmation, emitters stay rested even if work moves back into sight
+        // and sends the save through another releasing pass.
+        let counters = runtime.node_quiesce_counters(
+            &domain,
+            NodeRef::new(ModelKind::Emitter, named::<ModelName>("out")),
+        );
+        let moving = NodeQuiesceWorkGuard::begin(counters);
+        assert!(!runtime.advance_save_drain(&domain, &mut drain, &mut passes));
+        assert_eq!(drain, SaveDrain::Releasing);
+        assert!(
+            lifecycle.emitters_rest(),
+            "a saving node keeps retrying emitters rested after confirmation"
+        );
+        drop(moving);
     }
 
     /// The single unit of the ingestor `source` of `domain`.
