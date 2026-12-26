@@ -6233,6 +6233,11 @@ test-chaos-held-rows:
 test-chaos-resumed-owner:
     exec bash scripts/chaos/tests/resumed-owner-self-test.sh
 
+# Run the lost-relay-owner option checks, its burst generator, its placement checks and its strict
+# verdict without the other external harness checks.
+test-chaos-lost-relay-owner:
+    exec bash scripts/chaos/tests/lost-relay-owner-self-test.sh
+
 # Run the moved-relay-order option checks, its wave generator, and its per-branch ordering verdict
 # without the other external harness checks.
 test-chaos-moved-relay-order:
@@ -6315,6 +6320,11 @@ test-chaos-traded-keys:
 # the steps it records and its strict verdict without the other external harness checks.
 test-chaos-new-keys:
     exec bash scripts/chaos/tests/new-keys-self-test.sh
+
+# Run the late-switch option checks, its record generator, its answer summaries, its change-ended
+# parsing and its strict verdict without the other external harness checks.
+test-chaos-late-switch:
+    exec bash scripts/chaos/tests/late-switch-self-test.sh
 
 # Run the grown-topic option checks, its record generator, its deployment overlay, how it places a
 # burst, what it reads from a description of the parametrizer and its strict verdict without the other

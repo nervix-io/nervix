@@ -2020,8 +2020,12 @@ A node returns everything it owes another node for that node's deliveries on one
 each delivery's admission outcome, and the progress reports and terminal outcome of every record
 acknowledgement. The stream is a long-lived duplex stream on the management connection, separate
 from every relay body. The node opens it the first time it owes the other node an acknowledgement,
-and keeps it while the other node's target lives. Each acknowledgement is one frame, the encoded
-resolution, charged to the management class until the other node confirms it.
+and keeps it while the management connection and the other node's target live. When that management
+connection begins draining—because a kept peer returned and the relay binding is refreshed,
+credentials rotated, the slot retired, or the transport is stopping—or when the connection's bound
+relay owner ends, the stream closes cleanly and releases its slot immediately so the connection
+finishes draining rather than waiting on an idle stream. Each acknowledgement is one frame, the
+encoded resolution, charged to the management class until the other node confirms it.
 
 The node that receives the stream applies its frames in order. It hands each to its application's
 incoming queue, and for a terminal admission outcome retires the delivery's outbound admission, as
@@ -2650,8 +2654,13 @@ its receiver left while the route that names it is still in force. If that owner
 delivery's body, the delivery is not failed then either, even though it may have asked for its grant
 already: it releases its channel position, its channel and its dispatch permits, which the installer
 and any other change take without waiting for it, and waits until the installation retires its
-channel, until membership lists the former owner live again, as a voter that returns within the
-failover grace keeps its work, or until its admission bound passes. Its producer then delivers the
+channel, until a forced-recovery swap on this node arms deferred lost-owner handoff for that unit,
+until membership lists the former owner live again, as a voter that returns within the
+failover grace keeps its work, or until its admission bound passes. When a forced-recovery swap arms
+deferred lost-owner handoff, unadmitted rows destined for the departed owner are handed over to the
+relay's services on this node (`DeferredOwnerDeliveries`) so the producer finishes immediately
+without stalling upstream swap stages, and the relay's drainer delivers them once in per-branch FIFO
+order as soon as the swap publishes the replacement owner. Otherwise its producer delivers the
 rows to the unit's owner on the current route, which is the returned owner when the route never
 changed, and only the admission bound or this node's own stop fails them.
 

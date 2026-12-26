@@ -59,6 +59,7 @@ Usage:
   just chaos run wasm-reset-owner-loss --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run held-rows --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run resumed-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run lost-relay-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-relay-order --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run relocated-chain --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-timers --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -71,6 +72,7 @@ Usage:
   just chaos run interrupted-takeover --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run traded-keys --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run new-keys --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run late-switch --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run grown-topic --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run twice-grown-topic --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run reset-moving-keys --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -332,6 +334,9 @@ held-rows  A burst of notifications out of order from an acknowledged and an una
 resumed-owner  A server that is paused until the cluster takes it for lost and moves its work, while it
                holds the records an error arm collected. It resumes and hands them over, judged
                strictly: every record delivered exactly once (three-node)
+lost-relay-owner  A server that owns a relay and a consumer of the upstream relay is killed while
+                  orders flow through a staying junction into the dead relay. Failover moves both in
+                  one swap; judged strictly: every record delivered exactly once (three-node)
 moved-relay-order  Numbered records flow through a relay that RELOCATE and DRAIN NODE move while a
                    reader on a third server is held up with a full queue, judged strictly: every
                    record delivered exactly once in per-branch sequence order (three-node)
@@ -374,6 +379,10 @@ traded-keys  Changes of a partition count in which two partitions take keys over
 new-keys  New customers after a change of a partition count ended and DRAIN NODE moved the partitions
           that would have held them before, with the graph, sources and strict verdict of traded-keys
           (three-node)
+late-switch  New customers whose first payments arrive at a server that switches to a new partition
+             count later than the partition owners, then every accepted payment repeated, judged
+             strictly: every first payment once, no repeated payment, and every change ended
+             (three-node)
 grown-topic  A Kafka topic that gets more partitions, and then the orders of 64 customers from their
              former and their new partition side by side, judged strictly: Nervix still remembers the
              first order and the row of every customer, every new order is delivered exactly once and
@@ -500,7 +509,7 @@ case "${command_name}" in
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | grown-topic | twice-grown-topic | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows | crowded-links | crowded-sender)
+            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | twice-grown-topic | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows | crowded-links | crowded-sender)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             slow-replica | interrupted-copy | stale-claim | interrupted-takeover)
@@ -513,7 +522,7 @@ case "${command_name}" in
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal \
-                | held-rows | resumed-owner | moved-relay-order | reset-moving-keys | backup-moving-keys)
+                | held-rows | resumed-owner | lost-relay-owner | moved-relay-order | reset-moving-keys | backup-moving-keys)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             moved-timers | stopped-timers | unplaced-reader)
