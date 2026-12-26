@@ -670,7 +670,8 @@ seeds twice each, in fresh processes; the sweep replaces the seeds without weake
 | window section partition and repair | `transport::backup::window_sections_larger_than_the_bulk_budget_stream_across_a_partition` | 103 | 320 s / 400,000 / 90 s | The same fences and faults for three window groups of input rows and argument columns, each section classified by its own kind; 36 MiB, beyond the 32 MiB bulk budget, streams in 64 KiB chunks and installs as one parametrized window checkpoint |
 | backup owner restart during transfer | `transport::backup::restart_during_backup_transfer_discards_the_process_stage` | 102 | 320 s / 400,000 / 90 s | An incomplete section cannot finish after owner restart, and the replacement process has no prior capture stage |
 | backup inventory partition and held link | `transport::backup::backup_inventory_is_bounded_across_a_partition_and_a_held_link` | 104 | 85 s / 100,000 / 90 s | An inventory request across a partition, and another across a held link, each fails at the backup's five-second ceiling; after repair and after release the capture owner lists its complete six-section stage unchanged, from its single capture |
-| stalled peer isolation | `transport::isolation::stalled_peer_cannot_consume_unrelated_capacity_or_leak_reservations` | 91–93 | 120 s / 120,000 / 120 s | A stalled peer holds only its own connection's slots, unrelated work progresses, and every reservation is released |
+| stalled peer isolation | `transport::isolation::stalled_peer_cannot_consume_unrelated_capacity_or_leak_reservations` | 91–93 | 120 s / 120,000 / 120 s | A stalled peer holds only its own connection's lane and transfer slots, unrelated work progresses, and every reservation is released |
+| delayed link pacing | `transport::delayed_link::progress_cancellations_and_status_queries_keep_the_pace_of_a_180ms_link` | 181, 183 | 30 s / 50,000 / 90 s | Over a 180 ms one-way link delay, 48-call bursts of application progress reports, relay cancellations and relay admission status queries each complete within one second on their own long-lived joint streams, rather than serializing in multi-round-trip waves behind fixed stream counts |
 | join refusal across a partition | `transport::prerequisites::a_joiner_beyond_the_heartbeat_bound_is_refused_once_a_partition_heals` | 111 | 30 s / 50,000 / 90 s | A joiner whose heartbeat is beyond the bound stays joining for three seconds of partition, is refused by its member naming the heartbeat and both values once the partition heals, and counts the refusal under its own reason; the member's own join is untouched, and a compatible latecomer joins through it |
 | rolling heartbeat change | `transport::prerequisites::a_rolling_heartbeat_change_joins_within_the_bound_and_is_refused_beyond_it` | 113 | 30 s / 50,000 / 90 s | Three hosts join; one crashes and restarts with a heartbeat within the bound and rejoins; another crashes and restarts with one beyond the bound and is refused by the first peer it reaches, while the two others stay joined and connected |
 | stale recorded endpoint | `transport::prerequisites::a_recorded_endpoint_another_cluster_now_serves_is_a_stale_route` | 115 | 30 s / 50,000 / 90 s | A node of another cluster that shares the certificate authority serves the endpoint a returning node recorded for a departed member: bootstrapping it fails as a stale route naming the endpoint and the member, counts no prerequisite refusal and leaves the node joining, and the node then joins through a recorded member that still answers |
@@ -794,15 +795,16 @@ host checks its pool connections per peer, leased streams per connection, admiss
 and subquota, and memory budgets against their configured bounds, and the jobs each CPU semaphore
 runs against its permits.
 
-Key transitions assert exact values. The stalled peer holds all 34 shared management streams of its
-connection while liveness, cancellation, and discovery still use the reserved streams, and one more
-shared operation waits for a stream until its caller's own deadline. A burst of eleven shared bulk
-requests encodes one at a time, because each leases the peer's one shared bulk stream before it
-encodes: the other ten wait for that stream holding no copy, and a liveness request goes ahead in
-the same pass. These requests and their answers are small, so each is encoded and decoded in the
-poll that handles it, taking no data-path permit, and every one is answered. Unread 2 MiB resource streams stop at one
-bulk receive window each, which the stalled peer backs with one `bulk_window` reservation per
-stream. They keep their admission and the chunk their window refused for as long as the stalled
+Key transitions assert exact values. The stalled peer holds 34 concurrent shared management
+operations on the connection's single shared joint stream while liveness, consensus, cancellation,
+and discovery keep answering on their own isolated lanes, and one more shared operation expires at
+its caller's deadline and withdraws cleanly at the stalled peer. A burst of eleven shared bulk
+requests shares one joint bulk stream while a liveness request goes ahead in the same pass; the
+requests and their answers are small, so each is encoded and decoded in the poll that handles it,
+taking no data-path permit, and every one is answered. The stalled peer's `bulk_window` budget backs
+two concurrent bulk transfer streams, so two unread 2 MiB resource streams fill those two transfer
+slots and stop at one bulk receive window each while a third waits for a slot until its caller's
+deadline. They keep their admission and the chunk their window refused for as long as the stalled
 peer lives, thirty simulated seconds included, and once it reads them they complete and return every
 admission, window and byte.
 The held relay reserves its exact body, largest decoded batch, and scratch, plus its retained grant

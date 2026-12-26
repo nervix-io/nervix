@@ -104,7 +104,7 @@ impl ReadStateTablePage {
 impl InterconnectStreamRequest for ReadStateTablePage {
     const NAME: &'static str = "read_state_table_page";
     const CLASS: PoolClass = PoolClass::Bulk;
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Snapshot;
+    const SUBQUOTA: RequestSubquota = RequestSubquota::Transfer;
 }
 
 /// What one page holds. Its rows follow in Arrow bodies, which have the fields the table's state

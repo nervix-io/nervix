@@ -50,9 +50,8 @@ use std::{
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use meticulous::ResultExt as _;
 use nervix_interconnect::{
-    CHECKPOINT_FETCHES_PER_PEER, EntityGatePurpose, HANDOFF_CAPTURES_PER_PEER,
-    PublicationRehearsalRequest, PublicationRehearsalStep, RehearsedParkedRecords, RehearsedShare,
-    RemoteOperationFailure,
+    EntityGatePurpose, PublicationRehearsalRequest, PublicationRehearsalStep,
+    RehearsedParkedRecords, RehearsedShare, RemoteOperationFailure,
 };
 use nervix_models::{ClusterNodeName, DomainName, NodeRef, NodeUnitRef};
 use nervix_primitives::{
@@ -380,12 +379,10 @@ impl RehearsalStage for ClusterStage<'_> {
         }
     }
 
-    fn captures_at_once(&self, node: &ClusterNodeName) -> Option<usize> {
-        // What this node owns it captures itself, without a request.
-        if node == self.service.inner.consensus.local_node_id() {
-            return None;
-        }
-        Some(HANDOFF_CAPTURES_PER_PEER)
+    fn captures_at_once(&self, _node: &ClusterNodeName) -> Option<usize> {
+        // Ownership-handoff captures travel on the replication pool's shared joint stream, so no
+        // fixed per-peer stream count caps them.
+        None
     }
 
     async fn copy_state(&self, copy: &UnitCopy, share: RehearsedShare) {
@@ -577,11 +574,12 @@ impl SessionServiceImpl {
                 shares,
                 recipient,
             } => {
-                // Another node fetches the shares from this one, and only so many at a time.
+                // Another node fetches the shares from this one within the bulk transfer stream
+                // capacity its receive-window budget backs.
                 let at_once = if recipient == *self.inner.consensus.local_node_id() {
                     units.len()
                 } else {
-                    CHECKPOINT_FETCHES_PER_PEER
+                    self.inner.interconnect.bulk_transfer_stream_capacity()
                 };
                 runtime
                     .rehearse_state_reads(domain, &units, shares, at_once)
