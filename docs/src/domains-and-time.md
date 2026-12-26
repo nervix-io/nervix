@@ -190,13 +190,23 @@ A `STOP` is graceful and has no time limit of its own. It runs in this order:
    acknowledgements was told of every record whose delivery the stop waited for, and `START` brings
    none of them again. A confirmation the transport refuses, or does not answer by its deadline,
    ends there, and the transport delivers that record again after `START`.
+
+   Once every node has finished releasing work in motion and the stop begins confirming that nothing
+   still moves, processors that start results on a timer — windows and WASM guests — come to rest
+   and branch expiration pauses on every node. A result that falls due from that point on stays in
+   the branch's saved state instead of entering a graph that is about to end: `START` restores that
+   state and sends the result once. If `STOP CANCEL AFTER` or `CANCEL` calls the stop off instead,
+   the resting units wake up with the domain and send what fell due meanwhile, once.
 3. **Held work is cut and reported.** Work that cannot move on does not hold the stop open: messages
    a `REQUIRED WAIT` retains, records an emitter holds for a retry with those that waited behind
    them, and rows a reorderer or correlator holds until their time or their partner. Until each kind
    has a saved form, the stop cuts it as stopping always has: its sources hear "not processed", so
    an acknowledged source delivers it again after `START` and a `MODE NO ACK` source loses it. The
    rows a window retains are not held work: the window confirmed each as it admitted it, so they
-   stay in its saved state, nothing about them is cut and no source sends them again. A reorderer
+   stay in its saved state, nothing about them is cut and no source sends them again. Because
+   windows and WASM guests rest once confirmation begins, a result that falls due between
+   confirmation and teardown stays in that saved state too, so the stop cuts nothing for it and
+   `START` sends it once. A reorderer
    saves the rows it holds only so that a crash does not lose them: the stop cuts them, and its last
    copy is an empty one, so no row returns beside the one its source sends again. What an
    ingestor's pause buffer still retains at the stop is discarded.

@@ -335,6 +335,13 @@
           "run": ["stopped-confirmations", "--nodes", "3"]
         },
         {
+          "id": "stopped-timers",
+          "shard": 12,
+          "budget_minutes": 12,
+          "note": "domain STOPs while open windows behind a slow-flushing junction fall due between confirmation and teardown",
+          "run": ["stopped-timers", "--nodes", "3"]
+        },
+        {
           "id": "iceberg-commit-drop-1",
           "shard": 15,
           "budget_minutes": 8,

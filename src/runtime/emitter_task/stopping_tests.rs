@@ -987,7 +987,7 @@ mod shuttle_checks {
                 let_the_raced_work_go_on().await;
             }
             asked_before = true;
-            let confirming = runtime.confirm_stopping_domain(domain);
+            let confirming = runtime.confirm_stopping_domain(domain, 1);
             if !confirming.moving() {
                 let settled = runtime.settle_stopping_domain(domain, |_| {}).await;
                 if settled.rests_since(&confirming) {

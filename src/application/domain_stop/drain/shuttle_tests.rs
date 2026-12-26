@@ -155,7 +155,7 @@ impl StoppingNode {
             self.settling.store(true, Ordering::SeqCst);
         }
         let applied = self.received.wait_until_applied();
-        take_drain_step(&self.runtime, applied, domain, step, progress).await
+        take_drain_step(&self.runtime, applied, domain, 1, step, progress).await
     }
 }
 

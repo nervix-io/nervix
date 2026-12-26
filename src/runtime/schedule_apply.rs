@@ -297,11 +297,16 @@ impl Runtime {
                 continue;
             };
             let status = state.status.clone();
+            let stopping_began_at = state.stopping_began_at;
             drop(state);
-            if let nervix_models::DomainStatus::Running | nervix_models::DomainStatus::Stopping =
-                status
-            {
-                self.let_units_run_on(domain, pass.revision);
+            match status {
+                nervix_models::DomainStatus::Running => {
+                    self.let_units_run_on(domain, pass.revision);
+                }
+                nervix_models::DomainStatus::Stopping => {
+                    self.let_unrested_stopping_units_run_on(domain, stopping_began_at);
+                }
+                nervix_models::DomainStatus::Paused | nervix_models::DomainStatus::Stopped => {}
             }
         }
     }
@@ -417,6 +422,7 @@ impl Runtime {
             return Ok(());
         };
         let domain_status = domain_state.status.clone();
+        let stopping_began_at = domain_state.stopping_began_at;
         let desired = StandingExecution::committed(&domain_state);
         drop(domain_state);
 
@@ -452,10 +458,14 @@ impl Runtime {
             self.retire_unassigned_ingestors(domain, pass.local_node_id)
                 .await;
         }
-        if let nervix_models::DomainStatus::Running | nervix_models::DomainStatus::Stopping =
-            domain_status
-        {
-            self.let_units_run_on(domain, pass.revision);
+        match domain_status {
+            nervix_models::DomainStatus::Running => {
+                self.let_units_run_on(domain, pass.revision);
+            }
+            nervix_models::DomainStatus::Stopping => {
+                self.let_unrested_stopping_units_run_on(domain, stopping_began_at);
+            }
+            nervix_models::DomainStatus::Paused | nervix_models::DomainStatus::Stopped => {}
         }
 
         if !desired.passive_only && !matches!(delta, ExecutionDelta::Unchanged) {

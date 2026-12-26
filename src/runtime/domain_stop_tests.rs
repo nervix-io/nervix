@@ -328,7 +328,7 @@ async fn a_node_takes_no_drain_step_before_it_applied_the_stop() {
     // The stop's owner can ask before this node applied the stop. The node answers with its view
     // and releases nothing: an emitter that still sees the domain running would take the flush for
     // an ordinary drain's and wait out an unavailable destination.
-    let early = runtime.confirm_stopping_domain(&domain);
+    let early = runtime.confirm_stopping_domain(&domain, 2);
     let early_generation = flush
         .pending_completion()
         .assured("the domain's flush coordinator stays open while the domain runs");
@@ -368,7 +368,7 @@ async fn a_node_takes_no_drain_step_before_it_applied_the_stop() {
         completion.complete();
     }
 
-    let applied = runtime.confirm_stopping_domain(&domain);
+    let applied = runtime.confirm_stopping_domain(&domain, 2);
     let confirming = flush
         .pending_completion()
         .assured("the domain's flush coordinator stays open while the domain stops");

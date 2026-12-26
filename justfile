@@ -6227,6 +6227,12 @@ test-chaos-relocated-chain:
 test-chaos-moved-timers:
     exec bash scripts/chaos/tests/moved-timers-self-test.sh
 
+# Run the stopped-timers option checks, its load generator, its node placement, its target STOP
+# timing, its expected results, its count of windows due during round STOPs and its strict verdict
+# without the other external harness checks.
+test-chaos-stopped-timers:
+    exec bash scripts/chaos/tests/stopped-timers-self-test.sh
+
 # Run the credential-renewal option checks, its in-place file replacement, its certificate probe
 # against local TLS 1.3 servers that ask for a client certificate, and its verdict over passing,
 # symptomatic and unjudgeable evidence, without the other external harness checks or Docker.

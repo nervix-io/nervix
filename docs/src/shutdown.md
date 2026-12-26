@@ -838,7 +838,11 @@ Each domain therefore advances independently through three states:
 
 An installation that ended meanwhile sends every domain back to `Releasing`, and so does work in
 motion that becomes visible in a domain that rested, because the save goes on only once every domain
-rests at the same time.
+rests at the same time. Entering `Confirming` puts timed processor units (windows and WASM guests)
+to rest and holds branch expiration on this node until it stops: any timer turn that had already
+started before observing rest shows in the re-observed view and returns the domain to `Releasing`,
+while any result that falls due afterwards stays in the branch's saved state for whoever continues
+the domain.
 
 The save puts no time limit on this wait. A domain that never rests, because a step never returns
 or a disk stops answering, holds the save until the platform that supervises the node ends it. So
@@ -1706,10 +1710,12 @@ while the graph and the domain clock keep running. The owner then drains across 
 rounds, as a backup cut does, asking every node at once over the [drain
 exchange](./interconnect.md#drain-exchange). First each node holds the release step: it releases
 the work in motion it holds with force-flush generations and announces each new view of the domain,
-until every node's newest view shows none. Every node then starts the generation that confirms
-nothing is still moving, and answers the settling step once that generation completed on it, or as
-soon as it holds work in motion again. The round rests when every settled view is quiet with every
-obligation complete, and no relay of any node admitted a batch, and no acknowledgement set out from
+until every node's newest view shows none. Every node then takes the confirming step: it puts its
+timed processor units (windows and WASM guests) to rest for the stop's `began_at_revision`, holds
+branch expiration across `Stopping` and `Stopped`, reads its view so any timer turn already under
+way shows as motion, and starts the generation that confirms nothing is still moving. It answers
+the settling step once that generation completed on it, or as soon as it holds work in motion
+again. The round rests when every settled view is quiet with every obligation complete, and no relay of any node admitted a batch, and no acknowledgement set out from
 any node, between its confirming view and its settled one; any other round starts again from the
 release step. An acknowledgement that crosses nodes shows on the node that sent it until the other
 node queued it, and on the other node once that node applied it, so a node that is asked to settle
@@ -1721,9 +1727,14 @@ with every owner of the domain's work, so it looks at the domain again only when
 or an owner came or went, never on a timer, and it starts a further generation only once work moved
 since it requested the previous one. A node that holds the release step before it applied the stop
 announces its view and releases nothing, starting no generation until it has applied the stop, which
-it does as soon as it applies the stopping record. Each of its ingestors that still admits holds the
+it does as soon as it applies the stopping record. On the confirming step before it applied the
+stop, it still rests its timed units (unless a revision at or after `began_at_revision` already let
+the domain run on after a cancelled stop) and flushes only newly rested WASM guests, leaving
+emitters untouched until it applies the stop. Each of its ingestors that still admits holds the
 drain open in that view, while a node with no intake and nothing in motion does not hold it open,
-even while its installation of the stop waits. A node whose question ends without an answer holds
+even while its installation of the stop waits. If a stop is called off, applying the running
+revision at or after `began_at_revision` wakes every resting unit and rejects any late confirming
+question of the cancelled stop. A node whose question ends without an answer holds
 the domain stopping, as one that holds work in motion does, and is asked again once it can answer: a
 node that left once it is live again, and any other once the run the question reached ended. A node
 the schedule assigns the domain's work holds the stop open while it does not answer, and a node that

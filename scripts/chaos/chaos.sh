@@ -69,6 +69,7 @@ Usage:
   just chaos run paused-endpoint --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-requests --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-confirmations --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run stopped-timers --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run iceberg-commit-drop --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run paused-subscriber --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run kept-connections --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -355,6 +356,9 @@ stopped-confirmations  Four domain STOPs, each of which delivers the records an 
                        Kafka source that waits for their delivery runs on another node, behind a slow
                        link, judged strictly: the source has confirmed everything once the STOP
                        answers, and every record is delivered exactly once (three-node)
+stopped-timers  Eight domain STOPs while open windows behind a slow-flushing junction fall due
+                between the stop's confirmation and teardown on another node behind a slow link,
+                judged strictly: no cut reported, every result once after START (three-node)
 iceberg-commit-drop  Drops an Iceberg emitter while the filesystem of its staging is frozen, so the
                      commit its catalog applied waits there to remove its staging file, judged
                      by the answer to every post that waited for the commit: each must be 200, the
@@ -453,7 +457,7 @@ case "${command_name}" in
                 | held-rows | backup-moving-keys)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            moved-timers)
+            moved-timers | stopped-timers)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             *)

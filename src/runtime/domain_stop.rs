@@ -325,18 +325,29 @@ impl Runtime {
         }
     }
 
-    /// The confirming step of a stop's drain: reads this node's view, and then starts the
-    /// force-flush generation that confirms nothing is still moving, unless this node has not
-    /// applied the stop yet.
+    /// The confirming step of a stop's drain: puts timed processor units (windows and WASM guests)
+    /// to rest for the stop that began at `began_at_revision`, reads this node's view, and then
+    /// starts the force-flush generation that confirms nothing is still moving, unless this node
+    /// has not applied the stop yet (in which case only newly rested WASM guests are flushed).
     ///
-    /// The view comes first because a participant counts as at work while it handles the
-    /// generation. A view read afterwards takes that for work that moved, and the round for one to
-    /// start again. The settled view is compared with this one, so whatever arrives between this
-    /// view and the generation it precedes still shows as motion.
-    pub(crate) fn confirm_stopping_domain(&self, domain: &DomainName) -> StopDrainStatus {
+    /// Putting timed units to rest comes before reading the view so any timer turn that started
+    /// before observing [`UnitCourse::Rests`] shows in the view, while any turn starting later
+    /// leaves its due result in saved state. The view comes before starting the flush generation
+    /// because a participant counts as at work while it handles the generation: a view read
+    /// afterwards takes that for work that moved, and the round for one to start again. The
+    /// settled view is compared with this one, so whatever arrives between this view and the
+    /// generation it precedes still shows as motion.
+    pub(crate) fn confirm_stopping_domain(
+        &self,
+        domain: &DomainName,
+        began_at_revision: u64,
+    ) -> StopDrainStatus {
+        let guests = self.begin_stopping_rest(domain, began_at_revision);
         let view = self.observe_stopping_domain(domain);
         if self.applied_stop(domain) {
             self.force_flush_domain(domain);
+        } else if !guests.is_empty() {
+            self.flush_guests(domain, &guests);
         }
         view
     }

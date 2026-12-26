@@ -1131,6 +1131,10 @@ impl Runtime {
                 endpoint_routes,
                 node_tasks,
                 units_run_on_since: None,
+                units_rest_since: self
+                    .domain_clock_lifecycle(domain)
+                    .ok()
+                    .and_then(|clock| clock.stop_units_rest()),
                 emitter_tasks,
                 generator_tasks,
                 reingestor_tasks,
@@ -1341,6 +1345,7 @@ impl Runtime {
             endpoint_routes,
             node_tasks: HashMap::default(),
             units_run_on_since: None,
+            units_rest_since: None,
             emitter_tasks: HashMap::default(),
             generator_tasks: HashMap::default(),
             reingestor_tasks: HashMap::default(),
