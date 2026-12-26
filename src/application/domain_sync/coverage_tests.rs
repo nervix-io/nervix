@@ -649,7 +649,7 @@ fn only_the_graph_nodes_of_the_request_are_covered_until_they_are_dropped() {
         "it was created afterwards"
     );
 
-    altered.scheduled = None;
+    altered.committed.scheduled = None;
     coverage.look(&altered);
     assert_eq!(coverage.partitions().count(), 0);
 }
