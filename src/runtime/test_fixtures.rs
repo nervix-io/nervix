@@ -14,6 +14,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
     num::NonZeroUsize,
 };
 
@@ -542,18 +543,18 @@ pub(super) async fn attach_loopback_cluster_over(
     node_id: &ClusterNodeName,
     interconnect: Transport,
 ) -> ClusterNodeIncarnation {
-    let cluster = loopback_member(node_id, &interconnect, None).await;
+    let cluster = start_loopback_member(node_id, &interconnect, None).await;
     let incarnation = cluster.local_incarnation();
     runtime.attach_remote_dispatcher(Arc::new(cluster), interconnect);
     incarnation
 }
 
-/// The member `node_id` of a cluster on loopback, reached on `interconnect`. It joins through
-/// `bootstrap` when that names a member, and is the cluster's one node otherwise.
-pub(super) async fn loopback_member(
+/// Starts `node_id` as a member of the loopback cluster that the member listening at `seed` belongs
+/// to, or of one of its own without a seed. It gossips over `interconnect`, its transport.
+pub(super) async fn start_loopback_member(
     node_id: &ClusterNodeName,
     interconnect: &Transport,
-    bootstrap: Option<std::net::SocketAddr>,
+    seed: Option<SocketAddr>,
 ) -> crate::cluster::ClusterHandle {
     // Nothing serves gRPC or the web console in a runtime test. Gossip only announces these
     // addresses, so they name the interconnect listener.
@@ -569,7 +570,7 @@ pub(super) async fn loopback_member(
             interconnect_addr,
         ),
         interconnect_advertise_addr: interconnect_addr.into(),
-        bootstrap_host: bootstrap.map(|member| member.to_string()),
+        bootstrap_host: seed.map(|seed| seed.to_string()),
         recovered_members: Default::default(),
         interconnect: interconnect.clone(),
         membership: crate::cluster::MembershipSettings::default(),
@@ -579,6 +580,24 @@ pub(super) async fn loopback_member(
     })
     .await
     .expect("a member of a loopback cluster should start")
+}
+
+/// Tells the node of `sender` that the committed record of `receiver`'s node takes no relay batch
+/// whose body is longer than `relay_batch_bytes`.
+pub(super) fn commit_relay_batch_bound(
+    sender: &Transport,
+    receiver: &Transport,
+    relay_batch_bytes: u64,
+) {
+    let node = receiver.node_id().clone();
+    let mut bounds = receiver.local_receive_bounds();
+    bounds.relay_batch_bytes =
+        std::num::NonZeroU64::new(relay_batch_bytes).expect("a committed bound is not zero");
+    let mut record = nervix_arbitrary::Arbitrary::new(&[], nervix_arbitrary::Domain::Vocabulary)
+        .node_capability_record();
+    record.identity = ClusterNodeIdentity::new(node.clone(), ClusterNodeIncarnation::new(1));
+    record.capabilities.receive = bounds;
+    sender.publish_peer_capabilities(&BTreeMap::from([(node, record)]));
 }
 
 /// Makes each of two loopback transports dial the other, as membership does for the nodes of one

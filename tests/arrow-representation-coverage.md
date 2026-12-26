@@ -43,7 +43,7 @@ stream for each of the four.
 
 | Representation | Target | Complete oracle |
 | --- | --- | --- |
-| Relay body: one Arrow IPC section of a relay batch, decoded against the relay's schema or without one | `runtime-arrow-bodies` | The decoded batch is the encoded one; a body of several sections is refused by the decoders that take one section and concatenated by the one that takes any number; no charge outlives a body |
+| Relay body: one Arrow IPC section of a relay batch, decoded against the relay's schema or without one | `runtime-arrow-bodies` | The decoded batch is the encoded one; a body of several sections is refused by the decoders that take one section and concatenated by the one that takes any number; the bytes a sender states for its rows are those the decoded rows carry, beside validity bits the body leaves out; no charge outlives a body |
 | Sealed snapshot section: one Arrow IPC section of a runtime snapshot | `runtime-arrow-bodies` | The decoded section is the encoded batch under its expected schema |
 | Damaged relay bodies and snapshot sections | `runtime-arrow-bodies-malformed` | `Framing` with the defect of the stream's framing, `Decode`, `TooManySections`, `NoSection` or `DecodedTooLarge`, never `Admission` or `Execution`; or a batch of the expected schema that encodes and decodes back to itself |
 | Producer batch: the canonical Arrow IPC stream the client library writes and the node decodes | `client-producer-batches` | The decoded batch is the submitted one; the client library and the node map the ingestor's fields to one Arrow schema; limits equal to the batch admit it and one row or byte less refuses it with the size and the limit |

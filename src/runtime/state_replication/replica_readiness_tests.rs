@@ -29,7 +29,7 @@ use crate::{
         state_checkpoint_transfer::CheckpointTransferError,
         state_replication::replica_and_owner_fixtures::ReplicaAndOwner,
         test_fixtures::{
-            branch_lifecycle_snapshot, domain, loopback_member, named, scheduled_model,
+            branch_lifecycle_snapshot, domain, named, scheduled_model, start_loopback_member,
             string_branch_key, tenant_parametrizer_schedule, test_execution_revision,
         },
     },
@@ -543,7 +543,7 @@ impl ReplicaRun {
         owner: &Transport,
     ) -> Self {
         let (transport, received) = authority.receiving_interconnect("test", replica).await;
-        let member = loopback_member(replica, &transport, Some(owner.local_addr())).await;
+        let member = start_loopback_member(replica, &transport, Some(owner.local_addr())).await;
         Self {
             transport,
             member,
@@ -580,7 +580,7 @@ impl OwnerAndReplica {
         let owner = named::<ClusterNodeName>("node-1");
         let replica = named::<ClusterNodeName>("node-2");
         let owner_transport = authority.interconnect("test", &owner).await;
-        let cluster = Arc::new(loopback_member(&owner, &owner_transport, None).await);
+        let cluster = Arc::new(start_loopback_member(&owner, &owner_transport, None).await);
         let runtime = Runtime::default();
         runtime.attach_remote_dispatcher(cluster.clone(), owner_transport.clone());
         let run = ReplicaRun::start(&authority, &replica, &owner_transport).await;
