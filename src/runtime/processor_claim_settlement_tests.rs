@@ -131,6 +131,7 @@ fn installed_claim_from(key: &BranchKey, incarnation: u64, copies: LocatedKey) -
             incarnation,
             last_activity: Timestamp::from_unix_nanos(1_000),
             claimed_copy: None,
+            checkpoint: None,
         }),
         copies,
         offer: None,

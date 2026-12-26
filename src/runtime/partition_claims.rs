@@ -1021,6 +1021,8 @@ pub(super) enum PartitionClaimError {
     Restore { branch: BranchScope },
     #[error("the released row of {branch} is not a row of the relay's schema")]
     ReleasedRow { branch: BranchScope },
+    #[error("the unit's moves ended before the claim completed")]
+    Ended,
 }
 
 /// The interconnect request that carries a step of a claim, and with it the streams the step can
@@ -1457,6 +1459,7 @@ impl Runtime {
                 holder.wait.arm();
             }
             let error = match attempt().await {
+                Ok(_) if ended.is_cancelled() => return None,
                 Ok(done) => return Some(Ok(done)),
                 Err(error) => error,
             };
@@ -1548,6 +1551,7 @@ impl Runtime {
         error: &Report<PartitionClaimError>,
     ) -> ClaimStepWait {
         match error.current_context() {
+            PartitionClaimError::Ended => ClaimStepWait::Ended,
             PartitionClaimError::TopologyChanged { .. }
             | PartitionClaimError::UnitUnowned { .. } => ClaimStepWait::Revision,
             PartitionClaimError::Install { .. } if error.contains::<StateIdentityError>() => {
@@ -1655,8 +1659,8 @@ impl Runtime {
     }
 }
 
-/// Whether a released checkpoint could not be fetched because its holder's node no longer serves the
-/// placement it was released under.
+/// Whether a released checkpoint could not be fetched because its holder's assignment, revision,
+/// or history changed before the transfer opened.
 fn released_state_is_gone(error: &Report<PartitionClaimError>) -> bool {
     if let Some(request) = error.downcast_ref::<RequestError>() {
         return request.is_stream_precondition_change();
@@ -1664,6 +1668,9 @@ fn released_state_is_gone(error: &Report<PartitionClaimError>) -> bool {
     matches!(
         error.downcast_ref::<RemoteOperationFailure>(),
         Some(RemoteOperationFailure::Unavailable { .. })
+    ) || matches!(
+        error.downcast_ref::<super::state_checkpoint_transfer::CheckpointTransferError>(),
+        Some(super::state_checkpoint_transfer::CheckpointTransferError::PreconditionChanged { .. })
     )
 }
 

@@ -377,6 +377,7 @@ fn claims_racing_the_saves_of_their_lifecycle() {
                                 incarnation,
                                 last_activity: Timestamp::from_unix_nanos(1_000),
                                 claimed_copy: None,
+                                checkpoint: None,
                             }),
                             offer: None,
                         },
@@ -552,6 +553,7 @@ fn an_offered_key_racing_its_record_and_the_save_of_its_lifecycle() {
                             incarnation: 1,
                             last_activity: Timestamp::from_unix_nanos(1_000),
                             claimed_copy: None,
+                            checkpoint: None,
                         }),
                         offer,
                     })
@@ -603,6 +605,7 @@ fn a_claimed_branchs_build_racing_a_reset() {
                 .send(ProcessorNodeCommand::PartitionClaim(
                     ClaimProgress::Claimed {
                         key: claimed,
+                        copies: LocatedKey::only_in(HOLDER),
                         result: Ok(ClaimedKey::Installed {
                             origin: ClaimOrigin {
                                 holder: HOLDER,
@@ -610,6 +613,8 @@ fn a_claimed_branchs_build_racing_a_reset() {
                             },
                             incarnation: 1,
                             last_activity: Timestamp::from_unix_nanos(1_000),
+                            claimed_copy: None,
+                            checkpoint: None,
                         }),
                         offer: None,
                     },
@@ -1027,6 +1032,83 @@ fn forgets_racing_the_saves_of_their_lifecycle() {
 #[test]
 fn shuttle_a_forget_is_confirmed_only_once_the_stored_lifecycle_no_longer_names_its_key() {
     check_interleavings(forgets_racing_the_saves_of_their_lifecycle);
+}
+
+/// An in-flight fetch racing a schedule revision that moves the holder to another server, and a
+/// cancellation of the claimant's own moves, must always terminate without deadlock: either the
+/// move wakes `until_holder_owner_changes` or the cancellation ends the wait.
+fn fetch_wait_racing_holder_move_and_unit_end() {
+    shuttle::future::block_on(async {
+        let runtime = Runtime::default();
+        let domain = domain("default");
+        install_unpaced_test_domain(&runtime, &domain);
+        let entity = NodeRef::new(ModelKind::Deduplicator, named::<ModelName>("distinct"));
+        let old_owner = named::<nervix_models::ClusterNodeName>("node-1");
+        let new_owner = named::<nervix_models::ClusterNodeName>("node-2");
+        let mut initial = test_execution_revision(&domain, Vec::new());
+        place_test_units(&mut initial, &entity, [HOLDER], &old_owner);
+        install_test_domain_revision(&runtime, &domain, initial, DomainRoutingSnapshot::default());
+
+        let ended = CancellationToken::new();
+        let mover = nervix_primitives::task::spawn({
+            let runtime = runtime.clone();
+            let domain = domain.clone();
+            let entity = entity.clone();
+            let new_owner = new_owner.clone();
+            async move {
+                let mut next = test_execution_revision(&domain, Vec::new());
+                place_test_units(&mut next, &entity, [HOLDER], &new_owner);
+                install_test_domain_revision(
+                    &runtime,
+                    &domain,
+                    next,
+                    DomainRoutingSnapshot::default(),
+                );
+            }
+        });
+        let stopper = nervix_primitives::task::spawn({
+            let ended = ended.clone();
+            async move {
+                ended.cancel();
+            }
+        });
+
+        let mut revisions = runtime.installed_revisions(&domain);
+        let observed = runtime
+            .partition_unit_owner(&domain, &entity, HOLDER)
+            .assured("the holder stays owned across both revisions");
+        if observed == old_owner {
+            nervix_primitives::select! {
+                biased;
+                () = ended.cancelled() => {}
+                () = runtime.until_holder_owner_changes(
+                    &domain,
+                    &entity,
+                    HOLDER,
+                    &observed,
+                    &mut revisions,
+                ) => {
+                    assert_eq!(
+                        runtime
+                            .partition_unit_owner(&domain, &entity, HOLDER)
+                            .assured("the new revision owns the holder"),
+                        new_owner,
+                        "until_holder_owner_changes only returns once the holder moved"
+                    );
+                }
+            }
+        } else {
+            assert_eq!(observed, new_owner);
+        }
+
+        mover.await.assured(MODEL_TASK_JOINS);
+        stopper.await.assured(MODEL_TASK_JOINS);
+    });
+}
+
+#[test]
+fn shuttle_a_fetch_stops_when_its_holder_moves_or_its_unit_ends() {
+    check_interleavings(fetch_wait_racing_holder_move_and_unit_end);
 }
 
 /// The holder is asked to release a key while a WASM state reset replaces the key's guest state
