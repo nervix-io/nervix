@@ -15,12 +15,17 @@ use meticulous::ResultExt as _;
 use nervix_client_wire::{ChoiceTarget, ChoiceValue};
 use nervix_models::{
     DomainName, EmitterEntityCapabilities, EmitterEntityKind, FieldName, HttpEmitterEntity,
-    ModelKind, ModelName, NodeRef,
+    ModelKind, ModelName, NodeRef, PrometheusEmitterEntity, PrometheusHistogramBuckets,
+    PrometheusMetricKind,
 };
 
 use super::{
     ChoiceControl, CreateDialog, CreateDialogProps, CreateKind, CreateSignals,
-    emitter_draft::BodyChoice, ingestor_route_draft::InheritDraft, select_choice,
+    emitter_destination_draft::{EmitterDestinationDraft, MetricChoice},
+    emitter_draft::BodyChoice,
+    emitter_envelope_draft::ValueDraft,
+    ingestor_route_draft::InheritDraft,
+    select_choice,
 };
 
 fn node(kind: ModelKind, name: &str) -> NodeRef {
@@ -213,4 +218,95 @@ fn emitter_questions_keep_output_schema_inputs_and_all_branch_dependencies_separ
                 .is_none()
         );
     });
+}
+
+#[test]
+fn prometheus_exposition_histogram_renders_buckets_and_validates_draft() {
+    super::super::initialize_test_executor();
+    Owner::new().with(|| {
+        let signals = CreateSignals::new();
+        let domain = DomainName::parse("shop").assured("valid domain");
+        let active_domain = RwSignal::new(Some(domain.clone()));
+        let connection_state = RwSignal::new(super::super::ConsoleConnectionState::Waiting);
+        let generation = RwSignal::new(1);
+        let request_tx = RwSignal::new(None);
+        signals.open(
+            CreateKind::Model(ModelKind::Emitter),
+            Some(domain),
+            "global-create-button",
+        );
+        signals.emitter.update(|draft| {
+            draft.choose_kind(EmitterEntityKind::Prometheus(
+                PrometheusEmitterEntity::Exposition,
+            ));
+            draft.destination.metric_kind = Some(MetricChoice::Counter);
+        });
+        let render = || {
+            let dialog = CreateDialog(
+                CreateDialogProps::builder()
+                    .signals(signals)
+                    .active_domain(active_domain)
+                    .connection_state(connection_state)
+                    .session_generation(generation)
+                    .request_tx(request_tx)
+                    .submit(super::ignore_test_submission)
+                    .read_labels(super::ignore_test_label_read())
+                    .known_label_targets(leptos::prelude::Signal::derive(Vec::new))
+                    .build(),
+            );
+            any_spawner::Executor::poll_local();
+            dialog.to_html()
+        };
+        assert!(!render().contains("create-emitter-metric-buckets"));
+
+        signals.emitter.update(|draft| {
+            draft.destination.metric_kind = Some(MetricChoice::Histogram);
+        });
+        assert!(render().contains("create-emitter-metric-buckets"));
+    });
+
+    let base_draft = |buckets: &str| {
+        let mut draft = EmitterDestinationDraft {
+            kind: Some(EmitterEntityKind::Prometheus(
+                PrometheusEmitterEntity::Exposition,
+            )),
+            ..EmitterDestinationDraft::default()
+        };
+        draft.select_reference(&node(ModelKind::Endpoint, "metrics_ep"));
+        draft.metric_name = "latency_seconds".to_owned();
+        draft.metric_help = Some("Request latency".to_owned());
+        draft.metric_kind = Some(MetricChoice::Histogram);
+        draft.metric_buckets = buckets.to_owned();
+        draft.max_series = "128".to_owned();
+        draft.values = vec![ValueDraft {
+            name: "value".to_owned(),
+            expression: "input.elapsed".to_owned(),
+        }];
+        draft
+    };
+
+    let built = base_draft("0.005, 0.1, 1, 10")
+        .build()
+        .expect("valid histogram draft builds");
+    match built {
+        nervix_models::EmitterEntity::Prometheus(nervix_models::PrometheusEmitter::Exposition(
+            exposition,
+        )) => {
+            assert_eq!(
+                exposition.metric.kind,
+                PrometheusMetricKind::Histogram {
+                    buckets: PrometheusHistogramBuckets::parse(vec![0.005, 0.1, 1.0, 10.0])
+                        .expect("valid buckets"),
+                }
+            );
+        }
+        other => panic!("expected Prometheus exposition emitter, got {other:?}"),
+    }
+
+    for invalid in ["", "   ", "0.1, , 1", "1, 1", "2, 1", "+Inf", "NaN", "abc"] {
+        assert!(
+            base_draft(invalid).build().is_err(),
+            "invalid histogram buckets '{invalid}' must be rejected"
+        );
+    }
 }

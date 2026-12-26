@@ -1134,6 +1134,13 @@
           "run": ["resumed-owner"]
         },
         {
+          "id": "moved-relay-order",
+          "shard": 13,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of a relay move while a reader's queue is full; budget estimated before the first CI measurement",
+          "run": ["moved-relay-order"]
+        },
+        {
           "id": "repartition-holder-loss",
           "shard": 18,
           "budget_minutes": 24,
@@ -1153,6 +1160,13 @@
           "budget_minutes": 20,
           "note": "the chaos reproduction of Fatal Stops 02 on the consensus database",
           "run": ["database-failure", "--fault", "consensus-volume"]
+        },
+        {
+          "id": "unplaced-reader",
+          "shard": 12,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of records lost while no node runs a relay's consumer; budget estimated before the first CI measurement",
+          "run": ["unplaced-reader", "--nodes", "3"]
         },
         {
           "id": "node-file-failure",

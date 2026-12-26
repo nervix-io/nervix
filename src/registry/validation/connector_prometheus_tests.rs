@@ -15,8 +15,8 @@
 
 use nervix_models::{
     EmitterBody, EmitterEntity, EmitterValueMapping, PrometheusEmitter,
-    PrometheusExpositionEmitter, PrometheusExpositionMetric, PrometheusMetricKind,
-    PrometheusMetricName,
+    PrometheusExpositionEmitter, PrometheusExpositionMetric, PrometheusHistogramBuckets,
+    PrometheusMetricKind, PrometheusMetricName,
 };
 
 use super::*;
@@ -171,4 +171,100 @@ fn prometheus_exposition_enforces_family_consistency_and_contract_rules() {
             ..
         }
     ));
+
+    // Histogram family agreement: identical buckets pass; differing buckets or kind fail;
+    // 'le' label is refused on histograms (while still permitted on counters/gauges).
+    let latency_buckets =
+        PrometheusHistogramBuckets::parse(vec![0.05, 0.25, 1.0]).expect("valid buckets");
+    let latency_first = make_emitter(
+        "latency_a",
+        "latency_seconds",
+        Some("Request latency"),
+        PrometheusMetricKind::Histogram {
+            buckets: latency_buckets.clone(),
+        },
+        &["route"],
+    );
+    models.insert(Model::Emitter(latency_first));
+
+    let latency_compatible = make_emitter(
+        "latency_b",
+        "latency_seconds",
+        Some("Request latency"),
+        PrometheusMetricKind::Histogram {
+            buckets: latency_buckets,
+        },
+        &["route"],
+    );
+    validate_emitter_publishing_contract(
+        &domain,
+        &ModelName::from(&latency_compatible.name),
+        &models,
+        &latency_compatible,
+    )
+    .expect("compatible second histogram emitter sharing a family is accepted");
+
+    let latency_other_buckets = make_emitter(
+        "latency_mismatch_buckets",
+        "latency_seconds",
+        Some("Request latency"),
+        PrometheusMetricKind::Histogram {
+            buckets: PrometheusHistogramBuckets::parse(vec![0.1, 1.0]).expect("valid buckets"),
+        },
+        &["route"],
+    );
+    let error = validate_emitter_publishing_contract(
+        &domain,
+        &ModelName::from(&latency_other_buckets.name),
+        &models,
+        &latency_other_buckets,
+    )
+    .expect_err("mismatched histogram buckets must be refused");
+    assert!(
+        matches!(
+            error.current_context(),
+            RegistryError::PrometheusMetricFamilyMismatch { reason, .. }
+                if reason.contains("buckets")
+        ),
+        "expected histogram bucket mismatch, got {error:?}"
+    );
+
+    let histogram_le_label = make_emitter(
+        "latency_le_label",
+        "other_latency_seconds",
+        None,
+        PrometheusMetricKind::Histogram {
+            buckets: PrometheusHistogramBuckets::parse(vec![0.1, 1.0]).expect("valid buckets"),
+        },
+        &["le"],
+    );
+    let error = validate_emitter_publishing_contract(
+        &domain,
+        &ModelName::from(&histogram_le_label.name),
+        &models,
+        &histogram_le_label,
+    )
+    .expect_err("reserved le label on histogram must be refused");
+    assert!(matches!(
+        error.current_context(),
+        RegistryError::InvalidConnectorDeclaration {
+            issue: ConnectorDeclarationIssue::ReservedPrometheusHistogramLabel { .. },
+            ..
+        }
+    ));
+
+    let counter_le_label = make_emitter(
+        "counter_le_label",
+        "counter_with_le",
+        None,
+        PrometheusMetricKind::Counter,
+        &["le"],
+    );
+    validate_emitter_publishing_contract(
+        &domain,
+        &ModelName::from(&counter_le_label.name),
+        &models,
+        &counter_le_label,
+    )
+    .expect("'le' remains allowed on non-histogram emitters");
 }

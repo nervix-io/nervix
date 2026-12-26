@@ -169,10 +169,14 @@ fn mysql_conflict(draft: &mut EmitterDestinationDraft, value: &MySqlConflictActi
 fn prometheus_exposition(draft: &mut EmitterDestinationDraft, value: &PrometheusExpositionEmitter) {
     draft.metric_name = value.metric.name.to_string();
     draft.metric_help = value.metric.help.clone();
-    draft.metric_kind = Some(match value.metric.kind {
-        PrometheusMetricKind::Counter => MetricChoice::Counter,
-        PrometheusMetricKind::Gauge => MetricChoice::Gauge,
-    });
+    match &value.metric.kind {
+        PrometheusMetricKind::Counter => draft.metric_kind = Some(MetricChoice::Counter),
+        PrometheusMetricKind::Gauge => draft.metric_kind = Some(MetricChoice::Gauge),
+        PrometheusMetricKind::Histogram { buckets } => {
+            draft.metric_kind = Some(MetricChoice::Histogram);
+            draft.metric_buckets = buckets.to_canonical_plexus();
+        }
+    }
     draft.max_series = value.max_series.to_string();
     draft.values = mappings(&value.values);
     draft.labels = mappings(&value.labels);

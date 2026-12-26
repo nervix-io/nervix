@@ -292,6 +292,7 @@ impl ConfiguredFaultInjection {
     pub(in crate::runtime) async fn pause_remote_relay_dispatch_if_armed(
         &self,
         _domain: &DomainName,
+        _routed: bool,
     ) {
     }
 
