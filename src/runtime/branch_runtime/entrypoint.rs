@@ -162,10 +162,10 @@ impl IngestorRouteTask {
         };
         if let Err(error) = self
             .branch_sender
-            .send(BranchHandOver { batch, work })
+            .send(Box::new(BranchHandOver { batch, work }))
             .await
         {
-            let BranchHandOver { batch, work } = error.0;
+            let BranchHandOver { batch, work } = *error.0;
             self.handle_batch_failure(
                 &batch.acks,
                 &Report::new(RouteOutputError::Forward {

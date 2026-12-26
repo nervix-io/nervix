@@ -34,7 +34,70 @@ use nervix_primitives::task::JoinSet;
 use super::*;
 use crate::runtime::reconnect_backoff::AcknowledgementKeepalive;
 
+impl RelayOwnerBranchState {
+    /// Removes every part whose branch the parametrizer partition's table on this node no longer
+    /// holds in the incarnation the part follows, and retires that branch's channels here. A
+    /// part created while the table could not be read follows the incarnation the table holds
+    /// now. A table this node cannot read authorizes no removal.
+    pub(super) fn follow_partition(
+        &mut self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        relay: &RelayName,
+        unit: Unit,
+        services: &RelayBoundaryServices,
+    ) {
+        let Some(parametrizer) = self.parametrizer.as_ref() else {
+            return;
+        };
+        let Ok(view) = runtime.branch_partition_view_for_unit(domain, parametrizer, unit) else {
+            return;
+        };
+        let physical_node_id = self.physical_node_id.as_ref();
+        self.instances.retain(|key, part| {
+            let held = view.entry(key).map(|entry| entry.incarnation);
+            let keep = match (part.incarnation, held) {
+                (_, None) => false,
+                (Some(followed), Some(held)) => followed == held,
+                (None, Some(held)) => {
+                    part.incarnation = Some(held);
+                    true
+                }
+            };
+            if !keep {
+                services.remove_branch_slots(&Some(key.clone()));
+                runtime.inner.metrics.remove_relay_branch(
+                    domain,
+                    relay,
+                    unit,
+                    physical_node_id,
+                    RELAY_BUFFER_DIRECTION_CONCRETE,
+                    key.fingerprint(),
+                );
+            }
+            keep
+        });
+    }
+}
+
 impl Runtime {
+    /// Accounts for one relay owner branch entry on the node's `branches` held-memory line.
+    pub(super) fn hold_relay_owner_branch(&self) -> nervix_execution::HeldBytes {
+        let held_bytes = std::mem::size_of::<BranchKey>()
+            .checked_add(std::mem::size_of::<RelayOwnerBranch>())
+            .assured("constant struct sizes of one relay owner branch fit in usize");
+        let held_bytes = held_bytes
+            .checked_add(std::mem::size_of::<RelayMetricRecorders>())
+            .assured("constant struct sizes of one relay owner branch fit in usize");
+        let held_bytes = held_bytes
+            .checked_add(16)
+            .assured("constant struct sizes of one relay owner branch fit in usize");
+        self.executor()
+            .held_memory()
+            .line(nervix_models::HeldMemoryHolder::Branches)
+            .hold(held_bytes.arch_into())
+    }
+
     /// Starts the owner task of `unit` of `relay` on this node: its buffer, its metric series, its
     /// fan-out and the parts of the branches it delivers. A partitioned relay has one such task for
     /// each partition this node owns, and each enforces `CAPACITY` on the batches of its own
@@ -133,7 +196,7 @@ impl Runtime {
             loop {
                 nervix_primitives::task::consume_budget().await;
                 if partition_changed && deliveries.is_empty() {
-                    branches.follow_partition(&runtime, &domain, unit, &services);
+                    branches.follow_partition(&runtime, &domain, &relay, unit, &services);
                     partition_changed = false;
                 }
                 // An owner told to hand on holds nothing once its buffer is empty, no batch waits
