@@ -7109,6 +7109,25 @@ struct ClientSubmissionMetricKey {
 
 impl From<&nervix_models::ClientSubmissionOutcome> for ClientSubmissionMetricKey {
     fn from(outcome: &nervix_models::ClientSubmissionOutcome) -> Self {
+        use nervix_models::{ClientRowResult, ClientSubmissionOutcome};
+        if let ClientSubmissionOutcome::Rows(rows) = outcome {
+            // This counter continues to count batches. A failed row gives the batch its
+            // processing failure label. A batch with only interrupted rows is uncertain.
+            let failure = rows.incomplete.iter().find_map(|row| match row.result {
+                ClientRowResult::Failed { failure, .. } => Some(failure),
+                ClientRowResult::Interrupted => None,
+            });
+            return match failure {
+                Some(failure) => Self {
+                    class: "processing_failed",
+                    cause: (&failure).into(),
+                },
+                None => Self {
+                    class: "outcome_unknown",
+                    cause: "interrupted",
+                },
+            };
+        }
         Self {
             class: outcome.class_label(),
             cause: outcome.cause_label(),
@@ -7145,21 +7164,31 @@ impl ClientSubmissionCounters {
         ] {
             outcomes.push(ClientSubmissionOutcome::NotAdmitted(refusal));
         }
-        for failure in ClientProcessingFailure::iter() {
-            outcomes.push(ClientSubmissionOutcome::ProcessingFailed(failure));
-        }
         for uncertainty in ClientOutcomeUncertainty::iter() {
             outcomes.push(ClientSubmissionOutcome::OutcomeUnknown(uncertainty));
         }
         let mut children = ahash::HashMap::default();
-        for outcome in outcomes {
+        let keys = outcomes
+            .iter()
+            .map(ClientSubmissionMetricKey::from)
+            .chain(
+                ClientProcessingFailure::iter().map(|failure| ClientSubmissionMetricKey {
+                    class: "processing_failed",
+                    cause: (&failure).into(),
+                }),
+            )
+            .chain(std::iter::once(ClientSubmissionMetricKey {
+                class: "outcome_unknown",
+                cause: "interrupted",
+            }));
+        for key in keys {
             let child = vector.with_label_values(&[
                 domain.as_str(),
                 ingestor.as_str(),
-                outcome.class_label(),
-                outcome.cause_label(),
+                key.class,
+                key.cause,
             ]);
-            children.insert(ClientSubmissionMetricKey::from(&outcome), child);
+            children.insert(key, child);
         }
         Self { children }
     }
@@ -7406,9 +7435,18 @@ mod tests {
         ] {
             outcomes.push(ClientSubmissionOutcome::NotAdmitted(refusal));
         }
-        for failure in ClientProcessingFailure::iter() {
-            outcomes.push(ClientSubmissionOutcome::ProcessingFailed(failure));
-        }
+        use nervix_models::{ClientRowOutcome, ClientRowResult, ClientSubmissionRows};
+        let single_row = |result| {
+            ClientSubmissionOutcome::Rows(Box::new(ClientSubmissionRows {
+                row_count: std::num::NonZeroU32::MIN,
+                incomplete: vec![ClientRowOutcome { row: 0, result }],
+            }))
+        };
+        outcomes.extend(
+            ClientProcessingFailure::iter()
+                .map(|failure| single_row(ClientRowResult::failed(failure))),
+        );
+        outcomes.push(single_row(ClientRowResult::Interrupted));
         for uncertainty in ClientOutcomeUncertainty::iter() {
             outcomes.push(ClientSubmissionOutcome::OutcomeUnknown(uncertainty));
         }

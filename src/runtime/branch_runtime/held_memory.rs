@@ -57,6 +57,38 @@ impl BranchRuntime {
         );
     }
 
+    /// Accounts for a live parametrized processor branch task's fixed channel blocks and Tokio
+    /// task frame on the node's `branches` line. Unparametrized singletons are excluded.
+    pub(in crate::runtime) fn hold_processor_branch_task(
+        &self,
+        input_item_bytes: usize,
+        command_item_bytes: usize,
+        task_handle_bytes: usize,
+    ) -> Option<nervix_execution::HeldBytes> {
+        self.key.is_some().then(|| {
+            let input_block_bytes = input_item_bytes
+                .checked_mul(32)
+                .assured("32-slot Tokio mpsc block size fits in usize");
+            let command_block_bytes = command_item_bytes
+                .checked_mul(32)
+                .assured("32-slot Tokio mpsc block size fits in usize");
+            let task_overhead = task_handle_bytes
+                .checked_add(input_block_bytes)
+                .assured("constant processor branch task overhead fits in usize");
+            let task_overhead = task_overhead
+                .checked_add(command_block_bytes)
+                .assured("constant processor branch task overhead fits in usize");
+            let task_overhead = task_overhead
+                .checked_add(4096)
+                .assured("constant processor branch task overhead fits in usize");
+            self.runtime
+                .executor()
+                .held_memory()
+                .line(nervix_models::HeldMemoryHolder::Branches)
+                .hold(task_overhead.arch_into())
+        })
+    }
+
     /// Withdraws the per-branch metric series this branch resolved when it was instantiated, in
     /// O(1) per edge.
     #[cfg_attr(

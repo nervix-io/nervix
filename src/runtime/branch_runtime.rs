@@ -154,6 +154,10 @@ pub(super) struct BranchRuntime {
     /// Fixed retained memory of a parametrized branch runtime, counted on the node's `branches`
     /// line until this runtime drops. `None` for unparametrized singletons.
     pub(super) _held: Option<nervix_execution::HeldBytes>,
+    /// What the handle of a processor's unit told it of its end and of its state, which the
+    /// branch's task binds as it starts. The branch of an ingestor or a reingestor has no such
+    /// unit.
+    pub(super) unit_tenure: Option<watch::Receiver<UnitTenure>>,
 }
 
 pub(super) struct BranchRuntimeMetrics {
@@ -170,15 +174,6 @@ pub(super) struct PendingMaterializedBatch {
     pub(super) input_relay: RelayName,
     pub(super) batch: Option<RelayRecordBatch>,
     pub(super) required_wait: Option<AckRequiredWait>,
-}
-
-pub(super) struct MaterializedBatchWaitContext<'a> {
-    pub(super) shutdown_rx: &'a mut watch::Receiver<bool>,
-    /// The waiting task's own stop, apart from its domain's shutdown, when it has one. A wait for
-    /// required state ends on it as it ends on the shutdown.
-    pub(super) stop: Option<&'a CancellationToken>,
-    pub(super) wait_for_required_state: bool,
-    pub(super) quiesce_work: Option<&'a mut NodeQuiesceWorkGuard>,
 }
 
 /// The per-domain handles one batch's materialized-dependency resolution reads.
@@ -573,6 +568,15 @@ impl BranchDispatchLanes {
 }
 
 impl BranchRuntime {
+    /// Whether what the branch still adds to its state is lost, because another node has gone on
+    /// from an earlier copy of it.
+    pub(super) fn leaves_state_behind(&self) -> bool {
+        match &self.unit_tenure {
+            Some(tenure) => UnitTenure::loses_state(tenure),
+            None => false,
+        }
+    }
+
     pub(super) fn refresh_domain_routing(&mut self) -> Result<(), Report<DomainRoutingError>> {
         if self.routing.is_none() {
             self.routing = self.runtime.domain_routing_cache(&self.domain);

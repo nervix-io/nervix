@@ -1174,6 +1174,7 @@ impl BranchTemplate {
         let mut branch_runtime = BranchRuntime {
             key,
             remote_ack_timing: runtime.remote_ack_timing().clone(),
+            unit_tenure: None,
             runtime: runtime.clone(),
             domain: domain.clone(),
             routing: runtime.domain_routing_cache(domain),

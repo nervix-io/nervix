@@ -766,6 +766,11 @@ struct ConfirmingChannelIngestor {
     progress: StdArc<ConfirmationProgress>,
 }
 
+impl nervix_connector::ConnectorDeclarations for ConfirmingChannelIngestor {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        nervix_models::defined_names(Self::KIND.connector());
+}
+
 impl IngestorConnector for ConfirmingChannelIngestor {
     const KIND: nervix_models::IngestorEntityKind =
         nervix_models::IngestorEntityKind::Kafka(nervix_models::KafkaIngestorEntity::Topic);

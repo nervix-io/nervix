@@ -22,9 +22,9 @@ module RubySuite
       # ANCHOR: runtime_notice
       submission = writing.submit(build(writing.schema, 401), cancel: RubySuite.deadline)
       settled = writing.rejoin(submission, cancel: RubySuite.deadline)
-      # The route's fails the row's submission and reports its error.
-      assert_equal NX::SubmissionResult::PROCESSING_FAILED, settled.result
-      assert_equal NX::ProcessingFailure::REJECTED, settled.failure
+      # The route fails the row and reports its error.
+      assert_equal NX::SubmissionResult::ROW_OUTCOMES, settled.result
+      assert_equal [[0, NX::SubmissionRowResult::REJECTED]], settled.incomplete.map { |row| [row.row, row.result] }
       token = RubySuite.deadline
       notice = nil
       loop do
@@ -64,8 +64,8 @@ module RubySuite
       writing = producer(session, "#{prefix}_in")
       submission = writing.submit(build(writing.schema, 402), cancel: RubySuite.deadline)
       settled = writing.rejoin(submission, cancel: RubySuite.deadline)
-      assert_equal NX::SubmissionResult::PROCESSING_FAILED, settled.result
-      assert_equal NX::ProcessingFailure::REJECTED, settled.failure
+      assert_equal NX::SubmissionResult::ROW_OUTCOMES, settled.result
+      assert_equal [[0, NX::SubmissionRowResult::REJECTED]], settled.incomplete.map { |row| [row.row, row.result] }
       token = RubySuite.deadline
       notice = session.next_notice(cancel: token)
       notice = session.next_notice(cancel: token) until notice.error_node == emitter

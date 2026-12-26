@@ -29,8 +29,8 @@ mod events;
 pub use events::{ConnectorEvent, DeclaredEvents};
 
 use crate::{
-    ConnectorKind, DeadlineKey, DeclaredBounds, EmitterPublishingModeKind, EndpointPauseResponse,
-    IngestDeliveryKind, ParseAsType,
+    ClientConfigKey, ConnectorKind, DeclaredBounds, EmitterPublishingModeKind,
+    EndpointPauseResponse, IngestDeliveryKind, ParseAsType, PropertyType,
 };
 
 /// What completion and documentation say about the external names of one kind, which a
@@ -454,13 +454,6 @@ impl From<PropertyType> for EnvelopeValueType {
     }
 }
 
-/// One key of an emitter's closed `PROPERTIES { … }` set, and the exact type of its value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PropertyDeclaration {
-    pub name: &'static str,
-    pub ty: PropertyType,
-}
-
 /// What a connector's failed interaction means for its caller and the records it holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::AsRefStr)]
 pub enum ConnectorOutcome {
@@ -697,27 +690,6 @@ impl ExternalAnswers {
     }
 }
 
-/// The exact type of a scalar a transport carries beside a payload: the value of a property, or
-/// of a header on a side whose [header model](crate::HeaderModel) declares typed values.
-///
-/// Such a value is never a float, whose values do not all equal themselves, so two records whose
-/// properties and headers are equal can always share a payload.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EnumIter)]
-pub enum PropertyType {
-    U8,
-    I8,
-    U16,
-    I16,
-    U32,
-    I32,
-    U64,
-    I64,
-    Bool,
-    String,
-    Datetime,
-    Bytes,
-}
-
 impl From<PropertyType> for ParseAsType {
     fn from(ty: PropertyType) -> Self {
         match ty {
@@ -734,13 +706,6 @@ impl From<PropertyType> for ParseAsType {
             PropertyType::Datetime => Self::Datetime,
             PropertyType::Bytes => Self::Bytes,
         }
-    }
-}
-
-/// A property's type is written as the schema type its value has.
-impl Display for PropertyType {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        ParseAsType::from(*self).fmt(f)
     }
 }
 
@@ -785,7 +750,7 @@ pub enum RuntimeCapability {
     /// A peer that stops answering during a wait the deadline key bounds surfacing as the
     /// entity's transient status within that key's bound, or, for a listener, which serves many
     /// peers, closing that peer's connection no sooner than the bound.
-    StalledPeer(DeadlineKey),
+    StalledPeer(ClientConfigKey),
     /// An emitter setting one property.
     Property { name: &'static str },
 }
@@ -843,7 +808,7 @@ impl Display for RuntimeCapability {
             Self::Payload { field } => write!(f, "payload.{field}"),
             Self::Batch => f.write_str("BATCH"),
             Self::Envelope(kind) => f.write_str(kind.keywords()),
-            Self::StalledPeer(key) => write!(f, "STALLED PEER {}", key.key()),
+            Self::StalledPeer(key) => write!(f, "STALLED PEER {}", key.name),
             Self::Property { name } => write!(f, "PROPERTIES {name}"),
         }
     }

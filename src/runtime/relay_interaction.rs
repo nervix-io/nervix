@@ -759,15 +759,12 @@ enum ReadyCommand<C> {
 pub(super) struct RelayInteraction<C> {
     inputs: RelayInteractionInputs,
     shutdown_rx: watch::Receiver<bool>,
-    _drain_shutdown_tx: watch::Sender<bool>,
-    drain_shutdown_rx: watch::Receiver<bool>,
     force_flush: Option<DomainForceFlushParticipant>,
     commands: Option<mpsc::Receiver<C>>,
     /// The task's own stop, apart from its domain's shutdown, when the task has one.
     stop: Option<CancellationToken>,
     quiesce_counters: Option<Arc<NodeQuiesceCounters>>,
     drain: Option<RelayInteractionDrain<C>>,
-    suppress_shutdown: bool,
     terminal_drain: bool,
 }
 
@@ -838,18 +835,14 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
         commands: Option<mpsc::Receiver<C>>,
         stop: Option<CancellationToken>,
     ) -> error_stack::Result<Self, RelayInteractionError> {
-        let (drain_shutdown_tx, drain_shutdown_rx) = watch::channel(false);
         Ok(Self {
             inputs: RelayInteractionInputs::new(inputs, quiesce_counters.clone())?,
             shutdown_rx,
-            _drain_shutdown_tx: drain_shutdown_tx,
-            drain_shutdown_rx,
             force_flush,
             commands,
             stop,
             quiesce_counters,
             drain: None,
-            suppress_shutdown: false,
             terminal_drain: false,
         })
     }
@@ -864,14 +857,7 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
         self.terminal_drain
     }
 
-    pub(super) fn shutdown_receiver(&mut self) -> &mut watch::Receiver<bool> {
-        if self.suppress_shutdown {
-            &mut self.drain_shutdown_rx
-        } else {
-            &mut self.shutdown_rx
-        }
-    }
-
+    #[cfg(any(test, feature = "benchmarks"))]
     pub(super) async fn next(
         &mut self,
         wake: RuntimeWake,
@@ -923,7 +909,6 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
         command_drain: impl Fn(&C) -> RelayCommandDrain,
     ) -> Result<RelayInteractionWork<C>, RelayInteractionFailure> {
         if self.drain.is_none() {
-            self.suppress_shutdown = false;
             self.terminal_drain = false;
         }
         loop {
@@ -1126,7 +1111,6 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
 
     fn begin_drain(&mut self, finish: DrainFinish<C>, drain_ready_inputs: bool) {
         if self.drain.is_none() {
-            self.suppress_shutdown = !matches!(&finish, DrainFinish::ForceFlush(_));
             self.terminal_drain = match &finish {
                 DrainFinish::ForceFlush(_) => false,
                 DrainFinish::Command(command) => command.cancels_external_waits_while_draining(),

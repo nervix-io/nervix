@@ -74,7 +74,7 @@ struct HeldBranch {
 }
 
 fn held_branch() -> HeldBranch {
-    let (input, mut input_rx) = mpsc::channel::<Box<ProcessorBranchInput>>(4);
+    let (input, mut input_rx) = mpsc::channel::<Box<BranchTaskInput>>(4);
     let (commands, mut command_rx) = mpsc::channel(1);
     let (took_tx, took) = mpsc::channel(4);
     let (stopping, told_to_stop) = oneshot::channel();
@@ -104,7 +104,10 @@ fn held_branch() -> HeldBranch {
                     let Some(input) = input else {
                         return;
                     };
-                    let ProcessorBranchInput { batch, work, .. } = *input;
+                    let BranchTaskInput {
+                        input: ProcessorBranchInput { batch, work, .. },
+                        ..
+                    } = *input;
                     drop(work);
                     took_tx
                         .send(batch)
@@ -324,8 +327,8 @@ async fn a_branch_an_expiry_stops_holds_its_input_while_its_sibling_takes_input(
         template: &template,
         domain_clock: &domain_clock,
         course: &course_that_runs_on(),
-        told_to_end: &CancellationToken::new(),
         stop: &stop,
+        tenure: &staying_unit(),
     };
     let input = batch_for(&runtime, &domain, &beta);
     let dispatched = dispatch_processor_node_input_beside_builds(
@@ -431,8 +434,8 @@ async fn a_batch_of_a_keys_next_lifetime_waits_while_the_branch_of_the_earlier_o
         template: &template,
         domain_clock: &domain_clock,
         course: &course,
-        told_to_end: &CancellationToken::new(),
         stop: &stop,
+        tenure: &staying_unit(),
     };
 
     let input = batch_for(&runtime, &domain, &acme);
@@ -826,6 +829,7 @@ impl Holder {
             epoch: PartitionEpochNumber::FIRST.next(),
             current: RelayPartitioning::of_partitions(partitions(nonzero_ext::nonzero!(8u16))),
             previous: RelayPartitioning::of_partitions(partitions(nonzero_ext::nonzero!(4u16))),
+            holding: Default::default(),
             unit,
         };
         let mut template = junction_branch_template("route_orders", "orders");
@@ -1404,8 +1408,8 @@ mod shuttle_checks {
                     template: &template,
                     domain_clock: &domain_clock,
                     course: &course_that_runs_on(),
-                    told_to_end: &CancellationToken::new(),
                     stop: &stop,
+                    tenure: &staying_unit(),
                 };
                 let input = batch_for(&runtime, &domain, &beta);
                 let dispatched = dispatch_processor_node_input_beside_builds(
@@ -1540,8 +1544,8 @@ mod shuttle_checks {
                 template: &template,
                 domain_clock: &domain_clock,
                 course: &course_that_runs_on(),
-                told_to_end: &CancellationToken::new(),
                 stop: &stop,
+                tenure: &staying_unit(),
             },
             &mut instances,
             input.relay,

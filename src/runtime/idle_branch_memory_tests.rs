@@ -38,7 +38,7 @@ use super::{
         FixtureExecution, FixtureProcessor, PlannedProcessor, event_batch,
     },
     processor_branch_task::{
-        ProcessorBranchInput, ProcessorBranchStopMode, stop_processor_branch_task,
+        BranchTaskInput, ProcessorBranchInput, ProcessorBranchStopMode, stop_processor_branch_task,
     },
     string_branch_key,
 };
@@ -77,7 +77,7 @@ fn jemalloc_allocated() -> u64 {
 fn boxed_branch_channel_messages_keep_tokio_mpsc_blocks_small() {
     // Tokio allocates a 32-slot block per channel regardless of capacity; boxing large message
     // payloads keeps each block at 256 bytes instead of 4.6 KiB.
-    assert_eq!(size_of::<Box<ProcessorBranchInput>>() * 32, 256);
+    assert_eq!(size_of::<Box<BranchTaskInput>>() * 32, 256);
     assert_eq!(size_of::<Box<BranchHandOver>>() * 32, 256);
 }
 
@@ -404,10 +404,13 @@ async fn idle_junction_branch_task_allocation_is_bounded_and_counted() {
         );
         batch.key = key;
         task.input
-            .send(Box::new(ProcessorBranchInput {
-                relay: planned.inputs[0].clone(),
-                batch,
-                work: super::NodeQuiesceWorkGuard::begin(counters.clone()),
+            .send(Box::new(BranchTaskInput {
+                input: ProcessorBranchInput {
+                    relay: planned.inputs[0].clone(),
+                    batch,
+                    work: super::NodeQuiesceWorkGuard::begin(counters.clone()),
+                },
+                report: None,
             }))
             .await
             .expect("send");
@@ -485,7 +488,7 @@ fn parametrizer_partition_accounts_live_branches_and_releases_on_expiry() {
     };
     let mut partition = ParametrizerPartition::new(
         subject,
-        NonZeroUsize::new(1024).expect("nonzero"),
+        Some(NonZeroUsize::new(1024).expect("nonzero")),
         Duration::from_secs(60),
         Vec::new(),
         BranchKeyOrder::of(&[SchemaField {

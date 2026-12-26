@@ -17,8 +17,9 @@
 )]
 
 use error_stack::ResultExt as _;
-use nervix_connector::{OfflineClientConfigError, client_config_value};
-use nervix_models::{ClientConfigEntry, ConnectorKind};
+use nervix_connector::{ClientConfigReader, ClientConfigReaderExt as _, OfflineClientConfigError};
+use nervix_connector_rabbitmq_declarations::{ADDR, RabbitMqDeclarations};
+use nervix_models::ClientConfigEntry;
 
 use crate::address::RabbitMqAddress;
 
@@ -26,9 +27,11 @@ use crate::address::RabbitMqAddress;
 pub fn validate_client_configuration(
     config: &[ClientConfigEntry],
 ) -> error_stack::Result<(), OfflineClientConfigError> {
-    let address = client_config_value(config, "addr", ConnectorKind::RabbitMq)
-        .change_context(OfflineClientConfigError::key("addr"))?;
-    RabbitMqAddress::parse(&address).change_context(OfflineClientConfigError::key("addr"))?;
+    let reader = ClientConfigReader::for_connector::<RabbitMqDeclarations>(config);
+    let address = reader
+        .required_config(&ADDR)
+        .change_context(OfflineClientConfigError::key(ADDR.name))?;
+    RabbitMqAddress::parse(address).change_context(OfflineClientConfigError::key(ADDR.name))?;
     Ok(())
 }
 

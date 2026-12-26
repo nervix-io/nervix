@@ -240,6 +240,37 @@ impl PendingSubmission {
 struct SubmissionOutcome {
     outcome: host::SubmissionOutcome,
 }
+
+#[derive(DataTypeFunctions, TypedData)]
+#[magnus(class = "Nervix::Client::SubmissionRow", free_immediately)]
+struct SubmissionRow {
+    row: u32,
+    result: host::SubmissionRowResult,
+    message: String,
+}
+
+impl SubmissionRow {
+    fn row(&self) -> Result<u32, Error> {
+        crate::errors::guarded_value(None, || self.row)
+    }
+
+    fn result(&self) -> Result<i32, Error> {
+        crate::errors::guarded_value(None, || enums::SubmissionRowResult::code(self.result))
+    }
+
+    fn message(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.message.as_str())
+    }
+
+    fn register(ruby: &Ruby, module: RModule) -> Result<(), Error> {
+        let row = crate::class(ruby, module, "SubmissionRow")?;
+        row.define_method("row", method!(SubmissionRow::row, 0))?;
+        row.define_method("result", method!(SubmissionRow::result, 0))?;
+        row.define_method("message", method!(SubmissionRow::message, 0))?;
+        Ok(())
+    }
+}
+
 impl SubmissionOutcome {
     fn new(outcome: host::SubmissionOutcome) -> Self {
         Self { outcome }
@@ -266,11 +297,17 @@ impl SubmissionOutcome {
             ))
         })
     }
-    fn failure(&self) -> Result<i32, Error> {
-        crate::errors::guarded(None, || {
-            Ok(enums::ProcessingFailure::code(
-                self.outcome.failure().map_err(errors::raise)?,
-            ))
+    fn row_count(&self) -> Result<Option<u32>, Error> {
+        crate::errors::guarded_value(None, || self.outcome.row_count())
+    }
+    fn incomplete(&self) -> Result<RArray, Error> {
+        crate::errors::guarded_value(None, || {
+            let ruby = Ruby::get().assured("a native Ruby method holds the GVL");
+            ruby.ary_from_iter(self.outcome.incomplete().map(|entry| SubmissionRow {
+                row: entry.row,
+                result: entry.result,
+                message: entry.message.to_owned(),
+            }))
         })
     }
     fn uncertainty(&self) -> Result<i32, Error> {
@@ -602,6 +639,7 @@ pub(crate) fn register(ruby: &Ruby, module: RModule) -> Result<(), Error> {
     Policy::register(ruby, module)?;
     Reopen::register(ruby, module)?;
     PendingSubmission::register(ruby, module)?;
+    SubmissionRow::register(ruby, module)?;
     SubmissionOutcome::register(ruby, module)?;
     Producer::register(ruby, module)?;
     Consumer::register(ruby, module)?;
@@ -671,7 +709,8 @@ impl SubmissionOutcome {
         outcome.define_method("message", method!(SubmissionOutcome::message, 0))?;
         outcome.define_method("refusal", method!(SubmissionOutcome::refusal, 0))?;
         outcome.define_method("defect", method!(SubmissionOutcome::defect, 0))?;
-        outcome.define_method("failure", method!(SubmissionOutcome::failure, 0))?;
+        outcome.define_method("row_count", method!(SubmissionOutcome::row_count, 0))?;
+        outcome.define_method("incomplete", method!(SubmissionOutcome::incomplete, 0))?;
         outcome.define_method("uncertainty", method!(SubmissionOutcome::uncertainty, 0))?;
         Ok(())
     }

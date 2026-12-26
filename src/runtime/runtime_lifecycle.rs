@@ -312,9 +312,7 @@ impl Runtime {
                 wasm_guests: shared_loads::SharedLoads::default(),
                 remote_dispatcher: ArcSwapOption::empty(),
                 remote_dispatch: Arc::new(RemoteDispatchRegistry::new(
-                    executor.clone(),
                     settings.data_plane.delivery_capacity().arch_into(),
-                    settings.data_plane.relay_memory_recheck,
                 )),
                 stop_step: watch::channel(RuntimeStopStep::NotStopping).0,
                 remote_ack_watcher_shutdown: CancellationToken::new(),
@@ -1138,6 +1136,7 @@ impl Runtime {
         if ending.asks_emitters {
             // Before any of them learns its deadline: an attempt the deadline ends fails no record.
             execution.keep_emitter_failures();
+            execution.freeze_reingestor_required_waits();
         }
         for emitter_task in execution.emitter_tasks.values() {
             emitter_task.finish_by(emitter_finish_deadline);
@@ -1449,6 +1448,7 @@ impl Runtime {
             // listed a second time by the emitter it reaches.
             if ending.asks_emitters {
                 execution.keep_emitter_failures();
+                execution.freeze_reingestor_required_waits();
             }
             let cuts = match stop {
                 ExecutionsStop::Save => self.cut_by_save(&domain),

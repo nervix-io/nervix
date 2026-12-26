@@ -11,8 +11,9 @@ use nervix_models::{
     ClickHouseTableName, ExternalName, KafkaConsumerGroupName, KafkaTopicName,
     MONGODB_NAMESPACE_MAX_BYTES, MongoDbCollectionName, MqttTopicFilter, MqttTopicName,
     MySqlTableName, NatsConsumerName, NatsPublishSubjectName, NatsQueueGroupName, NatsStreamName,
-    NatsSubjectName, PostgresTableName, PulsarSubscriptionName, PulsarTopicName,
-    RabbitMqExchangeName, RabbitMqQueueName, RedisChannelName, RedisChannelPattern, SqsQueueName,
+    NatsSubjectName, PostgresTableName, PrometheusLabelName, PrometheusMetricName,
+    PulsarSubscriptionName, PulsarTopicName, RabbitMqExchangeName, RabbitMqQueueName,
+    RedisChannelName, RedisChannelPattern, SqsQueueName,
 };
 
 use crate::Arbitrary;
@@ -348,5 +349,37 @@ impl Arbitrary<'_> {
         let text = self.pieces_text(SOLID_PIECES, LONG_NAME_BYTES);
         NatsPublishSubjectName::parse(&text)
             .assured("one nonempty subject token contains neither whitespace nor wildcards")
+    }
+
+    /// A Prometheus metric family name: `[a-zA-Z_:][a-zA-Z0-9_:]*`.
+    pub fn prometheus_metric_name(&mut self) -> PrometheusMetricName {
+        let first = self.entropy.pick(["a", "Z", "_", ":"]);
+        let rest = if self.entropy.flag() {
+            self.pieces_text(["a", "Z", "0", "9", "_", ":"], 63)
+        } else {
+            String::new()
+        };
+        PrometheusMetricName::parse(&format!("{first}{rest}"))
+            .assured("generated Prometheus metric name matches [a-zA-Z_:][a-zA-Z0-9_:]*")
+    }
+
+    /// A user-declared Prometheus label name: `[a-zA-Z_][a-zA-Z0-9_]*`, never `__`-prefixed,
+    /// `domain`, or `emitter`.
+    pub fn prometheus_label_name(&mut self) -> PrometheusLabelName {
+        let first = self.entropy.pick(["a", "Z", "_"]);
+        let rest = if self.entropy.flag() {
+            self.pieces_text(["a", "Z", "0", "9", "_"], 63)
+        } else {
+            String::new()
+        };
+        let mut text = format!("{first}{rest}");
+        if text.starts_with("__") {
+            text.replace_range(..2, "a_");
+        }
+        if text == "domain" || text == "emitter" {
+            text.push_str("_label");
+        }
+        PrometheusLabelName::parse(&text)
+            .assured("generated Prometheus label name is valid and not reserved")
     }
 }

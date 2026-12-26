@@ -21,15 +21,11 @@
     nervix::input(plans, reason = "the host supplies a validated connector plan")
 )]
 
-use std::borrow::Cow;
-
 use error_stack::{Report, ResultExt as _};
 use http::{HeaderMap, HeaderName, HeaderValue};
-use nervix_connector::client_config_value;
-use nervix_models::{ClientConfigEntry, HttpRequestHeader, HttpRequestHeaderValue};
+use nervix_connector::{ClientConfigReader, ClientConfigReaderExt as _};
+use nervix_models::{HttpRequestHeader, HttpRequestHeaderValue};
 use thiserror::Error;
-
-use super::HTTP;
 
 /// A declared field that no request can carry once its client's secrets are rendered. The value
 /// itself is never quoted: it can be a client secret.
@@ -38,12 +34,12 @@ use super::HTTP;
 pub(super) struct InvalidDeclaredHeader;
 
 /// The fields every request sends, as `declared` writes them. A client secret takes its value
-/// from the resolved `config`, which holds it rendered, and is marked sensitive so that no
+/// from the resolved `reader`, which holds it rendered, and is marked sensitive so that no
 /// rendering of a request prints it. Together the fields stay within `limits`, the cluster's
 /// captured header bounds.
 pub(super) fn declared_headers(
     declared: &[HttpRequestHeader],
-    config: &[ClientConfigEntry],
+    reader: ClientConfigReader<'_>,
     limits: nervix_models::HttpHeaderLimits,
 ) -> Result<HeaderMap, Report<InvalidDeclaredHeader>> {
     let mut headers = HeaderMap::new();
@@ -52,20 +48,20 @@ pub(super) fn declared_headers(
         let name = HeaderName::from_bytes(header.name.as_bytes())
             .map_err(|source| Report::new(source).change_context(InvalidDeclaredHeader))?;
         let text = match &header.value {
-            HttpRequestHeaderValue::Literal(value) => Cow::Borrowed(value.as_str()),
-            HttpRequestHeaderValue::ClientSecret(key) => Cow::Owned(
-                client_config_value(config, key, HTTP).change_context(InvalidDeclaredHeader)?,
-            ),
+            HttpRequestHeaderValue::Literal(value) => value.as_str(),
+            HttpRequestHeaderValue::ClientSecret(key) => reader
+                .secret_key_config(key)
+                .change_context(InvalidDeclaredHeader)?,
         };
         checked
             .insert(
                 nervix_models::HttpHeaderName::parse(&header.name)
                     .change_context(InvalidDeclaredHeader)?,
-                nervix_models::HttpHeaderValue::parse(&text)
+                nervix_models::HttpHeaderValue::parse(text)
                     .change_context(InvalidDeclaredHeader)?,
             )
             .change_context(InvalidDeclaredHeader)?;
-        let mut value = header_value(&text)?;
+        let mut value = header_value(text)?;
         value.set_sensitive(matches!(
             header.value,
             HttpRequestHeaderValue::ClientSecret(_)
@@ -91,7 +87,14 @@ fn header_value(value: &str) -> Result<HeaderValue, Report<InvalidDeclaredHeader
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
+    use nervix_connector_http_declarations::HttpDeclarations;
+    use nervix_models::ClientConfigEntry;
+
     use super::*;
+
+    fn reader(config: &[ClientConfigEntry]) -> ClientConfigReader<'_> {
+        ClientConfigReader::for_connector::<HttpDeclarations>(config)
+    }
 
     /// A client secret reaches the wire as the value its resolved key holds, beside literals, and
     /// nothing that renders the request can print it.
@@ -112,7 +115,7 @@ mod tests {
                     value: HttpRequestHeaderValue::ClientSecret("secret.api_token".to_string()),
                 },
             ],
-            &config,
+            reader(&config),
             nervix_models::HttpHeaderLimits::default(),
         )
         .expect("both fields are valid");
@@ -156,9 +159,9 @@ mod tests {
                 name: "x-key".to_string(),
                 value: source,
             }];
-            declared_headers(&declared, &config, policy(bytes))
+            declared_headers(&declared, reader(&config), policy(bytes))
                 .expect("the complete field fits exactly");
-            let error = declared_headers(&declared, &config, policy(bytes - 1))
+            let error = declared_headers(&declared, reader(&config), policy(bytes - 1))
                 .expect_err("the resolved value exceeds the captured byte cap");
             assert!(matches!(error.current_context(), InvalidDeclaredHeader));
             assert!(!format!("{error:?}").contains(value));
@@ -183,7 +186,7 @@ mod tests {
                     value: HttpRequestHeaderValue::ClientSecret("secret.city".to_string()),
                 },
             ],
-            &config,
+            reader(&config),
             nervix_models::HttpHeaderLimits::default(),
         )
         .expect("the registry admits both values");
@@ -206,7 +209,7 @@ mod tests {
         }];
         let error = declared_headers(
             &declared,
-            &config,
+            reader(&config),
             nervix_models::HttpHeaderLimits::default(),
         )
         .expect_err("a line break cannot be a header value");
@@ -222,8 +225,12 @@ mod tests {
             name: "authorization".to_string(),
             value: HttpRequestHeaderValue::ClientSecret("secret.api_token".to_string()),
         }];
-        let error = declared_headers(&declared, &[], nervix_models::HttpHeaderLimits::default())
-            .expect_err("the configuration holds no such key");
+        let error = declared_headers(
+            &declared,
+            reader(&[]),
+            nervix_models::HttpHeaderLimits::default(),
+        )
+        .expect_err("the configuration holds no such key");
         assert!(matches!(error.current_context(), InvalidDeclaredHeader));
     }
 }

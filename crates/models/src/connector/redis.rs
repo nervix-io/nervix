@@ -23,55 +23,27 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DEFAULT_CONNECT_TIMEOUT, DeadlineKey,
-        DeclaredBounds, DeclaredBuffer, DeclaredWait, OmittedDeadline, WaitBound,
+        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
+        OmittedDeadline, WaitBound,
     },
     configured_client::configured_client,
     entity_union::{connector_emitters, connector_ingestors},
     external_name::{ExternalNameError, external_names, require_length},
 };
 use crate::{
-    AcknowledgementConfirmation, ClientDeadline, ClientName, ConnectorKind, ConnectorOutcome,
-    DeclaredDelivery, DeclaredQuiesce, EmitterBatchLegality, EmitterBodyForm,
-    EmitterClientReference, EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities,
-    EmitterReference, EmitterReferenceKind, ExternalCodeDeclaration, ExternalOutcomeDeclaration,
-    ExternalResponseCode, IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration,
-    IngestorDrive, IngestorEntityBody, IngestorEntityCapabilities, IngestorExecution,
-    IngestorHostPolicy, IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType,
-    IngestorReference, IngestorReferenceKind, IntakeFlush, LocatorDeclaration, LocatorName,
-    NodeResolverUse, PositionClass,
+    AcknowledgementConfirmation, ClientConfigKey, ClientDeadline, ClientName, ConnectorKind,
+    ConnectorOutcome, DEFAULT_CONNECT_TIMEOUT, DeclaredDelivery, DeclaredQuiesce,
+    EmitterBatchLegality, EmitterBodyForm, EmitterClientReference, EmitterDeclaration,
+    EmitterEntityBody, EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind,
+    ExternalCodeDeclaration, ExternalOutcomeDeclaration, ExternalResponseCode,
+    IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorDrive,
+    IngestorEntityBody, IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy,
+    IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType, IngestorReference,
+    IngestorReferenceKind, IntakeFlush, LocatorDeclaration, LocatorName, NodeResolverUse,
+    PositionClass,
 };
 
-configured_client!(Redis: pooled, config CLIENT_CONFIG, CreateClientRedis => RedisConfigEntry);
-
-/// The current keys this connector reads, shared by validation, completion and inspection.
-const CLIENT_CONFIG: crate::ClientConfigSchema = {
-    use crate::{
-        ClientConfigBlock, ClientConfigEntity, ClientConfigKey as K, ClientConfigReaders,
-        ClientConfigSchema, ClientConfigValue as V, EmitterEntityKind,
-    };
-    ClientConfigSchema::new(
-        &[
-            K::required("addr", V::DriverAddress),
-            K::CONNECT_TIMEOUT,
-            K::IDLE_TIMEOUT,
-            K::optional("max_message_size", V::PositiveInteger),
-            K::defaulted("pool_idle_timeout_ms", V::Milliseconds, "600000"),
-            K::defaulted("pool_max_lifetime_ms", V::Milliseconds, "1800000"),
-            K::TIMEOUT.in_block(
-                ClientConfigBlock::Emitter,
-                ClientConfigReaders::Only(&[ClientConfigEntity::Emitter(
-                    EmitterEntityKind::Redis(RedisEmitterEntity::PubSub),
-                )]),
-            ),
-            K::TLS_CA,
-            K::TLS_CERT,
-            K::TLS_KEY,
-        ],
-        &[],
-        &[],
-    )
-};
+configured_client!(Redis: pooled, CreateClientRedis => RedisConfigEntry);
 
 /// The longest channel or channel pattern Nervix subscribes or publishes to, in bytes.
 #[cfg_attr(
@@ -212,14 +184,14 @@ const REDIS_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             wait: "subscription: name resolution, address attempts, TLS, Redis setup and \
                    SUBSCRIBE or PSUBSCRIBE",
             bound: WaitBound::Key {
-                key: DeadlineKey::ConnectTimeout,
+                key: ClientConfigKey::CONNECT_TIMEOUT,
                 omitted: OmittedDeadline::Default(DEFAULT_CONNECT_TIMEOUT),
             },
         },
         DeclaredWait {
             wait: "idle subscription activity, including its PING probe",
             bound: WaitBound::Key {
-                key: DeadlineKey::IdleTimeout,
+                key: ClientConfigKey::IDLE_TIMEOUT,
                 omitted: OmittedDeadline::Required,
             },
         },
@@ -269,14 +241,14 @@ const REDIS_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
             wait: "opening or testing a command connection after a pool place is granted: PING, \
                    name resolution, connection, TLS and Redis setup",
             bound: WaitBound::Key {
-                key: DeadlineKey::ConnectTimeout,
+                key: ClientConfigKey::CONNECT_TIMEOUT,
                 omitted: OmittedDeadline::Default(DEFAULT_CONNECT_TIMEOUT),
             },
         },
         DeclaredWait {
             wait: "the answer to the checkout's PING and to the PUBLISH",
             bound: WaitBound::Key {
-                key: DeadlineKey::Timeout,
+                key: ClientConfigKey::TIMEOUT,
                 omitted: OmittedDeadline::Default(DEFAULT_REDIS_COMMAND_TIMEOUT),
             },
         },
@@ -479,7 +451,6 @@ impl EmitterDeclaration for RedisPubSubEmitter {
         locator: Some(CHANNEL_LOCATOR),
         options: &[],
         envelope: &[],
-        properties: &[],
         external_code: Some(REDIS_PUBSUB_EXTERNAL_CODES),
         bounds: REDIS_EMITTER_BOUNDS,
     };

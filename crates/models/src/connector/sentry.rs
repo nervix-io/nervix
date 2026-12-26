@@ -16,21 +16,22 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    bounds::{DeadlineKey, DeclaredBounds, DeclaredWait, OmittedDeadline, WaitBound},
+    bounds::{DeclaredBounds, DeclaredWait, OmittedDeadline, WaitBound},
     configured_client::configured_client,
     entity_union::connector_emitters,
 };
 use crate::{
-    ClientName, ConnectorKind, ConnectorOutcome, EmitterBatchLegality, EmitterBodyForm,
-    EmitterClientReference, EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities,
-    EmitterReference, EmitterReferenceKind, ExternalCodeDeclaration, ExternalOutcomeDeclaration,
-    ExternalResponseCode, OptionDeclaration, OptionForm, OptionPresence, OptionValue,
+    ClientConfigKey, ClientName, ConnectorKind, ConnectorOutcome, EmitterBatchLegality,
+    EmitterBodyForm, EmitterClientReference, EmitterDeclaration, EmitterEntityBody,
+    EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind, ExternalCodeDeclaration,
+    ExternalOutcomeDeclaration, ExternalResponseCode, OptionDeclaration, OptionForm,
+    OptionPresence, OptionValue,
 };
 
 #[cfg(test)]
 mod tests;
 
-configured_client!(Sentry: unpooled, config CLIENT_CONFIG, CreateClientSentry => SentryConfigEntry);
+configured_client!(Sentry: unpooled, CreateClientSentry => SentryConfigEntry);
 
 /// The platform supplied only when both the codec and the statement omit it.
 pub const SENTRY_DEFAULT_PLATFORM: &str = "other";
@@ -44,24 +45,6 @@ pub const SENTRY_DEFAULT_PLATFORM: &str = "other";
     )
 )]
 pub const SENTRY_MAX_EVENT_BYTES: usize = 1_000_000;
-
-/// The current keys this connector reads, shared by validation, completion and inspection.
-const CLIENT_CONFIG: crate::ClientConfigSchema = {
-    use crate::{ClientConfigKey as K, ClientConfigSchema, ClientConfigValue as V};
-    ClientConfigSchema::new(
-        &[
-            K::required("dsn", V::Url(&["http", "https"])).secret(),
-            K::HTTP2_CONNECTION_WINDOW,
-            K::HTTP2_STREAM_WINDOW,
-            K::required("timeout_ms", V::Milliseconds),
-            K::TLS_CA,
-            K::TLS_CERT,
-            K::TLS_KEY,
-        ],
-        &[],
-        &[],
-    )
-};
 
 /// The events of the Sentry project a client's configuration addresses.
 ///
@@ -96,7 +79,7 @@ const SENTRY_BOUNDS: DeclaredBounds = DeclaredBounds {
     waits: &[DeclaredWait {
         wait: "a request: name resolution, connection, TLS and the response headers",
         bound: WaitBound::Key {
-            key: DeadlineKey::Timeout,
+            key: ClientConfigKey::TIMEOUT,
             omitted: OmittedDeadline::Required,
         },
     }],
@@ -170,7 +153,6 @@ impl EmitterDeclaration for SentryEventEmitter {
             },
         }],
         envelope: &[],
-        properties: &[],
         external_code: Some(SENTRY_EVENT_STATUS_CODES),
         bounds: SENTRY_BOUNDS,
     };
