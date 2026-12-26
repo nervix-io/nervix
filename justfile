@@ -6223,6 +6223,26 @@ test-chaos-restarted-replica:
 test-chaos-replaced-state:
     exec bash scripts/chaos/tests/replaced-state-self-test.sh
 
+# Run the surviving-copy option checks, its record generator, its evidence predicates and its strict
+# verdict without the other external harness checks.
+test-chaos-surviving-copy:
+    exec bash scripts/chaos/tests/surviving-copy-self-test.sh
+
+# Run the missing-copy option checks, its evidence predicates and its strict verdict without the
+# other external harness checks.
+test-chaos-missing-copy:
+    exec bash scripts/chaos/tests/missing-copy-self-test.sh
+
+# Run the replaced-replica option checks, its record generator, its evidence predicates and its
+# strict verdict without the other external harness checks.
+test-chaos-replaced-replica:
+    exec bash scripts/chaos/tests/replaced-replica-self-test.sh
+
+# Run the equal-copies option checks, the order of its steps and its strict verdict without the other
+# external harness checks.
+test-chaos-equal-copies:
+    exec bash scripts/chaos/tests/equal-copies-self-test.sh
+
 # Run the held-rows option checks, its burst generator and its strict verdict over the output of both
 # sources without the other external harness checks.
 test-chaos-held-rows:

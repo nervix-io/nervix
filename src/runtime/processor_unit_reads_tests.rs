@@ -140,7 +140,7 @@ async fn a_new_keys_branch_that_waits_for_capacity_lets_its_processor_answer_ins
     processor
         .commands
         .send(ProcessorNodeCommand::Checkpoint {
-            purpose: ProcessorCheckpointPurpose::OwnershipHandoff,
+            purpose: UnitCheckpointPurpose::BackupCut,
             response,
         })
         .await
@@ -151,7 +151,7 @@ async fn a_new_keys_branch_that_waits_for_capacity_lets_its_processor_answer_ins
     timeout(
         WAIT,
         processor.commands.send(ProcessorNodeCommand::Checkpoint {
-            purpose: ProcessorCheckpointPurpose::OwnershipHandoff,
+            purpose: UnitCheckpointPurpose::BackupCut,
             response,
         }),
     )

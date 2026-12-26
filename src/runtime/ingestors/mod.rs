@@ -413,6 +413,7 @@ impl Runtime {
                     domain_offsets: None,
                 },
             );
+            self.inner.ingestor_starts.send_replace(());
             return Ok(());
         }
         let BoundIngestor {

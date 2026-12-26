@@ -310,6 +310,7 @@ impl Runtime {
                 client_ingestors: DashMap::default(),
                 client_emitters: DashMap::default(),
                 client_endpoint_starts: watch::channel(()).0,
+                ingestor_starts: watch::channel(()).0,
                 endpoint_intake_routes: EndpointIntakeRoutes::default(),
                 relay_boundary_fanouts: DashMap::default(),
                 events,
@@ -1276,6 +1277,7 @@ impl Runtime {
                 replication,
                 branch_copies,
                 checkpoints,
+                copies: _,
             } = tasks;
             for task in replication.into_iter().chain(branch_copies) {
                 Self::await_shutdown_task(

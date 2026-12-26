@@ -2024,16 +2024,16 @@ by the fingerprint of its key, as described under
 `unparametrized`. [Data Plane](./data-plane.md) owns branch execution and
 [Cluster Interconnect](./interconnect.md) owns snapshot exchange.
 
-The materialized installation owner refuses a lower snapshot revision with
-`RuntimeStateOperationError::MaterializedSnapshotRevision { received, current }`, a snapshot from an
-earlier branch lifecycle with `MaterializedSnapshotBranchGeneration { received, current }`, and one
-sealed under a superseded ownership fence with `MaterializedSnapshotFence { received, current }`,
-preserving both values in each diagnostic. It checks these before publishing any restored row,
-alongside assignment validation. An assignment that no longer grants the installation fails as
-`RuntimeStateOperationError::Authority` with the assignment's `StateAuthorityError` beneath, and the
-snapshot exchange keeps the refusal beneath its own install failure. A cached snapshot from another
-assignment is rebuilt under the current fence rather than reported as current; a fence change during
-encoding remains the snapshot owner's typed `OwnershipChanged` failure.
+The materialized installation owner refuses a snapshot of an earlier owner history or a lower
+revision with `RuntimeStateOperationError::MaterializedSnapshotRevision { received, current }`, and
+one from an earlier branch lifecycle with
+`MaterializedSnapshotBranchGeneration { received, current }`, preserving both values in each
+diagnostic. It checks these before publishing any restored row, alongside assignment validation. An
+assignment that no longer grants the installation fails as `RuntimeStateOperationError::Authority`
+with the assignment's `StateAuthorityError` beneath, and the snapshot exchange keeps the refusal
+beneath its own install failure. A snapshot names no assignment, so a cached one still answers after
+the node was assigned the relay again; an assignment that ends during encoding remains the snapshot
+owner's typed `OwnershipChanged` failure.
 
 ```mermaid
 sequenceDiagram

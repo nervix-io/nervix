@@ -160,6 +160,13 @@ path = "src/runtime/state_store/durability_shuttle_tests.rs"
 reason = "Each record must change in the same scheduling step as the operation it records, so recording adds no scheduling point."
 
 [[permission]]
+items = ["sync::OnceLock"]
+limit = "No model cuts the power of a disk; the native power-failure tests cover the cell."
+owner = "The state store tests' disk that loses every write nobody forced to it."
+path = "src/runtime/state_store/power_failure.rs"
+reason = "Every test build of the state store flushes through this stand-in, and the production database has no such cell, so a selected one would add scheduling points to each flush a model makes."
+
+[[permission]]
 items = [
   "sync::atomic::AtomicBool",
   "sync::atomic::AtomicUsize",

@@ -95,6 +95,12 @@ impl OpenWindowFixture {
         })
     }
 
+    /// The unit the processor runs as in `domain`.
+    fn unit(&self, domain: &DomainName) -> DomainNodeUnitRef {
+        let owner = &self.template.owner;
+        DomainNodeUnitRef::new(owner.node.in_domain(domain), owner.unit)
+    }
+
     /// The same window processor on a node that takes over from a lost owner: its branches follow
     /// the parametrizer `by_tenant`, and every window copy it holds was published while its branch
     /// ran.
@@ -559,12 +565,16 @@ impl OpenWindowFixture {
 
 impl RunningProcessor {
     async fn checkpoint(&self) -> OwnershipHandoffResult<PersistedRuntimeStateEntry> {
+        self.checkpoint_for(UnitCheckpointPurpose::BackupCut).await
+    }
+
+    async fn checkpoint_for(
+        &self,
+        purpose: UnitCheckpointPurpose,
+    ) -> OwnershipHandoffResult<PersistedRuntimeStateEntry> {
         timeout(
             WAIT,
-            ScheduledNodeTask::checkpoint_via(
-                &self.commands,
-                ProcessorCheckpointPurpose::OwnershipHandoff,
-            ),
+            ScheduledNodeTask::checkpoint_via(&self.commands, purpose),
         )
         .await
         .expect("the processor answers its checkpoint")
@@ -576,7 +586,7 @@ impl RunningProcessor {
             loop {
                 match ScheduledNodeTask::checkpoint_via(
                     &self.commands,
-                    ProcessorCheckpointPurpose::OwnershipHandoff,
+                    UnitCheckpointPurpose::BackupCut,
                 )
                 .await
                 {
@@ -2394,8 +2404,8 @@ async fn handed_over_branches_resume_only_under_the_lifecycle_they_belong_to() {
 }
 
 /// A processor whose lifecycle checkpoint names no branch, because every branch it had was removed,
-/// restores at once: the attempt has nothing to build or wait for, installs nothing, and takes the
-/// lifecycle's revision so that the task does not write the same lifecycle again.
+/// restores at once: the attempt has nothing to build or wait for and installs nothing. It stores
+/// and publishes the lifecycle under the revision it has, so the task does not write it again.
 #[nervix_primitives::test]
 async fn a_lifecycle_that_names_no_branch_restores_at_once_and_installs_nothing() {
     let fixture = OpenWindowFixture::new();
@@ -2427,7 +2437,7 @@ async fn a_lifecycle_that_names_no_branch_restores_at_once_and_installs_nothing(
     assert_eq!(instances.version(), 4);
     assert_eq!(
         last_persisted_lru_lsm, 4,
-        "the task does not write the lifecycle it restored again"
+        "the task does not write the lifecycle its restore published again"
     );
 }
 
@@ -2467,6 +2477,12 @@ mod owner_history;
 )]
 #[path = "processor_branch_restore_wait_tests.rs"]
 mod restore_waits;
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_restored_list_tests.rs"]
+mod restored_list;
 #[cfg(feature = "shuttle")]
 #[cfg_attr(
     nervix_lint,

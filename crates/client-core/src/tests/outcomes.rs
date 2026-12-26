@@ -6,7 +6,10 @@
 //! - **Depends on.** The wire outcomes and the fixtures of the parent tests.
 //! - **Must not know.** A server; nothing here reaches a network.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use meticulous::ResultExt as _;
 use nervix_client_wire::{
@@ -15,10 +18,12 @@ use nervix_client_wire::{
 };
 use nervix_models::{
     ClusterNodeName, DomainStopReport, DropReport, FailedBranchChanges, MessageErrorClass,
-    ModelKind, ModelName, NodeRef, NodeStopReport, PartitionChangeOutcome, PartitionStateChange,
+    ModelKind, ModelName, NodeRef, NodeStopReport, NodeUnitRef, OwnershipStateComponent,
+    PartitionChangeOutcome, PartitionStateChange, PartitionSync, PartitionSyncOutcome,
     ProcessorStateSection, ReportedError, ResourceDescription, ResourceName,
     StateChangeCancellation, StateChangeCounts, StateChangeOperation, StateChangeReport,
-    StateTable, StopEnding, StopReport, StopRequestId, TransactionLifecycle, TransactionPosition,
+    StateTable, StopEnding, StopReport, StopRequestId, SyncCancellation, SyncEnding, SyncLevel,
+    SyncReplicas, SyncReport, SyncWait, SyncedPartition, TransactionLifecycle, TransactionPosition,
     TransactionStatus, Unit,
 };
 use url::Url;
@@ -146,6 +151,54 @@ fn an_outcome_carries_the_reports_of_a_drop_and_of_a_stop() {
     let plain = CommandOutcome::from(wire_outcome("command-5", completed(), "done"));
     assert_eq!(plain.drop_report, None);
     assert_eq!(plain.stop_report, None);
+    assert_eq!(plain.sync_report, None);
+}
+
+#[test]
+fn a_failed_outcome_still_carries_how_far_its_sync_came() {
+    let window = NodeRef::new(
+        ModelKind::WindowProcessor,
+        ModelName::parse("totals").assured("the test entity name is valid"),
+    );
+    let replica = ClusterNodeName::parse("node-2").assured("the test node name is valid");
+    let sync_report = SyncReport {
+        domain: domain("orders"),
+        level: SyncLevel::InMemory(SyncReplicas::All),
+        ending: SyncEnding::Cancelled(SyncCancellation::Limit {
+            after: Duration::from_millis(1_500),
+        }),
+        partitions: BTreeMap::from([(
+            SyncedPartition {
+                unit: NodeUnitRef::new(window, Unit::SINGLE),
+                owner: Some(
+                    ClusterNodeName::parse("node-1").assured("the test node name is valid"),
+                ),
+            },
+            PartitionSync {
+                confirmed: 1,
+                asked: 2,
+                outcome: PartitionSyncOutcome::Cancelled {
+                    waiting_for: SyncWait::Replicas {
+                        nodes: BTreeSet::from([replica]),
+                    },
+                },
+            },
+        )]),
+        unsaved: BTreeMap::from([(
+            NodeRef::new(
+                ModelKind::Emitter,
+                ModelName::parse("receipts").assured("the test entity name is valid"),
+            ),
+            BTreeSet::from([OwnershipStateComponent::EmitterUncommittedRecords]),
+        )]),
+    };
+    let mut cancelled = wire_outcome("command-6", CommandDisposition::Failed, "cancelled");
+    cancelled.sync_report = Some(Box::new(sync_report.clone()));
+
+    let cancelled = CommandOutcome::from(cancelled);
+
+    assert!(!cancelled.succeeded());
+    assert_eq!(cancelled.sync_report.as_deref(), Some(&sync_report));
 }
 
 #[test]

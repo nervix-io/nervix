@@ -261,16 +261,9 @@ impl LiveWindowState {
         Self {
             revision,
             incarnation,
-            input: MaterializedGeneration::new(
-                revision,
-                0,
-                incarnation,
-                input_schema,
-                input_records,
-            ),
+            input: MaterializedGeneration::new(revision, incarnation, input_schema, input_records),
             arguments: MaterializedGeneration::new(
                 revision,
-                0,
                 incarnation,
                 argument_schema,
                 argument_records,

@@ -194,7 +194,7 @@ async fn observed_remote_owner(
         )
         .expect("the published identity places the branch lifecycle");
     let (_, never_stops) = watch::channel(false);
-    let owner = RemoteStateOwner::new(runtime, node, Arc::default(), never_stops);
+    let owner = RemoteStateOwner::new(runtime, node, named("node-2"), Arc::default(), never_stops);
     (owner, placement, directory)
 }
 
@@ -225,6 +225,7 @@ impl AskedOwner {
             owner: RemoteStateOwner::new(
                 owner.runtime.clone(),
                 owner.node.clone(),
+                owner.replica.clone(),
                 owner.lifecycle.clone(),
                 stopping,
             ),
@@ -382,6 +383,7 @@ impl OwnerOnAnotherNode {
             replica: RemoteStateOwner::new(
                 runtime,
                 owner.transport.node_id().clone(),
+                node,
                 Arc::default(),
                 stopping,
             ),

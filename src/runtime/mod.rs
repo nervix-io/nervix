@@ -585,7 +585,7 @@ pub(crate) use endpoint_pause::EndpointFramePause;
 pub(crate) use endpoint_route_table::EndpointResolution;
 use endpoint_route_table::{EndpointBinding, EndpointIntakeRoute, EndpointIntakeRoutes};
 use entity_gate::{
-    BranchQuiesceGauges, DomainActivityGuard, EntityGateOperation, EntityGateTasks,
+    BranchQuiesceGauges, DomainActivityGuard, EntityGateOperation, EntityGateTasks, HandOver,
     NodeQuiesceCounters, NodeQuiesceInputs, NodeQuiesceWorkGuard, OutputBufferQuiesceGauge,
     OwnershipHandoffFreezeState, OwnershipHandoffFreezeWatch, TaskStopOutcome, TaskStopWait,
 };
@@ -691,7 +691,7 @@ use processor_branch_task::{
     PreparedProcessorBranch, ProcessorBranchCommand, ProcessorBranchHandoff,
     ProcessorBranchLifetime, ProcessorBranchTask, ProcessorBranchTaskError,
     ProcessorCheckpointPurpose, ProcessorNodeCommand, ProcessorSnapshotRequest, ProcessorUnitRead,
-    SpawnedSnapshotTask,
+    SpawnedSnapshotTask, UnitCheckpointPurpose,
 };
 pub(in crate::runtime) use processor_branch_task::{
     ProcessorRuntimeContext, spawn_processor_node_runtime,
@@ -783,8 +783,8 @@ pub(in crate::runtime) use state_store::{
     ForcedRuntimeStateRecoveryTransition, RuntimeState, RuntimeStateHandoffTransition,
     RuntimeStateKind, RuntimeStateOperationError, RuntimeStateResult, RuntimeStateStore,
     ScheduledStateIdentity, StateAssignmentAuthority, StateAssignmentBinding, StateAssignmentToken,
-    StateAuthorityError, StateCapability, StateIdentityError, StateReplicationRoles,
-    StoredStateIssue, copies::HeldCopy, generation::CheckpointMetadata,
+    StateAuthorityError, StateCapability, StateIdentityError, StateRebinding,
+    StateReplicationRoles, StoredStateIssue, copies::HeldCopy, generation::CheckpointMetadata,
 };
 #[cfg(test)]
 pub(in crate::runtime) use test_fixtures::STUPID_CHANNEL_CAPACITY_REMOVE_ME;
@@ -823,6 +823,8 @@ pub(crate) use test_fixtures::{RowHolder, let_the_raced_work_go_on, picked};
 pub(in crate::runtime) use unit_course::{
     BranchCourse, OwedResults, ProvisionalCourse, UnitCourse,
 };
+use unit_sync::{AskedUnitSave, UnitCopies, UnitSaves};
+pub(crate) use unit_sync::{SavedUnit, UnitSave, UnitSaveError};
 use unit_tenure::UnitTenure;
 pub(in crate::runtime) use vm_compile::{
     CompiledEmitterFilterMapProgram, CompiledParametrizationProgram, EmitterHeaders, KeyPartErrors,
@@ -906,6 +908,7 @@ use crate::registry::{PlannedModel, parametrized_node_specs_from_models};
 )]
 pub(crate) mod report_observer;
 mod unit_course;
+mod unit_sync;
 mod unit_tenure;
 mod vm_compile;
 mod vm_input;

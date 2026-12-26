@@ -58,6 +58,7 @@ use super::{
     completion::ApplicationProgressState,
     configured_choices::{ConfiguredChoices, ConfiguredQuery},
     describe_output::placement_runtime_node_ref_suggestions,
+    domain_sync::SyncCommand,
     model_mutation::command_error,
     observability_http::ObservedNode,
     resource::{
@@ -70,8 +71,8 @@ use super::{
     session::admission::{CallingOff, CancelledBeforeAdmission, RequestAdmission},
     statement_grammar::with_statement_grammar,
     subscription::{
-        SessionCommandOperation, SessionSubscriptions, SessionView, SubscriptionInterests,
-        SubscriptionSampler,
+        PendingSessionCommand, SessionCommandOperation, SessionSubscriptions, SessionView,
+        SubscriptionInterests, SubscriptionSampler,
     },
     tls::HttpsListenerCertificates,
     transaction::{SessionTransactionBindingError, TransactionRecovery},
@@ -259,6 +260,10 @@ pub(in crate::application) struct SessionServiceInner {
     /// What each stop this leader owns waits for, and what each cancelled request was waiting
     /// for until its `STOP` answers.
     pub(in crate::application) domain_stops: super::domain_stop::DomainStops,
+    /// Every `SYNC` this node runs as the leader. Nothing of them is stored.
+    pub(in crate::application) domain_syncs: super::domain_sync::DomainSyncs,
+    /// The units this leader is preparing another server to take over.
+    pub(in crate::application) prepared_takeovers: super::prepared_takeovers::PreparedTakeovers,
     /// Calls adopting the same replicated transaction share one executor without serializing
     /// commits in independent domains.
     pub(in crate::application) transaction_executions:
@@ -2027,18 +2032,23 @@ impl SessionServiceImpl {
                 origin: CommandOrigin::Recovered,
             },
             None => {
-                if answers_its_cancellation {
-                    admission.admit_answering()?;
-                } else if !reads_entity_state_only {
-                    admission.admit()?;
-                }
-                let result = Box::pin(self.process_session_command_operations(
-                    operations,
-                    subscriptions,
-                    CallingOff::WithRequest(admission),
-                    output,
-                ))
-                .await;
+                let sync = requested_sync(&operations, execution_reference, &req.query);
+                let result = if let Some(sync) = sync {
+                    Box::pin(self.execute_sync(sync, admission)).await?
+                } else {
+                    if answers_its_cancellation {
+                        admission.admit_answering()?;
+                    } else if !reads_entity_state_only {
+                        admission.admit()?;
+                    }
+                    Box::pin(self.process_session_command_operations(
+                        operations,
+                        subscriptions,
+                        CallingOff::WithRequest(admission),
+                        output,
+                    ))
+                    .await
+                };
                 CommandResponse::executed(
                     self.command_with_transaction_status(result, subscriptions)
                         .await,
@@ -2048,6 +2058,31 @@ impl SessionServiceImpl {
         drop(execution_guard);
         Ok(response)
     }
+}
+
+/// The `SYNC` that `operations`, everything the request `reference` asks for, consist of, if it is
+/// one. Outside a transaction a request holds one statement, and inside one a `SYNC` is refused.
+fn requested_sync<'a>(
+    operations: &'a [SessionCommandOperation],
+    reference: &'a CommandExecutionReference,
+    query: &'a str,
+) -> Option<SyncCommand<'a>> {
+    let [
+        SessionCommandOperation::Execute(PendingSessionCommand {
+            statement: ClientStatement::Server(Statement::SyncDomain(sync)),
+            domain,
+            ..
+        }),
+    ] = operations
+    else {
+        return None;
+    };
+    Some(SyncCommand {
+        reference,
+        query,
+        domain: domain.as_ref(),
+        sync: *sync,
+    })
 }
 
 /// The answer to a request whose execution reference aged out of execution history.

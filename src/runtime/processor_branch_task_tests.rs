@@ -783,6 +783,7 @@ async fn a_branch_built_for_a_first_batch_follows_its_units_course() {
             template: &template,
             domain_clock: &domain_clock,
             course: &course,
+            saves: &UnitSaves::default(),
             stop: &stop,
             tenure: &staying_unit(),
         },
@@ -849,6 +850,7 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
             template: &template,
             domain_clock: &domain_clock,
             course: &course_that_runs_on(),
+            saves: &UnitSaves::default(),
             stop: &stop,
             tenure: &staying_unit(),
         },
@@ -869,6 +871,7 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
             template: &template,
             domain_clock: &domain_clock,
             course: &course_that_runs_on(),
+            saves: &UnitSaves::default(),
             stop: &stop,
             tenure: &staying_unit(),
         },
@@ -892,6 +895,7 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
             template: &template,
             domain_clock: &domain_clock,
             course: &course_that_runs_on(),
+            saves: &UnitSaves::default(),
             stop: &stop,
             tenure: &staying_unit(),
         },
@@ -963,6 +967,7 @@ async fn an_unparametrized_processor_offers_its_lifecycle_as_its_branch_appears(
             template: &template,
             domain_clock: &domain_clock,
             course: &course_that_runs_on(),
+            saves: &UnitSaves::default(),
             stop: &stop,
             tenure: &staying_unit(),
         },
@@ -1052,6 +1057,7 @@ async fn processor_dispatch_hands_dequeued_work_into_branch_mailbox() {
                 .bind_domain_clock(&domain)
                 .expect("the fixture installs a running unpaced clock"),
             course: &course_that_runs_on(),
+            saves: &UnitSaves::default(),
             stop: &stop,
             tenure: &staying_unit(),
         },
@@ -1135,6 +1141,7 @@ async fn accepted_processor_input_records_branch_activity_at_its_own_domain_time
             template: &template,
             domain_clock: &domain_clock,
             course: &course_that_runs_on(),
+            saves: &UnitSaves::default(),
             stop: &stop,
             tenure: &staying_unit(),
         },
@@ -1776,8 +1783,11 @@ mod beside_a_waiting_batch {
 
     use super::*;
     use crate::{
-        runtime::processor_branch_benchmark::{
-            FixtureExecution, FixtureFlush, FixtureProcessor, ProcessorBranchFixture,
+        runtime::{
+            processor_branch_benchmark::{
+                FixtureExecution, FixtureFlush, FixtureProcessor, ProcessorBranchFixture,
+            },
+            test_fixtures::TestUnitFreeze,
         },
         runtime_ack::{AckCompletion, AckOutcome},
     };
@@ -1842,6 +1852,14 @@ mod beside_a_waiting_batch {
             },
         );
         (batch, completions)
+    }
+
+    /// Freezes the unit of the fixture's branch, whose processor is of kind `kind`, as a planned move
+    /// does.
+    fn freeze(fixture: &ProcessorBranchFixture, kind: ModelKind) -> TestUnitFreeze {
+        let processor = NodeRef::new(kind, &fixture.processor);
+        let unit = DomainNodeUnitRef::single(processor.in_domain(&fixture.domain));
+        TestUnitFreeze::of(&fixture.runtime, unit)
     }
 
     async fn checkpoint(
@@ -1948,7 +1966,9 @@ mod beside_a_waiting_batch {
             fixture.batch(0, 2, |row| 10 - row, AckSet::empty),
         )
         .await;
-        let mut answer = checkpoint(&fixture, ProcessorCheckpointPurpose::OwnershipHandoff).await;
+        let freeze = freeze(&fixture, ModelKind::Reorderer);
+        let handed_over = ProcessorCheckpointPurpose::OwnershipHandoff(freeze.begin_hand_over());
+        let mut answer = checkpoint(&fixture, handed_over).await;
         timeout(MEANWHILE, &mut answer)
             .await
             .expect_err("a move's checkpoint waits for the batch in hand");
@@ -1984,6 +2004,7 @@ mod beside_a_waiting_batch {
             .load();
         assert_ne!(published.revision, 0, "the checkpoint publishes");
         assert!(published.value.is_none(), "the move carries no row");
+        freeze.lift();
         fixture
             .stop(
                 ProcessorBranchStopMode::Evict,

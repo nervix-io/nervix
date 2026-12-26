@@ -194,6 +194,7 @@ pub enum StatementVariant {
     AlterClient,
     RotateContinuationSecret,
     ChangeState,
+    SyncDomain,
 }
 
 impl StatementVariant {
@@ -214,6 +215,7 @@ impl StatementVariant {
             Statement::Restore(_) => Self::Restore,
             Statement::StartDomain(_) => Self::StartDomain,
             Statement::StopDomain(_) => Self::StopDomain,
+            Statement::SyncDomain(_) => Self::SyncDomain,
             Statement::ResolveOperation(_) => Self::ResolveOperation,
             Statement::ShowOperations(_) => Self::ShowOperations,
             Statement::Create(_) => Self::Create,
@@ -567,6 +569,7 @@ impl Arbitrary<'_> {
             StatementVariant::StopDomain => Statement::StopDomain(StopDomain {
                 wait_limit: self.wait_limit(),
             }),
+            StatementVariant::SyncDomain => Statement::SyncDomain(self.sync_domain()),
             StatementVariant::ResolveOperation => Statement::ResolveOperation(ResolveOperation {
                 resolution: self
                     .entropy

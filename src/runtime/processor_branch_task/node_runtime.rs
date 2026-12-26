@@ -17,9 +17,71 @@ use super::{
     *,
 };
 use crate::runtime::{
-    branch_lru_state::BranchLruSnapshotError, branch_runtime::handoff_branch_lru_snapshot,
-    lifecycle_offers::LifecycleOffers, partition_key_offers::PartitionKeyOffers,
+    branch_lru_state::BranchLruSnapshotError,
+    branch_runtime::{handoff_branch_lru_snapshot, save_branch_list},
+    lifecycle_offers::LifecycleOffers,
+    partition_key_offers::PartitionKeyOffers,
 };
+
+/// The syncs that asked the unit to save what its branches keep and have no answer yet. The unit
+/// answers them together, once it holds every branch it restores and no reset of guest state
+/// changes its branches. A unit that ends drops them, which tells each sync to look the unit up
+/// again.
+#[derive(Default)]
+struct AskedBranchSyncs {
+    responses: Vec<BranchSavesResponse>,
+}
+
+impl AskedBranchSyncs {
+    /// Keep `response` until the unit can answer it. A sync that has ended meanwhile needs none.
+    fn keep(&mut self, response: BranchSavesResponse) {
+        self.responses.retain(|waiting| !waiting.is_closed());
+        self.responses.push(response);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.responses.is_empty()
+    }
+
+    /// Save the branch list of `instances` once for every waiting sync, then ask the writers of
+    /// every branch it names for a save on behalf of each. Answers whether the list was saved.
+    ///
+    /// The unit's loop starts and stops its branches, so the writers that take part at this moment
+    /// are the writers of exactly the branches the saved list names, and of those that are ending.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a sync has the unit save its branch list and ask its branches once"
+        )
+    )]
+    fn answer(
+        &mut self,
+        context: &ProcessorRuntimeContext,
+        template: &BranchTemplate,
+        instances: &ProcessorBranches,
+        last_persisted_lsm: &mut u64,
+    ) -> bool {
+        let mut saved = false;
+        for response in self.responses.drain(..) {
+            if response.is_closed() {
+                continue;
+            }
+            let list = save_branch_list(
+                &context.runtime_handle,
+                &context.domain,
+                template,
+                instances,
+                last_persisted_lsm,
+            );
+            saved |= list.is_ok();
+            response
+                .send(list.map(|()| context.saves.ask()))
+                .means_peer_left("processor branch save requester");
+        }
+        saved
+    }
+}
 
 /// An event the unit took that waits for what came before it.
 enum WaitingEvent {
@@ -205,6 +267,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
         runtime_handle,
         domain,
         course,
+        saves,
         tenure,
     } = context;
     // Builds that wait for capacity go on on tasks of their own, which share the template rather
@@ -265,6 +328,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
         runtime_handle: runtime_handle.clone(),
         domain: domain.clone(),
         course,
+        saves,
         tenure,
     };
     let mut pending_restore = Some(PendingProcessorBranchRestore::new(restored_handoffs));
@@ -347,6 +411,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
     // The offers of the unit's lifecycle that its new branches ask for. An unparametrized processor
     // offers its one branch as that is installed instead.
     let mut lifecycle_offers = LifecycleOffers::new();
+    let mut asked_syncs = AskedBranchSyncs::default();
     // The save of the unit's lifecycle that its installed claims and its forgets wait for, beside
     // this loop.
     let mut claimed_lifecycle_save = ClaimedLifecycleSave::default();
@@ -723,6 +788,30 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             did_scheduled_work = true;
         }
         if snapshots_lifecycle
+            && prepared_reset.is_none()
+            && steps.reset_scope().is_none()
+            && !asked_syncs.is_empty()
+        {
+            let saved = nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "a sync has the unit save its branch list and ask its branches once; the record \
+                 path does not invoke it",
+                asked_syncs.answer(
+                    &restore_context,
+                    &template,
+                    &instances,
+                    &mut last_persisted_lru_lsm,
+                )
+            );
+            if saved {
+                lifecycle_offers.published(
+                    instances.appearances(),
+                    *runtime_handle.inner.state_publication_interval.value(),
+                );
+            }
+            did_scheduled_work = true;
+        }
+        if snapshots_lifecycle
             && nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "branches that appeared share one stored offer of their unit's lifecycle every \
@@ -1053,6 +1142,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     template: &template,
                     domain_clock: &domain_clock,
                     course: &restore_context.course,
+                    saves: &restore_context.saves,
                     stop: &stop,
                     tenure: &restore_context.tenure,
                 };
@@ -1190,6 +1280,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         template: &template,
                         domain_clock: &domain_clock,
                         course: &restore_context.course,
+                        saves: &restore_context.saves,
                         stop: &stop,
                         tenure: &restore_context.tenure,
                     },
@@ -1275,9 +1366,10 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         nervix::lifecycle_call,
                         "the explicit checkpoint command captures the retained branch generations",
                         start_checkpoint(
-                            &ModelName::from(&processor),
+                            &template.owner.node,
                             &instances,
                             &mut steps,
+                            &ownership_freeze,
                             purpose,
                             response
                         )
@@ -1286,6 +1378,10 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 }
                 ProcessorNodeCommand::Handoff { response } => {
                     ending = Some(UnitEnding::Handoff(response));
+                    continue;
+                }
+                ProcessorNodeCommand::SaveBranches { response } => {
+                    asked_syncs.keep(response);
                     continue;
                 }
                 ProcessorNodeCommand::Discard { response } => {
@@ -1662,6 +1758,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     template: &template,
                     domain_clock: &domain_clock,
                     course: &restore_context.course,
+                    saves: &restore_context.saves,
                     stop: &stop,
                     tenure: &restore_context.tenure,
                 },
@@ -1688,6 +1785,8 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
         }
     }
 
+    // The unit ends, so a sync still waiting here looks it up again where it runs next.
+    drop(asked_syncs);
     let mut handoff_response = None;
     let mut discard_response = None;
     match ending {
@@ -1757,6 +1856,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             template: &template,
             domain_clock: &domain_clock,
             course: &restore_context.course,
+            saves: &restore_context.saves,
             stop: &stop,
             tenure: &restore_context.tenure,
         };
@@ -1798,6 +1898,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                                 template: &template,
                                 domain_clock: &domain_clock,
                                 course: &restore_context.course,
+                                saves: &restore_context.saves,
                                 stop: &stop,
                                 tenure: &restore_context.tenure,
                             },

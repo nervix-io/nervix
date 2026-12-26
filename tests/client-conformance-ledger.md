@@ -337,7 +337,7 @@ detail; it does not add a wire format or synchronization owner.
 (including `InspectionColumnScope` and the state-table refusal codes) for 32 cases with 8-byte
 inputs; deterministic vocabulary checks name every canonical code.
 
-## Drop and stop reports
+## Drop, stop and sync reports
 
 Every host suite's cluster tier drops a reorderer that holds two rows back and reads `HELD_ROWS`
 with the count two from the typed drop report, drops a relay that held nothing, and reads no report
@@ -352,15 +352,34 @@ execution reference. The tests are
 `test_stop_report_says_how_the_stop_ended_and_what_it_cut` (C and C++); the host guides include their
 `drop_report` and `stop_report` anchors, and each boundary tier checks the four enumerations.
 
-Go, Node.js and Bun read both reports in the shared corpus: a drop of every discarded kind with an
-entity that held nothing and two nodes that did not report, and a stop that completed, one an
-operator enforced and one the licensing stop enforced, each with a node that cut every kind, one that
-cut nothing and one that did not report.
+It also saves a domain of its own twice, while a reorderer holds two rows and an emitter waits for
+its consumer. `SYNC DURABLE TO OWNER;` completes: the typed sync report has the reached ending and
+the level without a number of replicas, one partition each for the emitter, the ingestor and the
+reorderer, in that order, on a named server with no replica asked for, and names
+`EMITTER_UNCOMMITTED_RECORDS` of that emitter as the one state no save covers. `SYNC IN MEMORY TO 8
+REPLICAS CANCEL AFTER 1s;` asks for as many replicas as the cluster keeps, and it has fewer servers,
+so the statement's own limit ends it: the outcome failed and still carries the report, whose ending
+keeps the limit's nanoseconds and whose partitions are cancelled, each waiting for more servers
+beside the ones that keep a copy. A `SHOW NODES` and a `STOP` carry no sync report. The tests are
+`test_a_sync_report_says_how_far_each_partition_came` (pytest and minitest),
+`aSyncReportSaysHowFarEachPartitionCame` (JUnit) and
+`test_sync_report_says_how_far_each_partition_came` (C and C++); the host guides include their
+`sync_report` and `sync_report_cancelled` anchors, and each boundary tier checks the enumerations of
+the report.
 
-`client-host-command-reports` rebuilds both complete reports from the shared host views for 256 cases
-with 512-byte inputs, `client-python-command-reports` and `client-jvm-command-reports` read them back
-through pyo3 and JNI for 128 cases each, and the C and Ruby owner tests read every kind, reason and
-ending.
+Go, Node.js and Bun read the three reports in the shared corpus: a drop of every discarded kind with
+an entity that held nothing and two nodes that did not report, and a stop that completed, one an
+operator enforced and one the licensing stop enforced, each with a node that cut every kind, one that
+cut nothing and one that did not report. Six frames carry a sync report, one for each ending and for
+each reason a statement is called off. Together they hold every level, a limit of nanoseconds,
+partitions of every kind of unit with an owner and without one, one unit on three servers, every wait,
+both failures and every state without a saved form.
+
+`client-host-command-reports` rebuilds the three complete reports from the shared host views for 256
+cases with 1024-byte inputs, `client-python-command-reports` and `client-jvm-command-reports` read them
+back through pyo3 and JNI for 128 cases each, and the C and Ruby owner tests read every kind, reason,
+ending, level, wait and failure. `client-wire-command-reports` carries them through the session codec,
+and `client-wire-sync-report-malformed` alters the sync report's tables before they are decoded.
 
 ## State change reports
 
@@ -412,8 +431,8 @@ and that decoding them prints exactly the report; `just update-client-wire-corpu
 for review. The corpus covers what the live relay does not: fixed and variable lists, nested lists,
 a list of 76-digit decimals, a NaN with a payload, infinity, a nullable and a sensitive branch key
 field, command outcomes with
-diagnostics, a drop report and stop reports of every ending, a leader redirect with and without a
-known leader, an unknown outcome, a rejection, a
+diagnostics, a drop report and stop and sync reports of every ending, a leader redirect with and
+without a known leader, an unknown outcome, a rejection, a
 subscription refused with its typed refusal and diagnostic, a subscription ending, and client
 requests with a present-zero and an absent optional position, a preview fingerprint, a subscribe
 that restores a subscription under the parametrized schema it expects, and the largest request identity.

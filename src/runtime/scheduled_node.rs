@@ -113,18 +113,26 @@ pub(super) struct PlacementTasks {
     /// stop tells each to make its last write once every task that changes that state has ended,
     /// and waits for it with no limit of its own.
     pub(super) checkpoints: Vec<CheckpointWriter>,
+    /// Where the tasks that poll the unit's owner tell a sync that they finished a round.
+    pub(super) copies: UnitCopies,
 }
 
 impl PlacementTasks {
     /// Ends every task without a last write, as a reassignment that replaces the placement's
     /// runtime does.
     pub(super) async fn abort(self) {
-        for task in self.replication.into_iter().chain(self.branch_copies) {
+        let Self {
+            replication,
+            branch_copies,
+            checkpoints,
+            copies: _,
+        } = self;
+        for task in replication.into_iter().chain(branch_copies) {
             nervix_primitives::task::consume_budget().await;
             task.abort();
             task.join_after_shutdown("placement").await;
         }
-        for writer in self.checkpoints {
+        for writer in checkpoints {
             nervix_primitives::task::consume_budget().await;
             writer.abort().await;
         }
@@ -244,7 +252,7 @@ impl ScheduledNodeTask {
 
     pub(super) async fn checkpoint_via(
         commands: &mpsc::Sender<ProcessorNodeCommand>,
-        purpose: ProcessorCheckpointPurpose,
+        purpose: UnitCheckpointPurpose,
     ) -> OwnershipHandoffResult<PersistedRuntimeStateEntry> {
         let (response, receiver) = oneshot::channel();
         commands

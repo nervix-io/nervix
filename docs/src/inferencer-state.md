@@ -43,10 +43,10 @@ Restore](./backup-and-restore.md) owns the archive's statements, sections and li
 | Engines and infrastructure | The interconnect | The branch-local runtime-state kind tag `6`, its placement envelope, checkpoint descriptions and bulk fetches, unit observation for descriptions and owner pages for state inspection. |
 | Engines and infrastructure | The backup archive | The inferencer state descriptor and the raw `state.bin` section of ordered little-endian `F32` bits. |
 | Decisions | Registry validation and planning | The state schema reference and its field types, complete `INITIALIZE` and `SAVE` coverage, exact port shapes, distinct model ports, deterministic `INITIALIZE` values of each field's exact type, the derived snapshot bound, the model fingerprint computed once per scheduled revision, the typed state plan and the archive plan a restore must match. |
-| Data plane | The branch task | The branch's native session and carried tensors, the model run of each admitted batch, installing successors and publishing a generation after each batch that advanced the state. |
+| Data plane | The branch task | The branch's native session and carried tensors, the model run of each admitted batch, installing successors and publishing a generation for each batch that advanced the state, before the batch's outputs leave the branch. |
 | Data plane | The shared periodic branch-state owner | The published generations of one branch, their revision sequence, replica progress, checkpoint-catalog registration, and persistence through the inferencer snapshot codec. |
 | Data plane | The described copies of a branch (`src/runtime/described_copies.rs`) | Which stored copy each replica was told of last, the turn in which the branch's stored copy is replaced, and keeping a replaced copy for the replicas that still have to fetch it. |
-| Data plane | The snapshot task and the replica task | Requesting a changed branch's publication, persisting the newest publication on the snapshot interval and once more when the branch stops, offering it, and fetching offered checkpoints onto replicas. |
+| Data plane | The snapshot task and the replica task | Requesting a changed branch's publication, persisting the newest publication on the snapshot interval, when a `SYNC` asks for it and once more when the branch stops, offering it, and fetching offered checkpoints onto replicas. |
 | Control plane | Ownership handoff and forced recovery | Capturing the frozen publication, transferring and restoring it before activation, and staging the newest surviving snapshot or recording a reset. |
 | Control plane | Backup and restore | Capturing each branch's tensors at a cut, checking their identity, and installing restored bits under the scheduled fingerprints. |
 | Control plane | Observation | Composing `DESCRIBE INFERENCER` from configuration, placement and typed owner reports, and paging `SHOW INFERENCER ... STATE` from the owners. |
@@ -134,10 +134,11 @@ Each admitted batch runs as follows on the branch task:
 4. The jobs' outputs are joined into the batch's outputs, and only then does the state the accepted
    messages left become the branch's carried state. When the join fails, every accepted message
    fails with it and the carried state stays where the preceding accepted message left it.
-5. Every route receives the accepted outputs, and the inferencer releases its acknowledgement
+5. When the batch advanced the carried state, the branch publishes the carried tensors as one
+   new immutable generation, stamped with the next revision of its placement. No output of the batch
+   has left the branch yet, so whoever sees one finds its state in the next save.
+6. Every route receives the accepted outputs, and the inferencer releases its acknowledgement
    share of a message once every route has taken or buffered its own.
-6. When the batch advanced the carried state, the branch publishes the carried tensors as one
-   new immutable generation, stamped with the next revision of its placement.
 
 A batch in which no message advanced the state publishes nothing. A message's working set includes
 the carried state, so the state counts against the relay operation limit every message is held to.
@@ -260,11 +261,14 @@ Each stateful branch has a snapshot task that runs under the runtime, not under 
    to the unit's replicas. A generation the store holds already, because a replica asked for it, is
    announced without being written again. Installing the cluster parameters wakes it, and a changed
    interval starts a fresh period.
-3. When the branch stops, the task makes its last write of what the branch published last,
+3. When a [`SYNC`](domains-and-time.md#saving-a-domain-on-request) asks for a save, the task does
+   both at once: it has the branch publish a changed state and writes what was published. See [Saves
+   on request](./data-plane-concurrency.md#saves-on-request).
+4. When the branch stops, the task makes its last write of what the branch published last,
    including when an enforced stop already ended the branch task; an evicted branch's last
    write is its empty generation. A graceful domain stop completes only after these writes. When
    the runtime stops, the task writes what was published last.
-4. An enforced stop leaves the last snapshot as it was, because the generation published since may
+5. An enforced stop leaves the last snapshot as it was, because the generation published since may
    hold the effect of work the stop cut.
 
 A failed write never advances persistence progress, and writing an older generation never moves
@@ -272,8 +276,9 @@ it backwards. Every failure counts in `nervix_inferencer_snapshot_failures_total
 `warn` at most once per unit per snapshot interval.
 
 A replica learns of changed branches from the owner's checkpoint catalog, which records every
-publication, in rounds that run when the replica task starts, when the owner offers a checkpoint and
-when the owner offers what changed among the entity's branches, which it does at most once every
+publication, in rounds that run when the replica task starts, when the owner offers a checkpoint,
+when a `SYNC` finds the replica's [copy](./data-plane-concurrency.md#copies-a-sync-follows) behind,
+and when the owner offers what changed among the entity's branches, which it does at most once every
 publication interval while they change. For each changed branch the replica asks the owner, which
 offers it a generation at least as new as the branch was when the question arrived: the newest one at
 that moment, or a later one that the store took while the question waited its turn. The owner stores
@@ -398,7 +403,8 @@ before a graceful stop. It is not an exactly-once guarantee:
   and the state skips it, when that row and every other attached consumer of the input had already
   finished; an input whose work was still in motion is redelivered;
 - an input that is redelivered invokes the model again, even when the restored state already
-  reflects it;
+  reflects it, as it does when the branch was lost after it published a batch's state and before it
+  had sent the batch's outputs;
 - after a failover, a survivor can refuse the output of a branch whose state already advanced,
   because it has not yet started the consumer the failover gave it; the ingestor redelivers that
   input, and every refused attempt counts as an update (see [Planned Ownership Handoffs And

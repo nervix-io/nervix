@@ -1,9 +1,12 @@
 //! Complete reports rebuilt from the views every binding reads them through.
 //!
 //! Layer: test harness.
-//! - **Owns.** Rebuilding a drop report and a stop report from their views alone.
+//! - **Owns.** Rebuilding a drop report and a stop report from their views alone, and the property
+//!   that holds the views of all three reports to the complete originals.
 //! - **Depends on.** The production views and the vocabulary's test generators.
 //! - **Must not know.** Any host language, or how a report travels.
+
+mod sync_report;
 
 use std::collections::BTreeMap;
 
@@ -15,6 +18,7 @@ use nervix_models::{
     StopCuts, StopRequestId,
 };
 use strum::IntoEnumIterator as _;
+use sync_report::rebuilt_sync;
 
 use crate::{
     DiscardedWorkKind, DropReport, Outcome, StopCut, StopCutKind, StopCutReason, StopEnding,
@@ -46,6 +50,7 @@ pub(super) fn completed() -> CommandOutcome {
         stop_report: None,
         state_change: None,
         cluster_status: None,
+        sync_report: None,
     }
 }
 
@@ -182,13 +187,15 @@ fn rebuilt_stop(report: &StopReport) -> nervix_models::StopReport {
     }
 }
 
-fn check(input: &[u8; 512]) {
+fn check(input: &[u8; 1024]) {
     let mut arbitrary = Arbitrary::new(input, Domain::Vocabulary);
     let drop_report = arbitrary.drop_report();
     let stop_report = arbitrary.stop_report();
+    let sync_report = arbitrary.sync_report();
     let outcome = Outcome::new(CommandOutcome {
         drop_report: Some(Box::new(drop_report.clone())),
         stop_report: Some(Box::new(stop_report.clone())),
+        sync_report: Some(Box::new(sync_report.clone())),
         ..completed()
     });
     let dropped = outcome
@@ -197,10 +204,14 @@ fn check(input: &[u8; 512]) {
     let stopped = outcome
         .stop_report()
         .assured("the outcome carries its stop report");
+    let synced = outcome
+        .sync_report()
+        .assured("the outcome carries its sync report");
     // A view stays whole once its outcome is gone.
     drop(outcome);
     assert_eq!(rebuilt_drop(&dropped), drop_report);
     assert_eq!(rebuilt_stop(&stopped), stop_report);
+    assert_eq!(rebuilt_sync(&synced), sync_report);
 }
 
 #[test]
@@ -208,9 +219,10 @@ fn an_outcome_without_a_report_shows_none() {
     let outcome = Outcome::new(completed());
     assert!(outcome.drop_report().is_none());
     assert!(outcome.stop_report().is_none());
+    assert!(outcome.sync_report().is_none());
 }
 
 #[test]
 fn bolero_command_report_views_preserve_complete_reports() {
-    bolero::check!().with_type::<[u8; 512]>().for_each(check);
+    bolero::check!().with_type::<[u8; 1024]>().for_each(check);
 }

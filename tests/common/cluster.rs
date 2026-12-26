@@ -4250,12 +4250,7 @@ impl Cluster {
             .nodes
             .get(node_id)
             .unwrap_or_else(|| panic!("unknown node '{node_id}'"));
-        AcknowledgedHttpPublisher {
-            client: reqwest::Client::new(),
-            uri: handle.spec.http_uri(path),
-            host: host.to_owned(),
-            wait,
-        }
+        AcknowledgedHttpPublisher::new(handle.spec.http_uri(path), host, wait)
     }
 
     pub(crate) fn spawn_http_publish(
@@ -6720,6 +6715,17 @@ pub(crate) struct AcknowledgedHttpPublisher {
 }
 
 impl AcknowledgedHttpPublisher {
+    /// Posts to the endpoint at `uri` that virtual host `host` serves, and waits at most `wait`
+    /// for each payload's graph acknowledgement.
+    pub(crate) fn new(uri: String, host: &str, wait: Duration) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            uri,
+            host: host.to_owned(),
+            wait,
+        }
+    }
+
     async fn post(&self, payload: &str) -> io::Result<reqwest::Response> {
         self.client
             .post(&self.uri)
@@ -8040,7 +8046,8 @@ async fn read_pulsar_admin_value(client: &reqwest::Client, url: &str) -> String 
     }
 }
 
-async fn publish_kafka(
+/// Publishes one payload to `topic` of the scenario's broker, whichever nodes read it.
+pub(crate) async fn publish_kafka(
     dependencies: &DependencyEndpoints,
     topic: &str,
     payload: &str,
@@ -8288,7 +8295,8 @@ async fn wait_for_kafka_topic_absent(
     }
 }
 
-async fn ensure_kafka_topic_partitions(
+/// Creates `topic` with this many partitions on the scenario's broker, or grows it to them.
+pub(crate) async fn ensure_kafka_topic_partitions(
     dependencies: &DependencyEndpoints,
     topic: &str,
     partitions: i32,

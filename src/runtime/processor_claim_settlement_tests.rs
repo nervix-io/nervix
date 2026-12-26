@@ -1433,7 +1433,7 @@ async fn a_frozen_holder_gives_a_key_away_and_forgets_it_only_once_its_freeze_en
         .await;
     let freeze = unit.freeze();
     let captured = processor
-        .checkpoint()
+        .checkpoint_for(freeze.checkpoint())
         .await
         .expect("the frozen unit answers its move's checkpoint");
     let captured = branch_lifetimes(&captured)
@@ -1691,7 +1691,7 @@ async fn a_planned_move_waits_until_the_key_a_record_asked_for_has_settled() {
     .await
     .expect("nothing is left to wait for once the key has settled");
     let captured = processor
-        .checkpoint()
+        .checkpoint_for(planned_move.checkpoint())
         .await
         .expect("the frozen unit answers its move's checkpoint");
     assert_eq!(branch_lifetimes(&captured), [(Some(beta), 4)]);
@@ -1725,7 +1725,7 @@ async fn a_frozen_unit_takes_in_a_key_a_statement_asked_for_only_once_its_freeze
     unit.until_counts(ONE_CLAIM).await;
     let freeze = unit.freeze();
     let captured = processor
-        .checkpoint()
+        .checkpoint_for(freeze.checkpoint())
         .await
         .expect("the frozen unit answers its move's checkpoint");
     assert!(
@@ -1735,7 +1735,7 @@ async fn a_frozen_unit_takes_in_a_key_a_statement_asked_for_only_once_its_freeze
 
     report(&processor, installed_claim(&beta, 4)).await;
     let held = processor
-        .checkpoint()
+        .checkpoint_for(freeze.checkpoint())
         .await
         .expect("the frozen unit answers a second checkpoint");
     assert!(

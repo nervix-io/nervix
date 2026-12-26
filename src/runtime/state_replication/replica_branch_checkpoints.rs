@@ -21,7 +21,8 @@ use nervix_models::CheckpointRevision;
 use super::super::{
     BranchKey,
     branch_checkpoint_catalog::{CatalogedCheckpoint, CheckpointListing, CheckpointPage},
-    branch_lifecycle_state::{AnnouncedCheckpoint, NamedBranches},
+    branch_lifecycle_state::{AnnouncedCheckpoint, NamedBranches, ReplicatedBranchLifecycle},
+    unit_sync::BranchRound,
 };
 
 /// What the replica task of one branch-keyed entity knows of the entity's branch checkpoints.
@@ -91,6 +92,9 @@ struct HeldCheckpoint {
 pub(super) enum Held {
     /// This node holds no checkpoint of the state.
     Nothing,
+    /// The owner catalogued the state at this revision, the first one, and had saved nothing of it
+    /// when this node asked. So there was nothing to copy, and this node lacks nothing up to there.
+    NothingSaved(CheckpointRevision),
     /// This node holds the checkpoint at this revision.
     Revision(CheckpointRevision),
 }
@@ -151,16 +155,16 @@ impl Held {
     /// The revision a request for a newer checkpoint names, nothing when this node holds none.
     pub(super) fn after_revision(self) -> Option<CheckpointRevision> {
         match self {
-            Self::Nothing => None,
+            Self::Nothing | Self::NothingSaved(_) => None,
             Self::Revision(revision) => Some(revision),
         }
     }
 
-    /// Whether this is `revision` or a newer checkpoint.
+    /// Whether this node lacks nothing the owner had of the state up to `revision`.
     pub(super) fn covers(self, revision: CheckpointRevision) -> bool {
         match self {
             Self::Nothing => false,
-            Self::Revision(held) => held >= revision,
+            Self::NothingSaved(held) | Self::Revision(held) => held >= revision,
         }
     }
 }
@@ -377,6 +381,59 @@ impl ReplicaBranchCheckpoints {
         if acknowledge && pending.announced.is_none() {
             pending.announced = Some(announced);
         }
+    }
+
+    /// What this node holds of the entity's branches after a round, for a sync that follows it. The
+    /// branches it still lacks are looked at again in the next round.
+    pub(super) async fn held_after_round(
+        &mut self,
+        lifecycle: &ReplicatedBranchLifecycle,
+    ) -> BranchRound {
+        let held = lifecycle.latest();
+        let unnamed = NamedBranches::default();
+        let mut list = None;
+        let mut named = &unnamed;
+        // The round reported a list that does not decode. It names no branch, so it counts as none.
+        if let Some(held) = held.as_ref()
+            && let Ok(branches) = held.branches()
+        {
+            list = Some(held.revision());
+            named = branches;
+        }
+        let lacking = self.look_again_at_lacking(named).await;
+        BranchRound {
+            list,
+            catalog: self.cursor,
+            lacking,
+        }
+    }
+
+    /// Look at every branch in the next round that this node may hold while `named` is the
+    /// lifecycle it holds, and that it does not hold at the newest checkpoint the owner catalogued.
+    /// Returns how many there are.
+    async fn look_again_at_lacking(&mut self, named: &NamedBranches) -> usize {
+        let mut lacking = 0_usize;
+        let mut visited = nervix_execution::CooperativeUnits::new();
+        for (branch, catalogued) in &self.owner {
+            visited.item().await;
+            if !Self::may_install(named, branch.as_ref()) {
+                continue;
+            }
+            if let Some(known) = self.held.get(branch)
+                && known.state == catalogued.state
+                && known.held.covers(catalogued.revision)
+            {
+                continue;
+            }
+            lacking = lacking
+                .checked_add(1)
+                .assured("it counts the entries of a map in memory");
+            if !self.pending.contains_key(branch) {
+                self.pending
+                    .insert(branch.clone(), PendingBranch::default());
+            }
+        }
+        lacking
     }
 
     /// Whether this node may install a checkpoint of `branch` while `named` is the lifecycle it

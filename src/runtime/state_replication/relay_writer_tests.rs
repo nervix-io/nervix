@@ -3,8 +3,9 @@
 //! Layer: test harness, outside the product layer order.
 //!
 //! - **Owns.** Tests of the relay writer's saves and offers: that a save something waits for is made
-//!   at once, that it neither tells the replicas anything nor puts the regular saves off, and what a
-//!   writer offers that takes over from another or starts over restored rows.
+//!   at once, that the unit's own neither tells the replicas anything nor puts the regular saves off,
+//!   that a sync's tells them, and what a writer offers that takes over from another or starts over
+//!   restored rows.
 //! - **Depends on.** The runtime's relay checkpoint writer, its state store, the relay's replicated
 //!   state and the ledger of its offers.
 //! - **Must not know.** What asks for a save, partition moves, or how an offer travels to a replica.
@@ -17,6 +18,7 @@
 use std::time::Duration;
 
 use fjall::Database;
+use nervix_checkpoint_replication::SaveAnswer;
 use nervix_models::{CheckpointLineage, ModelKind, ParseAsType, Timestamp};
 use nervix_primitives::time::timeout;
 
@@ -209,6 +211,28 @@ async fn a_save_that_was_asked_for_is_offered_to_the_replicas_with_the_next_regu
         relay.offers.newest(),
         Some(1),
         "the regular save offers what is stored, though nothing was left to store"
+    );
+}
+
+/// A sync wants what the relay holds on its replicas as well. So they are offered what is stored as
+/// soon as the writer has saved for it, long before the next regular save, also when the unit had it
+/// stored already to confirm that it forgot a row.
+#[nervix_primitives::test]
+async fn a_save_for_a_sync_is_offered_to_the_replicas_at_once() {
+    let mut relay = StoredRelay::new(MUCH_LATER);
+    let writer = relay.start_writer();
+    relay.take_row().await;
+    relay.save_now().await;
+    assert_eq!(relay.offers.newest(), None);
+
+    let answer = timeout(AT_ONCE, writer.saves().ask().answer())
+        .await
+        .assured("the writer does not wait for its interval");
+    assert_eq!(answer, SaveAnswer::Saved);
+    assert_eq!(
+        relay.offers.newest(),
+        Some(1),
+        "the replicas hear of what is stored, though nothing was left to store"
     );
 }
 

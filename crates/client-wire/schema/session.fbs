@@ -2016,7 +2016,7 @@ union EntityLabelOwner { ModelLabelOwner, DomainLabelOwner, ResourceLabelOwner, 
 table EntityLabelsInspection { owner: EntityLabelOwner (required); labels: [LabelEntry] (required); policy: EntityLabelPolicy (required); view: EntityLabelView (required); }
 
 // ---------------------------------------------------------------------------------------------
-// Drop and stop reports
+// Drop, stop and sync reports
 // ---------------------------------------------------------------------------------------------
 
 /// What a dropped entity held when its nodes destroyed it. The entity's share of every message of
@@ -2277,6 +2277,237 @@ table StateChangeReport {
   failed_branches_not_shown: ulong;
 }
 
+/// A state a graph node keeps. The server that runs the graph node saves it and its replicas copy
+/// it, unless the state has no saved form.
+enum OwnershipStateComponent : ubyte {
+  /// The metrics a graph node aggregates over its branches.
+  BranchAggregated,
+  /// The branches a graph node has, which name the branches whose own states it keeps.
+  BranchLifecycle,
+  /// The keys a deduplicator has seen within its time.
+  Deduplicator,
+  /// The positions a Kafka topic ingestor has read, which the domain keeps.
+  KafkaOffsets,
+  /// The rows of a relay's materialized state.
+  MaterializedRelay,
+  /// What a WASM processor's guest saved.
+  WasmProcessor,
+  /// The windows a window processor has open.
+  WindowProcessor,
+  /// The tensors an inferencer carries from one message to the next.
+  Inferencer,
+  /// Rows a reorderer holds until their release time.
+  ReordererRows,
+  /// Records a correlator holds until their partner arrives.
+  CorrelatorRecords,
+  /// Messages a REQUIRED WAIT retains until their state is present.
+  RequiredWaitMessages,
+  /// Records an emitter has not completed at its completion point: the publish confirmation, or the
+  /// commit.
+  EmitterUncommittedRecords,
+  /// Rows an Iceberg emitter staged for its next commit.
+  IcebergStagedRows,
+  /// What an ingestor's RATE LIMIT still allows.
+  RateLimitAllowances
+}
+
+/// At least this many replicas of each partition, of whichever servers hold its copies.
+table CountedReplicas {
+  /// Never zero.
+  count: uint;
+}
+
+/// As many replicas as the cluster keeps of every partition, its RUNTIME_STATE_REPLICA_COUNT.
+table AllReplicas {}
+
+/// How many replicas of each partition a SYNC waits for.
+union SyncReplicas {
+  CountedReplicas,
+  AllReplicas
+}
+
+/// DURABLE TO OWNER: the state is on the disk of the server that runs the partition.
+table SyncDurableToOwner {}
+
+/// DURABLE TO REPLICAS: the state is on the disk of the server that runs the partition and on the
+/// disks of as many of its replicas.
+table SyncDurableToReplicas {
+  replicas: SyncReplicas (required);
+}
+
+/// IN MEMORY TO REPLICAS: as many replicas hold the state at least in memory.
+table SyncInMemoryToReplicas {
+  replicas: SyncReplicas (required);
+}
+
+/// The safety a SYNC asks for: where the state of every partition has to be, and on what.
+union SyncLevel {
+  SyncDurableToOwner,
+  SyncDurableToReplicas,
+  SyncInMemoryToReplicas
+}
+
+/// Every partition reached the level.
+table SyncReached {}
+
+/// CANCEL with the statement's execution reference from any session, or the interruption of the
+/// session that waited for it.
+table SyncCancelRequested {}
+
+/// The statement's own CANCEL AFTER passed.
+table SyncLimitPassed {
+  /// The limit as the statement wrote it. Zero called the statement off at once.
+  after_nanos: ulong;
+}
+
+/// The domain began to stop, which never waits for a SYNC.
+table SyncDomainStopped {}
+
+/// The server that ran the statement no longer leads the cluster. The new leader does not go on
+/// with the statement.
+table SyncLeadershipLost {}
+
+/// Why a SYNC was called off.
+union SyncCancellation {
+  SyncCancelRequested,
+  SyncLimitPassed,
+  SyncDomainStopped,
+  SyncLeadershipLost
+}
+
+/// The statement was called off while partitions still waited.
+table SyncCancelled {
+  by: SyncCancellation (required);
+}
+
+/// A partition can no longer reach the level for what the domain held when it was asked, so the
+/// statement ended without waiting for the others.
+table SyncFailed {}
+
+/// How a SYNC ended.
+union SyncEnding {
+  SyncReached,
+  SyncCancelled,
+  SyncFailed
+}
+
+/// No server runs the partition.
+table SyncWaitNoOwner {}
+
+/// The server that runs the partition has not begun to save it: it takes the partition over, starts
+/// it, hands it to another server, is being replaced by one, or cannot be reached.
+table SyncWaitOwner {}
+
+/// The server that runs the partition saves these states.
+table SyncWaitSave {
+  /// In strictly ascending OwnershipStateComponent order. Never empty.
+  states: [OwnershipStateComponent] (required);
+}
+
+/// The server that runs the partition has no memory or no free worker to save these states with
+/// until other work returns some.
+table SyncWaitCapacity {
+  /// In strictly ascending OwnershipStateComponent order. Never empty.
+  states: [OwnershipStateComponent] (required);
+}
+
+/// Fewer servers keep a copy of the partition than the level asks for, because the cluster has too
+/// few.
+table SyncWaitServers {
+  /// How many servers keep a copy.
+  assigned: uint;
+}
+
+/// These servers keep a copy of the partition and have not confirmed it yet.
+table SyncWaitReplicas {
+  /// In strictly ascending name order. Never empty.
+  nodes: [string] (required);
+}
+
+/// What a partition of a SYNC that ended was still waiting for.
+union SyncWait {
+  SyncWaitNoOwner,
+  SyncWaitOwner,
+  SyncWaitSave,
+  SyncWaitCapacity,
+  SyncWaitServers,
+  SyncWaitReplicas
+}
+
+/// Why a partition can no longer reach the level.
+enum SyncFailure : ubyte {
+  /// The server that ran the partition was lost. The copy that took its place may lack what changed
+  /// before the request.
+  OwnerLost,
+  /// The server that runs the partition could not save its state.
+  SaveFailed
+}
+
+/// Everything the partition held at the request is where the level asks for it.
+table PartitionReached {}
+
+/// The statement ended while the partition still waited.
+table PartitionCancelled {
+  waiting_for: SyncWait (required);
+}
+
+/// The partition can no longer reach the level for what it held at the request.
+table PartitionFailed {
+  /// Required.
+  reason: SyncFailure = null;
+}
+
+/// Whether one partition reached the level, and why not.
+union PartitionSyncOutcome {
+  PartitionReached,
+  PartitionCancelled,
+  PartitionFailed
+}
+
+/// One partition a SYNC covered: a unit of a graph node, on the server that ran it. One server runs
+/// a unit, so a unit is one partition, whichever servers it moved between. The exception is a graph
+/// node that runs on every server, such as an HTTP endpoint's ingestor: each server keeps a state
+/// of its own for it that no other server copies, so the unit is a partition on each of them.
+table PartitionSync {
+  entity: NodeRef (required);
+  unit: PlacementUnit (required);
+  /// The server that ran the partition last: its new one after a move, the lost one after a loss.
+  /// Absent while no server ran it.
+  owner: string;
+  /// How many replicas confirmed the partition's whole state at the level.
+  confirmed: uint;
+  /// How many replicas had to confirm it: as many as the level asks for, and none for a graph node
+  /// that runs on every server.
+  asked: uint;
+  outcome: PartitionSyncOutcome (required);
+}
+
+/// The states one graph node keeps that have no saved form.
+table UnsavedStates {
+  entity: NodeRef (required);
+  /// In strictly ascending OwnershipStateComponent order. Never empty.
+  states: [OwnershipStateComponent] (required);
+}
+
+/// How a SYNC of a domain ended: every partition whose state is saved, and what the domain keeps
+/// that no save covers.
+table SyncReport {
+  domain: string (required);
+  /// The level the statement asked of every partition.
+  level: SyncLevel (required);
+  ending: SyncEnding (required);
+  /// Every partition the statement covered, once each, in strictly ascending order of the entity's
+  /// kind's text, such as `window_processor`, then of its name, then of the unit, then of the
+  /// owner. The single unit comes before every partition unit and a partition unit before every
+  /// instance, each kind in the order of its number, and an absent owner comes before every present
+  /// one. A graph node dropped while the statement ran has no partition here.
+  partitions: [PartitionSync] (required);
+  /// The graph nodes that keep a state with no saved form, which neither this statement nor the
+  /// regular schedule saves, in strictly ascending order of the entity's kind's text and then of
+  /// its name.
+  unsaved: [UnsavedStates] (required);
+}
+
 table CommandOutcome {
   /// The execution_reference of the request.
   execution_reference: string (required);
@@ -2320,6 +2551,9 @@ table CommandOutcome {
   state_change: StateChangeReport;
   /// Present when the command was SHOW CLUSTER STATUS. The message renders it too.
   cluster_status: ClusterStatus;
+  /// Present when the command was a SYNC that began, whether it reached its level, was called off or
+  /// failed. The message renders it too.
+  sync_report: SyncReport;
 }
 
 table TransactionAttached {
@@ -2408,7 +2642,9 @@ union DomainPace {
 
 enum WaitingOperationKind : ubyte {
   /// A domain STOP.
-  Stop
+  Stop,
+  /// A SYNC of a domain, which ENFORCE cannot force through.
+  Sync
 }
 
 /// One request for an operation that still waits, with no time limit of its own.

@@ -4,7 +4,7 @@ use error_stack::Report;
 use flatbuffers::WIPOffset;
 use nervix_models::{
     BackupArchiveSummary, CommandExecutionReference, DropReport, ResourceDescription,
-    RestoreReport, StateChangeReport, StopReport, TransactionInspection,
+    RestoreReport, StateChangeReport, StopReport, SyncReport, TransactionInspection,
     TransactionOperationAdmission, TransactionPreviewIdentity, TransactionStatus,
 };
 
@@ -359,6 +359,9 @@ pub struct CommandOutcome {
     pub state_change: Option<Box<StateChangeReport>>,
     /// What `SHOW CLUSTER STATUS` says of the node that answered it.
     pub cluster_status: Option<Box<nervix_models::ClusterStatus>>,
+    /// How a SYNC that began ended, for each partition it covered, whether it reached its level,
+    /// was called off or failed.
+    pub sync_report: Option<Box<SyncReport>>,
 }
 
 impl CommandOutcome {
@@ -438,6 +441,7 @@ impl CommandOutcome {
                 stop_report: reports.stop_report,
                 state_change: reports.state_change,
                 cluster_status: reads.cluster_status,
+                sync_report: reports.sync_report,
             },
         ))
     }
@@ -516,6 +520,7 @@ impl CommandOutcome {
             stop_report: reports.stop_report,
             state_change: reports.state_change,
             cluster_status: reads.cluster_status,
+            sync_report: reports.sync_report,
         })
     }
 }

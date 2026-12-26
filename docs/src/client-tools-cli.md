@@ -105,9 +105,9 @@ name with underscores. The typed native client definitions supply both help and 
 The server reports every request the CLI sends while it still serves it, four times per the shorter
 of the request and call timeouts and at least every 100 milliseconds, and each report starts both
 timeouts again. A statement the server keeps working on, such as a `STOP` that waits for the
-domain's work in motion or a `START` that waits for another node to start the domain's ingestors,
-therefore runs as long as it needs; the timeouts end only a wait in which neither the answer nor a
-report arrived.
+domain's work in motion, a `SYNC` that waits for a replica or a `START` that waits for another node
+to start the domain's ingestors, therefore runs as long as it needs; the timeouts end only a wait in
+which neither the answer nor a report arrived.
 
 Durations accept one millisecond through 24 hours. Neither backoff base, `--retry-backoff` or
 `--restoration-backoff`, can exceed its ceiling. Capacities must be positive, fit the native
@@ -171,17 +171,21 @@ keeps running. Its exit status describes how the REPL itself ended.
 
 ## Interrupting A Statement
 
-A statement that waits with no time limit, such as a `STOP`, prints its id when it begins to wait:
+A statement that waits with no time limit, a `STOP` or a `SYNC`, prints its id when it begins to
+wait:
 
 ```text
 STOP waits since 2026-11-30T10:15:00+00:00 under id '01a1f3c2-7e4b-7a10-9c3d-5b2e8f6a1d00': CANCEL '01a1f3c2-7e4b-7a10-9c3d-5b2e8f6a1d00' calls it off, ENFORCE '01a1f3c2-7e4b-7a10-9c3d-5b2e8f6a1d00' forces it through
 ```
 
+A `SYNC` cannot be forced through, so its line names only the `CANCEL`.
+
 Ctrl-C while a statement runs interrupts that statement, in the REPL, in `--command`, and in the
 node administration subcommands. Ctrl-C on a statement that waits this way sends `CANCEL` with its
-id, which calls the operation off, and the CLI then prints the statement's own outcome. A second
-Ctrl-C stops waiting for that outcome. Both commands can also be typed in another session; see
-[Ending A Waiting Operation By Hand](./domains-and-time.md#ending-a-waiting-operation-by-hand).
+id, which calls the operation off, and the CLI then prints the statement's own outcome. The
+statement has failed, so `--command` exits with status `1`. A second Ctrl-C stops waiting for that
+outcome. Both commands can also be typed in another session; see [Ending A Waiting Operation By
+Hand](./domains-and-time.md#ending-a-waiting-operation-by-hand).
 
 A `DESCRIBE` of a deduplicator, window processor, reorderer, correlator, inferencer or materialized
 relay waits for every unit's owner with no time limit and prints the description at once, then each
@@ -208,7 +212,8 @@ it and reports what the server decided:
   `--command` then exits with status `130`.
 - When the server had already admitted it, the command keeps running and only the wait for it ends.
   Its outcome is not known yet, as [Uncertain Outcomes](#uncertain-outcomes) describes, and
-  `--command` exits with status `3`.
+  `--command` exits with status `3`. Only a `SYNC` does not run on: it ends, the CLI prints its
+  outcome, and `--command` exits with status `1`.
 - When the command finished before the cancellation took hold, the CLI prints its outcome as usual.
 - A `DELETE ... STATE` or `UPDATE ... STATE` that began ends instead, and answers with its outcome: the
   CLI prints how many rows each partition had changed by then, and `--command` exits with status `1`.
@@ -264,11 +269,12 @@ refused as expired, after which its outcome can no longer be recovered. An uploa
 upload identity instead, as [Session And Transaction
 Statements](#session-and-transaction-statements) describes.
 
-A `DELETE ... STATE` and an `UPDATE ... STATE` have no outcome to recover, because the server records
-nothing about them: sent again, the statement runs again, on the rows that match then. The CLI says so
-when the answer is lost, and the REPL runs a repeated one as a new statement. When the session of a
-`DELETE` is lost, the CLI itself sends it again on the next one. It never does that with an `UPDATE`,
-which could change a row twice, and ends the wait at once:
+A `SYNC`, a `DELETE ... STATE` and an `UPDATE ... STATE` have no outcome to recover, because the
+server records nothing about them: sent again, the statement runs again. For a `SYNC` that is always
+safe, and a state change runs on the rows that match then. The CLI says so when the answer is lost,
+and the REPL runs a repeated one as a new statement. When the session of a `SYNC` or a `DELETE` is
+lost, the CLI itself sends it again on the next one. It never does that with an `UPDATE`, which could
+change a row twice, and ends the wait at once:
 
 ```text
 nervix[quickstart]> UPDATE RELAY profiles MATERIALIZED STATE record SET quota = state.quota + 1;

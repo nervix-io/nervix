@@ -589,7 +589,7 @@ impl TableNode {
                 row,
             })
             .collect::<Vec<_>>();
-        let generation = MaterializedGeneration::new(1, 0, 1, schema.arrow_schema(), records);
+        let generation = MaterializedGeneration::new(1, 1, schema.arrow_schema(), records);
         let sealed = generation
             .seal(
                 self.runtime.inspection_executor(),

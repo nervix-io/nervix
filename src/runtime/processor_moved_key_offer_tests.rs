@@ -299,7 +299,7 @@ async fn a_restarted_partition_tells_its_replicas_of_its_list_with_its_first_reg
 }
 
 /// Only a unit that other units may have had forget keys can have stored a list its replicas were
-/// not told of. Any other one goes on without another write of a list that has not changed.
+/// not told of. Any other one tells them of the list it restored at once.
 #[nervix_primitives::test]
 async fn only_a_unit_that_may_have_given_keys_away_tells_its_restored_list_again() {
     let mut unit = RepartitionedUnit::holder(SNAPSHOTS_LATER);

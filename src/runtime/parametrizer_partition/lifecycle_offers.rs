@@ -3,9 +3,10 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** The task that stores and offers the registry of the parametrizer partition this
-//!   node owns when the offer its new branches ask for is due.
+//!   node owns when the offer its new branches ask for is due, and at once when a sync asks.
 //! - **Depends on.** The shared pacing of lifecycle offers, the partition's count of the branches
-//!   its table created, its state placement and the store-then-offer path of its registry.
+//!   its table created, its state placement, the saves syncs ask of it and the store-then-offer
+//!   path of its registry.
 //! - **Must not know.** Plexus text, message payloads or another partition's registry.
 
 #![cfg_attr(
@@ -14,6 +15,8 @@
 )]
 
 use std::{future::Future, time::Duration};
+
+use nervix_checkpoint_replication::SaveShare;
 
 use super::*;
 use crate::runtime::{
@@ -46,12 +49,33 @@ trait RegistryOffers {
     )]
     fn offer(&self) -> impl Future<Output = Option<u64>> + Send;
 
+    /// Store the registry for a sync and offer it to the partition's replicas, also when no branch
+    /// appeared since this node restored it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a sync has the partition store and offer its registry once"
+        )
+    )]
+    fn save(&self) -> impl Future<Output = AskedRegistrySave> + Send;
+
     /// The publication interval: the least time from one offer to the next.
     #[cfg_attr(
         nervix_lint,
         nervix::context(recurring, reason = "reads the node's resolved publication interval")
     )]
     fn interval(&self) -> Duration;
+}
+
+/// How the save of a registry that a sync asked for ended.
+enum AskedRegistrySave {
+    /// The registry is stored and offered, and names this many creations.
+    Saved { entered: u64 },
+    /// The registry is not stored, because the store failed or keeps the one of a later owner.
+    Failed,
+    /// This node holds no owner of the partition any more.
+    Unowned,
 }
 
 /// The registry of the partition this node owns, as its offers act on it.
@@ -85,6 +109,30 @@ impl RegistryOffers for PartitionRegistry {
         Some(entered)
     }
 
+    async fn save(&self) -> AskedRegistrySave {
+        let mut guard = self.service.owner.lock().await;
+        let Some(owner) = guard.as_mut() else {
+            return AskedRegistrySave::Unowned;
+        };
+        // As in an offer, the registry stored below names exactly the creations counted here.
+        let entered = *self.service.created.borrow();
+        let _backup_publication = self.runtime.backup_publication(&owner.subject.domain);
+        match self.runtime.save_partition_registry(owner) {
+            Ok(RegistrySave::Stored) => AskedRegistrySave::Saved { entered },
+            // Another node owns the partition by now, and the sync looks it up again.
+            Ok(RegistrySave::Superseded) => AskedRegistrySave::Failed,
+            Err(error) => {
+                tracing::warn!(
+                    domain = owner.subject.domain.as_str(),
+                    parametrizer = owner.subject.parametrizer.as_str(),
+                    error = %format_args!("{error:#}"),
+                    "failed to save a parametrizer partition's branches for a sync"
+                );
+                AskedRegistrySave::Failed
+            }
+        }
+    }
+
     fn interval(&self) -> Duration {
         *self.runtime.inner.state_publication_interval.value()
     }
@@ -99,49 +147,44 @@ impl Runtime {
     /// removes the others with their state. So the registry, like a processor's lifecycle, is
     /// offered as branches appear rather than on the maintenance cadence alone. The task wakes on
     /// the creations the partition publishes, takes the owner only when an offer is due, and holds
-    /// no timer while it owes none. Nothing starts for a partition whose registry has no placement,
+    /// no timer while it owes none. A sync that asks for the registry has it stored and offered at
+    /// once, apart from that pace. Nothing starts for a partition whose registry has no placement,
     /// which no owner can be built for.
     pub(super) fn start_partition_lifecycle_offers(
         &self,
         service: &Arc<ParametrizerPartitionService>,
     ) -> Option<AbortOnDropHandle<()>> {
-        let subject = &service.subject;
-        let placement = self
-            .owner_state_placement_for_unit(
-                &subject.domain,
-                RuntimeStateKind::BranchLru,
-                ModelKind::Parametrizer,
-                ModelName::from(&subject.parametrizer),
-                subject.unit,
-                None,
-            )
-            .ok()?;
+        let placement = self.partition_registry_placement(&service.subject).ok()?;
         let created = service.created.subscribe();
         let registry = PartitionRegistry {
             runtime: self.clone(),
             service: service.clone(),
             placement,
         };
-        let task = nervix_primitives::task::spawn(follow_partition_creations(created, registry));
-        Some(AbortOnDropHandle::new(task))
+        let asked = service.saves.join();
+        let follow = follow_partition_creations(created, registry, asked);
+        Some(AbortOnDropHandle::new(nervix_primitives::task::spawn(
+            follow,
+        )))
     }
 }
 
 /// Follow the count of the branches a partition's table created, which `created` carries, and make
 /// the offers of the partition's `registry` they ask for: at once for the first creation, and at
-/// most once every publication interval after an offer. The follow ends once the partition has
-/// no owner here.
+/// most once every publication interval after an offer. A save a sync asks for through `asked` is
+/// made at once and counts as an offer. The follow ends once the partition has no owner here.
 #[cfg_attr(
     nervix_lint,
     nervix::context(
         recurring,
         reason = "a partition owner's offers of its registry follow the branches its table \
-                  creates, at most once every publication interval"
+                  creates, at most once every publication interval, and the syncs that ask for it"
     )
 )]
 async fn follow_partition_creations(
     mut created: watch::Receiver<u64>,
     registry: impl RegistryOffers,
+    mut asked: SaveShare,
 ) {
     // The count starts at zero with the service, so every creation it counts is owed, those
     // published before this follow first runs included. The registry the owner began with owes no
@@ -176,9 +219,10 @@ async fn follow_partition_creations(
             continue;
         }
         let due = offers.due();
-        // A first replica and a due offer come before a further creation, so neither waits while
-        // branches keep being created. A creation cannot wait for ever either: the offer a timer
-        // brings owes nothing more, so the next pass waits for creations alone.
+        // A first replica, a due offer and a sync come before a further creation, so none of them
+        // waits while branches keep being created. A creation cannot wait for ever either: the
+        // offer a timer or a sync brings owes nothing more, so the next pass waits for creations
+        // and further syncs alone.
         nervix_primitives::select! {
             biased;
             () = offers.until_replicated(), if offers.awaits_replica() => {}
@@ -188,6 +232,23 @@ async fn follow_partition_creations(
                  runtime-state-publication-interval",
                 nervix_primitives::time::sleep_until(due.unwrap_or_else(Instant::now))
             ), if due.is_some() => {}
+            save = asked.asked() => {
+                let saved = nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "a sync has the partition store and offer its registry once",
+                    registry.save(),
+                )
+                .await;
+                match saved {
+                    AskedRegistrySave::Saved { entered } => {
+                        asked.saved(save);
+                        offers.published(entered, registry.interval());
+                    }
+                    AskedRegistrySave::Failed => asked.failed(save),
+                    // Dropping the share tells the sync to look the partition up again.
+                    AskedRegistrySave::Unowned => return,
+                }
+            }
             changed = created.changed() => {
                 if changed.is_err() {
                     return;

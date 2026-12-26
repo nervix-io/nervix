@@ -1,12 +1,13 @@
-//! The strict consensus read that admits one process to start its runtime, and that confirms a
-//! domain's records for a reader of the running cluster.
+//! The strict consensus read: what admits one process to start its runtime, what confirms a
+//! domain's records for a reader of the running cluster, and what lets a leader conclude something
+//! from the state it applied.
 //!
 //! Layer: engines and infrastructure.
 //! - **Owns.** Obtaining a quorum-confirmed read index from the current leader and waiting for
 //!   its local application. The leader holds a requested read while it waits for a quorum.
 //! - **Depends on.** Raft metrics, read-index confirmation and the authenticated interconnect.
-//! - **Must not know.** How the runtime installs or serves a revision, or why a domain's records
-//!   are confirmed.
+//! - **Must not know.** How the runtime installs or serves a revision, why a domain's records are
+//!   confirmed, or what a leader concludes.
 
 #![cfg_attr(
     nervix_lint,
@@ -71,9 +72,7 @@ impl Observer {
             .ok_or(RuntimeAdmissionReadError::NoLeader)?;
         let leader = tenure.leader_id();
         if leader == self.local_node_id() {
-            return self
-                .confirm_runtime_admission_read(&tenure, &mut topology)
-                .await;
+            return self.confirm_read(&tenure, &mut topology).await;
         }
         let request = async {
             self.inner.connectivity.wait_until_restored().await;
@@ -117,7 +116,9 @@ impl Observer {
         }
     }
 
-    async fn confirm_runtime_admission_read(
+    /// Has a quorum confirm that this node leads `tenure`, and waits until this node applied
+    /// everything that was committed before.
+    async fn confirm_read(
         &self,
         tenure: &LeaderTenure,
         topology: &mut RaftTopologyWatcher,
@@ -161,6 +162,32 @@ impl Observer {
     }
 }
 
+impl Proposer {
+    /// Confirms with a quorum that this node still leads `tenure`. Afterwards this node's state
+    /// holds everything the cluster committed before the call, so whatever the leader concludes
+    /// from it was true when it asked, and not only as far as a leader knows that was deposed
+    /// without hearing of it.
+    ///
+    /// While too few members answer it waits, with no limit of its own: it ends with the tenure,
+    /// with this node's consensus, or when its caller drops it.
+    pub async fn confirm_tenure(
+        &self,
+        tenure: &LeaderTenure,
+    ) -> Result<(), Report<ConsensusError>> {
+        let mut topology = self.subscribe_topology();
+        match self.confirm_read(tenure, &mut topology).await {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                let observed = match self.observed_end_of(tenure) {
+                    Some(observed) => observed,
+                    None => LeadershipObservation::NoLeader,
+                };
+                Err(error.change_context(ConsensusError::LeadershipLost { observed }))
+            }
+        }
+    }
+}
+
 impl ProtocolReceiver {
     /// Answers another node's read once this node leads and a quorum confirms it.
     ///
@@ -183,10 +210,7 @@ impl ProtocolReceiver {
             else {
                 return Err(Report::new(RuntimeAdmissionReadError::RaftStopped));
             };
-            let error = match observer
-                .confirm_runtime_admission_read(&tenure, &mut topology)
-                .await
-            {
+            let error = match observer.confirm_read(&tenure, &mut topology).await {
                 Ok(boundary) => return Ok(boundary),
                 Err(error) => error,
             };

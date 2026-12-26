@@ -1,9 +1,12 @@
 //! The Ruby projection of a drop report and a stop report of every kind.
 //!
 //! Outside the layer order: a test harness.
-//! - **Owns.** Fixture reports, and the Ruby checks that read every fact of them.
+//! - **Owns.** Fixture reports, and the Ruby checks that read every fact of them. The module below
+//!   this one owns those of a sync report.
 //! - **Depends on.** The production report classes, the host views and the vocabulary's reports.
 //! - **Must not know.** How a report was collected, or how it travels.
+
+mod sync_report;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,7 +17,7 @@ use nervix_client_host as host;
 use nervix_models::{
     ClusterNodeName, DiscardedWorkKind, DomainName, DomainStopReport, DropReport, ModelKind,
     ModelName, NodeRef, NodeStopReport, StopCutKind, StopCuts, StopEnding, StopReport,
-    StopRequestId,
+    StopRequestId, SyncReport,
 };
 
 fn node(name: &str) -> ClusterNodeName {
@@ -54,13 +57,19 @@ pub(super) fn reported_nothing() -> CommandOutcome {
         stop_report: None,
         state_change: None,
         cluster_status: None,
+        sync_report: None,
     }
 }
 
-fn outcome(drop_report: Option<DropReport>, stop_report: Option<StopReport>) -> host::Outcome {
+fn outcome(
+    drop_report: Option<DropReport>,
+    stop_report: Option<StopReport>,
+    sync_report: Option<SyncReport>,
+) -> host::Outcome {
     let mut outcome = reported_nothing();
     outcome.drop_report = drop_report.map(Box::new);
     outcome.stop_report = stop_report.map(Box::new);
+    outcome.sync_report = sync_report.map(Box::new);
     host::Outcome::new(outcome)
 }
 
@@ -86,7 +95,7 @@ fn dropped() -> crate::command_reports::DropReport {
         ]),
         unreported: BTreeSet::from([node("node-2"), node("node-3")]),
     };
-    let report = outcome(Some(report), None)
+    let report = outcome(Some(report), None, None)
         .drop_report()
         .assured("the fixture's outcome carries the report");
     crate::command_reports::DropReport::new(report)
@@ -129,7 +138,7 @@ fn stopped(ending: StopEnding) -> crate::command_reports::StopReport {
             ]),
         },
     };
-    let report = outcome(None, Some(report))
+    let report = outcome(None, Some(report), None)
         .stop_report()
         .assured("the fixture's outcome carries the report");
     crate::command_reports::StopReport::new(report)
@@ -205,5 +214,5 @@ GC.start
 raise 'a view outlives its report' unless reorderer.discarded.length == 7
 "#,
     )?;
-    Ok(())
+    sync_report::check(ruby)
 }

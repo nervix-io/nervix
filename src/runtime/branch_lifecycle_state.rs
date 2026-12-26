@@ -271,6 +271,9 @@ pub(super) struct AnnouncedCheckpoints {
     pub(super) branches: HashMap<Option<BranchKey>, AnnouncedCheckpoint>,
     /// The newest offer of what changed among the entity's branches, when the owner made one.
     pub(super) changed: Option<ChangedBranches>,
+    /// Whether a sync wants the newest of everything the owner holds of the entity. An offer names
+    /// what the owner held when it made it, so it does not say what such a round has to ask for.
+    pub(super) newest_wanted: bool,
 }
 
 /// An owner's offer of what changed among the branches of an entity: the revision of the lifecycle
@@ -357,6 +360,8 @@ impl RuntimeStatePlacement {
 enum HeldPrecedence {
     /// It belongs to a later owner history than the one that arrived.
     LaterHistory,
+    /// It has a newer revision than the one that arrived.
+    NewerRevision,
     /// It has the same revision as the one that arrived, or a newer one.
     SameOrNewerRevision,
 }
@@ -367,6 +372,7 @@ impl HeldPrecedence {
     fn keeps(self, held: CheckpointRevision, arrived: CheckpointRevision) -> bool {
         match self {
             Self::LaterHistory => held.lineage > arrived.lineage,
+            Self::NewerRevision => held > arrived,
             Self::SameOrNewerRevision => held >= arrived,
         }
     }
@@ -522,6 +528,23 @@ impl ReplicatedBranchLifecycle {
         )
     }
 
+    /// Hold `checkpoint`, which one of an entry point's routes saved, as [`Self::publish_own`] does,
+    /// unless another route saved a newer one. The routes keep one lifecycle between them and
+    /// number their saves apart, so a save can come after a newer one. Returns whether a lifecycle
+    /// of this run is held, and not a later owner's.
+    pub(super) fn publish_newest_own(
+        &self,
+        checkpoint: &StdArc<BranchLifecycleCheckpoint>,
+        lineage: &CheckpointLineageHandle,
+    ) -> bool {
+        self.hold_own(
+            checkpoint,
+            lineage,
+            HeldPrecedence::NewerRevision,
+            LifecycleReach::Replicas,
+        )
+    }
+
     /// Hold `checkpoint`, a lifecycle this node's own unit formed beside its loop, as far as `reach`
     /// says, unless this node already holds the same revision or a newer one.
     pub(super) fn install_own(
@@ -539,8 +562,8 @@ impl ReplicatedBranchLifecycle {
     }
 
     /// Put `checkpoint`, which this node's own run of the unit formed, in the place of what is held,
-    /// as far as `reach` says, unless that takes `precedence` over it. Returns whether it is the
-    /// newest one held afterwards.
+    /// as far as `reach` says, unless that takes `precedence` over it. Returns whether the newest
+    /// one held afterwards is the run's own, and not of a later history.
     ///
     /// The run's owner history can have gone on since `checkpoint` was formed, and the lifecycles
     /// held here went on with it ([`Self::advance_lineage`]). So `checkpoint` is held in the
@@ -569,8 +592,10 @@ impl ReplicatedBranchLifecycle {
                 continue;
             }
             return match previous {
-                Some(held) => !precedence.keeps(held.newest.revision(), own.revision()),
-                None => true,
+                Some(held) if precedence.keeps(held.newest.revision(), own.revision()) => {
+                    held.newest.revision().lineage <= history
+                }
+                Some(_) | None => true,
             };
         }
     }
@@ -651,6 +676,14 @@ impl ReplicatedBranchLifecycle {
                 announced.changed = Some(offered);
             }
         }
+        self.replication.announced();
+    }
+
+    /// Have the replica task ask the owner for the newest of everything it holds of the entity, and
+    /// wake it. A sync wants that once the owner saved: an offer the owner made before may arrive
+    /// after the sync did, and names nothing of what was saved.
+    pub(super) fn ask_for_newest(&self) {
+        self.announcements().newest_wanted = true;
         self.replication.announced();
     }
 

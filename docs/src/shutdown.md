@@ -1266,6 +1266,14 @@ save cannot outrank a checkpoint from the owner that replaced it. The history or
 inputs; it does not give a returning node permission to run. That permission comes from the
 committed schedule and its admission checks.
 
+Every copy of one revision holds the same bytes, and a recovery relies on that. Of the copies it
+finds, it compares the lengths and digests of those with the newest revision. When two of them
+differ, nobody can say which one is right, and an older copy would silently undo changes. The
+recovery then uses none of them, the state starts empty, and `SHOW CLUSTER STATUS` names
+`conflicting_checkpoint`. So a copy tells what its owner's state held and nothing about the node
+that saved it. A replica that joined later than another one, was assigned the unit more often or
+restarted in between still keeps an equal copy.
+
 This includes what a former owner saves last. A node that was only out of reach learns of a unit's
 new owner while its own run of the unit still goes on, and that run saves the state of its branches
 and its list of branches once more as it stops. It saves them in the history in which it owned the
@@ -2036,7 +2044,7 @@ strongly consistent, selected runtime state is checkpointed, and the hot path is
 | Committed control-plane state: models, schedules, domain lifecycle, cordons, users, resources | Reopens from the committed generation | Reopens from the last committed generation; nothing acknowledged is lost |
 | Published consensus snapshots | Reopen from the current manifest; a marked installation is finished before state is exposed | Reopen from the current manifest; a marked installation is redone before state is exposed |
 | Durable handoff and forced-recovery preparations | Preserved, then reconciled or activated | Preserved, then reconciled or activated |
-| Runtime-state checkpoints: Kafka domain offsets, deduplicator and window state, materialized relay records | Written once more before their domain's stop completes: Kafka domain offsets and materialized relay records once the tasks that change them have ended, and a deduplicator or window branch what it published last, also when the limit of the node's termination ended it; a materialized relay, and a window whose retained rows exceed one 8 MiB snapshot section, are sealed to quota-owned files and written as segments synchronized before their header | Reopen at the last completed periodic checkpoint; a window continues without the rows it confirmed after that checkpoint, which no source sends again |
+| Runtime-state checkpoints: Kafka domain offsets, deduplicator and window state, materialized relay records | Written once more before their domain's stop completes: Kafka domain offsets and materialized relay records once the tasks that change them have ended, and a deduplicator or window branch what it published last, also when the limit of the node's termination ended it; a materialized relay, and a window whose retained rows exceed one 8 MiB snapshot section, are sealed to quota-owned files and written as segments synchronized before their header | Reopen at the last completed checkpoint, the last periodic one or a later one that a [`SYNC`](domains-and-time.md#saving-a-domain-on-request) had taken; a window continues without the rows it confirmed after that checkpoint, which no source sends again |
 | Stateful inferencer tensors | The branch's final published tensor generation is persisted before its stop completes, also when the limit of the node's termination ended it; `STOP` and `START` retain it | Reopen at the newest surviving snapshot for the same model identity and branch incarnation; admitted inputs after that snapshot are not replayed |
 | Rows a reorderer holds | Cut and negatively acknowledged; the branch's last snapshot is an empty one, so none returns beside the row its source sends again | Continue, in order, from the newest surviving snapshot. Rows taken in after it come again only from a source that waits for their acknowledgement; a row of the snapshot that such a source sends again is passed on twice |
 | WASM guest state | Each branch's newest state, which its guest saved after its last callback, is written before its domain's stop completes, also when the limit of the node's termination ended the branch; `STOP` and `START` retain it | Reopens at the last completed periodic checkpoint; the changes made after it are lost, although their inputs were acknowledged, and no source sends those again |
@@ -2093,6 +2101,14 @@ Durability is not uniform across those rows, and the difference is operationally
   exact counts are guaranteed only for checkpoints known durable before the kill. Segmented
   checkpoints, those of materialized relays and of windows beyond one snapshot section, synchronize
   their segments and then their header, so a power loss keeps the previous complete checkpoint.
+- A [`SYNC`](domains-and-time.md#saving-a-domain-on-request) takes the same checkpoints at once, the
+  list of each unit's branches included. `SYNC DURABLE` then forces them to disk, on the owner of
+  each unit and on every replica it counts, so what it reports as reached survives a host power loss
+  on each of them. `SYNC IN MEMORY` forces nothing: like a periodic checkpoint, what it took
+  survives the death of the process and can be lost with the host's power. A disk that fails during
+  a `SYNC` stops its node at once, as [Local Database Failures](#local-database-failures) describes.
+  The `SYNC` then reports a lost owner, or waits for another replica in place of the one that
+  stopped.
 - WASM guest state is one of those periodic checkpoints, whatever its size, and no acknowledgement
   waits for it. A replica synchronizes its copy before it reports that it holds it, as it does for
   every kind of state. See [Failure At Each Boundary](wasm-state.md#failure-at-each-boundary) and
@@ -2101,9 +2117,10 @@ Durability is not uniform across those rows, and the difference is operationally
 
 Branch-local processor state survives only to its latest publication. A branch task that an enforced
 stop or a forced exit ends keeps what it had published and loses the changes it made afterwards.
-Stateful inference publishes after every admitted batch, and a WASM guest after every callback. An
-inferencer's eviction publishes an empty final generation, so a returning branch begins with
-`INITIALIZE`; dropping the inferencer removes its snapshots. A reorderer publishes the rows it holds at most once per
+Stateful inference publishes the state of every admitted batch before it sends the batch's outputs,
+and a WASM guest publishes its state after every callback. An inferencer's eviction publishes an
+empty final generation, so a returning branch begins with `INITIALIZE`; dropping the inferencer
+removes its snapshots. A reorderer publishes the rows it holds at most once per
 `--runtime-state-publication-interval` while they change, and once that it holds none after it has
 released them. A row it released after its last publication is still in that copy, so a branch that
 continues from the copy releases the row again; [Held Rows When A Node Is

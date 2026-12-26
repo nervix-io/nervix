@@ -83,7 +83,7 @@ impl FenceModel {
     fn new(operation_threads: usize) -> Self {
         let authority = StateAssignmentAuthority::default();
         let first = authority
-            .rebind(StateReplicationRoles::owned_by(None), None, 2)
+            .rebind(StateReplicationRoles::owned_by(None), None, 2, |_| {})
             .token_for(StateCapability::Originate)
             .assured("a state without roles is originated locally");
         let mut running_generations = Vec::with_capacity(operation_threads);
@@ -93,7 +93,7 @@ impl FenceModel {
         Self {
             authority,
             first,
-            returned_generation: AtomicU64::new(first.binding.fence()),
+            returned_generation: AtomicU64::new(first.binding.generation()),
             running_generations,
         }
     }
@@ -123,7 +123,7 @@ impl FenceModel {
             .running_generations
             .get(operation_thread)
             .assured("the model holds a slot for every operation thread it spawns");
-        let generation = token.binding.fence();
+        let generation = token.binding.generation();
         self.authority
             .authorize(token, StateCapability::Originate, || {
                 running_generation.enter(generation);
@@ -143,8 +143,8 @@ impl FenceModel {
     fn rebind(&self) {
         let published = self
             .authority
-            .rebind(StateReplicationRoles::owned_by(None), None, 2)
-            .fence();
+            .rebind(StateReplicationRoles::owned_by(None), None, 2, |_| {})
+            .generation();
         self.returned_generation.store(published, Ordering::SeqCst);
         for running_generation in &self.running_generations {
             let Some(running) = running_generation.running() else {
@@ -188,6 +188,7 @@ impl InstallationModel {
                 StateReplicationRoles::owned_by(Some(local.clone())),
                 Some(&local),
                 2,
+                |_| {},
             )
             .token_for(StateCapability::Originate)
             .assured("the local node owns a state whose primary it is");
@@ -289,7 +290,7 @@ impl InstallationModel {
             StateReplicationRoles::owned_by(Some(self.local.clone()))
         };
         self.authority
-            .rebind(roles, Some(&self.local), 2)
+            .rebind(roles, Some(&self.local), 2, |_| {})
             .token_for(StateCapability::InstallSnapshot)
     }
 }

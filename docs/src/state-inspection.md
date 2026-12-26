@@ -85,7 +85,8 @@ statement reads the session's active domain and fails without one. Any node serv
 session is attached to coordinates the read and asks the owners, so a state read is never forwarded
 to the leader. `DESCRIBE LICENSE` returns `StateInspectionPage` on the same envelope for the
 cluster's licensing state, and `SHOW OPERATIONS` for its waiting operations, both with no domain and
-no clauses. `SHOW OPERATIONS` is served by the leader.
+no clauses. The leader serves `SHOW OPERATIONS`, because it alone knows what a `STOP` waits for and
+runs every `SYNC`.
 
 | Statement | State it reads | Tables / sections |
 | --- | --- | --- |
@@ -104,6 +105,8 @@ no clauses. `SHOW OPERATIONS` is served by the leader.
 [Cluster Licensing](./node-settings.md#cluster-licensing) those of `DESCRIBE LICENSE`, one typed
 column per fact. [Ending A Waiting Operation By
 Hand](./domains-and-time.md#ending-a-waiting-operation-by-hand) defines those of `SHOW OPERATIONS`.
+In its `waits` section, `id` and `node` are optional columns: a row without an `id` counts for every
+request of its domain's stop, and a row without a `node` names an entity that no server runs.
 
 ### Filtering with WHERE and seeks
 
@@ -1115,7 +1118,10 @@ memory the node counts, and no update is refused for memory.
 
 The change is made in the owner's memory. The regular snapshot saves it, and the replicas receive it
 with the next publication. A change made just before its owner is lost can be lost with it, like any
-other update of that state, although the statement reported it as applied.
+other update of that state, although the statement reported it as applied. A
+[`SYNC`](domains-and-time.md#saving-a-domain-on-request) sent after the statement saves and copies
+at once what is left. Once it has succeeded, no loss that its level covers brings a deleted row back
+or undoes a correction.
 
 ## Guarantees And Limits
 
@@ -1151,7 +1157,8 @@ A change does not provide:
 - one atomic step over several branches, or a way to undo it;
 - the rows that arrive, and the branches that begin, while it runs: it may or may not reach them;
 - a single change of each row when an owner is lost in the middle of the statement, as [Moves, Stops
-  And Alterations](#moves-stops-and-alterations) explains, or durability before the next snapshot;
+  And Alterations](#moves-stops-and-alterations) explains, or durability before the next snapshot
+  or a `SYNC`;
 - a correction that outlasts the source's next newer record;
 - state a crash left out of sight: a branch that began shortly before a crash can be missing from its
   unit until its next row arrives, and then continue from its own saved state. Neither `SHOW` nor a

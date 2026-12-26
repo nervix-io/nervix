@@ -166,6 +166,16 @@ impl Outcome {
             .map(crate::ClusterStatus::new)
     }
 
+    /// How the `SYNC` the command ran ended and how far each partition came, retained independently
+    /// of this outcome. Present whether it completed, was cancelled or failed, and `None` for every
+    /// other command.
+    pub fn sync_report(&self) -> Option<crate::SyncReport> {
+        self.outcome
+            .sync_report
+            .as_deref()
+            .map(crate::SyncReport::new)
+    }
+
     pub fn command(&self) -> &CommandOutcome {
         &self.outcome
     }

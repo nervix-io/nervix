@@ -55,6 +55,10 @@ Usage:
   just chaos run returned-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run restarted-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run replaced-state --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run surviving-copy --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run missing-copy --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run equal-copies --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run replaced-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run wasm-replica-loss --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run wasm-reset-owner-loss --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run held-rows --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -311,6 +315,22 @@ replaced-state  A window whose readings get a field and lose it again while the 
                 deduplicator that gets another key, an inferencer bound to another version of its
                 model and a guest whose state is reset, whose node is killed after that, so their
                 copies go on, judged by exact result ledgers (three-node)
+surviving-copy  The loss of an owner whose two replicas saved its state at different versions,
+                after the owner and one replica restarted, judged by the complete rows of a
+                materialized relay and an exact delivery ledger, each beside a control domain
+                (three-node)
+missing-copy  The loss of an owner whose graph was installed while no other node could take copies
+              of its state, judged by the copies the cluster made once both others could, the
+              complete rows of a materialized relay and an exact delivery ledger, beside a control
+              domain installed after that (three-node)
+equal-copies      The loss of an owner whose two replicas both saved its newest rows, one of which
+                  joined later than the other, judged by the complete rows of a materialized relay
+                  and an exact delivery ledger, each beside a control domain whose replicas joined
+                  together (three-node)
+replaced-replica  The loss of an owner that had restarted before its replica was lost and replaced,
+                  judged by the exact results of a window that must go on from what the new
+                  replica was given, beside a control domain installed after the restart
+                  (three-node)
 wasm-replica-loss  SIGKILL of the only server that holds a copy of a WASM processor's state, while no
                    other server can take its place, under bursts from an unacknowledged and an
                    acknowledged Kafka source, judged strictly: every record once, no negative
@@ -478,7 +498,7 @@ case "${command_name}" in
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows | crowded-links | crowded-sender)
+            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | surviving-copy | missing-copy | equal-copies | replaced-replica | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows | crowded-links | crowded-sender)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             slow-replica | interrupted-copy | stale-claim | interrupted-takeover)

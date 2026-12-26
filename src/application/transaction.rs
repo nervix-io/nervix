@@ -716,6 +716,7 @@ pub(in crate::application) fn transaction_statement_label(statement: &Statement)
         Statement::DrainNode(_) => "DRAIN",
         Statement::Relocate(_) => "RELOCATE",
         Statement::ResolveOperation(resolve) => resolve.resolution.keyword(),
+        Statement::SyncDomain(_) => "SYNC",
         Statement::LookupQuery(_) => "LOOKUP",
         Statement::ShowLabels(_)
         | Statement::ShowCreate(_)

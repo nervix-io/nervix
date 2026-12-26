@@ -244,6 +244,9 @@ impl WireValues<'_> {
         if self.arbitrary.entropy().flag() {
             command.cluster_status = Some(Box::new(self.arbitrary.cluster_status()));
         }
+        if self.arbitrary.entropy().flag() {
+            command.sync_report = Some(Box::new(self.arbitrary.sync_report()));
+        }
     }
 }
 

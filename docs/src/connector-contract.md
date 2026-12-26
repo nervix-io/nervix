@@ -4825,8 +4825,9 @@ scheduled, so a capped hint reads shorter there.
   domain generation. The canonical start remains distinct from subsequent per-unit progress.
   A one-unit ingestor keeps the direct native reset and durability path; it encodes no distributed
   candidate and sends no coordination request. Cold startup admission shares a mutex with ownership capture and the final offset write; a
-  captured or stopped unit cannot admit a later initialization. The complete start-coordination
-  request, including its mutex wait, has a sixty-second deadline.
+  captured or stopped unit cannot admit a later initialization. A start-coordination request, its
+  mutex wait included, has no deadline of its own: the unit waits for the answer for as long as the
+  coordinator lives.
   After submitting an explicit start, the connector rereads the host's canonical positions and
   assigns from them before polling. A late initializer's independently resolved timestamp lookup
   cannot substitute its own positions for the start another instance already accepted.
@@ -4846,13 +4847,13 @@ scheduled, so a capped hint reads shorter there.
   earliest retained record. The instance records that start before it reads, so a reconnect resumes there
   instead of placing the partition again past records it has not acknowledged. Offset snapshots
   can lag a crash, so this mode remains at least once. Commits and start-point resets wait for the
-  assigned state replicas within the native checkpoint bulk operation's thirty-second budget. A
-  missing acknowledgement still fails the commit and follows the host's existing rejection and
-  retry policy. [Kafka ingestion](./ingestors.md#kafka) defines the recovery details.
+  assigned state replicas without a deadline of their own: a slow replica delays them and never
+  fails them, and one that leaves is replaced by one that catches up. [Kafka
+  ingestion](./ingestors.md#kafka) defines the recovery details.
   Replica ACKs reach that installed offset state through a resolved, retired-on-ending route and
   the existing assignment publication. The host's announcer retains its route and follows replica
   assignment changes without reading node-wide state or execution registries. The Kafka commit and
-  acknowledgement boundary remains the state's highest durable replica progress.
+  acknowledgement boundary remains the highest revision the assigned replicas reported holding.
   A change of the offsets' replicas rebinds them while the unit keeps running on its node. The unit
   holds the originator of the new binding before that rebinding ends, so a commit the change overtakes
   is recorded under it. The change itself refuses no commit and so has no record delivered again, as

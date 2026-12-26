@@ -1,5 +1,6 @@
 //! Layer: data plane.
-//! Owns: lifecycle invalidation and persisted-state removal for runtime state.
+//! Owns: lifecycle invalidation and persisted-state removal for runtime state, and which branch
+//! lifecycles this node publishes and announces as readable.
 //! May depend on: runtime state carriers, the state store, and vocabulary models.
 //! Must not know: control-plane transactions, Plexus parsing, or edge protocols.
 
@@ -152,6 +153,8 @@ impl Runtime {
         domain: &DomainName,
         node: &ExecutionNode,
         unit: Unit,
+        local_node_id: &ClusterNodeName,
+        copies: UnitCopies,
     ) -> error_stack::Result<Option<JoinHandle<()>>, StateIdentityError> {
         let list = self.owner_state_placement_for_unit(
             domain,
@@ -163,7 +166,14 @@ impl Runtime {
         )?;
         self.inner.state_replication_routing.retire(&list);
         self.inner.replicated_branch_lifecycles.remove(&list);
-        self.spawn_branch_state_replica_poll_task(shutdown_tx, domain, node, unit)
+        self.spawn_branch_state_replica_poll_task(
+            shutdown_tx,
+            domain,
+            node,
+            unit,
+            local_node_id,
+            copies,
+        )
     }
 
     /// Drop the published state of a deduplicator, inferencer, window or reorderer branch that has
@@ -206,6 +216,99 @@ impl Runtime {
             _ => return,
         }
         self.inner.state_replication_routing.retire(placement);
+    }
+
+    /// Announces that a branch lifecycle became readable on this node, once it is.
+    pub(in crate::runtime) fn announce_branch_lifecycles(&self) {
+        self.inner
+            .branch_lifecycle_installs
+            .send_modify(|installed| {
+                *installed = installed
+                    .checked_add(1)
+                    .assured("a node installs fewer than 2^64 branch lifecycles");
+            });
+    }
+
+    /// The announcements of every branch lifecycle that becomes readable on this node. A waiter
+    /// subscribes before it reads the lifecycle it waits for.
+    pub(in crate::runtime) fn branch_lifecycle_installs(&self) -> watch::Receiver<u64> {
+        self.inner.branch_lifecycle_installs.subscribe()
+    }
+
+    /// Whether this node tells the replicas of the branch lifecycle `placement` places at `lsm`, or
+    /// of a newer one, in the history of the run `placement` belongs to. A processor unit tells them
+    /// of the lifecycle it restored, an entry point only once the lifecycle changes or a sync asks
+    /// for it. One that a unit saved for this node alone is not one they are told of yet, and the
+    /// copy this node holds for a later owner is not one the run published.
+    pub(in crate::runtime) fn publishes_branch_list(
+        &self,
+        placement: &RuntimeStatePlacement,
+        lsm: u64,
+    ) -> bool {
+        let Some(lifecycle) = self.branch_lifecycle(placement) else {
+            return false;
+        };
+        let Some(offered) = lifecycle.offered() else {
+            return false;
+        };
+        let offered = offered.revision();
+        offered.lineage == placement.checkpoint_lineage.current() && offered.lsm >= lsm
+    }
+
+    /// Whether this node's store keeps the branch lifecycle `placement` places at `lsm`, or a newer
+    /// one, in the history of the run `placement` belongs to.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a unit that restored its list, or a sync of an ingestor without a reader, \
+                      asks the store for the list once"
+        )
+    )]
+    pub(in crate::runtime) fn stores_branch_list(
+        &self,
+        placement: &RuntimeStatePlacement,
+        lsm: u64,
+    ) -> error_stack::Result<bool, BranchLruSnapshotError> {
+        let Some(store) = self.inner.state_store.as_ref() else {
+            return Ok(false);
+        };
+        let stored = store
+            .latest_checkpoint_revision(placement)
+            .change_context(BranchLruSnapshotError::Read)?;
+        let lineage = placement.checkpoint_lineage.current();
+        Ok(stored >= Some(nervix_models::CheckpointRevision::new(lineage, lsm)))
+    }
+
+    /// Store and publish the branch list `placement` places as the last reader of a suspended
+    /// ingestor left it, unless this node's store and its replicas can read it already. Nothing
+    /// changes the list while the ingestor's plan suspends it, and the schedule may have carried it
+    /// here from another owner.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a sync saves the list of an ingestor without a reader once"
+        )
+    )]
+    pub(in crate::runtime) fn save_suspended_branch_list(
+        &self,
+        placement: RuntimeStatePlacement,
+    ) -> error_stack::Result<(), BranchLruSnapshotError> {
+        let kept = self
+            .restorable_branch_lru_snapshot(&placement)
+            .change_context(BranchLruSnapshotError::Read)?;
+        let Some(kept) = kept else {
+            return Ok(());
+        };
+        let RestorableBranchLifecycle { snapshot, .. } = kept;
+        if self.stores_branch_list(&placement, snapshot.lsm)?
+            && self.publishes_branch_list(&placement, snapshot.lsm)
+        {
+            return Ok(());
+        }
+        let _publication = self.backup_publication(&placement.domain);
+        self.persist_branch_lru_snapshot(placement, snapshot)
     }
 
     /// Withdraw the state this unit kept for a branch a key's claimant had released, now that the
@@ -265,7 +368,7 @@ impl Runtime {
             .inner
             .state_snapshot_tasks
             .spawn(&placement.domain, async move {
-                runtime
+                let _saved = runtime
                     .persist_stopped_branch_state(&state, &store, &())
                     .await;
             });

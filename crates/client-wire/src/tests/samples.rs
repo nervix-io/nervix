@@ -390,6 +390,7 @@ pub(crate) fn command_outcome(disposition: CommandDisposition) -> CommandOutcome
         stop_report: None,
         state_change: None,
         cluster_status: None,
+        sync_report: None,
     }
 }
 

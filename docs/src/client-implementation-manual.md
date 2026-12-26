@@ -279,16 +279,18 @@ archive; see [Restore Streams](#restore-streams).
   `Requested`, the target's own terminal reply as well, in either order. That reply is
   `RequestCancelled` or the target's ordinary reply. `BeforeAdmission` means the target has no
   effect. `AfterAdmission` means its effect continues and is recovered by its execution reference,
-  except that a domain clock attach answered so attaches nothing (K-1). A `DELETE ... STATE` or
-  `UPDATE ... STATE` that began answers its cancellation itself: its reply is its ordinary outcome,
-  which says in `CommandOutcome.state_change` what it changed before it ended. A client MUST NOT
-  present a cancellation as undoing anything.
+  except that a domain clock attach answered so attaches nothing (K-1). Statements of two kinds that
+  were admitted answer their cancellation themselves, with their ordinary `CommandOutcome`. A
+  `DELETE ... STATE` or `UPDATE ... STATE` says in `CommandOutcome.state_change` what it changed
+  before it ended, and a `SYNC` says in its [sync report](#reading-sync-reports) how far it came. A
+  client MUST present such a reply as the statement's outcome, not as an uncertain one. A client
+  MUST NOT present a cancellation as undoing anything.
 - **C-10.** A client that stops waiting without sending `CancelRequest` MUST treat the request
   exactly as a cancellation after admission: the effect may happen, and a command's outcome is
-  recovered by its execution reference. A `DELETE ... STATE` or `UPDATE ... STATE` whose client only
-  stopped waiting goes on until it is done, its `CANCEL AFTER` passes or its session ends, and nothing
-  records its outcome: a client MUST NOT send it again to learn what it did, because that changes rows
-  again.
+  recovered by its execution reference. The server records nothing of a `SYNC`, so sending one again
+  runs it anew. A `DELETE ... STATE` or `UPDATE ... STATE` whose client only stopped waiting goes on
+  until it is done, its `CANCEL AFTER` passes or its session ends, and nothing records its outcome: a
+  client MUST NOT send it again to learn what it did, because that changes rows again.
 - **C-11.** A reply that names a request still waiting for its reply MUST be of a kind that answers
   that request: its own outcome, `RequestRejected`, or `RequestCancelled` for any request but
   `CancelRequest`, `ProducerCreditRequest` and `SubmitBatchRequest`, as
@@ -304,12 +306,13 @@ archive; see [Restore Streams](#restore-streams).
   as the protocol violation of C-11: the client restarts its wait for the request at each report.
   A report for a request no longer waiting, which can arrive after the request's terminal reply,
   MUST be ignored. A report's `waiting` operation, when present, names what the request's command
-  waits with. A client SHOULD show its id once, with `CANCEL '<id>'` and `ENFORCE '<id>'` as the ways
-  to end it, and MAY offer both. It sends either as an ordinary command under a new execution
-  reference, alone in its source and without a transaction position, and MUST NOT hold it back until
-  the waiting command answers: the server serves it beside the ordered lane. The waiting command's
-  own outcome still decides what became of it. A `CancelRequest` (C-9) ends only the wait and leaves
-  the operation as it is.
+  waits with. A client SHOULD show its id once, with `CANCEL '<id>'` as the way to call it off and,
+  for a `STOP`, `ENFORCE '<id>'` as the way to force it through, and MAY offer them. It MUST NOT
+  offer `ENFORCE` for a `SYNC`, which the server refuses to force. It sends either as an ordinary
+  command under a new execution reference, alone in its source and without a transaction position,
+  and MUST NOT hold it back until the waiting command answers: the server serves it beside the
+  ordered lane. The waiting command's own outcome still decides what became of it. A `CancelRequest`
+  (C-9) ends only the wait and leaves the operation as it is, except that it ends a `SYNC`.
 
 ## Structured Choice Lookups
 
@@ -1067,7 +1070,9 @@ succeed and never on a guess.
     `DomainInfo` from domain lists and domain-change events, and MUST reject missing required
     generation or status fields rather than supply a default. Each `DomainInfo` also carries the
     required list of waiting operations; a client MUST accept an entry without an id and offer no
-    command for it.
+    command for it, and MUST offer no `ENFORCE` for a `SYNC`. Only the leader's sessions are told of
+    a running `SYNC`, so a client MUST NOT take a list without one from another node as the end of
+    it.
 - **W-5.** When a call fails in transport, or a frame or the reply does not arrive in time, the
   restore's outcome is uncertain. The same holds when the reply fails W-3 validation; an invalid
   reply cannot establish that the restore changed nothing. A client MUST stream the whole archive
@@ -1471,9 +1476,9 @@ each suite holds only the fatal kind and its exception class.
 | T-9 | `Graceful shutdown cancels an accepted resource upload <progress>` in `shutdown_deadline.feature`; `a_call_its_stopping_node_ended_is_sent_again_under_its_identity` in `nervix-client-core` |
 | C-1 to C-7 | `request_identities_start_at_one_and_are_never_reused`, `response_reordering_cannot_take_another_requests_waiter`, `a_reply_no_request_waits_for_is_dropped`, `saturated_event_consumer_cannot_block_a_command_reply`, and `replies_reach_their_requests_in_whatever_order_they_arrive` in `nervix-client-core`; `untracked_domain_push_cannot_discard_a_pending_websocket_request`, `every_control_waits_for_a_place_in_the_session_request_window`, `superseding_a_lookup_does_not_release_its_server_request_place`, `a_waiting_transaction_attach_precedes_held_commands_and_releases_them`, and `ordered_requests_beyond_the_in_flight_limit_wait_in_order_for_earlier_replies` in the console; `Web console refuses a command past its outstanding requests and recovers once they complete` and `Web console completes its latest input after a full command request window drains` in `plexus_repl.feature` |
 | C-8 | `A malformed request is refused with a typed rejection and the session keeps serving` in `session_protocol.feature`; `a_rejected_request_surfaces_as_a_typed_error` |
-| C-9, C-10 | `A long command leaves the session responsive and a waiter cancelled before admission admits nothing` and `Cancelling a durably admitted command ends only the wait for it` in `session_protocol.feature`; `Ctrl-C cancels a CLI command the leader has not admitted`, `A CLI command cancelled after admission is uncertain until its execution reference recovers it` and `The CLI REPL survives a cancelled and an uncertain command, and running the uncertain one again recovers it` in `cli_session.feature`; `cancelling_a_command_releases_its_pending_reply`, `a_command_cancelled_before_admission_fails_as_cancelled_with_no_effect`, `a_command_cancelled_after_admission_is_uncertain_under_its_reference`, `a_command_that_finished_before_its_cancellation_returns_its_outcome`, `a_call_cancelled_between_attempts_sends_nothing_more` and `a_cancellation_the_ended_session_cannot_send_leaves_the_command_uncertain` in `nervix-client-core` |
+| C-9, C-10 | `A long command leaves the session responsive and a waiter cancelled before admission admits nothing` and `Cancelling a durably admitted command ends only the wait for it` in `session_protocol.feature`; `Ctrl-C cancels a CLI command the leader has not admitted`, `A CLI command cancelled after admission is uncertain until its execution reference recovers it` and `The CLI REPL survives a cancelled and an uncertain command, and running the uncertain one again recovers it` in `cli_session.feature`; `cancelling_a_command_releases_its_pending_reply`, `a_command_cancelled_before_admission_fails_as_cancelled_with_no_effect`, `a_command_cancelled_after_admission_is_uncertain_under_its_reference`, `a_command_that_finished_before_its_cancellation_returns_its_outcome`, `a_cancelled_command_the_server_ends_with_an_outcome_returns_its_report`, `a_call_cancelled_between_attempts_sends_nothing_more` and `a_cancellation_the_ended_session_cannot_send_leaves_the_command_uncertain` in `nervix-client-core` |
 | C-11 | `a_request_is_answered_by_its_outcome_a_rejection_or_a_cancellation_that_can_reach_it` in `nervix-client-wire`; `a_command_answered_by_a_reply_of_another_kind_interrupts_every_waiter_and_leaves_its_own_reference_uncertain`, `a_read_answered_by_a_command_outcome_is_interrupted_without_adopting_it`, `a_reply_of_another_kind_ends_the_exchange_before_the_reader_follows_it`, `a_reply_no_request_waits_for_is_still_followed_whatever_its_kind` and `a_rejection_answers_any_request_and_a_cancellation_only_one_it_can_reach` in `nervix-client-core`; `a_reply_answers_a_console_request_only_when_the_contract_says_its_kind_does`, `a_reply_of_another_kind_preserves_the_whole_command_and_issue_order`, `a_visual_create_answered_with_a_reply_of_another_kind_keeps_waiting_for_its_own_outcome` and `a_reply_of_another_kind_to_a_superseded_lookup_is_discarded_without_ending_the_session` in `nervix-web-console`; `A native command recovers its own execution after a reply of another kind on <cluster_size> nodes` in `client_wire_failures.feature`, `The CLI recovers its own execution after a reply of another kind on <cluster_size> nodes` in `cli_session.feature`, and `A REPL command answered with a reply of another kind recovers its own execution on <cluster_size> nodes` and `A visual Create answered with a reply of another kind recovers its own execution on <cluster_size> nodes` in the web console's `reply_kind.feature` |
-| C-12 | `a_command_the_server_keeps_reporting_outlives_its_request_and_call_timeouts` and `a_waiting_commands_operation_is_heard_and_ended_by_the_same_client` in `nervix-client-core`; `a_progress_report_decodes_as_progress_and_never_as_a_reply` in `nervix-client-wire`; `The CLI REPL prints a waiting STOP's id, and Ctrl-C calls it off` in `operations.feature` |
+| C-12 | `a_command_the_server_keeps_reporting_outlives_its_request_and_call_timeouts` and `a_waiting_commands_operation_is_heard_and_ended_by_the_same_client` in `nervix-client-core`; `a_progress_report_decodes_as_progress_and_never_as_a_reply` in `nervix-client-wire`; `the_waiting_line_of_a_sync_offers_no_enforcement` in `nervix-cli`; `The CLI REPL prints a waiting STOP's id, and Ctrl-C calls it off` in `operations.feature` |
 | Q-1, Q-2 | `configured_choices` unit tests for exact wire-schema, resource, version, VHOST, signaling, and dependency choices; `typed_choices_and_lookup_states_round_trip` in `nervix-client-wire`; `A resource-backed codec selects a completed version and file explicitly` and `A codec can choose a wire schema staged earlier in its transaction` in `visual_create_codec.feature`; `WebSocket client and endpoint select an existing signaling protocol` in `visual_create_client_endpoint.feature`; Go and Node.js corpus probes in `client_conformance.feature` |
 | L-1 to L-3 | `use_domain_is_served_by_the_client`, `list_domains_is_served_from_a_domain_list_request`, `execute_rejects_mixed_client_local_multi_statement_request`, `execute_rejects_client_local_command_during_transaction`, and `a_create_subscription_statement_is_sent_as_a_subscribe_request`; `Implicit multi-command requests are rejected` in `plexus_transactions.feature` |
 | E-1 to E-5 | In `client_wire_failures.feature`: `A command lost after durable admission is recovered by its request identity`, `A reclaimed command identity stays expired after a durable restart`, `A race across leaders recovers a typed execution reference conflict`, `A command identity outside its retry window starts no effect`, `A full command history refuses new identities and keeps every retained result`, `Concurrent exact BEGIN retries join one durable execution`, and `Reusing a durable transaction identity with different content fails semantically`; `A native command recovers its own execution after a foreign command reply on <cluster_size> nodes` in `client_wire_failures.feature` and `The CLI recovers its own execution after a foreign command reply on <cluster_size> nodes` in `cli_session.feature`; `Web console refuses a command outcome that names another execution and recovers its own` in `plexus_repl.feature`; `a_foreign_command_reply_interrupts_every_waiter_and_leaves_its_own_reference_uncertain` in `nervix-client-core`; `a_repl_command_answered_with_another_execution_is_repeated_under_its_own_reference` and `a_visual_create_answered_with_another_execution_keeps_waiting_for_its_own_outcome` in the console |
@@ -1764,6 +1769,27 @@ The server records nothing about a statement that changes state rows. A client t
 under the same execution reference or another, runs it again on the rows that match then, and its
 report counts that run alone. After a lost session a client can therefore send a `DELETE ... STATE`
 again, and leaves an `UPDATE ... STATE` to its caller (E-3).
+
+## Reading Sync Reports
+
+Clients MUST preserve the typed `CommandOutcome.sync_report` independently of the command's display
+message, and MUST NOT parse the message to reconstruct it. [Sync
+Reports](client-session-protocol.md#sync-reports) describes its tables. A failed outcome carries the
+report too, so a client MUST read it whatever the disposition is, and MUST take success from the
+disposition alone, never from the presence of the report or from its rows. Absence says that the
+command was no `SYNC` or that the `SYNC` was refused before it began, never that it covered nothing.
+
+Keep the domain, the level with its number of replicas, and the ending with what called the
+statement off, its limit in full nanoseconds included. Keep every partition with its entity, its
+unit, its owner or the absence of one, both counts and its outcome, with the reason of a failure and
+the whole of what a cancelled partition waited for: a wait's states, its assigned servers or its
+nodes. A unit can have one partition for each of several owners, so a client MUST NOT key partitions
+by their unit alone. Keep every state without a saved form under its graph node, and show those
+states also beside a `SYNC` that succeeded, because nothing saved them.
+
+The server records nothing of a `SYNC`, so its report cannot be recovered under the execution
+reference. The native bindings expose it as a view that outlives the outcome, with the same
+enumeration values in every host.
 
 ## Reading Typed Materialized State
 

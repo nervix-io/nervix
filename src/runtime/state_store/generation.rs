@@ -119,10 +119,11 @@ const _: () = assert!(MAX_PLACEMENT_BYTES + CHUNK_COORDINATE_BYTES <= MAX_STORAG
 const _: () = assert!(StoredCheckpoint::SEGMENTED_BYTES <= RESTORE_STATE_CHUNK_BYTES);
 /// The shape of everything the runtime state store keeps. It changes whenever a stored checkpoint,
 /// key or payload changes shape, such as the digest that names every chunk set, the references a
-/// prepared handoff or forced recovery keeps instead of payloads, or the one revision-index entry a
-/// placement keeps for its selected checkpoint, so a store written in an earlier shape fails to
-/// open instead of being read as the current one.
-pub(super) const STORAGE_FORMAT: &[u8] = b"lineaged-checkpoint-pieces";
+/// prepared handoff or forced recovery keeps instead of payloads, the one revision-index entry a
+/// placement keeps for its selected checkpoint, or the header of a sealed container, which states
+/// nothing about the node that sealed it, so a store written in an earlier shape fails to open
+/// instead of being read as the current one.
+pub(super) const STORAGE_FORMAT: &[u8] = b"node-neutral-checkpoint-pieces";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StateNamespace {

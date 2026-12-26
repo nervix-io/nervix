@@ -477,6 +477,8 @@ fn test_session_service(
             transaction_bindings: DashMap::with_hasher(RandomState::new()),
             command_executions: super::command_execution::CommandExecutionOwners::default(),
             domain_stops: super::domain_stop::DomainStops::default(),
+            domain_syncs: super::domain_sync::DomainSyncs::default(),
+            prepared_takeovers: Default::default(),
             transaction_executions: DashMap::with_hasher(RandomState::new()),
             transaction_recovery: Default::default(),
             ownership_handoff_operations: nervix_primitives::sync::Mutex::new(()),

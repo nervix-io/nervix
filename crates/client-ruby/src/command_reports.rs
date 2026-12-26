@@ -2,7 +2,7 @@
 //!
 //! Layer: edges.
 //! - **Owns.** Read-only Ruby views of what dropping entities discarded, and of how a stop ended
-//!   and what it cut.
+//!   and what it cut. The module below this one owns the views of a sync report.
 //! - **Depends on.** The shared host reports and Magnus.
 //! - **Must not know.** Command text, or how a report was collected.
 
@@ -11,11 +11,14 @@
     nervix::layer(edge, reason = "projects command reports to Ruby")
 )]
 
+mod sync_report;
+
 use magnus::{
     DataTypeFunctions, Error, RArray, RHash, RModule, Ruby, TypedData, method, prelude::*,
 };
 use meticulous::ResultExt as _;
 use nervix_client_host as host;
+pub(crate) use sync_report::SyncReport;
 
 use crate::enums;
 
@@ -190,5 +193,5 @@ pub(crate) fn register(ruby: &Ruby, module: RModule) -> Result<(), Error> {
     cut.define_method("kind", method!(StopCut::kind, 0))?;
     cut.define_method("reason", method!(StopCut::reason, 0))?;
     cut.define_method("items", method!(StopCut::items, 0))?;
-    Ok(())
+    sync_report::register(ruby, module)
 }

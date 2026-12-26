@@ -239,6 +239,13 @@ impl<'a> InferencerAdmission<'a> {
             .iter()
             .map(|row| mapped_rows[*row])
             .collect::<Vec<_>>();
+        // The branch publishes the state before anything the model answered leaves it, so whoever
+        // sees an output finds its state in the next save.
+        if run.advanced
+            && let Some(carried) = self.session.carried()
+        {
+            carried.publish();
+        }
         if let Some(outputs) = run.outputs.take() {
             self.dispatch(&batch, &mut acks, outputs, &accepted).await;
         }
@@ -268,11 +275,6 @@ impl<'a> InferencerAdmission<'a> {
             });
             self.handle_input_errors(&batch, rows, class, format!("{error:#}"))
                 .await;
-        }
-        if run.advanced
-            && let Some(carried) = self.session.carried()
-        {
-            carried.publish();
         }
     }
 

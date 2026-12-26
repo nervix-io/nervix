@@ -259,6 +259,11 @@ pub(super) fn window_output_metadata(
     ))
 }
 
+/// Close every window that is due at `now`: send its results, and let go of the rows it steps over.
+///
+/// The live state says that it changed before the first result leaves. A result shows whoever sees
+/// it that the window has closed, so a save asked for from then on has to wait for the closed
+/// window.
 pub(super) async fn flush_ready_window_processor(
     context: WindowFlushContext<'_>,
     state: &mut WindowProcessorState,
@@ -266,7 +271,7 @@ pub(super) async fn flush_ready_window_processor(
     compiled_aggregates: &[CompiledWindowAggregateProgram],
     bounds: WindowBounds,
     now: Timestamp,
-) -> bool {
+) {
     let WindowFlushContext {
         node_kind,
         processor,
@@ -274,12 +279,14 @@ pub(super) async fn flush_ready_window_processor(
         output_routes,
         materialized_state,
         result_roots,
+        replicated_state,
         execution_now,
     } = context;
     // A window with no route emits nothing; its rows were confirmed as it took them in.
     if output_routes.routes.is_empty() {
+        replicated_state.generations.mark_live_dirty();
         state.clear(plan);
-        return true;
+        return;
     }
     // The rows were confirmed as the window took them in, so a window that cannot compute its
     // results keeps them, reports the failure, and tries again at its next emission.
@@ -294,13 +301,16 @@ pub(super) async fn flush_ready_window_processor(
                 aggregates: compiled_aggregates.len(),
             }),
         );
-        return false;
+        return;
     }
-    let mut changed = state.purge_timeouts(now);
+    if state.purge_timeouts(now) {
+        replicated_state.generations.mark_live_dirty();
+    }
     while window_width_met(state, bounds.width_messages, bounds.width_duration, now) {
         if state.entries.is_empty() {
             break;
         }
+        replicated_state.generations.mark_live_dirty();
         let output_metadata = window_output_metadata(state, execution_now)
             .verified("a window with a first row has an ingestion watermark");
         for (output_index, compiled_aggregate) in compiled_aggregates.iter().enumerate() {
@@ -342,12 +352,10 @@ pub(super) async fn flush_ready_window_processor(
             }
         }
         advance_window(state, bounds.step_messages, bounds.step_duration, now);
-        changed = true;
         if state.entries.is_empty() {
             break;
         }
     }
-    changed
 }
 
 /// Publish the branch's live window as `publication`, for everything outside the branch task to

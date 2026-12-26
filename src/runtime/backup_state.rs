@@ -51,9 +51,9 @@ use stored_branch::StoredBranchCheckpoint;
 use super::{
     BranchKey, BranchSnapshotEntry, CapturedDeduplicatorKeyspace, CapturedWindow,
     MaterializedGeneration, OwnershipHandoffError, OwnershipHandoffResult,
-    ProcessorCheckpointPurpose, ReplicatedKafkaOffsetState, ReplicatedMaterializedRelayState,
-    ReplicatedWasmProcessorState, Runtime, RuntimeStateKind, RuntimeStatePlacement,
-    RuntimeStateStore, ScheduledNodeTask,
+    ReplicatedKafkaOffsetState, ReplicatedMaterializedRelayState, ReplicatedWasmProcessorState,
+    Runtime, RuntimeStateKind, RuntimeStatePlacement, RuntimeStateStore, ScheduledNodeTask,
+    UnitCheckpointPurpose,
     backup_capture_fence::{BackupCaptureFence, BackupPublication},
     branch_lru_state::{LifecycleBranches, NativeBranchLifecycle, write_branch_lru_snapshot},
     kafka_offset_state::{KafkaOffsetPositions, NativeKafkaOffsets, write_offset_payload},
@@ -581,7 +581,7 @@ impl Runtime {
                     })?;
                     task.commands.clone()
                 };
-                ScheduledNodeTask::checkpoint_via(&commands, ProcessorCheckpointPurpose::BackupCut)
+                ScheduledNodeTask::checkpoint_via(&commands, UnitCheckpointPurpose::BackupCut)
                     .await?
             } else {
                 self.checkpoint_entrypoint_branch_lifecycle(domain, entity, member.unit)

@@ -2744,22 +2744,16 @@ impl SessionServiceImpl {
                 let Some(desired_unit) = placement.unit_mut(member) else {
                     continue;
                 };
-                let slots = existing_unit
-                    .assigned_nodes
-                    .len()
-                    .max(desired_unit.assigned_nodes.len())
-                    .max(1);
-                let mut assigned_nodes = vec![primary.clone()];
-                for assigned in existing_unit
+                let candidates = existing_unit
                     .assigned_nodes
                     .iter()
-                    .chain(&desired_unit.assigned_nodes)
-                {
-                    if live_node_ids.contains(assigned) && !assigned_nodes.contains(assigned) {
-                        assigned_nodes.push(assigned.clone());
-                    }
-                }
-                assigned_nodes.truncate(slots);
+                    .chain(&desired_unit.assigned_nodes);
+                let assigned_nodes = Self::fill_assignment(
+                    vec![primary.clone()],
+                    Self::assignment_slots(existing_unit, desired_unit),
+                    candidates,
+                    &live_node_ids,
+                );
                 desired_unit.primary_node = Some(primary.clone());
                 desired_unit.assigned_nodes = assigned_nodes;
             }
@@ -2810,9 +2804,44 @@ impl SessionServiceImpl {
         }
     }
 
+    /// How many servers a unit is assigned to: as many as the scheduler would give it now, and
+    /// never fewer than it has, so no copy is given up because fewer are asked for.
+    fn assignment_slots(existing_unit: &ScheduledUnit, desired_unit: &ScheduledUnit) -> usize {
+        existing_unit
+            .assigned_nodes
+            .len()
+            .max(desired_unit.assigned_nodes.len())
+            .max(1)
+    }
+
+    /// Gives `assigned`, the servers a unit stays on, further live servers of `candidates` until
+    /// the unit has `slots` of them.
+    ///
+    /// A unit can lack copies while every server it has is live: too few servers could take one
+    /// when it was placed, or when the server of a copy was lost, or more copies are asked for
+    /// since. The servers it has never change for that.
+    fn fill_assignment<'a>(
+        mut assigned: Vec<ClusterNodeName>,
+        slots: usize,
+        candidates: impl IntoIterator<Item = &'a ClusterNodeName>,
+        live_node_ids: &BTreeSet<ClusterNodeName>,
+    ) -> Vec<ClusterNodeName> {
+        for candidate in candidates {
+            if assigned.len() >= slots {
+                break;
+            }
+            // The scan covers one unit's servers, which are at most one more than its replicas.
+            if live_node_ids.contains(candidate) && !assigned.contains(candidate) {
+                assigned.push(candidate.clone());
+            }
+        }
+        assigned
+    }
+
     /// Keeps where `existing_unit`, the committed placement of `movable`, already placed it while
-    /// every node it is assigned to is live, and otherwise moves it off each unavailable node
-    /// towards where `desired_unit` is placed.
+    /// every node it is assigned to is live, and only gives it the replicas it lacks on nodes
+    /// where `desired_unit` is placed. Otherwise moves it off each unavailable node towards where
+    /// `desired_unit` is placed.
     fn keep_existing_unit_assignment(
         movable: MovableUnit<'_>,
         desired_unit: Option<&ScheduledUnit>,
@@ -2833,7 +2862,16 @@ impl SessionServiceImpl {
             .iter()
             .all(|node_id| live_node_ids.contains(node_id));
         if every_assigned_node_is_live {
-            placement.place_unit(unit, existing_primary_node, existing_assigned_nodes);
+            let assigned_nodes = match desired_unit {
+                Some(desired_unit) => Self::fill_assignment(
+                    existing_assigned_nodes,
+                    Self::assignment_slots(existing_unit, desired_unit),
+                    &desired_unit.assigned_nodes,
+                    live_node_ids,
+                ),
+                None => existing_assigned_nodes,
+            };
+            placement.place_unit(unit, existing_primary_node, assigned_nodes);
             return;
         }
 

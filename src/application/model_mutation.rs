@@ -2292,6 +2292,9 @@ impl SessionServiceImpl {
             Statement::StopDomain(_) => command_error(
                 "STOP runs only as an admitted command under its execution reference".to_string(),
             ),
+            Statement::SyncDomain(_) => command_error(
+                "SYNC runs only as an admitted command under its execution reference".to_string(),
+            ),
             Statement::MutateEntityLabels(_) => command_error(
                 "label edits run as admitted commands under their execution reference".to_string(),
             ),
@@ -2561,6 +2564,7 @@ impl SessionServiceImpl {
             }
             Statement::ShowClusterStatus(_) => {
                 let stops = self.cluster_status_stop_lines().await;
+                let syncs = self.cluster_status_sync_lines().await;
                 let node_rules = self.node_rule_annotations().await;
                 let status = ClusterStatus {
                     node: self.inner.consensus.local_node_id().clone(),
@@ -2571,6 +2575,7 @@ impl SessionServiceImpl {
                     &self.inner.consensus,
                     &status,
                     stops,
+                    syncs,
                     &node_rules,
                 )
                 .await;

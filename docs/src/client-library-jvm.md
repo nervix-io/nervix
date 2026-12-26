@@ -202,6 +202,34 @@ client never sends one again by itself, and an `UPDATE` whose session was lost t
 {{#include ../../tests/client_conformance/java/suite/cluster/CommandReportTests.java:state_change}}
 ```
 
+### Read Sync Reports
+
+`outcome.syncReport()` returns a `SyncReport` record after a `SYNC` that began, whether its outcome
+completed or failed, and `null` otherwise. `level()` is a `SyncLevel`, and `levelReplicas()` the
+number of replicas of a level that names one, or `null`. Each `PartitionSync` in `partitions()` has
+its entity's kind as Plexus names it, its name, its unit as an `InspectionUnitKind` with an index,
+the `owner()` that ran it, or `null` while no server did, how many replicas `confirmed()` it and how
+many the level `asked()` for, and its `outcome()`. An ingestor that runs on every server has one
+partition for each of them. `unsaved()` lists, as `UnsavedStates`, the graph nodes that keep a state
+with no saved form, which no `SYNC` covers. The records are copies, so they outlive the outcome.
+
+```java
+{{#include ../../tests/client_conformance/java/suite/cluster/CommandReportTests.java:sync_report}}
+```
+
+A `SYNC` that was called off, or that a partition can no longer fulfil, is a `FAILED` outcome whose
+report says how far each partition came. `ending()` says what ended it, and `cancelAfterNanos()` is
+its own `CANCEL AFTER` when that did, with unsigned bits, or `null`. A `CANCELLED` partition has a
+`SyncWait` in `waitingFor()`: its `kind()` says what the partition still waited for, with the
+`states()` its server had yet to save, the number of servers `assigned()` to keep a copy, or the
+`nodes()` that had not confirmed theirs. The ones its kind does not name are `null`. A `FAILED`
+partition has a `SyncFailure` in `failure()`. [Sync
+Reports](client-session-protocol.md#sync-reports) describes every ending and every wait.
+
+```java
+{{#include ../../tests/client_conformance/java/suite/cluster/CommandReportTests.java:sync_report_cancelled}}
+```
+
 ### Inspect Materialized State
 
 `Outcome.stateInspection()` returns an independently retained `Nervix.Inspection`, or `null` when

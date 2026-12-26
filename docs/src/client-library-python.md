@@ -233,6 +233,33 @@ package never sends one again by itself, and an `UPDATE` whose session was lost 
 {{#include ../../tests/client_conformance/python/suite/cluster/test_command_reports.py:state_change}}
 ```
 
+### Read Sync Reports
+
+`outcome.sync_report` holds a `SyncReport` after a `SYNC` that began, whether its outcome completed
+or failed, and is `None` otherwise. `level` is a `SyncLevel`, and `level_replicas` the number of
+replicas of a level that names one. Each `PartitionSync` in `partitions` has its entity's kind as
+Plexus names it, its name, its unit as an `InspectionUnitKind` with an index, the `owner` that ran
+it, or `None` while no server did, how many replicas `confirmed` it and how many the level `asked`
+for, and its `outcome`. An ingestor that runs on every server has one partition for each of them.
+`unsaved` lists, as `UnsavedStates`, the graph nodes that keep a state with no saved form, which no
+`SYNC` covers. The report outlives the outcome.
+
+```python
+{{#include ../../tests/client_conformance/python/suite/cluster/test_command_reports.py:sync_report}}
+```
+
+A `SYNC` that was called off, or that a partition can no longer fulfil, is a `FAILED` outcome whose
+report says how far each partition came. `ending` says what ended it, and `cancel_after_nanos` is
+its own `CANCEL AFTER` when that did. A `CANCELLED` partition has a `SyncWait` in `waiting_for`: its
+`kind` says what the partition still waited for, with the `states` its server had yet to save, the
+number of servers `assigned` to keep a copy, or the `nodes` that had not confirmed theirs. The ones
+its kind does not name are `None`. A `FAILED` partition has a `SyncFailure` in `failure`. [Sync
+Reports](client-session-protocol.md#sync-reports) describes every ending and every wait.
+
+```python
+{{#include ../../tests/client_conformance/python/suite/cluster/test_command_reports.py:sync_report_cancelled}}
+```
+
 ### Inspect Materialized State
 
 `outcome.state_inspection` returns an independently retained `Inspection`, or `None` when the

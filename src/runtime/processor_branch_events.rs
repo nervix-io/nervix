@@ -74,9 +74,9 @@ impl CheckpointsWithoutLiveState {
                 backup_cut: true,
                 ownership_handoff: false,
             },
-            // An inferencer can emit a result before publishing the updated carried state.
-            // A backup cut must wait for that event to finish so it saves the state that
-            // produced the result. A handoff likewise waits for live state.
+            // An inferencer publishes the state a batch carried on before the batch's results
+            // leave. A backup cut waits for that event to finish, so the results are on their way
+            // once it saves the state that produced them. A handoff likewise waits for live state.
             ModelKind::Inferencer => Self {
                 backup_cut: false,
                 ownership_handoff: false,
@@ -96,10 +96,10 @@ impl CheckpointsWithoutLiveState {
         }
     }
 
-    fn answer(self, purpose: ProcessorCheckpointPurpose) -> bool {
+    fn answer(self, purpose: &ProcessorCheckpointPurpose) -> bool {
         match purpose {
             ProcessorCheckpointPurpose::BackupCut => self.backup_cut,
-            ProcessorCheckpointPurpose::OwnershipHandoff => self.ownership_handoff,
+            ProcessorCheckpointPurpose::OwnershipHandoff(_) => self.ownership_handoff,
         }
     }
 }
@@ -252,7 +252,10 @@ pub(super) async fn run_beside_commands<F: Future>(
                 answer_branch_state(response, boundary.held.clone());
             }
             Some(ProcessorBranchCommand::Checkpoint { purpose, response }) => {
-                if boundary.checkpoints.answer(purpose) {
+                if boundary.checkpoints.answer(&purpose) {
+                    // The branch's part of a hand-over ends before its answer, so a requester that
+                    // has every answer finds nothing of the hand-over left.
+                    drop(purpose);
                     response
                         .send(Ok(()))
                         .means_peer_left("processor branch checkpoint requester");

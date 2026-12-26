@@ -618,6 +618,114 @@ fn a_dropped_branch_is_read_again_from_this_nodes_copy_once_named_again() {
     assert_eq!(replica.plan(&with_acme), vec![step(&acme, None, 2)]);
 }
 
+/// A sync counts a copy only for the state it belongs to.
+#[nervix_primitives::test]
+async fn a_new_state_this_node_holds_nothing_of_is_lacking() {
+    let catalog = BranchCheckpointCatalog::with_epoch(1);
+    let acme = tenant("acme");
+    let lifecycle = named(std::slice::from_ref(&acme));
+    let ended = catalog.register(acme.clone(), guest_state(generation(1)), 30);
+    let mut replica = ReplicaBranchCheckpoints::default();
+    replica.follow_lifecycle(None, &lifecycle);
+    read_catalog(&mut replica, &catalog);
+    for planned in replica.plan(&lifecycle) {
+        replica.settle(planned, StepOutcome::Settled(Held::Revision(rev(30))));
+    }
+    assert_eq!(replica.look_again_at_lacking(&lifecycle).await, 0);
+
+    let _fresh = catalog.register(acme.clone(), guest_state(generation(2)), 1);
+    drop(ended);
+    read_catalog(&mut replica, &catalog);
+    assert_eq!(
+        replica.look_again_at_lacking(&lifecycle).await,
+        1,
+        "a sync does not count a copy of the state the reset ended"
+    );
+    for planned in replica.plan(&lifecycle) {
+        replica.settle(planned, StepOutcome::Settled(Held::Revision(rev(1))));
+    }
+    assert_eq!(replica.look_again_at_lacking(&lifecycle).await, 0);
+}
+
+/// An owner lists the state of a branch as the branch begins, at revision zero. A guest that has not
+/// saved by then has no copy to give, so its replica is as complete as it can be, until the owner
+/// lists the first save.
+#[nervix_primitives::test]
+async fn a_state_without_a_save_is_lacking_from_its_first_save_on() {
+    let catalog = BranchCheckpointCatalog::with_epoch(1);
+    let acme = tenant("acme");
+    let guest = guest_state(generation(1));
+    let lifecycle = named(std::slice::from_ref(&acme));
+    let entry = catalog.register(acme.clone(), guest, 0);
+    let mut replica = ReplicaBranchCheckpoints::default();
+    replica.follow_lifecycle(None, &lifecycle);
+    read_catalog(&mut replica, &catalog);
+    assert_eq!(
+        replica.look_again_at_lacking(&lifecycle).await,
+        1,
+        "this node has not asked for the state yet"
+    );
+    for planned in replica.plan(&lifecycle) {
+        replica.settle(planned, StepOutcome::Settled(Held::NothingSaved(rev(0))));
+    }
+    assert_eq!(replica.look_again_at_lacking(&lifecycle).await, 0);
+    assert_eq!(replica.plan(&lifecycle), Vec::new());
+
+    entry.record(1);
+    read_catalog(&mut replica, &catalog);
+    assert_eq!(
+        replica.look_again_at_lacking(&lifecycle).await,
+        1,
+        "the guest has saved something meanwhile"
+    );
+    let first_save = BranchStep {
+        state: guest,
+        ..step(&acme, Some(Held::NothingSaved(rev(0))), 1)
+    };
+    assert_eq!(replica.plan(&lifecycle), vec![first_save]);
+    assert_eq!(
+        Held::NothingSaved(rev(0)).after_revision(),
+        None,
+        "this node asks for the first save as one that holds nothing"
+    );
+}
+
+/// A sync waits until no branch the owner listed is missing on the replica. A round can end with
+/// one missing: its step failed, or the owner had nothing newer to give when it was asked.
+#[nervix_primitives::test]
+async fn a_round_counts_the_branches_it_left_behind_and_looks_at_them_again() {
+    let catalog = BranchCheckpointCatalog::with_epoch(1);
+    let acme = tenant("acme");
+    let beta = tenant("beta");
+    let unnamed = tenant("unnamed");
+    let _acme_entry = catalog.register(acme.clone(), state(), 3);
+    let _beta_entry = catalog.register(beta.clone(), state(), 4);
+    let _unnamed_entry = catalog.register(unnamed, state(), 5);
+    let lifecycle = named(&[acme.clone(), beta.clone()]);
+    let mut replica = ReplicaBranchCheckpoints::default();
+    replica.follow_lifecycle(None, &lifecycle);
+    read_catalog(&mut replica, &catalog);
+    assert_eq!(
+        replica.look_again_at_lacking(&lifecycle).await,
+        2,
+        "this node looked at neither branch yet, and may not hold one the lifecycle does not name"
+    );
+
+    for planned in replica.plan(&lifecycle) {
+        replica.settle(planned, StepOutcome::Settled(Held::Revision(rev(3))));
+    }
+    assert_eq!(
+        replica.look_again_at_lacking(&lifecycle).await,
+        1,
+        "the owner gave an older checkpoint of one branch than it listed"
+    );
+    let again = step(&beta, Some(Held::Revision(rev(3))), 4);
+    assert_eq!(replica.plan(&lifecycle), vec![again.clone()]);
+    replica.settle(again, StepOutcome::Settled(Held::Revision(rev(4))));
+    assert_eq!(replica.look_again_at_lacking(&lifecycle).await, 0);
+    assert_eq!(replica.plan(&lifecycle), Vec::new());
+}
+
 /// The branches the property draws from, the absent key for unparametrized work among them.
 const PROPERTY_BRANCHES: usize = 4;
 

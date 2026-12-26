@@ -6,7 +6,7 @@
 //! [`Decoder`] is the only way a verified table becomes an owned value: it applies the limits and
 //! the value rules the FlatBuffers verifier does not know.
 
-use std::num::NonZeroU64;
+use std::{num::NonZeroU64, time::Duration};
 
 use bytes::Bytes;
 use error_stack::Report;
@@ -607,4 +607,19 @@ impl<'l> Decoder<'l> {
 /// Converts a `usize` count or position into its wire width.
 pub(crate) fn wire_size(value: usize) -> u64 {
     u64::try_from(value).assured("usize is at most 64 bits on every target Rust supports")
+}
+
+/// Converts a duration into whole nanoseconds, which is how the schema carries one. Zero is a
+/// duration like any other, so a field that must not be zero refuses it itself.
+pub(crate) fn wire_nanos(
+    field: &'static str,
+    duration: Duration,
+) -> Result<u64, Report<WireEncodeError>> {
+    match u64::try_from(duration.as_nanos()) {
+        Ok(nanos) => Ok(nanos),
+        Err(_) => Err(Report::new(WireEncodeError::InvalidValue {
+            field,
+            kind: "duration of at most u64::MAX nanoseconds",
+        })),
+    }
 }

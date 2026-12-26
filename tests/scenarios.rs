@@ -147,10 +147,10 @@ use crate::common::{
         TestSession, TypedBrokerHeader, WebsocketExchangeAction,
         assert_kafka_consumer_group_next_offset_through, bind_rabbitmq_queue,
         client_connect_options, client_domain, command_connect_options, create_redis_user,
-        delete_rabbitmq_queue, delete_sqs_queue, dev_tls_ca_path, ensure_rabbitmq_exchange,
-        ensure_rabbitmq_queue, ensure_sqs_queue, observe_kafka_through, observe_sqs,
-        observe_sqs_fifo_without_content_deduplication, publish_kafka_record_through, publish_sqs,
-        wait_for_redis_channel_subscribers,
+        delete_rabbitmq_queue, delete_sqs_queue, dev_tls_ca_path, ensure_kafka_topic_partitions,
+        ensure_rabbitmq_exchange, ensure_rabbitmq_queue, ensure_sqs_queue, observe_kafka_through,
+        observe_sqs, observe_sqs_fifo_without_content_deduplication, publish_kafka,
+        publish_kafka_record_through, publish_sqs, wait_for_redis_channel_subscribers,
     },
     cluster_teardown::CLUSTER_TEARDOWN_BUDGET,
     command_probe::{CommandPause, CommandProbe, CommandProbes, ProbeReply},
@@ -211,10 +211,10 @@ use crate::common::{
     scenario_shard::{ScenarioShard, ScenarioShardArgs},
     scenario_steps::StepPublisher,
     server_process::{
-        HeldResourceUpload, HeldUploadProgress, ServerProcess, ServerProcessHttpLoad,
-        ServerProcessLaunch, ServerProcessOption, describe_exit,
+        HeldResourceUpload, HeldUploadProgress, ServerProcess, ServerProcessLaunch,
+        ServerProcessOption, describe_exit,
     },
-    server_process_cluster::ServerProcessCluster,
+    server_process_cluster::{ProcessClusterStart, ServerProcessCluster},
     sqs_answer_hold::SqsAnswerHold,
     sqs_answer_script::{SqsAnswerScript, SqsRefusal, SqsRequestRefusal},
     stallable_tcp_proxy::StallableTcpProxy,
@@ -250,6 +250,7 @@ mod delivery_lower_bounds;
 mod describe_summary;
 mod domain_clock_attachment;
 mod domain_resume;
+mod domain_sync;
 mod emitter_destinations;
 mod emitter_finish;
 mod emitter_lifecycle;
@@ -260,6 +261,7 @@ mod entity_label_descriptions;
 mod entity_swap_failure;
 mod generated_payloads;
 mod held_memory;
+mod http_load;
 mod http_transport;
 mod iceberg_delivery;
 mod inferencer_describe;
@@ -894,6 +896,8 @@ struct ScenarioWorld {
     named_background_plexus: BTreeMap<String, AbortOnDropHandle<Result<String, String>>>,
     background_command_result:
         Option<AbortOnDropHandle<std::io::Result<nervix_client_wire::CommandOutcome>>>,
+    /// Command requests that named clients run in the background.
+    client_requests: domain_sync::ClientRequests,
     background_http_publish: Option<AbortOnDropHandle<std::io::Result<()>>>,
     background_https_publish: Option<BackgroundHttpsPublish>,
     stallable_tcp_proxies: BTreeMap<String, StallableTcpProxy>,
@@ -954,7 +958,7 @@ struct ScenarioWorld {
     server_process_held_ports: Option<StartupPorts>,
     deadlock_report: Option<deadlock_reports::ReportFixture>,
     node_trace_export: Option<NodeTraceExport>,
-    server_process_http_load: Option<ServerProcessHttpLoad>,
+    http_load: Option<http_load::ScenarioHttpLoad>,
     held_resource_upload: Option<HeldResourceUpload>,
     /// When the last signal was sent to the server process, taken before the signal is delivered
     /// so an exit measured against it can only look later, never earlier.
@@ -1128,7 +1132,7 @@ impl fmt::Debug for ScenarioWorld {
                 &self.client_wire_transport_servers,
             )
             .field("server_process_held_ports", &self.server_process_held_ports)
-            .field("server_process_http_load", &self.server_process_http_load)
+            .field("http_load", &self.http_load)
             .field("held_resource_upload", &self.held_resource_upload.is_some())
             .field("last_server_signal_at", &self.last_server_signal_at)
             .field("client_probe", &self.client_probe)
@@ -5706,49 +5710,6 @@ async fn when_server_process_eventually_accepts_http_payload(
         .unwrap_or_else(|error| panic!("{error}"));
 }
 
-#[when(
-    expr = "HTTP load against the server process begins at id {int} with host {string} path \
-            {string}"
-)]
-fn when_http_load_against_server_process_begins(
-    world: &mut ScenarioWorld,
-    first_id: u64,
-    host: String,
-    path: String,
-    #[step] step: &Step,
-) {
-    assert!(
-        world.server_process_http_load.is_none(),
-        "a scenario starts at most one server process HTTP load"
-    );
-    let host = expand_placeholders(world, &host);
-    let path = expand_placeholders(world, &path);
-    let payload_templates = expand_placeholders(world, docstring(step))
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(ToOwned::to_owned)
-        .collect::<Vec<_>>();
-    let load = world
-        .server_process
-        .as_ref()
-        .expect("a nervix-server process must be started first")
-        .start_http_load(&host, &path, first_id, payload_templates)
-        .unwrap_or_else(|error| panic!("failed to start server process HTTP load: {error}"));
-    world.server_process_http_load = Some(load);
-}
-
-#[then(expr = "the server process load admits at least {int} payloads")]
-async fn then_server_process_load_admits_at_least(world: &mut ScenarioWorld, expected: u64) {
-    world
-        .server_process_http_load
-        .as_mut()
-        .expect("server process HTTP load must be started first")
-        .wait_for_admissions(expected)
-        .await
-        .unwrap_or_else(|error| panic!("{error}"));
-}
-
 #[given(
     regex = r#"^an authenticated upload of resource "([^"]+)" (waiting for its first message|waiting for its next chunk|sending chunks slowly) is held open on the server process$"#
 )]
@@ -5819,7 +5780,7 @@ async fn then_server_process_exits_because_of_signal(world: &mut ScenarioWorld, 
     let expected = expected
         .parse::<nix::sys::signal::Signal>()
         .assured("the scenario names a recognized signal such as SIGKILL");
-    world.server_process_http_load = None;
+    world.http_load = None;
     let process = world
         .server_process
         .as_mut()
@@ -5857,7 +5818,7 @@ async fn then_server_process_is_terminated_by_signal_within(
     let signalled_at = world
         .last_server_signal_at
         .verified("the preceding step delivered a signal to the server process");
-    world.server_process_http_load = None;
+    world.http_load = None;
     let process = world
         .server_process
         .as_mut()
@@ -5888,8 +5849,8 @@ async fn then_server_process_is_terminated_by_signal_within(
 #[when("the server process is restarted")]
 async fn when_server_process_is_restarted(world: &mut ScenarioWorld) {
     assert!(
-        world.server_process_http_load.is_none(),
-        "server process HTTP load must stop before the process restarts"
+        !world.http_load_goes_on(),
+        "the HTTP load must stop before the process restarts"
     );
     world
         .server_process
@@ -5903,8 +5864,8 @@ async fn when_server_process_is_restarted(world: &mut ScenarioWorld) {
 #[when("the server process is restarted from its existing database")]
 async fn when_server_process_is_restarted_from_existing_database(world: &mut ScenarioWorld) {
     assert!(
-        world.server_process_http_load.is_none(),
-        "server process HTTP load must stop before the process restarts"
+        !world.http_load_goes_on(),
+        "the HTTP load must stop before the process restarts"
     );
     world
         .server_process
@@ -12180,6 +12141,7 @@ async fn given_memory_pressure_is_configured(
 /// sets it and the value written as the command line reads it. A setting applies over the
 /// cluster's own settings from the node's next start, and tags replace the node's tags, each read
 /// and validated exactly as `nervix-server` reads them, so a scenario needs no step per option.
+/// The members of a real-process cluster take what a scenario names before the cluster starts.
 #[given(regex = r"^(\S+) starts with (\S+) = (\S+)$")]
 fn given_node_starts_with_setting(
     world: &mut ScenarioWorld,
@@ -12187,6 +12149,10 @@ fn given_node_starts_with_setting(
     name: String,
     value: String,
 ) {
+    assert!(
+        world.server_process_cluster.is_none(),
+        "a real-process cluster has read the settings of its members when it started"
+    );
     let node_id = expand_placeholders(world, &node_id);
     if name == NODE_TAGS_OPTION {
         match world.cluster.as_mut() {
@@ -34705,9 +34671,7 @@ async fn given_kafka_topic_exists_with_partitions(
     let topic = expand_placeholders(world, &topic);
     let partitions =
         i32::try_from(partitions).assured("Kafka partition counts in cucumber features fit i32");
-    world
-        .cluster()
-        .ensure_kafka_topic_partitions(&topic, partitions)
+    ensure_kafka_topic_partitions(world.dependencies.endpoints(), &topic, partitions)
         .await
         .expect("failed to create kafka topic");
 }
@@ -36739,9 +36703,7 @@ async fn when_kafka_message_is_published(
     let topic = expand_placeholders(world, &topic);
     let payload = expand_placeholders(world, docstring(step));
     world.last_publish_at = Some(Instant::now());
-    world
-        .cluster()
-        .publish_kafka(&topic, &payload)
+    publish_kafka(world.dependencies.endpoints(), &topic, &payload)
         .await
         .expect("failed to publish kafka message");
 }
@@ -46628,7 +46590,7 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                 world.cli_subscription_lines = None;
                 world.cli_clock_process = None;
                 world.cli_terminal = None;
-                world.server_process_http_load = None;
+                world.http_load = None;
                 world.held_resource_upload = None;
                 world.server_process = None;
                 world.server_process_cluster = None;

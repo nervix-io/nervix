@@ -7099,6 +7099,7 @@ name = "nervix-checkpoint-replication"
 version = "0.1.0-dev"
 dependencies = [
  "bolero",
+ "futures-util",
  "meticulous",
  "nervix-models",
  "nervix-primitives",

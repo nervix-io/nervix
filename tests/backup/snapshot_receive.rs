@@ -10,12 +10,14 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use nervix_backup::{BranchLifecycleRecord, DescribedRuntimeState};
+use nervix_backup::{BranchLifecycleRecord, DescribedDomain, DescribedRuntimeState};
 use nervix_interconnect::{RuntimeState, RuntimeStateKind, StatePlacementEnvelope};
 use nervix_models::{BranchKeyFields, ModelKind};
 
 use super::*;
 use crate::common::cluster::{ArchivedBranchList, node_name};
+
+mod new_replica;
 
 /// Bounds the wait for a list of branches that its owner publishes every snapshot interval.
 const PUBLISHED_LIFECYCLE_WAIT: Duration = Duration::from_secs(90);
@@ -322,6 +324,16 @@ async fn archived_lifecycles(
     node: &str,
     capture: LifecycleCapture,
 ) -> Vec<BranchLifecycleRecord> {
+    let file = domain_backup(world, node, capture).await;
+    lifecycles_of(archived_domain(world, file).await)
+}
+
+/// The archive of a backup of the scenario's domain, which the public client takes through `node`.
+async fn domain_backup(
+    world: &mut ScenarioWorld,
+    node: &str,
+    capture: LifecycleCapture,
+) -> PathBuf {
     let file = archive_path(
         world,
         &format!(
@@ -343,15 +355,25 @@ async fn archived_lifecycles(
         .run_command(node, &world.domain, &command)
         .await
         .expect("the public client captures lifecycle identities");
+    file
+}
+
+/// What the archive in `file` holds of the scenario's domain.
+async fn archived_domain(world: &ScenarioWorld, file: PathBuf) -> DescribedDomain {
     let archive = described_archive(file).await;
     let domain = scenario_domain(world, &world.domain);
-    let populated = archive
+    archive
         .domains
         .into_iter()
         .find(|entry| entry.record.domain == domain)
-        .expect("the populated domain is archived");
+        .expect("the populated domain is archived")
+}
+
+/// The branch lifecycles `domain` holds: one for each processor's unit, and the list of branches of
+/// each parametrizer partition.
+fn lifecycles_of(domain: DescribedDomain) -> Vec<BranchLifecycleRecord> {
     let mut lifecycles = Vec::new();
-    for state in populated.state {
+    for state in domain.state {
         if let DescribedRuntimeState::BranchLifecycle { lifecycle, .. } = state {
             lifecycles.push(lifecycle);
         }
@@ -419,6 +441,53 @@ fn names_every_branch(list: &BranchLifecycleRecord, lifecycle: &BranchLifecycleR
     })
 }
 
+/// The state that a branch of a processor of `owner_kind` keeps.
+fn branch_state_kind(owner_kind: ModelKind) -> RuntimeStateKind {
+    match owner_kind {
+        ModelKind::Deduplicator => RuntimeStateKind::Deduplicator,
+        ModelKind::Inferencer => RuntimeStateKind::Inferencer,
+        ModelKind::Reorderer => RuntimeStateKind::Reorderer,
+        ModelKind::WindowProcessor => RuntimeStateKind::WindowProcessor,
+        _ => unreachable!("the step names one supported branch checkpoint owner"),
+    }
+}
+
+/// Both branches of one processor, as a backup names them.
+struct ArchivedBranches {
+    /// Where the processor's unit keeps the list of its branches.
+    lifecycle: StatePlacementEnvelope,
+    /// The list of the parametrizer's partition, which names both branches in the lifetimes they
+    /// have.
+    list: ArchivedBranchList,
+}
+
+impl ArchivedBranches {
+    fn of(lifecycles: &[BranchLifecycleRecord], owner_kind: ModelKind, entity: &str) -> Self {
+        let lifecycle = lifecycles
+            .iter()
+            .find(|lifecycle| {
+                lifecycle.owner_kind == owner_kind && lifecycle.entity.as_str() == entity
+            })
+            .expect("the populated branch lifecycle is archived");
+        assert_eq!(
+            lifecycle.branches.len(),
+            2,
+            "the fixture has both branch lifetimes"
+        );
+        let list = lifecycles
+            .iter()
+            .find(|list| {
+                list.owner_kind == ModelKind::Parametrizer && names_every_branch(list, lifecycle)
+            })
+            .map(branch_list)
+            .expect("the parametrizer's partition lists both branches in the lifetimes they have");
+        Self {
+            lifecycle: lifecycle_placement(lifecycle),
+            list,
+        }
+    }
+}
+
 async fn branch_replica_checkpoints(
     world: &mut ScenarioWorld,
     owner_kind: ModelKind,
@@ -427,13 +496,6 @@ async fn branch_replica_checkpoints(
     owner: String,
     surviving: SurvivingBranchList,
 ) {
-    let state_kind = match owner_kind {
-        ModelKind::Deduplicator => RuntimeStateKind::Deduplicator,
-        ModelKind::Inferencer => RuntimeStateKind::Inferencer,
-        ModelKind::Reorderer => RuntimeStateKind::Reorderer,
-        ModelKind::WindowProcessor => RuntimeStateKind::WindowProcessor,
-        _ => unreachable!("the step names one supported branch checkpoint owner"),
-    };
     let replica = expand_placeholders(world, &replica);
     let owner = expand_placeholders(world, &owner);
     let lifecycles = match owner_kind {
@@ -441,29 +503,15 @@ async fn branch_replica_checkpoints(
         ModelKind::Reorderer => running_lifecycles(world, &owner, owner_kind, &entity).await,
         _ => archived_lifecycles(world, &owner, LifecycleCapture::Paused).await,
     };
-    let lifecycle = lifecycles
-        .iter()
-        .find(|lifecycle| lifecycle.owner_kind == owner_kind && lifecycle.entity.as_str() == entity)
-        .expect("the populated branch lifecycle is archived");
-    assert_eq!(
-        lifecycle.branches.len(),
-        2,
-        "the fixture has both branch lifetimes"
-    );
-    let list = lifecycles
-        .iter()
-        .find(|list| {
-            list.owner_kind == ModelKind::Parametrizer && names_every_branch(list, lifecycle)
-        })
-        .map(branch_list)
-        .expect("the parametrizer's partition lists both branches in the lifetimes they have");
+    let ArchivedBranches { lifecycle, list } =
+        ArchivedBranches::of(&lifecycles, owner_kind, &entity);
     let cluster = world.cluster();
     cluster
         .wait_for_branch_replica_checkpoints(
             &owner,
             &replica,
-            lifecycle_placement(lifecycle),
-            state_kind,
+            lifecycle,
+            branch_state_kind(owner_kind),
         )
         .await
         .expect("both complete replica checkpoints cover the current branch publications");

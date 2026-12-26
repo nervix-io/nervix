@@ -1,5 +1,6 @@
-"""The typed reports of a DROP, a STOP and a change of state rows: what a dropped entity discarded, how
-a stop ended and what it cut, and what each partition changed. Each test creates its own graph."""
+"""The typed reports of a DROP, a STOP, a change of state rows and a SYNC: what a dropped entity
+discarded, how a stop ended and what it cut, what each partition changed, and how far each partition
+of a domain came. Each test creates its own graph."""
 
 from __future__ import annotations
 
@@ -75,7 +76,8 @@ def test_a_drop_report_says_what_the_dropped_entity_discarded(
     assert configuration.drop_report.entities[0].discarded == {}
     completed(session, f"CREATE SCHEMA unused_{unique} ( id U32 );")
     assert execute(session, f"DROP SCHEMA unused_{unique};").drop_report is None
-    assert execute(session, "SHOW NODES;").stop_report is None
+    other = execute(session, "SHOW NODES;")
+    assert (other.stop_report, other.sync_report) == (None, None)
 
 
 def test_a_stop_report_says_how_the_stop_ended_and_what_it_cut(
@@ -317,3 +319,82 @@ def test_a_state_change_report_says_what_each_partition_changed(
         assert (deleted_infer.table, deleted_infer.operation) == ("state", nx.StateChangeOperation.DELETE)
         assert sum(change.rows_changed for change in deleted_infer.partitions) == 1
         assert infer_rows("") == 1
+
+
+def test_a_sync_report_says_how_far_each_partition_came(
+    cluster: Cluster, session: nx.Session, unique: str
+) -> None:
+    domain = f"{cluster.domain}_sync_{unique}"
+    completed(session, f"CREATE UNPACED DOMAIN {domain};")
+    with cluster.connect(domain=domain) as owner:
+        completed(owner, "START;")
+        emitter = f"receipts_out_{unique}"
+        for statement in (
+            f"CREATE SCHEMA receipt_{unique} ( id U32 );",
+            f"CREATE RELAY receipts_{unique} SCHEMA receipt_{unique} UNPARAMETRIZED;",
+            f"""CREATE CLIENT CONSUMER EMITTER {emitter} FROM receipts_{unique}
+                TO SCHEMA receipt_{unique}
+                  MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
+                INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;""",
+        ):
+            completed(owner, statement)
+        with rows_held_by_a_reorderer(owner, domain, unique) as reorderer:
+            # ANCHOR: sync_report
+            outcome = execute(owner, "SYNC DURABLE TO OWNER;")
+            assert outcome.disposition == nx.Disposition.COMPLETED, outcome.message
+            report = outcome.sync_report
+            assert isinstance(report, nx.SyncReport)
+            assert report.domain == domain
+            assert report.level == nx.SyncLevel.DURABLE_TO_OWNER
+            assert report.ending == nx.SyncEnding.REACHED
+            for partition in report.partitions:
+                assert isinstance(partition, nx.PartitionSync)
+                assert partition.outcome == nx.PartitionSyncOutcome.REACHED
+                assert partition.owner is not None
+            # What an emitter has not sent yet has no saved form, so no SYNC covers it.
+            (kept,) = report.unsaved
+            assert isinstance(kept, nx.UnsavedStates)
+            assert (kept.entity_kind, kept.entity) == ("EMITTER", emitter)
+            assert kept.states == [nx.OwnershipStateComponent.EMITTER_UNCOMMITTED_RECORDS]
+            # ANCHOR_END: sync_report
+            assert (report.level_replicas, report.cancel_after_nanos) == (None, None)
+            entities = [(partition.entity_kind, partition.entity) for partition in report.partitions]
+            assert entities == [
+                ("EMITTER", emitter),
+                ("INGESTOR", f"readings_in_{unique}"),
+                ("REORDERER", reorderer),
+            ]
+            for partition in report.partitions:
+                unit = (partition.unit_kind, partition.unit_index)
+                assert unit == (nx.InspectionUnitKind.SINGLE, None)
+                assert partition.asked == 0
+                assert (partition.waiting_for, partition.failure) == (None, None)
+
+            def waits_for_more_servers() -> bool:
+                # ANCHOR: sync_report_cancelled
+                outcome = execute(owner, "SYNC IN MEMORY TO 8 REPLICAS CANCEL AFTER 1s;")
+                assert outcome.disposition == nx.Disposition.FAILED
+                report = outcome.sync_report
+                assert isinstance(report, nx.SyncReport)
+                assert report.ending == nx.SyncEnding.CANCELLED_BY_LIMIT
+                waits = []
+                for partition in report.partitions:
+                    assert partition.outcome == nx.PartitionSyncOutcome.CANCELLED
+                    assert partition.confirmed < partition.asked
+                    wait = partition.waiting_for
+                    assert isinstance(wait, nx.SyncWait)
+                    waits.append(wait)
+                # ANCHOR_END: sync_report_cancelled
+                assert report.level == nx.SyncLevel.IN_MEMORY_TO_REPLICAS
+                assert (report.level_replicas, report.cancel_after_nanos) == (8, 1_000_000_000)
+                if any(wait.kind != nx.SyncWaitKind.SERVERS for wait in waits):
+                    return False
+                assert len(waits) == 3
+                for wait in waits:
+                    # A server beside the owner keeps each copy, and the cluster has at most three.
+                    assert wait.assigned is not None and wait.assigned < 3
+                    assert (wait.states, wait.nodes) == (None, None)
+                return True
+
+            wait_until(waits_for_more_servers, "every partition waiting for more servers")
+            assert completed(owner, "STOP;").sync_report is None

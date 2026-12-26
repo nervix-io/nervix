@@ -664,11 +664,15 @@ graph moves only when the topology changes, and never because traffic changed.
 
 While an operation of the selected domain waits, such as a `STOP` with work still in motion, the
 topbar shows it with a **Cancel** and an **Enforce** button, whoever requested it. Cancel calls that
-request off; Enforce forces it through, cutting unfinished work. Several requests are shown one by
-one, and the licensing stop, which nothing calls off, has no buttons. The terminal prints the id of
-a statement of its own when it begins to wait. The buttons run `CANCEL '<id>';` and
-`ENFORCE '<id>';`, described in [Ending A Waiting Operation By
-Hand](./domains-and-time.md#ending-a-waiting-operation-by-hand).
+request off; Enforce forces it through, cutting unfinished work. A `SYNC` has only the **Cancel**
+button, because nothing can force a copy that is missing. Several requests are shown one by one, and
+the licensing stop, which nothing calls off, has no buttons. The terminal prints the id of a
+statement of its own when it begins to wait. The buttons run `CANCEL '<id>';` and `ENFORCE '<id>';`,
+described in [Ending A Waiting Operation By
+Hand](./domains-and-time.md#ending-a-waiting-operation-by-hand). A `STOP` waits on when the console
+that sent it is closed or loses its connection. A `SYNC` ends with the connection it was sent over. A
+console that only lost its connection sends the statement again once it is connected, as it does any
+pending command, and the `SYNC` starts anew.
 
 The header carries the domain's lifecycle state — `RUNNING`, `PAUSED`, `STOPPING`, or `STOPPED` — and the state
 of the feed: `LIVE` while snapshots arrive, `STALE` when they stop, and `OFFLINE` when the session

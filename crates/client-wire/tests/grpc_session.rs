@@ -214,6 +214,7 @@ fn answer(frame: &VerifiedFrame<ClientFrame>) -> Option<Reply> {
             stop_report: None,
             state_change: None,
             cluster_status: None,
+            sync_report: None,
         })),
         ClientRequest::InspectTransaction(_) => ReplyBody::Inspection(inspection()),
         _ => ReplyBody::Rejected(RequestRejected {

@@ -71,7 +71,6 @@ impl SessionServiceImpl {
                 unit: placement.unit,
                 schema: node.node.schema_fingerprint,
                 revision: generation.revision(),
-                fence: generation.fence(),
                 branch_generation: generation.branch_generation(),
                 record_count: u64::try_from(generation.records().len())
                     .verified("record count fits"),

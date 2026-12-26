@@ -401,7 +401,7 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_58d64ca133d2950a_` keyspaces and `ClusterState`
+Consensus's `raft_c98439d0ecb375ba_` keyspaces and `ClusterState`
 metadata encoding 114 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units and the Raft revision that established each unit's current owner, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,
@@ -419,11 +419,11 @@ parametrizer whose count changed, and the statements a transaction keeps, includ
 `ALTER INGESTOR` and `ALTER EMITTER` operations, `SHOW INFERENCER ... STATE` and a `RESET WASM PROCESSOR ... STATE` that takes
 its domain from the transaction, a `START` command's execution with the revision of the start it committed and a durable
 transaction request's refusal of a queued `START` or `STOP`. The runtime state store's
-`lineaged-checkpoint-pieces` format identifies the checkpoints it keeps, including the
+`node-neutral-checkpoint-pieces` format identifies the checkpoints it keeps, including the
 unsigned 64-bit instance identity, the unit every branch-aggregated metric series carries, chunk
 sets named by their local revision and digest, the committed owner history that orders checkpoint
-revisions, and handoff and forced-recovery preparations that
-reference stored copies instead of embedding payloads.
+revisions, sealed rows that state nothing about the node that saved them, and handoff and
+forced-recovery preparations that reference stored copies instead of embedding payloads.
 Inherited schedules also retain configuration-fenced source sets, common grouping and suspended
 producers. Inherited keys carry the external coordinate, admitting epoch and actual unit through
 native checkpoints and archive records.
@@ -1240,16 +1240,21 @@ selections, while reads and snapshot installation remain independently retainabl
 carry an immutable row with its Arrow schema and watermarks. Branch membership and an ended row
 publication are distinct states; absence in live state owns the answer even when storage retains an
 earlier checkpoint. Recreating a branch allocates a fresh publication. Installation validates
-assignment capability, branch generation, captured fence and revision before replacing any row;
-the current branch lifecycle and revision cannot move backwards.
+assignment capability, owner history, revision and branch generation before replacing any row;
+within one owner history neither the revision nor the branch lifecycle can move backwards.
+
+A sealed generation names the revision, the branch generation and the rows of the state, and nothing
+about the node that sealed it. How often a node was assigned the state is a count of that process
+alone. It tells the process's own captures apart and never enters a copy that another node keeps or
+compares.
 
 A generator's optional retained remote generation keeps its selected owner, placement, complete
 sealed envelope and admitted snapshot together. Reuse follows a fresh description and equality of
 all those identity fields. Equal revision counters do not establish equal contents across owner
-restart or restore; changed digests, fences or branch generations require replacement. A failed
-read or transition to local routing cannot obtain a cached remote success. An admitted read retains
-its immutable view and admission until it ends, independently of cache release. This read cache cannot
-install state or weaken the installation boundary's monotonic checks.
+restart or restore; changed digests, owner histories or branch generations require replacement. A
+failed read or transition to local routing cannot obtain a cached remote success. An admitted read
+retains its immutable view and admission until it ends, independently of cache release. This read
+cache cannot install state or weaken the installation boundary's monotonic checks.
 
 Server endpoint configuration and ingestor availability are distinct states. The immutable route
 table contains configured definitions and, for each, the seats of its ingestors. A seat is in one of
@@ -1349,7 +1354,7 @@ whose complete header is required; there is no optional or defaulted generation 
 bounded group retains its scalar identities and original Arrow bytes, and completion checks the
 whole declared group and row count. Running and paused domains capture current rows; stopped
 domains capture stored checkpoints. An empty generation still has its descriptor and
-zero group/row counts. RESTORE resets the stored ownership fence to zero explicitly.
+zero group/row counts.
 
 A restored domain has a replicated `Pending` installation from creation and an `Installing`
 authority once its state generation is admitted. Neither state permits `START`. Completion of the

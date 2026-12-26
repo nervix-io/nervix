@@ -2,10 +2,10 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** The pacing of the registry offers a partition owner makes as its table creates
-//!   branches, the store that comes before each, the wait for its first replica, and the end of
-//!   the offers once an offer finds no owner.
-//! - **Depends on.** The production offer task, a partition owner service, a state store and a
-//!   loopback cluster of one node.
+//!   branches, the store that comes before each, the wait for its first replica, the end of the
+//!   offers once an offer finds no owner, and what a sync that asks for the registry gets.
+//! - **Depends on.** The production offer task, a partition owner service, a state store, the save
+//!   requests of a unit's writers and a loopback cluster of one node.
 //! - **Must not know.** How a replica fetches or installs the registry.
 
 #![cfg_attr(
@@ -15,6 +15,7 @@
 
 use std::{collections::BTreeSet, time::Duration};
 
+use nervix_checkpoint_replication::SaveAnswer;
 use nervix_execution::Executor;
 use nervix_primitives::time::{Instant, sleep, timeout};
 
@@ -213,8 +214,82 @@ async fn a_partition_offers_its_branches_once_an_assignment_gives_it_a_replica()
     until_offered(&runtime, &partition, &["acme"]).await;
 }
 
-/// The registry of a partition this node does not own: it has a replica, but an offer finds no
-/// owner whose registry it could store.
+/// What the partition's writer answers a sync that asks for the registry.
+async fn answer_to_a_sync(saves: &UnitSaves) -> SaveAnswer {
+    timeout(WAIT, saves.ask().answer())
+        .await
+        .expect("the partition answers a sync that asks for its registry")
+}
+
+/// A sync does not wait for the partition's next offer. Nor does it need a replica: without one the
+/// partition offers its registry to nobody, and stores it only every snapshot interval, a minute
+/// here.
+#[nervix_primitives::test]
+async fn a_partition_stores_and_offers_its_registry_at_once_when_a_sync_asks() {
+    let directory = tempfile::tempdir().expect("the state directory opens");
+    let (runtime, partition) = owner_with_replicas(&directory, BTreeSet::new()).await;
+    let _offers = runtime
+        .start_partition_lifecycle_offers(&partition.service)
+        .expect("the partition's registry has a placement");
+    partition.place(&tenant("acme"), at(1)).await;
+
+    assert_eq!(
+        answer_to_a_sync(&partition.service.saves).await,
+        SaveAnswer::Saved
+    );
+    let expected = Some(BTreeSet::from([tenant("acme").as_str().to_string()]));
+    assert_eq!(stored(&runtime, &partition), expected);
+    assert_eq!(offered(&runtime, &partition), expected);
+}
+
+/// A restarted owner restores its registry from its storage and offers it only once it changes, so
+/// a replica that lacks it would never be sent it. A sync has the owner offer it as it stands, under
+/// the owner run it belongs to now.
+#[nervix_primitives::test]
+async fn a_partition_offers_a_registry_it_restored_once_a_sync_asks() {
+    let directory = tempfile::tempdir().expect("the state directory opens");
+    let (runtime, partition) = owner_with_replicas(&directory, BTreeSet::new()).await;
+    partition.place(&tenant("acme"), at(1)).await;
+    {
+        let mut guard = partition.service.owner.lock().await;
+        let owner = guard.as_mut().expect("this node owns the partition");
+        // What a restart leaves: the registry is stored and nothing of it was offered since.
+        owner.last_persisted_lsm = owner.registry.version();
+    }
+    let _offers = runtime
+        .start_partition_lifecycle_offers(&partition.service)
+        .expect("the partition's registry has a placement");
+    assert_eq!(offered(&runtime, &partition), None);
+
+    assert_eq!(
+        answer_to_a_sync(&partition.service.saves).await,
+        SaveAnswer::Saved
+    );
+    let expected = Some(BTreeSet::from([tenant("acme").as_str().to_string()]));
+    assert_eq!(offered(&runtime, &partition), expected);
+    assert_eq!(stored(&runtime, &partition), expected);
+}
+
+/// A partition that never held a branch has no registry to store, and a sync of it is answered all
+/// the same.
+#[nervix_primitives::test]
+async fn a_partition_without_a_branch_answers_a_sync_with_nothing_to_store() {
+    let directory = tempfile::tempdir().expect("the state directory opens");
+    let (runtime, partition) = owner_with_replicas(&directory, BTreeSet::new()).await;
+    let _offers = runtime
+        .start_partition_lifecycle_offers(&partition.service)
+        .expect("the partition's registry has a placement");
+
+    assert_eq!(
+        answer_to_a_sync(&partition.service.saves).await,
+        SaveAnswer::Saved
+    );
+    assert_eq!(stored(&runtime, &partition), None);
+    assert_eq!(offered(&runtime, &partition), None);
+}
+
+/// The registry of a partition this node does not own: it has a replica, but neither an offer nor a
+/// sync finds an owner whose registry it could store.
 struct UnownedRegistry;
 
 impl RegistryOffers for UnownedRegistry {
@@ -224,6 +299,10 @@ impl RegistryOffers for UnownedRegistry {
 
     async fn offer(&self) -> Option<u64> {
         None
+    }
+
+    async fn save(&self) -> AskedRegistrySave {
+        AskedRegistrySave::Unowned
     }
 
     fn interval(&self) -> Duration {
@@ -236,9 +315,68 @@ impl RegistryOffers for UnownedRegistry {
 #[nervix_primitives::test]
 async fn the_follow_of_a_partition_ends_once_an_offer_finds_no_owner() {
     let (creations, created) = watch::channel(1_u64);
-    timeout(WAIT, follow_partition_creations(created, UnownedRegistry))
+    let follow = follow_partition_creations(created, UnownedRegistry, UnitSaves::default().join());
+    timeout(WAIT, follow)
         .await
         .expect("the follow ends once an offer finds no owner of the partition");
     // The count stays open until the follow ended, so the missing owner alone ended it.
     drop(creations);
+}
+
+/// A sync that asks a partition whose owner left this node is told that nobody saved the registry,
+/// so it looks the partition up again rather than waiting for a save that never comes.
+#[nervix_primitives::test]
+async fn a_sync_learns_that_the_partition_has_no_owner_here() {
+    let (_creations, created) = watch::channel(0_u64);
+    let saves = UnitSaves::default();
+    let follow = nervix_primitives::task::spawn(follow_partition_creations(
+        created,
+        UnownedRegistry,
+        saves.join(),
+    ));
+
+    assert_eq!(answer_to_a_sync(&saves).await, SaveAnswer::Interrupted);
+    timeout(WAIT, follow)
+        .await
+        .expect("the follow of a partition without an owner ends")
+        .expect("the follow does not panic");
+}
+
+/// The registry of a partition whose node cannot store it.
+struct UnstorableRegistry;
+
+impl RegistryOffers for UnstorableRegistry {
+    fn audience(&self) -> LifecycleAudience {
+        LifecycleAudience::NoPublishedState
+    }
+
+    async fn offer(&self) -> Option<u64> {
+        None
+    }
+
+    async fn save(&self) -> AskedRegistrySave {
+        AskedRegistrySave::Failed
+    }
+
+    fn interval(&self) -> Duration {
+        Duration::ZERO
+    }
+}
+
+/// A sync is told when the registry could not be stored, and the partition goes on: it answers the
+/// next sync too.
+#[nervix_primitives::test]
+async fn a_sync_learns_that_the_registry_could_not_be_stored() {
+    let (_creations, created) = watch::channel(0_u64);
+    let saves = UnitSaves::default();
+    let follow = nervix_primitives::task::spawn(follow_partition_creations(
+        created,
+        UnstorableRegistry,
+        saves.join(),
+    ));
+
+    for _ in 0..2 {
+        assert_eq!(answer_to_a_sync(&saves).await, SaveAnswer::Failed);
+    }
+    follow.abort();
 }

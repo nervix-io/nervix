@@ -1273,12 +1273,14 @@ impl RelayProcessorNode {
                         let last_timestamp = run
                             .last()
                             .map(|admission| message_timestamp(&admission.message));
-                        state.admit(&evaluated.columns, run);
+                        // Admitting a row acknowledges it, so the state says first that it holds
+                        // more than it published.
                         replicated_state.generations.mark_live_dirty();
+                        state.admit(&evaluated.columns, run);
                         let Some(now) = last_timestamp else {
                             continue;
                         };
-                        let changed = flush_ready_window_processor(
+                        flush_ready_window_processor(
                             WindowFlushContext {
                                 node_kind: self.kind,
                                 processor: &self.processor,
@@ -1286,6 +1288,7 @@ impl RelayProcessorNode {
                                 output_routes,
                                 materialized_state: &self.materialized_state,
                                 result_roots,
+                                replicated_state,
                                 execution_now,
                             },
                             state,
@@ -1300,9 +1303,6 @@ impl RelayProcessorNode {
                             now,
                         )
                         .await;
-                        if changed {
-                            replicated_state.generations.mark_live_dirty();
-                        }
                     }
                 }
                 RelayProcessorOperationNode::Reorderer {
@@ -1970,7 +1970,7 @@ impl RelayProcessorNode {
                     result_roots,
                     ..
                 } => {
-                    let changed = flush_ready_window_processor(
+                    flush_ready_window_processor(
                         WindowFlushContext {
                             node_kind: self.kind,
                             processor: &self.processor,
@@ -1978,6 +1978,7 @@ impl RelayProcessorNode {
                             output_routes,
                             materialized_state: &self.materialized_state,
                             result_roots,
+                            replicated_state,
                             execution_now: now,
                         },
                         state,
@@ -1992,9 +1993,6 @@ impl RelayProcessorNode {
                         now,
                     )
                     .await;
-                    if changed {
-                        replicated_state.generations.mark_live_dirty();
-                    }
                 }
                 // A route of these processors holds already-computed output, which the routes'
                 // own due flush above releases.
@@ -2491,7 +2489,7 @@ impl RelayProcessorNode {
                 // A handoff moves the branch next, so its copy is final. A backup cut's branch
                 // keeps running after it; the quiesced cut itself marks the copy it archives.
                 let publication = match purpose {
-                    ProcessorCheckpointPurpose::OwnershipHandoff => WindowPublication::Final,
+                    ProcessorCheckpointPurpose::OwnershipHandoff(_) => WindowPublication::Final,
                     ProcessorCheckpointPurpose::BackupCut => {
                         WindowPublication::Running { now: execution_now }
                     }
@@ -2519,7 +2517,7 @@ impl RelayProcessorNode {
                 match purpose {
                     // The guest saved its state after its last callback that decided an input.
                     ProcessorCheckpointPurpose::BackupCut => Ok(()),
-                    ProcessorCheckpointPurpose::OwnershipHandoff => {
+                    ProcessorCheckpointPurpose::OwnershipHandoff(_) => {
                         save_wasm_guest_for_handoff(
                             &branch.runtime,
                             &self.processor,
@@ -2539,7 +2537,7 @@ impl RelayProcessorNode {
                 match purpose {
                     // An archive leaves out the rows a reorderer holds.
                     ProcessorCheckpointPurpose::BackupCut => {}
-                    ProcessorCheckpointPurpose::OwnershipHandoff => {
+                    ProcessorCheckpointPurpose::OwnershipHandoff(_) => {
                         held_copy.hand_over(output_buffers);
                     }
                 }
@@ -2580,6 +2578,7 @@ impl RelayProcessorNode {
         &self,
         runtime: &Runtime,
         shutdown_tx: &watch::Sender<bool>,
+        saves: &UnitSaves,
     ) -> SpawnedSnapshotTask {
         let published = match &self.operation {
             RelayProcessorOperationNode::Deduplicator { keyspace, .. } => {
@@ -2599,20 +2598,7 @@ impl RelayProcessorNode {
             }
             RelayProcessorOperationNode::WasmProcessor {
                 replicated_state, ..
-            } => {
-                // The branch publishes its guest's state after every callback by itself, so the
-                // task has nothing to ask it for.
-                let task = runtime.spawn_published_branch_state_snapshot_task(
-                    shutdown_tx,
-                    PublishedBranchState::WasmProcessor(replicated_state.clone()),
-                    None,
-                    (),
-                );
-                return SpawnedSnapshotTask {
-                    task,
-                    requests: None,
-                };
-            }
+            } => PublishedBranchState::WasmProcessor(replicated_state.clone()),
             RelayProcessorOperationNode::Reorderer { held_copy, .. } => {
                 PublishedBranchState::Reorderer(held_copy.publication().clone())
             }
@@ -2631,15 +2617,17 @@ impl RelayProcessorNode {
             runtime.spawn_published_branch_state_snapshot_task(
                 shutdown_tx,
                 published,
-                Some(request_tx),
+                request_tx,
                 carried.metrics(),
+                saves,
             )
         } else {
             runtime.spawn_published_branch_state_snapshot_task(
                 shutdown_tx,
                 published,
-                Some(request_tx),
+                request_tx,
                 (),
+                saves,
             )
         };
         let requests = task.is_some().then_some(request_rx);

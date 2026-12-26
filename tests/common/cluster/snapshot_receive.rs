@@ -24,6 +24,8 @@ use crate::common::{
     snapshot_receive_memory::try_hold_snapshot_receive_memory,
 };
 
+mod new_replica;
+
 /// The list of branches a parametrizer partition kept at a backup's cut, as the archive names it.
 pub(crate) struct ArchivedBranchList {
     /// Where the partition's units keep the list.

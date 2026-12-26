@@ -74,12 +74,15 @@ enum OutcomeRecord {
     /// The server keeps nothing of a statement that did this to state rows, so running it again is
     /// another change.
     NotKept(StateChangeOperation),
+    /// The server keeps nothing of a `SYNC`. What it saved stays saved, and running it again is
+    /// always safe.
+    SyncNotKept,
 }
 
 impl OutcomeRecord {
     /// The record of `query` as sent while the session is bound to `transaction`, if to any. An
-    /// active transaction refuses a statement that changes state rows, and the server records that
-    /// refusal like the outcome of every other statement of the transaction.
+    /// active transaction refuses a `SYNC` and a statement that changes state rows, and the server
+    /// records that refusal like the outcome of every other statement of the transaction.
     fn of(query: &str, transaction: Option<&TransactionStatus>) -> Self {
         if transaction.is_some_and(|transaction| transaction.lifecycle().is_active()) {
             return Self::Kept;
@@ -91,6 +94,7 @@ impl OutcomeRecord {
             [ClientStatement::Server(Statement::ChangeState(statement))] => {
                 Self::NotKept(statement.change.operation())
             }
+            [ClientStatement::Server(Statement::SyncDomain(_))] => Self::SyncNotKept,
             _ => Self::Kept,
         }
     }
@@ -466,6 +470,11 @@ impl StatementRunner {
                  STATE, so execution reference {reference} recovers none. A SHOW of the same \
                  table lists the values its rows have now. Running the statement again updates \
                  every row that matches then, also one it has updated already."
+            ),
+            (OutcomeRecord::SyncNotKept, _) => format!(
+                "outcome: not known; {admission}. The server keeps no outcome of a SYNC, so \
+                 execution reference {reference} recovers none. What it saved stays saved, and \
+                 running the statement again is always safe."
             ),
             (OutcomeRecord::Kept, StatementSource::Prompt) => format!(
                 "outcome: not known yet; {admission}. Run the same statement again to recover its \
@@ -1065,22 +1074,24 @@ mod tests {
         )));
     }
 
+    /// The status of a session bound to a transaction in `lifecycle` that holds no statement.
+    fn bound_to(lifecycle: TransactionLifecycle) -> TransactionStatus {
+        TransactionStatus::new(
+            "tx-1".to_string(),
+            DomainName::parse("default").assured("the test domain name is valid"),
+            lifecycle,
+            TransactionPosition::new(0),
+            0,
+        )
+        .assured("a transaction without statements is consistent")
+    }
+
     #[test]
     fn a_state_change_whose_answer_was_lost_is_told_to_look_and_not_to_recover() {
         let deletion =
             "DELETE RELAY profiles MATERIALIZED STATE record WHERE branch.tenant = 'acme';";
         let update =
             "UPDATE RELAY profiles MATERIALIZED STATE record SET logins = state.logins + 1;";
-        let bound_to = |lifecycle| {
-            TransactionStatus::new(
-                "tx-1".to_string(),
-                DomainName::parse("default").assured("the test domain name is valid"),
-                lifecycle,
-                TransactionPosition::new(0),
-                0,
-            )
-            .assured("a transaction without statements is consistent")
-        };
         let ended = bound_to(TransactionLifecycle::Committed);
         for (unrecorded, operation) in [
             (deletion, StateChangeOperation::Delete),
@@ -1162,6 +1173,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_sync_whose_answer_was_lost_is_told_to_run_again_and_not_to_recover() {
+        let sync = "SYNC DURABLE TO ALL REPLICAS CANCEL AFTER 5m;";
+        for transaction in [None, Some(bound_to(TransactionLifecycle::Committed))] {
+            assert_eq!(
+                OutcomeRecord::of(sync, transaction.as_ref()),
+                OutcomeRecord::SyncNotKept,
+                "{transaction:?}"
+            );
+        }
+        // An open transaction refuses the statement, and the refusal can be recovered.
+        let open = bound_to(TransactionLifecycle::Open);
+        assert_eq!(OutcomeRecord::of(sync, Some(&open)), OutcomeRecord::Kept);
+        assert_eq!(
+            OutcomeRecord::of("BEGIN; SYNC DURABLE TO OWNER; COMMIT;", None),
+            OutcomeRecord::Kept
+        );
+        for runner in [
+            StatementRunner::at_prompt(),
+            StatementRunner::for_arguments(Repetition::default()),
+        ] {
+            assert_eq!(
+                runner.command_recovery(
+                    OutcomeRecord::of(sync, None),
+                    "the command may have been admitted",
+                    &reference(),
+                ),
+                format!(
+                    "outcome: not known; the command may have been admitted. The server keeps no \
+                     outcome of a SYNC, so execution reference {REFERENCE} recovers none. What it \
+                     saved stays saved, and running the statement again is always safe."
+                )
+            );
+        }
+    }
+
     /// A deletion that `CANCEL AFTER` ended once partition 0 was done and before partition 1 began.
     fn half_done_deletion() -> StateChangeReport {
         let name = ModelName::parse("seen_txns").assured("the test entity name is valid");
@@ -1216,6 +1263,7 @@ mod tests {
             stop_report: None,
             state_change: None,
             cluster_status: None,
+            sync_report: None,
         }
     }
 

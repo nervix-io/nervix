@@ -118,11 +118,11 @@ impl PublishedBranchState {
     /// Get the branch's newest state offered to its replicas and the disk.
     ///
     /// A branch task that publishes its live state when it is asked to is asked through
-    /// `snapshot_requests`. A guest's branch has none: its task publishes every save by itself, so
-    /// the newest one is offered here without it.
+    /// `snapshot_requests`. A guest's branch publishes every save by itself, so the newest one is
+    /// offered here without asking it.
     pub(super) async fn request_publication(
         &self,
-        snapshot_requests: Option<&mpsc::Sender<ProcessorSnapshotRequest>>,
+        snapshot_requests: &mpsc::Sender<ProcessorSnapshotRequest>,
     ) -> RuntimeStateResult<()> {
         match self {
             Self::Deduplicator(state) => state.request_publication(snapshot_requests).await,
@@ -130,6 +130,45 @@ impl PublishedBranchState {
             Self::Reorderer(state) => state.request_publication(snapshot_requests).await,
             Self::WindowProcessor(state) => state.request_publication(snapshot_requests).await,
             Self::WasmProcessor(state) => {
+                state.offer_newest();
+                Ok(())
+            }
+        }
+    }
+
+    /// Offer the newest save of a branch that publishes every save by itself, and say whether this
+    /// is one.
+    pub(super) fn offer_own_save(&self) -> bool {
+        match self {
+            Self::Deduplicator(_)
+            | Self::Inferencer(_)
+            | Self::Reorderer(_)
+            | Self::WindowProcessor(_) => false,
+            Self::WasmProcessor(state) => {
+                state.offer_newest();
+                true
+            }
+        }
+    }
+
+    /// Get the state offered to the replicas and the disk that holds every change whose rows have
+    /// left the branch or were acknowledged by now.
+    ///
+    /// Every other branch says that its state changed before that happens, so one that says nothing
+    /// has published it all. The rows of a guest's callback leave before the guest saves what the
+    /// callback changed, and nothing outside the branch task shows that this save is still to come.
+    /// The task is therefore asked in any case, and answers between two callbacks.
+    pub(super) async fn request_complete_publication(
+        &self,
+        snapshot_requests: &mpsc::Sender<ProcessorSnapshotRequest>,
+    ) -> RuntimeStateResult<()> {
+        match self {
+            Self::Deduplicator(_)
+            | Self::Inferencer(_)
+            | Self::Reorderer(_)
+            | Self::WindowProcessor(_) => self.request_publication(snapshot_requests).await,
+            Self::WasmProcessor(state) => {
+                state.saves.ask_branch(snapshot_requests).await?;
                 state.offer_newest();
                 Ok(())
             }

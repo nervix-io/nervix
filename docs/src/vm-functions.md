@@ -1648,6 +1648,7 @@ publishes an immutable generation through an `ArcSwap` on these occasions:
 
 - when it first changes after a publication, no sooner than one `--runtime-state-publication-interval`
   after the previous publication request
+- when a [`SYNC`](./domains-and-time.md#saving-a-domain-on-request) asks for a save
 - before an ownership-handoff checkpoint
 - when the branch stops
 

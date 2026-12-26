@@ -178,6 +178,7 @@ fn wire_outcome(
         stop_report: None,
         state_change: None,
         cluster_status: None,
+        sync_report: None,
     }
 }
 

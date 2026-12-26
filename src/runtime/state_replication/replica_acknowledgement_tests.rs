@@ -222,7 +222,7 @@ async fn a_commit_goes_on_once_the_owner_that_missed_its_acknowledgement_is_back
     nodes.hold_acknowledgements();
     let replicating = nodes
         .runtime
-        .spawn_kafka_offset_replica_poll_task(&shutdown, position.replica)
+        .spawn_kafka_offset_replica_poll_task(&shutdown, position.replica, UnitCopies::default())
         .assured("the replica's assignment names an owner");
     nodes.until_an_acknowledgement_sets_out().await;
     nodes.drop_the_owner();
@@ -273,7 +273,7 @@ async fn a_replica_that_waits_for_an_owner_that_never_returns_ends_when_told_to_
     nodes.hold_acknowledgements();
     let mut replicating = nodes
         .runtime
-        .spawn_kafka_offset_replica_poll_task(&shutdown, position.replica)
+        .spawn_kafka_offset_replica_poll_task(&shutdown, position.replica, UnitCopies::default())
         .assured("the replica's assignment names an owner");
     nodes.until_an_acknowledgement_sets_out().await;
     nodes.drop_the_owner();
@@ -352,6 +352,7 @@ async fn an_owner_that_is_back_learns_of_the_newest_copy_its_replica_holds() {
     let owner = RemoteStateOwner::new(
         nodes.runtime.clone(),
         nodes.owner.clone(),
+        nodes.replica.clone(),
         lifecycle.clone(),
         stopping,
     );
@@ -973,6 +974,7 @@ async fn an_acknowledgement_waiting_for_its_owner_ends_with_the_replica_task() {
     let owner = RemoteStateOwner::new(
         nodes.runtime.clone(),
         nodes.owner.clone(),
+        nodes.replica.clone(),
         lifecycle.clone(),
         stopping,
     );

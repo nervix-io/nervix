@@ -324,7 +324,7 @@ engagement and release times and quiesce counters, and each resource version wit
 `root_checksum` and `manifest_checksum` that `DESCRIBE RESOURCE` prints for the same version.
 It inventories WASM guest saves by processor and branch fingerprint, Kafka offsets by ingestor with
 their partition count, branch lifecycle records by processor and branch count, and materialized
-relays by schema fingerprint, revision, fence, branch generation, row count and bounded Arrow
+relays by schema fingerprint, revision, branch generation, row count and bounded Arrow
 groups. `FORMAT JSON` also lists every Kafka position by topic and partition. Deduplicator keyspaces
 are listed by branch fingerprint with their key count, groups, branch incarnation, revision and
 schema fingerprint.
@@ -455,24 +455,23 @@ cluster.
   `SHOW CREATE` prints each restored model as it printed it in the source. `WITHOUT STATE` retains
   these labels; the target cluster's committed acceptance limits still apply to restore.
 
-A restore stages the archive's compatible branch lifecycle, WASM guest saves, Kafka
-positions, materialized relay checkpoints, deduplicator keyspaces, windows and inferencer tensors on
-every newly assigned owner and replica after its models are scheduled. Each node validates the complete staged
-set and durably selects it at once, so its readers see either the complete previous set or the
-complete restored one; nodes without assigned checkpoints publish an empty set. A replicated
-installation gate refuses `START` until every target node has published its complete
-set; it survives failure, lease release and node restart. [State
+A restore stages the archive's compatible branch lifecycle, WASM guest saves, Kafka positions,
+materialized relay checkpoints, deduplicator keyspaces, windows and inferencer tensors on every
+newly assigned owner and replica after its models are scheduled. Each node validates the complete
+staged set and durably selects it at once, so its readers see either the complete previous set or
+the complete restored one; nodes without assigned checkpoints publish an empty set. A replicated
+installation gate refuses `START` until every target node has published its complete set; it
+survives failure, lease release and node restart. [State
 Installation](./backup-and-restore-architecture.md#state-installation) describes the staging,
 publication and gate. An ingestor uses its restored next offset when it starts, clamped to the
 partitions its current ingestor assignment contains and clamped to their live low and high
 watermarks. Materialized state binds to the exact restored schema fingerprint and archived start
 generation before a branch or generator starts. Its rows, typed keys, watermarks, revision and
-branch generation are preserved. A new assignment establishes its own ownership fence.
-Materialized row watermarks are preserved event times, including explicit `TIMESTAMP AT` values.
-They do not decide how long a row lives: a row lives exactly as long as the parametrizer partition
-holds its branch, and the partition restores each branch's incarnation and last activity from its
-own archived registry. A preserved past or future event timestamp therefore cannot expire a
-restored branch early or extend its idle lifetime.
+branch generation are preserved. Materialized row watermarks are preserved event times, including
+explicit `TIMESTAMP AT` values. They do not decide how long a row lives: a row lives exactly as long
+as the parametrizer partition holds its branch, and the partition restores each branch's incarnation
+and last activity from its own archived registry. A preserved past or future event timestamp
+therefore cannot expire a restored branch early or extend its idle lifetime.
 
 A deduplicator branch restores every archived key under the restored schema fingerprint, with the
 time the key was first seen in the source cluster. Each key is normalized as the restored
@@ -906,7 +905,7 @@ arrives.
 | `domains/<domain>/state/inferencer/<processor>/<unit>/<branch>/state.bin` | Ordered little-endian F32 tensor bit patterns | With each inferencer descriptor |
 | `domains/<domain>/state/kafka_offset/<ingestor>/<unit>/offsets.rkyv` | Ingestor schema fingerprint and next offsets by topic and partition | Published Kafka domain offsets unless `WITHOUT STATE` |
 | `domains/<domain>/state/branch_lifecycle/<kind>/<processor>/<unit>/branches.rkyv` | Typed branch keys, incarnations and LRU order | Published branch lifecycle unless `WITHOUT STATE` |
-| `domains/<domain>/state/materialized_relay/<relay>/<unit>/descriptor.rkyv` | Domain/relay identity, raw schema fingerprint, revision, fence, branch generation, row and group counts | Every captured materialized relay unless `WITHOUT STATE` |
+| `domains/<domain>/state/materialized_relay/<relay>/<unit>/descriptor.rkyv` | Domain/relay identity, raw schema fingerprint, revision, branch generation, row and group counts | Every captured materialized relay unless `WITHOUT STATE` |
 | `domains/<domain>/state/materialized_relay/<relay>/<unit>/groups/<group>/identities.rkyv` | Typed branch keys and low/high watermarks for the group's rows | Every nonempty materialized group |
 | `domains/<domain>/state/materialized_relay/<relay>/<unit>/groups/<group>/columns.arrow` | Exact-schema Arrow IPC columns in identity order | With each identity group |
 | `domains/<domain>/state/deduplicator/<deduplicator>/<unit>/<branch>/descriptor.rkyv` | Deduplicator identity, schema fingerprint, typed branch key, revision, branch incarnation, key count and group count | Every captured deduplicator branch that published a key unless `WITHOUT STATE` |
@@ -982,8 +981,8 @@ its format version, each a little-endian 16-bit integer. The rest is an
 | WASM guest state descriptor | 5 | 5 | The scheduled unit, saved branch key, schema fingerprint, guest state generation and the save's revision |
 | Kafka domain offsets | 6 | 5 | The scheduled unit, ingestor schema fingerprint, optional applied explicit-start generation, and ordered topic and partition positions, expressed as the next offset to consume |
 | Branch lifecycle | 7 | 5 | The scheduled unit, owner kind, schema fingerprint, branch keys, last ingestion times and incarnations in LRU order |
-| Materialized relay descriptor | 8 | 4 | Domain and relay names, scheduled unit, schema fingerprint, revision, ownership fence, branch generation, row count and group count |
-| Materialized record identities | 9 | 5 | The scheduled unit and ordered row identities: an unparametrized identity or typed branch fields, and low/high ingestion watermarks |
+| Materialized relay descriptor | 8 | 5 | Domain and relay names, scheduled unit, schema fingerprint, revision, branch generation, row count and group count |
+| Materialized record identities | 9 | 6 | The scheduled unit and ordered row identities: an unparametrized identity or typed branch fields, and low/high ingestion watermarks |
 | Deduplicator keyspace descriptor | 10 | 6 | Domain and deduplicator names, scheduled unit, schema fingerprint, branch fingerprint and typed branch fields, revision, branch incarnation, absent for unparametrized work, key count and group count |
 | Window state descriptor | 11 | 6 | Domain and window processor names, scheduled unit, schema fingerprint, window model digest, branch fingerprint and typed branch fields, revision, branch incarnation, first and next admission sequence, each retained row's low/high ingestion watermarks, group count, each aggregate's structure: rebuilt from the retained rows, or a linear histogram with its delayed removals as expiry time and bucket, and the copy kind: final, holding every row the window confirmed, or running, with the domain time it was published at |
 | Inferencer state descriptor | 12 | 2 | Domain and inferencer names, scheduled unit, schema and pinned model fingerprints, typed branch key and fingerprint, nonzero branch incarnation, revision, ordered shapes and the exact raw section byte length and BLAKE3 digest |

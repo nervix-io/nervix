@@ -13,8 +13,9 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 /**
- * The typed reports of a DROP, a STOP and a change of state rows: what a dropped entity discarded, how
- * a stop ended and what it cut, and what each partition changed. Each test creates its own graph.
+ * The typed reports of a DROP, a STOP, a change of state rows and a SYNC: what a dropped entity
+ * discarded, how a stop ended and what it cut, what each partition changed, and how far each
+ * partition of a domain came. Each test creates its own graph.
  */
 @Tag("cluster")
 public final class CommandReportTests {
@@ -44,6 +45,7 @@ public final class CommandReportTests {
             try (var outcome = session.command("SHOW NODES;", cancel)) {
                 assertNull(outcome.dropReport());
                 assertNull(outcome.stopReport());
+                assertNull(outcome.syncReport());
             }
         }
     }
@@ -326,6 +328,105 @@ public final class CommandReportTests {
                 }
             }
         }
+    }
+
+    @Test
+    void aSyncReportSaysHowFarEachPartitionCame() throws Exception {
+        var cluster = new Cluster();
+        String reorderer = cluster.unique("held");
+        String emitter = cluster.unique("receipts");
+        String domain = cluster.domain + "_" + cluster.unique("sync");
+        try (var session = cluster.connect()) {
+            completed(session, "CREATE UNPACED DOMAIN " + domain + ";");
+        }
+        try (var owner = cluster.connect(cluster.server, domain); var cancel = deadline()) {
+            completed(owner, "START;");
+            for (String statement : List.of(
+                    "CREATE SCHEMA row_" + emitter + " ( id U32 );",
+                    "CREATE RELAY rows_" + emitter + " SCHEMA row_" + emitter + " UNPARAMETRIZED;",
+                    "CREATE CLIENT CONSUMER EMITTER " + emitter + " FROM rows_" + emitter + " TO SCHEMA row_" + emitter
+                        + " MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s "
+                        + "INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;")) {
+                completed(owner, statement);
+            }
+            try (var writing = rowsHeldByAReorderer(owner, domain, reorderer)) {
+                assertNotNull(writing);
+                // ANCHOR: sync_report
+                Nervix.SyncReport report;
+                try (var outcome = owner.command("SYNC DURABLE TO OWNER;", cancel)) {
+                    assertEquals(Nervix.Disposition.COMPLETED, outcome.disposition(), outcome.message());
+                    report = outcome.syncReport();
+                }
+                assertNotNull(report);
+                assertEquals(domain, report.domain());
+                assertEquals(Nervix.SyncLevel.DURABLE_TO_OWNER, report.level());
+                assertEquals(Nervix.SyncEnding.REACHED, report.ending());
+                for (Nervix.PartitionSync partition : report.partitions()) {
+                    assertEquals(Nervix.PartitionSyncOutcome.REACHED, partition.outcome());
+                    assertNotNull(partition.owner());
+                }
+                // What an emitter has not sent yet has no saved form, so no SYNC covers it.
+                assertEquals(1, report.unsaved().size());
+                Nervix.UnsavedStates kept = report.unsaved().getFirst();
+                assertEquals("EMITTER", kept.entityKind());
+                assertEquals(emitter, kept.entity());
+                assertEquals(List.of(Nervix.OwnershipStateComponent.EMITTER_UNCOMMITTED_RECORDS), kept.states());
+                // ANCHOR_END: sync_report
+                assertNull(report.levelReplicas());
+                assertNull(report.cancelAfterNanos());
+                List<String> entities = new ArrayList<>();
+                for (Nervix.PartitionSync partition : report.partitions()) {
+                    entities.add(partition.entityKind() + " " + partition.entity());
+                    assertEquals(Nervix.InspectionUnitKind.SINGLE, partition.unitKind());
+                    assertNull(partition.unitIndex());
+                    assertEquals(0, partition.asked());
+                    assertNull(partition.waitingFor());
+                    assertNull(partition.failure());
+                }
+                assertEquals(List.of("EMITTER " + emitter, "INGESTOR readings_in_" + reorderer, "REORDERER " + reorderer), entities);
+                waitUntil(() -> everyPartitionWaitsForMoreServers(owner), "no partition waited for more servers");
+                try (var outcome = owner.command("STOP;", cancel)) {
+                    assertEquals(Nervix.Disposition.COMPLETED, outcome.disposition(), outcome.message());
+                    assertNull(outcome.syncReport());
+                }
+            }
+        }
+    }
+
+    /**
+     * Asks for more replicas than the cluster has servers, which only the statement's own limit ends.
+     * A partition that was still saving then waited for that, so the caller asks again.
+     */
+    private static boolean everyPartitionWaitsForMoreServers(Nervix.Session owner) {
+        // ANCHOR: sync_report_cancelled
+        Nervix.SyncReport report;
+        try (var cancel = deadline();
+                var outcome = owner.command("SYNC IN MEMORY TO 8 REPLICAS CANCEL AFTER 1s;", cancel)) {
+            assertEquals(Nervix.Disposition.FAILED, outcome.disposition());
+            report = outcome.syncReport();
+        }
+        assertNotNull(report);
+        assertEquals(Nervix.SyncEnding.CANCELLED_BY_LIMIT, report.ending());
+        List<Nervix.SyncWait> waits = new ArrayList<>();
+        for (Nervix.PartitionSync partition : report.partitions()) {
+            assertEquals(Nervix.PartitionSyncOutcome.CANCELLED, partition.outcome());
+            assertTrue(partition.confirmed() < partition.asked());
+            assertNotNull(partition.waitingFor());
+            waits.add(partition.waitingFor());
+        }
+        // ANCHOR_END: sync_report_cancelled
+        assertEquals(Nervix.SyncLevel.IN_MEMORY_TO_REPLICAS, report.level());
+        assertEquals(8L, report.levelReplicas());
+        assertEquals(1_000_000_000L, report.cancelAfterNanos());
+        for (Nervix.SyncWait wait : waits) {
+            if (wait.kind() != Nervix.SyncWaitKind.SERVERS) return false;
+            // A server beside the owner keeps each copy, and the cluster has at most three.
+            assertTrue(wait.assigned() < 3);
+            assertNull(wait.states());
+            assertNull(wait.nodes());
+        }
+        assertEquals(3, waits.size());
+        return true;
     }
 
     /**

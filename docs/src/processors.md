@@ -466,9 +466,11 @@ the end of the session or `CANCEL AFTER <duration>` ends it early. The keys that
 forgotten, and the reply names the partitions that did not finish.
 
 The keys go from memory at once and from the saved state with the next snapshot, so a key can come
-back when the node that ran the partition is lost before that. [Changing
-State](state-inspection.md#changing-state) describes this, alterations and moves that meet the
-statement, and the complete reply. The statement cannot be part of a `BEGIN ... COMMIT` transaction.
+back when the node that ran the partition is lost before that. A
+[`SYNC`](domains-and-time.md#saving-a-domain-on-request) after the statement saves the change at
+once. [Changing State](state-inspection.md#changing-state) describes this, alterations and moves
+that meet the statement, and the complete reply. The statement cannot be part of a `BEGIN ...
+COMMIT` transaction.
 
 ### Altering Deduplicators
 
@@ -1207,9 +1209,10 @@ preceding state intact as well, so each comes again and counts once. Route count
 decide whether the state advances.
 
 Each admitted batch that advances the state publishes an immutable generation of the record. Nervix
-persists the newest generation on the runtime state snapshot interval and once more during a
-graceful stop; replicas receive the same generation. A restart continues from the newest surviving
-snapshot for that model binding and branch incarnation. Recovery can skip updates made after that
+persists the newest generation on the runtime state snapshot interval, when a
+[`SYNC`](domains-and-time.md#saving-a-domain-on-request) asks for it and once more during a graceful
+stop; replicas receive the same generation. A restart continues from the newest surviving snapshot
+for that model binding and branch incarnation. Recovery can skip updates made after that
 snapshot. Inference hands each input's acknowledgement share on with the output row it dispatches
 for it, so an input stays unacknowledged, and holds the ingestor's position, until that row and
 every other attached consumer of the input have finished. A redelivered input invokes the model

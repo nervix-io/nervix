@@ -53,10 +53,9 @@ use super::{
 };
 use crate::{
     runtime::{
-        BranchKey, DomainRoutingSnapshot, ProcessorBranchHandoff, ProcessorCheckpointPurpose,
-        ProcessorRuntimeContext, RelayBroadcast, RelayPartitioning, RelayRecordBatch,
-        RelayRuntimeFanIn, RuntimeEnvironment, RuntimeSettings, RuntimeState,
-        RuntimeStatePlacement, TaskStopWait,
+        BranchKey, DomainRoutingSnapshot, ProcessorBranchHandoff, ProcessorRuntimeContext,
+        RelayBroadcast, RelayPartitioning, RelayRecordBatch, RelayRuntimeFanIn, RuntimeEnvironment,
+        RuntimeSettings, RuntimeState, RuntimeStatePlacement, TaskStopWait, UnitCheckpointPurpose,
         entity_gate::shuttle_tests::held_drain,
         materialized_partition_moves::{RowHolderRequest, RowHolderStep},
         materialized_state::{MaterializedRelayStateOriginator, MaterializedRelayStateRead},
@@ -911,7 +910,9 @@ fn a_statement_beside_a_planned_move(deadline: Instant) {
         // The move captures the unit's state for its next owner, and ends the unit's task.
         ScheduledNodeTask::checkpoint_via(
             &unit.task.commands,
-            ProcessorCheckpointPurpose::OwnershipHandoff,
+            UnitCheckpointPurpose::OwnershipHandoff {
+                coordination: hold.coordination.clone(),
+            },
         )
         .await
         .assured("the frozen unit answers the move's checkpoint");

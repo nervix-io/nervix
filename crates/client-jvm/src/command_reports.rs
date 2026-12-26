@@ -2,7 +2,8 @@
 //!
 //! Layer: edges.
 //! - **Owns.** The array encoding of what dropping entities discarded, and of how a stop ended and
-//!   what it cut, which the Java records are built from.
+//!   what it cut, which the Java records are built from. The module below this one owns the encoding
+//!   of a sync report.
 //! - **Depends on.** The shared host reports and JNI.
 //! - **Must not know.** Command text, or how a report was collected.
 //!
@@ -14,6 +15,8 @@
     nervix_lint,
     nervix::layer(edge, reason = "projects command reports to the JVM")
 )]
+
+mod sync_report;
 
 use jni::{
     Env,
@@ -163,5 +166,8 @@ fn stop_cut<'local>(env: &mut Env<'local>, cut: &StopCut) -> Result<JObjectArray
 }
 
 #[cfg(all(test, feature = "jvm-tests"))]
-pub(crate) const METHODS: &[jni::NativeMethod] =
-    &[outcome_drop_report::METHOD, outcome_stop_report::METHOD];
+pub(crate) const METHODS: &[jni::NativeMethod] = &[
+    outcome_drop_report::METHOD,
+    outcome_stop_report::METHOD,
+    sync_report::METHOD,
+];

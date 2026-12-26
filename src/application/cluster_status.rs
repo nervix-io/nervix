@@ -25,12 +25,14 @@ use crate::cluster;
 
 /// Renders the cluster's report; `status` is what the report says of this node, `stops` are the
 /// lines of every stopping domain, which only the stop's owner can complete with what each stop
-/// waits for, and `node_rules` names the units that break a node rule.
+/// waits for, `syncs` are those of every running `SYNC`, which only the leader knows, and
+/// `node_rules` names the units that break a node rule.
 pub(in crate::application) async fn render_cluster_status(
     cluster: &cluster::ClusterHandle,
     consensus: &Observer,
     status: &ClusterStatus,
     stops: Vec<String>,
+    syncs: Vec<String>,
     node_rules: &NodeRuleAnnotations,
 ) -> String {
     let gossip = cluster.gossip_state().await;
@@ -56,6 +58,13 @@ pub(in crate::application) async fn render_cluster_status(
         lines.push("- none".to_string());
     } else {
         lines.extend(stops);
+    }
+    lines.push(String::new());
+    lines.push("[syncs]".to_string());
+    if syncs.is_empty() {
+        lines.push("- none".to_string());
+    } else {
+        lines.extend(syncs);
     }
     lines.push(String::new());
     lines.push("[schedule]".to_string());

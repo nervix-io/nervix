@@ -15,6 +15,7 @@ use nervix_models::{
     DomainNodeUnitRef, DomainStatus, DomainStop, DomainStopCause, DomainStopEnding,
     DomainStopReport, StopEnding, StopRequestId, Unit,
 };
+use nervix_primitives::sync::{CancellationToken, mpsc, oneshot, watch};
 
 use super::*;
 use crate::{
@@ -26,11 +27,17 @@ use crate::{
         branch_listing::ContinuedCopy,
         checked_add_duration_to_timestamp, compile_reorderer_program, domain,
         install_unpaced_test_domain, junction_branch_template, named,
-        processor_branch_task::{PreparedProcessorBranch, ProcessorBranchLifetime},
+        processor_branch_events::BranchCommands,
+        processor_branch_task::{
+            PreparedProcessorBranch, ProcessorBranchCommand, ProcessorBranchLifetime,
+            ProcessorBranchRunIdentity, ProcessorSnapshotTask, run_processor_branch_task,
+        },
         processors::ReordererOutputBuffer,
         publish_state_identity,
         published_generation::Generation,
-        string_branch_key, test_inherited_key_plan, test_schema, unpaced_domain_state,
+        string_branch_key,
+        test_fixtures::TestUnitFreeze,
+        test_inherited_key_plan, test_schema, unpaced_domain_state,
     },
     runtime_schema::{CompiledSchema, RuntimeValue},
 };
@@ -41,11 +48,11 @@ const OVERDUE: Duration = Duration::from_nanos(1);
 pub(super) const LIFETIME: u64 = 41;
 
 /// The reorderer every node of these tests runs. It orders the rows of relay `incoming` by `rank`.
-pub(super) fn by_rank() -> ModelName {
+pub(in crate::runtime) fn by_rank() -> ModelName {
     named("by_rank")
 }
 
-fn row_schema() -> Arc<CompiledSchema> {
+pub(in crate::runtime) fn row_schema() -> Arc<CompiledSchema> {
     test_schema(&[("id", ParseAsType::I64), ("rank", ParseAsType::I64)])
 }
 
@@ -82,6 +89,16 @@ pub(super) const AUDIT: Route = Route {
     relay: "audit",
     flush: Duration::from_secs(7200),
 };
+
+/// The reorderer with one route, for a unit that a check runs itself. It holds each row for `hold`.
+#[cfg(feature = "shuttle")]
+pub(in crate::runtime) fn holding_rows_for(hold: Duration) -> BranchTemplate {
+    let route = Route {
+        flush: hold,
+        ..LATE
+    };
+    ReordererNode::template(&[route], hold, row_schema())
+}
 
 pub(super) struct ReordererNode {
     runtime: Runtime,
@@ -310,8 +327,18 @@ impl HeldBranch {
             .assured("a branch cuts its rows without a clock");
     }
 
-    /// Runs the checkpoint a planned move takes of a frozen branch.
+    /// Freezes the branch's unit, as a planned move does.
+    fn freeze(&self) -> TestUnitFreeze {
+        let unit = DomainNodeUnitRef::new(
+            self.branch.owner.node.in_domain(&self.branch.domain),
+            self.branch.owner.unit,
+        );
+        TestUnitFreeze::of(&self.branch.runtime, unit)
+    }
+
+    /// Runs the checkpoint a planned move takes of a frozen branch, and ends the move.
     async fn hand_over(&mut self) {
+        let freeze = self.freeze();
         let now = self.now();
         let mut node = self
             .branch
@@ -321,11 +348,12 @@ impl HeldBranch {
         node.checkpoint_live_state(
             &mut self.branch,
             now,
-            ProcessorCheckpointPurpose::OwnershipHandoff,
+            ProcessorCheckpointPurpose::OwnershipHandoff(freeze.begin_hand_over()),
         )
         .await
         .assured("a reorderer hands over without an effect that can fail");
         self.branch.processors.insert(by_rank(), node);
+        freeze.lift();
     }
 
     fn now(&self) -> Timestamp {
@@ -433,6 +461,89 @@ pub(super) fn row_of(batch: &RuntimeRecordBatch, index: usize) -> Row {
         id: value("id"),
         rank: value("rank"),
     }
+}
+
+/// A planned move has the branch publish a copy without its rows. Whoever waited until the move was
+/// given up asks for the branch's state at once, before the branch itself noticed the end of the
+/// move. The answer holds the rows all the same, because the branch goes on with them.
+#[nervix_primitives::test]
+async fn a_branch_asked_right_after_its_move_was_given_up_publishes_its_rows() {
+    let node = ReordererNode::new(&[LATE]);
+    let mut held = node.appeared(&None, LIFETIME).await;
+    held.hand(&Row::numbered(0, &[2, 1])).await;
+    let publication = held.copy().publication().clone();
+    let freeze = held.freeze();
+    let HeldBranch { branch } = held;
+    let counters = node
+        .runtime
+        .unit_quiesce_counters(&node.domain, branch.owner.clone());
+    let context = ProcessorRuntimeContext::new(node.runtime.clone(), node.domain.clone());
+    let identity = ProcessorBranchRunIdentity {
+        processor: by_rank(),
+        incarnation: LIFETIME,
+    };
+    let (_input, input_rx) = mpsc::channel(1);
+    let (commands, command_rx) = mpsc::channel(1);
+    let (requests, request_rx) = mpsc::channel(1);
+    let (shutdown_tx, _) = watch::channel(false);
+    let taken = BranchCommands::new(
+        &context,
+        &identity,
+        &branch,
+        command_rx,
+        CancellationToken::new(),
+    );
+    let running = nervix_primitives::task::spawn(run_processor_branch_task(
+        context,
+        identity,
+        branch,
+        input_rx,
+        taken,
+        counters,
+        ProcessorSnapshotTask {
+            shutdown_tx,
+            task: None,
+            requests: Some(request_rx),
+        },
+    ));
+    let (response, handed_over) = oneshot::channel();
+    commands
+        .send(ProcessorBranchCommand::Checkpoint {
+            purpose: ProcessorCheckpointPurpose::OwnershipHandoff(freeze.begin_hand_over()),
+            response,
+        })
+        .await
+        .assured("the branch runs");
+    handed_over
+        .await
+        .assured("the branch answers the move")
+        .assured("a reorderer hands over without an effect that can fail");
+    assert!(
+        publication.generations.load().value.is_none(),
+        "the move takes along no row"
+    );
+
+    // The branch sleeps as a frozen one. Nothing here gives it a turn before both are there: the
+    // end of the move, and the request.
+    freeze.lift();
+    let (response, published) = oneshot::channel();
+    requests
+        .try_send(response)
+        .assured("the branch has answered every request before this one");
+    published
+        .await
+        .assured("the branch answers the request")
+        .assured("the test domain's clock runs");
+    let published = publication.generations.load();
+    let kept = published
+        .value
+        .as_ref()
+        .assured("the branch goes on with its rows");
+    assert_eq!(kept.batches.len(), 1);
+    drop(commands);
+    running
+        .await
+        .assured("the branch ends once nobody commands it");
 }
 
 /// A branch that never held a row publishes nothing. One that holds rows publishes them once for

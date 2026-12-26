@@ -34,7 +34,8 @@ use super::{
     BackupKafkaPartitionOffset, PersistedRuntimeStateEntry, RuntimePersistenceError,
     RuntimeStateKind, RuntimeStateOperationError, RuntimeStatePlacement, StateAssignmentAuthority,
     StateAssignmentBinding, StateAssignmentToken, StateAuthorityError, StateCapability,
-    StateReplicationRoles, lsm_sequence::LsmSequence, state_replication::StateReplicationError,
+    StateRebinding, StateReplicationRoles, lsm_sequence::LsmSequence,
+    state_replication::StateReplicationError,
 };
 
 mod unit_originator;
@@ -392,8 +393,35 @@ impl ReplicatedKafkaOffsetState {
         local_node: Option<&ClusterNodeName>,
         parallelism: usize,
     ) -> KafkaOffsetStateAssignment {
-        let binding = state.assignment.rebind(roles, local_node, parallelism);
+        let binding = state
+            .assignment
+            .rebind(roles, local_node, parallelism, |rebinding| {
+                state.keep_originated_run(rebinding);
+            });
         Self::issue(state, binding)
+    }
+
+    /// Offsets this node committed itself belong to the run it committed them in. Once `rebinding`
+    /// ends that, they are the copy this node holds, and a copy of the next owner's run supersedes
+    /// them whatever its number.
+    fn keep_originated_run(&self, rebinding: StateRebinding) {
+        if rebinding.ends_origination() {
+            self.installed_lineage.store(
+                self.placement.checkpoint_lineage.current().raft_index(),
+                Ordering::SeqCst,
+            );
+        }
+    }
+
+    /// The owner run the offsets this node holds under `binding` were committed in: the run its
+    /// installed copy came from on a replica, whichever run the owner is in by now, and this
+    /// placement's own run anywhere else.
+    fn held_run(&self, binding: StateAssignmentBinding) -> nervix_models::CheckpointLineage {
+        if binding.installs_copies() {
+            nervix_models::CheckpointLineage::new(self.installed_lineage.load(Ordering::SeqCst))
+        } else {
+            self.placement.checkpoint_lineage.current()
+        }
     }
 
     /// Bind the offsets to `roles` and hand `unit`, which keeps running on them here, the
@@ -409,17 +437,17 @@ impl ReplicatedKafkaOffsetState {
         parallelism: usize,
         unit: &UnitOffsetOriginator,
     ) -> KafkaOffsetStateAssignment {
-        let binding =
-            state
-                .assignment
-                .rebind_publishing(roles, local_node, parallelism, |binding| {
-                    if let Some(assignment) = binding.token_for(StateCapability::Originate) {
-                        unit.replace(KafkaOffsetStateOriginator {
-                            read: Self::read(state),
-                            assignment,
-                        });
-                    }
-                });
+        let binding = state
+            .assignment
+            .rebind(roles, local_node, parallelism, |rebinding| {
+                state.keep_originated_run(rebinding);
+                if let Some(assignment) = rebinding.issued.token_for(StateCapability::Originate) {
+                    unit.replace(KafkaOffsetStateOriginator {
+                        read: Self::read(state),
+                        assignment,
+                    });
+                }
+            });
         Self::issue(state, binding)
     }
 
@@ -575,19 +603,21 @@ impl KafkaOffsetStateRead {
         })
     }
 
-    /// Encode the offsets this state records, stamped with its revision.
+    /// Encode the offsets this state records, stamped with its revision and the owner run they
+    /// were committed in.
     ///
-    /// The barrier keeps the recorded partitions fixed while they are read. The revision is read
-    /// first, so a commit admitted while the offsets are read is either inside that revision or
-    /// ahead of it, and a later snapshot carries it again.
+    /// The barrier keeps the recorded partitions, and on a replica the installed copy, fixed while
+    /// they are read. The revision is read first, so a commit admitted while the offsets are read
+    /// is either inside that revision or ahead of it, and a later snapshot carries it again.
     pub(super) fn latest_snapshot(
         &self,
     ) -> error_stack::Result<PersistedRuntimeStateEntry, RuntimePersistenceError> {
-        self.state.assignment.serialize(|| {
+        self.state.assignment.serialize_with(|binding| {
+            let lineage = self.state.held_run(binding);
             let lsm = self.state.current_lsm.current();
             let payload = self.state.offsets.load().encode()?;
             Ok(PersistedRuntimeStateEntry {
-                lineage: self.state.placement.checkpoint_lineage.current(),
+                lineage,
                 lsm,
                 payload,
             })
@@ -868,10 +898,19 @@ impl KafkaOffsetStatePersistence {
 
     /// Whether this state holds a revision it has not persisted yet.
     pub(super) fn is_dirty(&self) -> bool {
-        nervix_models::CheckpointRevision::new(
-            self.read.placement().checkpoint_lineage.current(),
-            self.read.current_lsm(),
-        ) > self.last_persisted_revision()
+        self.held_revision() > self.last_persisted_revision()
+    }
+
+    /// The revision a save of this state writes now: how far the offsets it holds have come in the
+    /// owner run that committed them.
+    fn held_revision(&self) -> nervix_models::CheckpointRevision {
+        let state = &self.read.state;
+        state.assignment.serialize_with(|binding| {
+            nervix_models::CheckpointRevision::new(
+                state.held_run(binding),
+                state.current_lsm.current(),
+            )
+        })
     }
 
     pub(super) fn last_persisted_revision(&self) -> nervix_models::CheckpointRevision {

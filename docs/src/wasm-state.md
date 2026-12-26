@@ -374,6 +374,9 @@ so it still makes the last write of a branch whose own task is gone.
   covered by the next offer, and a branch that saves nothing holds no timer.
 - **To the disk.** The task writes the newest save when `RUNTIME_STATE_SNAPSHOT_INTERVAL`, thirty
   seconds by default, has passed since its previous write and the disk lacks a save it offered.
+- **When a [`SYNC`](./domains-and-time.md#saving-a-domain-on-request) asks for it** the task offers
+  and writes the newest save at once. A callback that runs at that moment may have dispatched its
+  output already, so the task waits until it has ended and writes its save as well.
 - **When the branch stops** the task writes the newest save once more, whether or not it was
   offered, and a graceful stop of the domain waits for that write. An enforced stop leaves the last
   write as it was.
@@ -454,7 +457,9 @@ as its node has installed the schedule. The branch needs no further message for 
 Each round synchronizes the owner's branch lifecycle before it installs a branch checkpoint, and a
 replica installs a checkpoint only while that lifecycle names the branch. The checkpoint of a branch
 that just appeared waits for the lifecycle that names it, and that of an evicted branch is not
-fetched any more.
+fetched any more. A unit that brings its branches back names them to its replicas as well
+([Naming a new branch to its replicas](data-plane-concurrency.md#naming-a-new-branch-to-its-replicas)),
+so a replica assigned since then takes their checkpoints too, although none of them is new.
 
 ### Acknowledgement Holds
 
@@ -1190,7 +1195,7 @@ every write back and a replica that declines every offer are harness-only faults
 | Planned operations lose nothing | `wasm_state_qualification.feature`: an orderly restart, `STOP` and `START`, a stopped cut taken while last writes are slow, and a planned move; `backup_guest_saves.feature`: a save the disk has not taken is in the archive; `full_queue_waits.feature`: a `STOP` waits for the memory its last write needs |
 | What a lost owner leaves | `wasm_state_qualification.feature`: a promoted replica continues each branch from the last copy it holds; `wasm_state_reset.feature`: it continues a reset branch from the saves of its new lifetime, and a replica that installs a reset later than its owner still copies the new lifetime; the external chaos scenario [`wasm-reset-owner-loss`](./cluster-chaos.md): the owner's container is killed after a reset under load, and no count goes back; `process_crash_recovery.feature`: a killed process continues each branch from its last periodic write |
 | An evicted branch's save outlives it on its owner | `wasm_state_qualification.feature`: two branches are evicted at the branch limit, and each key that returns continues from the last save of its branch |
-| Saves, copies and answers in any order | The Shuttle checks of `ReplicatedWasmProcessorState`, `WasmCallbackHolds` and `PublishedGenerations`: writes reach the disk whole and in order, a replica fetches the save it was described, a branch holds at most two saves, a reset never shows an ended lifetime's save, and a held input is answered once |
+| Saves, copies and answers in any order | The Shuttle checks of `ReplicatedWasmProcessorState`, `WasmCallbackHolds` and `PublishedGenerations`: writes reach the disk whole and in order, a replica fetches the save it was described, a branch holds at most two saves, a reset never shows an ended lifetime's save, a `SYNC` leaves the save of every callback whose output had left on the disk, and a held input is answered once |
 | No resurrection, no double reset | `wasm_state_reset.feature`: failover, retry, a lost reply across a leader change, an expired identity, rebinding, a reset that becomes ready while no copy can be made, an owner lost right after `READY`, and a reset branch that keeps running when another branch leaves its partition; the external chaos scenario [`wasm-reset-owner-loss`](./cluster-chaos.md): no count of the ended lifetime comes back |
 | A reset covers moving branches and keeps accepted input | `wasm_state_reset.feature`: a branch whose move ends while the reset is prepared, a branch that is still moving when the reset ends, a record its relay accepted before the reset, and such a record on a node that learns of the reset late, each beside a sibling branch, and a reset whose gate opens before the owner's node knows of it; the external chaos scenario [`reset-moving-keys`](./cluster-chaos.md#reset-moving-keys): resets of every branch while a partition count goes up and down under load, with a strict verdict; the Shuttle checks of `ProcessorPartitionMoves` and of a claim step: a branch's build gives way to a reset, a release refused during a reset is answered after it, and a step waits for its own node to apply a reset; the Bolero target `wasm-reset-backlog`: whatever sequence of resets, claims and input reaches a unit, each row ends once and in order |
 | Recovery budget | `wasm_state_recovery.feature`: preserve, recover once, and a failed fresh initialization that spends the attempt across a restart |

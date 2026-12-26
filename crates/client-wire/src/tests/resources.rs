@@ -215,6 +215,7 @@ fn raw_description(raw: RawDescription<'_>) -> Bytes {
             stop_report: None,
             state_change: None,
             cluster_status: None,
+            sync_report: None,
         },
     );
     finish_reply(

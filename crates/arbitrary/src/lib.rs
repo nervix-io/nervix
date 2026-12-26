@@ -136,6 +136,21 @@ mod tests {
             .collect()
     }
 
+    /// Bytes no neighbour predicts, from the top byte of a linear congruential generator, so choices
+    /// drawn one after another vary on their own from seed to seed.
+    fn mixed_bytes(seed: u64) -> Vec<u8> {
+        let mut state = seed;
+        let mut bytes = Vec::with_capacity(512);
+        for _ in 0..512 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let [.., top] = state.to_le_bytes();
+            bytes.push(top);
+        }
+        bytes
+    }
+
     #[test]
     fn every_variant_list_names_each_variant_once_in_declaration_order() {
         assert_eq!(
@@ -508,6 +523,101 @@ mod tests {
             refusals.into_iter().collect::<Vec<_>>(),
             vec![0, 1, 2, 3, 4, 5]
         );
+    }
+
+    /// The position of a `SYNC`'s ending among the ways one ends, exhaustive for the same reason as
+    /// [`outcome_class`].
+    fn sync_ending_class(ending: nervix_models::SyncEnding) -> usize {
+        use nervix_models::{SyncCancellation, SyncEnding};
+        match ending {
+            SyncEnding::Reached => 0,
+            SyncEnding::Failed => 1,
+            SyncEnding::Cancelled(SyncCancellation::Requested) => 2,
+            SyncEnding::Cancelled(SyncCancellation::Limit { .. }) => 3,
+            SyncEnding::Cancelled(SyncCancellation::DomainStopped) => 4,
+            SyncEnding::Cancelled(SyncCancellation::LeadershipLost) => 5,
+        }
+    }
+
+    /// The position of a partition's outcome among the outcomes and waits one ends with, exhaustive
+    /// for the same reason as [`outcome_class`]. A wait that names states or servers names at least
+    /// one.
+    fn partition_sync_class(outcome: &nervix_models::PartitionSyncOutcome) -> usize {
+        use nervix_models::{PartitionSyncOutcome, SyncFailure, SyncWait};
+        let waiting_for = match outcome {
+            PartitionSyncOutcome::Reached => return 0,
+            PartitionSyncOutcome::Failed {
+                reason: SyncFailure::OwnerLost,
+            } => return 1,
+            PartitionSyncOutcome::Failed {
+                reason: SyncFailure::SaveFailed,
+            } => return 2,
+            PartitionSyncOutcome::Cancelled { waiting_for } => waiting_for,
+        };
+        match waiting_for {
+            SyncWait::NoOwner => 3,
+            SyncWait::Owner => 4,
+            SyncWait::Save { states } => {
+                assert!(!states.is_empty(), "a save of no state");
+                5
+            }
+            SyncWait::Capacity { states } => {
+                assert!(
+                    !states.is_empty(),
+                    "a save of no state that waits for capacity"
+                );
+                6
+            }
+            SyncWait::Servers { .. } => 7,
+            SyncWait::Replicas { nodes } => {
+                assert!(!nodes.is_empty(), "a wait for no replica");
+                8
+            }
+        }
+    }
+
+    #[test]
+    fn a_sync_report_reaches_every_ending_outcome_wait_and_state() {
+        let mut endings = std::collections::BTreeSet::new();
+        let mut outcomes = std::collections::BTreeSet::new();
+        let mut unsaved = std::collections::BTreeSet::new();
+        let mut confirmed = std::collections::BTreeSet::new();
+        let mut on_several_servers = false;
+        for seed in 0..4096 {
+            let bytes = mixed_bytes(seed);
+            let mut arbitrary = Arbitrary::new(&bytes, Domain::Vocabulary);
+            let report = arbitrary.sync_report();
+            endings.insert(sync_ending_class(report.ending));
+            let mut previous = None;
+            for (partition, sync) in &report.partitions {
+                outcomes.insert(partition_sync_class(&sync.outcome));
+                confirmed.insert(sync.confirmed);
+                if previous == Some(&partition.unit) {
+                    on_several_servers = true;
+                }
+                previous = Some(&partition.unit);
+            }
+            for states in report.unsaved.values() {
+                assert!(!states.is_empty(), "a graph node with no unsaved state");
+                unsaved.extend(states.iter().copied());
+            }
+        }
+        assert_eq!(
+            endings.into_iter().collect::<Vec<_>>(),
+            (0..6).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            outcomes.into_iter().collect::<Vec<_>>(),
+            (0..9).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            unsaved.into_iter().collect::<Vec<_>>(),
+            nervix_models::OwnershipStateComponent::iter().collect::<Vec<_>>()
+        );
+        for bound in [0, u32::MAX] {
+            assert!(confirmed.contains(&bound), "{bound} confirmed replicas");
+        }
+        assert!(on_several_servers, "no unit is a partition on two servers");
     }
 
     #[test]

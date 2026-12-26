@@ -288,7 +288,9 @@ impl Serving {
                 | DrainWatch::PartitionTransition(_)
                 | DrainWatch::RecordDelivery(_)
                 | DrainWatch::StateChange(_)
-                | DrainWatch::PublicationRehearsal(_) => {
+                | DrainWatch::PublicationRehearsal(_)
+                | DrainWatch::UnitSync(_)
+                | DrainWatch::UnitCopy(_) => {
                     return Some((refused("the fixture answers only a stop's questions"), self));
                 }
             };

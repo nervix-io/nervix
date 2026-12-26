@@ -13,6 +13,8 @@ pub(crate) mod dependencies;
 pub(crate) mod generator_cadence;
 pub(crate) mod grpc_receiver;
 pub(crate) mod harness_join;
+pub(crate) mod http_intake;
+pub(crate) mod http_load;
 pub(crate) mod http_proxy;
 pub(crate) mod http_receiver;
 pub(crate) mod iceberg_catalog_gate;

@@ -1,17 +1,22 @@
 #!/usr/bin/env bash
-# Sourced by the stateful and lifetimes scenarios. Owns their complete materialized-profile read
-# through the public JSON envelope; version/absence predicates remain with each scenario.
+# Sourced by the stateful, lifetimes and surviving-copy scenarios, the last also for missing-copy and
+# equal-copies.
+# Owns their complete materialized-profile read through the public JSON envelope; version/absence
+# predicates remain with each scenario.
 
+# Reads every row of RELAY in DOMAIN, the baseline domain unless one is named, through HOST into
+# OUTPUT.json.
 materialized_profile_read() {
     local relay="$1"
     local host="$2"
     local output="$3"
+    local domain="${4:-chaos_baseline}"
     local previous_host="${cli_host}"
     local status=0
     # Never let a failed attempt reuse an earlier successful observation.
     rm -f "${output}.json" "${output}.json.next" "${output}.inspection.json" "${output}.reader-error.txt"
     cli_host="${host}"
-    domain_cli_command "SHOW RELAY ${relay} MATERIALIZED STATE record FORMAT JSON;" "${output}.stderr" \
+    run_cli "${domain}" "SHOW RELAY ${relay} MATERIALIZED STATE record FORMAT JSON;" "${output}.stderr" \
         >"${output}.txt" || status=$?
     cli_host="${previous_host}"
     ((status == 0)) || return 1
@@ -19,7 +24,7 @@ materialized_profile_read() {
     # progress and the CLI's diagnostics in no fixed order with it, stays apart. Keep the transcripts
     # and the exact envelope so a reader refusal can be diagnosed independently of the product rows.
     sed -n '/^{/,$p' "${output}.txt" >"${output}.inspection.json"
-    if ! jq -s --arg relay "${relay}" -f "${script_dir}/materialized-profile.jq" \
+    if ! jq -s --arg domain "${domain}" --arg relay "${relay}" -f "${script_dir}/materialized-profile.jq" \
         "${output}.inspection.json" >"${output}.json.next" 2>"${output}.reader-error.txt"; then
         rm -f "${output}.json.next"
         failure_category=controller

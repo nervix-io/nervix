@@ -9,6 +9,8 @@
 mod broken_transfer;
 #[path = "whole_nodes_turmoil/credential_reload.rs"]
 mod credential_reload;
+#[path = "whole_nodes_turmoil/domain_sync.rs"]
+mod domain_sync;
 #[path = "whole_nodes_turmoil/guest_replica.rs"]
 mod guest_replica;
 #[path = "whole_nodes_turmoil/hostname_handover.rs"]
@@ -48,6 +50,7 @@ use std::{
 
 use arrow_array::{Int64Array, RecordBatch, StringArray};
 use broken_transfer::BrokenTransfer;
+use domain_sync::SyncFault;
 use hostname_handover::HandoverFault;
 use meticulous::{OptionExt as _, ResultExt as _};
 use moved_read::MovedReadFault;
@@ -781,6 +784,68 @@ fn whole_nodes_release_a_parked_message_through_its_held_question_across_link_lo
 }
 
 #[test]
+fn whole_nodes_sync_a_domain_across_broken_links_to_its_owner_and_replica() {
+    for (name, fault, fault_plan) in [
+        (
+            "a sync goes on across broken links between the leader and the owner",
+            SyncFault::LeaderLink,
+            "cut the leader's link to the server that runs every partition before that server is \
+             asked, while it holds the question, and once the copies are complete while its \
+             answer cannot cross, mending it each time, then cut it until the server is recorded \
+             lost; that server cannot campaign",
+        ),
+        (
+            "a sync goes on across broken links between the owner and its replica",
+            SyncFault::ReplicaLink,
+            "cut the owner's link to its replica before the replica is asked and once its answer \
+             cannot cross, restart the replica while it holds the question, cut the link again \
+             while the replica's copy is behind, and crash the owner right after the last answer",
+        ),
+    ] {
+        Scenario {
+            name,
+            fault_plan,
+            seeds: &[41],
+        }
+        .check(configuration, |run| {
+            Fixture::new()
+                .assured("the simulation provisions node directories and certificates")
+                .run(run, Check::Sync(fault))
+        });
+    }
+}
+
+#[test]
+fn whole_nodes_never_report_a_sync_level_that_was_not_reached() {
+    for (name, fault, fault_plan) in [
+        (
+            "a sync claims nothing for a server that is lost after it saved",
+            SyncFault::LostOwner,
+            "cut the deduplicator's owner off from its replica for good, let a statement that \
+             asks for the copy run into its limit, then cut the owner off from the leader too \
+             once it saved the deduplicator and the statement waits for another server",
+        ),
+        (
+            "a sync claims nothing for a server that starts again with the question",
+            SyncFault::RestartedOwner,
+            "crash the server that runs every partition while it holds the question, and restart \
+             it at once",
+        ),
+    ] {
+        Scenario {
+            name,
+            fault_plan,
+            seeds: &[41],
+        }
+        .check(configuration, |run| {
+            Fixture::new()
+                .assured("the simulation provisions node directories and certificates")
+                .run(run, Check::Sync(fault))
+        });
+    }
+}
+
+#[test]
 fn whole_nodes_name_the_state_no_replica_keeps_when_its_owner_is_lost() {
     Scenario {
         name: "a failover names the records no replica keeps and continues the rows one keeps",
@@ -1009,6 +1074,7 @@ enum Check {
     UnreplicatedState,
     RemoteWait(RemoteWaitFault),
     MovedRead(MovedReadFault),
+    Sync(SyncFault),
     Listener(ListenerFault),
     ClockAttachment(AttachmentFault),
     Registry(RegistryFault),
@@ -1336,6 +1402,7 @@ impl Fixture {
             | Check::UnreplicatedState
             | Check::RemoteWait(_)
             | Check::MovedRead(_)
+            | Check::Sync(_)
             | Check::Listener(_)
             | Check::ClockAttachment(_)
             | Check::Registry(_)
@@ -1470,6 +1537,24 @@ impl Fixture {
             // Only a partition's owner has its rows, so the node the read goes through has none.
             settings.scheduling = nervix_server::application::SchedulingSettings::resolve(Some(0))
                 .map_err(|report| io::Error::other(report.into_error()))?;
+        }
+        if let Check::Sync(_) = check {
+            // One follower keeps the only copy of what the other runs. Within a run only a state's
+            // first change and a `SYNC` save anything or hand it to that copy.
+            settings.scheduling = nervix_server::application::SchedulingSettings::resolve(Some(1))
+                .map_err(|report| io::Error::other(report.into_error()))?;
+            settings.runtime = nervix_server::runtime::RuntimeSettings::resolve(
+                Some(domain_sync::QUIET_INTERVAL),
+                None,
+            )
+            .map_err(|report| io::Error::other(report.into_error()))?;
+            settings.runtime.data_plane = nervix_models::DataPlaneSettings::resolve(
+                nervix_models::DataPlaneSettingOverrides {
+                    state_publication_interval: Some(domain_sync::QUIET_INTERVAL),
+                    ..Default::default()
+                },
+            )
+            .map_err(|report| io::Error::other(format!("{report:#}")))?;
         }
         if check == Check::BranchFollowing {
             settings.runtime.data_plane = nervix_models::DataPlaneSettings::resolve(
@@ -1742,6 +1827,17 @@ async fn exercise(
         }
         Check::MovedRead(fault) => {
             return moved_read::moved_read_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &pauses,
+                &leader,
+                fault,
+            )
+            .await;
+        }
+        Check::Sync(fault) => {
+            return domain_sync::sync_fault_plan(
                 trace,
                 [&first, &second, &third],
                 &faults,

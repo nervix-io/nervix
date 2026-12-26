@@ -1,4 +1,6 @@
-//! Retained drop and stop reports through the exported C ABI.
+//! Retained drop, stop and sync reports through the exported C ABI.
+
+mod sync_report;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,12 +11,12 @@ use nervix_models::{
 
 use super::*;
 use crate::{
-    DiscardedWorkKind, DropReport, StopCutKind, StopCutReason, StopEnding, StopReport,
+    DiscardedWorkKind, DropReport, StopCutKind, StopCutReason, StopEnding, StopReport, SyncReport,
     nx_drop_report_discarded, nx_drop_report_entity, nx_drop_report_entity_count,
     nx_drop_report_free, nx_drop_report_unreported_count, nx_drop_report_unreported_node,
-    nx_outcome_drop_report, nx_outcome_stop_report, nx_stop_report_cut, nx_stop_report_domain,
-    nx_stop_report_ending, nx_stop_report_enforcing_request, nx_stop_report_free,
-    nx_stop_report_node, nx_stop_report_node_count,
+    nx_outcome_drop_report, nx_outcome_stop_report, nx_outcome_sync_report, nx_stop_report_cut,
+    nx_stop_report_domain, nx_stop_report_ending, nx_stop_report_enforcing_request,
+    nx_stop_report_free, nx_stop_report_node, nx_stop_report_node_count, nx_sync_report_free,
 };
 
 fn completed() -> CommandOutcome {
@@ -399,10 +401,11 @@ fn only_a_stop_an_operator_enforced_names_the_enforcing_request() {
 }
 
 #[test]
-fn an_outcome_without_a_report_refuses_it_and_both_accept_no_handle() {
+fn an_outcome_without_a_report_refuses_it_and_every_release_accepts_no_handle() {
     let outcome = Box::into_raw(Box::new(Outcome::new(completed())));
     let mut drop_report: *mut DropReport = ptr::null_mut();
     let mut stop_report: *mut StopReport = ptr::null_mut();
+    let mut sync_report: *mut SyncReport = ptr::null_mut();
     // SAFETY: the outcome is live until it is freed, and a missing handle is a refusal under test.
     unsafe {
         assert_eq!(
@@ -411,6 +414,10 @@ fn an_outcome_without_a_report_refuses_it_and_both_accept_no_handle() {
         );
         assert_eq!(
             failure_kind(nx_outcome_stop_report(outcome, &mut stop_report)),
+            FailureKind::InvalidArgument
+        );
+        assert_eq!(
+            failure_kind(nx_outcome_sync_report(outcome, &mut sync_report)),
             FailureKind::InvalidArgument
         );
         for (failure, expected) in [
@@ -430,13 +437,23 @@ fn an_outcome_without_a_report_refuses_it_and_both_accept_no_handle() {
                 nx_outcome_stop_report(outcome, ptr::null_mut()),
                 FailureKind::InvalidArgument,
             ),
+            (
+                nx_outcome_sync_report(ptr::null(), &mut sync_report),
+                FailureKind::InvalidArgument,
+            ),
+            (
+                nx_outcome_sync_report(outcome, ptr::null_mut()),
+                FailureKind::InvalidArgument,
+            ),
         ] {
             assert_eq!(failure_kind(failure), expected);
         }
         assert!(drop_report.is_null());
         assert!(stop_report.is_null());
+        assert!(sync_report.is_null());
         nx_drop_report_free(ptr::null_mut());
         nx_stop_report_free(ptr::null_mut());
+        nx_sync_report_free(ptr::null_mut());
         nx_outcome_free(outcome);
     }
 }

@@ -1279,9 +1279,10 @@ is sent once to each replica that takes offers. The publication interval is a de
 a change, a branch's next publication, an entity's next offer of its changed branches, a processor's
 or parametrizer partition's next offer of the lifecycle that names its new branches and the next
 offer of a node's changed metric totals follow no sooner than one interval after the previous one,
-and a state that is not changing holds no timer. A message that `REQUIRED WAIT` holds is released
-when the row it waits for arrives, and a branch restore or a partition claim step that failed waits
-for what ends its failure; none of them takes a cadence from the node's settings
+and a state that is not changing holds no timer. What a `SYNC` asks for is published and offered at
+once, whatever the interval. A message that `REQUIRED WAIT` holds is released when the row it waits
+for arrives, and a branch restore or a partition claim step that failed waits for what ends its
+failure; none of them takes a cadence from the node's settings
 ([Materialized relay entries](data-plane-concurrency.md#materialized-relay-entries)).
 
 Counts are positive and fit the unsigned 32-bit collection bound. Byte capacities are positive

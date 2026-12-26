@@ -6,7 +6,10 @@
 //! property compares what a node actually writes. A name that keys a stored record is drawn from
 //! the whole name rule, delimiter-only spellings included, because a stored key holds it as text.
 
-use std::convert::Infallible;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    convert::Infallible,
+};
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
@@ -17,12 +20,14 @@ use nervix_models::{
     DomainStopEnding, DomainStopReport, DomainStopping, DropReport, LicensingStopReason, Model,
     ModelName, NodeGraphs, NodeRef, NodeSchedule, NodeStopReport, NodeUnitRef, OperatorStopRequest,
     OwnershipStateComponent, OwnershipStateRecoveryOutcome, OwnershipStateReset,
-    OwnershipStateResetCause, OwnershipTransition, PlacementGroup, RecordGeneration, RefusedGraphs,
-    RequestedResourceVersion, ResolvedParametrization, ResourceId, ResourceNodeState,
-    ResourceNodeStatus, ResourceReplicaKey, ResourceUpload, ResourceUploadIdentity,
-    ResourceUploadKey, ResourceUploadState, ResourceVersion, RestoreStateAuthority,
-    ScheduledDomain, SchemaFingerprint, StopCutKind, StopCuts, StopEnding, StopReport,
-    StopRequestId, Timestamp, WaitLimit, WasmSavedStateRejection, WasmStateRecoveryAdmission,
+    OwnershipStateResetCause, OwnershipTransition, PartitionSync, PartitionSyncOutcome,
+    PlacementGroup, RecordGeneration, RefusedGraphs, RequestedResourceVersion,
+    ResolvedParametrization, ResourceId, ResourceNodeState, ResourceNodeStatus, ResourceReplicaKey,
+    ResourceUpload, ResourceUploadIdentity, ResourceUploadKey, ResourceUploadState,
+    ResourceVersion, RestoreStateAuthority, ScheduledDomain, SchemaFingerprint, StopCutKind,
+    StopCuts, StopEnding, StopReport, StopRequestId, SyncCancellation, SyncDomain, SyncEnding,
+    SyncFailure, SyncLevel, SyncReplicas, SyncReport, SyncTarget, SyncWait, SyncedPartition,
+    Timestamp, WaitLimit, WasmSavedStateRejection, WasmStateRecoveryAdmission,
     WasmStateRecoveryOutcome, WasmStateResetPhase, WasmStateResetReason, WasmStateResetScope,
 };
 
@@ -875,6 +880,34 @@ impl Arbitrary<'_> {
         }
     }
 
+    /// A request to save and copy a domain's state now, at any level the statement can spell.
+    pub fn sync_domain(&mut self) -> SyncDomain {
+        SyncDomain {
+            level: self.sync_level(),
+            cancel_after: self.wait_limit().map(WaitLimit::after),
+        }
+    }
+
+    /// The safety a `SYNC` asks for.
+    pub fn sync_level(&mut self) -> SyncLevel {
+        match self.entropy.byte() % 3 {
+            0 => SyncLevel::Durable(SyncTarget::Owner),
+            1 => SyncLevel::Durable(SyncTarget::Replicas(self.sync_replicas())),
+            _ => SyncLevel::InMemory(self.sync_replicas()),
+        }
+    }
+
+    fn sync_replicas(&mut self) -> SyncReplicas {
+        if self.entropy.flag() {
+            return SyncReplicas::All;
+        }
+        let count = self.entropy.boundary_biased(1..=u64::from(u32::MAX));
+        let count = u32::try_from(count).verified("the range above ends at the largest u32");
+        SyncReplicas::Count(
+            std::num::NonZeroU32::new(count).verified("the range above starts at one"),
+        )
+    }
+
     /// The mapping a running paced generation projects logical time through.
     pub fn domain_clock_state(&mut self) -> DomainClockState {
         let wall_started_at = self.timestamp();
@@ -1142,6 +1175,135 @@ impl Arbitrary<'_> {
             ending,
             teardown: self.domain_stop_report(),
         }
+    }
+
+    /// How a `SYNC` of any domain ended, at any level: up to three partitions with every outcome,
+    /// and up to three graph nodes that keep states with no saved form.
+    ///
+    /// A partition after the first can be another unit of the graph node before it, or the same
+    /// unit on another server, so neighbours differ in each part of what tells two apart.
+    pub fn sync_report(&mut self) -> SyncReport {
+        let domain = self.name();
+        let level = self.sync_level();
+        let ending = self.sync_ending();
+        let mut partitions = BTreeMap::new();
+        let mut previous: Option<NodeUnitRef> = None;
+        for _ in 0..self.entropy.count(RECORDS) {
+            let unit = self.synced_unit(previous.as_ref());
+            previous = Some(unit.clone());
+            let owner = self.optional_cluster_node();
+            partitions.insert(SyncedPartition { unit, owner }, self.partition_sync());
+        }
+        let mut unsaved = BTreeMap::new();
+        for _ in 0..self.entropy.count(RECORDS) {
+            let entity = NodeRef::new(self.model_kind(), self.name::<ModelName>());
+            unsaved.insert(entity, self.kept_states());
+        }
+        SyncReport {
+            domain,
+            level,
+            ending,
+            partitions,
+            unsaved,
+        }
+    }
+
+    /// How a `SYNC` ended, called off for any reason and after any limit included.
+    fn sync_ending(&mut self) -> SyncEnding {
+        match self.entropy.byte() % 3 {
+            0 => SyncEnding::Reached,
+            1 => SyncEnding::Failed,
+            _ => SyncEnding::Cancelled(self.sync_cancellation()),
+        }
+    }
+
+    fn sync_cancellation(&mut self) -> SyncCancellation {
+        match self.entropy.byte() % 4 {
+            0 => SyncCancellation::Requested,
+            1 => SyncCancellation::Limit {
+                after: std::time::Duration::from_nanos(self.entropy.any_u64()),
+            },
+            2 => SyncCancellation::DomainStopped,
+            _ => SyncCancellation::LeadershipLost,
+        }
+    }
+
+    /// The unit of one partition a `SYNC` covered: `previous` again, another unit of its graph
+    /// node, or any unit of any graph node.
+    fn synced_unit(&mut self, previous: Option<&NodeUnitRef>) -> NodeUnitRef {
+        let choice = self.entropy.byte() % 3;
+        let entity = match previous {
+            Some(unit) if choice == 1 => return unit.clone(),
+            Some(unit) if choice == 2 => unit.node.clone(),
+            Some(_) | None => NodeRef::new(self.model_kind(), self.name::<ModelName>()),
+        };
+        NodeUnitRef::new(entity, self.unit())
+    }
+
+    /// How one partition ended with its `SYNC`, with any number of replicas asked and confirmed.
+    fn partition_sync(&mut self) -> PartitionSync {
+        let confirmed = self.replica_count();
+        let asked = self.replica_count();
+        let outcome = match self.entropy.byte() % 4 {
+            0 => PartitionSyncOutcome::Reached,
+            1 => PartitionSyncOutcome::Failed {
+                reason: self
+                    .entropy
+                    .pick([SyncFailure::OwnerLost, SyncFailure::SaveFailed]),
+            },
+            _ => PartitionSyncOutcome::Cancelled {
+                waiting_for: self.sync_wait(),
+            },
+        };
+        PartitionSync {
+            confirmed,
+            asked,
+            outcome,
+        }
+    }
+
+    /// Whatever a partition of a running `SYNC` can wait for. Each list holds one to three entries,
+    /// because a partition that waits for nothing does not wait.
+    fn sync_wait(&mut self) -> SyncWait {
+        match self.entropy.byte() % 6 {
+            0 => SyncWait::NoOwner,
+            1 => SyncWait::Owner,
+            2 => SyncWait::Save {
+                states: self.kept_states(),
+            },
+            3 => SyncWait::Capacity {
+                states: self.kept_states(),
+            },
+            4 => SyncWait::Servers {
+                assigned: self.replica_count(),
+            },
+            _ => {
+                let mut nodes = BTreeSet::from([self.cluster_node()]);
+                for _ in 1..RECORDS {
+                    if self.entropy.flag() {
+                        nodes.insert(self.cluster_node());
+                    }
+                }
+                SyncWait::Replicas { nodes }
+            }
+        }
+    }
+
+    /// One to three of the states a graph node keeps.
+    fn kept_states(&mut self) -> BTreeSet<OwnershipStateComponent> {
+        let mut states = BTreeSet::from([self.variant()]);
+        for _ in 1..RECORDS {
+            if self.entropy.flag() {
+                states.insert(self.variant());
+            }
+        }
+        states
+    }
+
+    /// A number of replicas, landing on none and the most a `u32` holds as often as elsewhere.
+    fn replica_count(&mut self) -> u32 {
+        let count = self.entropy.boundary_biased(0..=u64::from(u32::MAX));
+        u32::try_from(count).verified("the range above ends at u32::MAX")
     }
 
     /// The cause a stop records: an operator's stop, or the licensing stop gate at any instant.

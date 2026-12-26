@@ -10,10 +10,15 @@
 //! - **Must not know.** Who asked for a snapshot, where a sealed snapshot is stored, or how its
 //!   bytes reach another node.
 //!
-//! Records travel as Arrow columns and nothing else. Branch keys, revisions, fences and watermarks
-//! are scalar identities and stay scalar; they are described beside the columns rather than folded
-//! into them. A snapshot larger than one section limit becomes more sections, never one larger
-//! section, so a receiver never decodes a whole snapshot as a single value.
+//! Records travel as Arrow columns and nothing else. Branch keys, revisions and watermarks are
+//! scalar identities and stay scalar; they are described beside the columns rather than folded into
+//! them. A snapshot larger than one section limit becomes more sections, never one larger section,
+//! so a receiver never decodes a whole snapshot as a single value.
+//!
+//! A container says what its owner's state held and nothing about the node that sealed it. A
+//! replica that saves the copy it installed therefore writes the bytes every other replica writes,
+//! and a recovery that finds several copies of one revision tells by their digests whether they
+//! agree.
 
 #![cfg_attr(
     nervix_lint,
@@ -129,7 +134,8 @@ pub(crate) enum MaterializedSnapshotError {
     )]
     LengthMismatch { declared: usize, actual: usize },
     #[error(
-        "the ownership assignment changed from fence {captured} to {current} while the snapshot          was being sealed"
+        "assignment {captured} of this state ended while the snapshot it authorized was being \
+         sealed, and assignment {current} is in force"
     )]
     OwnershipChanged { captured: u64, current: u64 },
     #[error("failed to decode the materialized relay snapshot: {reason}")]
@@ -197,13 +203,15 @@ declare_sealed_section_kinds! {
 }
 
 /// What one sealed snapshot states about itself before any of its sections are read.
+///
+/// Every value comes from the state's owner, so all copies of one revision state the same. A value
+/// that only the sealing node knows, such as how often it was assigned the state, does not belong
+/// here: two replicas holding the same rows would save different bytes, and a recovery would take
+/// them for copies that contradict each other.
 #[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
 struct SealedSnapshotHeader {
     /// The state revision every section in this snapshot was captured at.
     revision: u64,
-    /// The ownership assignment that captured it. A snapshot sealed under a superseded assignment
-    /// is refused rather than installed.
-    fence: u64,
     /// The branch lifecycle generation the capture observed, so an evicted and reappearing branch
     /// cannot be restored from a snapshot taken before it left.
     branch_generation: u64,
@@ -276,12 +284,11 @@ struct SealedRecordIdentity {
 /// One relay's materialized records exactly as they stood at one revision.
 ///
 /// Capturing shares the carrier columns rather than copying them, so the barrier that produces a
-/// generation holds only long enough to clone row views and read the revision, fence and branch
-/// generation together. Everything after that reads an immutable value.
+/// generation holds only long enough to clone row views and read the revision and branch generation
+/// together. Everything after that reads an immutable value.
 #[derive(Debug, Clone)]
 pub(crate) struct MaterializedGeneration {
     revision: u64,
-    fence: u64,
     branch_generation: u64,
     schema: StdArc<ArrowSchema>,
     records: Arc<Vec<MaterializedGenerationRecord>>,
@@ -311,7 +318,6 @@ pub(in crate::runtime) struct SealedSnapshotDescriptor {
     pub(in crate::runtime) digest: [u8; 32],
     pub(in crate::runtime) lineage: nervix_models::CheckpointLineage,
     pub(in crate::runtime) revision: u64,
-    pub(in crate::runtime) fence: u64,
     pub(in crate::runtime) branch_generation: u64,
 }
 
@@ -323,7 +329,6 @@ pub(in crate::runtime) struct SealedSnapshotDescriptor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SealedSnapshotSummary {
     pub(crate) revision: u64,
-    pub(crate) fence: u64,
     pub(crate) branch_generation: u64,
     pub(crate) records: u64,
     pub(crate) groups: u32,
@@ -337,7 +342,6 @@ pub(in crate::runtime) fn empty_sealed_container()
 -> Result<Vec<u8>, Report<MaterializedSnapshotError>> {
     let header = rkyv::to_bytes::<rkyv::rancor::Error>(&SealedSnapshotHeader {
         revision: 0,
-        fence: 0,
         branch_generation: 0,
         records: 0,
         groups: 0,
@@ -372,7 +376,6 @@ pub(in crate::runtime) fn inspect_sealed_container(
     cursor.finish()?;
     Ok(SealedSnapshotSummary {
         revision: header.revision,
-        fence: header.fence,
         branch_generation: header.branch_generation,
         records: header.records,
         groups: header.groups,
@@ -530,14 +533,12 @@ impl SealedMaterializedSnapshot {
 impl MaterializedGeneration {
     pub(in crate::runtime) fn new(
         revision: u64,
-        fence: u64,
         branch_generation: u64,
         schema: StdArc<ArrowSchema>,
         records: Vec<MaterializedGenerationRecord>,
     ) -> Self {
         Self {
             revision,
-            fence,
             branch_generation,
             schema,
             records: Arc::new(records),
@@ -577,10 +578,6 @@ impl MaterializedGeneration {
         self.revision
     }
 
-    pub(crate) fn fence(&self) -> u64 {
-        self.fence
-    }
-
     pub(crate) fn records(&self) -> &[MaterializedGenerationRecord] {
         &self.records
     }
@@ -596,7 +593,7 @@ impl MaterializedGeneration {
         staging: &SnapshotStaging,
     ) -> Result<SealedMaterializedSnapshot, Report<MaterializedSnapshotError>> {
         let mut container =
-            SealedContainerPieces::new(staging, self.revision, self.fence, self.branch_generation);
+            SealedContainerPieces::new(staging, self.revision, self.branch_generation);
         container.append_generation(executor, self).await?;
         let artifact = container
             .finish(executor)
@@ -611,7 +608,6 @@ impl MaterializedGeneration {
                 digest: artifact.digest(),
                 lineage: nervix_models::CheckpointLineage::new(0),
                 revision: self.revision,
-                fence: self.fence,
                 branch_generation: self.branch_generation,
             },
             artifact,
@@ -636,7 +632,6 @@ impl MaterializedGeneration {
             .map_err(|_| MaterializedSnapshotError::encoding("too many snapshot groups"))?;
         let header = SealedSnapshotHeader {
             revision: self.revision,
-            fence: self.fence,
             branch_generation: self.branch_generation,
             records: self.records.len().arch_into(),
             groups,
@@ -875,7 +870,6 @@ fn archive_identities(
 /// header, which counts every record and group, ahead of the groups.
 pub(in crate::runtime) struct SealedContainerPieces {
     revision: u64,
-    fence: u64,
     branch_generation: u64,
     records: u64,
     groups: u32,
@@ -895,12 +889,10 @@ impl SealedContainerPieces {
     pub(in crate::runtime) fn new(
         staging: &SnapshotStaging,
         revision: u64,
-        fence: u64,
         branch_generation: u64,
     ) -> Self {
         Self {
             revision,
-            fence,
             branch_generation,
             records: 0,
             groups: 0,
@@ -1046,7 +1038,6 @@ impl SealedContainerPieces {
     ) -> Result<StagedPieces, Report<MaterializedSnapshotError>> {
         let header = materialized_container_header(
             self.revision,
-            self.fence,
             self.branch_generation,
             self.records,
             self.groups,
@@ -1067,14 +1058,12 @@ impl SealedContainerPieces {
 /// Native framing for a generation assembled from bounded external column sections.
 pub(crate) fn materialized_container_header(
     revision: u64,
-    fence: u64,
     branch_generation: u64,
     records: u64,
     groups: u32,
 ) -> Result<Vec<u8>, Report<MaterializedSnapshotError>> {
     let header = rkyv::to_bytes::<rkyv::rancor::Error>(&SealedSnapshotHeader {
         revision,
-        fence,
         branch_generation,
         records,
         groups,
@@ -1131,13 +1120,12 @@ pub(in crate::runtime) struct RestoredMaterializedRecord {
     pub(crate) row: RuntimeRow,
 }
 
-/// Everything a sealed snapshot restores into: the records, and the revision, fence and branch
-/// generation they belong to.
+/// Everything a sealed snapshot restores into: the records, and the revision and branch generation
+/// they belong to.
 #[derive(Debug, Clone)]
 pub(in crate::runtime) struct RestoredMaterializedSnapshot {
     pub(in crate::runtime) lineage: nervix_models::CheckpointLineage,
     pub(in crate::runtime) revision: u64,
-    pub(in crate::runtime) fence: u64,
     pub(in crate::runtime) branch_generation: u64,
     pub(in crate::runtime) records: Vec<RestoredMaterializedRecord>,
     _metadata_charge: Arc<nervix_execution::Reservation>,
@@ -1203,7 +1191,6 @@ impl RestoredMaterializedSnapshot {
         Self {
             lineage: nervix_models::CheckpointLineage::new(0),
             revision: generation.revision,
-            fence: generation.fence,
             branch_generation: generation.branch_generation,
             records: generation
                 .records
@@ -1465,7 +1452,6 @@ impl RestoredMaterializedSnapshot {
         Ok(OpenAttempt::Opened(Self {
             lineage: nervix_models::CheckpointLineage::new(0),
             revision: header.revision,
-            fence: header.fence,
             branch_generation: header.branch_generation,
             records,
             _metadata_charge: Arc::new(metadata_charge),

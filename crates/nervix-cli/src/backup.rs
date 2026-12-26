@@ -807,13 +807,12 @@ fn runtime_state_text(state: &DescribedRuntimeState) -> String {
         DescribedRuntimeState::Materialized {
             descriptor, groups, ..
         } => format!(
-            "  - materialized_relay={} records={} groups={} revision={} fence={} \
-             branch_generation={} schema_fingerprint={}",
+            "  - materialized_relay={} records={} groups={} revision={} branch_generation={} \
+             schema_fingerprint={}",
             descriptor.entity,
             descriptor.record_count,
             groups.len(),
             descriptor.revision,
-            descriptor.fence,
             descriptor.branch_generation,
             digest_hex(descriptor.schema.as_digest()),
         ),
@@ -1035,7 +1034,7 @@ fn runtime_state_json(state: &DescribedRuntimeState) -> Value {
         } => json!({
             "kind": "materialized_relay", "entity": descriptor.entity.as_str(),
             "schema_fingerprint": digest_hex(descriptor.schema.as_digest()), "revision": descriptor.revision,
-            "fence": descriptor.fence, "branch_generation": descriptor.branch_generation,
+            "branch_generation": descriptor.branch_generation,
             "record_count": descriptor.record_count, "descriptor": section_json(record),
             "groups": groups.iter().map(|group| json!({"record_count": group.record_count, "identities": section_json(&group.identities), "columns": section_json(&group.columns)})).collect::<Vec<_>>(),
         }),

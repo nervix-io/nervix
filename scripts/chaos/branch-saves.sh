@@ -4,6 +4,8 @@
 # domain, sending a step's records and waiting until they settled, moving the state snapshot interval,
 # a crash of every node between the two saves, and the ledgers its verdict reads. The scenario owns
 # its graph, its records, the order of its steps, a crash that spares nodes and its verdict.
+# replaced-replica, which judges the results of a window too, uses the records, observations and
+# ledgers without the interval and the crash.
 #
 # A processor saves the list of its branches one RUNTIME_STATE_SNAPSHOT_INTERVAL after its last save
 # or its start, as the interval stood then, while each branch's window saves on the interval in

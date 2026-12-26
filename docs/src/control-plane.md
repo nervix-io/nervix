@@ -84,9 +84,9 @@ defaults and inspection of these capabilities.
 Coordination guarantees use the committed parameter record: forced-recovery budgets, handoff
 reconciliation polling and readiness propagation. An operation captures its
 applicable values at admission. A polling tick never restarts or extends the operation's deadline.
-An entity gate, a paused domain's drain, a backup cut's drain, a DROP's report, a STOP's drain and
-a STOP's report ask every node at once, and each node replies, or announces its reading, as soon as
-it reaches the state they wait for. An exchange an operation sends
+An entity gate, a paused domain's drain, a backup cut's drain, a DROP's report, a STOP's drain, a
+STOP's report and a SYNC ask every node they wait for at once, and each node replies, or announces
+its reading, as soon as it reaches the state they wait for. An exchange an operation sends
 waits for its peer for as long as the peer lives, bounded only by the operation's remaining budget, as
 [Liveness And Deadlines](./interconnect.md#liveness-and-deadlines) states. Startup subscribes to
 gossip when it needs settings from a running peer and to committed parameter changes when it needs
@@ -650,7 +650,9 @@ client ingestors included, while all cluster nodes in that assignment are live.
 unrelated graph changes, cluster-node joins or uncordons, and soft placement changes do not restart
 their external sessions. `HTTP ENDPOINT`, `WEBSOCKETS ENDPOINT`, and `SYSLOG LISTENER` ingestors
 are the only ingestors whose assignments follow live membership, because their listeners execute
-on every cluster node.
+on every cluster node. A unit of any kind that has fewer replicas than
+`RUNTIME_STATE_REPLICA_COUNT` asks for keeps its primary and its replicas and gains the missing ones
+from the scheduler's present choice, as [Placement](placement.md#runtime-behavior) describes.
 
 Every relay unit is scheduled with one primary owner. Several declared partitions produce
 independent units. Ordinary relays have no replicas.
@@ -913,6 +915,50 @@ under its execution reference: its request is already held, its stop already end
 domain has started again since the command was admitted, the stop it requested is long over.
 [Stopping A Domain](./domains-and-time.md#stopping-a-domain) describes the statement and its
 answers, and [A Domain's Stop](./shutdown.md#a-domains-stop) the drain and the teardown.
+
+## Saving A Domain On Request
+
+A `SYNC` commits nothing. The leader runs it inside the request that sent it and keeps it in memory
+alone, so it takes no mutation lease and holds up no other change of the domain, and a domain's stop
+ends it instead of waiting for it. A leader that loses the leadership ends every `SYNC` it runs.
+What was saved by then stays saved and the statement can be run again, so the next leader has
+nothing to resume.
+
+Before it admits one, the leader waits until its state holds everything the leaders before it wrote
+to the log, so it misses neither a graph node nor a server that a unit moved to. The statement
+covers the graph nodes the domain has then, and of a graph node that runs on every server the part
+each of those servers keeps. The leader asks the servers of all covered partitions at once over the
+[drain exchange](./interconnect.md#drain-exchange), each to save its partition and to have the
+replicas confirm it, and it follows the committed schedule while the statement waits: a unit that a
+planned move hands over whole is asked about on its new server. A unit whose server left or
+restarted, or that a failover or a forced recovery placed elsewhere, is lost to the statement, which
+ends there. So is the part of a graph node on every server once its server restarted, shut down or
+was recorded as lost. A cordoned server goes on running its part and saves it. The restart of one
+server never changes what the leader asks the others.
+
+A unit waits while the leader prepares another server to take it over without a hand-over, because
+its own server is [recorded lost](./interconnect.md#judging-a-run-lost) or
+[runs no graph](#a-node-that-runs-no-graph). The next server goes on from a copy that is chosen
+during the preparation. The present one may still answer the leader all that time, but what it saves
+or hands to its replicas after the choice is not in that copy. So the leader keeps a list of the
+units it prepares a takeover of, each from before it asks the next server until the schedule is
+applied or given up. A schedule that is given up ends the wait. One that is applied gives the unit
+another owner, which loses it to the statement. A verdict alone holds nothing back, because the copy
+is still to be chosen then. The part that a server keeps of a graph node on every server never waits
+for a takeover, because no other server goes on from a copy of it.
+
+Once every partition reached the level, the leader has a majority confirm its leadership and then
+judges the newest committed schedule once more. A leader that was deposed without hearing of it
+would otherwise report a copy whose server the cluster had already replaced. Each look reads the
+list of prepared takeovers before the schedule. A takeover that is applied between the two reads
+shows in the schedule then, and one that begins after the look still finds every copy that the
+success rests on. A failure needs no such confirmation, because it promises nothing.
+
+`CANCEL '<id>'` of a running `SYNC` is a durable command like any other, but the leader ends the
+`SYNC` itself and commits nothing about it. `ENFORCE '<id>'` is refused. An id under which the
+leader runs no `SYNC` is decided by the consensus entry that [Stopping A Domain](#stopping-a-domain)
+describes. [Saving A Domain On Request](./domains-and-time.md#saving-a-domain-on-request) describes
+the statement and its answers.
 
 ## Backing Up A Domain
 
@@ -1222,9 +1268,9 @@ has a replica slot, the live former owner is the first replica candidate after t
 
 Every kind of graph node declares once, in the vocabulary beside the ownership state components,
 each state it keeps and whether a replica keeps a copy of it. Forced recovery, planned handoff,
-replica polling, backup capture and `DESCRIBE` read that declaration, and none of them keeps a list
-of kinds of its own. The declaration names every kind, so a new kind does not compile until it says
-what it keeps. A graph node keeps some states only under the configuration the table names.
+replica polling, backup capture, `SYNC` and `DESCRIBE` read that declaration, and none of them keeps
+a list of kinds of its own. The declaration names every kind, so a new kind does not compile until
+it says what it keeps. A graph node keeps some states only under the configuration the table names.
 
 | Graph node | State its replicas keep | State only its owner holds |
 | --- | --- | --- |
@@ -1244,8 +1290,9 @@ what it keeps. A graph node keeps some states only under the configuration the t
 Nothing saves a state only its owner holds, and no replica copies it, so a forced recovery cannot
 continue it. Each such state is known debt that only shrinks: the declaration names the open task
 that gives it a replica, and a test fails when one is added. [When The Former Owner Is
-Gone](shutdown.md#when-the-former-owner-is-gone) describes how a recovery reports it. What passes
-through relays, route buffers and collect buffers is not state of any kind here.
+Gone](shutdown.md#when-the-former-owner-is-gone) describes how a recovery reports it, and a `SYNC`
+[names it in its answer](domains-and-time.md#what-a-sync-covers). What passes through relays, route
+buffers and collect buffers is not state of any kind here.
 
 The copy of the rows a reorderer holds serves only an ending nobody planned so far: the loss of its
 server, or a stop that was enforced. A planned handoff, a graceful stop and a change of the
@@ -1554,6 +1601,10 @@ runs every held unit where the committed schedule places it. Until then its sour
 its producers stay fenced, whoever ended the hold and however slowly the participant applies the
 move. A participant that is cut off from the cluster's majority learns of no end and keeps the moved
 part held until it reaches the majority again; its records wait meanwhile, and none is lost.
+
+A coordinator can also give a move up while its source still captures a processor. The source then
+stays frozen a little longer than the hold, until the branch that is just [handing
+over](data-plane-concurrency.md#ownership-handoff-drain-before-freeze) is done.
 
 The write that commits a planned move carries the leadership, its node and its term, under which the
 hold was taken, and consensus refuses it under any other. A coordinator that lost its leadership and

@@ -56,6 +56,7 @@ async fn report_of_dispatched_input(
             template: &template,
             domain_clock,
             course: &course_that_runs_on(),
+            saves: &UnitSaves::default(),
             stop: &stop,
             tenure: &staying_unit(),
         },

@@ -16,7 +16,8 @@
     nervix::context(
         recurring,
         reason = "a replica task's catch-up round runs when the task starts, on every offer of \
-                  the owner that wakes it, and on a schedule one of its branches waits for"
+                  the owner that wakes it, when a sync finds this node's copy behind, and on a \
+                  schedule one of its branches waits for"
     )
 )]
 
@@ -43,6 +44,9 @@ use crate::runtime::branch_lifecycle_state::NamedBranches;
 pub(in crate::runtime) trait StateOwner: Send + Sync {
     /// The node that owns the state.
     fn node(&self) -> &ClusterNodeName;
+
+    /// The node that asks, which keeps a copy of the state.
+    fn replica(&self) -> &ClusterNodeName;
 
     /// The owner's checkpoint of `placement` when it holds one newer than `after_lsm`, received
     /// into this replica's store one chunk at a time.
@@ -84,6 +88,7 @@ pub(in crate::runtime) trait StateOwner: Send + Sync {
 pub(in crate::runtime) struct RemoteStateOwner {
     runtime: Runtime,
     node: ClusterNodeName,
+    replica: ClusterNodeName,
     /// What this replica holds of the entity, read once more when the owner missed an
     /// acknowledgement.
     lifecycle: Arc<ReplicatedBranchLifecycle>,
@@ -95,15 +100,19 @@ pub(in crate::runtime) struct RemoteStateOwner {
 }
 
 impl RemoteStateOwner {
+    /// The owner `node`, which `runtime` asks as the node `replica` for the entity it keeps in
+    /// `lifecycle`.
     pub(in crate::runtime) fn new(
         runtime: Runtime,
         node: ClusterNodeName,
+        replica: ClusterNodeName,
         lifecycle: Arc<ReplicatedBranchLifecycle>,
         stop: watch::Receiver<bool>,
     ) -> Self {
         Self {
             runtime,
             node,
+            replica,
             lifecycle,
             stop,
             replica_ended: CancellationToken::new(),
@@ -120,6 +129,10 @@ impl Drop for RemoteStateOwner {
 impl StateOwner for RemoteStateOwner {
     fn node(&self) -> &ClusterNodeName {
         &self.node
+    }
+
+    fn replica(&self) -> &ClusterNodeName {
+        &self.replica
     }
 
     async fn checkpoint_after(
@@ -230,7 +243,8 @@ impl StateOwner for RemoteStateOwner {
 pub(in crate::runtime) enum CatchUpRound {
     /// The task's first round, which learns everything the owner holds.
     First,
-    /// The owner's offer of a checkpoint or of what changed among the entity's branches.
+    /// The owner's offer of a checkpoint or of what changed among the entity's branches, or a sync
+    /// that finds this node's copy behind.
     Offered,
     /// The schedule this node installed while a branch waited for the one that names its state.
     Scheduled,
@@ -264,10 +278,13 @@ impl Runtime {
         let announced = lifecycle.take_announcements();
         // An owner's offer of what changed among the entity's branches names the lifecycle its
         // replicas are to hold and how far its catalog reached, so a round it alone starts asks only
-        // for what this replica lacks of either. Every other round asks for both.
+        // for what this replica lacks of either, unless a sync wants the newest of both. Every other
+        // round asks for both.
         let offered = match round {
             CatchUpRound::First | CatchUpRound::Scheduled => None,
-            CatchUpRound::Offered if announced.lifecycle.is_some() => None,
+            CatchUpRound::Offered if announced.lifecycle.is_some() || announced.newest_wanted => {
+                None
+            }
             CatchUpRound::Offered => announced.changed,
         };
         let held_lifecycle = lifecycle.latest().map(|held| held.revision());
@@ -507,9 +524,17 @@ impl Runtime {
             .await
         {
             Ok(Some(received)) => received,
+            // A state begins at revision zero, and a guest that has not saved yet has no copy to
+            // give. Its first save comes with a later revision, which this node then asks for.
+            Ok(None) if step.target.lsm == 0 => {
+                return StepOutcome::Settled(Held::NothingSaved(step.target));
+            }
             Ok(None) => return StepOutcome::Settled(held),
             Err(error) => {
                 warn!(error = %format_args!("{error:#}"), "failed to sync replicated branch state");
+                // No offer has this node fetch a copy again that arrived damaged or that its store
+                // failed to take: the replica refuses later offers in this history. A sync that
+                // waits for the copy still asks for it again.
                 if StateReplicationError::declines_later_offers(&error) {
                     return StepOutcome::NotKept(held);
                 }
@@ -552,6 +577,10 @@ impl Runtime {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "in_process_owner.rs"]
+pub(super) mod in_process_owner;
 
 #[cfg(test)]
 #[path = "replica_catch_up_tests.rs"]

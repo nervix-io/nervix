@@ -314,8 +314,8 @@ impl HeldPortion {
         let rows_schema = schemas.rows();
         let order_schema = StdArc::clone(&schemas.order);
         Ok(LaidOutPortion {
-            rows: MaterializedGeneration::new(revision, 0, incarnation, rows_schema, rows),
-            order: MaterializedGeneration::new(revision, 0, incarnation, order_schema, order),
+            rows: MaterializedGeneration::new(revision, incarnation, rows_schema, rows),
+            order: MaterializedGeneration::new(revision, incarnation, order_schema, order),
             row_count: self.rows.arch_into(),
             _charge: charge,
         })

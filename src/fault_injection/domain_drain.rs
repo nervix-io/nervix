@@ -4,8 +4,8 @@
 //! - **Owns.** A scenario's observation that the drain of a paused domain, or of a backup cut,
 //!   found some node still holding work, a paused domain's drain a scenario forces to time out
 //!   and the execution each such timeout refuses, the questions of those drains, of a drop's
-//!   report and of a domain's stop, that a test holds on one node as they arrive, and the count of
-//!   questions a stopping domain's owner asked its nodes.
+//!   report, of a domain's stop and of a `SYNC`, that a test holds on one node as they arrive, and
+//!   the count of questions a stopping domain's owner asked its nodes.
 //! - **Depends on.** Vocabulary identities, the durable domain mutation owner, the drain
 //!   exchange's questions and the shared test pause.
 //! - **Must not know.** Domain pauses, backup cuts or the runtime.
@@ -74,6 +74,10 @@ pub enum HeldDomainQuestion {
     StateChange,
     /// One step of the rehearsal of a failed partition topology publication.
     PublicationRehearsal,
+    /// The leader's question that has a unit's owner save the unit and see it copied.
+    UnitSync,
+    /// The owner's question that has a replica copy what the owner saved of a unit.
+    UnitCopy,
 }
 
 impl HeldDomainQuestion {
@@ -91,6 +95,8 @@ impl HeldDomainQuestion {
             DrainWatch::RecordDelivery(_) => Some(Self::RecordDelivery),
             DrainWatch::StateChange(_) => Some(Self::StateChange),
             DrainWatch::PublicationRehearsal(_) => Some(Self::PublicationRehearsal),
+            DrainWatch::UnitSync(_) => Some(Self::UnitSync),
+            DrainWatch::UnitCopy(_) => Some(Self::UnitCopy),
         }
     }
 }

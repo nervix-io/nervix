@@ -1014,6 +1014,7 @@ impl Statement {
                 None => "STOP;".to_string(),
                 Some(limit) => format!("STOP {};", wait_limit_clause(limit)),
             }),
+            Self::SyncDomain(sync) => Ok(sync.to_canonical_plexus()),
             Self::ResolveOperation(resolve) => Ok(format!(
                 "{} {};",
                 resolve.resolution.keyword(),

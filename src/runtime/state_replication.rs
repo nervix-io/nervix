@@ -146,10 +146,14 @@ use renewed_offers::{NamedReplicas, RenewedOffers};
 pub(in crate::runtime) use replica_acknowledgement::ReplicaAcknowledgementGates;
 use replica_acknowledgement::replica_told_to_stop;
 use replica_branch_checkpoints::{BranchStep, Held, ReplicaBranchCheckpoints, StepOutcome};
+#[cfg(all(test, feature = "shuttle"))]
+pub(in crate::runtime) use replica_catch_up::in_process_owner::InProcessOwner;
 use replica_catch_up::{CatchUpRound, RemoteStateOwner, StateOwner};
 pub(in crate::runtime) use replica_readiness::ReplicaReadinessLedger;
 use routing::ReplicatedState;
 pub(crate) use routing::StateReplicationRequest;
+#[cfg(all(test, feature = "shuttle"))]
+pub(in crate::runtime) use tasks::FollowedEntity;
 pub(in crate::runtime) use tasks::{CheckpointWriter, StateSnapshotTasks};
 use unit_lineages::UnitHistory;
 pub(in crate::runtime) use unit_lineages::UnitLineages;
@@ -173,23 +177,6 @@ impl Runtime {
                 Err(observed) => current = observed,
             }
         }
-    }
-
-    /// Announces that a branch lifecycle became readable on this node, once it is.
-    pub(super) fn announce_branch_lifecycles(&self) {
-        self.inner
-            .branch_lifecycle_installs
-            .send_modify(|installed| {
-                *installed = installed
-                    .checked_add(1)
-                    .assured("a node installs fewer than 2^64 branch lifecycles");
-            });
-    }
-
-    /// The announcements of every branch lifecycle that becomes readable on this node. A waiter
-    /// subscribes before it reads the lifecycle it waits for.
-    pub(super) fn branch_lifecycle_installs(&self) -> watch::Receiver<u64> {
-        self.inner.branch_lifecycle_installs.subscribe()
     }
 
     /// The branch lifecycle a task restoring `placement` installs: the checkpoint an ownership
@@ -439,19 +426,11 @@ impl Runtime {
 
     /// Check the retained assignment again after storage work, before publishing a replica copy.
     fn require_replica_assignment(
-        &self,
-        owner: &ClusterNodeName,
+        owner: &impl StateOwner,
         placement: &RuntimeStatePlacement,
         lifecycle: &ReplicatedBranchLifecycle,
     ) -> RuntimeStateResult<()> {
-        let dispatcher = self.inner.remote_dispatcher.load();
-        let current = match dispatcher.as_deref() {
-            Some(dispatcher) => {
-                lifecycle.replicates_from(placement, dispatcher.local_node_id(), owner)
-            }
-            None => false,
-        };
-        if !current {
+        if !lifecycle.replicates_from(placement, owner.replica(), owner.node()) {
             return Err(Report::new(RuntimeStateOperationError::Authority));
         }
         Ok(())
@@ -461,11 +440,11 @@ impl Runtime {
     /// the owner sent.
     fn verify_replica_copy(
         &self,
-        owner: &ClusterNodeName,
+        owner: &impl StateOwner,
         placement: &RuntimeStatePlacement,
         lifecycle: &ReplicatedBranchLifecycle,
     ) -> RuntimeStateResult<()> {
-        self.require_replica_assignment(owner, placement, lifecycle)?;
+        Self::require_replica_assignment(owner, placement, lifecycle)?;
         if self
             .inner
             .fault_injection
@@ -483,14 +462,16 @@ impl Runtime {
         Ok(())
     }
 
+    /// Refuse a checkpoint `owner` sent of `placement` unless this node still replicates the
+    /// placement from that owner and the checkpoint is one of the placement.
     fn verify_replica_checkpoint(
         &self,
-        owner: &ClusterNodeName,
+        owner: &impl StateOwner,
         placement: &RuntimeStatePlacement,
         snapshot: &PersistedRuntimeStateEntry,
         lifecycle: &ReplicatedBranchLifecycle,
     ) -> RuntimeStateResult<()> {
-        self.require_replica_assignment(owner, placement, lifecycle)?;
+        Self::require_replica_assignment(owner, placement, lifecycle)?;
         if self
             .inner
             .fault_injection
@@ -536,7 +517,7 @@ impl Runtime {
         // The copy's length and digest matched the owner's description as it arrived, so it holds
         // the owner's exact bytes. It is decoded once, when its unit starts on this node, which is
         // the only time this node holds all of it.
-        self.verify_replica_copy(owner.node(), placement, lifecycle)?;
+        self.verify_replica_copy(owner, placement, lifecycle)?;
         if placement.branch_key.is_some() {
             let named = lifecycle
                 .names(placement.branch_key.as_ref())
@@ -573,7 +554,7 @@ impl Runtime {
             }
             return Ok(stored);
         };
-        self.require_replica_assignment(owner.node(), placement, lifecycle)?;
+        Self::require_replica_assignment(owner, placement, lifecycle)?;
         lifecycle.hold_passive_checkpoint(placement, revision);
         owner.acknowledge(placement, revision);
         Ok(Held::Revision(revision))
@@ -596,7 +577,7 @@ impl Runtime {
         snapshot: PersistedRuntimeStateEntry,
         lifecycle: &ReplicatedBranchLifecycle,
     ) -> RuntimeStateResult<()> {
-        self.verify_replica_checkpoint(owner.node(), placement, &snapshot, lifecycle)?;
+        self.verify_replica_checkpoint(owner, placement, &snapshot, lifecycle)?;
         if let Some(held) = lifecycle.latest()
             && held.revision() >= snapshot.revision()
         {
@@ -618,7 +599,7 @@ impl Runtime {
                     let Some(stored) = stored else {
                         return Ok(());
                     };
-                    self.require_replica_assignment(owner.node(), placement, lifecycle)?;
+                    Self::require_replica_assignment(owner, placement, lifecycle)?;
                     let stored_revision = stored.revision();
                     self.install_replica_branch_lru_snapshot(placement, lifecycle, stored)?;
                     return self
@@ -629,7 +610,7 @@ impl Runtime {
             }
             None => snapshot,
         };
-        self.require_replica_assignment(owner.node(), placement, lifecycle)?;
+        Self::require_replica_assignment(owner, placement, lifecycle)?;
         let revision = snapshot.revision();
         self.install_replica_branch_lru_snapshot(placement, lifecycle, snapshot)?;
         if self.inner.state_store.is_some() {
@@ -702,25 +683,29 @@ impl Runtime {
         Ok(())
     }
 
-    /// Wait for what should make a replica task synchronize again: its first synchronization, or
-    /// the owner offering a newer checkpoint through `replication`. Returns `false` once the task
-    /// should stop.
+    /// Wait for what should make a replica task synchronize again: its first synchronization, the
+    /// owner offering a newer checkpoint, or a sync that finds this node's copy behind, both
+    /// through `replication`. Returns `false` once the task should stop.
     ///
     /// The owner offers each newer checkpoint until it is delivered, and a replica that cannot take
     /// an offer tells the owner so and says when it can again, which has the owner offer its newest
     /// checkpoint then. So nothing else has to wake a replica task, except after it took an offer
     /// of a state its schedule does not name yet, as the task of a branch-keyed entity can.
+    ///
+    /// A task that waits here again has finished a round, which it tells a sync through `copies`.
     async fn wait_for_state_replica_sync_trigger(
         &self,
         shutdown_rx: &mut watch::Receiver<bool>,
         replication: &CheckpointReplication,
+        copies: &UnitCopies,
         initial_sync_pending: bool,
     ) -> bool {
-        if initial_sync_pending
-            && !self
-                .inner
-                .fault_injection
-                .state_replicas_skip_first_synchronization()
+        if !initial_sync_pending {
+            copies.finish_round();
+        } else if !self
+            .inner
+            .fault_injection
+            .state_replicas_skip_first_synchronization()
         {
             return true;
         }
@@ -2904,6 +2889,13 @@ mod relay_writer_tests;
 
 #[cfg(test)]
 mod replica_and_owner_fixtures;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod replica_save_tests;
 
 #[cfg(all(test, not(feature = "loom")))]
 mod schedule_installation_tests;

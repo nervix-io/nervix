@@ -4,15 +4,17 @@
 //!
 //! - **Owns.** Installing every branch a processor's branch lifecycle checkpoint or its previous
 //!   task's handoff names, all of them or none, except a branch the checkpoint names although
-//!   another unit has its newest state; releasing that lifecycle only once they are installed;
-//!   building them on executor work that waits for capacity instead of being refused, while telling
-//!   the task when it waits so that the task answers its commands meanwhile; when the owners of the
-//!   lists that decide about the restored branches are asked about them; and what a failed attempt
-//!   waits for before the next one.
+//!   another unit has its newest state; releasing that lifecycle only once they are installed, and
+//!   telling the unit's replicas of it again then; building the branches on executor work that
+//!   waits for capacity instead of being refused, while telling the task when it waits so that the
+//!   task answers its commands meanwhile; when the owners of the lists that decide about the
+//!   restored branches are asked about them; and what a failed attempt waits for before the next
+//!   one.
 //! - **Depends on.** Planned processor templates, processor branch startup, the runtime's
-//!   restorable branch lifecycle, the confirmation of its branch lists, what the unit's partition
-//!   tells of the keys the unit can have claimed, the bounded executor's capacity waits and the
-//!   runtime's announcements of published state assignments and installed branch lifecycles.
+//!   restorable branch lifecycle, the save of a unit's branch list, the confirmation of the lists
+//!   that decide about its branches, what the unit's partition tells of the keys the unit can have
+//!   claimed, the bounded executor's capacity waits and the runtime's announcements of published
+//!   state assignments and installed branch lifecycles.
 //! - **Must not know.** Plexus text, control-plane transactions, consensus, or connector protocols.
 //!
 //! An attempt that fails because what it reads has not arrived on this node yet waits for it: a
@@ -43,6 +45,7 @@ use error_stack::ResultExt as _;
 use nervix_execution::CapacityWaits;
 
 use super::{
+    branch_runtime::save_restored_branch_list,
     capacity_attempt::CapacityAttempt,
     parametrizer_partition::{PriorClaim, TableAtRead, TableBeforeRead},
     partition_claims::UnitPartitionTransition,
@@ -381,9 +384,9 @@ impl PendingProcessorBranchRestore {
         claims
     }
 
-    /// Install every branch `attempt` built into `instances` and release the lifecycle that names
-    /// them, all of them or none. Returns what the unit still has to compare with its partition's
-    /// list of branches.
+    /// Install every branch `attempt` built into `instances`, all of them or none, release the
+    /// lifecycle that names them and tell the unit's replicas of it. Returns what the unit still
+    /// has to compare with its partition's list of branches.
     ///
     /// A failed attempt leaves `instances`, the lifecycle and the handed-over input as they were,
     /// and the next attempt waits for what can end the failure.
@@ -426,20 +429,58 @@ impl PendingProcessorBranchRestore {
                 confirmation,
             });
         };
-        let InstalledBranches {
-            offered,
-            copies_await_list,
-        } = built.start(context, template, instances, &mut self.source);
-        // The restored lifecycle is the one this node last persisted or had transferred to it, so
-        // the task writes it again only once it changes. One that the unit's replicas may not have
-        // been told of counts as changed: the unit's next periodic snapshot tells them.
-        if let Some(offered) = offered {
-            *last_persisted_lru_lsm = offered;
-        }
+        let installed = built.start(context, template, instances, &mut self.source);
+        installed.tell_replicas(context, template, instances, last_persisted_lru_lsm);
         Ok(FinishedRestore {
-            copies_await_list,
+            copies_await_list: installed.copies_await_list,
             confirmation,
         })
+    }
+}
+
+impl InstalledBranches {
+    /// Tell the unit's replicas of the lifecycle these branches resumed, and leave in
+    /// `last_persisted_lru_lsm` the revision they were told of last.
+    ///
+    /// A replica takes a branch's state only once it holds a lifecycle that names the branch, and it
+    /// is sent only what this process published. Branches that take no input do not change their
+    /// lifecycle, so a replica assigned since the process started would keep nothing of them until
+    /// their next input. The lifecycle a previous task of the unit in this process published is
+    /// neither stored nor published again, unless the task was cut off before it stored it.
+    ///
+    /// A lifecycle that the replicas may not have been told of before counts as changed: the unit's
+    /// next periodic snapshot tells them, which is no sooner than they are to hear of a key it no
+    /// longer names.
+    fn tell_replicas(
+        &self,
+        context: &ProcessorRuntimeContext,
+        template: &BranchTemplate,
+        instances: &ProcessorBranches,
+        last_persisted_lru_lsm: &mut u64,
+    ) {
+        let Some(offered) = self.offered else {
+            return;
+        };
+        *last_persisted_lru_lsm = offered;
+        if offered != instances.version() {
+            return;
+        }
+        if let Err(error) = save_restored_branch_list(
+            &context.runtime_handle,
+            &context.domain,
+            template,
+            instances,
+            last_persisted_lru_lsm,
+        ) {
+            // The unit's next lifecycle snapshot stores and publishes it instead.
+            *last_persisted_lru_lsm = 0;
+            warn!(
+                domain = context.domain.as_str(),
+                processor = template.owner.node.identifier.as_str(),
+                error = %format_args!("{error:#}"),
+                "failed to publish the restored branches of a processor to its replicas"
+            );
+        }
     }
 }
 

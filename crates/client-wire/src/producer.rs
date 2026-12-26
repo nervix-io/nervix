@@ -25,7 +25,9 @@ use nervix_models::{
 };
 
 use crate::{
-    codec::{Decoder, EncodedUnion, Encoder, WireDecodeError, WireEncodeError, wire_enum},
+    codec::{
+        Decoder, EncodedUnion, Encoder, WireDecodeError, WireEncodeError, wire_enum, wire_nanos,
+    },
     common::RequestId,
     frame::{ClientFrame, EncodedFrame, ServerFrame, VerifiedFrame},
     limits::SessionLimits,
@@ -655,14 +657,9 @@ impl ProducerOpened {
     }
 }
 
-/// A duration in whole nanoseconds, which is how the schema carries every policy duration.
+/// A policy duration in whole nanoseconds, never zero.
 fn encode_nanos(field: &'static str, duration: Duration) -> Result<u64, Report<WireEncodeError>> {
-    let Ok(nanos) = u64::try_from(duration.as_nanos()) else {
-        return Err(Report::new(WireEncodeError::InvalidValue {
-            field,
-            kind: "duration of at most u64::MAX nanoseconds",
-        }));
-    };
+    let nanos = wire_nanos(field, duration)?;
     if nanos == 0 {
         return Err(Report::new(WireEncodeError::InvalidValue {
             field,
