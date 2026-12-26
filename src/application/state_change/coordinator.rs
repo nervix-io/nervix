@@ -25,13 +25,13 @@ use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use nervix_consensus::ConsensusRuntimeState;
 use nervix_interconnect::state_change::{
     HolderVisit, StartStateChangeRequest, StateChangeRunEnding, StateChangeScope, StateTableChange,
-    VISITED_KEYS_MAX, VisitedKey,
+    VISITED_BYTES_MAX, VISITED_KEYS_MAX, VisitedKey,
 };
 use nervix_models::{
-    BranchKeyFingerprint, ChangeState, CheckpointLineage, ClusterNodeName, CoordinationIdentity,
-    DomainName, FailedBranchChanges, HolderStart, KeyVisit, PartitionChangeOutcome,
-    PartitionStateChange, StateChangeCancellation, StateChangeCounts, StateChangeFailure,
-    StateChangeReport, Unit,
+    BranchKeyFingerprint, BranchKeyPosition, ChangeState, CheckpointLineage, ClusterNodeName,
+    CoordinationIdentity, DomainName, FailedBranchChanges, HolderStart, KeyVisit,
+    PartitionChangeOutcome, PartitionStateChange, StateChangeCancellation, StateChangeCounts,
+    StateChangeFailure, StateChangeReport, Unit,
 };
 use nervix_primitives::{
     sync::{Arc, CancellationToken, watch},
@@ -160,22 +160,34 @@ impl SessionServiceImpl {
         change: &StateTableChange,
         units: &TargetUnits,
     ) -> error_stack::Result<(), StateChangeRefusal> {
+        #[cfg_attr(
+            nervix_lint,
+            nervix::constant(
+                fixed,
+                reason = "worst-case cursor reserve checked alongside the statement before it runs"
+            )
+        )]
+        const CURSOR_RESERVE_BYTES: usize = 64;
         let last_key = BranchKeyFingerprint::new([u8::MAX; 32]);
+        let cursor = BranchKeyPosition::new(vec![u8::MAX; CURSOR_RESERVE_BYTES]);
         let mut visits = Vec::new();
         if units.moving.is_some() {
-            // Each visit from another unit takes the most room.
+            // One visit per key up to the step's byte bound takes the most header overhead.
+            let sample = VisitedKey {
+                position: BranchKeyPosition::new(Vec::new()),
+                fingerprint: last_key,
+                visit: KeyVisit::Settled,
+            };
+            let count = (VISITED_BYTES_MAX / sample.budget_bytes()).min(VISITED_KEYS_MAX);
             visits.resize(
-                VISITED_KEYS_MAX,
+                count,
                 HolderVisit {
                     holder: Unit::SINGLE,
                     start: HolderStart {
                         lineage: CheckpointLineage::new(u64::MAX),
                         sequence: u64::MAX,
                     },
-                    keys: vec![VisitedKey {
-                        fingerprint: last_key,
-                        visit: KeyVisit::Settled,
-                    }],
+                    keys: vec![sample],
                 },
             );
         }
@@ -188,8 +200,8 @@ impl SessionServiceImpl {
             unit: Unit::SINGLE,
             change: change.clone(),
             scope: StateChangeScope::Placed {
-                after: Some(last_key),
-                through: Some(last_key),
+                after: Some(cursor.clone()),
+                through: Some(cursor),
                 visits,
             },
         };
@@ -230,7 +242,7 @@ impl SessionServiceImpl {
                 outcome: PartitionChangeOutcome::Applied,
             });
         }
-        let mut rounds = ChangeRounds::over(&units, VISITED_KEYS_MAX);
+        let mut rounds = ChangeRounds::over(&units, VISITED_KEYS_MAX, VISITED_BYTES_MAX);
         let committed = watch::Sender::new(SeenState::first(state, &change));
         let mut statement = RunningStatement {
             service: self,
@@ -549,7 +561,7 @@ impl Progress {
     }
 
     /// Records that every branch up to `position` is done, wherever the unit runs next.
-    fn go_on_behind(&mut self, position: Option<BranchKeyFingerprint>) {
+    fn go_on_behind(&mut self, position: Option<BranchKeyPosition>) {
         match &mut self.left {
             StateChangeScope::Placed { after, .. } | StateChangeScope::Misplaced { after } => {
                 *after = position;
@@ -572,7 +584,7 @@ enum PartEnding {
     /// last ones when nothing follows.
     Visited {
         visit: HolderVisit,
-        through: Option<BranchKeyFingerprint>,
+        through: Option<BranchKeyPosition>,
     },
     /// The statement was cancelled, or a commit changed its target.
     CutShort,
