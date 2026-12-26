@@ -172,6 +172,7 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
         epoch: nervix_models::PartitionEpochNumber::FIRST.next(),
         current: RelayPartitioning::of_partitions(partitions(8)),
         previous: RelayPartitioning::of_partitions(partitions(4)),
+        holding: Default::default(),
         unit,
     };
     fixture.template.owner = NodeUnitRef::new(fixture.template.owner.node.clone(), unit);

@@ -49,7 +49,7 @@ mod node_capacity;
 mod node_rules;
 pub(crate) mod node_selector;
 mod ownership_fingerprint;
-mod partition_epochs;
+pub(crate) mod partition_epochs;
 mod partition_topology;
 mod placement;
 mod processor_plan;
@@ -100,6 +100,8 @@ pub(crate) use entrypoint_plan::{
 /// `pub(in crate::registry)` or narrower, so the control plane reaches the registry only through
 /// the names below.
 pub(crate) use error::RegistryError;
+#[cfg(test)]
+pub(crate) use execution_revision::NodePartitionTransition;
 pub(crate) use execution_revision::{
     CommittedRevision, DynamicExecutionUpdate, EntitySwapExecution, ExecutionDelta, ExecutionNode,
     ExecutionRevision, ExecutionRevisionError, ExecutionUnit, InstalledSchedule,

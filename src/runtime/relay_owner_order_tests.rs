@@ -82,6 +82,31 @@ async fn each_batch_that_leaves_any_owner_has_the_time_of_one_batch() {
 }
 
 #[nervix_primitives::test(start_paused = true)]
+async fn each_part_of_a_batch_that_leaves_an_owner_has_the_time_of_one_batch() {
+    let (orders, followed) = watch::channel(RelayOwnerOrder::Serve);
+    // An owner that serves on tells nobody of the parts that leave it.
+    RelayOwnerOrder::part_left(&followed);
+    let (order, mut answers) = RelayOwnerOrder::to_hand_on(owners(["orders"]));
+    let hand_on = hand_on(&order);
+    orders.send_replace(order);
+    let answering = nervix_primitives::task::spawn(async move {
+        for _ in 0..5 {
+            sleep(PER_BATCH * 4 / 5).await;
+            RelayOwnerOrder::part_left(&followed);
+        }
+        hand_on.emptied(&owner("orders"));
+    });
+
+    let began = Instant::now();
+    assert_eq!(
+        answers.until_emptied(PER_BATCH).await,
+        RelayOwnerHandOnOutcome::Emptied
+    );
+    assert_eq!(began.elapsed(), PER_BATCH * 4);
+    assert!(answering.await.is_ok());
+}
+
+#[nervix_primitives::test(start_paused = true)]
 async fn an_order_nothing_leaves_under_names_an_owner_that_may_still_hold_batches() {
     let (order, mut answers) = RelayOwnerOrder::to_hand_on(owners(["orders", "returns"]));
     let hand_on = hand_on(&order);

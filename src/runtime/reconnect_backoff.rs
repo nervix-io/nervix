@@ -62,6 +62,9 @@ impl SharedRemoteAckTiming {
     /// `future` still pending. Unlike [`Self::keep_alive_while`] it reports nothing up front, so
     /// work that ends within one interval, as a relay delivery ordinarily does, reports nothing at
     /// all.
+    ///
+    /// Large work is best handed over pinned. Handed over by value it is kept twice, as this
+    /// call's argument and where the call awaits it.
     #[cfg_attr(
         nervix_lint,
         nervix::context(

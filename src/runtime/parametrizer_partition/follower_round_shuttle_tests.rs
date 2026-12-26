@@ -507,6 +507,7 @@ fn transition_into(service: &ParametrizerPartitionService) -> UnitPartitionTrans
         epoch: service.subject.epoch,
         current: RelayPartitioning::Whole,
         previous: RelayPartitioning::Whole,
+        holding: Default::default(),
         unit: service.subject.unit,
     }
 }
