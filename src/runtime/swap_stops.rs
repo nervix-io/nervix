@@ -254,7 +254,13 @@ impl Runtime {
             for unit in ingestor.units {
                 nervix_primitives::task::consume_budget().await;
                 self.keep_ingestor_listener(revision, &ingestor.name, unit, stops.local_node_id);
-                self.stop_ingestor_unit(domain, &ingestor.name, unit, RouteStop::Finish)
+                let route_stop = Self::ingestor_swap_route_stop(
+                    revision,
+                    &ingestor.name,
+                    unit,
+                    stops.local_node_id,
+                );
+                self.stop_ingestor_unit(domain, &ingestor.name, unit, route_stop)
                     .await
                     .change_context_lazy(|| RuntimeError::build_domain_execution(domain))?;
                 journal.step(step).record_stopped(unit);
@@ -518,7 +524,7 @@ impl Runtime {
         }
         match part.kind {
             ModelKind::Reingestor => {
-                self.stop_swapped_reingestor(domain, part, revision, journal)
+                self.stop_swapped_reingestor(domain, part, revision, stops.local_node_id, journal)
                     .await?;
                 // Where the reingestor does not run here, the swap reaches its fault once it starts
                 // the replacement.

@@ -47,6 +47,11 @@ pub(in crate::runtime) enum RouteStop {
     /// snapshot and removes its branches. It asks the owner of a branch's partition for as long as
     /// that owner can still answer.
     Finish,
+    /// An in-place swap replaces this unit with a local successor on this same node. Any batch
+    /// already admitted flushes normally; any batch whose partition owner rests (for example, a
+    /// former partition epoch superseded by a new partition count) is carried in order to the
+    /// replacement route so this node can finish switching without refusing or dropping records.
+    ReplaceInPlace,
     /// The route ends because its domain leaves this node. It finishes as [`Self::Finish`] says,
     /// but asks a partition's owner once at most, and not at all when the domain's plan has already
     /// left the node: the owner can run the domain's next plan by now, or be stopping itself.
@@ -55,6 +60,144 @@ pub(in crate::runtime) enum RouteStop {
     /// batch the route still holds or has not taken yet is refused with a reason, and the route
     /// still writes its final branch snapshot and removes its branches.
     Now,
+}
+
+/// Identifies one parametrized route across an in-place unit swap on this node.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(in crate::runtime) struct CarriedRouteKey {
+    pub(in crate::runtime) domain: DomainName,
+    pub(in crate::runtime) owner: NodeUnitRef,
+    pub(in crate::runtime) root_relay: RelayName,
+}
+
+/// One route item carried from an outgoing ingestor or reingestor route to its local replacement.
+pub(in crate::runtime) enum CarriedRouteItem {
+    Prepared(RelayRecordBatch),
+    Raw(EntrypointInput),
+}
+
+impl CarriedRouteItem {
+    fn acks(&self) -> &[AckSet] {
+        match self {
+            Self::Prepared(batch) => &batch.acks,
+            Self::Raw(input) => &input.acks,
+        }
+    }
+
+    pub(super) fn is_abandoned(&self) -> bool {
+        let acks = self.acks();
+        !acks.is_empty() && acks.iter().all(AckSet::is_abandoned)
+    }
+
+    pub(super) fn refuse(&self, reason: &str) {
+        for ack in self.acks() {
+            ack.no_ack(reason);
+        }
+    }
+}
+
+impl Runtime {
+    /// Appends non-abandoned carried route items for `key` so the local replacement route processes
+    /// them first in FIFO order.
+    pub(in crate::runtime) fn store_carried_route_items(
+        &self,
+        key: CarriedRouteKey,
+        items: std::collections::VecDeque<CarriedRouteItem>,
+    ) {
+        let kept = items
+            .into_iter()
+            .filter(|item| !item.is_abandoned())
+            .collect::<std::collections::VecDeque<_>>();
+        if kept.is_empty() {
+            return;
+        }
+        self.inner
+            .carried_route_items
+            .entry(key)
+            .or_default()
+            .extend(kept);
+    }
+
+    /// Prepends non-abandoned carried route items ahead of any already queued for `key` (for
+    /// batches that had already been handed to branch execution before an in-place swap).
+    pub(in crate::runtime) fn prepend_carried_route_items(
+        &self,
+        key: CarriedRouteKey,
+        items: std::collections::VecDeque<CarriedRouteItem>,
+    ) {
+        let kept = items
+            .into_iter()
+            .filter(|item| !item.is_abandoned())
+            .collect::<Vec<_>>();
+        if kept.is_empty() {
+            return;
+        }
+        let mut entry = self.inner.carried_route_items.entry(key).or_default();
+        for item in kept.into_iter().rev() {
+            entry.push_front(item);
+        }
+    }
+
+    /// Takes any items carried from the outgoing copy of `key`.
+    pub(in crate::runtime) fn take_carried_route_items(
+        &self,
+        key: &CarriedRouteKey,
+    ) -> std::collections::VecDeque<CarriedRouteItem> {
+        self.inner
+            .carried_route_items
+            .remove(key)
+            .map(|(_, items)| items)
+            .unwrap_or_default()
+    }
+
+    /// Refuses and removes any carried route items belonging to `domain`.
+    pub(in crate::runtime) fn clear_carried_route_items_for_domain(
+        &self,
+        domain: &DomainName,
+        reason: &str,
+    ) {
+        let keys = self
+            .inner
+            .carried_route_items
+            .iter()
+            .filter(|entry| &entry.key().domain == domain)
+            .map(|entry| entry.key().clone())
+            .collect::<Vec<_>>();
+        for key in keys {
+            if let Some((_, items)) = self.inner.carried_route_items.remove(&key) {
+                for item in items {
+                    if !item.is_abandoned() {
+                        item.refuse(reason);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Refuses and removes any carried route items belonging to `entity` in `domain`.
+    pub(in crate::runtime) fn clear_carried_route_items_for_entity(
+        &self,
+        domain: &DomainName,
+        entity: &NodeRef,
+        reason: &str,
+    ) {
+        let keys = self
+            .inner
+            .carried_route_items
+            .iter()
+            .filter(|entry| &entry.key().domain == domain && &entry.key().owner.node == entity)
+            .map(|entry| entry.key().clone())
+            .collect::<Vec<_>>();
+        for key in keys {
+            if let Some((_, items)) = self.inner.carried_route_items.remove(&key) {
+                for item in items {
+                    if !item.is_abandoned() {
+                        item.refuse(reason);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// What a task of a parametrized route was told about the route's end.
@@ -285,6 +428,11 @@ pub(super) struct IngestorRouteTask {
     pub(super) remote_ack_timing: SharedRemoteAckTiming,
     /// The node's line for route and collect buffers, resolved when the route task started.
     pub(super) held: super::held_batches::HeldBatchLine,
+    /// Set once an in-place swap wakes an owner question on a resting partition so subsequent
+    /// inputs queue directly behind the carried batch without blocking or reordering.
+    pub(super) carrying: bool,
+    /// Batches and inputs carried across an in-place swap in arrival order.
+    pub(super) carried: std::collections::VecDeque<CarriedRouteItem>,
 }
 
 #[derive(Clone, Copy)]
@@ -1562,6 +1710,22 @@ impl BranchExecutionRuntime {
                             lanes.release(message.admission);
                             continue;
                         }
+                        RouteBranch::Carry => {
+                            let mut carried = std::collections::VecDeque::new();
+                            for item in std::iter::once(message).chain(inputs) {
+                                lanes.release(item.admission);
+                                carried.push_back(CarriedRouteItem::Prepared(item.batch));
+                            }
+                            runtime_handle.prepend_carried_route_items(
+                                CarriedRouteKey {
+                                    domain: domain.clone(),
+                                    owner: template.owner.clone(),
+                                    root_relay: template.root_relay.clone(),
+                                },
+                                carried,
+                            );
+                            return;
+                        }
                         RouteBranch::Enforced => {
                             for refused in std::iter::once(message).chain(inputs) {
                                 refuse_batch_for_stop(&refused.batch);
@@ -1785,7 +1949,7 @@ impl BranchExecutionRuntime {
     ) {
         input.close();
         match stop {
-            RouteStop::Finish | RouteStop::FinishWithDomain => {
+            RouteStop::Finish | RouteStop::ReplaceInPlace | RouteStop::FinishWithDomain => {
                 while let Some(message) = input.recv().await {
                     nervix_primitives::task::consume_budget().await;
                     let admitted = lanes.admit(message);

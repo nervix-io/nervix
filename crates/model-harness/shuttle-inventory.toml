@@ -322,6 +322,8 @@ checks = [
   "runtime::parametrizer_partition::install::shuttle_tests::shuttle_a_service_put_back_by_a_failed_schedule_is_found_all_along",
   "runtime::parametrizer_partition::planned_move::shuttle_tests::shuttle_a_branch_placed_during_a_committed_move_is_known_to_the_next_owner",
   "runtime::parametrizer_partition::planned_move::shuttle_tests::shuttle_a_branch_placed_while_a_move_is_given_up_is_known_to_the_owner_that_stays",
+  "runtime::parametrizer_partition::planned_move::shuttle_tests::shuttle_a_branch_placed_during_a_partition_count_switch_is_known_to_the_next_owner",
+  "runtime::parametrizer_partition::planned_move::shuttle_tests::shuttle_a_branch_placed_while_a_partition_count_switch_is_rolled_back_is_known_to_the_former_owner",
   "runtime::parametrizer_partition::shuttle_tests::shuttle_a_follower_sees_whole_eviction_and_a_late_report_cannot_revive_it",
   "runtime::branch_lifecycle_state::shuttle_tests::shuttle_a_lost_units_last_lifecycle_never_replaces_the_new_owners",
   "runtime::parametrizer_partition::transition_shuttle_tests::shuttle_a_claim_never_takes_the_branch_an_older_record_got",

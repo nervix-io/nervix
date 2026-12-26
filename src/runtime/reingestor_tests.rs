@@ -453,6 +453,8 @@ async fn reingestor_parametrized_entrypoint_reuses_existing_branches() {
                 named::<ModelName>("tenant_partition"),
             ),
         )),
+        carrying: false,
+        carried: std::collections::VecDeque::new(),
     };
 
     let domain_clock = runtime

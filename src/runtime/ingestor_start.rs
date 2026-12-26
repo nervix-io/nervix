@@ -91,6 +91,48 @@ pub(super) struct RetiringIngestorInput {
 }
 
 impl Runtime {
+    /// How an entity swap stops one local ingestor unit: if `desired` keeps the unit running on
+    /// this node, carry waiting batches across the in-place replacement; otherwise finish normally.
+    pub(super) fn ingestor_swap_route_stop(
+        desired: &ExecutionRevision,
+        ingestor: &IngestorName,
+        unit: Unit,
+        local_node_id: Option<&ClusterNodeName>,
+    ) -> RouteStop {
+        let Some(plan) = desired.entrypoints.ingestor(ingestor, unit) else {
+            return RouteStop::Finish;
+        };
+        let key = plan.ingestor.runtime_key();
+        if !plan.suspended
+            && !desired.released_ingestors.contains(&key.entity)
+            && desired.nodes.get(&key.entity.node).is_some_and(|node| {
+                Self::scheduled_unit_executes_locally(node, unit, local_node_id)
+            })
+        {
+            RouteStop::ReplaceInPlace
+        } else {
+            RouteStop::Finish
+        }
+    }
+
+    /// How an entity swap stops a local reingestor: if `desired` keeps it running on this node,
+    /// carry waiting batches across the in-place replacement; otherwise finish normally.
+    pub(super) fn reingestor_swap_route_stop(
+        desired: &ExecutionRevision,
+        entity: &NodeRef,
+        local_node_id: Option<&ClusterNodeName>,
+    ) -> RouteStop {
+        if desired
+            .nodes
+            .get(entity)
+            .is_some_and(|node| Self::scheduled_node_executes_locally(node, local_node_id))
+        {
+            RouteStop::ReplaceInPlace
+        } else {
+            RouteStop::Finish
+        }
+    }
+
     /// Keeps the original subscription when the next graph copy uses the same input here.
     /// A changed source is left to the normal stop and start of its two connectors.
     pub(super) fn keep_ingestor_listener(

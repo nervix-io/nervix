@@ -126,6 +126,18 @@ pub(super) struct ParametrizerPartition {
     /// A changed share, a restored registry or a branch that could not leave yet needs one capacity
     /// pass before its next publication.
     pub(super) limit_needs_trim: bool,
+    /// Whether this node has built a later epoch's owner for this partition or set this service
+    /// aside as superseded. Once set, this former owner rests so no late-switching node can place
+    /// a branch, report activity, or trigger eviction against it while its successor decides.
+    pub(super) has_successor: bool,
+    /// Whether this owner replaced an earlier epoch's owner and still waits for cluster activation
+    /// to retire the prior epoch. Branch TTL expiry waits until activation so activity waiting at
+    /// a late-switching node is not expired before it arrives.
+    pub(super) awaiting_activation: bool,
+    /// Domain time at which cluster activation retired this owner's prior epoch. No branch expires
+    /// before a full TTL has elapsed from this floor, giving activity carried across a late node's
+    /// swap a full window to refresh its branch.
+    pub(super) activation_floor: Option<Timestamp>,
     /// This owner's part in its parametrizer's partition transition, until the transition retires.
     transition: Option<OwnerTransition>,
 }
@@ -281,6 +293,9 @@ impl ParametrizerPartition {
             last_persisted_lsm: 0,
             last_save: RegistrySave::Stored,
             limit_needs_trim: false,
+            has_successor: false,
+            awaiting_activation: false,
+            activation_floor: None,
             transition: None,
         }
     }
@@ -1918,6 +1933,32 @@ impl Runtime {
                     .await;
             }
         }
+        // Cluster activation ends the window during which another node could still be waiting to
+        // switch from an earlier partition epoch. Release deferred TTL expiry on every active
+        // successor and anchor one full TTL grace window from activation so activity carried
+        // across a late node's swap refreshes its branch before any expiry scan runs.
+        if domain.is_none() {
+            let active = self
+                .inner
+                .parametrizer_partitions
+                .iter()
+                .map(|service| service.value().clone())
+                .collect::<Vec<_>>();
+            for service in active {
+                nervix_primitives::task::consume_budget().await;
+                let mut guard = service.owner.lock().await;
+                if let Some(owner) = guard.as_mut()
+                    && owner.awaiting_activation
+                {
+                    owner.awaiting_activation = false;
+                    owner.activation_floor = self
+                        .bind_domain_clock(&owner.subject.domain)
+                        .ok()
+                        .and_then(|clock| clock.snapshot().ok())
+                        .map(|snapshot| snapshot.now());
+                }
+            }
+        }
     }
 
     /// Asks `holder` to forget `key`, which this partition took over from it, and then withdraws
@@ -2247,6 +2288,10 @@ impl Runtime {
         &self,
         owner: &mut ParametrizerPartition,
     ) -> error_stack::Result<RegistrySave, BranchOwnershipError> {
+        if owner.has_successor {
+            owner.last_save = RegistrySave::Superseded;
+            return Ok(RegistrySave::Superseded);
+        }
         let lsm = owner.registry.version();
         if lsm <= owner.last_persisted_lsm {
             return Ok(RegistrySave::Stored);

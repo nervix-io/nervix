@@ -779,6 +779,13 @@ impl AckHandle {
         word != 0 && word != Self::REJECTED_ROOT
     }
 
+    /// Whether this root belongs to a confirmed-acknowledgement source
+    /// (`TrackerRelease::AfterConfirmation`, such as a `MODE ACK` broker connector) whose source
+    /// task already dropped its completion on shutdown and will redeliver the record.
+    pub(crate) fn is_abandoned(&self) -> bool {
+        self.0.release == TrackerRelease::AfterConfirmation && self.0.alive_tx.is_closed()
+    }
+
     pub fn root() -> (Self, AckCompletion) {
         Self::new_root(RootCounts::Untracked, TrackerRelease::AtResolution)
     }
@@ -1268,6 +1275,23 @@ impl AckSet {
 
     pub fn is_empty(&self) -> bool {
         matches!(&self.storage, AckSetStorage::Roots(roots) if roots.is_empty())
+    }
+
+    /// Whether this acknowledgement set carries tracked roots whose completions have all dropped.
+    /// An empty set (`MODE NO ACK`) or a set carrying a client row is never abandoned.
+    pub(crate) fn is_abandoned(&self) -> bool {
+        match &self.storage {
+            AckSetStorage::Root(handle) => handle.is_abandoned(),
+            AckSetStorage::Roots(handles) => {
+                !handles.is_empty() && handles.iter().all(AckHandle::is_abandoned)
+            }
+            AckSetStorage::ClientRow(_) => false,
+            AckSetStorage::Mixed(mixed) => {
+                mixed.rows.is_empty()
+                    && !mixed.roots.is_empty()
+                    && mixed.roots.iter().all(AckHandle::is_abandoned)
+            }
+        }
     }
 
     pub fn attached(&self) -> Self {
