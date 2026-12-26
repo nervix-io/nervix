@@ -254,8 +254,8 @@ impl DomainClockLifecycle {
 ///
 /// A result that falls due in a resting unit stays in the state of its branch, and whoever goes on
 /// from that state sends it. Nobody goes on from a branch that its partition removes, so the branch
-/// would have to send the result first, and in a domain that is about to be rebuilt no relay may be
-/// left to take it. So this node's partitions remove no branch until the units run on.
+/// would have to send the result first, and in a domain that is about to be rebuilt or stopped no
+/// relay may be left to take it. So this node's partitions remove no branch until the units run on.
 impl DomainClockLifecycle {
     /// Notes what the units of the paused domain do on this node from now on. A domain that isn't
     /// paused gets no note: its units run on.
@@ -263,7 +263,21 @@ impl DomainClockLifecycle {
         self.mark(|published| published.with_units(units));
     }
 
-    /// Whether the units of the paused domain rest on this node.
+    /// Notes that the timed units of the domain rest for the stop that began at
+    /// `began_at_revision`. A stop that already ended, or that a newer revision already called off,
+    /// gets no note.
+    pub(in crate::runtime) fn note_stopping_units_rest(&self, began_at_revision: u64) {
+        self.mark(|published| published.resting_for_stop(began_at_revision));
+    }
+
+    /// Notes that the timed units of the domain rest for this node's save. A node that is not
+    /// saving gets no note.
+    pub(in crate::runtime) fn note_saving_units_rest(&self) {
+        self.mark(DomainClockPublication::resting_for_save);
+    }
+
+    /// Whether the domain's timed units rest on this node — for a paused domain's drain, a
+    /// stopping domain's confirmation, or this node's save.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -272,7 +286,21 @@ impl DomainClockLifecycle {
         )
     )]
     pub(in crate::runtime) fn units_rest(&self) -> bool {
-        self.inner.published.load().pause.units == PausedUnits::Rest
+        let published = self.inner.published.load();
+        published.pause.units == PausedUnits::Rest
+            || published.stop_units_rest.is_some()
+            || published.save_units_rest
+    }
+
+    /// The `began_at_revision` of the stop whose confirmation rested this domain's timed units, if
+    /// one currently holds them at rest.
+    pub(in crate::runtime) fn stop_units_rest(&self) -> Option<u64> {
+        self.inner.published.load().stop_units_rest
+    }
+
+    /// Whether this node's save holds this domain's timed units at rest.
+    pub(in crate::runtime) fn saving_units_rest(&self) -> bool {
+        self.inner.published.load().save_units_rest
     }
 
     /// Follows where the domain stops on this node, including before a clock handle is bound.
@@ -856,5 +884,106 @@ mod tests {
                 .current_context(),
             DomainClockAccessError::Missing { .. }
         ));
+    }
+
+    /// Stop confirmation rests timed units across Stopping and Stopped (including on a lagging
+    /// follower that has not applied Stopping yet), and clears on a cancelled stop or a new START
+    /// generation. Stale confirmations after a cancel or once Stopped are ignored.
+    #[test]
+    fn stopping_units_rest_across_stop_and_clear_on_cancel_or_start() {
+        let lifecycle = DomainClockLifecycle::new(domain("stopping"));
+        let authority = test_domain_clock_authority();
+        let state_of = |status, start_version| {
+            let mut state = unpaced_domain_state("stopping");
+            state.status = status;
+            state.start_version = start_version;
+            state
+        };
+
+        lifecycle.synchronize_at_revision(5, &state_of(DomainStatus::Running, 1), &authority);
+        assert!(!lifecycle.units_rest());
+        assert_eq!(lifecycle.stop_units_rest(), None);
+
+        // Lagging follower still at Running rev 5 receives Confirm for a stop that began at rev 10.
+        lifecycle.note_stopping_units_rest(10);
+        assert!(lifecycle.units_rest());
+        assert_eq!(lifecycle.stop_units_rest(), Some(10));
+
+        // An unrelated earlier Running revision (< 10) keeps the rest mark intact.
+        lifecycle.synchronize_at_revision(6, &state_of(DomainStatus::Running, 1), &authority);
+        assert!(lifecycle.units_rest());
+        assert_eq!(lifecycle.stop_units_rest(), Some(10));
+
+        // Applying Stopping (rev 10) and Stopped (rev 11, same generation) keeps branch expiry held.
+        lifecycle.synchronize_at_revision(10, &state_of(DomainStatus::Stopping, 1), &authority);
+        assert!(lifecycle.units_rest());
+        lifecycle.synchronize_at_revision(11, &state_of(DomainStatus::Stopped, 1), &authority);
+        assert!(lifecycle.units_rest());
+        assert_eq!(lifecycle.stop_units_rest(), Some(10));
+
+        // START advances the generation and clears stop rest.
+        lifecycle.synchronize_at_revision(12, &state_of(DomainStatus::Running, 2), &authority);
+        assert!(!lifecycle.units_rest());
+        assert_eq!(lifecycle.stop_units_rest(), None);
+
+        // A cancelled stop returns to Running at rev 21 >= 20, clearing stop rest and rejecting
+        // stale confirmations from rev 20.
+        lifecycle.synchronize_at_revision(20, &state_of(DomainStatus::Stopping, 2), &authority);
+        lifecycle.note_stopping_units_rest(20);
+        assert!(lifecycle.units_rest());
+        lifecycle.synchronize_at_revision(21, &state_of(DomainStatus::Running, 2), &authority);
+        assert!(!lifecycle.units_rest());
+        assert_eq!(lifecycle.stop_units_rest(), None);
+        lifecycle.note_stopping_units_rest(20);
+        assert!(
+            !lifecycle.units_rest(),
+            "a stale confirmation from a cancelled stop must not rest units"
+        );
+
+        // A stopped domain ignores late stop-rest notes.
+        lifecycle.synchronize_at_revision(22, &state_of(DomainStatus::Stopped, 2), &authority);
+        lifecycle.note_stopping_units_rest(25);
+        assert!(!lifecycle.units_rest());
+    }
+
+    /// Saving rest takes effect only once the node is saving, survives later committed revisions,
+    /// and clears only if the domain leaves the node.
+    #[test]
+    fn saving_units_rest_only_when_node_is_saving_and_survives_committed_revisions() {
+        let lifecycle = DomainClockLifecycle::new(domain("saving"));
+        let authority = test_domain_clock_authority();
+        let state_of = |status, start_version| {
+            let mut state = unpaced_domain_state("saving");
+            state.status = status;
+            state.start_version = start_version;
+            state
+        };
+
+        lifecycle.synchronize_at_revision(1, &state_of(DomainStatus::Running, 1), &authority);
+        lifecycle.note_saving_units_rest();
+        assert!(!lifecycle.saving_units_rest());
+        assert!(!lifecycle.units_rest());
+
+        lifecycle.mark_node_saving(DomainStopping::ThisNode);
+        lifecycle.note_saving_units_rest();
+        assert!(lifecycle.saving_units_rest());
+        assert!(lifecycle.units_rest());
+
+        for (revision, status, generation) in [
+            (2, DomainStatus::Running, 1),
+            (3, DomainStatus::Stopping, 1),
+            (4, DomainStatus::Stopped, 1),
+            (5, DomainStatus::Running, 2),
+        ] {
+            lifecycle.synchronize_at_revision(revision, &state_of(status, generation), &authority);
+            assert!(
+                lifecycle.saving_units_rest() && lifecycle.units_rest(),
+                "rev {revision} must not wake a saving node's rested units"
+            );
+        }
+
+        lifecycle.mark_missing();
+        assert!(!lifecycle.saving_units_rest());
+        assert!(!lifecycle.units_rest());
     }
 }

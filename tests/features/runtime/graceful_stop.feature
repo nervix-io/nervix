@@ -1403,3 +1403,301 @@ Feature: A domain STOP lets the work already inside the domain finish
       | cluster_size |
       | 1            |
       | 3            |
+
+  # A window sends a result when its duration runs out, after its source has already been told that
+  # the input rows arrived. If that happens between the stop coming to rest and the server tearing
+  # the domain down, the window must keep the rows in its saved state instead of handing a result
+  # into a slow-flushing junction that teardown would cut.
+  @graceful_stop_due_timer
+  Scenario Outline: A window result that falls due between a STOP coming to rest and teardown arrives once after START with no cut on <cluster_size> nodes
+    Given the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA rec ( tenant STRING, v I64 );
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE WIRE JSON SCHEMA rec_wire MODE STRICT ( tenant string, v integer );
+      CREATE WIRE JSON CODEC rec_codec FROM WIRE SCHEMA rec_wire TO SCHEMA rec;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 16 EVICT LRU;
+      CREATE RELAY incoming SCHEMA rec PARAMETRIZED BY by_tenant;
+      CREATE RELAY result SCHEMA rec PARAMETRIZED BY by_tenant;
+      CREATE RELAY slow SCHEMA rec PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge stop-due-win-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/records';
+      CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING rec_codec
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
+      CREATE WINDOW PROCESSOR totals FROM incoming
+        WIDTH 6s DURATION STEP 6s DURATION PARAMETRIZED BY by_tenant
+        TO result SET tenant = FIRST(input.tenant), v = SUM(input.v);
+      CREATE JUNCTION late FROM result PARAMETRIZED BY by_tenant
+        TO slow INHERIT ALL FLUSH EACH 20s MAX BATCH SIZE 1MiB;
+      START;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      RELOCATE RELAY incoming, RELAY slow ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE WINDOW PROCESSOR totals, RELAY result, JUNCTION late ONTO NODE <server> IGNORE PREFERENCES;
+      CREATE SUBSCRIPTION observed TO slow;
+      """
+    Given every branch of junction "late" takes "3s" to finish its stop
+    And the background reconciliation of node "<server>" holds once domain "{{domain}}" is stopped
+    When http payload is posted to node "node-1" with host "stop-due-win-{{test_id}}.example.com" path "/records"
+      """
+      {"tenant":"acme","v":3}
+      """
+    And http payload is posted to node "node-1" with host "stop-due-win-{{test_id}}.example.com" path "/records"
+      """
+      {"tenant":"globex","v":100}
+      """
+    And http payload is posted to node "node-1" with host "stop-due-win-{{test_id}}.example.com" path "/records"
+      """
+      {"tenant":"acme","v":4}
+      """
+    And http payload is posted to node "node-1" with host "stop-due-win-{{test_id}}.example.com" path "/records"
+      """
+      {"tenant":"globex","v":200}
+      """
+    Then within "30s" node "<server>" observability metric "nervix_messages_total" with labels eventually equals 4
+      """
+      domain="{{domain}}"
+      target_kind="WINDOW_PROCESSOR"
+      target="totals"
+      direction="received"
+      relay="incoming"
+      """
+    When these Plexus commands begin executing in the background
+      """
+      STOP;
+      """
+    # The stop came to rest and committed Stopped; the server holding the window has not torn it down yet.
+    Then the background reconciliation of node "<server>" reaches its hold
+    When physical time passes for "8s"
+    And the background reconciliation of node "<server>" is released
+    Then within "60s" the background Plexus execution reaches a successful outcome
+    And the last command output contains
+      """
+      stopped domain '{{domain}}': every message in motion finished
+      """
+    And the last command output does not contain
+      """
+      cut
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      START;
+      """
+    Then within "60s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"acme","v":7
+      "tenant":"globex","v":300
+      """
+    And the relay subscription does not receive a payload within "8s"
+
+    Examples:
+      | cluster_size | server |
+      | 1            | node-1 |
+      | 3            | node-2 |
+
+  # A WASM guest timeout that fires between the stop coming to rest and teardown has the same risk:
+  # the guest must rest during STOP confirmation so its saved state retains each branch's period
+  # total across the stop instead of emitting into a slow-flushing junction that teardown cuts.
+  @graceful_stop_due_timer
+  Scenario Outline: A WASM guest timeout that falls due between a STOP coming to rest and teardown arrives once after START with no cut on <cluster_size> nodes
+    Given the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And node "node-1" has WASM processor fixture resource directory "wasm_processor"
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed through the client on the leader node
+      """
+      CREATE RESOURCE wasm_summary;
+      UPLOAD RESOURCE wasm_summary VERSION '{{wasm_processor}}';
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA purchase ( tenant STRING, amount I64 );
+      CREATE SCHEMA summary ( period_total I64 );
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE WIRE JSON SCHEMA purchase_wire MODE STRICT ( tenant string, amount integer );
+      CREATE WIRE JSON CODEC purchase_codec FROM WIRE SCHEMA purchase_wire TO SCHEMA purchase;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 16 EVICT LRU;
+      CREATE RELAY purchases SCHEMA purchase PARAMETRIZED BY by_tenant;
+      CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
+      CREATE RELAY slow SCHEMA summary PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge stop-due-wasm-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/purchases';
+      CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING purchase_codec
+        TO purchases INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
+      CREATE WASM PROCESSOR summarizing FROM purchases
+        USING RESOURCE wasm_summary VERSION 1
+        FILE 'processors/filter_even.wasm'
+        MAX FUEL 1000000000
+        MAX MEMORY 64MiB
+        MAX TABLE ELEMENTS 4096
+        PARAMETRIZED BY by_tenant
+        TO summaries SET period_total = period_total;
+      CREATE JUNCTION late FROM summaries PARAMETRIZED BY by_tenant
+        TO slow INHERIT ALL FLUSH EACH 20s MAX BATCH SIZE 1MiB;
+      START;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      RELOCATE RELAY purchases, RELAY slow ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE WASM PROCESSOR summarizing, RELAY summaries, JUNCTION late ONTO NODE <server> IGNORE PREFERENCES;
+      CREATE SUBSCRIPTION observed TO slow;
+      """
+    Given every branch of junction "late" takes "3s" to finish its stop
+    And the background reconciliation of node "<server>" holds once domain "{{domain}}" is stopped
+    When http payload is posted to node "node-1" with host "stop-due-wasm-{{test_id}}.example.com" path "/purchases"
+      """
+      {"tenant":"acme","amount":3}
+      """
+    And http payload is posted to node "node-1" with host "stop-due-wasm-{{test_id}}.example.com" path "/purchases"
+      """
+      {"tenant":"globex","amount":100}
+      """
+    And http payload is posted to node "node-1" with host "stop-due-wasm-{{test_id}}.example.com" path "/purchases"
+      """
+      {"tenant":"acme","amount":4}
+      """
+    And http payload is posted to node "node-1" with host "stop-due-wasm-{{test_id}}.example.com" path "/purchases"
+      """
+      {"tenant":"globex","amount":200}
+      """
+    Then within "30s" node "<server>" observability metric "nervix_messages_total" with labels eventually equals 4
+      """
+      domain="{{domain}}"
+      target_kind="WASM_PROCESSOR"
+      target="summarizing"
+      direction="received"
+      relay="purchases"
+      """
+    When these Plexus commands begin executing in the background
+      """
+      STOP;
+      """
+    # The stop came to rest and committed Stopped; the server holding the guest has not torn it down yet.
+    Then the background reconciliation of node "<server>" reaches its hold
+    When physical time passes for "8s"
+    And the background reconciliation of node "<server>" is released
+    Then within "60s" the background Plexus execution reaches a successful outcome
+    And the last command output contains
+      """
+      stopped domain '{{domain}}': every message in motion finished
+      """
+    And the last command output does not contain
+      """
+      cut
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      START;
+      """
+    # The restored guest requests its timeout again on its next input; zero changes no total.
+    And http payload is posted to node "node-1" with host "stop-due-wasm-{{test_id}}.example.com" path "/purchases"
+      """
+      {"tenant":"acme","amount":0}
+      """
+    And http payload is posted to node "node-1" with host "stop-due-wasm-{{test_id}}.example.com" path "/purchases"
+      """
+      {"tenant":"globex","amount":0}
+      """
+    Then within "60s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"acme"} | "period_total":7
+      key={"tenant":"globex"} | "period_total":300
+      """
+    And the relay subscription does not receive a payload within "8s"
+
+    Examples:
+      | cluster_size | server |
+      | 1            | node-1 |
+      | 3            | node-2 |
+
+  # When a STOP confirms and rests timed windows, and STOP CANCEL AFTER then calls the stop off,
+  # the windows must wake up with the domain and emit what fell due while the stop was waiting,
+  # exactly once.
+  @graceful_stop_due_timer
+  Scenario Outline: After a cancelled STOP, a window sends what fell due while the stop confirmed, once on <cluster_size> nodes
+    Given the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA rec ( tenant STRING, v I64 );
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE WIRE JSON SCHEMA rec_wire MODE STRICT ( tenant string, v integer );
+      CREATE WIRE JSON CODEC rec_codec FROM WIRE SCHEMA rec_wire TO SCHEMA rec;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 16 EVICT LRU;
+      CREATE RELAY incoming SCHEMA rec PARAMETRIZED BY by_tenant;
+      CREATE RELAY result SCHEMA rec PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge stop-cancel-win-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/records';
+      CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING rec_codec
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
+      CREATE WINDOW PROCESSOR totals FROM incoming
+        WIDTH 6s DURATION STEP 6s DURATION PARAMETRIZED BY by_tenant
+        TO result SET tenant = FIRST(input.tenant), v = SUM(input.v);
+      START;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      RELOCATE RELAY incoming, RELAY result ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE WINDOW PROCESSOR totals ONTO NODE <server> IGNORE PREFERENCES;
+      CREATE SUBSCRIPTION observed TO result;
+      """
+    Given the stop of domain "{{domain}}" holds at its settle step on node "<server>"
+    When http payload is posted to node "node-1" with host "stop-cancel-win-{{test_id}}.example.com" path "/records"
+      """
+      {"tenant":"acme","v":3}
+      """
+    And http payload is posted to node "node-1" with host "stop-cancel-win-{{test_id}}.example.com" path "/records"
+      """
+      {"tenant":"globex","v":100}
+      """
+    And http payload is posted to node "node-1" with host "stop-cancel-win-{{test_id}}.example.com" path "/records"
+      """
+      {"tenant":"acme","v":4}
+      """
+    And http payload is posted to node "node-1" with host "stop-cancel-win-{{test_id}}.example.com" path "/records"
+      """
+      {"tenant":"globex","v":200}
+      """
+    Then within "30s" node "<server>" observability metric "nervix_messages_total" with labels eventually equals 4
+      """
+      domain="{{domain}}"
+      target_kind="WINDOW_PROCESSOR"
+      target="totals"
+      direction="received"
+      relay="incoming"
+      """
+    When these Plexus commands begin executing in the background
+      """
+      STOP CANCEL AFTER 10s;
+      """
+    # Confirm has already put the window to rest; holding Settle keeps the stop open while the
+    # 6-second window falls due, until CANCEL AFTER 10s calls the stop off.
+    Then the stop of domain "{{domain}}" reaches its settle hold on node "<server>"
+    And the relay subscription does not receive a payload within "7s"
+    Then the background Plexus execution fails with "cancelled"
+    When the stop of domain "{{domain}}" settles on node "<server>"
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"acme","v":7
+      "tenant":"globex","v":300
+      """
+    And the relay subscription does not receive a payload within "8s"
+
+    Examples:
+      | cluster_size | server |
+      | 1            | node-1 |
+      | 3            | node-2 |
