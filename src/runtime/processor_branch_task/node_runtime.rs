@@ -1692,4 +1692,17 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
         )
         .await;
     }
+    nervix_primitives::expect_lint!(
+        nervix::lifecycle_call,
+        "terminal processor teardown withdraws any remaining per-branch series of the stopped unit",
+        runtime_handle
+            .inner
+            .metrics
+            .remove_processor_unit_branch_series(
+                &domain,
+                template.owner.node.kind,
+                &processor,
+                template.owner.unit,
+            )
+    );
 }

@@ -322,9 +322,9 @@ macro_rules! beside_commands {
     ($commands:ident, $branch:ident, $now:expr, |$node:ident| $event:expr) => {{
         let mut taken = $commands.take_processor(&mut $branch);
         let now = $now;
-        let boundary = $commands.boundary(taken.as_mut(), now);
+        let boundary = $commands.boundary(taken.as_deref_mut(), now);
         let output = {
-            let $node = taken.as_mut();
+            let $node = taken.as_deref_mut();
             $commands.beside(::std::pin::pin!($event), &boundary).await
         };
         $commands.put_back(&mut $branch, taken, now);
@@ -537,7 +537,10 @@ impl BranchCommands {
     /// none: the event then refuses a batch and finds nothing to tick, retry, flush or checkpoint.
     /// [`beside_commands!`] runs an event over it and hands it back with [`Self::put_back`].
     #[inline]
-    pub(super) fn take_processor(&self, branch: &mut BranchRuntime) -> Option<RelayProcessorNode> {
+    pub(super) fn take_processor(
+        &self,
+        branch: &mut BranchRuntime,
+    ) -> Option<Box<RelayProcessorNode>> {
         branch.processors.remove(&self.processor)
     }
 
@@ -566,7 +569,7 @@ impl BranchCommands {
     pub(super) fn put_back(
         &mut self,
         branch: &mut BranchRuntime,
-        node: Option<RelayProcessorNode>,
+        node: Option<Box<RelayProcessorNode>>,
         now: Timestamp,
     ) {
         if let Some(mut node) = node {
@@ -659,9 +662,9 @@ impl BranchCommands {
         };
         let now = clock.now();
         let mut node = self.take_processor(branch);
-        let boundary = self.boundary(node.as_mut(), now);
+        let boundary = self.boundary(node.as_deref_mut(), now);
         let result = {
-            let checkpointed = node.as_mut();
+            let checkpointed = node.as_deref_mut();
             let running = &mut *branch;
             let checkpoint = std::pin::pin!(async move {
                 match checkpointed {
@@ -684,9 +687,9 @@ impl BranchCommands {
         };
         let now = clock.now();
         let mut node = self.take_processor(branch);
-        let boundary = self.boundary(node.as_mut(), now);
+        let boundary = self.boundary(node.as_deref_mut(), now);
         {
-            let changed = node.as_mut();
+            let changed = node.as_deref_mut();
             let change = std::pin::pin!(async move {
                 if let Some(node) = changed {
                     node.change_state(now, *change).await;

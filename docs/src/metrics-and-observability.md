@@ -556,10 +556,11 @@ lifetimes when a broker stops answering.
   batch, stays in it.
   The total also covers resident state, the temporary reservation for a lookup's long line, the
   inferencers' loaded model sessions, each once on the node, the working memory of their runs in
-  progress, and the linear memory and tables of WASM guests.
+  progress, the linear memory and tables of WASM guests, and the retained per-branch bookkeeping
+  and metric series of live parametrized branches.
 - `nervix_held_memory_by_holder_bytes`: what the holders of one kind hold now, by `holder`
   (`ingest`, `buffers`, `relays`, `waiting_for_room`, `deliveries`, `emitters`, `generators`,
-  `state`, `sessions`, `runs`, `guests`). A line counts the bytes a batch's columns carry, the visible part of each column and its
+  `state`, `sessions`, `runs`, `guests`, `branches`). A line counts the bytes a batch's columns carry, the visible part of each column and its
   watermark columns; a delivery counts the memory charge it holds, and a client producer's batch
   the credit it holds. A batch that two kinds hold counts in both lines, and memory only other work
   keeps alive counts in none, so the lines need not add up to `nervix_held_memory_bytes`. No label
@@ -569,8 +570,9 @@ lifetimes when a broker stops answering.
   allocations held by state on this server and a lookup reader's long-line reservation while the
   reader holds it. The `sessions` holder covers each loaded model session once, however many
   branches run it, its retained working memory included; `runs` the working memory each model run is
-  admitted with, while it runs; and `guests` what every live WASM guest's linear memory and table
-  are charged, scratch guests included. The state tensors a session that keeps its working memory
+  admitted with, while it runs; `guests` what every live WASM guest's linear memory and table
+  are charged, scratch guests included; and `branches` the retained runtime parts, partition
+  bookkeeping and per-branch metric series of live parametrized branches. The state tensors a session that keeps its working memory
   returns to a branch live in its pool, so they count in the `state` line and in the total through
   the session. [What A Model Session Holds](capacity-planning.md#what-a-model-session-holds) and
   [Guest Memory On A Node](wasm-processor-guests.md#guest-memory-on-a-node) say how they are

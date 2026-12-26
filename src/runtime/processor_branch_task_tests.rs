@@ -1351,7 +1351,7 @@ async fn run_junction_branch(
     runtime: Runtime,
     domain: DomainName,
     branch: BranchRuntime,
-    input: mpsc::Receiver<ProcessorBranchInput>,
+    input: mpsc::Receiver<Box<ProcessorBranchInput>>,
     commands: mpsc::Receiver<ProcessorBranchCommand>,
 ) {
     let processor = named::<ModelName>("route_orders");
@@ -2077,11 +2077,11 @@ mod waiting_for_required_state {
             );
             self.task
                 .input
-                .send(ProcessorBranchInput {
+                .send(Box::new(ProcessorBranchInput {
                     relay: self.input.clone(),
                     batch,
                     work: NodeQuiesceWorkGuard::begin(counters),
-                })
+                }))
                 .await
                 .expect("the branch takes input until it is stopped");
             completion

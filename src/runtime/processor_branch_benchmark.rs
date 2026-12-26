@@ -584,11 +584,11 @@ impl ProcessorBranchFixture {
     pub(in crate::runtime) async fn hand(&self, input: usize, batch: RelayRecordBatch) {
         self.task
             .input
-            .send(ProcessorBranchInput {
+            .send(Box::new(ProcessorBranchInput {
                 relay: self.inputs[input].clone(),
                 batch,
                 work: NodeQuiesceWorkGuard::begin(self.counters.clone()),
-            })
+            }))
             .await
             .assured("the fixture branch takes input until it is stopped");
     }

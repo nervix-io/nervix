@@ -1215,11 +1215,12 @@ mod tests {
             metrics: BranchRuntimeMetrics {
                 source_dirty: BranchMetricsMark::default(),
                 processor_dirty: HashMap::default(),
-                source,
+                source: Some(source),
                 source_input: None,
                 processor_inputs: HashMap::default(),
                 processor_outputs: HashMap::default(),
             },
+            _held: None,
         }
     }
 

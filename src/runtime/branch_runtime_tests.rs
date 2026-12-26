@@ -728,7 +728,7 @@ async fn ownership_handoff_flushes_the_route_before_freezing_its_state() {
     let BranchHandOver {
         batch: forced,
         work,
-    } = timeout(Duration::from_secs(1), branch_output.recv())
+    } = *timeout(Duration::from_secs(1), branch_output.recv())
         .await
         .expect("the handoff flush must publish admitted route output before freezing")
         .expect("the branch entrypoint remains open");
@@ -904,7 +904,7 @@ async fn a_frozen_ingestor_route_answers_a_force_flush_at_once_only_while_it_hol
     let BranchHandOver {
         batch: forced,
         work,
-    } = timeout(Duration::from_secs(1), branch_output.recv())
+    } = *timeout(Duration::from_secs(1), branch_output.recv())
         .await
         .expect("the thawed route flushes what it held")
         .expect("the branch entrypoint channel should remain open");
@@ -1006,7 +1006,7 @@ async fn force_flush_releases_held_ingestor_route_buffers() {
     let BranchHandOver {
         batch: forced,
         work,
-    } = timeout(Duration::from_secs(1), branch_output.recv())
+    } = *timeout(Duration::from_secs(1), branch_output.recv())
         .await
         .expect("the force flush should publish the buffered route output")
         .expect("the branch entrypoint channel should remain open");

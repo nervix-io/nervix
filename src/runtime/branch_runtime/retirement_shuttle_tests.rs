@@ -41,7 +41,7 @@ const ROWS: u32 = ROWS_BEFORE_THE_CHANGE + 1;
 
 /// Hands `route` one row of `key` carrying `user_id`, and returns its acknowledgement completion.
 async fn send_keyed_row(
-    route: &mpsc::Sender<BranchHandOver>,
+    route: &mpsc::Sender<Box<BranchHandOver>>,
     key: &Option<BranchKey>,
     user_id: u32,
 ) -> AckCompletion {
@@ -54,7 +54,7 @@ async fn send_keyed_row(
     )
     .assured("a one-field row matches its one-field schema");
     route
-        .send(BranchHandOver::counted_apart(batch))
+        .send(Box::new(BranchHandOver::counted_apart(batch)))
         .await
         .assured("the route takes input while it runs");
     acks.ack_success();

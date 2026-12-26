@@ -440,7 +440,9 @@ defaults.
 - `nervix_held_memory_bytes` is how much memory a node's graphs hold, in motion and at rest: the
   number the node's memory limit will apply to. `nervix_held_memory_by_holder_bytes` breaks it down
   by kind of holder, so a sustained `relays` or `waiting_for_room` line shows where data piles up,
-  and the `sessions`, `runs` and `guests` lines show what inferencers and WASM guests hold.
+  the `sessions`, `runs` and `guests` lines show what inferencers and WASM guests hold, and the
+  `branches` line shows what live parametrized branches retain across their runtime parts,
+  partition tables and per-branch metric series.
   The lines overlap where holders share a batch and need not add up to the total.
   The `ingest` figure includes owned Syslog frame storage, whole HTTP and Prometheus response
   bodies and the credits of the batches client producers send. The `emitters` figure includes OTLP

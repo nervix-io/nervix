@@ -146,17 +146,20 @@ pub(super) struct BranchRuntime {
     pub(super) relays: HashMap<RelayName, ConcreteRelayRuntime>,
     pub(super) materialized_states: HashMap<RelayName, MaterializedRelayStateOriginator>,
     pub(super) relay_state_epoch: Option<u64>,
-    pub(super) processors: HashMap<ModelName, RelayProcessorNode>,
+    pub(super) processors: HashMap<ModelName, Box<RelayProcessorNode>>,
     pub(super) metrics: BranchRuntimeMetrics,
     /// The node's installed remote acknowledgement timing, kept from the branch's creation. Work the
     /// branch holds reads its committed alive interval here once it waits.
     pub(super) remote_ack_timing: SharedRemoteAckTiming,
+    /// Fixed retained memory of a parametrized branch runtime, counted on the node's `branches`
+    /// line until this runtime drops. `None` for unparametrized singletons.
+    pub(super) _held: Option<nervix_execution::HeldBytes>,
 }
 
 pub(super) struct BranchRuntimeMetrics {
     pub(super) source_dirty: BranchMetricsMark,
     pub(super) processor_dirty: HashMap<ModelName, BranchMetricsMark>,
-    pub(super) source: BatchMetricsHandle,
+    pub(super) source: Option<BatchMetricsHandle>,
     pub(super) source_input: Option<MessageMetricsHandle>,
     pub(super) processor_inputs: HashMap<ModelName, HashMap<RelayName, NodeInputMetricsHandle>>,
     pub(super) processor_outputs: HashMap<ModelName, HashMap<RelayName, BatchMetricsHandle>>,
@@ -243,7 +246,7 @@ impl Drop for PendingMaterializedBatch {
 pub(super) struct BranchExecutionRuntime {
     pub(super) domain: DomainName,
     pub(super) ingestor: IngestorName,
-    pub(super) sender: mpsc::Sender<BranchHandOver>,
+    pub(super) sender: mpsc::Sender<Box<BranchHandOver>>,
     pub(super) checkpoints:
         mpsc::Sender<oneshot::Sender<OwnershipHandoffResult<PersistedRuntimeStateEntry>>>,
     /// What the branch lifecycle task was told about its end.
@@ -273,7 +276,7 @@ pub(super) struct IngestorRouteTask {
     pub(super) domain: DomainName,
     pub(super) ingestor: IngestorName,
     pub(super) template: IngestorRouteTemplate,
-    pub(super) branch_sender: mpsc::Sender<BranchHandOver>,
+    pub(super) branch_sender: mpsc::Sender<Box<BranchHandOver>>,
     #[cfg_attr(
         nervix_lint,
         expect(
@@ -842,7 +845,7 @@ impl BranchRuntime {
             UnitCourse::Ends => self
                 .processors
                 .get(processor_id)
-                .is_none_or(RelayProcessorNode::may_release_held_rows),
+                .is_none_or(|processor| processor.may_release_held_rows()),
         }
     }
 
@@ -853,7 +856,7 @@ impl BranchRuntime {
     ) -> Option<branch_listing::BranchListing> {
         self.processors
             .get(processor_id)
-            .and_then(RelayProcessorNode::awaited_listing)
+            .and_then(|processor| processor.awaited_listing())
     }
 
     /// The partition lists this branch: `processor_id` may pass on the rows it holds.
@@ -1046,11 +1049,13 @@ impl BranchRuntime {
                 batch.domain_timestamp(),
             );
         }
-        self.metrics.source.observe(
-            batch.message_count(),
-            batch.estimated_bytes(),
-            batch.domain_timestamp(),
-        );
+        if let Some(source) = &self.metrics.source {
+            source.observe(
+                batch.message_count(),
+                batch.estimated_bytes(),
+                batch.domain_timestamp(),
+            );
+        }
         self.metrics.source_dirty.mark();
         if let Err(rejected) = self.dispatch_stream(&root_relay, &batch).await {
             let error = rejected
@@ -1108,8 +1113,13 @@ impl BranchRuntime {
         batch: RelayRecordBatch,
     ) {
         let mut processor = self.processors.remove(processor_id);
-        self.accept_processor_input(processor_id, processor.as_mut(), incoming_relay, batch)
-            .await;
+        self.accept_processor_input(
+            processor_id,
+            processor.as_deref_mut(),
+            incoming_relay,
+            batch,
+        )
+        .await;
         if let Some(processor) = processor {
             self.processors.insert(processor_id.clone(), processor);
         }
@@ -1377,7 +1387,7 @@ impl BranchRuntime {
     pub(super) fn buffer_deadlines(&self) -> Vec<BranchBufferDeadline> {
         self.processors
             .values()
-            .flat_map(RelayProcessorNode::buffer_deadlines)
+            .flat_map(|processor| processor.buffer_deadlines())
             .collect()
     }
 
@@ -1395,6 +1405,7 @@ impl BranchRuntime {
 }
 
 mod entrypoint;
+mod held_memory;
 mod owner_question;
 use entrypoint::{refuse_batch_for_stop, refuse_unnamed_batch};
 use owner_question::{OwnerQuestion, ReportedActivity, RouteBranch};
@@ -1452,6 +1463,12 @@ impl BranchExecutionRuntime {
         state.delivery_lifetime.cancel();
         let mut branch = state.lock().await;
         branch.evict().await;
+        nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "ending a retired entrypoint branch withdraws the exact per-branch metric series it \
+             installed",
+            branch.retire_branch_metrics()
+        );
     }
 
     #[cfg_attr(
@@ -1772,7 +1789,7 @@ impl BranchExecutionRuntime {
     async fn end_route(
         context: BranchExecutionDispatchContext<'_>,
         stop: RouteStop,
-        input: &mut mpsc::Receiver<BranchHandOver>,
+        input: &mut mpsc::Receiver<Box<BranchHandOver>>,
         instances: &mut EntrypointBranches,
         lanes: &mut BranchDispatchLanes,
         next_deadline: &mut Option<Timestamp>,
@@ -1782,7 +1799,7 @@ impl BranchExecutionRuntime {
             RouteStop::Finish | RouteStop::FinishWithDomain => {
                 while let Some(message) = input.recv().await {
                     nervix_primitives::task::consume_budget().await;
-                    let admitted = lanes.admit(message);
+                    let admitted = lanes.admit(*message);
                     Self::enqueue_prepared_inputs(context, instances, vec![admitted], lanes).await;
                 }
             }
@@ -2247,7 +2264,7 @@ impl BranchExecutionRuntime {
                             }
                             break;
                         };
-                        let admitted = lanes.admit(message);
+                        let admitted = lanes.admit(*message);
                         Self::enqueue_prepared_inputs(
                             BranchExecutionDispatchContext {
                                 runtime_handle: &runtime_handle,
@@ -2392,7 +2409,7 @@ impl BranchExecutionRuntime {
         })?
     }
 
-    pub(super) fn sender(&self) -> mpsc::Sender<BranchHandOver> {
+    pub(super) fn sender(&self) -> mpsc::Sender<Box<BranchHandOver>> {
         self.sender.clone()
     }
 

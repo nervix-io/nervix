@@ -280,6 +280,12 @@ impl Runtime {
             partition.order.clone(),
             placement.checkpoint_lineage.clone(),
         );
+        owner.attach_held_memory(
+            &self
+                .executor()
+                .held_memory()
+                .line(nervix_models::HeldMemoryHolder::Branches),
+        );
         let restored = self
             .restorable_branch_lru_snapshot(&placement)
             .change_context(BranchOwnershipError::Restore)?;

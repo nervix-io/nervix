@@ -67,11 +67,13 @@ pub enum HeldMemoryHolder {
     Runs,
     /// A WASM processor guest's linear memory and table, for as long as the guest lives.
     Guests,
+    /// Live branches' runtime structures, channels and per-branch metric series on this node.
+    Branches,
 }
 
 impl HeldMemoryHolder {
     /// Every kind, in the order a report lists them.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Ingest,
         Self::Buffers,
         Self::Relays,
@@ -83,6 +85,7 @@ impl HeldMemoryHolder {
         Self::Sessions,
         Self::Runs,
         Self::Guests,
+        Self::Branches,
     ];
 
     /// The name a text rendering and a metric label give the kind.
@@ -99,6 +102,7 @@ impl HeldMemoryHolder {
             Self::Sessions => "sessions",
             Self::Runs => "runs",
             Self::Guests => "guests",
+            Self::Branches => "branches",
         }
     }
 
@@ -116,6 +120,7 @@ impl HeldMemoryHolder {
             Self::Sessions => 8,
             Self::Runs => 9,
             Self::Guests => 10,
+            Self::Branches => 11,
         }
     }
 }
@@ -229,7 +234,7 @@ mod tests {
         assert_eq!(
             report.to_string(),
             "total=40 ingest=1 buffers=2 relays=3 waiting_for_room=4 deliveries=5 emitters=6 \
-             generators=7 state=8 sessions=9 runs=10 guests=11"
+             generators=7 state=8 sessions=9 runs=10 guests=11 branches=12"
         );
         assert_eq!(report.bytes_of(HeldMemoryHolder::Deliveries), Some(5));
         assert_eq!(

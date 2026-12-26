@@ -166,7 +166,7 @@ fn shuttle_a_relay_owner_keeps_no_part_or_channel_of_a_branch_its_partition_remo
                     .changed()
                     .await
                     .assured("the partition publishes the removal");
-                branches.follow_partition(&runtime, &domain, Unit::SINGLE, &services);
+                branches.follow_partition(&runtime, &domain, &relay, Unit::SINGLE, &services);
                 assert!(
                     !branches.instances.contains_key(&tenant("acme")),
                     "the owner keeps no part of a branch the partition removed"

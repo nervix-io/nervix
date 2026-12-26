@@ -121,6 +121,67 @@ async fn then_consumer_receives_interleaved_rows(
     );
 }
 
+#[then(
+    expr = "consumer {string} receives {int} rows across {int} distinct branches exactly once and \
+            acknowledges them"
+)]
+async fn then_consumer_receives_distinct_branch_rows(
+    world: &mut ScenarioWorld,
+    consumer: String,
+    expected: usize,
+    expected_branches: usize,
+) {
+    let ScenarioConsumer::Native(client) = world
+        .consumers
+        .open
+        .get(&consumer)
+        .expect("the native consumer is open")
+    else {
+        panic!("this check uses the native consumer");
+    };
+    let deadline = Instant::now() + OPEN_WAIT;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut branches = std::collections::BTreeSet::new();
+    while seen.len() < expected {
+        let delivery = nervix_primitives::time::timeout_at(deadline, client.next_batch())
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "all {expected} output rows arrive before their deadline; received {} across \
+                     {} branches: {error}",
+                    seen.len(),
+                    branches.len()
+                )
+            })
+            .expect("consumer read succeeds")
+            .expect("consumer remains open");
+        let batch = delivery.record_batch().expect("valid Arrow output");
+        let amounts = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("amount is I64");
+        let tenants = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("tenant is STRING");
+        for row in 0..batch.num_rows() {
+            let amount = usize::try_from(amounts.value(row)).expect("nonnegative row identity");
+            assert!(
+                amount < expected && seen.insert(amount),
+                "no missing, extra or duplicated input row"
+            );
+            branches.insert(tenants.value(row).to_string());
+        }
+        assert_eq!(
+            delivery.ack().await.expect("application acknowledgement"),
+            EmitterSettlement::Confirmed
+        );
+    }
+    assert_eq!(branches.len(), expected_branches);
+}
+
 #[derive(Default)]
 pub(crate) struct ScenarioConsumers {
     open: BTreeMap<String, ScenarioConsumer>,
