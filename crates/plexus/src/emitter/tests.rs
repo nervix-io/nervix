@@ -402,7 +402,7 @@ fn otel_completion_stays_within_the_selected_signal_grammar() {
     let metric = "CREATE OTEL METRICS EMITTER telemetry FROM events TO collector ";
     assert_eq!(suggest_create_emitter(metric, metric.len()), vec!["METRIC"]);
     let values = "CREATE OTEL LOGS EMITTER telemetry FROM events TO collector MODE ACK RETRY \
-                  POLICY BACKOFF 1s MAX 2s VALUES {'body' = input.body} ";
+                  POLICY BACKOFF 1s MAX 2s VALUES {body = input.body} ";
     let suggestions = suggest_create_emitter(values, values.len());
     for clause in ["ATTRIBUTES", "RESOURCE", "SCOPE"] {
         assert!(suggestions.contains(&clause.to_string()), "{suggestions:?}");
@@ -669,17 +669,17 @@ fn every_publishing_mode_body_parses_and_canonical_round_trips() {
          LOCATION 's3://bucket/events' CATALOG catalog COMMIT EACH 1m MAX SIZE 64MiB MODE ACK \
          RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'id' = input.id } ",
         "OTEL LOGS EMITTER emit FROM p99 TO otel_main  MODE ACK RETRY POLICY BACKOFF 250ms MAX \
-         30s VALUES { 'time' = input.time, 'body' = input.body } ATTRIBUTES { \
-         'service.instance.id' = input.instance_id } RESOURCE { 'service.name' = 'checkout' } \
-         SCOPE 'nervix/logs' VERSION '1.0' BATCH MAX MESSAGES 100 MAX SIZE 1MiB ",
+         30s VALUES { time = input.time, body = input.body } ATTRIBUTES { 'service.instance.id' = \
+         input.instance_id } RESOURCE { 'service.name' = 'checkout' } SCOPE 'nervix/logs' VERSION \
+         '1.0' BATCH MAX MESSAGES 100 MAX SIZE 1MiB ",
         "OTEL TRACES EMITTER emit FROM p99 TO otel_main  MODE ACK RETRY POLICY BACKOFF 250ms MAX \
-         30s VALUES { 'trace_id' = input.trace_id, 'span_id' = input.span_id, 'name' = \
-         input.name, 'start_time' = input.start_time, 'end_time' = input.end_time } BATCH MAX \
-         MESSAGES 100 MAX SIZE 1MiB ",
+         30s VALUES { trace_id = input.trace_id, span_id = input.span_id, name = input.name, \
+         start_time = input.start_time, end_time = input.end_time } BATCH MAX MESSAGES 100 MAX \
+         SIZE 1MiB ",
         "OTEL METRICS EMITTER emit FROM p99 TO otel_main METRIC 'request.duration' UNIT 'ms' \
          DESCRIPTION 'Request duration' HISTOGRAM CUMULATIVE MODE ACK RETRY POLICY BACKOFF 250ms \
-         MAX 30s VALUES { 'time' = input.time, 'count' = input.count, 'bucket_counts' = \
-         input.bucket_counts, 'explicit_bounds' = input.explicit_bounds } BATCH MAX MESSAGES 100 \
+         MAX 30s VALUES { time = input.time, count = input.count, bucket_counts = \
+         input.bucket_counts, explicit_bounds = input.explicit_bounds } BATCH MAX MESSAGES 100 \
          MAX SIZE 1MiB ",
     ] {
         let source = format!("CREATE {connector} FLUSH IMMEDIATE;");

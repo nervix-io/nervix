@@ -59,15 +59,15 @@ Feature: OTEL emission
       FROM audit_events
       TO otel_main
       MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s VALUES {
-        'time' = input.event_ts,
-        'severity_text' = input.level,
-        'severity_number' = input.level_num,
-        'body' = CASE
+        time = input.event_ts,
+        severity_text = input.level,
+        severity_number = input.level_num,
+        body = CASE
           WHEN now() < (PARSE::< DATETIME >('2001-01-01T00:00:00Z')) THEN input.message
           ELSE 'physical-time'
         END,
-        'trace_id' = input.trace_id,
-        'span_id' = input.span_id
+        trace_id = input.trace_id,
+        span_id = input.span_id
       }
       ATTRIBUTES {
         'user.id' = input.user_id,
@@ -82,16 +82,16 @@ Feature: OTEL emission
       FROM audit_events
       TO otel_main
       MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s VALUES {
-        'trace_id' = input.trace_id,
-        'span_id' = input.span_id,
-        'name' = CASE
+        trace_id = input.trace_id,
+        span_id = input.span_id,
+        name = CASE
           WHEN now() < (PARSE::< DATETIME >('2001-01-01T00:00:00Z')) THEN 'otel-trace-{{test_id}}'
           ELSE 'physical-time-trace'
         END,
-        'kind' = 'INTERNAL',
-        'start_time' = input.event_ts,
-        'end_time' = input.event_ts,
-        'status_code' = 'OK'
+        kind = 'INTERNAL',
+        start_time = input.event_ts,
+        end_time = input.event_ts,
+        status_code = 'OK'
       }
       ATTRIBUTES {
         'user.id' = input.user_id,
@@ -205,9 +205,9 @@ Feature: OTEL emission
       METRIC 'nervix.test.request.count' UNIT '1' DESCRIPTION 'Cucumber request count'
       SUM MONOTONIC DELTA
       MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
-        'time' = input.window_end,
-        'start_time' = input.window_start,
-        'value' = input.value
+        time = input.window_end,
+        start_time = input.window_start,
+        value = input.value
       }
       ATTRIBUTES { 'http.route' = input.route }
       RESOURCE { 'service.name' = 'nervix-cucumber' }
@@ -218,9 +218,9 @@ Feature: OTEL emission
       METRIC 'nervix.test.request.count.grpc' UNIT '1' DESCRIPTION 'Cucumber request count over gRPC'
       SUM MONOTONIC DELTA
       MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
-        'time' = input.window_end,
-        'start_time' = input.window_start,
-        'value' = input.value
+        time = input.window_end,
+        start_time = input.window_start,
+        value = input.value
       }
       ATTRIBUTES { 'http.route' = input.route }
       RESOURCE { 'service.name' = 'nervix-cucumber' }
@@ -318,8 +318,8 @@ Feature: OTEL emission
       METRIC 'nervix.test.gauge.{{test_id}}' UNIT 'Cel' DESCRIPTION 'Cucumber gauge'
       GAUGE
       MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
-        'time' = input.observed_at,
-        'value' = input.temperature
+        time = input.observed_at,
+        value = input.temperature
       }
       RESOURCE { 'service.name' = 'nervix-cucumber' } BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE OTEL METRICS EMITTER latency_to_otel
@@ -328,10 +328,10 @@ Feature: OTEL emission
       METRIC 'nervix.test.histogram.{{test_id}}' UNIT 'ms' DESCRIPTION 'Cucumber histogram'
       HISTOGRAM CUMULATIVE
       MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
-        'time' = input.observed_at,
-        'count' = input.count,
-        'bucket_counts' = input.bucket_counts,
-        'explicit_bounds' = input.explicit_bounds
+        time = input.observed_at,
+        count = input.count,
+        bucket_counts = input.bucket_counts,
+        explicit_bounds = input.explicit_bounds
       }
       RESOURCE { 'service.name' = 'nervix-cucumber' } BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       START;

@@ -109,14 +109,14 @@ Feature: Emitters write envelope clauses only where their entity declares them
     And these Plexus commands fail with "found RETAIN"
       """
       CREATE OTEL LOGS EMITTER generated FROM events TO destination_client
-        MODE ACK RETRY POLICY BACKOFF 1s MAX 30s VALUES {'id' = id, 'name' = name}
+        MODE ACK RETRY POLICY BACKOFF 1s MAX 30s VALUES { time = occurred_at, body = name }
         RETAIN
         BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "found TIMESTAMP"
       """
       CREATE OTEL TRACES EMITTER generated FROM events TO destination_client
-        MODE ACK RETRY POLICY BACKOFF 1s MAX 30s VALUES {'id' = id, 'name' = name}
+        MODE ACK RETRY POLICY BACKOFF 1s MAX 30s VALUES { trace_id = id, span_id = name, name = name, start_time = occurred_at, end_time = occurred_at }
         TIMESTAMP occurred_at
         BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;
       """
@@ -124,7 +124,7 @@ Feature: Emitters write envelope clauses only where their entity declares them
       """
       CREATE OTEL METRICS EMITTER generated FROM events TO destination_client
         METRIC 'temperature' UNIT 'Cel' GAUGE
-        MODE ACK RETRY POLICY BACKOFF 1s MAX 30s VALUES {'id' = id, 'name' = name}
+        MODE ACK RETRY POLICY BACKOFF 1s MAX 30s VALUES { time = occurred_at, value = 1 }
         DELIVER AFTER 5s
         BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;
       """

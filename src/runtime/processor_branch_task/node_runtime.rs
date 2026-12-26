@@ -1452,7 +1452,23 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     // branch as an attempt. It runs alone while it makes progress, as an install
                     // awaited inline did; one that waits for capacity goes on beside the unit's
                     // commands and reports back once built, while the key's input stays parked.
-                    if let Some(install) = install {
+                    if let Some(mut install) = install {
+                        let installed = nervix_primitives::expect_lint!(
+                            nervix::lifecycle_call,
+                            "an installed claim writes its fetched checkpoints only while this \
+                             unit owns them",
+                            install.install_checkpoints(&restore_context).await
+                        );
+                        if let Err(error) = installed {
+                            tracing::error!(
+                                domain = domain.as_str(),
+                                processor = template.owner.node.identifier.as_str(),
+                                branch = %crate::runtime::BranchScope::from(&Some(install.key().clone())),
+                                error = %format_args!("{error:#}"),
+                                "partition claim failed for good; the key's input stays parked"
+                            );
+                            continue;
+                        }
                         let offered = install.is_offered();
                         let mut attempt = nervix_primitives::expect_lint!(
                             nervix::lifecycle_call,

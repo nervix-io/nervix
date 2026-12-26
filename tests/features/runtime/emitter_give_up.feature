@@ -286,7 +286,7 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
       };
       CREATE OTEL LOGS EMITTER repaired_logs FROM events
         TO otel_main
-          MODE ACK RETRY POLICY BACKOFF 1s MAX 1s VALUES { 'time' = now(), 'body' = input.body }
+          MODE ACK RETRY POLICY BACKOFF 1s MAX 1s VALUES { time = now(), body = input.body }
           RESOURCE { 'service.name' = 'nervix-cucumber' }
         BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE
         ON ANY ERROR SEND TO failed_events
