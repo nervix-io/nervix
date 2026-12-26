@@ -821,6 +821,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/runtime/processor_branch_task/__fuzz__/runtime__processor_branch_task__reset_backlog__tests__properties__bolero_every_row_a_reset_meets_ends_once_and_in_order/corpus"
+domain_version = 1
+features = []
+id = "wasm-reset-backlog"
+invariant = "However resets, aborts, stopped resets, claims and input of two keys follow each other in one processor unit, each row the unit took ends once: the rows of a key run in the order the unit took them and never while a reset covers the key, a row is refused only while nobody goes on with the reset, no row of a key the reset leaves alone waits for it, and a claim's report waits exactly while the reset replaces the state of its key."
+manifest = "Cargo.toml"
+max_input_bytes = 64
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/processor_branch_task/reset_backlog_properties.rs"
+test = "runtime::processor_branch_task::reset_backlog::tests::properties::bolero_every_row_a_reset_meets_ends_once_and_in_order"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/runtime/parametrizer_partition/__fuzz__/runtime__parametrizer_partition__table_tests__bolero_every_table_holds_the_registrys_branches_in_the_order_of_their_keys/corpus"
 domain_version = 1
 features = []
@@ -4091,11 +4106,26 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/runtime/__fuzz__/runtime__remote_ack_owner__part_properties__bolero_the_records_of_a_batchs_parts_add_up_to_those_of_the_batch/corpus"
+domain_version = 1
+features = []
+id = "remote-part-records"
+invariant = "For any batch whose rows may or may not wait for an acknowledgement, any receivers and any room for the records, as many rows go at once as have room for every receiver's records and one row more has none; the parts' records together take what the whole batch's take, with what a delivery keeps beside them once more for each further part and nothing for a part nobody waits for; every waiting row has one record in one part and one outcome; and a part's records return exactly with the last of them, however each ends and whenever their delivery asks, which is told until then how many are out."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/remote_ack_owner_part_properties.rs"
+test = "runtime::remote_ack_owner::part_properties::bolero_the_records_of_a_batchs_parts_add_up_to_those_of_the_batch"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/runtime_schema/__fuzz__/runtime_schema__arrow_body_properties__bolero_arrow_bodies_restore_every_column_value_and_null/corpus"
 domain_version = 34
 features = []
 id = "runtime-arrow-bodies"
-invariant = "Every relay body and snapshot section of a generated batch, cut from a larger batch with nulls, nested lists and boundary values, decodes to the exact schema and every value and null with floats by their bits; a section takes no more beside its rows' values than its schema says it can, also when its rows are counted one by one; several sections are refused by the one-section decoders and concatenated by the schema-free decoder, and no charge outlives a body."
+invariant = "Every relay body and snapshot section of a generated batch, cut from a larger batch with nulls, nested lists and boundary values, decodes to the exact schema and every value and null with floats by their bits; a section takes no more beside its rows' values than its schema says it can, also when its rows are counted one by one; several sections are refused by the one-section decoders and concatenated by the schema-free decoder, a relay body fits the room counted from its rows, the bytes a sender states for its rows are those the decoded rows carry beside validity bits the body leaves out, and no charge outlives a body."
 manifest = "Cargo.toml"
 max_input_bytes = 2048
 package = "nervix-server"
@@ -7785,7 +7815,7 @@ corpus = "src/__fuzz__/inferencer_state_snapshot__tests__bolero_inferencer_snaps
 domain_version = 14
 features = []
 id = "inferencer-state-snapshots"
-invariant = "The current frame preserves every shape, F32 bit (including signed zeros, infinities and NaN payloads), branch presence, incarnation and revision, fits its derived footprint and refuses an insufficient section."
+invariant = "The current frame preserves every shape, F32 bit (including signed zeros, infinities and NaN payloads), branch presence, incarnation and revision, is read under its own revision and later ones and refused under an earlier one, fits its derived footprint and refuses an insufficient section."
 manifest = "Cargo.toml"
 max_input_bytes = 512
 package = "nervix-server"

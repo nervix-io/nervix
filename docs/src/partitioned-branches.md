@@ -627,6 +627,10 @@ state, the declared state of its inferencer and its materialized row. The parame
 partitions hold the lifetimes, so every count change begins a transition, even when no graph node
 keeps state per key.
 
+A [reset of a WASM processor's state](wasm-state.md#coordinated-reset) can run while keys move. A reset
+of every branch also covers a key that is on its way at that moment, and the key's waiting records run
+after it ([Branches That Are Moving](wasm-state.md#branches-that-are-moving)).
+
 Once no unit holds or claims a key outside its partition, the leader retires the transition: the
 holding units end and `previous partitions` disappears from `DESCRIBE PARAMETRIZER`. Every partition
 then works as it did before the change, and a new key is placed without asking any other. Until then
