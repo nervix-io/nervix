@@ -1910,65 +1910,6 @@ struct MetricSeries {
     prometheus: PrometheusMetrics,
 }
 
-/// Identifies one parametrized ingestor or reingestor route's retained-branch gauge on this node.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct EntrypointBranchMetricKey {
-    pub(crate) domain: DomainName,
-    pub(crate) target_kind: ModelKind,
-    pub(crate) target: ModelName,
-    pub(crate) unit: Unit,
-    pub(crate) relay: RelayName,
-}
-
-/// Retained handle for one parametrized ingestor or reingestor route's branch-count gauge.
-///
-/// Installed once at route lifecycle setup so recurring updates only store into the retained
-/// atomic counter and Prometheus gauge, and dropping the handle withdraws the series unless a
-/// newer route has already replaced the same key.
-pub(crate) struct EntrypointBranchMetricHandle {
-    series: Arc<MetricSeries>,
-    key: EntrypointBranchMetricKey,
-    physical_node_id: Option<ClusterNodeName>,
-    retained: Arc<AtomicU64>,
-    gauge: IntGauge,
-}
-
-impl EntrypointBranchMetricHandle {
-    pub(crate) fn set(&self, count: usize) {
-        let stored = u64::try_from(count).assured("retained branch count fits in u64");
-        self.retained.store(stored, AtomicOrdering::Relaxed);
-        let value = i64::try_from(count).assured("retained branch count fits in Prometheus i64");
-        self.gauge.set(value);
-    }
-}
-
-impl Drop for EntrypointBranchMetricHandle {
-    fn drop(&mut self) {
-        let removed = self
-            .series
-            .entrypoint_branches
-            .remove_if(&self.key, |_, current| Arc::ptr_eq(current, &self.retained));
-        if removed.is_some() {
-            let target_kind = self.key.target_kind.as_str().to_ascii_uppercase();
-            let partition = partition_label(self.key.unit);
-            let instance = instance_label(self.key.unit);
-            self.series
-                .prometheus
-                .entrypoint_branches
-                .remove_label_values(&[
-                    self.key.domain.as_str(),
-                    target_kind.as_str(),
-                    self.key.target.as_str(),
-                    physical_node_label(self.physical_node_id.as_ref()),
-                    self.key.relay.as_str(),
-                    partition.as_ref(),
-                    instance.as_ref(),
-                ])
-                .discarded(WITHDRAWN_SERIES_MAY_NOT_EXIST);
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, AsRefStr, EnumIter)]
 #[strum(serialize_all = "lowercase")]
 pub(crate) enum BranchEvictionReason {
@@ -5913,6 +5854,65 @@ impl RuntimeMetrics {
 
     fn register_counter(&self, key: MetricKey) {
         drop(self.resolve_global_counter(key));
+    }
+}
+
+/// Identifies one parametrized ingestor or reingestor route's retained-branch gauge on this node.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct EntrypointBranchMetricKey {
+    pub(crate) domain: DomainName,
+    pub(crate) target_kind: ModelKind,
+    pub(crate) target: ModelName,
+    pub(crate) unit: Unit,
+    pub(crate) relay: RelayName,
+}
+
+/// Retained handle for one parametrized ingestor or reingestor route's branch-count gauge.
+///
+/// Installed once at route lifecycle setup so recurring updates only store into the retained
+/// atomic counter and Prometheus gauge, and dropping the handle withdraws the series unless a
+/// newer route has already replaced the same key.
+pub(crate) struct EntrypointBranchMetricHandle {
+    series: Arc<MetricSeries>,
+    key: EntrypointBranchMetricKey,
+    physical_node_id: Option<ClusterNodeName>,
+    retained: Arc<AtomicU64>,
+    gauge: IntGauge,
+}
+
+impl EntrypointBranchMetricHandle {
+    pub(crate) fn set(&self, count: usize) {
+        let stored = u64::try_from(count).assured("retained branch count fits in u64");
+        self.retained.store(stored, AtomicOrdering::Relaxed);
+        let value = i64::try_from(count).assured("retained branch count fits in Prometheus i64");
+        self.gauge.set(value);
+    }
+}
+
+impl Drop for EntrypointBranchMetricHandle {
+    fn drop(&mut self) {
+        let removed = self
+            .series
+            .entrypoint_branches
+            .remove_if(&self.key, |_, current| Arc::ptr_eq(current, &self.retained));
+        if removed.is_some() {
+            let target_kind = self.key.target_kind.as_str().to_ascii_uppercase();
+            let partition = partition_label(self.key.unit);
+            let instance = instance_label(self.key.unit);
+            self.series
+                .prometheus
+                .entrypoint_branches
+                .remove_label_values(&[
+                    self.key.domain.as_str(),
+                    target_kind.as_str(),
+                    self.key.target.as_str(),
+                    physical_node_label(self.physical_node_id.as_ref()),
+                    self.key.relay.as_str(),
+                    partition.as_ref(),
+                    instance.as_ref(),
+                ])
+                .discarded(WITHDRAWN_SERIES_MAY_NOT_EXIST);
+        }
     }
 }
 
