@@ -154,8 +154,10 @@ Every other wait of a shutdown has a bound of its own:
   deadline passes, or when the node it is for took it or left the cluster. For a Kafka position kept
   with `OFFSET BY DOMAIN` the assigned state replicas answer. A replica that lost this node before it
   could answer does so once the two can reach each other again.
-- As its task ends, each emitter lets an attempt a retry just began run to its outcome and finishes
-  what its client holds, both within the domain drain timeout, as a domain's stop gives it.
+- Once the save begins confirming that a domain rests, retrying emitters begin no further retry
+  attempts (and remain at rest once the node's local sources have closed). As its task ends, each
+  emitter lets any attempt already on the wire run to its outcome and finishes what its client
+  holds, both within the domain drain timeout, as a domain's stop gives it.
 - The release of the cordon the moves set waits for what remains of the shutdown timeout, and for
   at least four Raft heartbeats, as [Releasing The Drain Cordon](#releasing-the-drain-cordon)
   describes.

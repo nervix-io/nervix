@@ -250,6 +250,7 @@ impl FollowingNode {
             epoch: self.epoch.number,
             current: RelayPartitioning::of_partitions(self.change.to),
             previous: RelayPartitioning::of_partitions(self.change.from),
+            holding: Default::default(),
             unit: self.change.former,
         }
     }
@@ -850,7 +851,7 @@ impl Leaving {
         let told = match self {
             Self::Forgotten => owner.forget(key),
             Self::MakesRoom => {
-                owner.limit = nonzero!(1usize);
+                owner.limit = Some(nonzero!(1usize));
                 owner.trim_to_limit(None)
             }
             Self::Idle => {
@@ -952,6 +953,7 @@ async fn a_moving_key_is_held_while_any_view_of_either_partition_count_holds_it(
         epoch: subject.epoch,
         current: partitioning(3),
         previous: partitioning(2),
+        holding: Default::default(),
         unit: Unit::partition(2),
     };
     let holds = |key: &BranchKey| {

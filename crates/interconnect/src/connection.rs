@@ -1175,6 +1175,9 @@ pub(crate) struct TransportStateInner {
     /// The node's line for deliveries between nodes, which a relay grant's charge shows in for as
     /// long as the delivery holds it.
     held_deliveries: nervix_execution::HeldLine,
+    /// What the batches this node sends in parts hold of its relay memory, which a relay grant
+    /// leaves out of what it can wait for.
+    relay_parts_memory: crate::RelayPartsMemory,
     options: TransportOptions,
     liveness: watch::Sender<crate::InterconnectLiveness>,
     cluster_id: String,
@@ -1289,6 +1292,7 @@ impl TransportState {
                 held_deliveries: executor
                     .held_memory()
                     .line(nervix_models::HeldMemoryHolder::Deliveries),
+                relay_parts_memory: crate::RelayPartsMemory::default(),
                 joint_streams: JointStreams::new(
                     executor.clone(),
                     tasks.clone(),
@@ -1394,6 +1398,10 @@ impl TransportState {
 
     pub(crate) fn executor(&self) -> &Executor {
         &self.executor
+    }
+
+    pub(crate) fn relay_parts_memory(&self) -> &crate::RelayPartsMemory {
+        &self.relay_parts_memory
     }
 
     pub(crate) fn is_shutting_down(&self) -> bool {

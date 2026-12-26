@@ -4,8 +4,8 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** The parts of a delivery's one charge and their sum, the division of that charge
-//!   between the owners whose lifetimes end its parts, and the smaller parts a delivery is asked for
-//!   in when the whole relay class could never hold it.
+//!   between the owners whose lifetimes end its parts, and whether the delivery has more rows than
+//!   its receiver can wait for room for.
 //! - **Depends on.** The grant request, the node's operation limits, the charges of a channel
 //!   watermark and of acknowledgement watches, and the execution budgets.
 //! - **Must not know.** The grant's stream, its answer's wire form, relays, branches, or what a row
@@ -26,10 +26,9 @@
     )
 )]
 
-use std::num::{NonZeroU64, NonZeroUsize};
+use std::num::NonZeroUsize;
 
 use nervix_execution::{AdmissionError, OperationLimits};
-use nervix_models::PeerReceiveBounds;
 
 use super::{relay_watermarks::RelayChannelWatermarks, *};
 use crate::RemoteAckWatchCharge;
@@ -48,8 +47,11 @@ pub(super) struct RelayDeliveryCharge {
     ack_watches: Option<NonZeroUsize>,
     /// The grant request's metadata, which the delivery's record keeps.
     metadata_bytes: u64,
-    /// What the delivery's batch decodes into, as its sender declares it.
-    decoded_bytes: u64,
+    /// The rows of the delivery.
+    rows: usize,
+    /// The most one relay operation of this node holds at once, which its relay class has room for
+    /// twice.
+    whole_operation_bytes: u64,
 }
 
 /// A granted delivery's charge, divided between the owners whose lifetimes end its parts.
@@ -74,25 +76,25 @@ impl RelayDeliveryCharge {
             Some(watches) => RemoteAckWatchCharge::bytes(watches),
             None => 0,
         };
+        let overflow = || TransportError::RelayGrant("relay operation limits overflow".to_string());
+        let whole_operation_bytes = limits.relay_operation_bytes().ok_or_else(overflow)?;
         let parts = [
             grant.body_bytes,
-            limits.relay_decoded_bytes.as_u64(),
-            limits.relay_scratch_bytes.as_u64(),
+            limits.relay_decoding_bytes().ok_or_else(overflow)?,
             ack_watch_bytes,
             metadata_bytes,
             RelayChannelWatermarks::watermark_charge(),
         ];
         let mut whole_bytes: u64 = 0;
         for part in parts {
-            whole_bytes = whole_bytes.checked_add(part).ok_or_else(|| {
-                TransportError::RelayGrant("relay operation limits overflow".to_string())
-            })?;
+            whole_bytes = whole_bytes.checked_add(part).ok_or_else(overflow)?;
         }
         Ok(Self {
             whole_bytes,
             ack_watches,
             metadata_bytes,
-            decoded_bytes: grant.metadata.decoded_bytes,
+            rows: grant.metadata.acks.len(),
+            whole_operation_bytes,
         })
     }
 
@@ -136,20 +138,30 @@ impl RelayDeliveryCharge {
         })
     }
 
-    /// The bounds the parts of this delivery's batch are asked for within, when the whole class
-    /// could never hold the delivery on a node that receives within `bounds`: half of what the batch
-    /// decodes into.
+    /// Whether the delivery has more rows than this node can wait for room for, so that its sender
+    /// is asked for fewer of them at once. The relay class of the node holds `capacity` bytes, and
+    /// the batches the node itself sends in parts hold `in_parts` of them.
     ///
-    /// The sender halves the rows of a batch until a part decodes into no more than that, so every
-    /// part it sends next carries at most half of the rows, and of their metadata and watches. A part
-    /// the class still could not hold is halved again. `None` when the batch decodes into too little
-    /// to halve.
-    pub(super) fn half_within(&self, bounds: PeerReceiveBounds) -> Option<PeerReceiveBounds> {
-        let half = NonZeroU64::new(self.decoded_bytes / 2)?;
-        Some(PeerReceiveBounds {
-            relay_decoded_bytes: half,
-            ..bounds
-        })
+    /// That is so when the whole class could never hold the delivery. It is so as well when the
+    /// class could not hold it beside those parts. What they hold comes back only once their rows
+    /// are answered, and the way of those rows can lead back here in this very delivery, which would
+    /// then wait for itself. Only a single row, which has no smaller part, waits for them.
+    ///
+    /// The delivery also waits for the parts while they leave less than one whole operation, as
+    /// several batches in parts at once can. A smaller delivery would carry few rows then, and the
+    /// sender goes on with no more rows at a time than it was once asked for, so the rest of its
+    /// batch would go a few rows at a time.
+    pub(super) fn has_too_many_rows(&self, capacity: u64, in_parts: u64) -> bool {
+        if self.whole_bytes > capacity {
+            return true;
+        }
+        // The count is read beside the class, so for a moment it can be ahead of it.
+        let Some(beside_parts) = capacity.checked_sub(in_parts) else {
+            return false;
+        };
+        self.rows > 1
+            && self.whole_bytes > beside_parts
+            && beside_parts >= self.whole_operation_bytes
     }
 }
 
@@ -264,28 +276,62 @@ mod tests {
         assert!(reservations.ack_watches.is_none());
     }
 
-    /// Only the decoded bound of the parts halves, and a batch of one decoded byte or none has no
-    /// smaller part.
+    /// A delivery is asked for with fewer rows when the class can hold it neither at all nor beside
+    /// the parts of the batches this node sends, unless those leave less than one operation or the
+    /// delivery is a single row.
     #[test]
-    fn a_delivery_is_asked_for_in_parts_of_half_its_decoded_bytes() {
+    fn a_delivery_the_class_has_no_room_for_beside_the_parts_has_too_many_rows() {
         let limits = OperationLimits::default();
-        let bounds = crate::PeerReceiveSettings::default().bounds();
-        let half_of = |decoded_bytes| {
-            RelayDeliveryCharge::of(&grant(700, decoded_bytes, &[true]), 256, &limits)
+        let operation = limits
+            .relay_operation_bytes()
+            .assured("the default limits fit in u64");
+        let charge_of = |body_bytes, rows: usize| {
+            RelayDeliveryCharge::of(&grant(body_bytes, 900, &vec![true; rows]), 256, &limits)
                 .assured("the fixture's sizes fit in u64")
-                .half_within(bounds)
         };
-        for (decoded_bytes, half) in [(4096, 2048), (3, 1), (2, 1)] {
+        let several = charge_of(700, 4096);
+        let needed = several.bytes();
+        assert!(needed < operation);
+        let capacity = operation * 2;
+        for (capacity, in_parts, too_many) in [
+            (capacity, 0, false),
+            (needed, 0, false),
+            (needed - 1, 0, true),
+            // The parts leave one whole operation, and the delivery needs less than that.
+            (capacity, operation, false),
+        ] {
             assert_eq!(
-                half_of(decoded_bytes),
-                Some(PeerReceiveBounds {
-                    relay_decoded_bytes: NonZeroU64::new(half).assured("the fixture's half"),
-                    ..bounds
-                })
+                several.has_too_many_rows(capacity, in_parts),
+                too_many,
+                "{needed} bytes of {capacity}, of which parts hold {in_parts}"
             );
         }
-        assert_eq!(half_of(1), None);
-        assert_eq!(half_of(0), None);
+
+        // The longest body and the watches of these rows together need more than an operation.
+        let longest = limits.relay_encoded_bytes.as_u64();
+        let several = charge_of(longest, 4096);
+        let needed = several.bytes();
+        assert!(operation < needed && needed < capacity);
+        for (in_parts, too_many) in [
+            (0, false),
+            (capacity - needed, false),
+            (capacity - needed + 1, true),
+            (capacity - operation, true),
+            (capacity - operation + 1, false),
+            (capacity, false),
+            (capacity + 1, false),
+        ] {
+            assert_eq!(
+                several.has_too_many_rows(capacity, in_parts),
+                too_many,
+                "{needed} bytes beside parts that hold {in_parts} of {capacity}"
+            );
+        }
+
+        let single = charge_of(longest, 1);
+        assert!(operation < single.bytes());
+        assert!(!single.has_too_many_rows(capacity, capacity - operation));
+        assert!(single.has_too_many_rows(single.bytes() - 1, 0));
     }
 
     /// Sizes that overflow are a refusal of the grant, never a smaller charge.

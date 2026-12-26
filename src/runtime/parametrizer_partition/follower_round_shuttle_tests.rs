@@ -428,6 +428,7 @@ impl Takeover {
                 previous: RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Direct(
                     nonzero!(2u16),
                 )),
+                holding: Default::default(),
                 unit: subject.unit,
             },
             Arc::new(keepers),
@@ -627,6 +628,7 @@ fn transition_into(service: &ParametrizerPartitionService) -> UnitPartitionTrans
         epoch: service.subject.epoch,
         current: RelayPartitioning::Whole,
         previous: RelayPartitioning::Whole,
+        holding: Default::default(),
         unit: service.subject.unit,
     }
 }

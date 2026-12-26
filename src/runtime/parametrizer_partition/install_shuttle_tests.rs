@@ -186,8 +186,14 @@ fn a_look_racing_a_schedule_that_brings_a_key_back() {
             let owner = guard.as_ref().assured(OWNED);
             assert!(owner.registry.contains_key(&beta));
         }
-        // The new owner's maintenance and what announces the stored registries end with the model.
-        drop(former.maintenance.lock().take());
+        // The new owner's departure settling, maintenance, and registry announcers end with the
+        // model.
+        former.settling.end();
+        let maintenance = former.maintenance.lock().take();
+        if let Some(maintenance) = maintenance {
+            maintenance.abort();
+            let _ = maintenance.await;
+        }
         runtime.inner.state_replication_tasks.close();
         runtime.inner.state_replication_tasks.wait().await;
     });

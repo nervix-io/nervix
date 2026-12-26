@@ -347,7 +347,7 @@ pub(super) fn owner_from(
 ) -> (ParametrizerPartition, Arc<ParametrizerPartitionService>) {
     let mut owner = ParametrizerPartition::new(
         subject(),
-        nonzero!(2usize),
+        Some(nonzero!(2usize)),
         std::time::Duration::from_millis(3),
         followers,
         tenant_order(),

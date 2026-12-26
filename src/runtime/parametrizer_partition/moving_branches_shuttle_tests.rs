@@ -216,6 +216,7 @@ impl FollowingNode {
             epoch: PartitionEpochNumber::FIRST,
             current: partitioning(nonzero!(1u16)),
             previous: partitioning(nonzero!(8u16)),
+            holding: Default::default(),
             unit: FORMER,
         };
         let mut bystanders = Vec::new();

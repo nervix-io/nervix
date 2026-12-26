@@ -120,7 +120,7 @@ pub(super) struct ParametrizerPartition {
     pub(super) registry: BranchRegistry<BranchKey, ()>,
     pub(super) table: BranchTable,
     pub(super) subject: BranchPartitionSubject,
-    pub(super) limit: NonZeroUsize,
+    pub(super) limit: Option<NonZeroUsize>,
     pub(super) ttl: std::time::Duration,
     followers: PartitionFollowers,
     /// The history this owner forms its registry in. It is the owner's own, because the owner of an
@@ -282,7 +282,9 @@ impl ParametrizerPartition {
         }
         self.transition.is_some()
             && !self.registry.contains_key(key)
-            && self.registry.unpinned_len() >= self.limit.get()
+            && self
+                .limit
+                .is_some_and(|limit| self.registry.unpinned_len() >= limit.get())
     }
 
     /// The transition under which another partition may hold `key`, so that this owner claims the
@@ -299,7 +301,7 @@ impl ParametrizerPartition {
     /// forms its registry in the history `checkpoint_lineage`.
     pub(super) fn new(
         subject: BranchPartitionSubject,
-        limit: NonZeroUsize,
+        limit: Option<NonZeroUsize>,
         ttl: std::time::Duration,
         followers: Vec<ClusterNodeName>,
         order: BranchKeyOrder,
@@ -380,7 +382,8 @@ impl ParametrizerPartition {
     /// share. A newly placed or claimed branch is protected until its answer is published. One that
     /// a claim keeps here leaves with a later trim, once the claim is settled.
     fn trim_to_limit(&mut self, protected: Option<&BranchKey>) -> Option<BranchTablePublication> {
-        let excess = self.registry.unpinned_len().checked_sub(self.limit.get())?;
+        let limit = self.limit?;
+        let excess = self.registry.unpinned_len().checked_sub(limit.get())?;
         if excess == 0 {
             return None;
         }
@@ -441,14 +444,18 @@ impl ParametrizerPartition {
         if let Some(transition) = self.transition.as_mut() {
             transition.confirm(&key);
         }
+        let limit = self.limit.verified(
+            "only a partition with a branch share places branches; holding units reject place \
+             requests",
+        );
         let counted = self.registry.unpinned_len();
         // A present key is always kept, and a new key below the limit retires no other.
-        let candidate = if present || counted < self.limit.get() {
+        let candidate = if present || counted < limit.get() {
             None
         } else {
             self.registry.unpinned().next()
         };
-        match decide_branch_placement(present, counted, self.limit, candidate) {
+        match decide_branch_placement(present, counted, limit, candidate) {
             BranchPlacementDecision::Keep => {
                 self.refresh_activity(&key, accepted_at);
                 let incarnation = self
@@ -501,8 +508,11 @@ impl ParametrizerPartition {
         incarnation: u64,
         holder: Unit,
     ) -> BranchTablePublication {
+        let limit = self.limit.verified(
+            "only a partition with a branch share claims branches; holding units take no keys",
+        );
         let key = ordered.key().clone();
-        let retire = if self.registry.unpinned_len() < self.limit.get() {
+        let retire = if self.registry.unpinned_len() < limit.get() {
             None
         } else {
             self.registry.unpinned().next().cloned()
@@ -2390,7 +2400,7 @@ impl Runtime {
             owner,
             RelayPartitioning::Whole,
             tenant_order(),
-            1,
+            self.next_branch_place_request(),
             freeze,
         );
         self.install_partition_service(&service);
@@ -2426,7 +2436,7 @@ mod shuttle_tests {
                     let b = tenant("B");
                     let mut owner = ParametrizerPartition::new(
                         subject(),
-                        NonZeroUsize::new(1).expect("positive limit"),
+                        Some(NonZeroUsize::new(1).expect("positive limit")),
                         std::time::Duration::from_secs(60),
                         Vec::new(),
                         tenant_order(),

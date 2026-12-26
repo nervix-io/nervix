@@ -634,7 +634,11 @@ async fn a_key_moves_that_began_after_its_node_failed_to_change_the_count() {
     let running = former
         .runtime
         .snapshot_parametrizer_partition_services(&domain("default"));
-    let revision = ExecutionRevision::from_scheduled(&scheduled(&after))
+    let after_schedule = scheduled(&after);
+    former
+        .runtime
+        .install_schedule_state_identities(&after_schedule);
+    let revision = ExecutionRevision::from_scheduled(&after_schedule)
         .assured("the change forms a complete revision");
     former
         .runtime

@@ -529,6 +529,7 @@ impl Runtime {
             let mut next_snapshot = Instant::now() + snapshot_interval;
             let mut next_tick = None::<Instant>;
             loop {
+                nervix_primitives::task::consume_budget().await;
                 if node_save.borrow().is_saving() {
                     break;
                 }

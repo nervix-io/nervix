@@ -292,6 +292,7 @@ fn shrinking() -> UnitPartitionTransition {
         epoch: PartitionEpochNumber::FIRST,
         current: inherited(nonzero_ext::nonzero!(1u16)),
         previous: inherited(nonzero_ext::nonzero!(2u16)),
+        holding: Default::default(),
         unit: Unit::SINGLE,
     }
 }
