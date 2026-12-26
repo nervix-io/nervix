@@ -1210,7 +1210,7 @@ policy from the policy each node has installed.
 | `ENTITY_GATE_DEADLINE` | 30s | Budget for a coordinated entity gate |
 | `REMOTE_ACK_ALIVE_INTERVAL` | 100ms | Report cadence of a retained remote delivery and of held local work; paces a relay delivery's retries |
 | `REMOTE_ACK_SWEEP_INTERVAL` | 1s | How often a sender applies membership and the admission bound to the remote deliveries and acknowledgements it waits for |
-| `REMOTE_RELAY_TOTAL_TIMEOUT` | 5m | Total remote admission budget: the ceiling of one delivery |
+| `REMOTE_RELAY_TOTAL_TIMEOUT` | 5m | Total remote admission budget: the ceiling of one delivery, and of the time the rest of a batch [in parts](interconnect.md#held-deliveries) waits without an answer to any row before it |
 
 Every duration is positive and no longer than `u32::MAX` seconds. The sweep divides the total
 admission budget exactly, including its nanoseconds; an assignment that breaks that is refused with
@@ -1511,8 +1511,8 @@ and the refusal names both values. A derived management pool never falls below t
 node's memory, capped at 32 MiB each; `--execution-relay-scratch-bytes` defaults to 1/192, capped at
 16 MiB. All are positive. Validation requires two complete operations to fit Data, and the active
 read and cache pools, independently. The encoded limit applies to a batch's body and, apart from it,
-to the request that describes the batch's rows to its receiver; a batch with more rows than one
-request describes travels in parts ([Remote Relay Delivery](interconnect.md#remote-relay-delivery)).
+to the request that describes the batch's rows to its receiver; a batch of several rows that exceeds
+either travels in parts ([Remote Relay Delivery](interconnect.md#remote-relay-delivery)).
 `--execution-resident-replication-batches` defaults
 to at most four, retaining command-budget room for an answer. `--execution-bulk-chunk-bytes`
 defaults to one 512th of bulk memory, capped at 64 KiB. The resolved chunk sizes the staged
@@ -2314,11 +2314,12 @@ The interconnect's bulk receive window is `Setting<BulkReceiveWindow>` with clas
 `NodeCapabilities` inside `PeerReceiveSettings`, resolved against the supplied executor before
 transport construction. Its one default is 1 MiB, the HTTP/2 window each
 stream of a bulk connection grants its sender. `--interconnect-bulk-receive-window` overrides it.
-The value must be
-nonzero, and the connection window derived from it, one window for each of the four bulk streams,
-must fit the 2^31-1 bytes HTTP/2 can advertise; the definition checks both. A transport refuses to
-bind when the executor's `bulk_window` memory budget cannot back one window. The fixed constant
-for the HTTP/2 maximum names RFC 9113.
+The value must be nonzero and at most the 2^31-1 bytes HTTP/2 can advertise for a window; the
+definition checks both. The connection's concurrent bulk transfer streams are derived directly from
+how many windows fit the executor's `bulk_window` memory budget (capped by HTTP/2's 2^31-1-byte
+connection window), and the bulk connection receive window is that derived transfer count times the
+stream window. A transport refuses to bind when the executor's `bulk_window` memory budget cannot
+back one window. The fixed constant for the HTTP/2 maximum names RFC 9113.
 
 A Kafka consumer's single control-operation turn is an ordering invariant rather than an
 operator capacity. Its fixed constant states that a cancelled native mutation cannot be

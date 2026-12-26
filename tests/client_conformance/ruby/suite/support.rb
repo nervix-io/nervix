@@ -32,13 +32,14 @@ module RubySuite
   end
 
   class Cluster
-    attr_reader :uri, :leader, :domain, :backups
+    attr_reader :uri, :leader, :domain, :backups, :onnx_fixtures
 
     def initialize
       @uri = ENV.fetch('NERVIX_PROBE_GRPC_URI')
       @leader = ENV.fetch('NERVIX_SUITE_LEADER_GRPC_URI')
       @domain = ENV.fetch('NERVIX_PROBE_DOMAIN')
       @backups = ENV.fetch('NERVIX_SUITE_BACKUP_DIRECTORY')
+      @onnx_fixtures = ENV.fetch('NERVIX_SUITE_ONNX_DIRECTORY')
     end
 
     def options

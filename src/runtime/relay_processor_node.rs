@@ -2594,11 +2594,17 @@ impl RelayProcessorNode {
             RelayProcessorOperationNode::Deduplicator {
                 keyspace, max_time, ..
             } => change.apply_to_keys(keyspace, now, *max_time).await,
+            RelayProcessorOperationNode::Inferencer { session, .. } => {
+                if let Some(carried) = session.carried_mut() {
+                    change.apply_to_inferencer(carried);
+                } else {
+                    drop(change);
+                }
+            }
             RelayProcessorOperationNode::Junction { .. }
             | RelayProcessorOperationNode::WindowProcessor { .. }
             | RelayProcessorOperationNode::Reorderer { .. }
             | RelayProcessorOperationNode::Correlator { .. }
-            | RelayProcessorOperationNode::Inferencer { .. }
             | RelayProcessorOperationNode::WasmProcessor { .. } => drop(change),
         }
     }

@@ -1601,6 +1601,16 @@ pub(super) async fn prepare_parametrized_entrypoint_input(
     }
 }
 
+/// Target of one hand-off from an ingest boundary to its relay unit's current owner.
+struct UnitOwnerDelivery<'a> {
+    domain: &'a DomainName,
+    relay: &'a RelayName,
+    services: &'a RelayBoundaryServices,
+    unit: Unit,
+    entry: OwnerEntry,
+    executor: &'a Executor,
+}
+
 impl Runtime {
     #[cfg_attr(
         nervix_lint,
@@ -1623,6 +1633,11 @@ impl Runtime {
     ///
     /// A delivery to another node encodes its body and stores its records through `executor`, the
     /// executor of the unit that hands the batch on.
+    ///
+    /// The former owner can have admitted the first rows of `batch`, and it reports them alive to
+    /// their sources only until it answers them. Whoever handed `batch` over keeps a share of every
+    /// row until the last one is in the relay. So once rows follow their unit, every row of `batch`
+    /// is reported alive here until then.
     pub(in crate::runtime) async fn ingest_stream_boundary_message(
         &self,
         domain: &DomainName,
@@ -1651,29 +1666,64 @@ impl Runtime {
         let mut rerouted: Option<Box<RelayRecordBatch>> = None;
         loop {
             nervix_primitives::task::consume_budget().await;
-            let pending = match &rerouted {
-                Some(rows) => rows.as_ref(),
-                None => batch,
+            let (pending, reported): (&RelayRecordBatch, &[AckSet]) = match &rerouted {
+                Some(rows) => (rows, &batch.acks),
+                None => (batch, &[]),
             };
-            if self.owns_relay_unit(services, unit) {
-                return services.enqueue_owner_batch_as(pending, unit, entry).await;
-            }
-            let delivery = match entry {
-                OwnerEntry::Produced => {
-                    services
-                        .dispatch_to_owner(domain, relay, pending, unit, executor)
-                        .await
-                }
-                OwnerEntry::Accepted => {
-                    services
-                        .forward_accepted_to_owner(domain, relay, pending, unit, executor)
-                        .await
-                }
+            let delivery = {
+                let delivery = std::pin::pin!(self.deliver_to_unit_owner(
+                    UnitOwnerDelivery {
+                        domain,
+                        relay,
+                        services,
+                        unit,
+                        entry,
+                        executor,
+                    },
+                    pending,
+                ));
+                services
+                    .remote_ack_timing
+                    .keep_alive_while_pending(reported, delivery)
+                    .await
             };
             match delivery {
                 OwnerDelivery::Admitted => return Ok(()),
                 OwnerDelivery::Failed(rejection) => return Err(rejection),
                 OwnerDelivery::Rerouted(rows) => rerouted = Some(rows),
+            }
+        }
+    }
+
+    /// Hands `batch` to the owner the route in force names for `target.unit`: to this node's owner
+    /// buffer of the unit, or in a delivery to the owner on another node.
+    async fn deliver_to_unit_owner(
+        &self,
+        target: UnitOwnerDelivery<'_>,
+        batch: &RelayRecordBatch,
+    ) -> OwnerDelivery {
+        let UnitOwnerDelivery {
+            domain,
+            relay,
+            services,
+            unit,
+            entry,
+            executor,
+        } = target;
+        if self.owns_relay_unit(services, unit) {
+            let entered = services.enqueue_owner_batch_as(batch, unit, entry).await;
+            return OwnerDelivery::from(entered);
+        }
+        match entry {
+            OwnerEntry::Produced => {
+                services
+                    .dispatch_to_owner(domain, relay, batch, unit, executor)
+                    .await
+            }
+            OwnerEntry::Accepted => {
+                services
+                    .forward_accepted_to_owner(domain, relay, batch, unit, executor)
+                    .await
             }
         }
     }

@@ -54,6 +54,9 @@ pub enum ArrowBodyError {
     Execution,
     #[error("the relay body was cancelled before it finished")]
     Cancelled,
+    /// The rows hold a type no Arrow body of Nervix carries, so what they encode to is unknown.
+    #[error("the size of the relay body could not be counted from its rows")]
+    Uncounted,
     #[error("a relay body of {size} bytes exceeds the {limit} byte limit")]
     BodyTooLarge { size: u64, limit: u64 },
     /// The writer's output outgrew the carriage's encoded limit before the body was complete.
@@ -349,6 +352,25 @@ impl RuntimeRecordBatch {
     pub fn arrow_ipc_estimate(&self, executor: &Executor) -> u64 {
         let estimate: u64 = self.batch.get_array_memory_size().arch_into();
         estimate.min(ArrowBodyCarriage::Relay(DataKind::Transfer).encoded_limit(executor))
+    }
+
+    /// The most relay memory encoding this batch as one relay body takes, counted from its rows:
+    /// room of so many bytes always holds the whole body, unless the body is longer than the body
+    /// limit, which bounds this too. [`Self::arrow_ipc_estimate`] counts the buffers behind the rows
+    /// instead, which a slice shares with the batch it was cut from, and which hold nothing of the
+    /// body's framing. The count takes one step for each array, whatever the number of rows.
+    pub fn arrow_ipc_bound(&self, executor: &Executor) -> Result<u64, Report<ArrowBodyError>> {
+        let layout = RowsLayout::of_batch(&self.batch).change_context(ArrowBodyError::Uncounted)?;
+        // One writer writes both carriages, so a relay body frames its rows as a section does.
+        let framing = Self::empty_snapshot_section_length(self.schema_ref())?;
+        let limit = ArrowBodyCarriage::Relay(DataKind::Transfer).encoded_limit(executor);
+        let Some(body) = layout.body_bytes() else {
+            return Ok(limit);
+        };
+        match SectionEncoding::encoded_bound(body, framing) {
+            Some(bound) => Ok(bound.min(limit)),
+            None => Ok(limit),
+        }
     }
 
     /// Encode this batch into one relay body in `room`, relay memory its delivery already holds

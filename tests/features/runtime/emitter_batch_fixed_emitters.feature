@@ -411,7 +411,7 @@ Feature: Fixed-format emitter batch envelopes
       };
       CREATE OTEL LOGS EMITTER accepted_otel FROM events
         TO otel_main
-          MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'time' = now(), 'body' = input.body }
+          MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { time = now(), body = input.body }
           ATTRIBUTES { 'event.seq' = input.seq }
           RESOURCE { 'service.name' = 'nervix-cucumber' }
           SCOPE 'batch-test' VERSION '1.0' BATCH MAX MESSAGES 2 MAX SIZE 1KiB
@@ -419,13 +419,13 @@ Feature: Fixed-format emitter batch envelopes
       CREATE OTEL TRACES EMITTER accepted_otel_traces FROM events
         TO otel_main
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
-            'trace_id' = '00112233445566778899aabbccddeeff',
-            'span_id' = '0011223344556677',
-            'name' = input.body,
-            'kind' = 'INTERNAL',
-            'start_time' = now(),
-            'end_time' = now(),
-            'status_code' = 'OK'
+            trace_id = '00112233445566778899aabbccddeeff',
+            span_id = '0011223344556677',
+            name = input.body,
+            kind = 'INTERNAL',
+            start_time = now(),
+            end_time = now(),
+            status_code = 'OK'
           }
           ATTRIBUTES { 'event.marker' = input.body }
           RESOURCE { 'service.name' = 'nervix-cucumber' }
@@ -435,14 +435,14 @@ Feature: Fixed-format emitter batch envelopes
         TO otel_main
           METRIC 'nervix.test.batch.count' UNIT '1' DESCRIPTION 'Cucumber batch count'
           SUM MONOTONIC DELTA
-          MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'time' = now(), 'start_time' = now(), 'value' = input.seq }
+          MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { time = now(), start_time = now(), value = input.seq }
           ATTRIBUTES { 'event.marker' = input.body }
           RESOURCE { 'service.name' = 'nervix-cucumber' }
           SCOPE 'batch-test' VERSION '1.0' BATCH MAX MESSAGES 2 MAX SIZE 1KiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE OTEL LOGS EMITTER limited_otel FROM events
         TO otel_main
-          MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'time' = now(), 'body' = input.body }
+          MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { time = now(), body = input.body }
           ATTRIBUTES { 'event.seq' = input.seq }
           RESOURCE { 'service.name' = 'nervix-cucumber' }
           SCOPE 'batch-test' VERSION '1.0' BATCH MAX MESSAGES 2 MAX SIZE 1B

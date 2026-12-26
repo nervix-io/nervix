@@ -543,7 +543,13 @@ fn emitter(kind: EmitterEntityKind) -> Value {
     let body = match body {
         EmitterBodyForm::Codec => "ENCODE USING <codec>",
         EmitterBodyForm::CodecOrWithoutBody => "ENCODE USING <codec> | WITHOUT BODY",
-        EmitterBodyForm::Values => "VALUES { '<field>' = <expression>, ... }",
+        EmitterBodyForm::Values => {
+            if defined_names(kind.connector()).values_for(kind).is_some() {
+                "VALUES { <field> = <expression>, ... }"
+            } else {
+                "VALUES { '<field>' = <expression>, ... }"
+            }
+        }
         EmitterBodyForm::Native => "native Arrow output; no codec",
     };
     json!({
@@ -744,7 +750,7 @@ fn emitter_template(kind: EmitterEntityKind, body: &str) -> String {
         .properties_for(kind)
         .is_empty()
     {
-        body_clause.push_str("\n    [PROPERTIES { '<key>' = <expression>, ... }]");
+        body_clause.push_str("\n    [PROPERTIES { <key> = <expression>, ... }]");
     }
     let batch = match declared.batch {
         EmitterBatchLegality::Required { .. } => "\n  BATCH MAX MESSAGES <count> MAX SIZE <bytes>",

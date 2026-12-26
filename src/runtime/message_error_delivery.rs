@@ -273,7 +273,7 @@ impl MessageErrorRouteTask {
                 return;
             }
         };
-        if self
+        let flushed = self
             .remote_ack_timing
             .keep_alive_while(
                 &pending_acks,
@@ -286,11 +286,12 @@ impl MessageErrorRouteTask {
                     OwnerEntry::Produced,
                 ),
             )
-            .await
-            .is_err()
-        {
+            .await;
+        if let Err(rejected) = flushed {
+            // The relay's owner on another node can take the first records before the rest fails.
+            let refused = rejected.release_taken(&source_acks);
             self.report_failure(
-                &source_acks,
+                refused,
                 format!(
                     "{} '{}' failed to flush message errors to relay '{}' in domain '{}'",
                     self.route.node.kind.as_str(),
@@ -791,7 +792,7 @@ impl Runtime {
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
-mod tests {
+pub(super) mod tests {
     use nervix_primitives::time::timeout;
 
     use super::*;
@@ -823,7 +824,7 @@ mod tests {
         )
     }
 
-    pub(super) fn test_plan(
+    pub(in crate::runtime) fn test_plan(
         route: MessageErrorRouteKey,
         target: MessageErrorRouteTarget,
         flush_policy: RuntimeFlushPolicy,

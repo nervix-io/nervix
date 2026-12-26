@@ -297,6 +297,9 @@ pub(in crate::runtime) struct RuntimeInner {
         DashMap<DomainNodeUnitRef, ActivatedRuntimeStateHandoff, RandomState>,
     pub(in crate::runtime) prepared_forced_runtime_state_recoveries:
         DashMap<DomainNodeUnitRef, PreparedForcedRuntimeStateRecovery, RandomState>,
+    /// Per-unit synchronization between replica confirmations and the copy selection that a
+    /// forced takeover will install. Every state of a unit shares its gate.
+    pub(in crate::runtime) replica_acknowledgement_gates: ReplicaAcknowledgementGates,
     /// The newest rejected round by leader term and coordinator sequence. The automatic scheduler
     /// prepares one round at a time. A later rejection fences delayed preparations from earlier
     /// rounds, while deletion always compares the exact preparation for a unit.

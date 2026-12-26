@@ -1,0 +1,113 @@
+BEGIN;
+
+CREATE SCHEMA restarted_reading (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  content STRING,
+  value I64
+);
+CREATE SCHEMA restarted_key (
+  branch_name STRING
+);
+CREATE SCHEMA restarted_total (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  content STRING,
+  samples I64,
+  total I64,
+  readings VEC<STRING>
+);
+
+CREATE WIRE JSON SCHEMA restarted_reading_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING,
+  value INTEGER
+);
+CREATE WIRE JSON SCHEMA restarted_total_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING,
+  samples INTEGER,
+  total INTEGER,
+  readings ARRAY
+);
+CREATE WIRE JSON CODEC restarted_reading_json
+  FROM WIRE SCHEMA restarted_reading_wire
+  TO SCHEMA restarted_reading;
+CREATE WIRE JSON CODEC restarted_total_json
+  FROM WIRE SCHEMA restarted_total_wire
+  TO SCHEMA restarted_total;
+
+CREATE PARAMETRIZER by_restarted_key SCHEMA restarted_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
+CREATE RELAY restarted_input SCHEMA restarted_reading PARAMETRIZED BY by_restarted_key CAPACITY 16;
+CREATE RELAY restarted_totals SCHEMA restarted_total PARAMETRIZED BY by_restarted_key CAPACITY 16;
+CREATE RELAY restarted_passed SCHEMA restarted_reading UNPARAMETRIZED CAPACITY 16;
+
+CREATE KAFKA CLIENT restarted_source
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  };
+CREATE KAFKA CLIENT restarted_destination
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+// Both sources read every reading of the one topic. The consumer group keeps the position of the
+// first, which feeds the window.
+CREATE KAFKA TOPIC INGESTOR restarted_grouped
+  FROM restarted_source TOPIC 'chaos_restarted_input' OFFSET BY CONSUMER GROUP 'chaos_restarted' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 1h RETRY POLICY BACKOFF 200ms MAX 1s ON QUIESCE SUSPEND
+  DECODE USING restarted_reading_json
+  TO restarted_input
+    INHERIT ALL
+    PARAMETRIZED BY by_restarted_key SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+// The domain keeps the position of the second, which passes every reading on.
+CREATE KAFKA TOPIC INGESTOR restarted_kept
+  FROM restarted_source TOPIC 'chaos_restarted_input' OFFSET BY DOMAIN MODE ACK SEQUENTIAL ACK TIMEOUT 1h RETRY POLICY BACKOFF 200ms MAX 1s ON QUIESCE SUSPEND
+  DECODE USING restarted_reading_json
+  TO restarted_passed
+    INHERIT ALL
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE;
+
+CREATE WINDOW PROCESSOR restarted_window
+  FROM restarted_input
+  ATTACHED
+  WIDTH 3 MESSAGES
+  STEP 3 MESSAGES
+  PARAMETRIZED BY by_restarted_key
+  TO restarted_totals
+    SET event_id = last(input.event_id),
+        branch_name = last(input.branch_name),
+        sequence = last(input.sequence),
+        content = first(input.event_id),
+        samples = count(input.value),
+        total = sum(input.value),
+        readings = collect_vec(input.event_id);
+
+CREATE KAFKA TOPIC EMITTER restarted_totals_out
+  FROM restarted_totals
+  ATTACHED
+  TO restarted_destination TOPIC 'chaos_restarted_totals'
+    MODE ACK SEQUENTIAL ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING restarted_total_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER restarted_passed_out
+  FROM restarted_passed
+  ATTACHED
+  TO restarted_destination TOPIC 'chaos_restarted_passed'
+    MODE ACK SEQUENTIAL ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING restarted_reading_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;

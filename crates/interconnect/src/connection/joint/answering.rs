@@ -1,18 +1,19 @@
-//! The answering end of a joint stream: every request reaches its handler as it arrives, and every
-//! answer leaves once its handler has it.
+//! The answering end of a joint stream: every operation reaches its handler as it arrives, and
+//! every answer leaves once its handler has it.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** Reading the requests of one joint stream, the handlers at work on them, stopping the
-//!   ones whose callers left, and writing the answers in the order the handlers end.
+//! - **Owns.** Reading the calls of one joint stream, the handlers at work on them, stopping the
+//!   ones whose callers left or whose stream the peer reset, and writing the answers in the order
+//!   the handlers end.
 //! - **Depends on.** The parent module's frame directions, the bounded wire codecs and execution
 //!   admission.
 //! - **Must not know.** HTTP/2, what a request asks for or how its handler answers it.
 //!
 //! Reading, handling and writing go on beside each other, so neither a handler that takes long nor
-//! an answer the peer has yet to take holds the next request back. This end has no limit of its own
+//! an answer the peer has yet to take holds the next call back. This end has no limit of its own
 //! for the handlers at work, because a request that waited for a place here could be the one an
-//! earlier answer waits for. The request's kind says how many the asking node leaves unanswered.
+//! earlier answer waits for.
 //!
 //! An answer is encoded into its frame only when it is written, and it waits for that without a
 //! charge. A stream therefore holds the room of one answer in its memory class, however many it
@@ -27,32 +28,70 @@
     )
 )]
 
-use std::collections::{BTreeMap, VecDeque, btree_map::Entry};
+use std::{
+    collections::{BTreeMap, VecDeque, btree_map::Entry},
+    pin::Pin,
+};
 
 use error_stack::Report;
 use futures_util::{StreamExt as _, future::OptionFuture, stream::FuturesUnordered};
-use nervix_execution::{ChargedBytes, Executor};
-use nervix_primitives::sync::CancellationToken;
+use nervix_execution::{ChargedBytes, Executor, Reservation};
+use nervix_primitives::sync::{CancellationToken, StdArc};
 
 use super::{FrameSink, FrameSource};
 use crate::{
-    PoolClass, TransportError,
+    ControlEnvelope, PoolClass, RelayAdmissionStatus, TransportError,
+    connection::RelayAdmissionRecord,
     request::{HandledResponse, RemoteRequestFailure, RequestEnvelope},
-    wire::{self, JointAnswer, JointAsk, JointRequestNumber},
+    wire::{self, JointAnswer, JointAsk, JointRequestNumber, RelayAdmissionRequest},
 };
 
-/// Answers the requests of one joint stream with `handle` until the asking end ends the stream, which
-/// it does once nobody there waits for an answer.
-pub(super) async fn answer_joint_requests<Handle, Handled>(
+/// A terminal relay admission verdict retired only after its answer frame is written.
+pub(super) struct RelayRetirement {
+    pub(super) record: StdArc<RelayAdmissionRecord>,
+    pub(super) status: RelayAdmissionStatus,
+}
+
+/// The encoded payload and optional post-write retirement of one handled relay admission call.
+pub(super) struct RelayAdmissionHandled {
+    pub(super) payload: Vec<u8>,
+    pub(super) retirement: Option<RelayRetirement>,
+}
+
+/// Dispatches each decoded [`JointAsk`] variant to the transport's owning handlers.
+pub(super) trait JointResponder {
+    fn handle_request(
+        &self,
+        request: RequestEnvelope,
+    ) -> Pin<Box<dyn Future<Output = HandledResponse> + Send + '_>>;
+
+    fn deliver_control(
+        &self,
+        control: ControlEnvelope,
+        charge: Reservation,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RemoteRequestFailure>> + Send + '_>>;
+
+    fn handle_relay_admission(
+        &self,
+        cancel: bool,
+        request: RelayAdmissionRequest,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<RelayAdmissionHandled, RemoteRequestFailure>> + Send + '_>,
+    >;
+
+    fn finish_relay_retirement(&self, retirement: RelayRetirement);
+}
+
+/// Answers the calls of one joint stream with `responder` until the asking end ends or resets it.
+pub(super) async fn answer_joint_requests<R>(
     executor: &Executor,
     class: PoolClass,
     requests: impl FrameSource,
     answers: impl FrameSink,
-    handle: Handle,
+    responder: &R,
 ) -> Result<(), Report<TransportError>>
 where
-    Handle: Fn(RequestEnvelope) -> Handled,
-    Handled: Future<Output = HandledResponse>,
+    R: JointResponder,
 {
     let reader = RequestReader {
         executor,
@@ -69,57 +108,104 @@ where
         class,
         answers,
     });
-    let mut handling = FuturesUnordered::new();
+    let mut handling: FuturesUnordered<Pin<Box<dyn Future<Output = HandledWork> + Send + '_>>> =
+        FuturesUnordered::new();
     let mut withdrawals: BTreeMap<JointRequestNumber, CancellationToken> = BTreeMap::new();
-    let mut unwritten: VecDeque<JointAnswer> = VecDeque::new();
+    let mut unwritten: VecDeque<(JointAnswer, Option<RelayRetirement>)> = VecDeque::new();
     loop {
         nervix_primitives::task::consume_budget().await;
         if let Some(writer) = resting.take() {
             match unwritten.pop_front() {
-                Some(answer) => writing.set(Some(writer.write(answer)).into()),
+                Some((answer, retirement)) => {
+                    writing.set(Some(writer.write(answer, retirement)).into());
+                }
                 None => resting = Some(writer),
             }
         }
-        nervix_primitives::select! {
-            biased;
-            Some((writer, written)) = &mut writing, if resting.is_none() => {
-                writing.set(None.into());
-                resting = Some(writer);
-                written?;
-            }
-            Some(handled) = handling.next(), if !handling.is_empty() => {
-                let HandledRequest { number, result } = handled;
-                withdrawals.remove(&number);
-                if let Some(result) = result {
-                    unwritten.push_back(JointAnswer { number, result });
+        let is_writing = resting.is_none();
+        let mut finished_write = None;
+        let mut ended = false;
+        {
+            let peer_reset =
+                OptionFuture::from(resting.as_mut().map(|writer| writer.answers.reset()));
+            nervix_primitives::select! {
+                biased;
+                Some(reset) = peer_reset => {
+                    reset?;
+                    return Ok(());
                 }
-            }
-            (reader, ask) = &mut reading => {
-                let Some(ask) = ask? else {
-                    break;
-                };
-                match ask {
-                    JointAsk::Request { number, request } => {
-                        let Entry::Vacant(unanswered) = withdrawals.entry(number) else {
-                            return Err(Report::new(TransportError::Decode(
-                                "the peer numbered two unanswered requests of a joint stream the \
-                                 same"
-                                    .to_string(),
-                            )));
-                        };
-                        let withdrawal = unanswered.insert(CancellationToken::new()).clone();
-                        let handled = handle(request);
-                        handling.push(HandledRequest::await_end(number, handled, withdrawal));
+                Some((writer, written, retirement)) = &mut writing, if is_writing => {
+                    writing.set(None.into());
+                    finished_write = Some((writer, written, retirement));
+                }
+                Some(handled) = handling.next(), if !handling.is_empty() => {
+                    let HandledWork { number, result, retirement } = handled;
+                    withdrawals.remove(&number);
+                    if let Some(result) = result {
+                        unwritten.push_back((JointAnswer { number, result }, retirement));
                     }
-                    // The answer to a request that is no longer here crossed its withdrawal.
-                    JointAsk::Withdrawn { number } => {
-                        if let Some(withdrawal) = withdrawals.get(&number) {
-                            withdrawal.cancel();
+                }
+                (reader, ask) = &mut reading => {
+                    match ask? {
+                        None => {
+                            ended = true;
+                        }
+                        Some((ask, frame_charge)) => {
+                            match ask {
+                                JointAsk::Request { number, request } => {
+                                    // The handler owns the request from here, and its own work takes
+                                    // charges of this class, so the request's charge is given back
+                                    // before it runs.
+                                    drop(frame_charge);
+                                    let withdrawal = register_withdrawal(&mut withdrawals, number)?;
+                                    let handled = responder.handle_request(request);
+                                    handling.push(Box::pin(HandledWork::await_request(
+                                        number, handled, withdrawal,
+                                    )));
+                                }
+                                JointAsk::Control { number, control } => {
+                                    let withdrawal = register_withdrawal(&mut withdrawals, number)?;
+                                    let delivered = responder.deliver_control(control, frame_charge);
+                                    handling.push(Box::pin(HandledWork::await_control(
+                                        number, delivered, withdrawal,
+                                    )));
+                                }
+                                JointAsk::RelayAdmission {
+                                    number,
+                                    cancel,
+                                    request,
+                                } => {
+                                    drop(frame_charge);
+                                    let withdrawal = register_withdrawal(&mut withdrawals, number)?;
+                                    let handled = responder.handle_relay_admission(cancel, request);
+                                    handling.push(Box::pin(HandledWork::await_relay_admission(
+                                        number, handled, withdrawal,
+                                    )));
+                                }
+                                // The answer to a request that is no longer here crossed its
+                                // withdrawal.
+                                JointAsk::Withdrawn { number } => {
+                                    drop(frame_charge);
+                                    if let Some(withdrawal) = withdrawals.get(&number) {
+                                        withdrawal.cancel();
+                                    }
+                                }
+                            }
+                            reading.set(reader.read());
                         }
                     }
                 }
-                reading.set(reader.read());
             }
+        }
+        if let Some((writer, written, retirement)) = finished_write {
+            resting = Some(writer);
+            written?;
+            if let Some(retirement) = retirement {
+                responder.finish_relay_retirement(retirement);
+            }
+        }
+        if ended {
+            break;
         }
     }
     match resting {
@@ -127,6 +213,18 @@ where
         // The asking end waits for no answer, the one being written included.
         None => Ok(()),
     }
+}
+
+fn register_withdrawal(
+    withdrawals: &mut BTreeMap<JointRequestNumber, CancellationToken>,
+    number: JointRequestNumber,
+) -> Result<CancellationToken, Report<TransportError>> {
+    let Entry::Vacant(unanswered) = withdrawals.entry(number) else {
+        return Err(Report::new(TransportError::Decode(
+            "the peer numbered two unanswered requests of a joint stream the same".to_string(),
+        )));
+    };
+    Ok(unanswered.insert(CancellationToken::new()).clone())
 }
 
 /// Reads one frame at a time from the requests' direction. Each read takes the reader and gives it
@@ -138,39 +236,38 @@ struct RequestReader<'a, Requests> {
 }
 
 impl<Requests: FrameSource> RequestReader<'_, Requests> {
-    /// The next frame, or `None` once the asking end ended its direction.
-    async fn read(mut self) -> (Self, Result<Option<JointAsk>, Report<TransportError>>) {
+    /// The next decoded frame and its charge, or `None` once the asking end ended its direction.
+    async fn read(
+        mut self,
+    ) -> (
+        Self,
+        Result<Option<(JointAsk, Reservation)>, Report<TransportError>>,
+    ) {
         let ask = self.next().await;
         (self, ask)
     }
 
-    async fn next(&mut self) -> Result<Option<JointAsk>, Report<TransportError>> {
+    async fn next(&mut self) -> Result<Option<(JointAsk, Reservation)>, Report<TransportError>> {
         let Some(frame) = self.requests.next().await? else {
             return Ok(None);
         };
         let decoded =
             wire::decode_rkyv_payload::<JointAsk>(self.executor, self.class.charge(), frame)
                 .await?;
-        // The handler owns the request from here, and its own work takes charges of this class, so
-        // the request's charge is given back before it runs: no handler waits for room behind the
-        // request it serves.
-        let (ask, frame_charge) = decoded.into_parts();
-        drop(frame_charge);
-        Ok(Some(ask))
+        Ok(Some(decoded.into_parts()))
     }
 }
 
-/// The end of one request's handling.
-struct HandledRequest {
+/// The end of one operation's handling.
+struct HandledWork {
     number: JointRequestNumber,
-    /// What the handler answered, or `None` when the caller withdrew the request first.
+    /// What the handler answered, or `None` when the caller withdrew first.
     result: Option<Result<Vec<u8>, RemoteRequestFailure>>,
+    retirement: Option<RelayRetirement>,
 }
 
-impl HandledRequest {
-    /// Waits until the request's handler has `handled` it, unless `withdrawal` says first that
-    /// nobody waits for the answer.
-    async fn await_end(
+impl HandledWork {
+    async fn await_request(
         number: JointRequestNumber,
         handled: impl Future<Output = HandledResponse>,
         withdrawal: CancellationToken,
@@ -179,12 +276,65 @@ impl HandledRequest {
             biased;
             _ = withdrawal.cancelled() => None,
             handled = handled => {
-                let (response, payload_charge) = handled.into_parts();
+                let (result, payload_charge) = handled.into_parts();
                 drop(payload_charge);
-                Some(response.result)
+                Some(result)
             }
         };
-        Self { number, result }
+        Self {
+            number,
+            result,
+            retirement: None,
+        }
+    }
+
+    async fn await_control(
+        number: JointRequestNumber,
+        delivered: impl Future<Output = Result<(), RemoteRequestFailure>>,
+        withdrawal: CancellationToken,
+    ) -> Self {
+        let result = nervix_primitives::select! {
+            biased;
+            _ = withdrawal.cancelled() => None,
+            delivered = delivered => Some(delivered.map(|()| Vec::new())),
+        };
+        Self {
+            number,
+            result,
+            retirement: None,
+        }
+    }
+
+    async fn await_relay_admission(
+        number: JointRequestNumber,
+        handled: impl Future<Output = Result<RelayAdmissionHandled, RemoteRequestFailure>>,
+        withdrawal: CancellationToken,
+    ) -> Self {
+        let outcome = nervix_primitives::select! {
+            biased;
+            _ = withdrawal.cancelled() => None,
+            handled = handled => Some(handled),
+        };
+        match outcome {
+            None => Self {
+                number,
+                result: None,
+                retirement: None,
+            },
+            Some(Ok(RelayAdmissionHandled {
+                payload,
+                retirement,
+            })) => Self {
+                number,
+                result: Some(Ok(payload)),
+                retirement,
+            },
+            Some(Err(failure)) => Self {
+                number,
+                result: Some(Err(failure)),
+                retirement: None,
+            },
+        }
     }
 }
 
@@ -197,12 +347,20 @@ struct AnswerWriter<'a, Answers> {
 }
 
 impl<Answers: FrameSink> AnswerWriter<'_, Answers> {
-    async fn write(mut self, answer: JointAnswer) -> (Self, Result<(), Report<TransportError>>) {
+    async fn write(
+        mut self,
+        answer: JointAnswer,
+        retirement: Option<RelayRetirement>,
+    ) -> (
+        Self,
+        Result<(), Report<TransportError>>,
+        Option<RelayRetirement>,
+    ) {
         let written = match self.encode(answer).await {
             Ok(frame) => self.answers.send(frame).await,
             Err(error) => Err(error),
         };
-        (self, written)
+        (self, written, retirement)
     }
 
     /// Encodes `answer` into its frame. One too large for it fails its own request only: the caller

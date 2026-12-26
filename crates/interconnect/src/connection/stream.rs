@@ -26,12 +26,10 @@ use http::{Request, Response, StatusCode, Version};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{BudgetedBuffer, ChargedBytes, Executor};
 use nervix_models::ClusterNodeName;
-use nervix_primitives::sync::{Semaphore, StdArc};
 
 use super::{
-    BODY_CHUNK_BYTES, InboundPeer, RawRequest, STREAM_PATH, StreamLease, TransportState,
-    WAITING_STREAM_PATH, declared_length, exchange_reset, read_body_to_decode, send_decode_refusal,
-    send_response, send_static_error, until_reset,
+    BODY_CHUNK_BYTES, RawRequest, STREAM_PATH, StreamLease, TransportState, declared_length,
+    exchange_reset, read_body_to_decode, send_decode_refusal, send_response, send_static_error,
 };
 use crate::{
     ExchangeDeadline, PoolClass, RequestError, StreamRequestWait, TransportError,
@@ -44,11 +42,6 @@ use crate::{
     wire,
 };
 
-#[cfg(all(
-    test,
-    not(any(feature = "shuttle", feature = "loom", feature = "turmoil"))
-))]
-mod admission_tests;
 #[cfg(test)]
 mod ended_stream_tests;
 #[cfg(test)]
@@ -109,7 +102,6 @@ pub(crate) struct OutboundByteStreamRequest {
     pub(crate) admission: RequestAdmission,
     /// The stream the request leased before it encoded its payload.
     pub(crate) lease: StreamLease,
-    pub(crate) wait_for_inbound_slot: bool,
     /// Until when the request may wait for others at its receiver, when its caller names a time.
     pub(crate) waits_until: Option<ExchangeDeadline>,
 }
@@ -338,28 +330,6 @@ impl IncomingByteStream {
 }
 
 impl TransportState {
-    pub(super) async fn handle_waiting_byte_stream(
-        self,
-        peer: InboundPeer,
-        request: Request<RecvStream>,
-        mut response: server::SendResponse<Bytes>,
-        slots: StdArc<Semaphore>,
-    ) -> Result<(), Report<TransportError>> {
-        // The connection's HTTP/2 stream limit bounds pending openings. Leaving the body unread
-        // keeps its receive window bounded, and a peer reset drops the slot waiter.
-        let Some(_slot) = until_reset(&mut response, async {
-            Ok(slots
-                .acquire_owned()
-                .await
-                .assured("the connection never closes its slot semaphore"))
-        })
-        .await?
-        else {
-            return Ok(());
-        };
-        self.handle_stream(peer, request, response).await
-    }
-
     pub(super) async fn handle_stream_request(
         &self,
         peer_node_id: ClusterNodeName,
@@ -463,7 +433,6 @@ impl TransportState {
             body,
             admission,
             lease,
-            wait_for_inbound_slot,
             waits_until,
         } = request;
         let (body, content_length) = lease
@@ -471,11 +440,7 @@ impl TransportState {
             .request_stream_raw(
                 self,
                 RawRequest {
-                    path: if wait_for_inbound_slot {
-                        WAITING_STREAM_PATH
-                    } else {
-                        STREAM_PATH
-                    },
+                    path: STREAM_PATH,
                     body: Some(body),
                     response_class: class,
                     response_limit: class.control_body_limit(&self.executor),

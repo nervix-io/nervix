@@ -341,11 +341,12 @@ its claim until `DROP NODE` removes it, so it counts too.
 | --- | --- | --- |
 | `REMOTE_ACK_ALIVE_INTERVAL` | `100ms` | How often a receiver reports on a remote delivery it retains, and held local work reports the acknowledgements it holds alive; a relay delivery's retries start at a quarter of it and back off to twenty-five of it, while a report or an outcome another node needs goes again when the link to that node returns |
 | `REMOTE_ACK_SWEEP_INTERVAL` | `1s` | How often a sender applies membership and the admission bound to the remote deliveries and acknowledgements it waits for |
-| `REMOTE_RELAY_TOTAL_TIMEOUT` | `5m` | The whole budget of one remote admission, from storing its records to its admission |
+| `REMOTE_RELAY_TOTAL_TIMEOUT` | `5m` | The whole budget of one remote admission, from storing its records to its admission; and how long the rest of a batch [in parts](interconnect.md#held-deliveries) waits without an answer to any row before it |
 
-The sweep interval divides the total timeout exactly. None of the three ends a wait for a live
-receiver: a delivery and an acknowledgement wait for as long as membership and the transport keep
-the receiver run, and a slow receiver costs latency, not the records. Change related values in one
+The sweep interval divides the total timeout exactly. None of the three ends the wait for a live
+receiver's answer about records it admitted: they wait for as long as membership and the transport
+keep the receiver run, and a slow receiver costs latency, not the records. The total timeout limits
+only what has not been admitted yet, as its row above says. Change related values in one
 statement. Each remote delivery keeps the values it started with for its lifetime, and held local
 work reads the alive interval when it starts waiting, so a change reaches it at its next keepalive
 without a restart.

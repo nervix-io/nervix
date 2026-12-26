@@ -232,9 +232,20 @@ impl OperationLimits {
     /// and the scratch the conversion overlaps them with. Limits whose sum does not fit an address
     /// are a contradiction the node reports instead of a number it silently clamps.
     pub fn relay_operation_bytes(&self) -> Option<u64> {
-        self.relay_encoded_bytes
+        self.relay_decoding_bytes()?
+            .checked_add(self.relay_encoded_bytes.as_u64())
+    }
+
+    /// What decoding one relay batch takes beside its encoded body: the data it decodes into and
+    /// the scratch the conversion overlaps that with.
+    ///
+    /// Every batch a node takes in from another is charged this much beside what the node keeps of
+    /// it until its rows are answered, and gives it back once it is decoded. However many rows a
+    /// node took in and has yet to work through, this much of its relay memory therefore comes free
+    /// again without them.
+    pub fn relay_decoding_bytes(&self) -> Option<u64> {
+        self.relay_decoded_bytes
             .as_u64()
-            .checked_add(self.relay_decoded_bytes.as_u64())?
             .checked_add(self.relay_scratch_bytes.as_u64())
     }
 

@@ -273,17 +273,23 @@ correlator's `left` and `right` tables carry the key each record waits under as
 the CLI chapter for one-shot JSON output; programs consume `CommandOutcome.state` directly.
 
 To remove wrong rows from a running graph, use `DELETE DEDUPLICATOR <name> STATE keys [WHERE
-<condition>] [CANCEL AFTER <duration>];` or `DELETE RELAY <name> MATERIALIZED STATE record ...;`. To
-correct a relay's record in place, use `UPDATE RELAY <name> MATERIALIZED STATE record SET <field> =
-<expression>[, ...] [WHERE <condition>] [CANCEL AFTER <duration>];`. Run the `SHOW` with the same
-condition first, because without `WHERE` the statement changes every row of every branch. No other
-state table accepts a change. Send the statement outside a transaction. Read [Processors →
-Delete Remembered Keys](../../../docs/src/processors.md#delete-remembered-keys), [Relay → Delete
-Materialized Records](../../../docs/src/relay.md#delete-materialized-records), [Relay → Correct A
-Materialized Record](../../../docs/src/relay.md#correct-a-materialized-record) and [State Inspection →
-Changing State](../../../docs/src/state-inspection.md#changing-state) for what a `SET` list reads and
-sets, partial results, lost owners, alterations during the statement and what consumers do without a
-record. Programs read `CommandOutcome.state_change`, which is present on a failed command too.
+<condition>] [CANCEL AFTER <duration>];`, `DELETE RELAY <name> MATERIALIZED STATE record ...;`, or
+`DELETE INFERENCER <name> STATE state ...;` (which clears each selected branch's carried record so
+its next accepted message starts from `INITIALIZE`). To correct a materialized relay's record or a
+stateful inferencer's carried record in place, use `UPDATE RELAY <name> MATERIALIZED STATE record
+SET <field> = <expression>[, ...] [WHERE <condition>] [CANCEL AFTER <duration>];` or `UPDATE
+INFERENCER <name> STATE state SET <field> = <expression>[, ...] [WHERE <condition>] [CANCEL AFTER
+<duration>];`. Run the `SHOW` with the same condition first, because without `WHERE` the statement
+changes every row of every branch. No other state table accepts a change (`header` stays read-only,
+and stateless inferencers have no `state` table). Send the statement outside a transaction. Read
+[Processors → Delete Remembered Keys](../../../docs/src/processors.md#delete-remembered-keys),
+[Processors → Delete And Update Carried Inference State](../../../docs/src/processors.md#delete-and-update-carried-inference-state),
+[Relay → Delete Materialized Records](../../../docs/src/relay.md#delete-materialized-records),
+[Relay → Correct A Materialized Record](../../../docs/src/relay.md#correct-a-materialized-record)
+and [State Inspection → Changing State](../../../docs/src/state-inspection.md#changing-state) for
+what a `SET` list reads and sets, partial results, lost owners, alterations during the statement
+and what consumers do without a record. Programs read `CommandOutcome.state_change`, which is present
+on a failed command too.
 
 For Model, domain, logical resource and user metadata, read [Entity Labels](../../../docs/src/entity-labels.md)
 for supported targets, limits, staged resource and Model reads, and administrative admission.
@@ -1258,13 +1264,15 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   its codec, `VALUES` mapping or `WITHOUT BODY`. Client consumers use `TO SCHEMA <schema> MODE ACK`.
   `PROMETHEUS EXPOSITION EMITTER` targets a domain `PROMETHEUS ENDPOINT` (`TO <endpoint>`), takes
   no `MODE` and no `INSTANCES`, writes `METRIC '<name>' [HELP '<text>'] (COUNTER | GAUGE)`,
-  `MAX SERIES <n>`, closed `VALUES { 'value' = <expr> }`, and optional
+  `MAX SERIES <n>`, closed `VALUES { value = <expr> }`, and optional
   `LABELS { '<name>' = <expr>, ... }` (STRING only; `__`-prefixed, `domain`, and `emitter` are
   reserved; emitters in one domain sharing a metric family must agree on kind, `HELP`, and label
   names).
   Iceberg resolves its storage backend from its client; put required `NAMESPACE`, then `LOCATION`,
   `CATALOG` and `COMMIT EACH` before `MODE`. Put OTEL attributes, resource and scope with `VALUES`
-  after `MODE`, then the required `BATCH MAX MESSAGES <n> MAX SIZE <bytes>`.
+  after `MODE`, then the required `BATCH MAX MESSAGES <n> MAX SIZE <bytes>`. Write closed `VALUES`
+  keys (OTEL signal fields and Prometheus exposition `value`) without quotes in exact lower case;
+  keep `ATTRIBUTES`, `RESOURCE`, `LABELS`, and database column `VALUES` keys quoted.
   Use the stored kind in every emitter ALTER head. `SET TO` requires that entity's complete body,
   including its payload selection; changing the connector or entity requires drop and create. Change
   one part in place with `SET <locator>`, `SET|DROP <option>`, `SET MODE`, `SET|DROP <envelope

@@ -197,6 +197,8 @@ Feature: Remote relay senders held back while the room for transfers is full
     And node-1 starts with execution-relay-encoded-bytes = 384KiB
     And node-1 starts with execution-relay-decoded-bytes = 384KiB
     And node-1 starts with execution-relay-scratch-bytes = 192KiB
+    And node-1 starts with endpoint-http-max-request-body-bytes = 64KiB
+    And node-1 starts with public-listener-http1-buffer-bytes = 8KiB
     And a 3 node nervix cluster is started
     And Kafka topic "full_sender_in_{{test_id}}" exists with 1 partitions
     And Kafka topic "full_sender_out_{{test_id}}" is observed

@@ -232,6 +232,15 @@ impl ConfiguredFaultInjection {
         std::future::pending::<()>().await;
     }
 
+    pub(in crate::runtime) fn observe_state_replica_readiness(
+        &self,
+        _replica: &ClusterNodeName,
+        _node: &DomainNodeRef,
+        _state: nervix_interconnect::RuntimeStateKind,
+        _takes_offers: bool,
+    ) {
+    }
+
     pub(in crate::runtime) async fn wait_for_held_branch_state_writes(&self) {}
 
     pub(in crate::runtime) fn wasm_state_reset_fresh_initialization_fails(&self) -> bool {

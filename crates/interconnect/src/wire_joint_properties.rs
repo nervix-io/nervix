@@ -19,13 +19,81 @@ use nervix_arbitrary::Entropy;
 use nervix_execution::{Charge, DataKind, Executor};
 
 use super::{
-    JointAnswer, JointAsk, JointRequestNumber, decode_rkyv_payload, encode_rkyv,
-    properties::{MessageDamage, check_damaged, property_runtime},
+    JointAnswer, JointAsk, JointRequestNumber, RelayAdmissionRequest, decode_rkyv_payload,
+    encode_rkyv,
+    properties::{MessageDamage, assert_same_branch_key, check_damaged, property_runtime},
 };
 use crate::{
-    PoolClass,
+    ControlEnvelope, PoolClass, RelayDelivery, RuntimeErrorEvent, StatePlacementEnvelope,
     request::{RemoteRequestFailure, RequestEnvelope},
 };
+
+fn assert_same_placement(actual: &StatePlacementEnvelope, expected: &StatePlacementEnvelope) {
+    assert_eq!(actual.domain, expected.domain);
+    assert_eq!(actual.state, expected.state);
+    assert_eq!(actual.kind, expected.kind);
+    assert_eq!(actual.identifier, expected.identifier);
+    assert_eq!(actual.unit, expected.unit);
+    assert_same_branch_key(&actual.branch_key, &expected.branch_key);
+}
+
+fn assert_same_joint_ask(actual: &JointAsk, expected: &JointAsk) {
+    match (actual, expected) {
+        (
+            JointAsk::Control {
+                number: actual_number,
+                control: actual_control,
+            },
+            JointAsk::Control {
+                number: expected_number,
+                control: expected_control,
+            },
+        ) => {
+            assert_eq!(actual_number, expected_number);
+            match (actual_control, expected_control) {
+                (ControlEnvelope::Terminate, ControlEnvelope::Terminate) => {}
+                (
+                    ControlEnvelope::StateReplicationAck(a),
+                    ControlEnvelope::StateReplicationAck(b),
+                ) => {
+                    assert_same_placement(&a.placement, &b.placement);
+                    assert_eq!(a.lineage, b.lineage);
+                    assert_eq!(a.lsm, b.lsm);
+                }
+                (
+                    ControlEnvelope::StateCheckpointAvailable(a),
+                    ControlEnvelope::StateCheckpointAvailable(b),
+                ) => {
+                    assert_same_placement(&a.placement, &b.placement);
+                    assert_eq!(a.checkpoint, b.checkpoint);
+                }
+                (
+                    ControlEnvelope::BranchCheckpointsChanged(a),
+                    ControlEnvelope::BranchCheckpointsChanged(b),
+                ) => {
+                    assert_same_placement(&a.lifecycle, &b.lifecycle);
+                    assert_eq!(a.lifecycle_lsm, b.lifecycle_lsm);
+                    assert_eq!(a.lifecycle_lineage, b.lifecycle_lineage);
+                    assert_eq!(a.catalog, b.catalog);
+                }
+                (
+                    ControlEnvelope::StateReplicaReadiness(a),
+                    ControlEnvelope::StateReplicaReadiness(b),
+                ) => {
+                    assert_same_placement(&a.placement, &b.placement);
+                    assert_eq!(a.readiness, b.readiness);
+                    assert_eq!(a.incarnation, b.incarnation);
+                    assert_eq!(a.counter, b.counter);
+                }
+                (ControlEnvelope::RuntimeErrorEvent(a), ControlEnvelope::RuntimeErrorEvent(b)) => {
+                    assert_eq!(a, b);
+                }
+                (a, b) => panic!("control envelope variants differ: {a:?} != {b:?}"),
+            }
+        }
+        (a, b) => assert_eq!(a, b),
+    }
+}
 
 /// The bytes one case reads its frame from.
 const CASE_BYTES: usize = 512;
@@ -53,10 +121,8 @@ impl JointFrameCase {
     fn draw(entropy: &mut Entropy<'_>) -> Self {
         let class = entropy.pick(PoolClass::ALL);
         let number = JointRequestNumber(entropy.boundary_biased(0..=u64::MAX));
-        let answered = entropy.flag();
-        let plain = entropy.flag();
-        let frame = match (answered, plain) {
-            (false, false) => JointFrame::Ask(JointAsk::Request {
+        let frame = match entropy.byte() % 6 {
+            0 => JointFrame::Ask(JointAsk::Request {
                 number,
                 request: RequestEnvelope {
                     class,
@@ -64,12 +130,42 @@ impl JointFrameCase {
                     payload: payload(entropy),
                 },
             }),
-            (false, true) => JointFrame::Ask(JointAsk::Withdrawn { number }),
-            (true, false) => JointFrame::Answer(JointAnswer {
+            1 => JointFrame::Ask(JointAsk::Control {
+                number,
+                control: if entropy.flag() {
+                    ControlEnvelope::Terminate
+                } else {
+                    ControlEnvelope::RuntimeErrorEvent(RuntimeErrorEvent {
+                        message: text(entropy),
+                        error: None,
+                    })
+                },
+            }),
+            2 => {
+                let mut channel_incarnation = [0_u8; 16];
+                for byte in &mut channel_incarnation {
+                    *byte = entropy.byte();
+                }
+                JointFrame::Ask(JointAsk::RelayAdmission {
+                    number,
+                    cancel: entropy.flag(),
+                    request: RelayAdmissionRequest {
+                        sender_epoch: entropy.boundary_biased(0..=u64::MAX),
+                        receiver_epoch: entropy.boundary_biased(0..=u64::MAX),
+                        delivery: RelayDelivery {
+                            channel_incarnation,
+                            sequence: entropy.boundary_biased(0..=u64::MAX),
+                        },
+                        ack_timing: nervix_models::RemoteAckTiming::default(),
+                    },
+                })
+            }
+            3 => JointFrame::Ask(JointAsk::Withdrawn { number }),
+            4 => JointFrame::Answer(JointAnswer {
                 number,
                 result: Ok(payload(entropy)),
             }),
-            (true, true) => JointFrame::Answer(JointAnswer {
+            _ => JointFrame::Answer(JointAnswer {
                 number,
                 result: Err(failure(entropy)),
             }),
@@ -145,7 +241,7 @@ fn bolero_joint_stream_frames_reach_the_other_end_whole() {
                         let decoded = decode_rkyv_payload::<JointAsk>(&executor, memory, frame)
                             .await
                             .assured("an encoded frame decodes");
-                        assert_eq!(decoded.into_value(), ask);
+                        assert_same_joint_ask(&decoded.into_value(), &ask);
                     }
                     JointFrame::Answer(answer) => {
                         let encoded = encode_rkyv(&executor, memory, limit, answer.clone())
@@ -196,7 +292,7 @@ fn bolero_damaged_joint_stream_frames_fail_typed_or_decode_to_a_frame() {
                             .try_charge_owned(DataKind::Transfer, damaged)
                             .assured("a bounded frame fits Data");
                         check_damaged::<JointAsk>(&executor, damaged, |decoded, again| {
-                            assert_eq!(again, decoded);
+                            assert_same_joint_ask(again, decoded);
                         })
                         .await;
                     }

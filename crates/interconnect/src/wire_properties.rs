@@ -286,6 +286,18 @@ impl ExactValue {
     }
 }
 
+/// Asserts that two remote branch keys match field by field, including float bit patterns.
+pub(super) fn assert_same_branch_key(
+    actual: &nervix_models::RemoteBranchKey,
+    expected: &nervix_models::RemoteBranchKey,
+) {
+    assert_eq!(
+        ExactValue::key(actual),
+        ExactValue::key(expected),
+        "the branch key is kept to the bit"
+    );
+}
+
 /// Asserts that `actual` is `expected` field by field, the branch key by its exact values.
 fn assert_same_metadata(actual: &RelayMetadata, expected: &RelayMetadata) {
     assert_eq!(
@@ -483,6 +495,7 @@ impl WireCase {
                 process_epoch: arbitrary.entropy().any_u64(),
                 node_id: arbitrary.rule_name::<ClusterNodeName>(),
                 prerequisites: arbitrary.node_prerequisites(),
+                max_streams: u32::from_le_bytes(bytes(arbitrary.entropy())),
             })
         } else {
             ConnectionAnswer::Refused {

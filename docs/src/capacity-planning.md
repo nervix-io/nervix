@@ -223,8 +223,9 @@ beside the 56 MiB for its body and decoding. Its grant reserves both in Data as 
 once the body is decoded the delivery keeps only its body, its decoded columns and its watches.
 When rows arrive faster than the owner reports them, their watches fill Data and the owner grants
 further deliveries only as reported rows return their share. A delivery that needs more than all of
-Data arrives in parts that fit it. Sustained remote delivery with acknowledgements is then bounded
-by how fast acknowledgements return to the sending node, not by Data's size, and an ingestor that
+Data arrives in parts that fit it, and so does one that needs more than the batches this node sends
+in parts itself leave of Data. Sustained remote delivery with acknowledgements is then bounded by
+how fast acknowledgements return to the sending node, not by Data's size, and an ingestor that
 sends
 there waits instead of failing. A grant reserves the largest decoded batch and the scratch room
 whatever the body's size, so the budget grants about three deliveries at once. A grant waits for
@@ -378,11 +379,13 @@ The claim does not itself resize executor pools or memory budgets.
   nothing forgets a watermark to make room, and the wait ends the delivery only once its own total
   admission budget has passed. Lowering `REMOTE_RELAY_TOTAL_TIMEOUT` shortens the retention of the
   channels opened afterwards, and `nervix_interconnect_relay_channel_watermarks`
-  shows how many watermarks a node keeps. Management subquotas independently reserve streams for discovery, liveness,
-  replaceable domain-clock progress, relay admission, cancellation, and the relay acknowledgement
-  stream even when ordinary management requests are full.
-  Bulk subquotas independently reserve streams for resource transfer and for runtime and Raft
-  snapshot transfer. A runtime state snapshot is described before it is fetched, so a node that
+  shows how many watermarks a node keeps. Management lanes give dedicated joint or ordered streams
+  (1 active plus 1 replacement each) to consensus, discovery, liveness, replaceable domain-clock and
+  application progress, drain exchanges, relay admission, cancellation, and the relay
+  acknowledgement stream even when shared management requests are busy.
+  Bulk gives dedicated joint streams to small typed bulk and snapshot requests while deriving
+  concurrent bulk transfer stream capacity directly from how many bulk receive windows fit the
+  `bulk_window` memory budget. A runtime state snapshot is described before it is fetched, so a node that
   already holds the current revision causes no scan and no encoding on the node that owns it.
   Consensus replication uses one ordered append stream per follower, bounded at 16 outstanding
   batches and 16 MiB, and charges each batch against the shared command budget for as long as it
@@ -390,11 +393,14 @@ The claim does not itself resize executor pools or memory budgets.
   handoff requests sharing the replication pool never wait behind it. A Raft snapshot is sealed
   and moved one bounded section at a time, so neither construction nor transfer grows with the size
   of the replicated state.
-  Keep `MAX BATCH SIZE` well below 32 MiB on any route whose consumer may be scheduled on another
-  node, and on a route that feeds an Iceberg emitter, whose commit reads a staged batch above the
-  bulk budget only once the whole budget is free. Each node publishes what its pools and budgets
-  are actually holding; see the [interconnection metrics](metrics-and-observability.md) for the
-  series to size against.
+  Keep `MAX BATCH SIZE` well below 32 MiB on a route that feeds an Iceberg emitter, whose commit
+  reads a staged batch above the bulk budget only once the whole budget is free. On a route whose
+  consumer may be scheduled on another node, a batch whose encoded body is longer than the sending
+  node's `--execution-relay-encoded-bytes`, 32 MiB at most by default, arrives all the same, in
+  smaller deliveries one right after another. The node finds that out while it encodes the batch, so
+  smaller batches spare it work it would do twice. A single row longer than that fails. Each node
+  publishes what its pools and budgets are actually holding; see the
+  [interconnection metrics](metrics-and-observability.md) for the series to size against.
 - A batch of very many small rows goes to another cluster node in parts. Before a node sends a
   batch, it describes every row to the receiver in one message: when the row was ingested and where
   its acknowledgement goes. That takes at least 48 bytes a row, and each of the two nodes limits the
@@ -408,13 +414,28 @@ The claim does not itself resize executor pools or memory budgets.
   holds 1 KiB for every row until it has reported the row's outcome, so one with little relay memory
   takes the parts only as fast as it reports their rows. Leave time for that when you lower the
   parameter.
-- The node that sends a batch also limits its rows. It keeps a record of about 100 bytes for each
-  row until the receiver has reported the row's outcome, and the records of one whole batch must fit
-  its relay memory, one sixteenth of the node's memory by default. With 1 GiB that is about 600,000
-  rows. The rows of an ingestor in `MODE NO ACK` need a record too; rows handed to a `DETACHED`
-  consumer, and those it passes on, need none. A batch with more rows than that never leaves the
-  node: an ingestor in `MODE NO ACK` loses it, and an acknowledged source sends it again in vain.
-  Give a route that can collect so many rows a smaller `MAX BATCH SIZE`.
+- The node that sends a batch keeps a record of about 100 bytes for each row until the receiver has
+  reported the row's outcome. The rows of an ingestor in `MODE NO ACK` need a record too; rows
+  handed to a `DETACHED` consumer, and those it passes on, need none. A batch whose records do not
+  fit the node's transfer room (Data plus the Transfer Extra), also goes in parts.
+  With 1 GiB of memory a part has about 87,000 rows, and with 3 GiB or more about 260,000. Two parts
+  are out at once, and the node sends the next one once the receiver has reported every row of
+  either. So such a batch takes as long as its rows take to be processed, a part or two at a time,
+  and what follows it waits as long. The ingestors hear all that time that the batch's own rows are
+  still under way, but not about the rows that wait behind it on the same node. Where batches of
+  this size follow each other, set the ingestors' `ACK TIMEOUT` longer than that wait. When the
+  receiver reports no row of the two parts for a whole `REMOTE_RELAY_TOTAL_TIMEOUT`, five minutes by
+  default, the rest of the batch fails: an ingestor with acknowledgements reads it again, and one
+  without loses it. An emitter with a longer flush interval, or rows that wait that long for
+  materialized state, can cause that. Set the parameter longer than your graph holds rows, or give
+  the sending node more room in Data and the Transfer Extra (`--execution-graph-memory-bytes`,
+  `--execution-data-memory-bytes`, or `--execution-transfer-extra-bytes`), which lets it send larger
+  batches whole.
+- A batch that fits the transfer room can still find it full of other work, such as rows from other
+  nodes that wait to be written out. A batch that takes much of that memory then goes in smaller
+  deliveries, one right after another, and never holds up the work that has to finish before the
+  memory returns. This needs no setting. The deliveries share the batch's one
+  `REMOTE_RELAY_TOTAL_TIMEOUT`, and an idle node sends the batch whole.
 - Stateful `MAX TIME`, `WIDTH`, and `STEP` trade history and aggregation coverage against retained
   entries, open windows, and buffered rows.
 - Ingestor `INSTANCES` trades ingestor parallelism against concurrent admission pressure. It does not

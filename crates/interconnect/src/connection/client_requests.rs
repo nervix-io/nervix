@@ -259,17 +259,6 @@ impl ClientConnection {
             let status = response.status();
             let declared = declared_length(response.headers(), response_limit)?;
             if !status.is_success() {
-                use super::control::CAPACITY_NOTICE_HEADER;
-
-                let capacity_notice = status == StatusCode::TOO_MANY_REQUESTS
-                    && headers
-                        .iter()
-                        .any(|(header, value)| *header == CAPACITY_NOTICE_HEADER && *value == "1")
-                    && declared == 0
-                    && response
-                        .headers()
-                        .get(CAPACITY_NOTICE_HEADER)
-                        .is_some_and(|value| value == "1");
                 let message = read_body(
                     &state.executor,
                     response_class.charge(),
@@ -277,10 +266,6 @@ impl ClientConnection {
                     response.into_body(),
                 )
                 .await?;
-                if capacity_notice {
-                    return Err(Report::new(crate::request::RemoteCapacityReady)
-                        .change_context(TransportError::PoolExhausted));
-                }
                 return Err(Report::new(TransportError::RemoteRejected {
                     status: status.as_u16(),
                     message: String::from_utf8_lossy(message.as_ref()).into_owned(),

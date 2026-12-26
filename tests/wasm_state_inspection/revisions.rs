@@ -154,6 +154,67 @@ impl ExpectedSaves {
             sleep(Duration::from_millis(100)).await;
         }
     }
+
+    /// Keep reading from the named node for the whole interval. A single early sample would
+    /// accept the state before a replica acknowledgement that is already on its way arrives.
+    async fn remain_for(
+        self,
+        world: &mut ScenarioWorld,
+        duration: &str,
+        node: &str,
+        processor: &str,
+    ) {
+        let duration = parse_duration_text(duration).assured("the step duration is valid");
+        let node = expand_placeholders(world, node);
+        let processor = expand_placeholders(world, processor);
+        let statement = JudgedBranches::Every.statement(&processor);
+        let deadline = Instant::now() + duration;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let output = run_plexus_commands_on_node(world, &node, &statement)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("node '{node}' could not report its guest state: {error}")
+                });
+            assert!(
+                self.hold(&branch_checkpoints(&output)),
+                "node '{node}' changed the guest state it reports during {duration:?}: {output}"
+            );
+            if Instant::now() >= deadline {
+                return;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn await_on_within(
+        self,
+        world: &mut ScenarioWorld,
+        duration: &str,
+        node: &str,
+        processor: &str,
+    ) {
+        let duration = parse_duration_text(duration).assured("the step duration is valid");
+        let node = expand_placeholders(world, node);
+        let processor = expand_placeholders(world, processor);
+        let statement = JudgedBranches::Every.statement(&processor);
+        let deadline = Instant::now() + duration;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let observed = run_plexus_commands_on_node(world, &node, &statement).await;
+            if let Ok(output) = &observed
+                && self.hold(&branch_checkpoints(output))
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "node '{node}' did not report {self:?} for WASM PROCESSOR {processor}: \
+                 {observed:?}"
+            );
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
 }
 
 /// The checkpoint facts of every branch record in the JSON Lines a state read printed.
@@ -194,6 +255,58 @@ async fn branches_have_revision_on_every_copy(
         }),
     }
     .await_within(world, &duration, &processor, JudgedBranches::Every)
+    .await;
+}
+
+#[then(
+    expr = "for {string} node {string} reports the {int} branches of WASM PROCESSOR {string} at \
+            revision {int} on disk while its replica confirmation remains at revision {int}"
+)]
+async fn branches_keep_the_previous_replica_confirmation(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node: String,
+    branches: usize,
+    processor: String,
+    saved: u64,
+    confirmed: u64,
+) {
+    ExpectedSaves {
+        branches,
+        published: CopyRevision::At(saved),
+        persisted: Some(CopyRevision::Newest),
+        replicas: Some(ReplicaCopies {
+            count: 1,
+            revision: CopyRevision::At(confirmed),
+        }),
+    }
+    .remain_for(world, &duration, &node, &processor)
+    .await;
+}
+
+#[then(
+    expr = "within {string} node {string} reports the {int} branches of WASM PROCESSOR {string} \
+            at revision {int} on disk while its replica confirmation remains at revision {int}"
+)]
+async fn branches_reach_a_new_save_without_confirming_it(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node: String,
+    branches: usize,
+    processor: String,
+    saved: u64,
+    confirmed: u64,
+) {
+    ExpectedSaves {
+        branches,
+        published: CopyRevision::At(saved),
+        persisted: Some(CopyRevision::Newest),
+        replicas: Some(ReplicaCopies {
+            count: 1,
+            revision: CopyRevision::At(confirmed),
+        }),
+    }
+    .await_on_within(world, &duration, &node, &processor)
     .await;
 }
 

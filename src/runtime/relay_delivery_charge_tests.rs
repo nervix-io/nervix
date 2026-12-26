@@ -10,9 +10,11 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, ops::Range, time::Duration};
 
-use nervix_execution::{AdmissionError, DataKind, Executor};
+use nervix_execution::{
+    AdmissionError, DataKind, DataLimits, ExecutionConfig, Executor, OperationLimits,
+};
 use nervix_interconnect::{
     ConnectionDirection, RelayDelivery, RelayGrantRefusal, RelayMessagePosition, RelayPayloadRoute,
     TransportOptions,
@@ -24,6 +26,7 @@ use nervix_primitives::{
     sync::StdArc,
     time::{Instant, timeout},
 };
+use ubyte::ByteUnit;
 
 use super::*;
 use crate::{
@@ -46,26 +49,34 @@ pub(in crate::runtime) const HANG_GUARD: Duration = Duration::from_secs(30);
 /// How long a delivery that waits for its charge is watched to show that it waits.
 const WAITING: Duration = Duration::from_millis(200);
 
-/// The payload a fixture delivery of `rows` rows carries.
+/// The payload a fixture delivery carries, whose first message is at the position of its first row.
 pub(in crate::runtime) fn fixture_payload(
-    rows: usize,
     timing: RemoteAckTiming,
-) -> impl Fn(EncodedRelayBody, Vec<Option<RemoteAckRegistration>>, RelayDelivery) -> RelayPayload
+) -> impl Fn(
+    Range<usize>,
+    EncodedRelayBody,
+    Vec<Option<RemoteAckRegistration>>,
+    RelayDelivery,
+) -> RelayPayload
 + Send
 + Sync {
-    move |encoded, acks, delivery| RelayPayload {
-        ack_timing: timing,
-        decoded_bytes: encoded.decoded_bytes,
-        delivery,
-        route: RelayPayloadRoute::Routed(RelayMessagePosition::new([1; 16], 0)),
-        domain: named("default"),
-        relay: named("orders"),
-        unit: Unit::SINGLE,
-        key: nervix_models::RemoteBranchKey::Unparametrized,
-        batch_ipc: encoded.batch_ipc,
-        metadata: RecordMetadataColumns::from_nanos(vec![0; rows], vec![0; rows]).to_remote(),
-        acks,
-        admission: None,
+    move |rows, encoded, acks, delivery| {
+        let first_row = u64::try_from(rows.start).expect("a fixture's rows fit u64");
+        let nanos = vec![0; rows.len()];
+        RelayPayload {
+            ack_timing: timing,
+            decoded_bytes: encoded.decoded_bytes,
+            delivery,
+            route: RelayPayloadRoute::Routed(RelayMessagePosition::new([1; 16], first_row)),
+            domain: named("default"),
+            relay: named("orders"),
+            unit: Unit::SINGLE,
+            key: nervix_models::RemoteBranchKey::Unparametrized,
+            batch_ipc: encoded.batch_ipc,
+            metadata: RecordMetadataColumns::from_nanos(nanos.clone(), nanos).to_remote(),
+            acks,
+            admission: None,
+        }
     }
 }
 
@@ -82,6 +93,7 @@ pub(in crate::runtime) fn course<'a>(
         channel: RelayDeliveryChannel::new(slot, None, dispatcher.executor()),
         deadline: dispatcher.delivery_deadline(timing),
         timing,
+        parts_memory: None,
     }
 }
 
@@ -93,8 +105,7 @@ pub(in crate::runtime) async fn preparation(
     outbound: &mut OutboundRelayBody<'_>,
     acks: Option<Vec<AckSet>>,
 ) -> DeliveryPreparation {
-    let rows = outbound.rows().batch().num_rows();
-    let payload_of = fixture_payload(rows, course.timing);
+    let payload_of = fixture_payload(course.timing);
     dispatcher
         .prepare_delivery(course, outbound, acks, &payload_of)
         .await
@@ -110,6 +121,9 @@ pub(in crate::runtime) async fn prepare(
     match preparation(dispatcher, course, outbound, acks).await {
         DeliveryPreparation::Prepared(prepared) => *prepared,
         DeliveryPreparation::Cancelled { .. } => panic!("the fixture's channel stays open"),
+        DeliveryPreparation::TooMuchAtOnce { .. } => {
+            panic!("the fixture's delivery finds room or waits for it")
+        }
         DeliveryPreparation::Failed { failure, .. } => {
             panic!("the fixture's delivery prepares: {failure:#}")
         }
@@ -129,7 +143,10 @@ struct LoopbackDispatcher {
 
 impl LoopbackDispatcher {
     async fn attached() -> Self {
-        let runtime = Runtime::default();
+        Self::attached_to(Runtime::default()).await
+    }
+
+    async fn attached_to(runtime: Runtime) -> Self {
         let local = ClusterNodeName::parse("sender").expect("node name");
         attach_loopback_cluster(&runtime, &local).await;
         let dispatcher = runtime
@@ -321,6 +338,74 @@ async fn a_delivery_takes_its_body_records_and_question_in_one_charge_while_it_h
     // The second batch keeps its body for a next destination until it is dropped.
     drop(second_body);
     drop(others);
+    assert_eq!(fixture.reserved(), 0);
+    fixture.shutdown().await;
+}
+
+/// A part of a batch in parts counts all it takes of its node's relay memory from before it asks for
+/// it, since what comes free goes to no delivery that asks later. It counts its body and its
+/// question until its delivery ends, and its records until its rows are answered.
+#[nervix_primitives::test]
+async fn a_part_counts_what_it_takes_from_before_it_has_room_until_its_rows_are_answered() {
+    let fixture = LoopbackDispatcher::attached().await;
+    let receiver = named::<ClusterNodeName>("receiver");
+    let batch_rows = 200;
+    let rows = short_rows(batch_rows);
+    let parts_memory = fixture.dispatcher.interconnect.relay_parts_memory();
+    let slot = RelayOutboundSlot::new();
+    let _gate = slot
+        .lock_for_delivery()
+        .await
+        .expect("the channel stays open");
+    let others = fixture
+        .executor()
+        .try_reserve(DataKind::Transfer, fixture.available())
+        .expect("other work takes all of the transfer room");
+
+    let part = DeliveryCourse {
+        parts_memory: Some(parts_memory),
+        ..course(&fixture.dispatcher, &receiver, &slot)
+    };
+    let mut body = OutboundRelayBody::new(&rows);
+    let mut preparing = Box::pin(prepare(
+        &fixture.dispatcher,
+        part,
+        &mut body,
+        Some(shares(batch_rows)),
+    ));
+    assert!(
+        timeout(WAITING, preparing.as_mut()).await.is_err(),
+        "the part waits for its charge"
+    );
+    let records = RemoteDispatchRegistry::record_storage_bytes(&receiver, &shares(batch_rows))
+        .expect("one delivery can name the fixture's rows")
+        .expect("the fixture's rows carry acknowledgements");
+    let waiting = parts_memory.held_bytes();
+    assert!(
+        waiting > records,
+        "a part that waits counts {waiting} bytes, and its records alone take {records}"
+    );
+    drop(others);
+    let prepared = timeout(HANG_GUARD, preparing)
+        .await
+        .expect("the part takes its charge once the other work gave it back");
+    assert_eq!(parts_memory.held_bytes(), fixture.reserved());
+    assert!(fixture.reserved() > records);
+
+    let PreparedDelivery {
+        payload,
+        records: stored,
+        question,
+        on_its_way,
+    } = prepared;
+    drop(payload);
+    drop(question);
+    drop(on_its_way);
+    drop(body);
+    assert_eq!(parts_memory.held_bytes(), records);
+    assert_eq!(fixture.reserved(), records);
+    drop(stored);
+    assert_eq!(parts_memory.held_bytes(), 0);
     assert_eq!(fixture.reserved(), 0);
     fixture.shutdown().await;
 }
@@ -721,4 +806,300 @@ async fn a_delivery_without_acknowledgements_takes_no_room_for_records() {
     drop(outbound);
     assert_eq!(fixture.reserved(), before);
     fixture.shutdown().await;
+}
+
+/// The longest message a node of [`node_with`] writes. The question about the rows of each test
+/// that uses it is shorter, and the records of a batch that goes in parts are longer.
+const LONGEST_MESSAGE: ByteUnit = ByteUnit::Kibibyte(24);
+
+/// What a node of [`a_batch_goes_whole_up_to_the_last_byte_its_node_has_room_for`] needs to decode
+/// a batch.
+const DECODING: ByteUnit = ByteUnit::Kibibyte(2);
+
+/// A node whose relay memory holds `relay` bytes, which writes no longer message than
+/// [`LONGEST_MESSAGE`] and which needs `decoding` bytes to decode a batch it takes in, beside the
+/// batch's body.
+fn node_with(transfer: u64, decoding: u64) -> Runtime {
+    let scratch = 1;
+    let extra = 1;
+    let defaults = ExecutionConfig::default();
+    let executor = Executor::new(ExecutionConfig {
+        data: DataLimits {
+            data: ByteUnit::Byte(transfer - extra),
+            transfer_extra: ByteUnit::Byte(extra),
+            ..defaults.data
+        },
+        limits: OperationLimits {
+            relay_encoded_bytes: LONGEST_MESSAGE,
+            relay_decoded_bytes: ByteUnit::Byte(decoding - scratch),
+            relay_scratch_bytes: ByteUnit::Byte(scratch),
+            ..defaults.limits
+        },
+        ..defaults
+    })
+    .expect("Data holds two operations of the smaller limits");
+    Runtime::with_executor(executor)
+}
+
+/// What a delivery of `rows` rows of [`short_rows`] to `receiver` asks an idle node for that writes
+/// no longer message than [`LONGEST_MESSAGE`].
+async fn charge_of_short_rows(receiver: &ClusterNodeName, rows: usize) -> u64 {
+    let roomy = node_with(ByteUnit::Mebibyte(1).as_u64(), DECODING.as_u64());
+    let counting = LoopbackDispatcher::attached_to(roomy).await;
+    let batch = short_rows(rows);
+    let sized = counting
+        .dispatcher
+        .size_charge(
+            receiver,
+            &OutboundRelayBody::new(&batch),
+            &shares(rows),
+            &fixture_payload(RemoteAckTiming::default()),
+        )
+        .await;
+    let Ok(parts) = sized else {
+        panic!("a roomy node holds the fixture's delivery");
+    };
+    counting.shutdown().await;
+    parts.total().expect("the fixture's charge fits u64")
+}
+
+/// A delivery of several rows waits for its charge as long as that is no more than its node needs
+/// to decode a batch, beside the batch's body. That much comes free again however much the node has
+/// yet to work through. One byte more is taken only when it is free at once: otherwise the rows
+/// come back without a wait, undecided, for smaller deliveries. A single row goes in no smaller
+/// delivery, so it waits for its charge whatever that is. None of this counts as refused.
+#[nervix_primitives::test]
+async fn a_delivery_of_several_rows_waits_for_no_more_than_its_node_needs_to_decode_a_batch() {
+    struct Case {
+        rows: usize,
+        /// How many bytes the charge is above what the node needs to decode a batch.
+        above: u64,
+        waits: bool,
+    }
+    let receiver = named::<ClusterNodeName>("receiver");
+    for Case { rows, above, waits } in [
+        Case {
+            rows: 100,
+            above: 0,
+            waits: true,
+        },
+        Case {
+            rows: 100,
+            above: 1,
+            waits: false,
+        },
+        Case {
+            rows: 1,
+            above: 1,
+            waits: true,
+        },
+    ] {
+        nervix_primitives::task::consume_budget().await;
+        let charge = charge_of_short_rows(&receiver, rows).await;
+        let relay = 4 * (LONGEST_MESSAGE.as_u64() + charge);
+        let node = LoopbackDispatcher::attached_to(node_with(relay, charge - above)).await;
+        let slot = RelayOutboundSlot::new();
+        let _gate = slot
+            .lock_for_delivery()
+            .await
+            .expect("the channel stays open");
+        let batch = short_rows(rows);
+        let mut outbound = OutboundRelayBody::new(&batch);
+        let others = node
+            .executor()
+            .try_reserve(DataKind::Transfer, node.available())
+            .expect("other work takes all transfer room");
+
+        let mut preparing = Box::pin(preparation(
+            &node.dispatcher,
+            course(&node.dispatcher, &receiver, &slot),
+            &mut outbound,
+            Some(shares(rows)),
+        ));
+        let prepared = match timeout(WAITING, preparing.as_mut()).await {
+            Err(_) => {
+                assert!(waits, "{rows} rows wait for {above} bytes too many");
+                drop(others);
+                timeout(HANG_GUARD, preparing)
+                    .await
+                    .expect("the delivery takes its charge once it is free")
+            }
+            Ok(DeliveryPreparation::TooMuchAtOnce { unstored }) => {
+                assert!(!waits, "{rows} rows do not wait for their charge");
+                assert_eq!(unstored.len(), rows);
+                drop(preparing);
+                drop(others);
+                // Free at once, the same charge is taken.
+                preparation(
+                    &node.dispatcher,
+                    course(&node.dispatcher, &receiver, &slot),
+                    &mut outbound,
+                    Some(unstored),
+                )
+                .await
+            }
+            Ok(_) => panic!("a node without room prepares no delivery"),
+        };
+        let DeliveryPreparation::Prepared(prepared) = prepared else {
+            panic!("the delivery of {rows} rows has its whole charge");
+        };
+        assert_eq!(prepared.payload.acks.len(), rows);
+        drop(prepared);
+        drop(outbound);
+        let memory = node.executor().data_memory();
+        assert_eq!(memory.refused, 0);
+        assert_eq!(memory.total_bytes, 0);
+        node.shutdown().await;
+    }
+}
+
+/// A part of a batch shares the buffers of the whole batch. A charge too large to wait for counts
+/// the part's own rows only, as if they were a batch of their own, so the part is not cut further
+/// for the rows it left behind.
+#[nervix_primitives::test]
+async fn a_large_charge_for_a_part_of_a_batch_counts_the_rows_of_the_part_alone() {
+    const PART: usize = 100;
+    let receiver = named::<ClusterNodeName>("receiver");
+    let roomy = node_with(ByteUnit::Mebibyte(1).as_u64(), DECODING.as_u64());
+    let node = LoopbackDispatcher::attached_to(roomy).await;
+    let batch = short_rows(10 * PART);
+    let cut = batch
+        .slice(PART, PART)
+        .expect("the part lies within the batch");
+    let part = OutboundRelayBody::of_part(&cut, PART);
+    let alone = short_rows(PART);
+    let own_rows = OutboundRelayBody::new(&alone)
+        .bound(node.executor())
+        .expect("the fixture's rows are counted");
+    assert!(part.estimate(node.executor()) > own_rows);
+
+    let sized = node
+        .dispatcher
+        .size_charge(
+            &receiver,
+            &part,
+            &shares(PART),
+            &fixture_payload(RemoteAckTiming::default()),
+        )
+        .await;
+
+    let Ok(parts) = sized else {
+        panic!("a roomy node holds the fixture's delivery");
+    };
+    let total = parts.total().expect("the fixture's charge fits u64");
+    assert!(total > DECODING.as_u64(), "the charge is too large to wait");
+    assert_eq!(parts.body, own_rows);
+    node.shutdown().await;
+}
+
+/// A batch goes to its receiver whole as long as its node's relay memory holds everything the
+/// delivery takes, down to the last byte. With one byte less it goes in parts, each of as many rows
+/// as have their records in half of what the node needs to decode a batch, since two parts are out
+/// at once. The node knows it before it asks its memory for any of it, so nothing counts as
+/// refused.
+#[nervix_primitives::test]
+async fn a_batch_goes_whole_up_to_the_last_byte_its_node_has_room_for() {
+    const ROWS: usize = 400;
+    let receiver = named::<ClusterNodeName>("receiver");
+    let rows = short_rows(ROWS);
+    let acks = shares(ROWS);
+    let payload_of = fixture_payload(RemoteAckTiming::default());
+    let roomy = node_with(ByteUnit::Mebibyte(1).as_u64(), DECODING.as_u64());
+    let counting = LoopbackDispatcher::attached_to(roomy).await;
+    let whole = OutboundRelayBody::new(&rows);
+    let parts = ChargeParts {
+        body: whole
+            .bound(counting.executor())
+            .expect("the fixture's rows are counted"),
+        records: RemoteDispatchRegistry::record_storage_bytes(&receiver, &acks)
+            .expect("one delivery numbers the fixture's rows")
+            .expect("every row waits for its acknowledgement"),
+        question: counting
+            .dispatcher
+            .question_len(&whole, &acks, &payload_of)
+            .await
+            .expect("the fixture's question is counted"),
+    };
+    counting.shutdown().await;
+    let everything = parts.total().expect("the fixture's charge fits u64");
+    let without_its_body = parts.rest().expect("the fixture's charge fits u64");
+
+    for (relay, goes_whole) in [
+        (everything, true),
+        (everything - 1, false),
+        (without_its_body, false),
+        (without_its_body - 1, false),
+    ] {
+        nervix_primitives::task::consume_budget().await;
+        let node = LoopbackDispatcher::attached_to(node_with(relay, DECODING.as_u64())).await;
+        let delivers_whole = node
+            .dispatcher
+            .delivers_whole(&receiver, &whole, &acks, &payload_of)
+            .await;
+        assert_eq!(
+            delivers_whole, goes_whole,
+            "a node with {relay} bytes for a charge of {everything}"
+        );
+        let part = node.dispatcher.rows_in_a_part([&receiver]);
+        assert!((1..ROWS).contains(&part), "{part} rows");
+        let records_of = |rows: usize| {
+            RemoteDispatchRegistry::record_storage_bytes(&receiver, &acks[..rows])
+                .expect("one delivery numbers the fixture's rows")
+                .expect("every row waits for its acknowledgement")
+        };
+        assert!(2 * records_of(part) <= DECODING.as_u64());
+        assert!(2 * records_of(part + 1) > DECODING.as_u64());
+        let delivered = if goes_whole { ROWS } else { part };
+
+        let slot = RelayOutboundSlot::new();
+        let _gate = slot
+            .lock_for_delivery()
+            .await
+            .expect("the channel stays open");
+        let first = rows
+            .slice(0, delivered)
+            .expect("the first rows lie within the batch");
+        let mut first_body = OutboundRelayBody::new(&first);
+        let prepared = prepare(
+            &node.dispatcher,
+            course(&node.dispatcher, &receiver, &slot),
+            &mut first_body,
+            Some(shares(delivered)),
+        )
+        .await;
+        drop(prepared);
+        drop(first_body);
+
+        if !goes_whole {
+            // Asked for in one delivery all the same, the rows come back at once.
+            let mut body = OutboundRelayBody::new(&rows);
+            let ended = preparation(
+                &node.dispatcher,
+                course(&node.dispatcher, &receiver, &slot),
+                &mut body,
+                Some(shares(ROWS)),
+            )
+            .await;
+            let DeliveryPreparation::Failed {
+                unstored,
+                failure,
+                step: PreparationStep::Charge,
+            } = ended
+            else {
+                panic!("no node takes a charge above its whole relay memory");
+            };
+            assert_eq!(unstored.len(), ROWS);
+            assert!(matches!(
+                failure.downcast_ref::<AdmissionError>(),
+                Some(AdmissionError::ExceedsBudget { capacity, .. }) if *capacity == relay
+            ));
+        }
+        let memory = node.executor().data_memory();
+        assert_eq!(
+            memory.refused, 0,
+            "the node asked for nothing it cannot have"
+        );
+        assert_eq!(memory.total_bytes, 0);
+        node.shutdown().await;
+    }
 }

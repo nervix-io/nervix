@@ -174,6 +174,7 @@ impl RoutedCase {
             unit: self.unit,
             consumer: &self.consumer,
             batch: &self.batch,
+            rows: 0..self.batch.acks.len(),
             batch_ipc,
             acks: self.acks.clone(),
         })

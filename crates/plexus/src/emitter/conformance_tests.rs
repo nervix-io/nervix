@@ -33,8 +33,28 @@ use crate::{
 /// The batching clause a generated emitter writes where its entity batches.
 const BATCH: &str = "BATCH MAX MESSAGES 10 MAX SIZE 64KiB";
 
-/// The mapping a generated direct `VALUES` emitter writes.
-const VALUES: &str = "VALUES {'id' = id, 'name' = name}";
+/// The mapping a generated open-column `VALUES` emitter writes.
+const QUOTED_VALUES: &str = "VALUES {'id' = id, 'name' = name}";
+
+/// The `VALUES` clause an emitter of `kind` writes for its default (or option-selected) shape:
+/// unquoted lower-case keys when the connector declares a closed `VALUES` contract, and quoted
+/// column names otherwise.
+fn values_body(kind: EmitterEntityKind, option: Option<WrittenOption>) -> String {
+    let Some(values) = defined_names(kind.connector()).values_for(kind) else {
+        return QUOTED_VALUES.to_owned();
+    };
+    let shape = match option {
+        Some(written) if written.example.contains("HISTOGRAM") && values.shapes.len() > 1 => {
+            &values.shapes[1]
+        }
+        _ => &values.shapes[0],
+    };
+    let first = shape
+        .fields
+        .first()
+        .expect("every declared closed VALUES shape lists at least one field");
+    format!("VALUES {{{} = id}}", first.key)
+}
 
 #[test]
 fn every_declared_emitter_entity_accepts_the_common_metadata_tail() {
@@ -124,13 +144,18 @@ fn destination(
     words.join(" ")
 }
 
-/// The bodies an emitter of `form` may write after its publishing mode.
-fn bodies(form: EmitterBodyForm) -> Vec<&'static str> {
-    match form {
-        EmitterBodyForm::Codec => vec!["ENCODE USING events_codec"],
-        EmitterBodyForm::CodecOrWithoutBody => vec!["ENCODE USING events_codec", "WITHOUT BODY"],
-        EmitterBodyForm::Values => vec![VALUES],
-        EmitterBodyForm::Native => vec![""],
+/// The bodies an emitter of `kind` may write after its publishing mode.
+fn bodies(kind: EmitterEntityKind, option: Option<WrittenOption>) -> Vec<String> {
+    match EmitterEntityCapabilities::of(kind).body {
+        EmitterBodyForm::Codec => vec!["ENCODE USING events_codec".to_owned()],
+        EmitterBodyForm::CodecOrWithoutBody => {
+            vec![
+                "ENCODE USING events_codec".to_owned(),
+                "WITHOUT BODY".to_owned(),
+            ]
+        }
+        EmitterBodyForm::Values => vec![values_body(kind, option)],
+        EmitterBodyForm::Native => vec![String::new()],
     }
 }
 
@@ -163,7 +188,7 @@ struct Generated {
     mode: Option<&'static str>,
     /// The option choices `mode` needs written beside it.
     requires: &'static [ChoiceRequirement],
-    body: &'static str,
+    body: String,
     /// An envelope clause or a property set written after the body.
     envelope: Option<&'static str>,
     batch: Option<String>,
@@ -174,7 +199,7 @@ impl Generated {
     fn of(kind: EmitterEntityKind) -> Self {
         let declared = EmitterEntityCapabilities::of(kind);
         let mode = declared.publishing_modes.first();
-        let Some(body) = bodies(declared.body).first().copied() else {
+        let Some(body) = bodies(kind, None).into_iter().next() else {
             panic!("every body form writes some body");
         };
         let batch = match declared.batch {
@@ -321,19 +346,19 @@ fn every_declared_mode_body_and_batching_parses_into_its_kind() {
     for kind in EmitterEntityKind::all() {
         let declared = EmitterEntityCapabilities::of(kind);
         if declared.publishing_modes.is_empty() {
-            for body in bodies(declared.body) {
+            for body in bodies(kind, None) {
                 for batched in batching(declared.batch) {
                     let generated = Generated {
                         mode: None,
                         requires: &[],
-                        body,
+                        body: body.clone(),
                         batch: batched.then(|| BATCH.to_owned()),
                         ..Generated::of(kind)
                     };
                     let emitter = generated.parse();
                     let text = generated.text();
                     assert_eq!(emitter.connector.publishing().kind(), None, "{text}");
-                    assert!(wrote(&emitter.body, body), "{text}");
+                    assert!(wrote(&emitter.body, &body), "{text}");
                     assert_eq!(emitter.batch.is_some(), batched, "{text}");
                     assert!(emitter.validate_batch().is_ok(), "{text}");
                 }
@@ -341,12 +366,12 @@ fn every_declared_mode_body_and_batching_parses_into_its_kind() {
             continue;
         }
         for mode in declared.publishing_modes {
-            for body in bodies(declared.body) {
+            for body in bodies(kind, None) {
                 for batched in batching(declared.batch) {
                     let generated = Generated {
                         mode: Some(mode.kind.example()),
                         requires: mode.requires,
-                        body,
+                        body: body.clone(),
                         batch: batched.then(|| BATCH.to_owned()),
                         ..Generated::of(kind)
                     };
@@ -357,7 +382,7 @@ fn every_declared_mode_body_and_batching_parses_into_its_kind() {
                         Some(mode.kind),
                         "{text}"
                     );
-                    assert!(wrote(&emitter.body, body), "{text}");
+                    assert!(wrote(&emitter.body, &body), "{text}");
                     assert_eq!(emitter.batch.is_some(), batched, "{text}");
                     assert!(emitter.validate_batch().is_ok(), "{text}");
                 }
@@ -505,7 +530,7 @@ fn a_body_the_entity_does_not_declare_is_refused() {
     for kind in EmitterEntityKind::all() {
         for body in refused_bodies(EmitterEntityCapabilities::of(kind).body) {
             let generated = Generated {
-                body,
+                body: body.to_owned(),
                 ..Generated::of(kind)
             };
             generated.assert_refused(&format!("the body `{body}`"));
@@ -571,7 +596,7 @@ fn an_envelope_clause_or_property_the_entity_does_not_declare_is_refused() {
             .is_empty()
         {
             let generated = Generated {
-                envelope: Some("PROPERTIES {'content_type' = 'application/json'}"),
+                envelope: Some("PROPERTIES {content_type = 'application/json'}"),
                 ..Generated::of(kind)
             };
             generated.assert_refused("PROPERTIES");
@@ -723,6 +748,54 @@ fn through_locator(kind: EmitterEntityKind) -> String {
     match declared.locator {
         Some(locator) => format!("{reference} {}", locator.example()),
         None => reference,
+    }
+}
+
+#[test]
+fn closed_values_and_open_column_values_follow_the_connectors_declaration() {
+    for kind in EmitterEntityKind::all() {
+        if EmitterEntityCapabilities::of(kind).body != EmitterBodyForm::Values {
+            continue;
+        }
+        match defined_names(kind.connector()).values_for(kind) {
+            Some(values) => {
+                let first = values.shapes[0]
+                    .fields
+                    .first()
+                    .expect("every closed VALUES shape lists at least one field")
+                    .key;
+                // Unquoted lower-case declared key parses.
+                Generated {
+                    body: format!("VALUES {{{first} = id}}"),
+                    ..Generated::of(kind)
+                }
+                .parse();
+                // Quoted and upper-case forms are refused.
+                Generated {
+                    body: format!("VALUES {{'{first}' = id}}"),
+                    ..Generated::of(kind)
+                }
+                .assert_refused("a quoted key in a closed VALUES block");
+                Generated {
+                    body: format!("VALUES {{{} = id}}", first.to_ascii_uppercase()),
+                    ..Generated::of(kind)
+                }
+                .assert_refused("an upper-case key in a closed VALUES block");
+            }
+            None => {
+                // Database column VALUES stays quoted and refuses unquoted keys.
+                Generated {
+                    body: QUOTED_VALUES.to_owned(),
+                    ..Generated::of(kind)
+                }
+                .parse();
+                Generated {
+                    body: "VALUES {id = id}".to_owned(),
+                    ..Generated::of(kind)
+                }
+                .assert_refused("an unquoted key in an open-column VALUES block");
+            }
+        }
     }
 }
 

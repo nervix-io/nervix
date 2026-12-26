@@ -196,7 +196,7 @@ async fn a_batch_of_a_removed_branch_is_delivered_and_ends_its_channels() {
             Unit::SINGLE,
             &services,
             &mut branches,
-            &batch,
+            batch,
         )
         .await
         .expect("the owner delivers a removed branch's batch");

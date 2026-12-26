@@ -2,8 +2,9 @@
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Delivering an owner's batch to each remote consumer destination of its unit, and
-//!   replacing those destinations when a schedule publishes them.
+//! - **Owns.** Delivering an owner's batch to each remote consumer destination of its unit, how many
+//!   of its rows one hand-on takes to them, and replacing those destinations when a schedule
+//!   publishes them.
 //! - **Depends on.** The relay's routing channels, the interconnect dispatcher and the remote
 //!   acknowledgement registrations.
 //! - **Must not know.** Plexus text, transactions, consensus operations, or connector internals.
@@ -21,24 +22,20 @@
     )
 )]
 
-use super::*;
+use std::ops::Range;
+
+use super::{hand_on::RowsToHandOn, *};
 use crate::runtime::{
-    relay_delivery_charge::{
-        DeliveryCourse, DeliveryPreparation, PreparationStep, PreparedDelivery,
-    },
+    relay_batch_delivery::{BatchDelivery, UndeliveredRows},
+    relay_batch_parts::SentPart,
+    relay_delivery_charge::DeliveryCourse,
     relay_slicing::{EncodedRelayBody, OutboundRelayBody},
 };
 
-/// One batch an owner delivers to its relay's runtime consumers on other nodes: the batch, where it
-/// stands in the relay, and the relay unit's executor its deliveries reserve through.
-#[derive(Clone, Copy)]
-struct RemoteConsumerDelivery<'a> {
-    domain: &'a DomainName,
-    unit: Unit,
-    batch: &'a RelayRecordBatch,
-    first_message: RelayMessagePosition,
-    executor: &'a Executor,
-}
+/// The position the messages of a delivery are counted at before their batch's hand-on begins. A
+/// position is integers of a fixed width, so a question names any other in as many bytes; this one
+/// never leaves the count.
+const COUNTED_MESSAGE: RelayMessagePosition = RelayMessagePosition::new([0; 16], 0);
 
 impl RelayBoundaryServices {
     /// Delivers `batch` to each runtime consumer of `unit` on another node, encoding the body and
@@ -66,8 +63,83 @@ impl RelayBoundaryServices {
         let Some(channels) = self.take_remote_delivery_channels(unit, batch).await else {
             return Ok(());
         };
-        self.deliver_through_channels(domain, unit, batch, channels, executor)
+        self.deliver_through_channels(domain, unit, batch, channels, executor, None)
             .await
+    }
+
+    /// How many of `next`'s first rows one hand-on takes to the remote consumers of `unit`: all of
+    /// them when this node can hold their delivery to each destination that answers for them, and
+    /// otherwise as many as go to all those destinations in one part. The rows after them are for a
+    /// hand-on of their own. What is left of a batch in parts goes on in parts to its end.
+    ///
+    /// The caller holds the hand-on permits of `unit`, so the destinations read here are the ones it
+    /// delivers to next, unless a drop withdraws one meanwhile.
+    pub(super) async fn rows_handed_on_at_once(
+        &self,
+        domain: &DomainName,
+        unit: Unit,
+        next: &RowsToHandOn,
+    ) -> usize {
+        let rows = next.batch().acks.len();
+        let Some(dispatcher) = &self.remote_dispatcher else {
+            return rows;
+        };
+        let consumers = self.remote_runtime_consumers.load_full();
+        let whole = match next {
+            RowsToHandOn::Batch(batch) => {
+                Self::delivers_whole_to_each(dispatcher, domain, unit, batch, &consumers).await
+            }
+            RowsToHandOn::Rest(_) => false,
+        };
+        if whole {
+            return rows;
+        }
+        let answering = consumers
+            .iter()
+            .filter(|consumer| consumer.answers_for(unit))
+            .map(|consumer| &consumer.node_id);
+        rows.min(dispatcher.rows_in_a_part(answering))
+    }
+
+    /// Whether this node can hold the delivery of all rows of `batch`, a batch of `unit`, to each of
+    /// `consumers` that answers for them. The delivery to one that does not keeps no records.
+    async fn delivers_whole_to_each(
+        dispatcher: &RemoteDispatcher,
+        domain: &DomainName,
+        unit: Unit,
+        batch: &RelayRecordBatch,
+        consumers: &[RemoteRuntimeConsumer],
+    ) -> bool {
+        let whole = OutboundRelayBody::new(&batch.batch);
+        let timing = dispatcher.registry.timing();
+        for consumer in consumers {
+            nervix_primitives::task::consume_budget().await;
+            if !consumer.answers_for(unit) {
+                continue;
+            }
+            let payload_of = |rows: Range<usize>, encoded: EncodedRelayBody, acks, delivery| {
+                routed_payload(RoutedDelivery {
+                    ack_timing: timing,
+                    decoded_bytes: encoded.decoded_bytes,
+                    delivery,
+                    first_message: COUNTED_MESSAGE,
+                    domain,
+                    unit,
+                    consumer,
+                    batch,
+                    rows,
+                    batch_ipc: encoded.batch_ipc,
+                    acks,
+                })
+            };
+            let delivers = dispatcher
+                .delivers_whole(&consumer.node_id, &whole, &batch.acks, &payload_of)
+                .await;
+            if !delivers {
+                return false;
+            }
+        }
+        true
     }
 
     /// Takes the delivery channel of each remote consumer destination of `batch`'s unit, in the
@@ -165,7 +237,8 @@ impl RelayBoundaryServices {
     }
 
     /// Delivers `batch` to the remote consumers whose channels `channels` holds, in order,
-    /// encoding the body and storing the records through `executor`, the relay unit's.
+    /// encoding the body and storing the records through `executor`, the relay unit's. When it is
+    /// a part of a batch in parts, `part` gets what each destination was sent and has to answer.
     pub(super) async fn deliver_through_channels(
         &self,
         domain: &DomainName,
@@ -173,29 +246,15 @@ impl RelayBoundaryServices {
         batch: &RelayRecordBatch,
         channels: RemoteDeliveryChannels,
         executor: &Executor,
+        part: Option<&mut SentPart>,
     ) -> RelayDispatchResult {
-        let RemoteDeliveryChannels {
-            consumers,
-            _direct_hold,
-            first_message,
-            taken,
-            ended,
-        } = channels;
         // A consumer's node reports the batch's records alive to their sources once it has admitted
         // them, and not before, so this node reports them alive while their deliveries wait. The wait
         // takes its work by value, and an `async fn` keeps a future handed to it twice, so it borrows
         // the deliveries where this call keeps them.
-        let deliveries = std::pin::pin!(self.deliver_to_remote_runtime_consumers(
-            RemoteConsumerDelivery {
-                domain,
-                unit,
-                batch,
-                first_message,
-                executor,
-            },
-            &consumers,
-            TakenChannels { taken, ended },
-        ));
+        let deliveries = std::pin::pin!(
+            self.deliver_to_remote_runtime_consumers(domain, unit, batch, channels, executor, part)
+        );
         self.remote_ack_timing
             .keep_alive_while_pending(batch, deliveries)
             .await
@@ -203,18 +262,20 @@ impl RelayBoundaryServices {
 
     async fn deliver_to_remote_runtime_consumers(
         &self,
-        delivery: RemoteConsumerDelivery<'_>,
-        remote_runtime_consumers: &[RemoteRuntimeConsumer],
-        channels: TakenChannels,
+        domain: &DomainName,
+        unit: Unit,
+        batch: &RelayRecordBatch,
+        channels: RemoteDeliveryChannels,
+        executor: &Executor,
+        mut part: Option<&mut SentPart>,
     ) -> RelayDispatchResult {
-        let RemoteConsumerDelivery {
-            domain,
-            unit,
-            batch,
+        let RemoteDeliveryChannels {
+            consumers: remote_runtime_consumers,
+            _direct_hold,
             first_message,
-            executor,
-        } = delivery;
-        let TakenChannels { taken, ended } = channels;
+            taken,
+            ended,
+        } = channels;
         let Some(dispatcher) = &self.remote_dispatcher else {
             if remote_runtime_consumers
                 .iter()
@@ -233,7 +294,8 @@ impl RelayBoundaryServices {
         // an encode is long enough that hoisting it out lets a later batch finish serializing
         // first and reach the channel ahead of an earlier one, delivering the relay out of order.
         let mut outbound = OutboundRelayBody::new(&batch.batch);
-        for channel in taken {
+        let mut taken = taken.into_iter();
+        while let Some(channel) = taken.next() {
             nervix_primitives::task::consume_budget().await;
             let TakenDeliveryChannel {
                 consumer,
@@ -248,10 +310,11 @@ impl RelayBoundaryServices {
                 AckMode::Attached => batch.attached(),
                 AckMode::Detached => batch.detached(),
             };
-            // Each destination's delivery takes what it holds of this node's relay memory as one
+            // Each delivery to a destination takes what it holds of this node's relay memory as one
             // charge while it holds none of it: the records of its rows and its question to the
             // destination, and the body unless the batch's earlier destination left one that the
-            // rest finds room beside at once.
+            // rest finds room beside at once. A batch that is too much for one delivery goes to the
+            // destination in several.
             let timing = dispatcher.registry.timing();
             let deadline = dispatcher.delivery_deadline(timing);
             let course = DeliveryCourse {
@@ -259,8 +322,11 @@ impl RelayBoundaryServices {
                 channel: RelayDeliveryChannel::new(&outbound_slot, None, executor),
                 deadline,
                 timing,
+                parts_memory: part
+                    .is_some()
+                    .then(|| dispatcher.interconnect.relay_parts_memory()),
             };
-            let payload_of = |encoded: EncodedRelayBody, acks, delivery| {
+            let payload_of = |rows: Range<usize>, encoded: EncodedRelayBody, acks, delivery| {
                 routed_payload(RoutedDelivery {
                     ack_timing: timing,
                     decoded_bytes: encoded.decoded_bytes,
@@ -270,130 +336,53 @@ impl RelayBoundaryServices {
                     unit,
                     consumer,
                     batch: &remote_batch,
+                    rows,
                     batch_ipc: encoded.batch_ipc,
                     acks,
                 })
             };
             let shares = (mode == AckMode::Attached).then(|| remote_batch.acks.to_vec());
-            let prepared = dispatcher
-                .prepare_delivery(course, &mut outbound, shares, &payload_of)
+            let delivery = dispatcher
+                .deliver_batch(course, &mut outbound, shares, &payload_of)
                 .await;
-            let PreparedDelivery {
-                payload,
-                records: mut registration_owner,
-                mut question,
-            } = match prepared {
-                DeliveryPreparation::Prepared(prepared) => *prepared,
-                DeliveryPreparation::Cancelled { unstored } => {
-                    if mode == AckMode::Detached {
-                        // A detached destination decides none of the batch's acknowledgements, so
-                        // its channel's end fails only its own delivery.
-                        warn!(
-                            target_node = %consumer.node_id,
-                            "detached remote delivery failed: its channel ended before it took its \
-                             transfer memory"
-                        );
-                        continue;
-                    }
-                    let refusal = RelayRefusal::ChannelLifetimeEnded;
-                    let reason = refusal.to_string();
-                    for ack in unstored.iter().chain(batch.acks.iter()) {
-                        ack.no_ack(reason.clone());
-                    }
-                    return Err(RelayRejection::new(batch.clone(), Report::new(refusal)));
+            // The rows a destination admitted before its delivery ended wait for its answer as well.
+            if let Some(part) = part.as_deref_mut() {
+                let records = match &delivery {
+                    BatchDelivery::Admitted(records) => records,
+                    BatchDelivery::Ended(undelivered) => &undelivered.records,
+                };
+                for records in records.returns() {
+                    part.add(&dispatcher.registry, &consumer.node_id, records);
                 }
-                DeliveryPreparation::Failed {
-                    unstored,
-                    failure,
-                    step,
-                } => {
-                    let reason = format!("{failure:#}");
-                    match (step, mode) {
-                        (PreparationStep::Charge, AckMode::Attached) => {
-                            // The shares handed back are the destination's own, which the
-                            // destination's batch holds as well and fails here once.
-                            drop(unstored);
-                            for ack in remote_batch.acks.iter() {
-                                ack.no_ack(reason.clone());
-                            }
-                            let cause =
-                                failure.change_context(RelayRefusal::RemoteAcknowledgements);
-                            return Err(RelayRejection::new(batch.clone(), cause));
-                        }
-                        (PreparationStep::Charge, AckMode::Detached) => {
-                            warn!(
-                                error = %format_args!("{failure:#}"),
-                                target_node = %consumer.node_id,
-                                "detached remote delivery failed"
-                            );
-                            continue;
-                        }
-                        (PreparationStep::Encoding, _) => {
-                            for ack in unstored.iter() {
-                                ack.no_ack(reason.clone());
-                            }
-                            if remote_runtime_consumers
+            }
+            let undelivered = match delivery {
+                BatchDelivery::Admitted(_) => continue,
+                BatchDelivery::Ended(undelivered) => *undelivered,
+            };
+            match mode {
+                AckMode::Attached => {
+                    let refused = RefusedConsumerDelivery {
+                        batch,
+                        delivered: &remote_batch,
+                        later_unserved: ended
+                            || taken
+                                .as_slice()
                                 .iter()
-                                .any(|consumer| consumer.mode_for(unit) == Some(AckMode::Attached))
-                            {
-                                for ack in batch.acks.iter() {
-                                    ack.no_ack(reason.clone());
-                                }
-                                let cause = failure.change_context(RelayRefusal::RemoteEncoding);
-                                return Err(RelayRejection::new(batch.clone(), cause));
-                            }
-                            warn!(
-                                error = %format_args!("{failure:#}"),
-                                "failed to serialize detached remote relay batch"
-                            );
-                            return Ok(());
-                        }
-                    }
+                                .any(|later| later.mode == AckMode::Attached),
+                    };
+                    return refused.settle(dispatcher, undelivered);
                 }
-            };
-            let remote_acks = match &registration_owner {
-                Some(owner) => owner.registrations().to_vec(),
-                None => vec![None; remote_batch.acks.len()],
-            };
-            let result = dispatcher
-                .dispatch_sliced_relay_payload(
-                    course,
-                    payload,
-                    &mut outbound,
-                    &mut question,
-                    registration_owner.as_mut(),
-                )
-                .await;
-            drop(question);
-
-            match (mode, result) {
-                (AckMode::Attached, Ok(())) => {}
-                (AckMode::Attached, Err(error)) => {
-                    let reason = format!("{error:#}");
-                    let admitted = registration_owner
-                        .as_ref()
-                        .verified("attached delivery has a registration owner")
-                        .admitted_rows();
-                    for (ack_set, remote_ack) in remote_batch.acks[admitted..]
-                        .iter()
-                        .zip(remote_acks[admitted..].iter())
-                    {
-                        if let Some(remote_ack) = remote_ack {
-                            dispatcher.clear_pending_ack(remote_ack);
-                        }
-                        ack_set.no_ack(reason.clone());
-                    }
-                    let cause = error.change_context(RelayRefusal::RemoteAdmission);
-                    return Err(RelayRejection::new(batch.clone(), cause));
-                }
-                (AckMode::Detached, Err(error)) => {
+                // A detached destination decides none of the batch's acknowledgements, so what ends
+                // its delivery ends that delivery only.
+                AckMode::Detached => {
                     warn!(
-                        error = %format_args!("{error:#}"),
+                        domain = domain.as_str(),
+                        scope = %BranchScope::from(&batch.key),
                         target_node = %consumer.node_id,
+                        error = %undelivered.end.reason(),
                         "detached remote delivery failed"
                     );
                 }
-                (AckMode::Detached, Ok(())) => {}
             }
         }
         // A destination's channel ended before the hand-on could take it: the batch goes to the
@@ -585,6 +574,60 @@ struct TakenDeliveryChannel {
     mode: AckMode,
     slot: StdArc<RelayOutboundSlot>,
     _gate: nervix_primitives::sync::OwnedMutexGuard<()>,
+}
+
+/// A batch's delivery to a destination that answers for its rows, which ended before the
+/// destination admitted every one of them.
+struct RefusedConsumerDelivery<'a> {
+    batch: &'a RelayRecordBatch,
+    /// The destination's copy of the batch, which holds the destination's own shares.
+    delivered: &'a RelayRecordBatch,
+    /// Whether a later destination that answers for the rows as well gets none of them any more.
+    later_unserved: bool,
+}
+
+impl RefusedConsumerDelivery<'_> {
+    /// Refuses the rows some destination did not get, for what ended the delivery that left
+    /// `undelivered`, and gives them back with it.
+    ///
+    /// Those are the rows this destination did not admit. The rows it did admit are its own to
+    /// answer for, unless a later destination gets nothing of the batch any more: their sources
+    /// must not take an answer of the destinations before it for the answer of all of them.
+    fn settle(
+        self,
+        dispatcher: &RemoteDispatcher,
+        undelivered: UndeliveredRows,
+    ) -> RelayDispatchResult {
+        let Self {
+            batch,
+            delivered,
+            later_unserved,
+        } = self;
+        let UndeliveredRows {
+            records,
+            unstored,
+            end,
+        } = undelivered;
+        // The shares no delivery stored are the destination's own as well, which its copy of the
+        // batch holds and answers below.
+        drop(unstored);
+        let reason = end.reason();
+        let cause = end.into_refusal();
+        let admitted = records.admitted_rows();
+        records.clear_unadmitted(dispatcher);
+        for ack in &delivered.acks[admitted..] {
+            ack.no_ack(reason.clone());
+        }
+        let refused = if later_unserved {
+            for ack in &batch.acks[..admitted] {
+                ack.no_ack(reason.clone());
+            }
+            batch.clone()
+        } else {
+            batch.after(admitted)
+        };
+        Err(RelayRejection::new(refused, cause))
+    }
 }
 
 /// The channels a hand-on took, and whether a destination's channel ended before it could take it.

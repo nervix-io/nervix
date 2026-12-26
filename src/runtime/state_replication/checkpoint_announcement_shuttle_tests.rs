@@ -27,7 +27,7 @@ use nervix_models::{
 };
 use nervix_primitives::sync::{
     StdArc,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     oneshot,
 };
 
@@ -45,7 +45,7 @@ fn replica() -> ClusterNodeName {
 async fn announce(replication: StdArc<CheckpointReplication>, mut announcer: Announcer) {
     let replicas = BTreeSet::from([replica()]);
     loop {
-        let step = announcer.next(&replicas);
+        let step = announcer.next(|| replicas.clone());
         let AnnouncerStep::Offer { revision, lagging } = step else {
             return;
         };
@@ -90,9 +90,12 @@ fn shuttle_an_offer_racing_the_end_of_an_announcement_is_always_announced() {
     check_interleavings(an_offer_racing_the_end_of_an_announcement);
 }
 
+/// The run of the replica's node that says whether it takes offers.
+const REPLICA_RUN: ClusterNodeIncarnation = ClusterNodeIncarnation::new(1);
+
 fn switch(counter: u64) -> ReadinessSwitch {
     ReadinessSwitch {
-        incarnation: ClusterNodeIncarnation::new(1),
+        incarnation: REPLICA_RUN,
         counter,
     }
 }
@@ -105,7 +108,7 @@ fn switch(counter: u64) -> ReadinessSwitch {
 fn a_ready_switch_racing_an_announcement() {
     shuttle::future::block_on(async {
         let replication = StdArc::new(CheckpointReplication::new());
-        replication.replica_not_ready(&replica(), switch(1));
+        replication.replica_not_ready(&replica(), switch(1), || Some(REPLICA_RUN));
         let first = replication
             .offer(1)
             .assured("an idle replication starts an announcer");
@@ -122,7 +125,9 @@ fn a_ready_switch_racing_an_announcement() {
         let resuming = nervix_primitives::task::spawn({
             let replication = replication.clone();
             async move {
-                if let Some(resumed) = replication.replica_ready(&replica(), switch(2)) {
+                if replication.replica_ready(&replica(), switch(2))
+                    && let Some(resumed) = replication.offer_again(&replica())
+                {
                     announce_to_ready(replication, resumed).await;
                 }
             }
@@ -145,7 +150,7 @@ fn a_ready_switch_racing_an_announcement() {
 async fn announce_to_ready(replication: StdArc<CheckpointReplication>, mut announcer: Announcer) {
     let replicas = BTreeSet::from([replica()]);
     loop {
-        let step = announcer.next(&replicas);
+        let step = announcer.next(|| replicas.clone());
         let AnnouncerStep::Offer { revision, .. } = step else {
             return;
         };
@@ -157,6 +162,72 @@ async fn announce_to_ready(replication: StdArc<CheckpointReplication>, mut annou
 #[test]
 fn shuttle_a_replica_ready_again_is_offered_the_newest_revision() {
     check_interleavings(a_ready_switch_racing_an_announcement);
+}
+
+/// A schedule names the replica while the announcer of the newest revision finds nobody left to
+/// offer it to and ends. The schedule's installation publishes who the replicas are and then
+/// offers the revision again. Whichever comes first, the replica is offered it: an announcer that
+/// read the replicas before its step would pass over this one and end, although the other offer
+/// joined it.
+fn a_replica_named_as_an_announcement_ends() {
+    shuttle::future::block_on(async {
+        let replication = StdArc::new(CheckpointReplication::new());
+        let named = StdArc::new(AtomicBool::new(false));
+        let first = replication
+            .offer(1)
+            .assured("an idle replication starts an announcer");
+        let announcing = nervix_primitives::task::spawn(announce_to_named(
+            replication.clone(),
+            named.clone(),
+            first,
+        ));
+        let installing = nervix_primitives::task::spawn({
+            let replication = replication.clone();
+            async move {
+                named.store(true, Ordering::SeqCst);
+                if let Some(again) = replication.offer_again(&replica()) {
+                    announce_to_named(replication, named, again).await;
+                }
+            }
+        });
+        announcing.await.assured(MODEL_TASK_JOINS);
+        installing.await.assured(MODEL_TASK_JOINS);
+        let held = replication.with_progress(|progress| progress.held(&replica()));
+        assert_eq!(
+            held,
+            Some(1),
+            "a replica the schedule names was never offered the newest revision"
+        );
+    });
+}
+
+/// Drive `announcer` as the runtime's announcer task does, with a schedule that names the
+/// placement's one replica once `named` says so. The replica fetches and acknowledges every
+/// revision it is offered.
+async fn announce_to_named(
+    replication: StdArc<CheckpointReplication>,
+    named: StdArc<AtomicBool>,
+    mut announcer: Announcer,
+) {
+    loop {
+        let step = announcer.next(|| {
+            if named.load(Ordering::SeqCst) {
+                BTreeSet::from([replica()])
+            } else {
+                BTreeSet::new()
+            }
+        });
+        let AnnouncerStep::Offer { revision, .. } = step else {
+            return;
+        };
+        nervix_primitives::task::yield_now().await;
+        replication.record(&replica(), revision);
+    }
+}
+
+#[test]
+fn shuttle_a_replica_named_as_an_announcement_ends_is_offered_the_newest_revision() {
+    check_interleavings(a_replica_named_as_an_announcement_ends);
 }
 
 /// The replicated state goes away while its announcer offers a revision to a replica that never
@@ -171,7 +242,7 @@ fn a_retired_replication_while_its_announcer_offers() {
         let announcing = nervix_primitives::task::spawn(async move {
             let replicas = BTreeSet::from([replica()]);
             loop {
-                let step = announcer.next(&replicas);
+                let step = announcer.next(|| replicas.clone());
                 if step == AnnouncerStep::Finished {
                     return;
                 }
@@ -317,9 +388,7 @@ fn former_round_racing_restarted_owner_offer() {
             let replication = replication.clone();
             let peer = peer.clone();
             async move {
-                let mut replicas = BTreeSet::new();
-                replicas.insert(peer.clone());
-                let step = former_announcer.next(&replicas);
+                let step = former_announcer.next(|| BTreeSet::from([peer.clone()]));
                 nervix_primitives::task::yield_now().await;
                 if let AnnouncerStep::Offer { revision, .. } = step {
                     replication.record_in_line(&peer, CheckpointRevision::new(former, revision));
@@ -334,7 +403,7 @@ fn former_round_racing_restarted_owner_offer() {
         nervix_primitives::task::yield_now().await;
         former_round.await.assured(MODEL_TASK_JOINS);
         assert_eq!(
-            current_announcer.next(&BTreeSet::from([peer.clone()])),
+            current_announcer.next(|| BTreeSet::from([peer.clone()])),
             AnnouncerStep::Offer {
                 revision: 2,
                 lagging: BTreeSet::from([peer.clone()]),

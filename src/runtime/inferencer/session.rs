@@ -342,6 +342,10 @@ impl InferenceSession {
         self.carried.as_ref()
     }
 
+    pub(in crate::runtime) fn carried_mut(&mut self) -> Option<&mut CarriedState> {
+        self.carried.as_mut()
+    }
+
     /// Binds the branch to its node's session of the model `identity` names, which keeps the
     /// working memory the inferencer states, and resolves each of the session's ports to the
     /// declaration it serves. The first branch on the node to need the session loads the model at

@@ -4,8 +4,8 @@
 //!
 //! - **Owns.** Assertions that a grant request a full Data has no room for waits for that
 //!   room rather than being refused, that the delivery is granted once room returns, that a grant's
-//!   charge covers everything its delivery needs, and that a delivery the whole Data limit could
-//!   never hold is asked for in parts.
+//!   charge covers everything its delivery needs, and that a delivery Data could never hold, at all
+//!   or beside the parts its receiver sends, is asked for with fewer rows.
 //! - **Depends on.** The authenticated interconnect test fixture, the wire codec and the executor
 //!   snapshot.
 //! - **Must not know.** What a relay payload carries or what the runtime does with it.
@@ -554,9 +554,9 @@ async fn a_grant_charges_the_acknowledgement_watches_of_the_rows_its_delivery_re
 }
 
 /// A delivery whose rows' acknowledgement watches the whole relay budget could never hold is
-/// answered with half of its decoded size as the bound for its parts, and half of its rows take the
-/// position the refused delivery left unused. Nothing is lost, and neither end counts a refusal for
-/// capacity, on which the sender would ask for the same delivery again.
+/// refused for the number of its rows, however little they decode into, and half of its rows take
+/// the position the refused delivery left unused. Nothing is lost, and neither end counts a refusal
+/// for capacity, on which the sender would ask for the same delivery again.
 #[nervix_primitives::test]
 async fn a_delivery_whose_rows_the_relay_budget_could_never_follow_at_once_is_asked_for_in_parts() {
     let ConnectedTransports {
@@ -567,79 +567,174 @@ async fn a_delivery_whose_rows_the_relay_budget_could_never_follow_at_once_is_as
         mut incoming_b,
         ..
     } = transports_receiving_within(small_relay_executor()).await;
-    let refused = |snapshot: TransportSnapshot, direction: ConnectionDirection| {
-        snapshot.counters.relay_grant_refusals[direction.index()]
-    };
 
-    let refusal = transport_a
-        .send(
-            &node_b,
-            Envelope::RelayPayload(registered_rows(9, 600, 4096, &node_a)),
-        )
-        .await
-        .expect_err("a budget of 512 KiB never holds the watches of 600 rows");
-    assert!(
-        matches!(
-            refusal.current_context(),
-            TransportError::RelayBoundsRefused(bounds) if bounds.relay_decoded_bytes.get() == 2048
-        ),
-        "the receiver asks for parts of half the decoded size, not {refusal:?}"
-    );
+    assert_refused_for_its_rows(
+        &transport_a,
+        &node_b,
+        registered_rows(9, 600, 1, &node_a),
+        "a budget of 512 KiB never holds the watches of 600 rows",
+    )
+    .await;
     for (transport, direction) in [
         (&transport_b, ConnectionDirection::Inbound),
         (&transport_a, ConnectionDirection::Outbound),
     ] {
-        let counted = refused(transport.snapshot(), direction);
-        assert_eq!(counted[RelayGrantRefusal::ReceiveBounds.index()], 1);
+        let counted = transport.snapshot().counters.relay_grant_refusals[direction.index()];
+        assert_eq!(counted[RelayGrantRefusal::RowDescriptions.index()], 1);
+        assert_eq!(counted[RelayGrantRefusal::ReceiveBounds.index()], 0);
         assert_eq!(counted[RelayGrantRefusal::Memory.index()], 0);
     }
 
     transport_a
         .send(
             &node_b,
-            Envelope::RelayPayload(registered_rows(9, 300, 2048, &node_a)),
+            Envelope::RelayPayload(registered_rows(9, 300, 1, &node_a)),
         )
         .await
         .expect("half of the rows fit the budget and take the unused position");
-    let received = timeout(Duration::from_secs(2), incoming_b.recv())
+    assert_eq!(rows_received(&mut incoming_b).await, 300);
+    transport_a.shutdown(crate::test_teardown_ceiling()).await;
+    transport_b.shutdown(crate::test_teardown_ceiling()).await;
+}
+
+/// The rows of a batch a node sends in parts can come back to it, and it gives back what those
+/// parts hold of its relay memory only once the rows are through. So a delivery that has no room
+/// beside the parts is not held back until they are answered: it is asked for with fewer rows at
+/// once, and as many as fit beside the parts are granted while all of them are still out. Without
+/// the parts the same node takes all of the rows in one delivery.
+#[nervix_primitives::test]
+async fn a_delivery_with_no_room_beside_the_parts_its_receiver_sends_is_asked_for_in_parts() {
+    let ConnectedTransports {
+        transport_a,
+        transport_b,
+        node_a,
+        node_b,
+        executor_b,
+        mut incoming_b,
+        ..
+    } = transports_receiving_within(small_relay_executor()).await;
+    // The watches alone take 350 KiB of the 512, and decoding any delivery takes 96.
+    let parts = parts_sent_by(&transport_b, &executor_b, 128 * 1024);
+    assert_refused_for_its_rows(
+        &transport_a,
+        &node_b,
+        registered_rows(10, 350, 1, &node_a),
+        "the parts are out for as long as the delivery waits",
+    )
+    .await;
+    transport_a
+        .send(
+            &node_b,
+            Envelope::RelayPayload(registered_rows(10, 175, 1, &node_a)),
+        )
+        .await
+        .expect("half of the rows fit beside the parts");
+    assert_eq!(rows_received(&mut incoming_b).await, 175);
+
+    drop(parts);
+    transport_a
+        .send(
+            &node_b,
+            Envelope::RelayPayload(RelayPayload {
+                admission: Some(registration(3, &node_a)),
+                ..registered_rows(11, 350, 1, &node_a)
+            }),
+        )
+        .await
+        .expect("without parts on their way the budget holds all of the rows");
+    assert_eq!(rows_received(&mut incoming_b).await, 350);
+    transport_a.shutdown(crate::test_teardown_ceiling()).await;
+    transport_b.shutdown(crate::test_teardown_ceiling()).await;
+}
+
+/// Several batches in parts at once can leave their node room for deliveries of a few rows only. A
+/// sender never asks for more rows of a batch again than it was asked for once, so such a delivery
+/// waits whole, and is granted whole once the parts are answered.
+#[nervix_primitives::test]
+async fn a_delivery_beside_parts_that_leave_no_room_for_an_operation_waits_whole() {
+    let ConnectedTransports {
+        transport_a,
+        transport_b,
+        node_a,
+        node_b,
+        executor_b,
+        mut incoming_b,
+        ..
+    } = transports_receiving_within(small_relay_executor()).await;
+    // A whole operation takes 160 KiB, and the parts leave 152: enough for some 50 of the rows.
+    let parts = parts_sent_by(&transport_b, &executor_b, 360 * 1024);
+    let sender = transport_a.clone();
+    let receiver = node_b.clone();
+    let delivery = registered_rows(12, 100, 1, &node_a);
+    let sending = nervix_primitives::task::spawn(async move {
+        sender
+            .send(&receiver, Envelope::RelayPayload(delivery))
+            .await
+    });
+    nervix_primitives::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !sending.is_finished(),
+        "the delivery is held back until the parts are answered"
+    );
+
+    drop(parts);
+    sending
+        .await
+        .expect("the sending task is joined")
+        .expect("the delivery is granted once the parts are answered");
+    assert_eq!(rows_received(&mut incoming_b).await, 100);
+    transport_a.shutdown(crate::test_teardown_ceiling()).await;
+    transport_b.shutdown(crate::test_teardown_ceiling()).await;
+}
+
+/// Asserts that `receiver` refuses `delivery` for the number of its rows, and does so before the
+/// wait its sender allows ends. `reason` says why no wait helps.
+async fn assert_refused_for_its_rows(
+    sender: &Transport,
+    receiver: &ClusterNodeName,
+    delivery: RelayPayload,
+    reason: &str,
+) {
+    let refused = timeout(
+        nervix_models::RemoteAckTiming::default().retry_ceiling() / 2,
+        sender.send(receiver, Envelope::RelayPayload(delivery)),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the refusal takes no wait: {reason}"))
+    .expect_err(reason);
+    assert!(
+        matches!(
+            refused.current_context(),
+            TransportError::RelayGrantRefused(RelayGrantRefusal::RowDescriptions)
+        ),
+        "the receiver asks for fewer rows, not {refused:?}"
+    );
+}
+
+/// The rows of the next delivery `incoming` takes, which its receiver then lets go of.
+async fn rows_received(incoming: &mut IncomingEnvelopes) -> usize {
+    let received = timeout(Duration::from_secs(2), incoming.recv())
         .await
         .expect("the granted relay should enter the application queue")
         .expect("the application queue should remain open");
     let Envelope::RelayPayload(received) = received.envelope else {
         panic!("the granted delivery is the relay payload");
     };
-    assert_eq!(received.acks.len(), 300);
-    transport_a.shutdown(crate::test_teardown_ceiling()).await;
-    transport_b.shutdown(crate::test_teardown_ceiling()).await;
+    received.acks.len()
 }
 
-/// A batch that decodes into one byte has no half to ask for, so the receiver answers a delivery
-/// its whole budget could never hold with the refusal its sender keeps the delivery back on.
-#[nervix_primitives::test]
-async fn a_delivery_beyond_the_relay_budget_that_has_no_half_is_refused_for_capacity() {
-    let ConnectedTransports {
-        transport_a,
-        transport_b,
-        node_a,
-        node_b,
-        // A receiver whose application stopped reading refuses every grant for another reason.
-        incoming_b: _reading,
-        ..
-    } = transports_receiving_within(small_relay_executor()).await;
-    let refusal = transport_a
-        .send(
-            &node_b,
-            Envelope::RelayPayload(registered_rows(10, 600, 1, &node_a)),
-        )
-        .await
-        .expect_err("a budget of 512 KiB never holds the watches of 600 rows");
-    assert!(
-        matches!(
-            refusal.current_context(),
-            TransportError::RelayGrantRefused(RelayGrantRefusal::Memory)
-        ),
-        "nothing is left to halve, yet the receiver answered {refusal:?}"
-    );
-    transport_a.shutdown(crate::test_teardown_ceiling()).await;
-    transport_b.shutdown(crate::test_teardown_ceiling()).await;
+/// What `transport` holds of `executor`'s relay memory for a batch it sends in parts: `bytes`, until
+/// the parts are answered.
+struct SentParts {
+    _memory: nervix_execution::Reservation,
+    _counted: crate::RelayPartsHold,
+}
+
+fn parts_sent_by(transport: &Transport, executor: &Executor, bytes: u64) -> SentParts {
+    SentParts {
+        _memory: executor
+            .try_reserve(nervix_execution::DataKind::Transfer, bytes)
+            .expect("an idle transfer budget holds the parts"),
+        _counted: transport.relay_parts_memory().hold(bytes),
+    }
 }

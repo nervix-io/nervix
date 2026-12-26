@@ -160,7 +160,7 @@ fn shuttle_a_relay_owner_keeps_no_part_or_channel_of_a_branch_its_partition_remo
                         Unit::SINGLE,
                         &services,
                         &mut branches,
-                        &batch,
+                        batch,
                     )
                     .await
                     .assured("the owner delivers the batch");
