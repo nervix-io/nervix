@@ -339,12 +339,14 @@ impl ClaimProgress {
 pub(super) enum ClaimedKey {
     /// No unit held state for the key: it begins here.
     Absent,
-    /// The key's state was installed under this unit's placements: its branch resumes here with
-    /// the lifetime its holder gave it.
+    /// The key's released state was fetched and is ready to be installed under this unit's
+    /// placements while the unit still owns them: its branch resumes here with the lifetime its
+    /// holder gave it.
     Installed {
         origin: ClaimOrigin,
         incarnation: u64,
         last_activity: Timestamp,
+        checkpoint: Option<Box<super::state_store::copies::ReceivedCopy>>,
     },
 }
 
@@ -1150,10 +1152,12 @@ impl ProcessorPartitionMoves {
                         origin,
                         incarnation,
                         last_activity,
+                        checkpoint,
                     }),
                 offer,
             } => {
-                // The key's input stays parked until the task has built and installed its branch.
+                // The key's input stays parked until the task has installed the fetched
+                // checkpoint and built its branch.
                 let opens = current_guest_state(context, template, &Some(key.clone()));
                 return ClaimProgressOutcome {
                     released,
@@ -1163,6 +1167,7 @@ impl ProcessorPartitionMoves {
                         last_activity,
                         opens,
                         settlement: InstallSettlement::Claimed { origin },
+                        checkpoint,
                         offer,
                     }),
                 };
@@ -1304,6 +1309,7 @@ impl ProcessorPartitionMoves {
                     last_activity: retained.last_activity,
                     opens,
                     settlement: InstallSettlement::Located { holder },
+                    checkpoint: None,
                     offer,
                 }),
             };
@@ -1560,6 +1566,7 @@ impl ProcessorPartitionMoves {
             last_activity,
             opens: _,
             settlement,
+            checkpoint: _,
             offer,
         } = install;
         let mut released = Vec::new();
@@ -1852,6 +1859,7 @@ pub(super) struct ClaimedBranchInstall {
     /// keeps any. What was built from it is not installed once a reset replaced it.
     opens: Option<RuntimeState>,
     settlement: InstallSettlement,
+    checkpoint: Option<Box<super::state_store::copies::ReceivedCopy>>,
     offer: Option<TakenOffer>,
 }
 
@@ -1870,6 +1878,11 @@ pub(super) type ClaimedBranchBuild =
     error_stack::Result<PreparedProcessorBranch, ProcessorBranchTaskError>;
 
 impl ClaimedBranchInstall {
+    /// The key whose branch this install builds.
+    pub(super) fn key(&self) -> &BranchKey {
+        &self.key
+    }
+
     /// The report that asked for this install, which asks for it again.
     fn asked_again(self) -> ClaimProgress {
         let Self {
@@ -1878,6 +1891,7 @@ impl ClaimedBranchInstall {
             last_activity,
             opens: _,
             settlement,
+            checkpoint,
             offer,
         } = self;
         match settlement {
@@ -1892,6 +1906,7 @@ impl ClaimedBranchInstall {
                     origin,
                     incarnation,
                     last_activity,
+                    checkpoint,
                 }),
                 offer,
             },
@@ -1902,6 +1917,38 @@ impl ClaimedBranchInstall {
     /// work from its start.
     pub(super) fn is_offered(&self) -> bool {
         self.offer.is_some()
+    }
+
+    /// Installs every checkpoint the claim fetched under this unit's placements while the unit
+    /// still runs on this server. A claim dropped because its unit left, froze for handoff, or
+    /// dropped an offer never reaches this method, so it cannot replace a newer copy kept here for
+    /// the unit's next owner.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "an installed claim commits its fetched checkpoints once on its owning unit"
+        )
+    )]
+    pub(super) async fn install_checkpoints(
+        &mut self,
+        context: &ProcessorRuntimeContext,
+    ) -> error_stack::Result<(), super::RuntimePersistenceError> {
+        if let Some(received) = self.checkpoint.take() {
+            if self
+                .opens
+                .as_ref()
+                .is_some_and(|opens| opens != &received.placement().state)
+            {
+                return Ok(());
+            }
+            nervix_primitives::task::consume_budget().await;
+            context
+                .runtime_handle
+                .install_claimed_checkpoint(*received)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Begin building the branch from `template`, opening its retained state through an executor
@@ -2431,6 +2478,7 @@ impl Runtime {
         {
             return Ok(ClaimedKey::Absent);
         }
+        let mut revisions = self.installed_revisions(&subject.domain);
         let holder_owner =
             self.partition_unit_owner(&subject.domain, &subject.entity, subject.holder)?;
         self.inner
@@ -2438,6 +2486,7 @@ impl Runtime {
             .pause_processor_partition_install_if_armed(&subject.domain, &subject.entity)
             .await;
         let branch = Some(key.clone());
+        let mut fetched = None;
         for checkpoint in released.checkpoints {
             nervix_primitives::task::consume_budget().await;
             let holder_placement = RuntimeStatePlacement::from_remote(checkpoint.placement)
@@ -2475,26 +2524,47 @@ impl Runtime {
             // A fetch whose connection is lost is requested again by the transport, once another
             // connection to the holder can carry it. The holder keeps what it released until this
             // unit asks it to forget. Nobody waits for the key any more once this unit's moves
-            // ended.
-            let received = match self.inner.remote_dispatcher.load_full() {
-                Some(dispatcher) if !self.is_local_node(&holder_owner) => {
-                    dispatcher
-                        .retry_stream::<nervix_interconnect::FetchStateCheckpoint>(&holder_owner)
-                        .ended_by(ended)
-                        .until_answered(receive)
-                        .await
+            // ended, and once a new schedule moves the holding unit off `holder_owner` the claim
+            // starts again at the unit's current owner instead of waiting on the old one.
+            let fetch = async {
+                match self.inner.remote_dispatcher.load_full() {
+                    Some(dispatcher) if !self.is_local_node(&holder_owner) => {
+                        dispatcher
+                            .retry_stream::<nervix_interconnect::FetchStateCheckpoint>(
+                                &holder_owner,
+                            )
+                            .ended_by(ended)
+                            .until_answered(receive)
+                            .await
+                    }
+                    _ => receive().await,
                 }
-                _ => receive().await,
-            }
-            .change_context_lazy(|| PartitionClaimError::Fetch {
-                unit: subject.holder,
-                branch: BranchScope::from(&branch),
-            })?;
-            self.install_claimed_checkpoint(&target, received)
-                .await
-                .change_context_lazy(|| PartitionClaimError::Install {
+            };
+            let received = nervix_primitives::select! {
+                biased;
+                () = ended.cancelled() => {
+                    return Err(Report::new(PartitionClaimError::Ended));
+                }
+                () = self.until_holder_owner_changes(
+                    &subject.domain,
+                    &subject.entity,
+                    subject.holder,
+                    &holder_owner,
+                    &mut revisions,
+                ) => {
+                    return Err(Report::new(PartitionClaimError::TopologyChanged {
+                        entity: subject.entity.clone(),
+                    }));
+                }
+                received = fetch => received.change_context_lazy(|| PartitionClaimError::Fetch {
+                    unit: subject.holder,
                     branch: BranchScope::from(&branch),
-                })?;
+                })?,
+            };
+            fetched = Some(Box::new(received));
+        }
+        if ended.is_cancelled() {
+            return Err(Report::new(PartitionClaimError::Ended));
         }
         Ok(ClaimedKey::Installed {
             origin: ClaimOrigin {
@@ -2503,7 +2573,33 @@ impl Runtime {
             },
             incarnation: released.incarnation,
             last_activity: released.last_activity,
+            checkpoint: fetched,
         })
+    }
+
+    /// Resolves once the installed schedule no longer places `holder` of `entity` in `domain` on
+    /// `owner`. `revisions` must be subscribed before `owner` was read so a schedule installed in
+    /// between still wakes this wait.
+    async fn until_holder_owner_changes(
+        &self,
+        domain: &DomainName,
+        entity: &NodeRef,
+        holder: Unit,
+        owner: &nervix_models::ClusterNodeName,
+        revisions: &mut Option<nervix_primitives::sync::watch::Receiver<u64>>,
+    ) {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if self
+                .partition_unit_owner(domain, entity, holder)
+                .ok()
+                .as_ref()
+                != Some(owner)
+            {
+                return;
+            }
+            super::partition_claims::revision_changed(revisions).await;
+        }
     }
 
     /// Checks that the WASM guest state `subject`'s holder released for `key` can go on in the
@@ -2583,10 +2679,9 @@ impl Runtime {
     /// installed state.
     async fn install_claimed_checkpoint(
         &self,
-        placement: &RuntimeStatePlacement,
         received: super::state_store::copies::ReceivedCopy,
     ) -> error_stack::Result<(), super::RuntimePersistenceError> {
-        self.drop_retained_branch_state(placement);
+        self.drop_retained_branch_state(received.placement());
         received.install_replacing().await
     }
 

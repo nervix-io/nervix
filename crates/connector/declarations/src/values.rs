@@ -1,4 +1,4 @@
-//! Closed `VALUES { '<key>' = <expression>, ... }` field declarations and exact mapped value types.
+//! Closed `VALUES { <key> = <expression>, ... }` field declarations and exact mapped value types.
 //!
 //! Layer: connector declarations.
 //! - **Owns.** The mapped value section and type families, per-field presence and value rules,

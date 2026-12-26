@@ -845,6 +845,10 @@ impl std::fmt::Debug for ReceivedCopy {
 }
 
 impl ReceivedCopy {
+    pub(in crate::runtime) fn placement(&self) -> &RuntimeStatePlacement {
+        &self.placement
+    }
+
     pub(in crate::runtime) fn metadata(&self) -> CheckpointMetadata {
         self.held.metadata
     }

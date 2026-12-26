@@ -2231,6 +2231,14 @@ mod tests {
             "left.status = right.key",
             "message.time = branch.timestamp",
             "status = 1",
+            "input.name = input.kind",
+            "count(input.value) > 0",
+            "input.trace_id != input.span_id",
+            "input.parent_span_id = input.status_code",
+            "input.severity_text = input.status_message",
+            "input.start_time < input.end_time",
+            "input.severity_number > 0",
+            "name = value",
         ] {
             assert!(
                 read_at_every_entry_point(predicate).is_some(),

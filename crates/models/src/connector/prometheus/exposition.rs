@@ -294,7 +294,7 @@ pub enum PrometheusExpositionEmitterChange {
     Metric(PrometheusExpositionMetric),
     /// `SET MAX SERIES <n>`.
     MaxSeries(NonZeroU64),
-    /// `SET VALUES { 'value' = <expression> }`.
+    /// `SET VALUES { value = <expression> }`.
     Values(Vec<EmitterValueMapping>),
     /// `SET LABELS { '<name>' = <expression>, … }`.
     Labels(Vec<EmitterValueMapping>),
@@ -334,7 +334,7 @@ impl EmitterEntityChange for PrometheusExpositionEmitterChange {
             Self::Metric(metric) => format!("SET METRIC {}", metric.to_canonical_plexus()),
             Self::MaxSeries(max_series) => format!("SET MAX SERIES {max_series}"),
             Self::Values(values) => {
-                let items = crate::canonical::value_mapping_items(values)?;
+                let items = crate::canonical::closed_value_mapping_items(values)?;
                 format!("SET VALUES {{ {} }}", items.join(", "))
             }
             Self::Labels(labels) => {
