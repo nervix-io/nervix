@@ -17,13 +17,15 @@
 
 use std::time::Duration;
 
+use nervix_branches::EpochLifetimes;
 use nervix_execution::{CapacityWaits, MemoryClass};
 use nervix_interconnect::{
     PartitionCatalogKey, PartitionClaimOutcome, PartitionClaimSubject, ReleasedKey,
     RemoteOperationFailure, RuntimeState,
+    state_change::{HolderVisit, VisitedKey},
 };
 use nervix_models::{
-    DomainStatus, MaterializedRelayState, ModelKind, ModelName, NodeRef, NodeUnitRef,
+    DomainStatus, KeyVisit, MaterializedRelayState, ModelKind, ModelName, NodeRef, NodeUnitRef,
     ParametrizerPartitionEpoch, ParseAsType, PartitionEpochNumber, SchemaFingerprint, Timestamp,
 };
 use nervix_primitives::{
@@ -32,9 +34,15 @@ use nervix_primitives::{
 };
 
 use super::{
+    lost_owners::LOST_OWNER_REFUSAL,
     materialized_partition_moves::{RowClaimProgress, RowHolderRequest, RowHolderStep, TakenRow},
-    materialized_state::MaterializedRelayStateRead,
+    materialized_state::{MaterializedRelayStateRead, PublishedMaterializedRow},
+    partition_claims::{CatalogedKey, PartitionClaimError, ReadCatalog},
     partition_holdings::ask_holder,
+    state_change::{
+        lookup::StatePlace,
+        moves::{RangeVisits, VisitedKeys},
+    },
     stored_revision::StoredRevision,
     *,
 };
@@ -45,7 +53,7 @@ use crate::{
         single_worker_executor,
         test_fixtures::{TestUnitFreeze, holder_start, inherited_tenant_key},
     },
-    runtime_ack::AckSet,
+    runtime_ack::{AckCompletion, AckOutcome, AckSet},
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
 
@@ -77,6 +85,13 @@ mod forget_shuttle_tests;
 )]
 #[path = "relay_claim_offer_tests.rs"]
 mod claim_offers;
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "relay_renewed_key_tests.rs"]
+mod renewed_keys;
 
 #[cfg_attr(
     nervix_lint,
@@ -240,6 +255,168 @@ async fn a_frozen_materialized_unit_takes_in_a_claimed_row_only_once_its_freeze_
         .assured("the state task stops");
 }
 
+/// While every node stops, a node that has to help move a row can be gone for good. The unit then
+/// refuses the batches that wait for the row, which their source sends again. The row's holder stays
+/// known, so the next batch asks for the row again instead of writing one without it.
+#[nervix_primitives::test]
+async fn a_materialized_unit_refuses_the_batches_of_a_row_once_a_node_that_has_to_help_move_it_is_lost()
+ {
+    let runtime = Runtime::default();
+    let claimant = start_claimant(&runtime).await;
+    let holder = Unit::partition(1);
+    let beta = string_branch_key("tenant", "beta").assured("a tenant forms a branch key");
+
+    let unread = claimant.park_row(&runtime, &beta, 1).await;
+    claimant
+        .report(RowClaimProgress::CatalogRead(Err(claimant.lost_owner())))
+        .await;
+    assert_refused(unread, LOST_OWNER_REFUSAL).await;
+
+    let catalog = ReadCatalog::naming([CatalogedKey {
+        key: beta.clone(),
+        holder,
+    }]);
+    claimant
+        .report(RowClaimProgress::CatalogRead(Ok(catalog)))
+        .await;
+    let unclaimed = claimant.park_row(&runtime, &beta, 2).await;
+    let failed = RowClaimProgress::Claimed {
+        key: beta.clone(),
+        holder,
+        result: Err(claimant.lost_owner()),
+    };
+    claimant.report(failed).await;
+    assert_refused(unclaimed, LOST_OWNER_REFUSAL).await;
+    assert_eq!(
+        value_of(&claimant.read, &beta),
+        None,
+        "the key has no row here without the one its holder has"
+    );
+
+    let next = claimant.park_row(&runtime, &beta, 3).await;
+    let taken = RowClaimProgress::Claimed {
+        key: beta.clone(),
+        holder,
+        result: Ok(Some(TakenRow {
+            row: relay_row(41, 1),
+            start: holder_start(1),
+        })),
+    };
+    claimant.report(taken).await;
+    timeout(Duration::from_secs(30), async {
+        while value_of(&claimant.read, &beta) != Some(RuntimeValue::I64(3)) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .assured("the next batch writes its row over the one the unit took");
+    drop(next);
+    claimant
+        .task
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
+        })
+        .await
+        .assured("the state task stops");
+}
+
+/// A statement that changes rows has the unit ask for a row as a batch does, and that can end the
+/// same way. The row then still lies with its holder, so the unit cannot say that the branch has
+/// none. It drops the statement's question, and the statement asks the unit's next run. Only a
+/// holder that answers tells that there is no row.
+#[nervix_primitives::test]
+async fn a_materialized_unit_answers_no_statement_about_a_row_once_a_node_that_has_to_help_move_it_is_lost()
+ {
+    let runtime = Runtime::default();
+    let claimant = start_claimant(&runtime).await;
+    let holder = Unit::partition(1);
+    let beta = string_branch_key("tenant", "beta").assured("a tenant forms a branch key");
+    let claimed = |result| RowClaimProgress::Claimed {
+        key: beta.clone(),
+        holder,
+        result,
+    };
+
+    // The unit takes its commands in order, and looks for the row before it takes the next one.
+    let unread = claimant.seek(&beta).await;
+    claimant
+        .report(RowClaimProgress::CatalogRead(Err(claimant.lost_owner())))
+        .await;
+    assert_unanswered(unread).await;
+
+    let unclaimed = claimant.seek(&beta).await;
+    let catalog = ReadCatalog::naming([CatalogedKey {
+        key: beta.clone(),
+        holder,
+    }]);
+    claimant
+        .report(RowClaimProgress::CatalogRead(Ok(catalog)))
+        .await;
+    claimant.report(claimed(Err(claimant.lost_owner()))).await;
+    assert_unanswered(unclaimed).await;
+
+    let found = claimant.seek(&beta).await;
+    claimant.report(claimed(Ok(None))).await;
+    let places = timeout(Duration::from_secs(30), found)
+        .await
+        .assured("the holder's answer settles where the row is")
+        .assured("the unit answers the statement");
+    assert!(matches!(places.as_slice(), [StatePlace::Absent]));
+    claimant
+        .task
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
+        })
+        .await
+        .assured("the state task stops");
+}
+
+/// Asserts that the unit drops a statement's question without an answer, while it runs on.
+async fn assert_unanswered(question: oneshot::Receiver<Vec<StatePlace<PublishedMaterializedRow>>>) {
+    let answer = timeout(Duration::from_secs(30), question)
+        .await
+        .assured("the unit drops the question of a claim it gave up");
+    assert!(answer.is_err(), "the unit cannot tell where the row is");
+}
+
+/// Asserts that a batch goes back to its source for `reason`, although it waited for its row.
+async fn assert_refused(completion: AckCompletion, reason: &str) {
+    let outcome = timeout(Duration::from_secs(30), completion.wait())
+        .await
+        .assured("a unit refuses at once what would wait in vain");
+    assert_eq!(outcome, AckOutcome::NoAck(reason.to_string()));
+}
+
+/// Hands `batch` to the state task of `unit`, which reads `input`, and waits until the task has
+/// taken it. The batch is applied or parked before the task takes another command.
+async fn hand_in(
+    runtime: &Runtime,
+    unit: &DomainNodeUnitRef,
+    input: &RelayBroadcast<RelayRecordBatch>,
+    batch: RelayRecordBatch,
+) {
+    let counters = runtime.unit_quiesce_counters(
+        &unit.entity.domain,
+        NodeUnitRef::new(unit.entity.node.clone(), unit.unit),
+    );
+    assert_eq!(
+        counters.outstanding_work(),
+        0,
+        "nothing of an earlier batch holds up the unit's node"
+    );
+    input
+        .broadcast(batch)
+        .await
+        .assured("the state task accepts the row");
+    timeout(Duration::from_secs(30), async {
+        while counters.outstanding_work() == 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .assured("the unit takes the batch");
+}
+
 /// A running unit that takes over rows from the units of a smaller partition count.
 struct ClaimantFixture {
     unit: DomainNodeUnitRef,
@@ -248,6 +425,66 @@ struct ClaimantFixture {
     input: RelayBroadcast<RelayRecordBatch>,
     read: MaterializedRelayStateRead,
     schema: Arc<CompiledSchema>,
+}
+
+impl ClaimantFixture {
+    /// Hands the unit a row of `value` for `key`, whose row may lie in another unit, so the batch
+    /// waits. Returns what its source learns of it.
+    async fn park_row(&self, runtime: &Runtime, key: &BranchKey, value: i64) -> AckCompletion {
+        let (acks, completion) = AckSet::root();
+        let row = relay_row(value, value);
+        let batch = RelayRecordBatch::single(self.schema.clone(), Some(key.clone()), row, acks)
+            .assured("the row builds");
+        hand_in(runtime, &self.unit, &self.input, batch).await;
+        completion
+    }
+
+    /// Reports `progress` to the unit, as one of its claim tasks does.
+    async fn report(&self, progress: RowClaimProgress) {
+        self.task
+            .commands
+            .send(RelayStateCommand::PartitionClaim(progress))
+            .await
+            .assured("the unit takes the report");
+    }
+
+    /// Asks the unit for the row of `key`, as a statement that changes the unit's rows does once it
+    /// heard from unit 1 that the row left it.
+    async fn seek(
+        &self,
+        key: &BranchKey,
+    ) -> oneshot::Receiver<Vec<StatePlace<PublishedMaterializedRow>>> {
+        let left = RangeVisits::of(&[HolderVisit {
+            holder: Unit::partition(1),
+            start: holder_start(1),
+            keys: vec![VisitedKey {
+                position: nervix_models::BranchKeyPosition::new(Vec::new()),
+                fingerprint: key.fingerprint(),
+                visit: KeyVisit::Left,
+            }],
+        }]);
+        let (response, found) = oneshot::channel();
+        let lookup = RecordLookup::new(
+            VisitedKeys::Placed(Arc::new(left)),
+            [Some(key.clone())],
+            response,
+        );
+        self.task
+            .commands
+            .send(RelayStateCommand::ChangeRecords(RecordsChange::Find(
+                lookup,
+            )))
+            .await
+            .assured("the unit takes the question");
+        found
+    }
+
+    /// Why a claim step ended whose node waited for another one that is gone for good.
+    fn lost_owner(&self) -> Report<PartitionClaimError> {
+        Report::new(PartitionClaimError::OwnerLost {
+            entity: self.unit.entity.node.clone(),
+        })
+    }
 }
 
 /// Starts unit 5 of a parametrizer growing from four partitions to eight, without a row, and waits
@@ -359,8 +596,8 @@ fn value_of(read: &MaterializedRelayStateRead, key: &BranchKey) -> Option<Runtim
     record.row.value("value").assured("the row has its schema")
 }
 
-/// The branch of tenant `name` that came from the external partition 1, as unit 1 of
-/// [`prepare_inherited_holder`] holds it.
+/// The branch of tenant `name` as a record names it that came from the external partition 1 since
+/// the change of [`prepare_inherited_holder`].
 fn inherited_tenant(name: &str) -> BranchKey {
     inherited_tenant_key(name, 1, PartitionEpochNumber::FIRST.next())
 }
@@ -386,22 +623,24 @@ async fn bring_back(
         .broadcast(batch)
         .await
         .assured("the state task takes the row");
-    let located = RowClaimProgress::Located {
-        key: key.clone(),
-        result: Ok(Some(Unit::partition(1))),
-    };
-    commands
-        .send(RelayStateCommand::PartitionClaim(located))
-        .await
-        .assured("the state task takes the key's location");
-    // A newer row of a branch that already holds one announces nothing, so the test reads it.
+    // A newer row of a branch that already holds one announces nothing, so the test reads it. The
+    // unit takes commands before records, and a location that it hears before the record settles
+    // nothing for the record. So the unit is told again.
     timeout(Duration::from_secs(30), async {
         while value_of(read, key) != Some(RuntimeValue::I64(2)) {
+            let located = RowClaimProgress::Located {
+                key: key.clone(),
+                result: Ok(Some(Unit::partition(1))),
+            };
+            commands
+                .send(RelayStateCommand::PartitionClaim(located))
+                .await
+                .assured("the state task takes the key's location");
             sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .assured("the unit applies the record to the row it holds");
+    .assured("the unit writes the record");
 }
 
 impl HolderFixture {
@@ -427,6 +666,34 @@ impl HolderFixture {
             subject,
             schema,
         }
+    }
+
+    /// Has the unit forget the rows of `keys`, as a claimant does once it stored what it took.
+    async fn forget(&self, keys: &[&BranchKey]) {
+        let mut forgotten = Vec::with_capacity(keys.len());
+        for key in keys {
+            forgotten.push(PartitionCatalogKey::from(*key));
+        }
+        let forget = ask_holder(&self.task.commands, &self.subject, |reply| {
+            RelayStateCommand::PartitionKey(RowHolderRequest {
+                epoch: self.subject.epoch,
+                step: RowHolderStep::Forget {
+                    keys: forgotten,
+                    reply,
+                },
+            })
+        });
+        let budget = Duration::from_secs(30);
+        let stored = timeout(budget, forget)
+            .await
+            .assured("the unit answers a forget at once")
+            .assured("a unit in the claimant's epoch takes the forget");
+        assert!(
+            timeout(budget, stored.reached())
+                .await
+                .assured("no forget waits for a save on a node without a state store"),
+            "the claimant has nothing left to ask"
+        );
     }
 
     async fn submit_gamma(&self) {
@@ -547,13 +814,35 @@ async fn start_holder(runtime: &Runtime, sibling_value: Option<i64>) -> HolderFi
     HolderFixture::start(runtime, prepare_holder(runtime, sibling_value).await)
 }
 
+/// The lifetime of every branch whose row unit 1 holds from before the change of
+/// [`prepare_inherited_holder`].
+const FORMER_LIFETIME: u64 = 1;
+
+/// Where the branch of a row that unit 1 holds goes on after the change of
+/// [`prepare_inherited_holder`].
+#[derive(Clone, Copy)]
+enum FormerBranch {
+    /// In unit 5, whose partition took it over.
+    TakenOver,
+    /// In unit 5, whose partition took it over. For an older record, unit 1's partition has begun
+    /// the key anew since.
+    TakenOverAndBegunAnew,
+    /// Nowhere: unit 5's partition took it over, and it has ended there.
+    Ended,
+    /// Nowhere: unit 5's partition took it over, and it has ended there. For an older record, unit
+    /// 1's partition has begun the key anew.
+    EndedAndBegunAnew,
+    /// In unit 1, whose partition kept it for an older record. For a newer one, unit 5's partition
+    /// has begun the key anew.
+    Kept,
+}
+
 /// Unit 1 of a parametrizer that inherits its partitions, whose number grew from four to eight. It
-/// holds a row of value 1 for each key of `held`, and unit 5 took all of them over. The unit's
-/// partition has placed the keys of `placed_anew` again since, for older records of them.
+/// holds a row of value 1 from before the change for each tenant of `held`, whose branch goes on
+/// where the table of every partition says.
 async fn prepare_inherited_holder(
     runtime: &Runtime,
-    held: &[&BranchKey],
-    placed_anew: &[&BranchKey],
+    held: &[(&str, FormerBranch)],
 ) -> PreparedHolder {
     let domain = domain("default");
     install_unpaced_test_domain(runtime, &domain);
@@ -570,25 +859,54 @@ async fn prepare_inherited_holder(
         holding: Default::default(),
         unit: Unit::partition(1),
     };
-    let partition = runtime.install_test_branch_partition_of_epoch(
-        &domain,
-        &transition.parametrizer,
-        transition.unit,
-        transition.epoch,
-        named("node-1"),
-    );
-    partition.replace(1, placed_anew.iter().map(|key| ((*key).clone(), 2)));
-    let mut rows = Vec::new();
-    for key in held {
-        rows.push((Some((*key).clone()), relay_row(1, 1)));
-    }
+    let epoch = transition.epoch;
     let subject = PartitionClaimSubject {
         domain: domain.clone(),
         entity: NodeRef::new(ModelKind::Relay, named::<RelayName>("profiles")),
-        epoch: transition.epoch,
+        epoch,
         holder: transition.unit,
         claimant: Unit::partition(5),
     };
+    let begun_anew = EpochLifetimes::of(epoch).first();
+    let mut rows = Vec::new();
+    let mut named_by_holder = Vec::new();
+    let mut named_by_claimant = Vec::new();
+    for (name, branch) in held {
+        let row = inherited_tenant_key(name, 1, PartitionEpochNumber::FIRST);
+        rows.push((Some(row), relay_row(1, 1)));
+        let here = inherited_tenant_key(name, 1, epoch);
+        let there = inherited_tenant_key(name, 5, epoch);
+        match branch {
+            FormerBranch::TakenOver => named_by_claimant.push((there, FORMER_LIFETIME)),
+            FormerBranch::TakenOverAndBegunAnew => {
+                named_by_holder.push((here, begun_anew));
+                named_by_claimant.push((there, FORMER_LIFETIME));
+            }
+            FormerBranch::Ended => {}
+            FormerBranch::EndedAndBegunAnew => named_by_holder.push((here, begun_anew)),
+            FormerBranch::Kept => {
+                named_by_holder.push((here, FORMER_LIFETIME));
+                named_by_claimant.push((there, begun_anew));
+            }
+        }
+    }
+    let mut tables = BTreeMap::from([
+        (subject.holder, named_by_holder),
+        (subject.claimant, named_by_claimant),
+    ]);
+    for unit in (0..8).map(Unit::partition) {
+        let table = runtime.install_test_branch_partition_of_epoch(
+            &domain,
+            &transition.parametrizer,
+            unit,
+            epoch,
+            named("node-1"),
+        );
+        match tables.remove(&unit) {
+            Some(branches) => table.replace(1, branches),
+            None => table.replace(1, []),
+        }
+    }
     let unit = prepare_unit(runtime, &domain, transition, rows).await;
     PreparedHolder {
         domain,
@@ -1167,52 +1485,49 @@ fn shuttle_a_row_taken_over_around_a_pause_is_in_one_of_the_two_copies() {
     });
 }
 
-/// The external partition a key left can still hold older records of it. One of them brings the
-/// key's row back to the unit the key left, after another unit took the row over. The forget of that
-/// claim may arrive only then, as after a backup that held it back, and leaves the row, which has
-/// what only the older record says. It still deletes a row it means: one whose key the unit's
-/// partition gave away, even if a timer wrote it since, and one whose key no record has brought back
-/// yet.
+/// The external partition a key left can still hold older records of it. Once the unit the key left
+/// has forgotten the row that another one took over, such a record brings a row of its own there. A
+/// claimant that missed the unit's answer asks it to forget the row once more, and that leaves the
+/// new row, which has what only the older record says. It still deletes a row it means: one whose
+/// key the unit's partition gave away, even if a timer wrote it after the branch had ended there,
+/// and one whose key no record has brought back yet.
 #[nervix_primitives::test]
 async fn a_late_forget_leaves_the_row_an_older_record_brought_back_since_the_claim() {
-    let budget = Duration::from_secs(30);
     let runtime = Runtime::default();
-    let [renewed, given_away, awaited] = ["renewed", "given_away", "awaited"].map(inherited_tenant);
-    let taken_over = [&renewed, &given_away, &awaited];
-    let prepared = prepare_inherited_holder(&runtime, &taken_over, &[&renewed, &awaited]).await;
+    let prepared = prepare_inherited_holder(
+        &runtime,
+        &[
+            ("renewed", FormerBranch::TakenOverAndBegunAnew),
+            ("given_away", FormerBranch::Ended),
+            ("awaited", FormerBranch::TakenOverAndBegunAnew),
+            ("taken_over", FormerBranch::TakenOver),
+        ],
+    )
+    .await;
     let holder = HolderFixture::start(&runtime, prepared);
-    let HolderFixture {
-        task,
-        input,
-        read,
-        subject,
-        schema,
-    } = &holder;
-    for key in [&renewed, &given_away] {
-        bring_back(key, schema, input, &task.commands, read).await;
-    }
-
-    let mut keys = Vec::new();
-    for key in taken_over {
-        keys.push(PartitionCatalogKey::from(key));
-    }
-    let forget = ask_holder(&task.commands, subject, |reply| {
-        RelayStateCommand::PartitionKey(RowHolderRequest {
-            epoch: subject.epoch,
-            step: RowHolderStep::Forget { keys, reply },
-        })
-    });
-    let stored = timeout(budget, forget)
-        .await
-        .assured("the unit answers a forget at once")
-        .assured("a unit in the claimant's epoch takes the forget");
-    assert!(
-        timeout(budget, stored.reached())
-            .await
-            .assured("no forget waits for a save on a node without a state store"),
-        "the claimant has nothing left to ask"
+    let [renewed, given_away, awaited, taken_over] =
+        ["renewed", "given_away", "awaited", "taken_over"].map(inherited_tenant);
+    let read = &holder.read;
+    holder.forget(&[&renewed]).await;
+    assert_eq!(
+        value_of(read, &renewed),
+        None,
+        "only the claimant has the row now"
     );
+    for key in [&renewed, &given_away] {
+        bring_back(
+            key,
+            &holder.schema,
+            &holder.input,
+            &holder.task.commands,
+            read,
+        )
+        .await;
+    }
 
+    holder
+        .forget(&[&renewed, &given_away, &awaited, &taken_over])
+        .await;
     assert_eq!(
         value_of(read, &renewed),
         Some(RuntimeValue::I64(2)),
@@ -1227,6 +1542,11 @@ async fn a_late_forget_leaves_the_row_an_older_record_brought_back_since_the_cla
         value_of(read, &awaited),
         None,
         "until the older record reaches the unit, the row here is the one that was taken over"
+    );
+    assert_eq!(
+        value_of(read, &taken_over),
+        None,
+        "without an older record, the row here is the one that was taken over"
     );
     holder
         .task

@@ -300,6 +300,8 @@ mod inferencer_state_inspection;
 pub(crate) use inferencer_archive::CapturedInferencer;
 #[cfg(test)]
 mod held_memory_tests;
+#[cfg(test)]
+mod idle_branch_memory_tests;
 mod ingest_decoding;
 mod ingest_group;
 mod ingest_metadata;
@@ -311,6 +313,8 @@ mod ingestion_time;
 mod ingestor_quiesce;
 mod ingestor_start;
 mod ingestors;
+#[cfg(test)]
+mod installed_revision_fixtures;
 mod internal_batch;
 mod internal_batch_packing;
 mod internal_batch_payloads;
@@ -322,6 +326,7 @@ mod local_drain;
 mod local_save;
 mod lookup_hash_map;
 mod lookup_loading;
+mod lost_owners;
 mod lsm_sequence;
 mod materialized_partition_moves;
 mod materialized_read;
@@ -356,6 +361,7 @@ mod ownership_handoff_error;
 mod parametrizer_partition;
 mod partition_claims;
 mod partition_holdings;
+mod partition_key_handover;
 mod partition_key_offers;
 mod partition_retirement;
 mod planning;
@@ -734,10 +740,11 @@ use reingestor::{
 };
 use relay_batch::build_stream_record_batch_preserving_acks;
 use relay_boundary::{
-    BranchRelayDispatchGateLease, ConcreteRelayRuntime, ConcreteRelayRuntimeBuild, OwnerDelivery,
-    OwnerEntry, RelayBoundaryBuilder, RelayBoundaryFanout, RelayBoundaryFanoutMap,
-    RelayBoundaryServices, RelayOutboundSlot, RelayOwnerRoutes, RelayOwnerTask, RelayRuntimeFanIn,
-    RemoteRuntimeConsumer, addressable_count,
+    BranchRelayDispatchGateLease, ConcreteRelayRuntime, ConcreteRelayRuntimeBuild,
+    LostOwnerHandoffGuard, OwnerDelivery, OwnerEntry, RelayBoundaryBuilder, RelayBoundaryFanout,
+    RelayBoundaryFanoutMap, RelayBoundaryServices, RelayOutboundSlot, RelayOwnerRoutes,
+    RelayOwnerTask, RelayRuntimeFanIn, RemoteRuntimeConsumer, UnplacedRuntimeConsumers,
+    addressable_count,
 };
 pub(in crate::runtime) use relay_channel::{
     OwnedRelayDispatchPermit, RelayDispatchGate, RelayDispatchGateHold, RelayDispatchGateLease,
@@ -752,8 +759,8 @@ use relay_processor_node::RelayProcessorError;
 pub(in crate::runtime) use relay_refusal::{RelayDispatchResult, RelayRefusal, RelayRejection};
 use relay_state_task::{RelayStateTask, RelayStateTaskSpec};
 use relay_transit::{
-    RelayAdmissions, RelayOwnerAdmission, RelayOwnerBatchCompletion, RelayOwnerSend,
-    RelayReceivedAdmission, RelayTransit,
+    RelayAdmissions, RelayDeferredAdmission, RelayOwnerAdmission, RelayOwnerBatchCompletion,
+    RelayOwnerSend, RelayReceivedAdmission, RelayTransit,
 };
 use remote_ack_owner::RemoteDispatchRegistry;
 use remote_dispatch::{RemoteDispatcher, SharedRemoteAckTiming};
@@ -774,7 +781,7 @@ pub(crate) use snapshot_staging::{
 use state_replication::{
     ActivatedRuntimeStateHandoff, CheckpointWriter, PreparedForcedRuntimeStateRecovery,
     PreparedRuntimeStateHandoff, PreparedRuntimeStateSnapshot, PublishedBranchState,
-    RestorableBranchLifecycle, ResumedCopy,
+    ReplicaAcknowledgementGates, RestorableBranchLifecycle, ResumedCopy,
 };
 pub(in crate::runtime) use state_store::{
     ForcedRuntimeStateRecoveryAuthorization, ForcedRuntimeStateRecoveryIdentity,
@@ -905,6 +912,7 @@ use crate::registry::{PlannedModel, parametrized_node_specs_from_models};
 pub(crate) mod report_observer;
 mod unit_course;
 mod unit_tenure;
+mod units_taken_away;
 mod vm_compile;
 mod vm_input;
 mod wasm_checkpoint;

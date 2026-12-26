@@ -28,6 +28,9 @@ pub(super) enum RouteBranch {
     /// The route is ending, and this node's table does not name the branch. The route refuses the
     /// batch and goes on with its next one.
     Unnamed(Report<BranchOwnershipError>),
+    /// An in-place swap woke this question on a resting owner; carry the batch to the local
+    /// replacement route so it places under the new schedule once this node switches.
+    Carry,
     /// An enforced stop ended the route, which refuses the batch and everything else it holds.
     Enforced,
 }
@@ -138,6 +141,9 @@ impl OwnerQuestion<'_> {
             Ok(()) => return Ok(ReportedActivity::Settled(RouteBranch::Held(incarnation))),
             Err(error) => error,
         };
+        if self.ending.borrow().stop() == Some(RouteStop::ReplaceInPlace) {
+            return Err(error);
+        }
         if self
             .runtime_handle
             .refresh_branch_partition_view(self.domain, self.parametrizer, self.key)
@@ -217,8 +223,9 @@ impl OwnerQuestion<'_> {
                     )
             }
             // The owner may already run the domain's next plan, or have stopped serving this one,
-            // and refuse every later question the same way.
-            Some(RouteStop::FinishWithDomain | RouteStop::Now) => false,
+            // and refuse every later question the same way. An in-place swap carries the batch to
+            // its local replacement instead of retrying on the outgoing route.
+            Some(RouteStop::ReplaceInPlace | RouteStop::FinishWithDomain | RouteStop::Now) => false,
         }
     }
 
@@ -232,7 +239,9 @@ impl OwnerQuestion<'_> {
             let cut = match stop {
                 None => false,
                 Some(RouteStop::Now) => true,
-                Some(RouteStop::Finish | RouteStop::FinishWithDomain) => !self.can_ask(),
+                Some(
+                    RouteStop::Finish | RouteStop::ReplaceInPlace | RouteStop::FinishWithDomain,
+                ) => !self.can_ask(),
             };
             if cut {
                 return;
@@ -256,7 +265,9 @@ impl OwnerQuestion<'_> {
         let mut ending = self.ending.clone();
         let told = ending
             .wait_for(|ending| match ending.stop() {
-                Some(RouteStop::FinishWithDomain | RouteStop::Now) => true,
+                Some(RouteStop::ReplaceInPlace | RouteStop::FinishWithDomain | RouteStop::Now) => {
+                    true
+                }
                 Some(RouteStop::Finish) | None => false,
             })
             .await
@@ -283,6 +294,9 @@ impl OwnerQuestion<'_> {
     fn decide_without_owner(&self) -> RouteBranch {
         if self.is_enforced() {
             return RouteBranch::Enforced;
+        }
+        if self.ending.borrow().stop() == Some(RouteStop::ReplaceInPlace) {
+            return RouteBranch::Carry;
         }
         match self
             .runtime_handle

@@ -43,7 +43,7 @@ claims publish, wait and recover.
   `INSTANCES PER TRANSPORT PARTITION` names it, and `DESCRIBE PARAMETRIZER` counts transport
   partitions as `external partitions`.
 - A **shard** is an external system's unit that is not a transport partition, such as one of
-  several queues an operator splits a stream into, or one server of a sharded database. Nervix
+  several queues an operator splits records across, or one server of a sharded database. Nervix
   observes no shard and never follows one.
 - An **execution unit** is one independently placed execution of a graph node: its single unit,
   one of its partitions or one of its instances.
@@ -611,6 +611,14 @@ Keys then move one at a time, when they are needed:
   default. So nobody waits there for a server out of reach. When that server is back, it can hear that
   the key left its former partition before it hears where the key went. It then [asks the partitions'
   owners](#guarantees-and-failures) and keeps the key's state until they have answered.
+- After a topic grew, older records of a key can still arrive in its former partition while newer ones
+  already go to another. The first record that either partition reads decides where the key's branch
+  goes on. If it is a newer one, the branch moves with its state, and an older record begins a branch
+  of its own in the former partition. That record waits there until the state has left. If it is an
+  older one, the branch and its state stay, and a newer record begins a branch of its own in the new
+  partition. So a deduplicator drops a repeated record in the partition that has the key's state and
+  accepts it in the other one. [Records of one key in two
+  partitions](data-plane-concurrency.md#records-of-one-key-in-two-partitions) gives the protocol.
 - A backup that pauses the domain can be made at any moment of the change and does not wait for it.
   From the moment a node copies its state for the backup until the domain runs again, the node begins
   to take over only keys that a record needs, and leaves every key it takes over in its former unit
@@ -642,6 +650,10 @@ state, the declared state of its inferencer and its materialized row. The parame
 partitions hold the lifetimes, so every count change begins a transition, even when no graph node
 keeps state per key.
 
+A [reset of a WASM processor's state](wasm-state.md#coordinated-reset) can run while keys move. A reset
+of every branch also covers a key that is on its way at that moment, and the key's waiting records run
+after it ([Branches That Are Moving](wasm-state.md#branches-that-are-moving)).
+
 Once no unit holds or claims a key outside its partition, the leader retires the transition: the
 holding units end and `previous partitions` disappears from `DESCRIBE PARAMETRIZER`. Every partition
 then works as it did before the change, and a new key is placed without asking any other. Until then
@@ -655,7 +667,9 @@ gives the protocol and its bounds.
 
 - **One owner.** Each unit has one primary owner at a time, and each key has one partition at a
   time. During a repartition exactly one unit may hold a direct parametrizer's key outside its
-  partition. An inherited key can lie in several, and a claim takes its newest copy.
+  partition. An inherited key can lie in several, and a claim takes its newest copy. Its producer can
+  also place the key in another partition while older records of it still wait. Both partitions then
+  have a branch of the key, and exactly one of the two goes on with its state.
 - **Order.** One key's records pass through one owner on each relay and one emitter instance, in
   order, with the publishing exceptions [Emitter instances](emitters.md#emitter-instances) lists.
   Records of different partitions have no order between them.

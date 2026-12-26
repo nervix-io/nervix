@@ -168,7 +168,7 @@ Feature: Connector buffers contribute to the node's held memory
         'endpoint' = '{{otlp_receiver.collector}}', 'protocol' = 'http/protobuf', 'timeout_ms' = 60000
       };
       CREATE OTEL LOGS EMITTER output FROM events TO otel_main
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s VALUES {'time' = now(), 'body' = input.body}
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s VALUES {time = now(), body = input.body}
         RESOURCE {'service.name' = 'nervix-cucumber'} SCOPE 'memory' VERSION '1.0'
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE;
       START;

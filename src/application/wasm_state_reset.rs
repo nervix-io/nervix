@@ -4,8 +4,8 @@
 //!
 //! - **Owns.** Reset validation, cluster fencing, owner preparation, generation publication, and
 //!   the readiness publication once the owner saved the first state of every fresh guest.
-//! - **Depends on.** Consensus schedules, entity gates, the interconnect, and the runtime command
-//!   that replaces branch-local guest instances.
+//! - **Depends on.** Consensus schedules, entity gates, the application revision barrier, the
+//!   interconnect, and the runtime command that replaces branch-local guest instances.
 //! - **Must not know.** Guest memory layout, checkpoint bytes, relay queues, or Plexus syntax.
 
 #![cfg_attr(
@@ -38,10 +38,11 @@ use nervix_models::{
 };
 #[cfg(feature = "testing")]
 use nervix_recovery::NoReceiver as _;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use super::{
     AppError,
+    completion::ApplicationRevisionParticipants,
     entity_gate::{ClusterEntityGate, ClusterEntityGateScope, EntityGateParticipants},
     session_service::SessionServiceImpl,
 };
@@ -103,6 +104,24 @@ struct WasmStateResetPlan {
     branch_key: nervix_models::RemoteBranchKey,
     published: bool,
     ready: bool,
+}
+
+/// The cluster-wide gate that keeps new input of a reset's scope back while the reset runs.
+#[derive(Clone, Copy)]
+struct ClosedResetScope<'a> {
+    gate: &'a ClusterEntityGate,
+    /// When the gate opens by itself, whatever has become of the reset.
+    deadline: nervix_primitives::time::Instant,
+}
+
+/// How the activation of a committed phase of a reset ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PhaseActivation {
+    /// Every node of the gate activated the phase.
+    Activated,
+    /// The gate opened by itself while an owner had yet to learn of the phase. No node acts on the
+    /// coordinator's request any more, so each of them carries the committed phases out on its own.
+    GateOver,
 }
 
 impl SessionServiceImpl {
@@ -479,9 +498,13 @@ impl SessionServiceImpl {
         // entered that scope before publication. The processor command then drains its accepted
         // mailbox before replacing selected branch tasks, so waiting on domain-wide counters here
         // would unnecessarily stop sibling branches.
+        let closed = ClosedResetScope {
+            gate: &gate,
+            deadline,
+        };
         let result = self
             .reset_wasm_processor_state_while_gated(
-                domain, processor, &request, plan, &gate, mutation,
+                domain, processor, &request, plan, closed, mutation,
             )
             .await;
         self.release_cluster_entity_gates(gate).await;
@@ -671,23 +694,24 @@ impl SessionServiceImpl {
         processor: &ModelName,
         request: &CommandExecutionReference,
         mut plan: WasmStateResetPlan,
-        gate: &ClusterEntityGate,
+        closed: ClosedResetScope<'_>,
         mutation: Option<&DomainMutationLease>,
     ) -> error_stack::Result<(), WasmStateResetError> {
+        let gate = closed.gate;
         let reason = plan.reason;
         if plan.ready {
-            return self
-                .activate_wasm_state_reset_schedule(
-                    gate,
-                    &plan.owners,
-                    processor,
-                    request,
-                    plan.scope,
-                )
-                .await
-                .change_context_lazy(|| WasmStateResetError::CommittedNotUsable {
-                    processor: processor.clone(),
-                });
+            self.activate_wasm_state_reset_schedule(
+                closed,
+                &plan.owners,
+                processor,
+                request,
+                plan.scope,
+            )
+            .await
+            .change_context_lazy(|| WasmStateResetError::CommittedNotUsable {
+                processor: processor.clone(),
+            })?;
+            return Ok(());
         }
 
         self.send_wasm_state_reset_actions(
@@ -835,7 +859,14 @@ impl SessionServiceImpl {
             }
         }
 
-        self.activate_wasm_state_reset_schedule(gate, &plan.owners, processor, request, plan.scope)
+        let publication = self
+            .activate_wasm_state_reset_schedule(
+                closed,
+                &plan.owners,
+                processor,
+                request,
+                plan.scope,
+            )
             .await
             .change_context_lazy(|| WasmStateResetError::CommittedNotUsable {
                 processor: processor.clone(),
@@ -898,11 +929,26 @@ impl SessionServiceImpl {
             }
         }
 
-        self.activate_wasm_state_reset_schedule(gate, &plan.owners, processor, request, plan.scope)
+        // Without its gate the reset ends here: `Ready` is committed, so an owner that is behind
+        // carries the whole reset out once it learns of it.
+        if publication == PhaseActivation::GateOver {
+            return Ok(());
+        }
+        let readiness = self
+            .activate_wasm_state_reset_schedule(
+                closed,
+                &plan.owners,
+                processor,
+                request,
+                plan.scope,
+            )
             .await
             .change_context_lazy(|| WasmStateResetError::CommittedNotUsable {
                 processor: processor.clone(),
             })?;
+        if readiness == PhaseActivation::GateOver {
+            return Ok(());
+        }
         info!(
             domain = domain.as_str(),
             processor = processor.as_str(),
@@ -962,14 +1008,26 @@ impl SessionServiceImpl {
         })
     }
 
+    /// Activates the phase of the reset this leader committed last on every node of the gate, the
+    /// replicas before the owners.
+    ///
+    /// A node learns of a commit a moment after the leader. Asked before that, it finds nothing new
+    /// to apply and answers as if it had activated the phase. A replica may be that late, since it
+    /// installs the schedule on its own. An owner may not: the gate opens once the last phase is
+    /// activated, and an owner that finds it open before it knows that its reset is ready takes the
+    /// reset for stopped and refuses the input it kept waiting. So the owners are asked only once
+    /// each of them applied the commit. A wait that outlasts the gate has nothing left to hold back
+    /// for them, and leaves the phase to the owners.
     async fn activate_wasm_state_reset_schedule(
         &self,
-        gate: &ClusterEntityGate,
+        closed: ClosedResetScope<'_>,
         owners: &[ClusterNodeName],
         processor: &ModelName,
         request: &CommandExecutionReference,
         scope: WasmStateResetScope,
-    ) -> error_stack::Result<(), WasmStateResetError> {
+    ) -> error_stack::Result<PhaseActivation, WasmStateResetError> {
+        let gate = closed.gate;
+        let committed = self.inner.consensus.current_runtime_revision().await;
         let nodes = gate.nodes();
         let replica_activations =
             nodes
@@ -992,6 +1050,25 @@ impl SessionServiceImpl {
                     })
                 });
         try_join_all(replica_activations).await?;
+        let owning_nodes = owners.iter().cloned().collect::<BTreeSet<_>>();
+        let applied = self
+            .wait_until_revision_applied(
+                committed,
+                ApplicationRevisionParticipants::LiveAmong(&owning_nodes),
+                closed.deadline,
+            )
+            .await;
+        if let Err(error) = applied {
+            warn!(
+                domain = gate.domain.as_str(),
+                processor = processor.as_str(),
+                error = %format_args!("{error:#}"),
+                "the gate of a WASM guest-state reset opened before every owner had learned of \
+                 the reset; an owner refuses the input the reset covers until it has carried the \
+                 reset out"
+            );
+            return Ok(PhaseActivation::GateOver);
+        }
         self.send_wasm_state_reset_actions(
             owners,
             gate,
@@ -1003,7 +1080,8 @@ impl SessionServiceImpl {
         .await
         .change_context_lazy(|| WasmStateResetError::CommittedNotUsable {
             processor: processor.clone(),
-        })
+        })?;
+        Ok(PhaseActivation::Activated)
     }
 
     async fn send_wasm_state_reset_actions(
@@ -1260,10 +1338,12 @@ impl SessionServiceImpl {
     }
 
     /// Apply the committed reset schedule to this node without joining the ordinary cluster-wide
-    /// runtime-revision barrier. The reset coordinator orders every live replica before the owner,
-    /// and an owner that could not start its fresh guests is precisely what prevents that ordinary
-    /// barrier from completing. The background runtime applicator remains the sole publisher of
-    /// this node's prepared and ready revision observations.
+    /// runtime-revision barrier. This applies what the node's copy of the cluster state holds, so
+    /// the coordinator asks an owner only once that copy holds the phase it committed. The reset
+    /// coordinator orders every live replica before the owner, and an owner that could not start
+    /// its fresh guests is precisely what prevents that ordinary barrier from completing. The
+    /// background runtime applicator remains the sole publisher of this node's prepared and ready
+    /// revision observations.
     async fn apply_committed_wasm_state_reset_schedule_locally(
         &self,
     ) -> error_stack::Result<(), crate::runtime::RuntimeError> {

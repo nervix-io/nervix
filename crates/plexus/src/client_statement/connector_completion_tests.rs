@@ -205,3 +205,203 @@ fn metadata_completion_reads_the_entity_declaration() {
             .is_empty()
     );
 }
+
+#[test]
+fn emitter_properties_completion_offers_remaining_unquoted_declared_keys_through_client_expectations()
+ {
+    for (kind, create_open, alter_open, written, partial, expected_partial) in [
+        (
+            EmitterEntityKind::RabbitMq(nervix_models::RabbitMqEmitterEntity::Queue),
+            "CREATE RABBITMQ QUEUE EMITTER outgoing FROM events TO broker QUEUE 'orders' MODE NO \
+             ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND ENCODE USING codec \
+             PROPERTIES {",
+            "ALTER RABBITMQ QUEUE EMITTER outgoing SET PROPERTIES {",
+            "content_type = 'application/json', ",
+            "con",
+            &["content_encoding", "content_type"][..],
+        ),
+        (
+            EmitterEntityKind::RabbitMq(nervix_models::RabbitMqEmitterEntity::Exchange),
+            "CREATE RABBITMQ EXCHANGE EMITTER outgoing FROM events TO broker EXCHANGE 'orders' \
+             ROUTING KEY input.id MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT \
+             RESEND ENCODE USING codec PROPERTIES {",
+            "ALTER RABBITMQ EXCHANGE EMITTER outgoing SET PROPERTIES {",
+            "content_type = 'application/json', ",
+            "con",
+            &["content_encoding", "content_type"][..],
+        ),
+        (
+            EmitterEntityKind::Mqtt(nervix_models::MqttEmitterEntity::Topic),
+            "CREATE MQTT TOPIC EMITTER outgoing FROM events TO broker TOPIC 'orders' QOS 1 MODE \
+             ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING codec \
+             PROPERTIES {",
+            "ALTER MQTT TOPIC EMITTER outgoing SET PROPERTIES {",
+            "content_type = 'application/json', ",
+            "cor",
+            &["correlation_data"][..],
+        ),
+    ] {
+        let mut declared: Vec<String> = nervix_models::defined_names(kind.connector())
+            .properties_for(kind)
+            .iter()
+            .map(|property| property.name.to_owned())
+            .collect();
+        declared.sort();
+        let expected_all: Vec<_> = declared
+            .iter()
+            .cloned()
+            .map(CompletionExpectation::Literal)
+            .collect();
+        let mut expected_remaining: Vec<_> = declared
+            .iter()
+            .filter(|name| name.as_str() != "content_type")
+            .cloned()
+            .map(CompletionExpectation::Literal)
+            .collect();
+        expected_remaining.push(CompletionExpectation::Literal("}".to_owned()));
+
+        for open in [create_open, alter_open] {
+            assert_eq!(
+                suggest_client_expectations(open, open.len()),
+                expected_all,
+                "{kind}: {open}"
+            );
+            let after_one = format!("{open} {written}");
+            assert_eq!(
+                suggest_client_expectations(&after_one, after_one.len()),
+                expected_remaining,
+                "{kind}: {after_one}"
+            );
+            let with_prefix = format!("{open} {partial}");
+            let expected_filtered: Vec<_> = expected_partial
+                .iter()
+                .map(|name| CompletionExpectation::Literal((*name).to_owned()))
+                .collect();
+            assert_eq!(
+                suggest_client_expectations(&with_prefix, with_prefix.len()),
+                expected_filtered,
+                "{kind}: {with_prefix}"
+            );
+        }
+    }
+}
+
+#[test]
+fn closed_values_completion_offers_remaining_unquoted_declared_keys_through_client_expectations() {
+    for (
+        kind,
+        shape_idx,
+        create_open,
+        alter_open,
+        written_key,
+        written,
+        partial,
+        expected_partial,
+    ) in [
+        (
+            EmitterEntityKind::Otel(nervix_models::OtelEmitterEntity::Logs),
+            0,
+            "CREATE OTEL LOGS EMITTER outgoing FROM events TO otel_main MODE ACK RETRY POLICY \
+             BACKOFF 100ms MAX 1s VALUES {",
+            "ALTER OTEL LOGS EMITTER outgoing SET TO otel_main MODE ACK RETRY POLICY BACKOFF \
+             100ms MAX 1s VALUES {",
+            "time",
+            "time = input.event_ts, ",
+            "sev",
+            &["severity_number", "severity_text"][..],
+        ),
+        (
+            EmitterEntityKind::Otel(nervix_models::OtelEmitterEntity::Traces),
+            0,
+            "CREATE OTEL TRACES EMITTER outgoing FROM events TO otel_main MODE ACK RETRY POLICY \
+             BACKOFF 100ms MAX 1s VALUES {",
+            "ALTER OTEL TRACES EMITTER outgoing SET TO otel_main MODE ACK RETRY POLICY BACKOFF \
+             100ms MAX 1s VALUES {",
+            "trace_id",
+            "trace_id = input.trace_id, ",
+            "st",
+            &["start_time", "status_code", "status_message"][..],
+        ),
+        (
+            EmitterEntityKind::Otel(nervix_models::OtelEmitterEntity::Metrics),
+            0,
+            "CREATE OTEL METRICS EMITTER outgoing FROM events TO otel_main METRIC 'm' UNIT '1' \
+             GAUGE MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES {",
+            "ALTER OTEL METRICS EMITTER outgoing SET TO otel_main METRIC 'm' UNIT '1' GAUGE MODE \
+             ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES {",
+            "time",
+            "time = input.event_ts, ",
+            "v",
+            &["value"][..],
+        ),
+        (
+            EmitterEntityKind::Otel(nervix_models::OtelEmitterEntity::Metrics),
+            1,
+            "CREATE OTEL METRICS EMITTER outgoing FROM events TO otel_main METRIC 'm' UNIT '1' \
+             HISTOGRAM CUMULATIVE MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES {",
+            "ALTER OTEL METRICS EMITTER outgoing SET TO otel_main METRIC 'm' UNIT '1' HISTOGRAM \
+             CUMULATIVE MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES {",
+            "time",
+            "time = input.event_ts, ",
+            "b",
+            &["bucket_counts"][..],
+        ),
+        (
+            EmitterEntityKind::Prometheus(nervix_models::PrometheusEmitterEntity::Exposition),
+            0,
+            "CREATE PROMETHEUS EXPOSITION EMITTER outgoing FROM events TO metrics_out METRIC \
+             'orders_total' COUNTER MAX SERIES 100 VALUES {",
+            "ALTER PROMETHEUS EXPOSITION EMITTER outgoing SET VALUES {",
+            "value",
+            "value = input.count, ",
+            "v",
+            &["value"][..],
+        ),
+    ] {
+        let mut declared: Vec<String> = nervix_models::defined_names(kind.connector())
+            .values_for(kind)
+            .assured("entity declares closed VALUES")
+            .shapes[shape_idx]
+            .fields
+            .iter()
+            .map(|field| field.key.to_owned())
+            .collect();
+        declared.sort();
+        let expected_all: Vec<_> = declared
+            .iter()
+            .cloned()
+            .map(CompletionExpectation::Literal)
+            .collect();
+        let mut expected_remaining: Vec<_> = declared
+            .iter()
+            .filter(|name| name.as_str() != written_key)
+            .cloned()
+            .map(CompletionExpectation::Literal)
+            .collect();
+        expected_remaining.push(CompletionExpectation::Literal("}".to_owned()));
+
+        for open in [create_open, alter_open] {
+            assert_eq!(
+                suggest_client_expectations(open, open.len()),
+                expected_all,
+                "{kind}: {open}"
+            );
+            let after_one = format!("{open} {written}");
+            assert_eq!(
+                suggest_client_expectations(&after_one, after_one.len()),
+                expected_remaining,
+                "{kind}: {after_one}"
+            );
+            let with_prefix = format!("{open} {partial}");
+            let expected_filtered: Vec<_> = expected_partial
+                .iter()
+                .map(|name| CompletionExpectation::Literal((*name).to_owned()))
+                .collect();
+            assert_eq!(
+                suggest_client_expectations(&with_prefix, with_prefix.len()),
+                expected_filtered,
+                "{kind}: {with_prefix}"
+            );
+        }
+    }
+}

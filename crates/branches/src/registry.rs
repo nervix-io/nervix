@@ -140,6 +140,15 @@ where
         self.version = version;
     }
 
+    /// Lets the next lifetime that begins in this registry have a number of at least `first`.
+    pub fn number_from(&mut self, first: u64) {
+        if self.next_version() < first {
+            self.version = first
+                .checked_sub(1)
+                .verified("a number that another one lies below is not zero");
+        }
+    }
+
     /// What a checkpoint records of every branch, the least recently active first.
     ///
     /// It says nothing of the pins. So it lists a pinned branch where its own activity places it:
@@ -477,6 +486,27 @@ where
         }
     }
 
+    /// Removes every branch that `selects` names in one linear pass, preserving the eviction order
+    /// of the remaining branches, and returns their states for asynchronous teardown.
+    pub fn remove_matching_states(
+        &mut self,
+        mut selects: impl FnMut(&K, u64, &Arc<V>) -> bool,
+    ) -> Vec<Arc<V>> {
+        let mut removed = Vec::new();
+        self.entries.retain(|key, entry| {
+            if selects(key, entry.incarnation, &entry.state) {
+                removed.push(entry.state.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !removed.is_empty() {
+            self.bump_version();
+        }
+        removed
+    }
+
     pub fn expire(&mut self, now: Timestamp, max_idle: Duration) -> Vec<(K, Arc<V>)> {
         let mut expired = Vec::new();
         while let Some((key, entry)) = self.entries.get_index(0) {
@@ -689,6 +719,23 @@ mod tests {
         registry.insert_external_changed(2, timestamp(2, 0), 3, ());
         assert_eq!(registry.version(), 9);
         assert_eq!(registry.snapshot_entries().len(), 2);
+    }
+
+    #[test]
+    fn lifetimes_are_numbered_from_a_lowest_number_and_never_backwards() {
+        let mut registry = BranchRegistry::new();
+        registry.insert_changed(1, timestamp(1, 0), ());
+        registry.number_from(40);
+        registry.insert_changed(2, timestamp(2, 0), ());
+        registry.insert_changed(3, timestamp(3, 0), ());
+        // A registry that counted past the number goes on from where it is.
+        for passed in [0, 40, 42] {
+            registry.number_from(passed);
+        }
+        registry.insert_changed(4, timestamp(4, 0), ());
+        let numbers = [1, 2, 3, 4].map(|key| registry.incarnation_of(&key));
+        assert_eq!(numbers, [Some(1), Some(40), Some(41), Some(42)]);
+        assert_eq!(registry.version(), 42);
     }
 
     #[test]
@@ -1381,5 +1428,29 @@ mod tests {
         }
 
         assert_eq!(drops.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn remove_matching_states_preserves_order_and_bumps_version_only_on_removal() {
+        let mut registry = BranchRegistry::<String, usize>::new();
+        registry.get_or_create_with("acme".to_string(), timestamp(1, 0), |_| 10);
+        registry.get_or_create_with("globex".to_string(), timestamp(2, 0), |_| 20);
+        registry.get_or_create_with("initech".to_string(), timestamp(3, 0), |_| 30);
+        registry.get_or_create_with("umbrella".to_string(), timestamp(4, 0), |_| 40);
+
+        let before_noop = registry.version();
+        let none_removed = registry.remove_matching_states(|_, _, _| false);
+        assert!(none_removed.is_empty());
+        assert_eq!(registry.version(), before_noop);
+
+        let removed =
+            registry.remove_matching_states(|key, _, state| key == "acme" || **state == 30);
+        let removed_values: Vec<usize> = removed.into_iter().map(|state| *state).collect();
+        assert_eq!(removed_values, vec![10, 30]);
+        assert!(registry.version() > before_noop);
+        assert_eq!(
+            registry.ordered_keys(),
+            vec!["globex".to_string(), "umbrella".to_string()]
+        );
     }
 }

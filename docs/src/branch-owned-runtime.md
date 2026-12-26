@@ -34,6 +34,19 @@ brings it the table, or else the owner's next regular look at its partition.
 [Parametrizer Partition Decisions](interconnect.md#parametrizer-partition-decisions) describes how
 the news travels.
 
+An entry-point route (an ingestor or reingestor route feeding a parametrized relay) subscribes once
+to the parametrizer's node-local change feed across all of that parametrizer's partitions, rather
+than to a single partition service. Every partition service of the parametrizer announces branch
+removals and drains, whole-table installs, and service replacements on that shared feed. The route
+therefore releases ended branches across any partition count, declared or inherited, across any
+ingestor or reingestor execution unit or instance count, and across partition owner failovers,
+planned moves, and partition epoch changes. A route that starts from a handed-over branch snapshot
+subscribes before restoring and skips any branch already absent from its partition's installed
+table (or replaced by a newer incarnation); if a partition's table has not arrived yet, the route
+retains the branch conservatively until the table arrives and then reconciles. Both
+`nervix_entrypoint_branches` on `/metrics` and `DESCRIBE INGESTOR` / `DESCRIBE REINGESTOR` report
+how many branches each entry-point route currently holds.
+
 A node can't always tell that it missed something. A server that was paused, for example, does not
 know that it stood still. If the branch `beta` began meanwhile, and the server then takes over a
 window that holds rows of `beta`, its own table doesn't name `beta`. So a unit that restored
@@ -69,6 +82,22 @@ that it has ended, and only then does the window end.
 The owner's answer then also helps a unit to tell a branch that it has claimed from an outdated copy
 of it, as [Settling an installed claim](data-plane-concurrency.md#settling-an-installed-claim)
 describes.
+
+A change of a parametrizer's partition count (declared or inherited from a topic, growing or
+shrinking) installs the next epoch's partition owners on each node independently. The moment a node
+builds a partition's next-epoch owner from the former owner's registry, the former owner rests in
+the same critical section for new placements, TTL expirations, and branch-limit evictions so no
+late-switching server can diverge from the successor, while forwarding activity reports for
+already-known branches directly into the local successor before answering. While a late-switching
+server still runs the old epoch, its routes wait on the resting former owner for new keys; when that
+server applies the new schedule, its local in-place swap carries waiting batches in arrival order
+onto the replacement route (dropping only abandoned confirmed broker acknowledgements whose source
+will redeliver them) so the server switches without deadlocking, dropping, or refusing records. If
+the switch fails and rolls back, restoring the former partition service clears its resting state and
+wakes waiting callers with every branch it had decided intact. Meanwhile, the newly built next-epoch
+owner defers branch TTL expiry until cluster activation retires the prior epoch, and then anchors a
+full TTL grace window from activation so steady-use activity on a late server refreshes its branch
+before any expiry scan runs.
 
 A planned move gives a partition to another cluster node, as when a node is drained. The next owner
 starts from a copy of the partition's registry. From that copy to the end of the move the owner

@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use meticulous::ResultExt as _;
 use nervix_models::{
-    AssignmentTargetScope, DeduplicatorName, RelayName, ReordererName, StateInspectedProcessor,
-    Statement,
+    AssignmentTargetScope, DeduplicatorName, InferencerName, RelayName, ReordererName,
+    StateInspectedProcessor, Statement,
 };
 
 use super::*;
@@ -40,6 +40,12 @@ fn relay(name: &str) -> StateTableTarget {
     StateTableTarget::MaterializedRelay(RelayName::parse(name).assured("the fixture name is valid"))
 }
 
+fn inferencer(name: &str) -> StateTableTarget {
+    StateTableTarget::Processor(StateInspectedProcessor::Inferencer(
+        InferencerName::parse(name).assured("the fixture name is valid"),
+    ))
+}
+
 #[test]
 fn a_delete_names_its_graph_node_its_table_and_every_optional_clause() {
     let delete = parsed(
@@ -61,6 +67,15 @@ fn a_delete_names_its_graph_node_its_table_and_every_optional_clause() {
     assert_eq!(delete.table.as_str(), "record");
     assert!(delete.where_clause.is_some());
     assert_eq!(delete.cancel_after, None);
+
+    let delete = parsed(
+        "DELETE INFERENCER running STATE state WHERE branch.tenant = 'acme' CANCEL AFTER 5s;",
+    );
+    assert_eq!(delete.target, inferencer("running"));
+    assert_eq!(delete.table.as_str(), "state");
+    assert_eq!(delete.change, StateRowChange::Delete);
+    assert!(delete.where_clause.is_some());
+    assert_eq!(delete.cancel_after, Some(Duration::from_secs(5)));
 }
 
 #[test]
@@ -94,6 +109,26 @@ fn an_update_names_its_graph_node_its_table_its_assignments_and_every_optional_c
     );
     assert_eq!(update.where_clause, None);
     assert_eq!(update.cancel_after, None);
+
+    let update = parsed(
+        "UPDATE INFERENCER running STATE state SET total = [0.0, 0.0], count = state.count + 1.0 \
+         WHERE branch.tenant = 'acme' CANCEL AFTER 2s;",
+    );
+    assert_eq!(update.target, inferencer("running"));
+    assert_eq!(update.table.as_str(), "state");
+    assert_eq!(
+        assigned(&update),
+        [
+            ("total".to_string(), "[0.0, 0.0]".to_string()),
+            ("count".to_string(), "state.count + 1.0".to_string()),
+        ]
+    );
+    assert!(update.where_clause.is_some());
+    assert_eq!(update.cancel_after, Some(Duration::from_secs(2)));
+    let canonical = nervix_models::Statement::ChangeState(update.clone())
+        .to_canonical_plexus()
+        .assured("inferencer UPDATE renders canonically");
+    assert_eq!(parsed(&canonical), update);
 }
 
 /// Planning refuses a field that is no part of the record, and names what the record offers. The

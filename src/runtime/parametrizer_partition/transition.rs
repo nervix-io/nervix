@@ -8,9 +8,8 @@
 //!   catalog named, and which nodes may keep state of the keys it takes over. Which of the branches
 //!   in its registry live in another partition by now, and which of them another one may still have,
 //!   also as far as an earlier owner took part in that. How the partition services of a node leave a
-//!   retired transition, and whether an owner left the one a claimant still asks it about. Which
-//!   partition of the current count has a key in use, for a unit that holds the key's state
-//!   elsewhere, and whether every node knows that.
+//!   retired transition, and whether an owner left the one a claimant still asks it about. Whether
+//!   every node knows the branches that a partition's table names.
 //! - **Depends on.** The installed partition services and the tables they show, the question to a
 //!   partition's owner, the transition a unit's plan carries, the nodes an execution revision runs
 //!   each unit on and the holdings a unit publishes.
@@ -24,7 +23,9 @@
 
 use std::collections::BTreeMap;
 
-use super::{confirmation::OwnersWord, *};
+use nervix_branches::EpochLifetimes;
+
+use super::{confirmation::OwnersWord, copy_home::KeyInUse, *};
 use crate::runtime::partition_claims::CatalogedKey;
 
 /// The nodes that may keep state of a parametrizer's branches while its partition count changes, by
@@ -141,14 +142,6 @@ pub(super) struct DueCatalog {
     pub(super) had_every_key: bool,
     /// What this node last heard from the owner of that partition before the catalog is read.
     heard: Option<OwnersWord>,
-}
-
-/// A key that a partition's table names, and the unit it belongs to.
-pub(in crate::runtime) struct KeyInUse {
-    pub(in crate::runtime) unit: Unit,
-    pub(in crate::runtime) key: BranchKey,
-    /// The lifetime the table names the key in.
-    incarnation: u64,
 }
 
 /// A partition's table as this node held it when it asked the partition's owner, which has answered
@@ -311,6 +304,15 @@ impl OwnerTransition {
         }
     }
 
+    /// Numbers the lifetime that begins next in `registry`, this owner's, above every lifetime given
+    /// before the change. While records of a key can reach several partitions, another one of them may
+    /// go on with the branch the key had before, and the two are told apart by their numbers.
+    pub(super) fn number_next_branch(&self, registry: &mut BranchRegistry<BranchKey, ()>) {
+        if self.unit.needs_key_lookup() {
+            registry.number_from(EpochLifetimes::of(self.unit.epoch).first());
+        }
+    }
+
     /// Notes that a claimant takes a key over from this partition.
     pub(super) fn gave_one(&mut self) {
         self.gave_since_scan = true;
@@ -454,54 +456,6 @@ impl Runtime {
     fn last_word_of(&self, partition: &BranchPartitionSubject) -> Option<OwnersWord> {
         let service = self.branch_partition_service(partition).ok()?;
         service.last_word()
-    }
-
-    /// The partition of the current count whose table names `key`, with the key as that table keeps
-    /// it, for a unit that holds the key's state outside its partition.
-    ///
-    /// Under an inherited count the key keeps the origin it was last seen with, and only an origin
-    /// of the current epoch says where it belongs now. A table this node does not know, and a
-    /// branch that drains, name nothing.
-    pub(in crate::runtime) fn partition_using_key(
-        &self,
-        domain: &DomainName,
-        transition: &UnitPartitionTransition,
-        key: &BranchKey,
-    ) -> Option<KeyInUse> {
-        let inherited = transition.current.is_inherited();
-        let units = if inherited {
-            transition.current.units()
-        } else {
-            vec![transition.current.unit_of(&Some(key.clone())).ok()?]
-        };
-        for unit in units {
-            let subject = transition.partition_of(domain, unit);
-            let Ok(service) = self.branch_partition_service(&subject) else {
-                continue;
-            };
-            let view = service.view.load();
-            if view.owner.as_ref() != Some(&service.scheduled_owner) {
-                continue;
-            }
-            let Some((stored, entry)) = view.branches.get_key_value(key) else {
-                continue;
-            };
-            if entry.draining {
-                continue;
-            }
-            let current = match stored.inherited_origin() {
-                Some(origin) => origin.epoch == transition.epoch,
-                None => !inherited,
-            };
-            if current {
-                return Some(KeyInUse {
-                    unit,
-                    key: stored.clone(),
-                    incarnation: entry.incarnation,
-                });
-            }
-        }
-        None
     }
 
     /// This node's table of the partition `unit` under the current count of `transition`, once every

@@ -263,7 +263,8 @@ async fn a_statement_that_names_no_changeable_table_is_refused_with_what_would_b
     assert_eq!(
         refusal(&schedule, &rewritten_keys),
         "table 'keys' of deduplicator 'seen_txns' does not accept UPDATE; tables of this \
-         deduplicator that accept a change: keys (DELETE); tables that accept UPDATE: relay record"
+         deduplicator that accept a change: keys (DELETE); tables that accept UPDATE: inferencer \
+         state, relay record"
     );
     let waiting = ChangeState {
         target: StateTableTarget::Processor(StateInspectedProcessor::Reorderer(named::<
@@ -278,7 +279,7 @@ async fn a_statement_that_names_no_changeable_table_is_refused_with_what_would_b
         refusal(&schedule, &waiting),
         "table 'pending' of reorderer 'in_order' does not accept DELETE, because its rows are \
          messages that wait to be sent; no table of this reorderer accepts a change; tables that \
-         accept DELETE: relay record, deduplicator keys"
+         accept DELETE: inferencer state, relay record, deduplicator keys"
     );
 
     shop.close().await;
@@ -293,15 +294,20 @@ fn every_declared_table_accepts_a_change_or_says_which_tables_do() {
         ModelKind::Deduplicator,
         StateTable::Section(ProcessorStateSection::Keys),
     );
+    let state = (
+        ModelKind::Inferencer,
+        StateTable::Section(ProcessorStateSection::State),
+    );
     for operation in StateChangeOperation::iter() {
         let (accepting, named_instead) = match operation {
             StateChangeOperation::Delete => (
-                vec![record, keys],
-                "tables that accept DELETE: relay record, deduplicator keys",
+                vec![state, record, keys],
+                "tables that accept DELETE: inferencer state, relay record, deduplicator keys",
             ),
-            StateChangeOperation::Update => {
-                (vec![record], "tables that accept UPDATE: relay record")
-            }
+            StateChangeOperation::Update => (
+                vec![state, record],
+                "tables that accept UPDATE: inferencer state, relay record",
+            ),
         };
         let mut accepted = Vec::new();
         for kind in ModelKind::iter() {
@@ -336,7 +342,8 @@ fn a_refusal_names_every_change_a_table_of_the_same_kind_accepts() {
     assert_eq!(
         unaccepted,
         "table 'rows' of relay 'profiles' does not accept UPDATE; tables of this relay that \
-         accept a change: record (DELETE, UPDATE); tables that accept UPDATE: relay record"
+         accept a change: record (DELETE, UPDATE); tables that accept UPDATE: inferencer state, \
+         relay record"
     );
 }
 
@@ -557,4 +564,90 @@ fn condition(text: &str) -> Expression {
         )) => change.where_clause.assured("the statement has a condition"),
         other => panic!("the fixture's statement deletes state rows: {other:?}"),
     }
+}
+
+#[test]
+fn inferencer_state_update_checks_types_shapes_literals_sensitivity_and_volatility() {
+    use nervix_models::{
+        DomainSchedule, InferencerName, NodeDefinitionFingerprint, ParseAsType, SchemaField,
+        StateTable,
+    };
+
+    let parse_change = |sql: &str| -> ChangeState {
+        let parsed = nervix_plexus::client_statement::parse_client_statement_sources(sql)
+            .assured("the fixture's statement parses");
+        match parsed.into_iter().next().map(|parsed| parsed.statement) {
+            Some(nervix_plexus::client_statement::ClientStatement::Server(
+                nervix_models::Statement::ChangeState(change),
+            )) => change,
+            other => panic!("expected ChangeState: {other:?}"),
+        }
+    };
+    let field = |name: &str, ty: ParseAsType, sensitive: bool| SchemaField {
+        name: named(name),
+        ty,
+        optional: false,
+        sensitive,
+    };
+    let pair = ParseAsType::Array {
+        element: Box::new(ParseAsType::F32),
+        len: nonzero!(2_u32),
+    };
+    let target = StateChangeTarget {
+        node: NodeRef::new(ModelKind::Inferencer, named::<ModelName>("running")),
+        table: StateTable::Section(ProcessorStateSection::State),
+        rows: TargetRows::InferencerState {
+            inferencer: named::<InferencerName>("running"),
+            fields: vec![
+                field("total", pair.clone(), false),
+                field("secret", pair, true),
+            ],
+        },
+        identity: TargetIdentity {
+            definition: NodeDefinitionFingerprint::from_digest([1; 32]),
+            partition_epoch: Some(PartitionEpochNumber::new(nonzero!(1_u64))),
+        },
+        parametrizer: Some(named::<ParametrizerName>("by_tenant")),
+        branch_fields: vec![field("tenant", ParseAsType::String, false)],
+    };
+    let columns = TableColumns::of(&target);
+    let schedule = DomainSchedule::new(named::<DomainName>("default"), Vec::new(), Vec::new());
+    let check = |sql: &str| {
+        let statement = parse_change(sql);
+        columns.validate(
+            &statement.change,
+            statement.where_clause.as_ref(),
+            &schedule,
+        )
+    };
+
+    // Bare float literals and list functions work without CAST.
+    assert!(check("UPDATE INFERENCER running STATE state SET total = [0.0, 0.0];").is_ok());
+    assert!(
+        check(
+            "UPDATE INFERENCER running STATE state SET total = list_add(state.total, [1.5, 2.5]) \
+             WHERE branch.tenant = 'acme';"
+        )
+        .is_ok()
+    );
+    // DELETE with a condition testing a sensitive field is allowed.
+    assert!(check("DELETE INFERENCER running STATE state WHERE max(state.secret) > 1.0;").is_ok());
+    // Sensitive into sensitive is allowed; sensitive into non-sensitive requires leak_sensitive.
+    assert!(check("UPDATE INFERENCER running STATE state SET secret = state.secret;").is_ok());
+    assert!(
+        check("UPDATE INFERENCER running STATE state SET total = leak_sensitive(state.secret);")
+            .is_ok()
+    );
+    assert!(check("UPDATE INFERENCER running STATE state SET total = state.secret;").is_err());
+    // Wrong shape, wrong type, unknown field, and volatile functions in SET are refused.
+    assert!(check("UPDATE INFERENCER running STATE state SET total = [1.0];").is_err());
+    assert!(check("UPDATE INFERENCER running STATE state SET total = ['a', 'b'];").is_err());
+    assert!(check("UPDATE INFERENCER running STATE state SET missing = [0.0, 0.0];").is_err());
+    assert!(
+        check(
+            "UPDATE INFERENCER running STATE state SET total = [CASE WHEN now() > \
+             PARSE::<DATETIME>('2026-01-01T00:00:00Z') THEN 1.0 ELSE 0.0 END, 0.0];"
+        )
+        .is_err()
+    );
 }

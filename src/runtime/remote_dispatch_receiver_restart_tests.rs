@@ -1031,7 +1031,7 @@ async fn a_leaving_owner_keeps_a_batch_whose_receiver_seems_gone_before_it_grant
     wait_until(
         sending,
         "the receiver holds the grant of the batch back",
-        |snapshot| snapshot.leased_streams[PoolClass::Management.index()] == 1,
+        |snapshot| snapshot.leased_streams[PoolClass::Relay.index()] == 1,
     )
     .await;
     sleep(A_WHILE).await;
