@@ -122,7 +122,8 @@ mod relay_memory;
 mod relay_partition_fanout;
 mod relay_slicing;
 pub use relay_slicing::RelayCapabilityRefusal;
-mod relocation_commit;
+mod proposal_barrier;
+pub(crate) mod relocation_commit;
 mod remote_acknowledgement_hold;
 pub use remote_acknowledgement_hold::RemoteAcknowledgementStep;
 mod replica_acknowledgement_hold;
@@ -345,6 +346,7 @@ struct FaultInjectionState {
     /// One-shot, domain-scoped leader refusals of the next relocation commit, each keeping whether
     /// it was delivered.
     refused_relocation_commits: DashMap<DomainName, RelocationCommitRefusal, RandomState>,
+    proposal_barrier: proposal_barrier::ProposalBarrierFaults,
     partition_observation: PartitionObservationFaults,
     /// One-shot, domain-scoped leader refusals of the next transaction model step publication and
     /// of the pause release after it, each keeping how far it was delivered.
@@ -740,6 +742,7 @@ impl Default for FaultInjection {
                 handoff_engagement_transport_failures: DashMap::default(),
                 lost_handoff_gate_engagements: DashMap::default(),
                 refused_relocation_commits: DashMap::default(),
+                proposal_barrier: proposal_barrier::ProposalBarrierFaults::default(),
                 partition_observation: PartitionObservationFaults::default(),
                 refused_model_publications: DashMap::default(),
                 entity_drain: EntityDrainFaults::default(),

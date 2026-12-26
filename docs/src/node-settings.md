@@ -545,9 +545,16 @@ again. The first scheduling pass delay derives from the gossip round. Failure de
 its first health round immediately. Membership starts its first pass as soon as its inputs are
 available. Derived values have no independent flag.
 
-Gate release and engagement retries and restore conversion admission have their own
-`--control-plane-*` capabilities. Their defaults are 100ms for gate release and engagement, and a
-30s restore conversion wait retried every 50ms. A change to the Raft heartbeat changes none of them.
+Restore conversion admission has its own `--control-plane-*` capabilities, a 30s restore conversion
+wait retried every 50ms. A planned move's gate engagement, gate release, handoff confirmation and
+preparation discards, and a forced recovery's preparation discards, have no retry cadence: one that
+fails on the way is sent again as soon as a connection to its node can carry it, one addressed to a
+node the live set no longer lists once that node is live again, and none after committed membership
+drops the node ([Sending A Request Again](./interconnect.md#sending-a-request-again)). The barrier
+that settles a proposed move is recorded again only once its node can write ([Waiting To
+Write](./consensus-storage-and-replication.md#waiting-to-write)). A node whose own state store fails
+a discard stops at once, so its discard waits for it to be live again. A change to the Raft
+heartbeat changes none of them.
 Backups wait for the domain's lease and local alteration guard to become available within each
 cut's budget. After the cut, a section waits for a stream while its owner is live.
 [The Quiesced Cut](backup-and-restore-architecture.md#the-quiesced-cut)

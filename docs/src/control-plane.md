@@ -1554,7 +1554,13 @@ refusal known to precede the log, or one the applied state decided, releases the
 the outcome of the write is unknown, because the leadership ended or the coordinating task was
 cancelled while the write was in flight, the hold stays until the outcome is settled: the coordinator
 records the same barrier after the write, or waits until it applied what a later leadership wrote,
-and only then releases the hold, naming that revision.
+and only then releases the hold, naming that revision. Consensus may refuse the barrier, and a
+refused barrier is never proposed while its refusal is known to hold. One refused for an unconfirmed
+lease is proposed again once a majority confirmed the lease anew, one refused for a full log once
+the log has room, and one refused because another node leads, or none is known, only if the
+coordinator still leads after the next change of leadership or membership ([Waiting To
+Write](consensus-storage-and-replication.md#waiting-to-write)). A refusal no later proposal avoids
+leaves the settlement to the next leadership's first entry.
 
 ## Cluster Identity Bootstrap
 

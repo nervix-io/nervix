@@ -195,6 +195,7 @@ mod node_settings;
 mod observability_http;
 mod observation;
 mod operation;
+mod owed_request;
 mod ownership_handoff;
 mod ownership_hold;
 mod partition_transition;

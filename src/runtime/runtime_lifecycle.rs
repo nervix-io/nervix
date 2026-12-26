@@ -941,7 +941,10 @@ impl Runtime {
     }
 
     #[cfg(feature = "testing")]
-    pub(crate) fn take_relocation_commit_refusal(&self, domain: &DomainName) -> bool {
+    pub(crate) fn take_relocation_commit_refusal(
+        &self,
+        domain: &DomainName,
+    ) -> Option<crate::fault_injection::relocation_commit::RelocationCommitFailure> {
         self.inner
             .fault_injection
             .take_relocation_commit_refusal(domain)
