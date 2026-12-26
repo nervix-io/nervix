@@ -359,7 +359,8 @@ connection, retry and deadline limits.
   supplies the complete retry policy plus the confirmation window and timeout when that mode
   confirms asynchronously. No operational mode variable is inferred.
 - Write an envelope clause or `PROPERTIES` key only where the emitter's entity declares it, after
-  the payload and before the construction, in the documented order; see
+  the payload and before the construction, in the documented order; write declared `PROPERTIES`
+  keys without quotes in lower case (exact declared spelling); see
   [Emitters → Envelope clauses](../../../../docs/src/emitters.md#envelope-clauses).
 - For Pulsar subscription ownership and the required creation position of an owned subscription,
   read [Ingestors → Pulsar](../../../../docs/src/ingestors.md#pulsar). Distinguish creation policy

@@ -139,7 +139,10 @@ ownership. State the target contract and name any contradiction and the layer it
   Prohibit ad hoc word parsers and duplicate statement-local grammar.
 - Define keywords and type literals as shared case-insensitive tokens. Original spelling may
   survive for diagnostics. Prohibit undeclared words and grammar-local string matches.
-  Compose multi-word logical keywords as single parsing and completion units.
+  Compose multi-word logical keywords as single parsing and completion units. Exception: names
+  Nervix defines inside option blocks (`CONFIG`, `PROPERTIES`, closed `VALUES`) are still
+  declared tokens, but match and complete in lower case only, in their exact declared spelling;
+  other letter cases are syntax errors at the word.
 - Use underscore grammar labels (`field_name`, `string_literal`) and space-separated,
   human-readable completion labels for composed keyword phrases.
 - Compose each `CREATE` head from shared tokens and vocabulary as one kind phrase that selects

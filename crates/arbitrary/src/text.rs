@@ -47,7 +47,7 @@ const DELIMITER_NAMES: [&str; 12] = [
 /// Every keyword Plexus reads, statement and expression keywords alike, spelled as a name spells it:
 /// in lower case. `nervix-plexus` checks this list against the one lexer's keyword set, so a keyword
 /// the language adds is generated as a name as soon as it exists.
-pub const KEYWORDS: [&str; 501] = [
+pub const KEYWORDS: [&str; 513] = [
     "headers",
     "secret",
     "exposition",
@@ -340,6 +340,18 @@ pub const KEYWORDS: [&str; 501] = [
     "id",
     "deduplication",
     "properties",
+    "content_type",
+    "content_encoding",
+    "message_id",
+    "correlation_id",
+    "reply_to",
+    "expiration",
+    "priority",
+    "app_id",
+    "user_id",
+    "message_expiry",
+    "response_topic",
+    "correlation_data",
     "ack",
     "no",
     "jetstream",

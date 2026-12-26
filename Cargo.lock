@@ -8613,7 +8613,6 @@ dependencies = [
  "rustyline",
  "serde",
  "serde_json",
- "sorted-vec",
  "strum 0.28.0",
  "thiserror 2.0.24",
  "ubyte",

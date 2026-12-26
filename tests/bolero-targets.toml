@@ -5397,7 +5397,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_rabbitmq_emitter_plan/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "rabbitmq-emitter-plan"
 invariant = "Queue and exchange names, ordered client entries, and all publishing windows and acknowledgement timeouts read back exactly. A one-record parallel window and a sequential window both read back as sequential."
@@ -5412,7 +5412,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_mqtt_publication_plan/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "mqtt-emitter-publication-plan"
 invariant = "QoS 0 carries no confirmation. QoS 1 and QoS 2 keep their kind and the exact confirmation window and timeout."
