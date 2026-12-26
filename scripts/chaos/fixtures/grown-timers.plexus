@@ -117,16 +117,17 @@ CREATE DEDUPLICATOR timer_order_dedup
 
 CREATE WINDOW PROCESSOR timer_window
   FROM timer_arrived
+  ATTACHED
   WIDTH 40s DURATION
   STEP 40s DURATION
-  MAX STATE SIZE 1MiB
+  MAX STATE SIZE 1048576B
   PARAMETRIZED BY by_timer_key
   TO timer_totals
-    SET event_id = FIRST(input.event_id),
-        branch_name = FIRST(input.branch_name),
-        sequence = LAST(input.sequence) + 1000,
-        order_name = FIRST(input.order_name),
-        read_from = FIRST(input.read_from);
+    SET event_id = first(input.event_id),
+        branch_name = first(input.branch_name),
+        sequence = last(input.sequence) + 1000,
+        order_name = first(input.order_name),
+        read_from = first(input.read_from);
 
 CREATE DEDUPLICATOR timer_total_dedup
   FROM timer_totals
@@ -143,13 +144,7 @@ CREATE JUNCTION timer_recall
   FROM timer_accepted
   ATTACHED
   PARAMETRIZED BY by_timer_key
-  USING MATERIALIZED STATE timer_totals DEFAULT {
-    event_id = 'forgotten',
-    branch_name = 'forgotten',
-    sequence = -1,
-    order_name = 'forgotten',
-    read_from = -1
-  }
+  USING MATERIALIZED STATE timer_totals DEFAULT { event_id = 'forgotten', branch_name = 'forgotten', sequence = -1, order_name = 'forgotten', read_from = -1 }
   TO timer_delivered
     INHERIT ALL
     SET total_order = relay_state.timer_totals.order_name
