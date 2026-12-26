@@ -571,6 +571,74 @@ enum ReferenceSeries {
     },
 }
 
+impl ReferenceSeries {
+    fn from_initial(row_value: RowValue, declared_bounds: &[f64]) -> Self {
+        match row_value {
+            RowValue::UnsignedCounter(delta) => Self::UnsignedCounter(delta),
+            RowValue::FloatCounter(delta) => Self::FloatCounter(0.0 + delta),
+            RowValue::Gauge(v) => Self::Gauge(v),
+            RowValue::Histogram(v) => {
+                let buckets = declared_bounds
+                    .iter()
+                    .map(|bound| u64::from(v <= *bound))
+                    .collect();
+                Self::Histogram {
+                    buckets,
+                    sample_count: 1,
+                    sample_sum: 0.0 + v,
+                }
+            }
+        }
+    }
+
+    fn apply(&mut self, row_value: RowValue, declared_bounds: &[f64]) {
+        match (self, row_value) {
+            (Self::UnsignedCounter(sum), RowValue::UnsignedCounter(delta)) => {
+                *sum = sum.saturating_add(delta);
+            }
+            (Self::FloatCounter(sum), RowValue::FloatCounter(delta)) => {
+                *sum += delta;
+            }
+            (Self::Gauge(current), RowValue::Gauge(v)) => {
+                *current = v;
+            }
+            (
+                Self::Histogram {
+                    buckets,
+                    sample_count,
+                    sample_sum,
+                },
+                RowValue::Histogram(v),
+            ) => {
+                for (count, bound) in buckets.iter_mut().zip(declared_bounds) {
+                    if v <= *bound {
+                        *count += 1;
+                    }
+                }
+                *sample_count += 1;
+                *sample_sum += v;
+            }
+            (series, value) => panic!("mismatched reference series {series:?} and row {value:?}"),
+        }
+    }
+}
+
+struct ReferenceCase<'a> {
+    mode: u8,
+    max_series: u64,
+    use_float_batch: bool,
+    kind: PrometheusMetricKind,
+    declared_bounds: Vec<f64>,
+    row_bytes: &'a [u8],
+}
+
+struct ReferenceOutcome {
+    batch: RecordBatch,
+    series: BTreeMap<String, ReferenceSeries>,
+    expected_delivered: usize,
+    expected_rejected: usize,
+}
+
 fn decode_float_row(raw: u8) -> Option<f64> {
     match raw {
         0 => None,
@@ -586,26 +654,21 @@ fn decode_float_row(raw: u8) -> Option<f64> {
     }
 }
 
-/// Reference check over bounded generated rows: asserts the gathered `MetricFamily` equals the
-/// exact series, cumulative histogram buckets, sample counts, and bit-exact float sums computed
-/// by a deterministic reference model in row order.
-fn check_exposition_matches_reference(bytes: &[u8]) {
-    if bytes.is_empty() {
-        return;
-    }
-    let mode = bytes[0] % 3;
-    let max_series = u64::from((bytes[0] / 3) % 4) + 1;
-    let use_float_batch = (bytes[0] / 12) & 1 == 1;
+fn decode_reference_case(bytes: &[u8]) -> Option<ReferenceCase<'_>> {
+    let &header = bytes.first()?;
+    let mode = header % 3;
+    let max_series = u64::from((header / 3) % 4) + 1;
+    let use_float_batch = (header / 12) & 1 == 1;
     let (kind, declared_bounds, row_bytes) = match mode {
         0 => (PrometheusMetricKind::Counter, Vec::new(), &bytes[1..]),
         1 => (PrometheusMetricKind::Gauge, Vec::new(), &bytes[1..]),
         _ => {
             if bytes.len() < 3 {
-                return;
+                return None;
             }
             let bucket_count = (usize::from(bytes[1]) % 5) + 1;
             if bytes.len() < 2 + bucket_count {
-                return;
+                return None;
             }
             let mut bounds = Vec::with_capacity(bucket_count);
             let mut current = -2.0 + f64::from(bytes[2] % 9) * 0.5;
@@ -623,112 +686,145 @@ fn check_exposition_matches_reference(bytes: &[u8]) {
             )
         }
     };
+    Some(ReferenceCase {
+        mode,
+        max_series,
+        use_float_batch,
+        kind,
+        declared_bounds,
+        row_bytes,
+    })
+}
 
+fn accept_float_row(mode: u8, value: Option<f64>) -> Option<RowValue> {
+    let v = value.filter(|v| v.is_finite())?;
+    match mode {
+        0 if v >= 0.0 => Some(RowValue::FloatCounter(v)),
+        1 => Some(RowValue::Gauge(v)),
+        2 => Some(RowValue::Histogram(v)),
+        _ => None,
+    }
+}
+
+fn accept_int_row(mode: u8, value: Option<i64>) -> Option<RowValue> {
+    let v = value?;
+    match mode {
+        0 => u64::try_from(v).ok().map(RowValue::UnsignedCounter),
+        1 => Some(RowValue::Gauge(v.approx_into())),
+        _ => Some(RowValue::Histogram(v.approx_into())),
+    }
+}
+
+fn build_reference_outcome(case: &ReferenceCase<'_>) -> ReferenceOutcome {
     let labels_palette = ["a", "b", "c", "d", "e"];
-    let row_count = (row_bytes.len() / 2).min(24);
+    let row_count = (case.row_bytes.len() / 2).min(24);
     let mut int_values = Vec::with_capacity(row_count);
     let mut float_values = Vec::with_capacity(row_count);
     let mut regions = Vec::with_capacity(row_count);
-    let mut reference: BTreeMap<String, ReferenceSeries> = BTreeMap::new();
+    let mut series: BTreeMap<String, ReferenceSeries> = BTreeMap::new();
     let mut expected_delivered = 0_usize;
     let mut expected_rejected = 0_usize;
 
-    for chunk in row_bytes.as_chunks::<2>().0.iter().take(row_count) {
+    for chunk in case.row_bytes.as_chunks::<2>().0.iter().take(row_count) {
         let raw_val = chunk[0];
         let raw_lbl = chunk[1];
-        let lbl = if raw_lbl == 0 {
-            None
-        } else {
-            Some(labels_palette[usize::from(raw_lbl) % labels_palette.len()])
-        };
+        let lbl =
+            (raw_lbl != 0).then(|| labels_palette[usize::from(raw_lbl) % labels_palette.len()]);
         regions.push(lbl);
 
-        let accepted_row = if use_float_batch {
+        let accepted_row = if case.use_float_batch {
             let val = decode_float_row(raw_val);
             float_values.push(val);
-            match (mode, val) {
-                (0, Some(v)) if v.is_finite() && v >= 0.0 => Some(RowValue::FloatCounter(v)),
-                (1, Some(v)) if v.is_finite() => Some(RowValue::Gauge(v)),
-                (2, Some(v)) if v.is_finite() => Some(RowValue::Histogram(v)),
-                _ => None,
-            }
+            accept_float_row(case.mode, val)
         } else {
-            let val = if raw_val == 0 {
-                None
-            } else {
-                Some(i64::from(raw_val % 15) - 4)
-            };
+            let val = (raw_val != 0).then(|| i64::from(raw_val % 15) - 4);
             int_values.push(val);
-            match (mode, val) {
-                (0, Some(v)) => u64::try_from(v).ok().map(RowValue::UnsignedCounter),
-                (1, Some(v)) => Some(RowValue::Gauge(v.approx_into())),
-                (2, Some(v)) => Some(RowValue::Histogram(v.approx_into())),
-                _ => None,
-            }
+            accept_int_row(case.mode, val)
         };
 
-        match (accepted_row, lbl) {
-            (Some(row_value), Some(label)) => {
-                let key = label.to_owned();
-                if let Some(entry) = reference.get_mut(&key) {
-                    match (entry, row_value) {
-                        (
-                            ReferenceSeries::UnsignedCounter(sum),
-                            RowValue::UnsignedCounter(delta),
-                        ) => {
-                            *sum = sum.saturating_add(delta);
-                        }
-                        (ReferenceSeries::FloatCounter(sum), RowValue::FloatCounter(delta)) => {
-                            *sum += delta;
-                        }
-                        (ReferenceSeries::Gauge(current), RowValue::Gauge(v)) => {
-                            *current = v;
-                        }
-                        (
-                            ReferenceSeries::Histogram {
-                                buckets,
-                                sample_count,
-                                sample_sum,
-                            },
-                            RowValue::Histogram(v),
-                        ) => {
-                            for (count, bound) in buckets.iter_mut().zip(&declared_bounds) {
-                                if v <= *bound {
-                                    *count += 1;
-                                }
-                            }
-                            *sample_count += 1;
-                            *sample_sum += v;
-                        }
-                        _ => unreachable!("mode matches ReferenceSeries and RowValue"),
-                    }
-                    expected_delivered += 1;
-                } else if u64::try_from(reference.len()).unwrap_or(u64::MAX) < max_series {
-                    let initial = match row_value {
-                        RowValue::UnsignedCounter(delta) => ReferenceSeries::UnsignedCounter(delta),
-                        RowValue::FloatCounter(delta) => ReferenceSeries::FloatCounter(0.0 + delta),
-                        RowValue::Gauge(v) => ReferenceSeries::Gauge(v),
-                        RowValue::Histogram(v) => {
-                            let buckets = declared_bounds
-                                .iter()
-                                .map(|bound| u64::from(v <= *bound))
-                                .collect();
-                            ReferenceSeries::Histogram {
-                                buckets,
-                                sample_count: 1,
-                                sample_sum: 0.0 + v,
-                            }
-                        }
-                    };
-                    reference.insert(key, initial);
-                    expected_delivered += 1;
-                } else {
-                    expected_rejected += 1;
-                }
-            }
-            _ => expected_rejected += 1,
+        let Some((row_value, label)) = accepted_row.zip(lbl) else {
+            expected_rejected += 1;
+            continue;
+        };
+        let key = label.to_owned();
+        if let Some(entry) = series.get_mut(&key) {
+            entry.apply(row_value, &case.declared_bounds);
+            expected_delivered += 1;
+        } else if u64::try_from(series.len()).unwrap_or(u64::MAX) < case.max_series {
+            series.insert(
+                key,
+                ReferenceSeries::from_initial(row_value, &case.declared_bounds),
+            );
+            expected_delivered += 1;
+        } else {
+            expected_rejected += 1;
         }
     }
+
+    let batch = if case.use_float_batch {
+        float_batch(float_values, regions)
+    } else {
+        int_batch(int_values, regions)
+    };
+    ReferenceOutcome {
+        batch,
+        series,
+        expected_delivered,
+        expected_rejected,
+    }
+}
+
+fn assert_metric_matches_reference(
+    metric: &prometheus::proto::Metric,
+    expected: &ReferenceSeries,
+    declared_bounds: &[f64],
+) {
+    match expected {
+        ReferenceSeries::UnsignedCounter(sum) => {
+            let expected_f64: f64 = (*sum).approx_into();
+            assert_eq!(
+                metric.get_counter().value().to_bits(),
+                expected_f64.to_bits()
+            );
+        }
+        ReferenceSeries::FloatCounter(sum) => {
+            assert_eq!(metric.get_counter().value().to_bits(), sum.to_bits());
+        }
+        ReferenceSeries::Gauge(value) => {
+            assert_eq!(metric.get_gauge().value().to_bits(), value.to_bits());
+        }
+        ReferenceSeries::Histogram {
+            buckets,
+            sample_count,
+            sample_sum,
+        } => {
+            let hist = metric.get_histogram();
+            assert_eq!(hist.get_sample_count(), *sample_count);
+            assert_eq!(hist.get_sample_sum().to_bits(), sample_sum.to_bits());
+            assert_eq!(hist.get_bucket().len(), declared_bounds.len());
+            for (actual_bucket, (expected_bound, expected_count)) in hist
+                .get_bucket()
+                .iter()
+                .zip(declared_bounds.iter().zip(buckets))
+            {
+                assert_eq!(
+                    actual_bucket.upper_bound().to_bits(),
+                    expected_bound.to_bits()
+                );
+                assert_eq!(actual_bucket.cumulative_count(), *expected_count);
+            }
+        }
+    }
+}
+
+/// Reference check over bounded generated rows: asserts the gathered `MetricFamily` equals the
+/// exact series, cumulative histogram buckets, sample counts, and bit-exact float sums computed
+/// by a deterministic reference model in row order.
+fn check_exposition_matches_reference(bytes: &[u8]) {
+    let Some(case) = decode_reference_case(bytes) else {
+        return;
+    };
+    let outcome = build_reference_outcome(&case);
 
     let registry = StdArc::new(Registry::new());
     let mut emitter = PrometheusExpositionEmitter::open_with_registry(
@@ -736,25 +832,20 @@ fn check_exposition_matches_reference(bytes: &[u8]) {
             "prop_em",
             "prop_metric",
             Some("prop"),
-            kind,
-            max_series,
+            case.kind,
+            case.max_series,
             &["region"],
         ),
         StdArc::clone(&registry),
     )
     .expect("emitter opens");
-    let batch = if use_float_batch {
-        float_batch(float_values, regions)
-    } else {
-        int_batch(int_values, regions)
-    };
-    let selected: Vec<usize> = (0..batch.num_rows()).collect();
+    let selected: Vec<usize> = (0..outcome.batch.num_rows()).collect();
     let target_columns = vec!["value".to_owned(), "region".to_owned()];
     let rows = MappedEmitterRows {
         target_columns: &target_columns,
         carriers: vec![MappedEmitterCarrier {
             batch_index: 0,
-            batch: &batch,
+            batch: &outcome.batch,
             selected_rows: &selected,
             occurred_at: Timestamp::from_unix_nanos(0),
             acknowledgements: None,
@@ -762,70 +853,38 @@ fn check_exposition_matches_reference(bytes: &[u8]) {
     };
     let parts = emitter.publish_batch(rows).into_parts();
     assert!(parts.infrastructure_error.is_none());
-    assert_eq!(parts.delivered.len(), expected_delivered);
-    assert_eq!(parts.rejected.len(), expected_rejected);
+    assert_eq!(parts.delivered.len(), outcome.expected_delivered);
+    assert_eq!(parts.rejected.len(), outcome.expected_rejected);
 
     let families = registry.gather();
-    if reference.is_empty() {
+    if outcome.series.is_empty() {
         assert!(families.is_empty());
-    } else {
-        assert_eq!(families.len(), 1);
-        let family = &families[0];
-        assert_eq!(family.name(), "prop_metric");
-        assert_eq!(family.help(), "prop");
-        let expected_type = match mode {
-            0 => prometheus::proto::MetricType::COUNTER,
-            1 => prometheus::proto::MetricType::GAUGE,
-            _ => prometheus::proto::MetricType::HISTOGRAM,
-        };
-        assert_eq!(family.get_field_type(), expected_type);
-        assert_eq!(family.get_metric().len(), reference.len());
+        return;
+    }
+    assert_eq!(families.len(), 1);
+    let family = &families[0];
+    assert_eq!(family.name(), "prop_metric");
+    assert_eq!(family.help(), "prop");
+    let expected_type = match case.mode {
+        0 => prometheus::proto::MetricType::COUNTER,
+        1 => prometheus::proto::MetricType::GAUGE,
+        _ => prometheus::proto::MetricType::HISTOGRAM,
+    };
+    assert_eq!(family.get_field_type(), expected_type);
+    assert_eq!(family.get_metric().len(), outcome.series.len());
 
-        for metric in family.get_metric() {
-            let region = metric
-                .get_label()
-                .iter()
-                .find(|pair| pair.name() == "region")
-                .expect("region label")
-                .value();
-            let expected = reference.get(region).expect("observed series in reference");
-            match expected {
-                ReferenceSeries::UnsignedCounter(sum) => {
-                    let expected_f64: f64 = (*sum).approx_into();
-                    assert_eq!(
-                        metric.get_counter().value().to_bits(),
-                        expected_f64.to_bits()
-                    );
-                }
-                ReferenceSeries::FloatCounter(sum) => {
-                    assert_eq!(metric.get_counter().value().to_bits(), sum.to_bits());
-                }
-                ReferenceSeries::Gauge(value) => {
-                    assert_eq!(metric.get_gauge().value().to_bits(), value.to_bits());
-                }
-                ReferenceSeries::Histogram {
-                    buckets,
-                    sample_count,
-                    sample_sum,
-                } => {
-                    let hist = metric.get_histogram();
-                    assert_eq!(hist.get_sample_count(), *sample_count);
-                    assert_eq!(hist.get_sample_sum().to_bits(), sample_sum.to_bits());
-                    assert_eq!(hist.get_bucket().len(), declared_bounds.len());
-                    for (actual_bucket, (expected_bound, expected_count)) in hist
-                        .get_bucket()
-                        .iter()
-                        .zip(declared_bounds.iter().zip(buckets))
-                    {
-                        assert_eq!(
-                            actual_bucket.upper_bound().to_bits(),
-                            expected_bound.to_bits()
-                        );
-                        assert_eq!(actual_bucket.cumulative_count(), *expected_count);
-                    }
-                }
-            }
-        }
+    for metric in family.get_metric() {
+        let region = metric
+            .get_label()
+            .iter()
+            .find(|pair| pair.name() == "region")
+            .expect("region label")
+            .value();
+        let expected = outcome
+            .series
+            .get(region)
+            .expect("observed series in reference");
+        assert_metric_matches_reference(metric, expected, &case.declared_bounds);
     }
 }
 
