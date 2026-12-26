@@ -22,7 +22,7 @@ use nervix_interconnect::{
     InterconnectRequest, PartitionTransitionAnswer, PartitionTransitionRequest,
     PartitionTransitionResponse, ProcessorClaimRequest, ProcessorForgetRequest, Transport,
 };
-use nervix_models::{CheckpointLineage, CheckpointOwners};
+use nervix_models::CheckpointLineage;
 
 use super::*;
 use crate::{
