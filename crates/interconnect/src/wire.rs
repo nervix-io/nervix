@@ -61,8 +61,8 @@ const INITIAL_MESSAGE_CHARGE: u64 = 4 * 1024;
     )
 )]
 pub const WIRE_CONTRACT: WireContractFingerprint = WireContractFingerprint::from_digest([
-    0x2f, 0xd8, 0x7a, 0x43, 0xda, 0xf6, 0x8a, 0x8e, 0x0c, 0x7a, 0x2f, 0x40, 0xa8, 0xd7, 0xfc, 0x40,
-    0x59, 0x9f, 0xe0, 0xe3, 0x68, 0x1a, 0x4d, 0x5a, 0x55, 0x10, 0x89, 0x37, 0x84, 0xe8, 0xe0, 0xb5,
+    0x1e, 0x44, 0x30, 0x31, 0x32, 0xad, 0x9c, 0x81, 0xd8, 0xf8, 0x4c, 0xf7, 0x88, 0x2e, 0xa8, 0xe1,
+    0x27, 0x97, 0x23, 0xae, 0xfd, 0x7b, 0xf7, 0x7d, 0xda, 0x2e, 0x9b, 0x5f, 0x5b, 0xad, 0xeb, 0x23,
 ]);
 
 /// A request's place among the requests of its joint stream, by which its answer names it.
@@ -84,12 +84,23 @@ impl JointRequestNumber {
 }
 
 /// One frame the asking node writes on a joint stream.
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub(crate) enum JointAsk {
-    /// One request, numbered in the order the asking node sends them.
+    /// One typed request, numbered in the order the asking node sends them.
     Request {
         number: JointRequestNumber,
         request: crate::request::RequestEnvelope,
+    },
+    /// One one-way control envelope delivered to the peer's incoming queue.
+    Control {
+        number: JointRequestNumber,
+        control: crate::ControlEnvelope,
+    },
+    /// One relay cancellation (`cancel = true`) or admission status query (`cancel = false`).
+    RelayAdmission {
+        number: JointRequestNumber,
+        cancel: bool,
+        request: RelayAdmissionRequest,
     },
     /// The caller of the request with this number stopped waiting for its answer, so whatever still
     /// works on it may stop. An answer that was already on its way crosses this frame.
@@ -135,6 +146,8 @@ pub(crate) struct ConnectionAccepted {
     pub(crate) process_epoch: u64,
     pub(crate) node_id: ClusterNodeName,
     pub(crate) prerequisites: NodePrerequisites,
+    /// Concurrent streams the accepting node admits on this bound connection's pool class.
+    pub(crate) max_streams: u32,
 }
 
 /// What a node sends back on a peer's acknowledgement stream: how many of the stream's frames it

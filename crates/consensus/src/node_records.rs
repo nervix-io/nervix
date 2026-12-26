@@ -30,7 +30,6 @@ impl nervix_interconnect::InterconnectRequest for NodeRecordAnnouncement {
     type Response = NodeRecordAnnouncementReply;
     const NAME: &'static str = "consensus.announce_node_record";
     const CLASS: nervix_interconnect::PoolClass = nervix_interconnect::PoolClass::Commands;
-    const CAPACITY_NOTICE: bool = true;
 }
 
 impl Consensus {
@@ -267,7 +266,7 @@ impl Proposer {
             let reply = self
                 .inner
                 .interconnect
-                .request_with_capacity_notice(&leader, NodeRecordAnnouncement { record })
+                .request(&leader, NodeRecordAnnouncement { record })
                 .await
                 .change_context(ConsensusError::NodeRecordAnnouncementPending)?;
             return match reply {

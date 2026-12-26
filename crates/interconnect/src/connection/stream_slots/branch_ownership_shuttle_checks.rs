@@ -13,17 +13,17 @@
 //! answers may first need a stream of its own in the other direction. The checks run both directions
 //! at once and leave each node one stream of every kind, so one waiting exchange holds all of its
 //! kind, and no number of streams can stand in for the order in which the kinds wait for each other.
-//! The claims on processors wait for each other without such an order, so they share one stream. The
-//! forgets that only the end of a transition waits for share another one, which leaves one of them
-//! unanswered at a time here. Two exchanges that waited for each other's stream would leave Shuttle
-//! with no task to run, which it reports as a deadlock.
+//! The claims on processors wait for each other without such an order, so they share one lane. The
+//! forgets that only the end of a transition waits for travel on their own lane (`StateForget`).
+//! Two exchanges that waited for each other's stream would leave Shuttle with no task to run, which
+//! it reports as a deadlock.
 
 #![cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::{marker::PhantomData, num::NonZeroUsize};
+use std::marker::PhantomData;
 
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
@@ -39,16 +39,13 @@ use nervix_primitives::{
 };
 use shuttle::rand::{Rng as _, thread_rng};
 
-use super::{
-    COMMANDS_BRANCH_CLAIM_STREAMS, COMMANDS_BRANCH_PUBLICATION_STREAMS, COMMANDS_RESERVED_STREAMS,
-    COMMANDS_STATE_CLAIM_STREAMS, StreamSlotQuotas,
-};
+use super::{COMMANDS_LANES, STREAMS_PER_LANE, StreamSlotQuotas, commands_streams};
 use crate::{
     BranchClaimRequest, BranchOwnershipRequest, BranchPublicationRequest, BranchTablePageRequest,
     InterconnectRequest, PartitionCatalogKey, PartitionClaimOutcome, PartitionClaimSubject,
     PartitionReleaseTime, PartitionTransitionAnswer, PartitionTransitionRequest,
     PartitionTransitionResponse, PoolClass, ProcessorClaimRequest, ProcessorForgetRequest,
-    RequestStream, RequestSubquota, TransportError, UnansweredRequests,
+    RequestSubquota, TransportError,
     connection::{
         joint::{
             JointCarrier, JointConnection, JointStreams, OpenedJointStream,
@@ -70,10 +67,6 @@ const RELAY_CAPACITY: usize = 1;
 /// of the third waits for room there.
 const MOVED_KEYS: usize = 3;
 
-/// The kinds of requests that ask a processor's unit to give up keys. Each has a stream that all of
-/// its requests share.
-const PROCESSOR_KINDS: usize = 2;
-
 /// The command streams one node opens to the other.
 struct CommandStreams {
     slots: StreamSlotQuotas,
@@ -83,35 +76,16 @@ struct CommandStreams {
 }
 
 impl CommandStreams {
-    /// The streams of one connection with a single free stream of every kind.
+    /// The streams of one connection with a single free stream of every lane. Each lane keeps its
+    /// replacement slot taken so only one active stream remains per lane.
     fn with_one_of_every_kind() -> Arc<Self> {
-        Self::with_state_claims(1)
-    }
-
-    /// The streams of one connection with `state_claims` free streams for the claims on state, and a
-    /// single one of every other kind. The peer accepts one shared stream, and the reserved kinds that
-    /// have more keep the others taken.
-    fn with_state_claims(state_claims: usize) -> Arc<Self> {
-        let mut slots = StreamSlotQuotas::new(PoolClass::Commands);
+        let mut slots = StreamSlotQuotas::new(PoolClass::Commands, 1);
         slots
-            .negotiate(PoolClass::Commands, COMMANDS_RESERVED_STREAMS + 1)
-            .assured("the limit holds every reserved stream and one shared stream");
+            .negotiate(PoolClass::Commands, commands_streams())
+            .assured("the limit holds every command lane");
         let mut taken = Vec::new();
-        for (subquota, kept) in [
-            (
-                RequestSubquota::StateClaim,
-                state_claims..COMMANDS_STATE_CLAIM_STREAMS,
-            ),
-            (
-                RequestSubquota::BranchClaim,
-                1..COMMANDS_BRANCH_CLAIM_STREAMS,
-            ),
-            (
-                RequestSubquota::BranchPublication,
-                1..COMMANDS_BRANCH_PUBLICATION_STREAMS,
-            ),
-        ] {
-            for _ in kept {
+        for subquota in COMMANDS_LANES {
+            for _ in 1..STREAMS_PER_LANE {
                 let slot = slots
                     .try_lease(subquota)
                     .assured("no exchange runs before the connection is ready");
@@ -198,15 +172,6 @@ impl<M: InterconnectRequest> JointCarrier for ProcessorStream<M> {
             stream,
             never_broken,
         ))
-    }
-}
-
-/// How many requests of a kind may wait on their stream here. The bound of a kind that has one is as
-/// low as it can be, so one unanswered request holds back every other of its kind.
-fn fewest(unanswered: UnansweredRequests) -> UnansweredRequests {
-    match unanswered {
-        UnansweredRequests::AsManyAsAsked => UnansweredRequests::AsManyAsAsked,
-        UnansweredRequests::AtMost(_) => UnansweredRequests::AtMost(NonZeroUsize::MIN),
     }
 }
 
@@ -368,15 +333,6 @@ struct Node {
 
 impl Node {
     fn new(name: &str, last_results: Option<mpsc::Sender<LastResult>>) -> Arc<Self> {
-        Self::over(CommandStreams::with_one_of_every_kind(), name, last_results)
-    }
-
-    /// A node that opens its commands to the other one on `to_peer`.
-    fn over(
-        to_peer: Arc<CommandStreams>,
-        name: &str,
-        last_results: Option<mpsc::Sender<LastResult>>,
-    ) -> Arc<Self> {
         let processors = Arc::new(Processors {
             first: Mutex::new(Completed::default()),
             next: Mutex::new(Completed::default()),
@@ -388,7 +344,7 @@ impl Node {
         let claiming = TaskTracker::new();
         Arc::new(Self {
             name: node(name),
-            to_peer,
+            to_peer: CommandStreams::with_one_of_every_kind(),
             processor_requests: JointStreams::new(
                 Executor::default(),
                 claiming.clone(),
@@ -457,7 +413,7 @@ impl Node {
     }
 
     /// Asks a processor's unit on `holding` for `step`, in the request that `request` makes of it and
-    /// over the stream the transport gives a request of its kind.
+    /// over its lane's joint stream.
     async fn ask_processor<M>(
         &self,
         holding: &Node,
@@ -466,24 +422,17 @@ impl Node {
     ) where
         M: InterconnectRequest<Response = PartitionTransitionResponse>,
     {
-        let answer = match M::STREAM {
-            RequestStream::Own => {
-                let _request = self.open::<M>().await;
-                holding.processors.take(step).await
-            }
-            RequestStream::Joint(unanswered) => {
-                let carrier = || ProcessorStream::<M> {
-                    asking: self.name.clone(),
-                    to_peer: Arc::clone(&self.to_peer),
-                    peer: Arc::clone(&holding.answering),
-                    carries: PhantomData,
-                };
-                self.processor_requests
-                    .ask(&holding.name, request(step), fewest(unanswered), carrier)
-                    .await
-                    .assured("the nodes stay connected until every request was answered")
-            }
+        let carrier = || ProcessorStream::<M> {
+            asking: self.name.clone(),
+            to_peer: Arc::clone(&self.to_peer),
+            peer: Arc::clone(&holding.answering),
+            carries: PhantomData,
         };
+        let answer = self
+            .processor_requests
+            .ask(&holding.name, request(step), (), carrier)
+            .await
+            .assured("the nodes stay connected until every request was answered");
         assert!(answer.result.is_ok(), "the unit takes every step");
     }
 
@@ -778,9 +727,8 @@ fn shuttle_a_forget_that_older_records_wait_for_passes_the_ones_that_wait_behind
         shuttle::future::block_on(async {
             let (results_of_first, relay_of_first) = mpsc::channel(RELAY_CAPACITY);
             let (results_of_second, relay_of_second) = mpsc::channel(RELAY_CAPACITY);
-            let streams = || CommandStreams::with_state_claims(PROCESSOR_KINDS);
-            let first = Node::over(streams(), "node-a", Some(results_of_first));
-            let second = Node::over(streams(), "node-b", Some(results_of_second));
+            let first = Node::new("node-a", Some(results_of_first));
+            let second = Node::new("node-b", Some(results_of_second));
             let mut nodes = TwoNodes {
                 first: Arc::clone(&first),
                 second: Arc::clone(&second),
