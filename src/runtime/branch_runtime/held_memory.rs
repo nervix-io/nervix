@@ -145,7 +145,7 @@ impl BranchRuntime {
                     domain: &self.domain,
                     kind: processor.kind,
                     node: &processor.processor,
-                    relay: &relay,
+                    relay,
                     physical_node_id,
                     direction: "sent",
                     branch: Some(branch),

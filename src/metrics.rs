@@ -27,7 +27,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     num::NonZeroU64,
-    time::{Duration, UNIX_EPOCH},
+    time::Duration,
 };
 
 use arch_into::ArchInto as _;
@@ -1639,7 +1639,7 @@ impl RollingHistograms {
         }
     }
 
-    fn to_snapshot(&mut self, _series_started_at: Instant) -> RollingHistogramsSnapshot {
+    fn capture_snapshot(&mut self, _series_started_at: Instant) -> RollingHistogramsSnapshot {
         if let Some(now) = current_wall_unix_nanos() {
             let mut pruned = self
                 .wall_1m
@@ -2057,7 +2057,11 @@ impl HistogramSeries {
             domain_started_at_nanos: optional_domain_timestamp(&self.domain_started_at_nanos),
             domain_last_at_nanos: optional_domain_timestamp(&self.domain_last_at_nanos),
             rolling_rates: None,
-            rolling_histograms: Some(self.rolling_histograms.lock().to_snapshot(self.started_at)),
+            rolling_histograms: Some(
+                self.rolling_histograms
+                    .lock()
+                    .capture_snapshot(self.started_at),
+            ),
             bucket_counts: Vec::new(),
             count: 0,
             sum: 0.0,
@@ -6549,9 +6553,20 @@ fn current_wall_unix_seconds() -> Option<f64> {
 ///
 /// A host clock set before 1970, or past the year 2262, has no `i64` nanosecond reading. Rates and
 /// ages derived from it are simply not reported for as long as that holds.
+///
+/// Shuttle does not model elapsed wall time, so under `feature = "shuttle"` this returns a fixed
+/// timestamp rather than reading the OS clock; otherwise a 10-second wall-clock bucket crossing
+/// mid-DFS changes the number of held-memory atomic updates between executions and breaks
+/// deterministic replay.
+#[cfg(feature = "shuttle")]
+fn current_wall_unix_nanos() -> Option<i64> {
+    Some(1_700_000_000_000_000_000)
+}
+
+#[cfg(not(feature = "shuttle"))]
 fn current_wall_unix_nanos() -> Option<i64> {
     let duration = nervix_primitives::time::system_time()
-        .duration_since(UNIX_EPOCH)
+        .duration_since(std::time::UNIX_EPOCH)
         .ok()?;
     i64::try_from(duration.as_nanos()).ok()
 }
@@ -6561,6 +6576,12 @@ fn current_wall_unix_nanos() -> Option<i64> {
 /// The conversion inherits [`current_wall_unix_nanos`]'s range, and it also declines an instant so
 /// far in the past that its offset does not fit. Both mean the same thing to the caller: this
 /// sample carries no wall-clock timestamp.
+#[cfg(feature = "shuttle")]
+fn wall_unix_nanos_from_instant(_instant: Instant) -> Option<i64> {
+    current_wall_unix_nanos()
+}
+
+#[cfg(not(feature = "shuttle"))]
 fn wall_unix_nanos_from_instant(instant: Instant) -> Option<i64> {
     let now = current_wall_unix_nanos()?;
     let elapsed = i64::try_from(instant.elapsed().as_nanos()).ok()?;
