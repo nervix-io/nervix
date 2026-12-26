@@ -215,6 +215,7 @@ class InventoryTests(unittest.TestCase):
             "endpoint-acknowledgement-body",
             "relay-channel-lifetimes",
             "partition-follower-rounds",
+            "wasm-reset-backlog",
             "interconnect-slot-lifetimes",
             "interconnect-relay-parts",
             "runtime-checkpoint-description-wire",

@@ -792,10 +792,14 @@ rebinding decisions cannot publish competing schedules.
 The coordinator engages a branch-selective gate on every live node for each input relay of the
 processor. A one-branch gate waits for dispatches already admitted to that branch and leaves sibling
 branches open; the unparametrized and all-branches forms select their complete declared scope. The owner
-then drains accepted input and stops each selected branch task at its serialized callback boundary.
-Completed callbacks and their buffered output are finalized once through the ordinary output,
-save, and acknowledgement paths. Work still suspended on a materialized dependency is
+then drains the input that has reached it and stops each selected branch task at its serialized
+callback boundary. Completed callbacks and their buffered output are finalized once through the
+ordinary output, save, and acknowledgement paths. Work still suspended on a materialized dependency is
 discarded with the old task and negatively acknowledged, and old timeout handles are cancelled.
+Input that a relay had accepted before the gate closed and that reaches the owner later [waits for the
+reset](./wasm-state.md#input-during-a-reset) and then runs once, in order. A reset of every branch
+covers a branch that is [moving to another partition](./wasm-state.md#branches-that-are-moving) as
+well.
 
 Before changing durable state, the owner creates a fresh guest for every selected live branch,
 runs initialization without restoring saved state, and captures its initial save in memory. A
@@ -807,19 +811,23 @@ execution reference:
 
 1. `Publishing` advances the selected branch generation in the Raft-backed schedule. The coordinator
    asks every live replica to install the new state identity before it asks the owner, while the
-   selected relay scope remains gated. This ordered local activation does not wait on the ordinary
+   selected relay scope remains gated, and it asks the owner only once the owner's node has applied
+   the commit. This ordered local activation does not wait on the ordinary
    cluster runtime-revision barrier, because an owner that cannot start its fresh guests leaves that
    same barrier incomplete. Every node also installs the committed schedule on its own, so an owner
    can be ahead of a slower replica, which copies the new generation once it has installed it too.
    This is the point of no return: checkpoints and replica state of the replaced generation can no
    longer address current state.
 2. The owner makes each fresh guest's first save the newest save of the new generation, in memory,
-   and installs the selected fresh branch tasks. The coordinator then publishes `Ready` and releases
-   the gates. No replica and no disk is waited for: the lifecycle and the saves of the new lifetime
-   are copied afterwards, as those of any branch.
+   and installs the selected fresh branch tasks. The coordinator then publishes `Ready`, activates it
+   in the same way, and releases the gates once the owner has carried it out. An owner whose node is
+   still behind when the gates open by themselves at `ENTITY_GATE_DEADLINE` ends the reset on its own.
+   No replica and no disk is waited for: the lifecycle and the saves of the new lifetime are copied
+   afterwards, as those of any branch.
 
 A failure before `Publishing` preserves the previous lifetime. A failure after it reports that the
-reset is committed but not usable and leaves the scope fenced. Repeating the same execution
+reset is committed but not usable and leaves the scope fenced: once the gate has opened, the owner
+refuses the scope's input. Repeating the same execution
 reference resumes the same generation and starts the branches that have not started; it does not
 start another lifetime. Restart, leadership change, and owner recovery read the published phase and
 follow the same path. Offline replicas catch up under the new generation, and a stale former owner,

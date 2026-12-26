@@ -6304,6 +6304,12 @@ test-chaos-traded-keys:
 test-chaos-new-keys:
     exec bash scripts/chaos/tests/new-keys-self-test.sh
 
+# Run the reset-moving-keys option checks, its records and what it waits for, how it holds its readings
+# until the reset begins, how its rounds correct that time, which rounds without a reset follow, and its
+# strict verdict without the other external harness checks.
+test-chaos-reset-moving-keys:
+    exec bash scripts/chaos/tests/reset-moving-keys-self-test.sh
+
 # Run the backup-moving-keys option checks, its record generator and expected orders, the placement
 # it relies on, the end of the change it reads and its strict verdict without the other external
 # harness checks.

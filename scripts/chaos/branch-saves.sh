@@ -227,20 +227,8 @@ branch_saves_crash() {
 
 # Reads every result TOPIC holds into FILE, in the order they came.
 branch_saves_read_topic() {
-    local topic="$1"
-    local file="$2"
-    local end
-    end="$(topic_end_offset "${topic}")" \
-        || recovery_fail observation "the end of ${topic} could not be read"
-    if ((end > 0)); then
-        kcat -q -b broker:9092 -C -t "${topic}" -p 0 -o beginning -c "${end}" \
-            >"${file}" 2>"${file%.ndjson}.stderr" \
-            || recovery_fail observation "the results of ${topic} could not be read"
-    else
-        : >"${file}"
-    fi
-    [[ "$(wc -l <"${file}")" -eq "${end}" ]] \
-        || recovery_fail observation "${topic} did not give its ${end} results"
+    burst_load_read_topic "$1" "$2" \
+        || recovery_fail observation "the results of $1 could not be read"
 }
 
 # Reads the accepted records into CASE_DIR/accepted.ndjson and every result the window's topic holds

@@ -2814,6 +2814,16 @@ scenario = "A promoted replica retains its guest saves when recovery precedes sc
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
+coverage = "Three in-process nodes pause forced-recovery publication while the former owner stores newer guest saves and replica acknowledgements are held. Blocking store and interconnect locks are tracked; async acknowledgement and publication gates are untracked."
+examples = 1
+feature = "tests/features/cluster/forced_recovery_schedule.feature"
+id = "scenario.forced-recovery-confirmation-hold"
+invariant = "A prepared takeover does not let a newer replica save be confirmed to the former owner before the takeover can preserve it."
+invocation = "scenarios"
+scenario = "A prepared takeover does not confirm newer guest saves to the former owner"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
 coverage = "Under scheduling stress: replica store reopening, forced-recovery checkpoint selection and guest restoration during destination installation. Async application mutexes and installation watches are untracked."
 examples = 1
 feature = "tests/features/cluster/forced_recovery_schedule.feature"
@@ -2821,6 +2831,16 @@ id = "stress.forced-recovery-schedule"
 invariant = "A promoted replica preserves both confirmed guest saves when forced recovery observes the destination before its execution schedule is installed."
 invocation = "stress-restore-scenarios"
 scenario = "A promoted replica retains its guest saves when recovery precedes schedule installation"
+selections = ["deloxide-stress-restore"]
+
+[[workload]]
+coverage = "Under scheduling stress: three in-process nodes pause forced-recovery publication while newer guest saves await replica acknowledgement. Blocking store and interconnect locks are tracked; async acknowledgement and publication gates are untracked."
+examples = 1
+feature = "tests/features/cluster/forced_recovery_schedule.feature"
+id = "stress.forced-recovery-confirmation-hold"
+invariant = "A prepared takeover does not let a newer replica save be confirmed to the former owner before the takeover can preserve it."
+invocation = "stress-restore-scenarios"
+scenario = "A prepared takeover does not confirm newer guest saves to the former owner"
 selections = ["deloxide-stress-restore"]
 
 [[workload]]

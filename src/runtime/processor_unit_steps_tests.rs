@@ -238,27 +238,19 @@ async fn each_lane_reports_its_step_once_in_the_order_the_steps_end() {
 }
 
 #[nervix_primitives::test]
-async fn a_reset_step_holds_back_only_the_input_its_scope_reaches() {
-    let alpha = string_branch_key("tenant", "alpha");
-    let beta = string_branch_key("tenant", "beta");
-    let scope = WasmStateResetScope::Branch(
-        alpha
-            .as_ref()
-            .assured("the fixture key is present")
-            .fingerprint(),
-    );
+async fn a_reset_step_pauses_no_input_of_its_unit() {
     let mut steps = UnitSteps::new();
-    steps.start_unit_step(StepReach::Reset(scope), endless_step());
+    steps.start_unit_step(
+        StepReach::Reset(WasmStateResetScope::AllBranches),
+        endless_step(),
+    );
 
-    assert!(
-        steps.holds_back(&alpha),
-        "a reset holds back the input of the branch it resets"
+    assert_eq!(
+        steps.reset_scope(),
+        Some(WasmStateResetScope::AllBranches),
+        "the step names the branches it replaces, whose input waits elsewhere"
     );
-    assert!(
-        !steps.holds_back(&beta),
-        "a reset leaves the input of every other branch flowing"
-    );
-    assert!(!steps.pauses_input(), "a reset pauses no other input");
+    assert!(!steps.pauses_input(), "a reset pauses no input of its unit");
     assert!(
         !steps.visits_whole_unit(),
         "a reset is not a visit of every branch"
@@ -989,8 +981,9 @@ impl Holder {
 /// a unit of another epoch are not ready, a key it does not hold is not held, and a released key
 /// answers with its released state. A forget of either is taken on the spot, and answered with the
 /// wait for a stored list without the key. A step for a key another step is changing, a running key
-/// while a step changes single branches or a running reset reaches it, and any key while a
-/// checkpoint visits every branch waits for that step.
+/// while a step changes single branches, and any key while a checkpoint visits every branch waits
+/// for that step. The unit is not ready for a step of a key whose guest state a WASM state reset is
+/// replacing, whichever of the reset's steps runs.
 #[nervix_primitives::test]
 async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
     let holder = Holder::new();
@@ -1116,23 +1109,35 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
         "a running key waits while another step changes single branches",
     );
     let mut steps = UnitSteps::new();
-    steps.start_unit_step(
-        StepReach::Reset(WasmStateResetScope::Branch(
-            running
-                .as_ref()
-                .assured("the fixture key is present")
-                .fingerprint(),
-        )),
-        endless_step(),
-    );
-    holder.assert_release_waits(
+    moves.follow_reset(Some(WasmStateResetScope::AllBranches));
+    for replaced in [&running, &changing] {
+        let (request, answer) = holder.release(replaced);
+        let refused = holder.answer_at_once(
+            &mut instances,
+            &mut steps,
+            Some(&mut moves),
+            request,
+            answer,
+        );
+        assert!(
+            refused.is_err(),
+            "a unit is not ready to release a key whose guest state a reset replaces"
+        );
+        holder.assert_refused_at_rest(&mut instances, &mut steps, &mut moves, replaced);
+    }
+    let (request, answer) = holder.release(&absent);
+    let not_held = holder.answer_at_once(
         &mut instances,
         &mut steps,
-        &mut moves,
-        &running,
-        "a running key waits while a reset reaches it",
+        Some(&mut moves),
+        request,
+        answer,
     );
-    holder.assert_refused_at_rest(&mut instances, &mut steps, &mut moves, &running);
+    assert!(
+        matches!(not_held, Ok(PartitionClaimOutcome::NotHeld)),
+        "a key the unit does not hold is not held during a reset either"
+    );
+    moves.follow_reset(None);
     let mut steps = UnitSteps::new();
     steps.start_unit_step(StepReach::WholeUnit, endless_step());
     holder.assert_release_waits(

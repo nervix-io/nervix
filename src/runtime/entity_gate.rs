@@ -27,6 +27,7 @@ mod drain;
 mod freeze;
 mod hand_over;
 mod move_relays;
+mod reset_gate;
 
 #[cfg(test)]
 use freeze::FrozenUnit;
@@ -36,6 +37,7 @@ pub(in crate::runtime) use freeze::{
 pub(in crate::runtime) use hand_over::HandOver;
 pub(in crate::runtime) use move_relays::NodeQuiesceInputs;
 use move_relays::{MoveRelays, QuiesceInputs};
+pub(in crate::runtime) use reset_gate::WasmStateResetGate;
 
 /// How the owner of a task it stops waits for that task. A task has no time limit of its own: only
 /// the operation that stops it has one, set by whoever started that operation, and the operation
@@ -2033,10 +2035,19 @@ impl Runtime {
         self.operation_holding(unit).is_some()
     }
 
-    /// An operation that holds `unit` on this node, if one does. A node has one hold for each
-    /// change and each planned move in flight that it takes part in, and none of them reads this
-    /// on the path of a message.
+    /// An operation that holds `unit` on this node, if one does.
     fn operation_holding(&self, unit: &DomainNodeUnitRef) -> Option<Arc<EntityGateOperation>> {
+        self.operation_over(unit, |_| true)
+    }
+
+    /// An operation that holds `unit` on this node and whose scope `applies` accepts, if one does.
+    /// A node has one hold for each change, each planned move and each WASM state reset in flight
+    /// that it takes part in, and none of them reads this on the path of a message.
+    fn operation_over(
+        &self,
+        unit: &DomainNodeUnitRef,
+        applies: impl Fn(&EntityGateScope) -> bool,
+    ) -> Option<Arc<EntityGateOperation>> {
         let member = NodeUnitRef::new(unit.entity.node.clone(), unit.unit);
         for entry in self.inner.entity_gate_holds.iter() {
             let operation = entry.value();
@@ -2044,6 +2055,7 @@ impl Runtime {
             // A hold whose lease ended is on its way out of the registry and holds nothing up.
             if scope.domain == unit.entity.domain
                 && scope.targets.contains(&member)
+                && applies(scope)
                 && !operation.has_ended()
             {
                 return Some(operation.clone());

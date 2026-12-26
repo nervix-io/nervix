@@ -332,6 +332,12 @@ prepare the revision, waits no longer for one that left the live set, and ends w
 that is cancelled or its session ends. See [Summaries In
 DESCRIBE](state-inspection.md#summaries-in-describe).
 
+A coordinated reset of WASM guest state uses an authoritative barrier among the nodes that own the
+state. Before the leader asks these owners to act on a phase of the reset it has committed, it waits
+until each of them has applied that phase. The wait ends with the reset's gate, and an owner that is
+still behind then acts on the phase on its own. See [Coordinated
+Reset](wasm-state.md#coordinated-reset).
+
 Runtime activation has two explicit phases. First, every required node applies the authoritative
 models, schedules, clocks, resource bindings, and stopped or running lifecycle state and reports
 `prepared` for that revision. Only after the preparation barrier may running-domain ingestors and
