@@ -16443,6 +16443,42 @@ fn then_link_broke_under_request(world: &mut ScenarioWorld, node_id: String, req
     );
 }
 
+#[when(expr = "the next state transfer on node {string} pauses after its first chunk")]
+fn when_state_transfer_pauses_after_first_chunk(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .pause_state_transfer_after_first_chunk_on(crate::common::cluster::node_name(&node_id));
+}
+
+#[then(expr = "within {string} the state transfer pause on node {string} is reached")]
+async fn then_state_transfer_pause_is_reached(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node_id: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let bound = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    nervix_primitives::time::timeout(
+        bound,
+        world
+            .fault_injection
+            .wait_for_state_transfer_chunk_pause(&crate::common::cluster::node_name(&node_id)),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("node '{node_id}' did not reach its state transfer pause within {duration}")
+    });
+}
+
+#[when(expr = "the state transfer pause on node {string} is released")]
+fn when_state_transfer_pause_is_released(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .release_state_transfer_chunk_pause(&crate::common::cluster::node_name(&node_id));
+}
+
 #[then(expr = "node {string} refused a subscription interest visibility check")]
 fn then_node_refused_interest_visibility_check(world: &mut ScenarioWorld, node_id: String) {
     let node_id = expand_placeholders(world, &node_id);
