@@ -129,11 +129,12 @@ CREATE PROMETHEUS ENDPOINT order_metrics ON telemetry PATH '/metrics';
 
 Every live node that runs the domain serves the address. `GET` succeeds with `200` and the
 Prometheus text media type `text/plain; version=0.0.4; charset=utf-8`. An endpoint with no
-registered measurements serves an empty body. `PROMETHEUS EXPOSITION EMITTER`s publish `COUNTER`
-and `GAUGE` families onto the endpoint on the node that owns the emitter; other live nodes serve
-an empty exposition for that emitter. Every exposed series carries Nervix's `domain` and `emitter`
-labels alongside any user-declared `LABELS`, and two emitters in one domain may share a metric
-family name when their kind, `HELP`, and label names agree. The node's own `nervix_*` metrics are
+registered measurements serves an empty body. `PROMETHEUS EXPOSITION EMITTER`s publish `COUNTER`,
+`GAUGE`, and `HISTOGRAM` families onto the endpoint on the node that owns the emitter; other live
+nodes serve an empty exposition for that emitter. Every exposed series carries Nervix's `domain`
+and `emitter` labels alongside any user-declared `LABELS`, and two emitters in one domain may share
+a metric family name when their kind, `HELP`, label names, and (for histograms) bucket upper bounds
+agree. The node's own `nervix_*` metrics are
 served by its observability listener at `/metrics`. A VHOST configured for TLS uses the HTTPS
 listener. Other methods receive `405`. A withdrawn route returns `404` once the node has installed
 its route table.

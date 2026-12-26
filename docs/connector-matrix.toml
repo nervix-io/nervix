@@ -166,7 +166,7 @@ emit_headers = "Exposition metrics carry labeled numeric samples in Prometheus t
 emit_locator = "The referenced PROMETHEUS ENDPOINT owns the host and path scraped by Prometheus, and METRIC names the exposed metric family; this body has no separate external-name locator."
 envelope = "This implementation updates in-memory Prometheus series directly from VALUES and LABELS; it declares no per-record envelope clauses."
 external_code = "Rows are validated and applied in memory to the endpoint's Prometheus registry; no external service answers with a code."
-mirror = "PROMETHEUS EXPOSITION exposes counter and gauge families on a domain PROMETHEUS ENDPOINT for scraping; PROMETHEUS QUERY polls an external Prometheus HTTP query API."
+mirror = "PROMETHEUS EXPOSITION exposes counter, gauge, and histogram families on a domain PROMETHEUS ENDPOINT for scraping; PROMETHEUS QUERY polls an external Prometheus HTTP query API."
 properties = "This entity declares no typed PROPERTIES block; metric values and labels are declared in VALUES and LABELS."
 
 [position]

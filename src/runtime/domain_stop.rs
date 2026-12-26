@@ -473,10 +473,16 @@ impl Runtime {
         self.observe_stopping_intake(domain, &mut view);
         for fanout in self.inner.relay_boundary_fanouts.iter() {
             if &fanout.key().domain == domain {
+                let (in_motion, held) = fanout.value().outstanding_work_for_stop();
                 view.add(
                     Some(entity_of(fanout.key())),
                     StopWaitKind::RelayBatches,
-                    count(fanout.value().outstanding_work_len()),
+                    count(in_motion),
+                );
+                view.add(
+                    Some(entity_of(fanout.key())),
+                    StopWaitKind::RelayBatchesHeld,
+                    count(held),
                 );
             }
         }

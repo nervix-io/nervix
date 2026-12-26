@@ -6254,6 +6254,11 @@ test-chaos-moved-timers:
 test-chaos-stopped-timers:
     exec bash scripts/chaos/tests/stopped-timers-self-test.sh
 
+# Run the unplaced-reader option checks, its fixture generator and its strict verdict without the
+# other external harness checks.
+test-chaos-unplaced-reader:
+    exec bash scripts/chaos/tests/unplaced-reader-self-test.sh
+
 # Run the credential-renewal option checks, its in-place file replacement, its certificate probe
 # against local TLS 1.3 servers that ask for a client certificate, and its verdict over passing,
 # symptomatic and unjudgeable evidence, without the other external harness checks or Docker.
