@@ -154,8 +154,10 @@ Every other wait of a shutdown has a bound of its own:
   deadline passes, or when the node it is for took it or left the cluster. For a Kafka position kept
   with `OFFSET BY DOMAIN` the assigned state replicas answer. A replica that lost this node before it
   could answer does so once the two can reach each other again.
-- As its task ends, each emitter lets an attempt a retry just began run to its outcome and finishes
-  what its client holds, both within the domain drain timeout, as a domain's stop gives it.
+- Once the save begins confirming that a domain rests, retrying emitters begin no further retry
+  attempts (and remain at rest once the node's local sources have closed). As its task ends, each
+  emitter lets any attempt already on the wire run to its outcome and finishes what its client
+  holds, both within the domain drain timeout, as a domain's stop gives it.
 - The release of the cordon the moves set waits for what remains of the shutdown timeout, and for
   at least four Raft heartbeats, as [Releasing The Drain Cordon](#releasing-the-drain-cordon)
   describes.
@@ -1280,6 +1282,14 @@ published schedule. A batch a relay owner routed to it for a moved consumer, and
 runtime afterwards, finds no attached consumer and fails its attached acknowledgements, so the
 ingestor redelivers the record to the new owner rather than committing it; see
 [Consumers That Leave The Receiver](interconnect.md#consumers-that-leave-the-receiver).
+
+What the moved runtime still holds leaves along the routes it had before it stops. State is another
+matter. The new owner went on from an earlier copy, so nobody keeps what this node still adds. From
+when it starts to apply the schedule, the node therefore refuses each row that would end there, such
+as one a window would count or a WASM guest would save, and the row's source sends it again to the
+new owner. [The holds of a schedule swap](data-plane-concurrency.md#the-holds-of-a-schedule-swap)
+names the rows this covers and who refuses them. Rows the node confirmed before that are lost with
+its state, as after a crash.
 
 Forced recovery is the path that publishes a schedule when the source cannot participate. It stages
 the destination's checkpoint inventory under the destination's process incarnation and the

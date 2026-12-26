@@ -207,6 +207,7 @@ enum ChoiceTarget : ubyte {
   EmitterMySqlTableReference,
   EmitterMongoDbCollectionReference,
   EmitterIcebergTableReference,
+  EmitterPrometheusExpositionReference,
   EmitterIcebergCatalog,
   EmitterCodec,
   EmitterCompatibleInputRelay,

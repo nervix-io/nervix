@@ -202,6 +202,10 @@ pub(super) struct BranchRuntime {
     /// The node's installed remote acknowledgement timing, kept from the branch's creation. Work the
     /// branch holds reads its committed alive interval here once it waits.
     pub(super) remote_ack_timing: SharedRemoteAckTiming,
+    /// What the handle of a processor's unit told it of its end and of its state, which the
+    /// branch's task binds as it starts. The branch of an ingestor or a reingestor has no such
+    /// unit.
+    pub(super) unit_tenure: Option<watch::Receiver<UnitTenure>>,
 }
 
 pub(super) struct BranchRuntimeMetrics {
@@ -612,6 +616,15 @@ impl BranchDispatchLanes {
 }
 
 impl BranchRuntime {
+    /// Whether what the branch still adds to its state is lost, because another node has gone on
+    /// from an earlier copy of it.
+    pub(super) fn leaves_state_behind(&self) -> bool {
+        match &self.unit_tenure {
+            Some(tenure) => UnitTenure::loses_state(tenure),
+            None => false,
+        }
+    }
+
     pub(super) fn refresh_domain_routing(&mut self) -> Result<(), Report<DomainRoutingError>> {
         if self.routing.is_none() {
             self.routing = self.runtime.domain_routing_cache(&self.domain);

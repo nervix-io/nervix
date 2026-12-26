@@ -55,7 +55,7 @@ use super::super::{
 };
 use crate::{
     application::test_fixtures::{TestCertificateAuthority, test_interconnect},
-    registry::{EntitySwapExecution, OwnershipFingerprints, SwapStopOrder},
+    registry::{EntitySwapExecution, OwnershipFingerprints, StateLeftBehind, SwapStopOrder},
     runtime::{
         BranchTemplate, DomainExecution, EntityGateLease, ProcessorRuntimeContext,
         ProcessorUnitRead, RelayBroadcast, RelayDispatchGate, RelayRecordBatch, RelayRuntimeFanIn,
@@ -488,6 +488,7 @@ impl PlannedMove {
             gate_relays: Vec::new(),
             forced_recovery_relays: Vec::new(),
             stop_order: SwapStopOrder::default(),
+            state_left_behind: StateLeftBehind::default(),
         };
         let failed = self
             .runtime
@@ -1255,6 +1256,7 @@ impl ReportingUnit {
             epoch: PartitionEpochNumber::FIRST.next(),
             current: RelayPartitioning::of_partitions(Partitions::FourGrownFromTwo.resolved()),
             previous: RelayPartitioning::of_partitions(Partitions::Two.resolved()),
+            holding: BTreeSet::new(),
             unit: moved.claimant,
         };
         Self::start_as(runtime, moved.claimant, Some(transition))
@@ -2754,7 +2756,7 @@ async fn a_move_copies_no_owner_that_was_replaced_while_the_copy_waited() {
         next_subject.clone(),
         Some(ParametrizerPartition::new(
             next_subject.clone(),
-            nonzero_capacity(1),
+            Some(nonzero_capacity(1)),
             WAIT,
             Vec::new(),
             tenant_order(),

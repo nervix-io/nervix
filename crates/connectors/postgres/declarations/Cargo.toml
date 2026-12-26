@@ -1,0 +1,16 @@
+[package]
+description = "Driver-free declaration contract for the PostgreSQL connector"
+edition.workspace = true
+license-file.workspace = true
+name = "nervix-connector-postgres-declarations"
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+error-stack = { workspace = true }
+meticulous = { workspace = true }
+nervix-connector-declarations = { workspace = true }
+strum = { workspace = true, features = ["derive"] }
+url = { workspace = true }

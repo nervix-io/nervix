@@ -43,6 +43,11 @@
 )]
 
 mod ingestor;
+impl nervix_connector::ConnectorDeclarations for NatsSubjectEmitter {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        nervix_connector_nats_declarations::NatsDeclarations::DEFINED_NAMES;
+}
+
 impl nervix_connector::EmitterConnector for NatsSubjectEmitter {
     const KIND: nervix_models::EmitterEntityKind = Self::KIND;
     type Plan = NatsSubjectEmitterConfig;
@@ -74,12 +79,16 @@ pub use ingestor::{
 pub(crate) use ingestor::{NatsSubscriptionCapacity, PENDING_LOSS_SIGNALS};
 use meticulous::OptionExt as _;
 use nervix_connector::{
-    ConfiguredDeadline, EmitterFinish, EmitterFinishError, EmitterFinishResult, EmitterHost,
-    EmitterLifecycle, EmitterOpenError, EmitterRecord, EmitterRecordId, EmitterStartResult,
-    EmitterWriteError, ParsedRetryPolicy, PerRecordOutcome, RecordEmitter, RejectedEmitterMember,
+    ClientConfigReader, ConfiguredDeadline, EmitterFinish, EmitterFinishError, EmitterFinishResult,
+    EmitterHost, EmitterLifecycle, EmitterOpenError, EmitterRecord, EmitterRecordId,
+    EmitterStartResult, EmitterWriteError, ParsedRetryPolicy, PerRecordOutcome, RecordEmitter,
+    RejectedEmitterMember,
 };
+use nervix_connector_nats_declarations::NatsDeclarations;
 use nervix_execution::Executor;
-use nervix_models::{ClientConfigEntry, ConnectorKind, NatsPublishSubjectName};
+use nervix_models::{
+    ClientConfigEntry, ConnectorKind, EmitterEntityCapabilities, NatsPublishSubjectName,
+};
 use nervix_primitives::{
     sync::{
         StdArc,
@@ -460,7 +469,8 @@ impl NatsSubjectEmitter {
         // Read before the client connects, so a value that breaks the deadline rule fails the
         // start as configuration whether or not the server answers.
         let write_timeout = Self::write_timeout(&config.config)?;
-        let (refusals, refused) = NatsRefusals::channel(Self::KIND.external_outcomes());
+        let (refusals, refused) =
+            NatsRefusals::channel(EmitterEntityCapabilities::external_outcomes_of(Self::KIND));
         let prepared = Self::prepare_client(
             &host.executor(),
             &config.config,
@@ -482,7 +492,8 @@ impl NatsSubjectEmitter {
     fn write_timeout(
         config: &[ClientConfigEntry],
     ) -> EmitterStartResult<Option<ConfiguredDeadline>> {
-        ConfiguredDeadline::timeout(config).change_context(EmitterOpenError::InvalidConfiguration {
+        let reader = ClientConfigReader::for_connector::<NatsDeclarations>(config);
+        ConfiguredDeadline::timeout(reader).change_context(EmitterOpenError::InvalidConfiguration {
             connector: ConnectorKind::Nats.keyword(),
         })
     }
@@ -719,8 +730,8 @@ mod tests {
 
     use async_nats::connection::State;
     use meticulous::ResultExt as _;
-    use nervix_connector::{DeadlineElapsed, EmitterFinishError};
-    use nervix_models::{DeadlineKey, Timestamp};
+    use nervix_connector::{ClientConfigKey, DeadlineElapsed, EmitterFinishError};
+    use nervix_models::Timestamp;
 
     use super::*;
     use crate::subject::scripted_server::{DownServer, ScriptedServer, close_client};
@@ -761,7 +772,10 @@ mod tests {
                 },
             ],
             policy,
-            NatsRefusals::channel(NatsSubjectEmitter::KIND.external_outcomes()).0,
+            NatsRefusals::channel(EmitterEntityCapabilities::external_outcomes_of(
+                NatsSubjectEmitter::KIND,
+            ))
+            .0,
             nervix_connector::ClientReceiveStop::default(),
         )
         .await;
@@ -835,8 +849,9 @@ mod tests {
         }
         let write_timeout = NatsSubjectEmitter::write_timeout(&entries)
             .expect("the checks configure a valid timeout_ms");
-        let (refusals, refused) =
-            NatsRefusals::channel(NatsSubjectEmitter::KIND.external_outcomes());
+        let (refusals, refused) = NatsRefusals::channel(
+            EmitterEntityCapabilities::external_outcomes_of(NatsSubjectEmitter::KIND),
+        );
         let prepared = NatsSubjectEmitter::prepare_client(
             &nervix_execution::Executor::default(),
             &entries,
@@ -871,8 +886,9 @@ mod tests {
                 value: "1048576".into(),
             },
         ];
-        let (refusals, refused) =
-            NatsRefusals::channel(NatsSubjectEmitter::KIND.external_outcomes());
+        let (refusals, refused) = NatsRefusals::channel(
+            EmitterEntityCapabilities::external_outcomes_of(NatsSubjectEmitter::KIND),
+        );
         let prepared = NatsSubjectEmitter::prepare_client(
             &nervix_execution::Executor::default(),
             &entries,
@@ -1096,7 +1112,7 @@ mod tests {
         let elapsed = failure
             .downcast_ref::<DeadlineElapsed>()
             .expect("the failure names the deadline the write ran out of");
-        assert_eq!(elapsed.key, DeadlineKey::Timeout);
+        assert_eq!(elapsed.key, &ClientConfigKey::TIMEOUT);
         assert_eq!(elapsed.bound, Duration::from_millis(200));
         assert_eq!(printable_description(&failure), Some(elapsed.to_string()));
     }
@@ -1570,7 +1586,7 @@ mod tests {
         }])
         .expect("1500 ms is a valid deadline")
         .expect("the client sets timeout_ms");
-        assert_eq!(configured.key(), DeadlineKey::Timeout);
+        assert_eq!(configured.key(), &ClientConfigKey::TIMEOUT);
         assert_eq!(configured.bound(), Duration::from_millis(1500));
 
         let omitted =

@@ -63,6 +63,13 @@ branches asks the partition's owner first whether that table is current:
   the copy lacks ends, as [Window Acknowledgements And
   Recovery](processors.md#window-acknowledgements-and-recovery) describes for a window.
 
+A relay that keeps materialized state can meet the same problem with a single record. Suppose its
+server has lost contact with the partition's owner, and the branch `beta` begins. A third server
+that still reaches both delivers the first record of `beta`. The relay keeps the record, so nothing
+is lost while the owner is away. From then on `SHOW ... STATE`, `DELETE ... STATE` and `UPDATE ...
+STATE` of that partition wait on the server for the owner's answer as well, so none of them leaves
+the record of `beta` out.
+
 While a partition count changes, the owner's answer also helps a unit to tell a branch that it has
 claimed from an outdated copy of it, as [Settling an installed
 claim](data-plane-concurrency.md#settling-an-installed-claim) describes.

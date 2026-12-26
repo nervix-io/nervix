@@ -64,6 +64,11 @@ impl RowRequestEmitter for OtelTracesEmitter {
     }
 }
 
+impl nervix_connector::ConnectorDeclarations for OtelTracesEmitter {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        nervix_connector_otel_declarations::OtelDeclarations::DEFINED_NAMES;
+}
+
 impl nervix_connector::EmitterConnector for OtelTracesEmitter {
     const KIND: nervix_models::EmitterEntityKind = Self::KIND;
     type Plan = OtelTracesEmitterConfig;

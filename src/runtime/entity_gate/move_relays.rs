@@ -314,4 +314,16 @@ impl NodeQuiesceCounters {
         }
         queued.iter().sum()
     }
+
+    /// The batches every relay this unit reads has queued for it and it has not taken. A reading of
+    /// this count and then of the unit's work misses none, as with a planned move's.
+    pub(in crate::runtime) fn queued(&self) -> usize {
+        let mut queued = Vec::new();
+        for reader in self.inputs.readers.load().iter() {
+            for queue in &reader.queues {
+                queued.push(queue.backlog.len());
+            }
+        }
+        queued.iter().sum()
+    }
 }

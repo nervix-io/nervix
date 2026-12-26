@@ -17,13 +17,16 @@ enum ProcessorTypeKind : ubyte {
   Array,
   Vec,
   Bytes,
-  Duration
+  Duration,
+  Decimal
 }
 
 table ProcessorType {
   kind:ProcessorTypeKind;
   element:ProcessorType;
   array_len:uint;
+  decimal_precision:ubyte;
+  decimal_scale:ubyte;
 }
 
 table ProcessorField {
@@ -128,5 +131,5 @@ table Message {
 }
 
 root_type Message;
-file_identifier "NVWZ";
-file_extension "nvwz";
+file_identifier "NVXA";
+file_extension "nvxa";
