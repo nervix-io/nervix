@@ -603,6 +603,11 @@ Keys then move one at a time, when they are needed:
   when the domain runs again.
 - A materialized relay's unit claims every row its catalog names as soon as it starts, since a row
   is read far more often than it is written.
+- A generator unit pauses behind the gate of the materialized relay it samples during the count
+  change — after every writer of that relay has drained — and flushes what its routes buffered
+  before the swap. While a transition remains open, whenever a key leaves its former partition, that
+  partition's generator unit flushes any rows it had already buffered for the key before removing
+  the key's route buffers.
 - A record that `REQUIRED WAIT` held in the old partition when its key moved is refused, and its
   source sends it again to the new partition.
 - A key that never reappears expires by its TTL, and its state leaves the unit that holds it. An
