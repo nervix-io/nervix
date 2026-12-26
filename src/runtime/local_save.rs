@@ -158,6 +158,29 @@ struct SavePasses {
     last_flushes: BTreeMap<DomainName, super::domain_drain::DomainMotion>,
 }
 
+/// Test driver exposing one domain's production [`SaveDrain`] step progression without running the
+/// full shutdown supervisor loop.
+#[cfg(test)]
+#[derive(Debug)]
+pub(in crate::runtime) struct TestSaveDrain {
+    drain: SaveDrain,
+    passes: SavePasses,
+}
+
+#[cfg(test)]
+impl TestSaveDrain {
+    pub(in crate::runtime) fn new() -> Self {
+        Self {
+            drain: SaveDrain::Releasing,
+            passes: SavePasses::default(),
+        }
+    }
+
+    pub(in crate::runtime) fn advance(&mut self, runtime: &Runtime, domain: &DomainName) -> bool {
+        runtime.advance_save_drain(domain, &mut self.drain, &mut self.passes)
+    }
+}
+
 impl SavePasses {
     /// Forgets the flushes requested before the save registered. A pass its registration started
     /// compares no motion with them: work that entered a buffer while the save was not registered
@@ -461,18 +484,20 @@ impl Runtime {
                 false
             }
             SaveDrainStep::Confirm => {
-                // Rest retrying emitters before taking the confirming motion and starting the
-                // confirming generation, so no new retry starts after the save confirms rest.
+                // Rest timed processor units and retrying emitters before recording the confirming
+                // motion so any timer turn or retry attempt already begun shows as work in motion,
+                // while later ones stay in saved state or held for teardown.
+                self.begin_saved_rest(domain);
                 self.note_stopping_emitters(domain, StoppingEmitters::Rest);
-                let view = self.observe_stopping_domain(domain);
-                if view.moving() {
+                let before_flush = self.observe_stopping_domain(domain);
+                if before_flush.moving() {
                     self.release_saved_work(domain, passes);
                     *drain = SaveDrain::Releasing;
                     return false;
                 }
                 // The motion is the one of a view that showed nothing moving, so whatever arrives
                 // before the generation starts still counts as movement.
-                let mut motion = view.motion;
+                let mut motion = before_flush.motion;
                 loop {
                     *drain = SaveDrain::Confirming { motion };
                     self.force_flush_domain(domain);
@@ -1199,5 +1224,71 @@ mod tests {
             *created_clock.follow_stopping().borrow(),
             DomainStopping::EveryNode
         );
+    }
+
+    #[nervix_primitives::test]
+    async fn a_saving_node_rests_timed_units_when_confirming_and_re_releases_if_work_started() {
+        let runtime = Runtime::default();
+        let domain = domain("saved_timers");
+        let window = NodeRef::new(ModelKind::WindowProcessor, named::<ModelName>("totals"));
+        let unit = NodeUnitRef::new(window.clone(), Unit::SINGLE);
+        let mut revision = test_execution_revision(&domain, Vec::new());
+        crate::runtime::test_fixtures::place_test_units(
+            &mut revision,
+            &window,
+            [Unit::SINGLE],
+            &named("node-1"),
+        );
+        install_unpaced_test_domain(&runtime, &domain);
+        install_test_domain_revision(
+            &runtime,
+            &domain,
+            revision,
+            DomainRoutingSnapshot::default(),
+        );
+        let (commands, _unanswered) = mpsc::channel(1);
+        let ended = nervix_primitives::task::spawn(async {});
+        runtime
+            .inner
+            .executions
+            .get_mut(&domain)
+            .assured("the execution was installed above")
+            .node_tasks
+            .insert(unit.clone(), scheduled_unit_without_reads(commands, ended));
+
+        let _save = runtime.begin_local_save(DomainsElsewhere::Every);
+        let mut drain = SaveDrain::Releasing;
+        let mut passes = SavePasses::default();
+
+        // Confirming puts the window to rest and marks the domain clock lifecycle resting.
+        assert!(runtime.advance_save_drain(&domain, &mut drain, &mut passes));
+        assert_eq!(drain, SaveDrain::Rested);
+        let course = runtime
+            .inner
+            .executions
+            .get(&domain)
+            .assured("the execution stays installed")
+            .node_tasks
+            .get(&unit)
+            .assured("the window task stays installed")
+            .current_course();
+        assert_eq!(course, UnitCourse::Rests);
+        assert!(
+            runtime
+                .domain_clock_lifecycle(&domain)
+                .assured("the domain clock lifecycle stays installed")
+                .units_rest()
+        );
+
+        // If work is admitted while the save enters Confirm, it returns to Releasing while keeping
+        // the timed unit on UnitCourse::Rests.
+        let counters = runtime.node_quiesce_counters(&domain, window);
+        let work = NodeQuiesceWorkGuard::begin(counters);
+        let mut second_drain = SaveDrain::Releasing;
+        assert!(!runtime.advance_save_drain(&domain, &mut second_drain, &mut passes));
+        assert_eq!(second_drain, SaveDrain::Releasing);
+        drop(work);
+        assert!(runtime.advance_save_drain(&domain, &mut second_drain, &mut passes));
+        assert_eq!(second_drain, SaveDrain::Rested);
     }
 }

@@ -52,6 +52,9 @@ const RELAY_ROOM: usize = 4;
 /// The runtime revision whose application paused the domain, for a change that rebuilds it.
 const PAUSED_AT: u64 = 7;
 
+/// The runtime revision whose application started the domain's stop.
+const STOPPING_AT: u64 = 11;
+
 /// The node that runs the window when a check starts.
 fn source() -> ClusterNodeName {
     named("node-1")
@@ -751,6 +754,120 @@ impl ChangedWindow {
             .let_units_run_on(&self.domain, Some(PAUSED_AT + 1));
     }
 
+    /// Marks the domain as stopping at `began_at` while keeping its held clock at `opened_at()`,
+    /// before any concurrent timer advance begins.
+    fn enter_stopping(&self, began_at: u64) {
+        let mut state = unpaced_domain_state(self.domain.as_str());
+        state.status = nervix_models::DomainStatus::Stopping;
+        let authority = DomainClockAuthority::assigned(
+            nervix_models::DomainClockAuthorityRevision::INITIAL,
+            nervix_models::ClusterNodeIdentity::new(
+                named("test-clock-authority"),
+                nervix_models::ClusterNodeIncarnation::new(1),
+            ),
+        );
+        self.node.sync_committed_domains(
+            began_at,
+            &BTreeMap::from([(self.domain.clone(), state)]),
+            &BTreeMap::from([(self.domain.clone(), authority)]),
+        );
+        self.clock().hold(opened_at());
+    }
+
+    /// Runs the production stop-drain confirmation and settle loop until a round rests, consuming
+    /// any batch emitted before confirmation so the relay never backpressures the drain.
+    async fn drain_stop_until_rest(&mut self, began_at: u64) {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            self.collect_ready_results();
+            let confirming = self.node.confirm_stopping_domain(&self.domain, began_at);
+            if confirming.moving() {
+                nervix_primitives::task::yield_now().await;
+                continue;
+            }
+            let settled = self.settle_stop().await;
+            if settled.rests_since(&confirming) {
+                return;
+            }
+        }
+    }
+
+    async fn settle_stop(&mut self) -> nervix_interconnect::domain_stop::StopDrainStatus {
+        let mut settling = pin!(self.node.settle_stopping_domain(&self.domain, |_| {}));
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            nervix_primitives::select! {
+                biased;
+                batch = self.output.results.recv() => {
+                    let batch = batch.assured("the fixture's template keeps the relay open");
+                    self.counts.append(&mut WindowOutput::counted_rows(batch));
+                }
+                settled = &mut settling => return settled,
+            }
+        }
+    }
+
+    /// Runs the production local-save drain until it rests, consuming any batch emitted before
+    /// confirmation.
+    async fn drain_save_until_rest(&mut self) {
+        let mut drain = crate::runtime::local_save::TestSaveDrain::new();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            self.collect_ready_results();
+            if drain.advance(&self.node, &self.domain) {
+                return;
+            }
+            nervix_primitives::task::yield_now().await;
+        }
+    }
+
+    fn collect_ready_results(&mut self) {
+        while let RelayTryRecv::Batch(batch) = self.output.results.try_recv() {
+            self.counts.append(&mut WindowOutput::counted_rows(batch));
+        }
+    }
+
+    /// Tears the stopped or saved domain execution down, closing the old relay beside the branch
+    /// and leaving a fresh relay ready for `START` / restart.
+    async fn end_and_reopen_output(self) -> Self {
+        self.node
+            .withdraw_domain_execution(&self.domain, None, Some(&source()))
+            .assured("the node runs the execution the check installed");
+        let Self {
+            mut fixture,
+            domain,
+            acme,
+            node,
+            slot,
+            output,
+            mut counts,
+        } = self;
+        let closing = nervix_primitives::task::spawn(output.close());
+        let branch = slot
+            .live()
+            .assured("the check runs the window's branch until it ends it");
+        fixture
+            .end_branch(
+                &node,
+                &domain,
+                &acme,
+                branch,
+                ProcessorBranchStopMode::Detach,
+            )
+            .await;
+        counts.append(&mut closing.await.assured("the relay's owner runs to its end"));
+        let output = fixture.build_output(&node, &domain);
+        Self {
+            fixture,
+            domain,
+            acme,
+            node,
+            slot,
+            output,
+            counts,
+        }
+    }
+
     /// Every result that reached a relay of the window, once no branch can send another.
     async fn results(self) -> Vec<RuntimeValue> {
         self.release().await;
@@ -998,6 +1115,66 @@ async fn a_drop_ends_the_wait_for_the_result_a_removed_branch_owes() {
     assert_eq!(window.results().await, Vec::new());
 }
 
+/// A window falls due after a STOP confirmed and rested it, before teardown ends its branch. The
+/// branch leaves the due result in saved state, and START sends it exactly once.
+#[nervix_primitives::test]
+async fn a_stopped_window_keeps_a_result_due_after_confirmation_for_start() {
+    let mut window = ChangedWindow::open().await;
+    window.enter_stopping(STOPPING_AT);
+    window.drain_stop_until_rest(STOPPING_AT).await;
+    window.fall_due().await;
+    assert_eq!(
+        window.counts,
+        Vec::new(),
+        "a resting window sends nothing during stop teardown"
+    );
+    let window = window.end_and_reopen_output().await;
+    window.continue_here().await;
+    assert_eq!(window.results().await, one_result());
+}
+
+/// A STOP confirms and rests a window, the window falls due while resting, and then the STOP is
+/// cancelled. The window wakes up and sends the due result once, and a late confirm of the
+/// cancelled stop leaves it alone.
+#[nervix_primitives::test]
+async fn a_cancelled_stop_wakes_a_resting_window_to_send_what_fell_due() {
+    let mut window = ChangedWindow::open().await;
+    window.enter_stopping(STOPPING_AT);
+    window.drain_stop_until_rest(STOPPING_AT).await;
+    window.fall_due().await;
+    assert_eq!(window.counts, Vec::new());
+    window
+        .node
+        .let_units_run_on(&window.domain, Some(STOPPING_AT + 1));
+    window
+        .node
+        .confirm_stopping_domain(&window.domain, STOPPING_AT);
+    window.take_a_turn().await;
+    window.end_branch_in(ProcessorBranchStopMode::Detach).await;
+    assert_eq!(window.results().await, one_result());
+}
+
+/// An orderly node save confirms and rests timed windows before tearing the domain down, so a
+/// window that falls due after confirmation stays in saved state and emits once after restart.
+#[nervix_primitives::test]
+async fn a_saved_window_keeps_a_result_due_after_confirmation_for_restart() {
+    let mut window = ChangedWindow::open().await;
+    window.node.close_local_intake();
+    window
+        .node
+        .mark_node_saving(crate::runtime::local_save::DomainsElsewhere::Every);
+    window.drain_save_until_rest().await;
+    window.fall_due().await;
+    assert_eq!(
+        window.counts,
+        Vec::new(),
+        "a resting window sends nothing during orderly node save teardown"
+    );
+    let window = window.end_and_reopen_output().await;
+    window.continue_here().await;
+    assert_eq!(window.results().await, one_result());
+}
+
 #[cfg(feature = "shuttle")]
 mod shuttle_checks {
     use nervix_model_harness::shuttle::check_spinning_interleavings;
@@ -1025,6 +1202,14 @@ mod shuttle_checks {
         /// A pause lets the units rest until the window's time ran out. The partition removes the
         /// branch just as the domain runs on.
         RemovalAfterARest,
+        /// A domain STOP confirms that nothing moves, tears the domain down, and START restores it.
+        Stop,
+        /// A domain STOP confirms that nothing moves, then is called off while a stale confirm
+        /// races the resume.
+        CancelledStop,
+        /// An orderly node save confirms that nothing moves, tears the domain down, and restart
+        /// restores it.
+        LocalSave,
     }
 
     /// Invariant: the window's result reaches its relay exactly once. The domain's clock reaches the
@@ -1038,6 +1223,21 @@ mod shuttle_checks {
 
     async fn one_result_leaves(change: Change) {
         let mut window = ChangedWindow::open().await;
+        match change {
+            Change::Stop | Change::CancelledStop => window.enter_stopping(STOPPING_AT),
+            Change::LocalSave => {
+                window.node.close_local_intake();
+                window
+                    .node
+                    .mark_node_saving(crate::runtime::local_save::DomainsElsewhere::Every);
+            }
+            Change::Move(_)
+            | Change::MoveCalledOff
+            | Change::ReplacementInAMove
+            | Change::Replacement
+            | Change::Rebuild
+            | Change::RemovalAfterARest => {}
+        }
         let clock = window.clock();
         let time = nervix_primitives::task::spawn(async move { clock.hold(due_at()) });
         match change {
@@ -1087,6 +1287,30 @@ mod shuttle_checks {
                 ChangedWindow::assert_stopped(window.removal().await);
                 running_on.await.assured(MODEL_TASK_JOINS);
             }
+            Change::Stop => {
+                window.drain_stop_until_rest(STOPPING_AT).await;
+                window = window.end_and_reopen_output().await;
+                time.await.assured(MODEL_TASK_JOINS);
+                window.continue_here().await;
+            }
+            Change::CancelledStop => {
+                window.drain_stop_until_rest(STOPPING_AT).await;
+                window
+                    .node
+                    .let_units_run_on(&window.domain, Some(STOPPING_AT + 1));
+                window
+                    .node
+                    .confirm_stopping_domain(&window.domain, STOPPING_AT);
+                time.await.assured(MODEL_TASK_JOINS);
+                window.take_a_turn().await;
+                window.end_branch_in(ProcessorBranchStopMode::Detach).await;
+            }
+            Change::LocalSave => {
+                window.drain_save_until_rest().await;
+                window = window.end_and_reopen_output().await;
+                time.await.assured(MODEL_TASK_JOINS);
+                window.continue_here().await;
+            }
         }
         assert_eq!(
             window.results().await,
@@ -1128,5 +1352,20 @@ mod shuttle_checks {
     #[test]
     fn shuttle_a_result_due_at_rest_leaves_once_from_a_branch_removed_as_its_domain_runs_on() {
         one_result_leaves_whenever_the_window_falls_due(Change::RemovalAfterARest);
+    }
+
+    #[test]
+    fn shuttle_a_result_due_while_a_stop_confirms_and_ends_the_domain_leaves_once() {
+        one_result_leaves_whenever_the_window_falls_due(Change::Stop);
+    }
+
+    #[test]
+    fn shuttle_a_result_due_during_a_cancelled_stop_leaves_once() {
+        one_result_leaves_whenever_the_window_falls_due(Change::CancelledStop);
+    }
+
+    #[test]
+    fn shuttle_a_result_due_while_a_saving_node_confirms_and_stops_leaves_once() {
+        one_result_leaves_whenever_the_window_falls_due(Change::LocalSave);
     }
 }

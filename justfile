@@ -6249,6 +6249,12 @@ test-chaos-relocated-chain:
 test-chaos-moved-timers:
     exec bash scripts/chaos/tests/moved-timers-self-test.sh
 
+# Run the stopped-timers option checks, its load generator, its node placement, its target STOP
+# timing, its expected results, its count of windows due during round STOPs and its strict verdict
+# without the other external harness checks.
+test-chaos-stopped-timers:
+    exec bash scripts/chaos/tests/stopped-timers-self-test.sh
+
 # Run the unplaced-reader option checks, its fixture generator and its strict verdict without the
 # other external harness checks.
 test-chaos-unplaced-reader:

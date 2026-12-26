@@ -2187,10 +2187,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/domain_stop/__fuzz__/domain_stop__wire_properties__bolero_domain_stop_messages_round_trip/corpus"
-domain_version = 5
+domain_version = 6
 features = []
 id = "domain-stop-wire"
-invariant = "A domain stop's drain questions of every step, pending and answered node views with entries of every wait kind for an entity or the whole domain, report questions and every report answer with cuts of every kind, and every failed answer, retain complete values through the drain exchange's production duplex codec, with zero/full-width counts, obligations, motion and start versions."
+invariant = "A domain stop's drain questions of every step with their beginning revision, pending and answered node views with entries of every wait kind for an entity or the whole domain, report questions and every report answer with cuts of every kind, and every failed answer, retain complete values through the drain exchange's production duplex codec, with zero/full-width beginning revisions, counts, obligations, motion and start versions."
 manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-interconnect"
@@ -6897,10 +6897,10 @@ test_target = "test:connectors"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/runtime_state__replication_properties__bolero_intake_unit_requests_preserve_their_selection/corpus"
-domain_version = 42
+domain_version = 43
 features = []
 id = "interconnect-intake-units"
-invariant = "The bounded unary and duplex codecs preserve the gate's whole-entity or exact-unit selection, the drain exchange's opening, the question of every kind (entity with its own identity, its hold and every step, paused domain with its revision, both steps and the processors whose state ends, in order, every backup cut step, drop report with and without its end, partition transition with its epoch and asked units, record delivery with its graph nodes, publication rehearsal with its revision and every step) and the cancellation identity, every pending and answered reading of every kind, a paused domain's with and without what it reads at rest, and every failed answer, release's settled revision, and the unit of an ingestor describe request. All admission charges are released."
+invariant = "The bounded unary and duplex codecs preserve the gate's whole-entity or exact-unit selection, the drain exchange's opening, the question of every kind (entity with its own identity, its hold and every step, paused domain with its revision, both steps and the processors whose state ends, in order, every domain stop step with its beginning revision, every backup cut step, drop report with and without its end, partition transition with its epoch and asked units, record delivery with its graph nodes, publication rehearsal with its revision and every step) and the cancellation identity, every pending and answered reading of every kind, a paused domain's with and without what it reads at rest, and every failed answer, release's settled revision, and the unit of an ingestor describe request. All admission charges are released."
 manifest = "Cargo.toml"
 max_input_bytes = 128
 package = "nervix-interconnect"

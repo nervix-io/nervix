@@ -76,6 +76,7 @@ Usage:
   just chaos run paused-endpoint --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-requests --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-confirmations --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run stopped-timers --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-retry --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run iceberg-commit-drop --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run paused-subscriber --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -392,6 +393,9 @@ stopped-confirmations  Four domain STOPs, each of which delivers the records an 
                        Kafka source that waits for their delivery runs on another node, behind a slow
                        link, judged strictly: the source has confirmed everything once the STOP
                        answers, and every record is delivered exactly once (three-node)
+stopped-timers  Eight domain STOPs while open windows behind a slow-flushing junction fall due
+                between the stop's confirmation and teardown on another node behind a slow link,
+                judged strictly: no cut reported, every result once after START (three-node)
 stopped-retry  Three domain STOPs while an HTTP emitter on a delayed node retries against a down
                destination that recovers during teardown, after the Kafka source on another node
                has already closed, judged strictly: every record is delivered exactly once after
@@ -503,7 +507,7 @@ case "${command_name}" in
                 | held-rows | resumed-owner | moved-relay-order | reset-moving-keys | backup-moving-keys)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            moved-timers | unplaced-reader)
+            moved-timers | stopped-timers | unplaced-reader)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             *)
