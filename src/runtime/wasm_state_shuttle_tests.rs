@@ -559,13 +559,16 @@ async fn an_evicted_branch_beside_a_replica(branch: OwnedBranch) {
         "an evicted branch leaves no stored checkpoint behind"
     );
     assert!(
-        branch
+        !branch
             .runtime
             .inner
-            .state_replication_routing
-            .assigned_request(&branch.placement, &named(OWNER))
-            .is_none(),
-        "an evicted branch leaves no active replication route"
+            .replicated_wasm_processor_states
+            .contains_key(&branch.placement),
+        "an evicted branch leaves no retained guest state entry"
+    );
+    assert!(
+        branch.describe(None).await.is_none(),
+        "an evicted branch answers no replica"
     );
 
     let copy = branch

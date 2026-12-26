@@ -96,10 +96,14 @@ pub(in crate::runtime) struct LinkedBranches {
 
 impl LinkedBranches {
     pub(super) fn empty(order: BranchKeyOrder) -> Self {
+        #[cfg(feature = "shuttle")]
+        let entries = GenericHashMap::with_hasher(ahash::RandomState::with_seeds(0, 0, 0, 0));
+        #[cfg(not(feature = "shuttle"))]
+        let entries = GenericHashMap::default();
         Self {
             order,
             decided: 0,
-            entries: GenericHashMap::default(),
+            entries,
             sorted: GenericOrdMap::new(),
         }
     }
@@ -153,9 +157,9 @@ impl LinkedBranches {
             .filter_map(|(key, entry)| Some((key, entry.decision.as_mut()?)))
     }
 
-    /// Every branch this node holds parts for (decided or still stopping), in no particular order.
-    pub(in crate::runtime) fn held(&self) -> impl Iterator<Item = (&BranchKey, &BranchViewEntry)> {
-        self.entries.iter()
+    /// Every branch this node holds parts for (decided or still stopping), in key order.
+    pub(in crate::runtime) fn held_parts(&self) -> impl Iterator<Item = &BranchParts> {
+        self.sorted.values().map(SortedBranch::parts)
     }
 
     /// The keys of the decided branches in their order.
