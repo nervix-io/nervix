@@ -1,8 +1,8 @@
-//! A WASM guest that a test compiles from a few instructions.
+//! WASM guests that a test compiles: from their whole source, or from a few instructions.
 //!
 //! Layer: test harness.
-//! - **Owns.** A guest whose every export succeeds, except those whose instructions a test chooses, and
-//!   what an instance of one of its branches starts from.
+//! - **Owns.** The compilation of a test's guest, and a guest whose every export succeeds, except those
+//!   whose instructions a test chooses, with what an instance of one of its branches starts from.
 //! - **Depends on.** The WASM runtime and the runtime's test names.
 //! - **Must not know.** What a test does with the guest.
 
@@ -12,6 +12,22 @@
 )]
 
 use super::*;
+
+/// `wat` compiled as the module of a WASM processor.
+pub(in crate::runtime) async fn compiled_wasm_guest(
+    executor: &nervix_execution::Executor,
+    wat: String,
+) -> WasmCompiledBranchProcessor {
+    let runtime = nervix_wasm::WasmRuntime::new(nervix_wasm::WasmRuntimeConfig::default())
+        .assured("the default WASM runtime configures");
+    let compiled = runtime
+        .compile_processor(executor, wat)
+        .await
+        .assured("the fixture module compiles");
+    WasmCompiledBranchProcessor {
+        compiled: Arc::new(compiled),
+    }
+}
 
 /// A compiled guest of the unparametrized `counting_guest` processor, with what an instance of one
 /// of its branches starts from.
@@ -77,16 +93,8 @@ impl CountingGuest {
             )
             "#
         );
-        let runtime = nervix_wasm::WasmRuntime::new(nervix_wasm::WasmRuntimeConfig::default())
-            .assured("the default WASM runtime configures");
-        let compiled = runtime
-            .compile_processor(executor, wat)
-            .await
-            .assured("the fixture module compiles");
         Self {
-            compiled: WasmCompiledBranchProcessor {
-                compiled: Arc::new(compiled),
-            },
+            compiled: compiled_wasm_guest(executor, wat).await,
             module: WasmBranchModule {
                 processor: named("counting_guest"),
                 branch: None,

@@ -78,21 +78,7 @@ replaced_state_let_copy_follow() {
 # Uploads FILE of the suite's fixtures/KIND folder as the next version of RESOURCE, which must be
 # VERSION.
 replaced_state_upload() {
-    local resource="$1"
-    local kind="$2"
-    local file="$3"
-    local version="$4"
-    local directory="${artifact_dir}/fixtures/${kind}"
-    mkdir -p "$(dirname "${directory}/${file}")"
-    cp "${script_dir}/fixtures/${kind}/${file}" "${directory}/${file}"
-    chmod -R a+rX "${directory}"
-    sha256sum "${directory}/${file}" >"${replaced_state_dir}/${resource}-${version}.sha256"
-    compose run --rm --no-deps -v "${directory}:/chaos-resource:ro" admin \
-        nervix-cli --server "http://${cli_host}:47391" --domain "${branch_saves_domain}" \
-        --password "${CHAOS_PASSWORD}" --command "UPLOAD RESOURCE ${resource} VERSION '/chaos-resource';" \
-        >"${replaced_state_dir}/${resource}-${version}.txt" 2>&1 || true
-    grep -Fxq "uploaded resource version ${version}" "${replaced_state_dir}/${resource}-${version}.txt" \
-        || recovery_fail setup "${file} was not uploaded as version ${version} of ${resource}; see replaced-state/${resource}-${version}.txt"
+    recovery_upload_resource "${replaced_state_dir}" "${branch_saves_domain}" "$@"
 }
 
 # Gives the new domain the inferencer's model, as two versions with the same content, and the guest.

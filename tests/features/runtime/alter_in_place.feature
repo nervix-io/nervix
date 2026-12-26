@@ -255,7 +255,7 @@ Feature: Altering an ingestor or an emitter in place
       """
     And these Plexus commands fail with "found PROPERTIES"
       """
-      ALTER SQS QUEUE EMITTER publishing SET PROPERTIES {'content_type' = 'application/json'};
+      ALTER SQS QUEUE EMITTER publishing SET PROPERTIES {content_type = 'application/json'};
       """
     And these Plexus commands are executed on the leader node
       """
