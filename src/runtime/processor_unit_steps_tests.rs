@@ -830,6 +830,7 @@ impl Holder {
             epoch: PartitionEpochNumber::FIRST.next(),
             current: RelayPartitioning::of_partitions(partitions(nonzero_ext::nonzero!(8u16))),
             previous: RelayPartitioning::of_partitions(partitions(nonzero_ext::nonzero!(4u16))),
+            holding: Default::default(),
             unit,
         };
         let mut template = junction_branch_template("route_orders", "orders");

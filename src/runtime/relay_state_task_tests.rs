@@ -497,6 +497,7 @@ async fn start_claimant(runtime: &Runtime) -> ClaimantFixture {
         epoch: PartitionEpochNumber::FIRST.next(),
         current: partitioning(8),
         previous: partitioning(4),
+        holding: Default::default(),
         unit,
     };
     let PreparedUnit {
@@ -786,6 +787,7 @@ async fn prepare_holder(runtime: &Runtime, sibling_value: Option<i64>) -> Prepar
         epoch,
         current: partitioning(8),
         previous: partitioning(4),
+        holding: Default::default(),
         unit: holder,
     };
     let mut held = vec![(string_branch_key("tenant", "beta"), relay_row(41, 1))];
@@ -853,6 +855,7 @@ async fn prepare_inherited_holder(
         epoch: PartitionEpochNumber::FIRST.next(),
         current: inherited(8),
         previous: inherited(4),
+        holding: Default::default(),
         unit: Unit::partition(1),
     };
     let epoch = transition.epoch;

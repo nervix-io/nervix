@@ -217,6 +217,7 @@ impl ChangingRelay {
                     epoch: self.epoch,
                     current: partitioning(5),
                     previous: partitioning(3),
+                    holding: Default::default(),
                     unit,
                 }),
                 parked_capacity: 2,

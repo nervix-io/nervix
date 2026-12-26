@@ -153,6 +153,7 @@ impl MovingUnit {
             epoch: PartitionEpochNumber::FIRST.next(),
             current: partitions(8),
             previous: partitions(4),
+            holding: Default::default(),
             unit,
         };
         let mut template = junction_branch_template("route_orders", "orders");
