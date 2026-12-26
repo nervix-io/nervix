@@ -653,12 +653,16 @@ fn creation_heads_beginning_pa_offer_the_paced_domain_and_the_parametrizer() {
 
 #[test]
 fn alter_client_config_patch_parses_completes_and_round_trips() {
-    let statement = "ALTER CLIENT broker SET CONFIG { 'client.id' = 'new-reader' } EMITTER { \
-                     'linger.ms' = 15 };";
+    let statement = "ALTER KAFKA CLIENT broker SET CONFIG { 'client.id' = 'new-reader' } EMITTER \
+                     { 'linger.ms' = 15 };";
     for (prefix, expected) in [
-        ("ALTER CLIENT ", "ref:client"),
-        ("ALTER CLIENT broker ", "SET CONFIG"),
-        ("ALTER CLIENT broker SET CONFIG { ", "config_key"),
+        ("ALTER ", "KAFKA CLIENT"),
+        ("ALTER KAFKA CLIENT ", "ref:client"),
+        ("ALTER KAFKA CLIENT broker ", "SET CONFIG"),
+        ("ALTER KAFKA CLIENT broker ", "SET INGESTOR"),
+        ("ALTER KAFKA CLIENT broker ", "SET EMITTER"),
+        ("ALTER KAFKA CLIENT broker SET CONFIG { ", "\"client.id\""),
+        ("ALTER KAFKA CLIENT broker SET CONFIG { ", "config_key"),
     ] {
         let suggestions = suggest_statement(prefix, prefix.len());
         assert!(
@@ -666,13 +670,31 @@ fn alter_client_config_patch_parses_completes_and_round_trips() {
             "{prefix:?} should offer {expected}, got {suggestions:?}",
         );
     }
+    let kafka_ops = suggest_statement(
+        "ALTER KAFKA CLIENT broker ",
+        "ALTER KAFKA CLIENT broker ".len(),
+    );
+    assert!(
+        !kafka_ops
+            .iter()
+            .any(|suggestion| suggestion == "SET MAX REQUESTS"),
+        "Kafka client alter must not offer SET MAX REQUESTS: {kafka_ops:?}"
+    );
+    assert!(
+        !kafka_ops.iter().any(|suggestion| suggestion == "SET QUERY"),
+        "Kafka client alter must not offer SET QUERY: {kafka_ops:?}"
+    );
     let parsed = parse_statement(statement).assured("a named client's config patch parses");
     let canonical = parsed
         .to_canonical_plexus()
         .assured("the client config patch has a canonical form");
     let reparsed = parse_statement(&canonical).assured("the canonical patch parses");
     assert_eq!(reparsed, parsed);
-    assert!(parse_statement("ALTER CLIENT broker SET CONFIG {};").is_err());
+    assert!(parse_statement("ALTER KAFKA CLIENT broker SET CONFIG {};").is_err());
+    assert!(parse_statement("ALTER KAFKA CLIENT broker SET MAX REQUESTS 2;").is_err());
+    assert!(
+        parse_statement("ALTER CLIENT broker SET CONFIG { 'client.id' = 'new-reader' };").is_err()
+    );
     assert!(
         parse_statement("ALTER CLIENT PRODUCER INGESTOR staged SET CONFIG { 'a' = 'b' };").is_err()
     );

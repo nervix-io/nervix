@@ -430,7 +430,7 @@ CREATE POSTGRES CLIENT postgres_main
 Change pool bounds with `DROP CLIENT` and `CREATE <CONNECTOR> CLIENT` in one transaction.
 A client that runtime entities reference is replaced together with them under the existing
 transactional quiesce contract. Use
-[`ALTER CLIENT`](plexus-overview.md#altering-client-settings) for individual `CONFIG` entries.
+[`ALTER <CONNECTOR> CLIENT`](plexus-overview.md#altering-client-settings) for individual `CONFIG` entries.
 
 ## ClickHouse connections
 
@@ -477,5 +477,6 @@ result is known. Further inserts, including those used to isolate a rejected row
 places.
 
 `DESCRIBE CLIENT` shows the configured limit and the answering node's current counts in use and
-waiting. `SHOW CREATE CLIENT` preserves the clause. A committed `ALTER CLIENT` installs the new
+waiting. `SHOW CREATE CLIENT` preserves the clause. A committed `ALTER HTTP CLIENT` or
+`ALTER CLICKHOUSE CLIENT` installs the new
 limit through the [configuration change lifecycle](control-plane.md#alter-lock-and-quiesce-classification).

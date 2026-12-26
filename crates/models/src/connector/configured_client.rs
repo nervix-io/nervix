@@ -140,6 +140,7 @@ impl ClientConfig {
 /// Changes the named client in the current domain.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize)]
 pub struct AlterClient {
+    pub connector: ConnectorKind,
     pub client: ClientName,
     pub operation: AlterClientOperation,
 }
@@ -153,6 +154,7 @@ pub enum AlterClientOperation {
 impl fmt::Debug for AlterClient {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut debug = formatter.debug_struct("AlterClient");
+        debug.field("connector", &self.connector);
         debug.field("client", &self.client);
         match &self.operation {
             AlterClientOperation::SetConfig(config) => {
@@ -178,16 +180,36 @@ impl fmt::Debug for AlterClient {
     nervix_lint,
     nervix::error_boundary(
         outcome,
-        reason = "applying a client config patch can refuse its target or duplicate keys"
+        reason = "applying a client config patch can refuse its target, connector kind or \
+                  duplicate keys"
     )
 )]
 pub enum AlterClientError {
-    #[error("ALTER CLIENT '{client}' requires the configured client of that name")]
-    WrongClient { client: ClientName },
-    #[error("ALTER CLIENT '{client}' requires at least one configuration entry")]
-    EmptyPatch { client: ClientName },
-    #[error("duplicate client config key '{key}' in ALTER CLIENT '{client}'")]
-    DuplicateKey { client: ClientName, key: String },
+    #[error("ALTER {connector} CLIENT '{client}' requires the configured client of that name")]
+    WrongClient {
+        client: ClientName,
+        connector: ConnectorKind,
+    },
+    #[error(
+        "ALTER {requested} CLIENT '{client}' cannot alter '{client}' because it is a {stored} \
+         client"
+    )]
+    WrongConnector {
+        client: ClientName,
+        requested: ConnectorKind,
+        stored: ConnectorKind,
+    },
+    #[error("ALTER {connector} CLIENT '{client}' requires at least one configuration entry")]
+    EmptyPatch {
+        client: ClientName,
+        connector: ConnectorKind,
+    },
+    #[error("duplicate client config key '{key}' in ALTER {connector} CLIENT '{client}'")]
+    DuplicateKey {
+        client: ClientName,
+        connector: ConnectorKind,
+        key: String,
+    },
     #[error(
         "MAX REQUESTS is only available on HTTP and ClickHouse clients, but '{client}' is \
          {connector}"
@@ -208,17 +230,26 @@ impl<Version> Model<Version> {
         let Some(client) = self.configured_client() else {
             return Err(Report::new(AlterClientError::WrongClient {
                 client: alter.client.clone(),
+                connector: alter.connector,
             }));
         };
         if client.name != &alter.client {
             return Err(Report::new(AlterClientError::WrongClient {
                 client: alter.client.clone(),
+                connector: alter.connector,
             }));
         }
         let connector = client.connector;
+        if connector != alter.connector {
+            return Err(Report::new(AlterClientError::WrongConnector {
+                client: alter.client.clone(),
+                requested: alter.connector,
+                stored: connector,
+            }));
+        }
         match &alter.operation {
             AlterClientOperation::SetConfig(config) => {
-                self.patch_client_config(&alter.client, config)
+                self.patch_client_config(&alter.client, alter.connector, config)
             }
             AlterClientOperation::SetMaxRequests(maximum) => {
                 match self {
@@ -248,6 +279,7 @@ impl<Version> Model<Version> {
     fn patch_client_config(
         &mut self,
         client: &ClientName,
+        connector: ConnectorKind,
         patch: &ClientConfig,
     ) -> error_stack::Result<(), AlterClientError> {
         let mut changes = Vec::new();
@@ -260,6 +292,7 @@ impl<Version> Model<Version> {
                     })
                     .change_context(AlterClientError::DuplicateKey {
                         client: client.clone(),
+                        connector,
                         key: entry.key.clone(),
                     }));
                 }
@@ -269,6 +302,7 @@ impl<Version> Model<Version> {
         if changes.is_empty() {
             return Err(Report::new(AlterClientError::EmptyPatch {
                 client: client.clone(),
+                connector,
             }));
         }
 
@@ -596,5 +630,74 @@ mod tests {
                 maximum: nonzero!(3u32),
             }
         );
+    }
+
+    #[test]
+    fn apply_client_alter_checks_connector_and_preserves_stored_model_on_mismatch() {
+        use super::{
+            AlterClient, AlterClientError, AlterClientOperation, ClientConfig, ClientConfigEntry,
+        };
+        use crate::{ClientName, ConnectorKind, CreateClientHttp, CreateClientKafka, Model};
+
+        let name = ClientName::try_from("orders_api").assured("valid client name");
+        let original: Model<u64> = Model::ClientHttp(CreateClientHttp {
+            labels: Default::default(),
+            name: name.clone(),
+            max_requests: None,
+            mount: None,
+            config: ClientConfig::from(vec![ClientConfigEntry {
+                key: "timeout_ms".to_owned(),
+                value: "5000".to_owned(),
+            }]),
+        });
+        let mut model = original.clone();
+        let mismatch = AlterClient {
+            connector: ConnectorKind::Kafka,
+            client: name.clone(),
+            operation: AlterClientOperation::SetConfig(ClientConfig::from(vec![
+                ClientConfigEntry {
+                    key: "client.id".to_owned(),
+                    value: "wrong".to_owned(),
+                },
+            ])),
+        };
+        let error = model
+            .apply_client_alter(&mismatch)
+            .expect_err("mismatched connector must be refused");
+        assert!(matches!(
+            error.current_context(),
+            AlterClientError::WrongConnector {
+                requested: ConnectorKind::Kafka,
+                stored: ConnectorKind::Http,
+                ..
+            }
+        ));
+        let rendered = format!("{error:#}");
+        assert!(rendered.contains("orders_api"), "{rendered}");
+        assert!(rendered.contains("KAFKA"), "{rendered}");
+        assert!(rendered.contains("HTTP"), "{rendered}");
+        assert_eq!(model, original);
+
+        let mut kafka: Model<u64> = Model::ClientKafka(CreateClientKafka {
+            labels: Default::default(),
+            name: name.clone(),
+            mount: None,
+            config: ClientConfig::default(),
+        });
+        let unsupported_limit = AlterClient {
+            connector: ConnectorKind::Kafka,
+            client: name,
+            operation: AlterClientOperation::SetMaxRequests(nonzero!(2u32)),
+        };
+        let limit_error = kafka
+            .apply_client_alter(&unsupported_limit)
+            .expect_err("direct Model construction with SetMaxRequests on Kafka must be refused");
+        assert!(matches!(
+            limit_error.current_context(),
+            AlterClientError::RequestLimitUnsupported {
+                connector: ConnectorKind::Kafka,
+                ..
+            }
+        ));
     }
 }

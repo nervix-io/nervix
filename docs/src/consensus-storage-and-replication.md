@@ -724,9 +724,9 @@ expression-only SQS FIFO groups. A deduplicator Model carries its named key sche
 construction, an inferencer Model its state schema, `INITIALIZE` and `SAVE` records and the
 `INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` and a
 `JSON_VALUE` or `TRY_JSON_VALUE` read the result type it wrote, if any. The dedicated database
-owns exactly four current keyspaces: `raft_3b7ded2945efcab9_logs`,
-`raft_3b7ded2945efcab9_meta`, `raft_3b7ded2945efcab9_state` and
-`raft_3b7ded2945efcab9_snapshots`, named by the stored-shape marker `3b7ded2945efcab9` ([Keyspace
+owns exactly four current keyspaces: `raft_1003cbd50cc05d02_logs`,
+`raft_1003cbd50cc05d02_meta`, `raft_1003cbd50cc05d02_state` and
+`raft_1003cbd50cc05d02_snapshots`, named by the stored-shape marker `1003cbd50cc05d02` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -756,7 +756,7 @@ whose signaling data exists only on its WebSockets variant, the parametrizer par
 resolved parametrization of the committed Models carries, and the partition epoch the
 committed Models record for every parametrizer whose count changed. It identifies
 the current statement shape as well, which the statements a transaction keeps are stored in:
-`ALTER PARAMETRIZER` and `DESCRIBE INFERENCER` among those statements, a `SET LABELS` whose one edit
+`ALTER PARAMETRIZER`, connector-kinded `ALTER <CONNECTOR> CLIENT` and `DESCRIBE INFERENCER` among those statements, a `SET LABELS` whose one edit
 sets and removes keys, an `ALTER INGESTOR` or `ALTER EMITTER` operation that
 changes one part of its entity's body (`SET RATE LIMIT` and `DROP RATE LIMIT` among them), an envelope clause or the properties, one part of a
 construction where it stands, or a list of error arms, including the typed `payload` expression scope and a
@@ -772,7 +772,7 @@ the record of each of its units](#domain-schedule-records). Record-family tag `M
 MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
 generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming
 that generation clears. Its state metadata
-requires the current `ClusterState` encoding, 112. It retains the ordered `ON RESPONSE` arms of HTTP
+requires the current `ClusterState` encoding, 113. It retains the ordered `ON RESPONSE` arms of HTTP
 poll ingestors and emitters, each with its `WHERE JAQ` condition and `CODE JAQ` program, the
 `RESPONSE FORMAT` and `MAX RESPONSE SIZE` they read a body in, and the required `ANY` action. Stored
 expressions carry the conversion function

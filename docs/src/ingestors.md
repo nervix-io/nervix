@@ -2139,7 +2139,7 @@ ingestor starts. Until it exists, `DESCRIBE INGESTOR` reports
 `misconfigured: KAFKA topic '<topic>' does not exist`, and the ingestor starts reading once the
 topic becomes available. A refused login, denied access to the topic or
 consumer group, or an unknown partition also appears under `misconfigured`. Use
-[`ALTER CLIENT`](plexus-overview.md#altering-client-settings) to correct the client's credentials.
+[`ALTER KAFKA CLIENT`](plexus-overview.md#altering-client-settings) to correct the client's credentials.
 A client that signs in with an OIDC token (`sasl.mechanism = 'OAUTHBEARER'` with
 `sasl.oauthbearer.method = 'oidc'`) treats a token request that its token endpoint refuses, or that
 fails before an answer, as a refused login, even when the refusal gives no reason. librdkafka asks
@@ -3380,7 +3380,7 @@ Creating a `NATS SUBJECT` ingestor that reads through `orders_writer` fails with
 in the same way when it moves such an entity to a client that sets the key, and when it adds the key
 to a client such an entity already uses. Give the ingestor a client of its own without the key. A
 second client opens no additional connection, because every NATS ingestor instance and emitter
-connects by itself. `ALTER CLIENT` cannot remove a key, so to take a limit away from an entity, move
+connects by itself. `ALTER NATS CLIENT` cannot remove a key, so to take a limit away from an entity, move
 the entity to another client with `SET CLIENT`.
 
 Both ingestors preserve header order, including repeated names separated by other headers.

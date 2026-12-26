@@ -292,36 +292,126 @@ fn request_limit_round_trips_and_rejects_counts_outside_its_range() {
 }
 
 #[test]
-fn alter_client_completes_and_parses_both_supported_changes() {
-    let prefix = "ALTER CLIENT destination ";
-    assert_offers_exactly(
-        prefix,
-        &[
-            "SET MAX REQUESTS 2",
-            "SET CONFIG {'key' = 'value'}",
-            "SET INGESTOR {'key' = 'value'}",
-            "SET EMITTER {'key' = 'value'}",
-            "SET QUERY {'key' = 'value'}",
-        ],
-    );
+fn alter_client_heads_are_offered_and_connector_less_alter_is_refused() {
+    let suggestions = crate::statement::suggest_statement("ALTER ", "ALTER ".len());
+    for (connector, _) in every_client() {
+        let head = format!("{} CLIENT", connector.keyword());
+        assert!(
+            suggestions.contains(&head),
+            "ALTER should offer {head}: {suggestions:?}"
+        );
+    }
+    assert!(refused(
+        "ALTER CLIENT destination SET CONFIG {'key' = 'value'};"
+    ));
+    assert!(refused("ALTER CLIENT destination SET MAX REQUESTS 2;"));
+}
 
-    let Ok(Statement::AlterClient(limit)) =
-        crate::statement::parse_statement("ALTER CLIENT destination SET MAX REQUESTS 2;")
-    else {
-        panic!("the client request limit can be altered");
-    };
-    assert!(matches!(
-        limit.operation,
-        AlterClientOperation::SetMaxRequests(maximum) if maximum.get() == 2
-    ));
-    let Ok(Statement::AlterClient(settings)) =
-        crate::statement::parse_statement("ALTER CLIENT destination SET CONFIG {'key' = 'value'};")
-    else {
-        panic!("client configuration can still be altered");
-    };
-    assert!(matches!(
-        settings.operation,
-        AlterClientOperation::SetConfig(_)
-    ));
-    assert!(refused("ALTER CLIENT destination SET MAX REQUESTS 0;"));
+#[test]
+fn every_declared_client_alters_and_completes_only_its_declared_blocks_keys_and_options() {
+    for (connector, declaration) in every_client() {
+        let keyword = connector.keyword();
+        let prefix = format!("ALTER {keyword} CLIENT destination ");
+        let mut expected_continuations = Vec::new();
+        for block in ClientConfigBlock::ALL {
+            if declaration.config.supports_block(block) {
+                expected_continuations.push(format!("SET {} {{'key' = 'value'}}", block.keyword()));
+            }
+        }
+        if declaration.supports_request_limit() {
+            expected_continuations.push("SET MAX REQUESTS 2".to_owned());
+        }
+        let continuation_refs: Vec<&str> =
+            expected_continuations.iter().map(String::as_str).collect();
+        assert_offers_exactly(&prefix, &continuation_refs);
+
+        let patch = format!("ALTER {keyword} CLIENT destination SET CONFIG {{'key' = 'value'}};");
+        let Ok(Statement::AlterClient(settings)) = crate::statement::parse_statement(&patch) else {
+            panic!("client configuration can be altered: {patch}");
+        };
+        assert_eq!(settings.connector, connector, "{patch}");
+        assert!(matches!(
+            settings.operation,
+            AlterClientOperation::SetConfig(_)
+        ));
+        let canonical = Statement::AlterClient(settings.clone())
+            .to_canonical_plexus()
+            .expect("altered client has canonical text");
+        assert_eq!(
+            crate::statement::parse_statement(&canonical).expect("canonical alter reparses"),
+            Statement::AlterClient(settings),
+            "{canonical}"
+        );
+
+        let max_requests = format!("ALTER {keyword} CLIENT destination SET MAX REQUESTS 2;");
+        if declaration.supports_request_limit() {
+            let Ok(Statement::AlterClient(limit)) =
+                crate::statement::parse_statement(&max_requests)
+            else {
+                panic!("request-limited client accepts SET MAX REQUESTS: {max_requests}");
+            };
+            assert_eq!(limit.connector, connector, "{max_requests}");
+            assert!(matches!(
+                limit.operation,
+                AlterClientOperation::SetMaxRequests(maximum) if maximum.get() == 2
+            ));
+            let canonical = Statement::AlterClient(limit.clone())
+                .to_canonical_plexus()
+                .expect("request limit alter has canonical text");
+            assert_eq!(
+                crate::statement::parse_statement(&canonical)
+                    .expect("canonical request limit alter reparses"),
+                Statement::AlterClient(limit),
+                "{canonical}"
+            );
+            assert!(refused(&format!(
+                "ALTER {keyword} CLIENT destination SET MAX REQUESTS 0;"
+            )));
+        } else {
+            let error = crate::statement::parse_statement(&max_requests)
+                .expect_err("SET MAX REQUESTS must be a syntax error without a request limit");
+            let rendered = format!("{error:#}");
+            assert!(
+                rendered.contains("MAX"),
+                "syntax error should point at MAX for {connector}, got: {rendered}"
+            );
+        }
+
+        for block in ClientConfigBlock::ALL {
+            if !declaration.config.supports_block(block) {
+                continue;
+            }
+            let block_prefix = format!(
+                "ALTER {keyword} CLIENT destination SET {} {{ ",
+                block.keyword()
+            );
+            let suggestions =
+                crate::statement::suggest_statement(&block_prefix, block_prefix.len());
+            for key in declaration.config.keys() {
+                assert_eq!(
+                    suggestions.contains(&format!("\"{}\"", key.name)),
+                    key.block == block,
+                    "{connector} {block} key {}: {suggestions:?}",
+                    key.name
+                );
+            }
+            for (_, other) in every_client() {
+                for key in other.config.keys() {
+                    if !declaration
+                        .config
+                        .keys()
+                        .iter()
+                        .any(|declared| declared.block == block && declared.name == key.name)
+                    {
+                        assert!(
+                            !suggestions.contains(&format!("\"{}\"", key.name)),
+                            "another connector's or block's key leaked into {connector} {block}: \
+                             {}",
+                            key.name
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

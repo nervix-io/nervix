@@ -102,6 +102,8 @@ pub(crate) use self::{
     IntoStaticStr,
     EnumIter,
     Display,
+    serde::Serialize,
+    serde::Deserialize,
     rkyv::Archive,
     rkyv::Serialize,
     rkyv::Deserialize,

@@ -13,17 +13,18 @@
 use std::num::NonZeroU32;
 
 use chumsky::prelude::*;
-use meticulous::OptionExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     AlterClient, AlterClientOperation, ClientConfig, ClientConfigBlock, ClientConfigEntry,
-    ClientConfigSchema, ClientName, ClientPoolBounds, ClientResourceMount, CreateClientAzureBlob,
-    CreateClientClickHouse, CreateClientGcs, CreateClientHttp, CreateClientIcebergRest,
-    CreateClientKafka, CreateClientMongoDb, CreateClientMqtt, CreateClientMySql, CreateClientNats,
-    CreateClientOtel, CreateClientPostgres, CreateClientPrometheus, CreateClientPulsar,
-    CreateClientRabbitMq, CreateClientRedis, CreateClientS3, CreateClientSentry, CreateClientSqs,
-    CreateClientSyslog, CreateClientWebsockets, CreateClientZeroMq, CreateStatement, Model,
-    RequestedResourceVersion,
+    ClientConfigSchema, ClientDeclaration, ClientName, ClientPoolBounds, ClientResourceMount,
+    ConnectorKind, CreateClientAzureBlob, CreateClientClickHouse, CreateClientGcs,
+    CreateClientHttp, CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb,
+    CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
+    CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
+    CreateClientS3, CreateClientSentry, CreateClientSqs, CreateClientSyslog,
+    CreateClientWebsockets, CreateClientZeroMq, CreateStatement, Model, RequestedResourceVersion,
 };
+use strum::IntoEnumIterator as _;
 
 use crate::{
     lexer::{Identifier, Token},
@@ -393,20 +394,47 @@ fn transport_config<'src>(
         .delimited_by(tok(Token::LBrace), tok(Token::RBrace))
 }
 
-pub(crate) fn alter_client_parser<'src>()
--> impl Parser<'src, &'src [Token], AlterClient, extra::Err<ParseError<'src>>> + Clone {
+fn connector_client_head<'src>(
+    connector: ConnectorKind,
+) -> impl Parser<'src, &'src [Token], (), extra::Err<ParseError<'src>>> + Clone {
+    let keyword = connector
+        .keyword()
+        .parse::<Identifier>()
+        .assured("every declared connector keyword belongs to the shared token definition");
+    kw_phrase2(keyword, Identifier::Client)
+}
+
+fn alter_config_block<'src>(
+    schema: ClientConfigSchema,
+    block: ClientConfigBlock,
+    leading: bool,
+) -> impl Parser<'src, &'src [Token], Vec<ClientConfigEntry>, extra::Err<ParseError<'src>>> + Clone
+{
+    let keyword = config_block_keyword(block);
+    let head = if leading {
+        if schema.supports_block(block) {
+            kw_phrase2(Identifier::Set, keyword).boxed()
+        } else {
+            unlabelled_kw(Identifier::Set)
+                .ignore_then(unlabelled_kw(keyword))
+                .boxed()
+        }
+    } else if schema.supports_block(block) {
+        kw(keyword).boxed()
+    } else {
+        unlabelled_kw(keyword).boxed()
+    };
+    head.ignore_then(transport_config(config_key(schema, block), 1))
+        .boxed()
+}
+
+fn alter_config_patch<'src>(
+    schema: ClientConfigSchema,
+) -> impl Parser<'src, &'src [Token], ClientConfig, extra::Err<ParseError<'src>>> + Clone {
     use ClientConfigBlock::{Emitter, Global, Ingestor, Query};
-    let values = transport_config(string_lit().labelled("config_key"), 1).boxed();
-    let leading = |block| {
-        kw_phrase2(Identifier::Set, config_block_keyword(block)).ignore_then(values.clone())
-    };
-    let tail = |block| {
-        kw(config_block_keyword(block))
-            .ignore_then(values.clone())
-            .or_not()
-    };
-    let patch = choice((
-        leading(Global)
+    let tail = |block| alter_config_block(schema, block, false).or_not();
+    choice((
+        alter_config_block(schema, Global, true)
             .then(tail(Ingestor))
             .then(tail(Emitter))
             .then(tail(Query))
@@ -417,7 +445,7 @@ pub(crate) fn alter_client_parser<'src>()
                 query,
             })
             .boxed(),
-        leading(Ingestor)
+        alter_config_block(schema, Ingestor, true)
             .then(tail(Emitter))
             .then(tail(Query))
             .map(|((ingestor, emitter), query)| ClientConfig {
@@ -427,7 +455,7 @@ pub(crate) fn alter_client_parser<'src>()
                 ..ClientConfig::default()
             })
             .boxed(),
-        leading(Emitter)
+        alter_config_block(schema, Emitter, true)
             .then(tail(Query))
             .map(|(emitter, query)| ClientConfig {
                 emitter: Some(emitter),
@@ -435,24 +463,57 @@ pub(crate) fn alter_client_parser<'src>()
                 ..ClientConfig::default()
             })
             .boxed(),
-        leading(Query)
+        alter_config_block(schema, Query, true)
             .map(|query| ClientConfig {
                 query: Some(query),
                 ..ClientConfig::default()
             })
             .boxed(),
-    ));
-    let operation = choice((
-        patch.map(AlterClientOperation::SetConfig),
-        kw_phrase3(Identifier::Set, Identifier::Max, Identifier::Requests)
-            .ignore_then(max_requests_value())
-            .map(AlterClientOperation::SetMaxRequests),
-    ));
-    kw_phrase2(Identifier::Alter, Identifier::Client)
+    ))
+    .boxed()
+}
+
+fn alter_declared_client<'src>(
+    connector: ConnectorKind,
+    declaration: ClientDeclaration,
+) -> impl Parser<'src, &'src [Token], AlterClient, extra::Err<ParseError<'src>>> + Clone {
+    let mut operations = vec![
+        alter_config_patch(declaration.config)
+            .map(AlterClientOperation::SetConfig)
+            .boxed(),
+    ];
+    if declaration.supports_request_limit() {
+        operations.push(
+            kw_phrase3(Identifier::Set, Identifier::Max, Identifier::Requests)
+                .ignore_then(max_requests_value())
+                .map(AlterClientOperation::SetMaxRequests)
+                .boxed(),
+        );
+    }
+    connector_client_head(connector)
         .ignore_then(client_ref())
-        .then(operation)
+        .then(choice(operations))
+        .map(move |(client, operation)| AlterClient {
+            connector,
+            client,
+            operation,
+        })
+        .boxed()
+}
+
+pub(crate) fn alter_client_parser<'src>()
+-> impl Parser<'src, &'src [Token], AlterClient, extra::Err<ParseError<'src>>> + Clone {
+    let mut alternatives = Vec::new();
+    for connector in ConnectorKind::iter() {
+        let Some(declaration) = connector.client() else {
+            continue;
+        };
+        alternatives.push(alter_declared_client(connector, declaration).boxed());
+    }
+    kw(Identifier::Alter)
+        .ignore_then(choice(alternatives))
         .then_ignore(tok(Token::Semicolon).or_not())
-        .map(|(client, operation)| AlterClient { client, operation })
+        .boxed()
 }
 
 pub fn parse_create_client_kafka_tokens(
