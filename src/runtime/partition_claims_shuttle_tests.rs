@@ -1,13 +1,14 @@
-//! A claimant unit's parked input under concurrent arrivals and claim settlement, explored under
-//! Shuttle.
+//! A claimant unit's parked input under concurrent arrivals and claim settlement, and the waits of
+//! its claim steps, explored under Shuttle.
 //!
 //! Layer: test harness.
 //! - **Owns.** The ordering invariant of a claim: whatever order a unit's inputs, its catalog read
 //!   and its claims' results reach it, each key's input runs exactly once and in arrival order, a
 //!   claimed key's moved state is installed before any of the key's input runs, and a key no unit
 //!   holds begins with its first input. That a claim step hears of what ends its failure, a
-//!   revision or this node's own part of a WASM state reset, whenever that comes. And that guest
-//!   state from before a reset never goes on in the lifetime the reset begins.
+//!   revision or this node's own part of a WASM state reset, whenever that comes, and ends once
+//!   nothing can end the failure any more. And that guest state from before a reset never goes on in
+//!   the lifetime the reset begins.
 //! - **Depends on.** The production claimant, claim step, check of a released lifetime, state
 //!   assignment publication and installed revision, and the server Shuttle runner.
 //! - **Must not know.** How a holder releases state or how state travels between nodes.
@@ -312,6 +313,82 @@ fn a_failed_step_and_the_revision_that_ends_its_failure() {
 #[test]
 fn shuttle_a_claim_step_waits_for_the_revision_that_ends_its_failure() {
     check_interleavings(a_failed_step_and_the_revision_that_ends_its_failure);
+}
+
+/// Every node stops, and the owner of the unit that a claim step asks has already left. The leader's
+/// last plan finds no node for that unit, and this node learns that no other one takes units over.
+/// Whichever of the two comes first, and wherever the step is by then, the step ends and leaves the
+/// key with its holder. A step that slept through either would wait for ever, which fails the check.
+fn a_step_whose_unit_loses_its_owner_while_every_node_stops() {
+    use error_stack::Report;
+    use nervix_interconnect::RetryEnd;
+
+    use crate::runtime::{
+        DomainsElsewhere,
+        test_fixtures::{domain, leave_test_units_unowned, named},
+    };
+
+    const HOLDER: Unit = Unit::partition(1);
+
+    shuttle::future::block_on(async {
+        let runtime = Runtime::default();
+        let domain = domain("claims");
+        install_unpaced_test_domain(&runtime, &domain);
+        let entity = NodeRef::new(ModelKind::Deduplicator, named::<ModelName>("distinct"));
+        let mut owned = test_execution_revision(&domain, Vec::new());
+        place_test_units(&mut owned, &entity, [HOLDER], &named("node-2"));
+        let mut unowned = test_execution_revision(&domain, Vec::new());
+        leave_test_units_unowned(&mut unowned, &entity, [HOLDER]);
+        let install = {
+            let runtime = runtime.clone();
+            let domain = domain.clone();
+            move |revision| {
+                install_test_domain_revision(
+                    &runtime,
+                    &domain,
+                    revision,
+                    DomainRoutingSnapshot::default(),
+                );
+            }
+        };
+        install(owned);
+
+        let last_plan = nervix_primitives::task::spawn(async move { install(unowned) });
+        let stop = nervix_primitives::task::spawn({
+            let runtime = runtime.clone();
+            async move { runtime.mark_node_saving(DomainsElsewhere::NONE) }
+        });
+        let ended = CancellationToken::new();
+        let taken = runtime
+            .until_partition_step(&domain, &entity, &ended, || {
+                let asked = runtime.partition_unit_owner(&domain, &entity, HOLDER);
+                let entity = entity.clone();
+                async move {
+                    asked?;
+                    // The interconnect gives a request up whose node left the membership.
+                    let request = PartitionClaimError::Request {
+                        entity,
+                        unit: HOLDER,
+                    };
+                    Err::<(), _>(Report::new(request).attach_printable(RetryEnd::MemberLeft))
+                }
+            })
+            .await;
+        let Some(Err(error)) = taken else {
+            panic!("no node answers the step, and its unit goes on");
+        };
+        assert!(
+            error.current_context().is_a_lost_owner(),
+            "the step ended for another reason: {error:#}"
+        );
+        last_plan.await.assured(MODEL_TASK_JOINS);
+        stop.await.assured(MODEL_TASK_JOINS);
+    });
+}
+
+#[test]
+fn shuttle_a_claim_step_ends_once_no_node_can_own_the_unit_it_needs() {
+    check_interleavings(a_step_whose_unit_loses_its_owner_while_every_node_stops);
 }
 
 /// The unit that holds the key of the guest models, and has been reset once.

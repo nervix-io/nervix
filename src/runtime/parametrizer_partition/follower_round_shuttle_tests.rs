@@ -49,6 +49,7 @@ use nervix_recovery::Discarded as _;
 use super::{
     super::{
         confirmation::TableAnswer,
+        copy_home::HeldCopy,
         prior_claims::PriorClaim,
         tests::{at, ordered, tenant},
     },
@@ -649,10 +650,11 @@ impl Nodes {
         runtime.install_partition_service(&self.home);
         let domain = &self.home.subject.domain;
         let transition = transition_into(&self.home);
+        let copy = HeldCopy::Branch(BETAS_LIFETIME);
         let mut created = self.home.created.subscribe();
         let used = loop {
             nervix_primitives::task::consume_budget().await;
-            let named = runtime.partition_using_key(domain, &transition, &tenant("beta"));
+            let named = runtime.partition_using(domain, &transition, &tenant("beta"), copy);
             if let Some(used) = named {
                 break used;
             }

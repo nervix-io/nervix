@@ -46,6 +46,7 @@ use nervix_primitives::{
 use nonzero_ext::nonzero;
 
 use super::{
+    copy_home::HeldCopy,
     tests::{at, ordered, tenant},
     *,
 };
@@ -98,7 +99,7 @@ pub(in crate::runtime) fn direct(count: u16) -> ResolvedParametrizerPartitions {
     ResolvedParametrizerPartitions::Direct(partitions(count))
 }
 
-pub(super) fn inherited(count: u16) -> ResolvedParametrizerPartitions {
+pub(in crate::runtime) fn inherited(count: u16) -> ResolvedParametrizerPartitions {
     ResolvedParametrizerPartitions::Inherited(partitions(count))
 }
 
@@ -107,7 +108,7 @@ fn partitions(count: u16) -> NonZeroU16 {
 }
 
 /// The epoch before the parametrizer's first change of its partitions.
-pub(super) fn first_epoch(
+pub(in crate::runtime) fn first_epoch(
     partitions: ResolvedParametrizerPartitions,
 ) -> ParametrizerPartitionEpoch {
     ParametrizerPartitionEpoch {
@@ -1189,6 +1190,12 @@ async fn the_owners_node_announces_a_branch_only_once_the_round_about_it_is_over
         })
         .await
         .expect("the former partition still gives the key away");
+    let held = node
+        .owner(moving.holder, |owner| {
+            owner.registry.incarnation_of(&moving.key)
+        })
+        .await
+        .expect("the former partition holds the branch until the new one took it over");
 
     let mut placing = Box::pin(node.place(&moving.key, at(2)));
     timeout(HANG_GUARD, async {
@@ -1201,7 +1208,12 @@ async fn the_owners_node_announces_a_branch_only_once_the_round_about_it_is_over
     .expect("the owner tells its follower about the branch");
     let used = node
         .runtime
-        .partition_using_key(&domain("default"), &transition, &moving.key)
+        .partition_using(
+            &domain("default"),
+            &transition,
+            &moving.key,
+            HeldCopy::Branch(held),
+        )
         .expect("the owner's node names the branch while its follower has yet to take it");
     assert_eq!(used.unit, moving.claimant);
     let default = domain("default");
@@ -1345,6 +1357,43 @@ async fn a_key_that_input_confirmed_is_not_given_to_a_claimant_that_found_it_bef
             .await
             .assured("the partition goes on placing the records of its key");
     }
+}
+
+/// An older record keeps a key in the former partition of a grown topic, and the key's new partition
+/// then begins it anew for a newer one. Both branches run at the same time, and what one of them
+/// left behind can lie beside the other's. So the branch that began later has the higher lifetime,
+/// whatever each partition placed before.
+#[nervix_primitives::test]
+async fn a_key_begun_anew_has_a_later_lifetime_than_the_branch_its_former_partition_kept() {
+    let before = first_epoch(inherited(4));
+    let epoch = changed_epoch(inherited(4), inherited(8));
+    let node = TestNode::start().await;
+    node.apply(&scheduled(&before)).await;
+    for (name, second) in [("umbrella", 1), ("globex", 2), ("acme", 3)] {
+        node.place(&inherited_tenant(name, 1, &before), at(second))
+            .await
+            .assured("the partition places a key of its own");
+    }
+    node.apply(&scheduled(&epoch)).await;
+    node.activate().await;
+
+    let kept = node
+        .place(&inherited_tenant("acme", 1, &epoch), at(4))
+        .await
+        .assured("an older record keeps the branch where it is");
+    let begun_anew = node
+        .place(&inherited_tenant("acme", 5, &epoch), at(5))
+        .await
+        .assured("a newer record begins a branch in the partition it arrived in");
+    assert!(
+        begun_anew > kept,
+        "the later branch has lifetime {begun_anew} and the kept one {kept}"
+    );
+    let new_here = node
+        .place(&inherited_tenant("initech", 5, &epoch), at(6))
+        .await
+        .assured("the partition goes on placing keys");
+    assert!(new_here > begun_anew, "a partition's lifetimes only rise");
 }
 
 /// A released branch waits until its claimant stored what it took over, however long that takes.

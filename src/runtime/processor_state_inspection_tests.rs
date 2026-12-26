@@ -432,6 +432,9 @@ impl HoldingUnit {
                     ProcessorUnitRead::LocateBranches(_) => {
                         panic!("no statement changes the state of this unit")
                     }
+                    ProcessorUnitRead::PartitionOfBranch(_) => {
+                        panic!("this unit offers no branch to another partition")
+                    }
                 }
             }
         });

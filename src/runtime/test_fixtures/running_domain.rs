@@ -2,7 +2,8 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** Building a running domain from a schedule, applying the next schedule to it the way
-//!   a node does, and how its parts are parametrized by the fixtures' one parametrizer.
+//!   a node does, how its parts are parametrized by the fixtures' one parametrizer, and a window
+//!   that runs once for each of its keys.
 //! - **Depends on.** The production rebuild and swap, and the runtime's other fixtures.
 //! - **Must not know.** What a test expects of the change.
 
@@ -114,4 +115,20 @@ pub(in crate::runtime) fn resolved_by_tenant() -> ResolvedParametrization {
         tenant_key_schema(),
         nervix_models::ResolvedParametrizerPartitions::ONE,
     )
+}
+
+/// The window `counts`, once for each tenant. It reads `incoming`, and waits for more rows than any
+/// test sends before it writes into `totals`.
+pub(in crate::runtime) fn tenant_window() -> nervix_models::Model {
+    let window = scheduled_statement(
+        "CREATE WINDOW PROCESSOR counts FROM incoming ATTACHED WIDTH 100 MESSAGES STEP 100 \
+         MESSAGES MAX STATE SIZE 1MiB UNPARAMETRIZED TO totals SET seq = COUNT(input.seq)",
+    );
+    let mut window = *window.node.config;
+    let nervix_models::Model::WindowProcessor(declared) = &mut window else {
+        panic!("the statement creates a window processor");
+    };
+    declared.parametrized_by =
+        nervix_models::NodeParametrization::parametrized_by(named("by_tenant"));
+    window
 }

@@ -139,7 +139,7 @@ pub(super) struct ScheduledNodeTask {
     pub(super) restore: watch::Receiver<UnitRestore>,
     /// Where the statements that change the unit's state take turns.
     pub(super) change_turn: ChangeTurn,
-    /// Where the claimants of the unit's keys take turns for a place among its commands.
+    /// Where the units that move keys with this one take turns for a place among its commands.
     pub(super) claim_turn: ClaimStepTurn,
     /// What becomes of the unit, for its branches to read.
     pub(super) course: watch::Sender<UnitCourse>,
