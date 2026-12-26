@@ -4189,11 +4189,13 @@ unit set; its fan-out, subscriptions and the unit audiences of the units both co
 and the owner task of every unit follows the new epoch's parametrizer partition of that unit. A processor's unit hands its branches over to the next supervisor of the same
 unit, so a key the new count places elsewhere stays where it was.
 
-While keys placed under the previous count may still lie outside their partition, the epoch keeps a
-transition. A unit of a deduplicator, window processor, WASM processor, inferencer that declares
-state or materialized relay that the previous count scheduled and the current count does not stays
-scheduled as a holding unit. A
-holding unit takes no input: its supervisor reads a dormant audience no producer dispatches to,
+While keys placed under the previous count or an earlier retained layout may still lie outside
+their partition, the epoch keeps a transition. A unit of a parametrizer, deduplicator, window
+processor, WASM processor, inferencer that declares state or materialized relay that an earlier
+count scheduled and the current count does not stays scheduled as a holding unit. A holding unit
+takes no input: a parametrizer partition kept from before the previous count has no branch-limit
+share and refuses new placements while remaining part of every transition-unit lookup, branch
+listing and state read; a processor supervisor reads a dormant audience no producer dispatches to;
 and a materialized relay's holding unit has a state task but no owner task.
 
 Each unit's owner publishes its holdings as one immutable value, replaced when the set changes,
