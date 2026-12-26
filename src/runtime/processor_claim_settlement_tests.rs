@@ -110,6 +110,7 @@ fn installed_claim(key: &BranchKey, incarnation: u64) -> ClaimProgress {
             },
             incarnation,
             last_activity: Timestamp::from_unix_nanos(1_000),
+            checkpoint: None,
         }),
         offer: None,
     }
