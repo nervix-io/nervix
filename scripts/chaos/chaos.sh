@@ -70,6 +70,7 @@ Usage:
   just chaos run paused-endpoint --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-requests --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-confirmations --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run stopped-retry --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run iceberg-commit-drop --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run paused-subscriber --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run kept-connections --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -360,6 +361,10 @@ stopped-confirmations  Four domain STOPs, each of which delivers the records an 
                        Kafka source that waits for their delivery runs on another node, behind a slow
                        link, judged strictly: the source has confirmed everything once the STOP
                        answers, and every record is delivered exactly once (three-node)
+stopped-retry  Three domain STOPs while an HTTP emitter on a delayed node retries against a down
+               destination that recovers during teardown, after the Kafka source on another node
+               has already closed, judged strictly: every record is delivered exactly once after
+               START with no unconfirmed teardown delivery (three-node)
 iceberg-commit-drop  Drops an Iceberg emitter while the filesystem of its staging is frozen, so the
                      commit its catalog applied waits there to remove its staging file, judged
                      by the answer to every post that waited for the commit: each must be 200, the
@@ -450,7 +455,7 @@ case "${command_name}" in
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | stopped-confirmations | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows | crowded-links | crowded-sender)
+            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows | crowded-links | crowded-sender)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             slow-replica | interrupted-copy)
