@@ -156,7 +156,7 @@ impl ChangingRelay {
             .state_store
             .as_ref()
             .assured("the fixture's runtime has a state store")
-            .persist_latest_snapshot(&self.placement(unit, STORED_IN), RESTORED, &container.bytes)
+            .persist_latest_snapshot(&self.placement(unit, STORED_IN), RESTORED, &container)
             .assured("the unit's rows are stored");
     }
 
@@ -214,6 +214,7 @@ impl ChangingRelay {
                     epoch: self.epoch,
                     current: partitioning(5),
                     previous: partitioning(3),
+                    holding: Default::default(),
                     unit,
                 }),
                 parked_capacity: 2,

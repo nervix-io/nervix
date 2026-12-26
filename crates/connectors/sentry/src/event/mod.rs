@@ -50,11 +50,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
 use nervix_connector::{
-    BackoffHint, BackoffHintSource, EmitterFinish, EmitterFinishResult, EmitterHost,
+    BackoffHint, BackoffHintSource, ClientConfigReader, ClientConfigReaderExt as _,
+    ConnectorDeclarations, ConnectorDefinedNames, EmitterFinish, EmitterFinishResult, EmitterHost,
     EmitterLifecycle, EmitterOpenError, EmitterRecord, EmitterRecordId, EmitterStartResult,
     EmitterWriteError, HttpClientConfig, OfflineClientConfigError, PerRecordOutcome, RecordEmitter,
-    client_config_value, physical_time::actual_utc_now,
+    physical_time::actual_utc_now,
 };
+use nervix_connector_sentry_declarations as sentry_decl;
 use nervix_models::{
     ClientConfigEntry, MessageErrorOperation, RaisedMessageError, RejectedErrorClass, Timestamp,
 };
@@ -70,8 +72,6 @@ use self::answer::RefusedEnvelope;
 
 mod answer;
 
-/// The client setting that names the project.
-const DSN: &str = "dsn";
 const SENTRY_AUTH_HEADER: &str = "x-sentry-auth";
 const SENTRY_ENVELOPE_CONTENT_TYPE: &str = "application/x-sentry-envelope";
 const SENTRY_CLIENT_AGENT: &str = concat!("nervix/", env!("CARGO_PKG_VERSION"));
@@ -107,7 +107,7 @@ impl SentryEventEmitterConfig {
         let connector = SentryEventEmitter::connector_label();
         let dsn = Self::dsn_of(&settings)
             .change_context(EmitterOpenError::InvalidConfiguration { connector })?;
-        settings.retain(|entry| !entry.key.eq_ignore_ascii_case(DSN));
+        ClientConfigReader::strip_key(sentry_decl::CLIENT_CONFIG, &mut settings, &sentry_decl::DSN);
         Ok(Self {
             dsn,
             platform,
@@ -134,10 +134,12 @@ impl SentryEventEmitterConfig {
     fn dsn_of(
         settings: &[ClientConfigEntry],
     ) -> error_stack::Result<Dsn, OfflineClientConfigError> {
-        let dsn = client_config_value(settings, DSN, SentryEventEmitter::KIND.connector())
-            .change_context(OfflineClientConfigError::key(DSN))?;
+        let reader = ClientConfigReader::for_connector::<sentry_decl::SentryDeclarations>(settings);
+        let dsn = reader
+            .required_config(&sentry_decl::DSN)
+            .change_context(OfflineClientConfigError::key(sentry_decl::DSN.name))?;
         dsn.parse::<Dsn>()
-            .change_context(OfflineClientConfigError::key(DSN))
+            .change_context(OfflineClientConfigError::key(sentry_decl::DSN.name))
     }
 }
 
@@ -221,16 +223,17 @@ impl SentryEventEmitter {
             .dns()
             .change_context(EmitterOpenError::Initialize { connector })?;
         let tls_policy = host.tls_policy();
-        let client =
-            match HttpClientConfig::new(&plan.settings, connector, &dns, &tls_policy).build() {
-                Ok(client) => client,
-                Err(error) => {
-                    let message = error.current_context().to_string();
-                    return Err(error
-                        .change_context(EmitterOpenError::InvalidConfiguration { connector })
-                        .attach_printable(message));
-                }
-            };
+        let reader =
+            ClientConfigReader::for_connector::<sentry_decl::SentryDeclarations>(&plan.settings);
+        let client = match HttpClientConfig::new(reader, connector, &dns, &tls_policy).build() {
+            Ok(client) => client,
+            Err(error) => {
+                let message = error.current_context().to_string();
+                return Err(error
+                    .change_context(EmitterOpenError::InvalidConfiguration { connector })
+                    .attach_printable(message));
+            }
+        };
         let envelope_url = plan.dsn.envelope_api_url();
         let authentication = plan.dsn.to_auth(Some(SENTRY_CLIENT_AGENT));
         let auth = Self::authentication_header(&authentication.to_string())?;
@@ -460,6 +463,10 @@ impl RecordEmitter for SentryEventEmitter {
         }
         outcome
     }
+}
+
+impl ConnectorDeclarations for SentryEventEmitter {
+    const DEFINED_NAMES: ConnectorDefinedNames = sentry_decl::SentryDeclarations::DEFINED_NAMES;
 }
 
 impl nervix_connector::EmitterConnector for SentryEventEmitter {

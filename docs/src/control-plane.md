@@ -199,6 +199,8 @@ others keep running and changing their graphs without it:
 - **Backups.** A [backup](./backup-and-restore.md) asks only the nodes that own state of its domain in
   the committed schedule. This node is given no work, so a healthy domain is backed up without it.
   While the schedule still places state of the domain on it, its refusal fails the backup.
+- **State reads.** A [read of the state](state-inspection.md#refusals) of a unit this node still
+  owns is refused as `owner_unavailable` until the unit has moved.
 - **Leadership.** It still votes, so an election can make it the leader. A leader without graphs
   moves no work and answers a committed change of a graph as failed, so it asks the voters to elect
   another node: the first in name order that is live, is not stopping and has reported that it runs
@@ -338,9 +340,9 @@ Read-only `SHOW`, `DESCRIBE`, and `LOOKUP` statements are rejected at queue time
 `SHOW LABELS` request reads beside the queue. `CREATE DOMAIN`, `CREATE USER` and domain or
 user label edits are administrative commands that run outside the transaction.
 Session subscriptions, `UPLOAD RESOURCE`, `BACKUP`, `RESTORE`, `ROTATE CONTINUATION SECRET`,
-`DELETE ... STATE`, and node scheduling or membership operations (`CORDON`, `UNCORDON`, `DRAIN`,
-`DROP NODE`, and `RELOCATE`) are also immediate, non-transaction content. Run those statements
-outside `BEGIN`/`COMMIT`.
+`DELETE ... STATE`, `UPDATE ... STATE`, and node scheduling or membership operations (`CORDON`,
+`UNCORDON`, `DRAIN`, `DROP NODE`, and `RELOCATE`) are also immediate, non-transaction content. Run
+those statements outside `BEGIN`/`COMMIT`.
 
 Queue admission is not a blind append. The leader replays the replicated transaction prefix into a
 side-effect-free ordered plan, then checks the new statement against that plan. The planner uses one
@@ -754,13 +756,15 @@ operator `PAUSE` or `RESUME` statement.
   colocation group moves in one narrow activation, and a model batch applies its model and schedule
   changes together.
 - `DOMAIN_PAUSE` changes stop ingestion and generators across the domain and fully drain attached
-  work before commit. Relay schema or parametrization changes and schema or wire-schema definition
-  changes use this level. Changing the membership of an emitter's `FROM` relay list also uses this
-  level because it changes graph topology. Configuration entities use this level too: codec,
-  client, endpoint, signaling-protocol, hash-map, and UDF definitions, vhost hostnames, adding or
-  removing a vhost's TLS, binding a vhost to another TLS resource, and changing a parametrizer's
-  key schema, TTL or eviction settings. Their consumers read that configuration when they are
-  built, so the domain rebuilds around the new models.
+  work before commit. Windows and WASM processors then [rest until the domain runs
+  on](./data-plane-concurrency.md#a-paused-domain-at-rest), so a result that falls due during the
+  rebuild leaves once, after it. Relay schema or parametrization changes and schema or wire-schema
+  definition changes use this level. Changing the membership of an emitter's `FROM` relay list also
+  uses this level because it changes graph topology. Configuration entities use this level too:
+  codec, client, endpoint, signaling-protocol, hash-map, and UDF definitions, vhost hostnames,
+  adding or removing a vhost's TLS, binding a vhost to another TLS resource, and changing a
+  parametrizer's key schema, TTL or eviction settings. Their consumers read that configuration when
+  they are built, so the domain rebuilds around the new models.
 
 For an HTTP emitter, the method and path expressions are part of its emitter definition. Replacing
 them, the client reference, body selection, or retry mode takes `ENTITY_PAUSE`; a `FLUSH`-only
@@ -1164,7 +1168,11 @@ admitted before the hold, even when no periodic snapshot covers them yet. A WASM
 more as its branch freezes, and that save goes with the branch. A branch with nothing published, as
 in a stopped domain, carries the newest checkpoint on the source's storage. The destination stages
 the transferred checkpoints durably before the schedule changes, installs them when it activates the
-new revision, and each branch restores from them when it starts again.
+new revision, and each branch restores from them when it starts again. What falls due in a moved
+unit after its capture is sent [once, by one of its two
+owners](./data-plane-concurrency.md#ownership-handoff-drain-before-freeze): a window's result by the
+new one, from the copy, and a row a reorderer or a correlator holds by the old one, because no copy
+carries it.
 
 Nervix writes the new schedule only after that drain succeeds. A drain writes and activates one hard
 group or independent node at a time. Placement consolidation gates all of its moved groups together

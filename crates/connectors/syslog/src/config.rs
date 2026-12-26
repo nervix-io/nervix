@@ -25,8 +25,9 @@
 use std::path::{Path, PathBuf};
 
 use error_stack::ResultExt as _;
-use nervix_connector::{RustlsClientConfigProvider, TlsFile};
-use nervix_models::{ClientConfigEntry, ConnectorKind, SyslogListenerTls};
+use nervix_connector::{ClientConfigReader, RustlsClientConfigProvider, TlsFile};
+use nervix_connector_syslog_declarations as syslog_decl;
+use nervix_models::{ConnectorKind, SyslogListenerTls};
 use nervix_primitives::sync::StdArc;
 use rustls::{
     RootCertStore, ServerConfig,
@@ -61,8 +62,9 @@ pub enum SyslogConfigError {
     ServerIdentity,
     /// The host a TLS collector's client sends to is no name a certificate can carry.
     #[error(
-        "invalid {connector} client config key 'addr' TLS server name '{name}'",
-        connector = SYSLOG
+        "invalid {connector} client config key '{key}' TLS server name '{name}'",
+        connector = SYSLOG,
+        key = syslog_decl::ADDR.name
     )]
     ServerName { name: String },
     /// The TLS files a collector's client names make no TLS client, as the shared provider's error
@@ -74,10 +76,10 @@ pub enum SyslogConfigError {
 /// The rustls configuration of a collector's client: its `tls_ca_file` trust root and optional
 /// client identity, which the shared provider reads from the rendered entries.
 pub(crate) fn tls_client_config(
-    entries: &[ClientConfigEntry],
+    reader: ClientConfigReader<'_>,
     tls_policy: &nervix_connector::OutwardTlsPolicy,
 ) -> error_stack::Result<StdArc<rustls::ClientConfig>, SyslogConfigError> {
-    RustlsClientConfigProvider::new(entries, tls_policy)
+    RustlsClientConfigProvider::new(reader, tls_policy)
         .build_with_default_roots()
         .change_context(SyslogConfigError::TlsMaterial)
 }
@@ -91,15 +93,15 @@ pub(crate) fn tls_server_config(
     nervix_crypto::tls::install_default_provider();
     let unusable = |key| SyslogConfigError::TlsFile { key };
     let cert_file = TlsFile::read(tls.cert_file.clone(), "TLS server certificate")
-        .change_context(unusable("tls_cert_file"))?;
+        .change_context(unusable(syslog_decl::TLS_CERT.name))?;
     let key_file = TlsFile::read(tls.key_file.clone(), "TLS server private key")
-        .change_context(unusable("tls_key_file"))?;
+        .change_context(unusable(syslog_decl::TLS_KEY.name))?;
     let certs = cert_file
         .required_certificates()
-        .change_context(unusable("tls_cert_file"))?;
+        .change_context(unusable(syslog_decl::TLS_CERT.name))?;
     let key = key_file
         .required_private_key()
-        .change_context(unusable("tls_key_file"))?;
+        .change_context(unusable(syslog_decl::TLS_KEY.name))?;
     let builder = ServerConfig::builder_with_provider(policy.provider())
         .with_safe_default_protocol_versions()
         .change_context(SyslogConfigError::Algorithms)?;
@@ -118,10 +120,11 @@ pub(crate) fn tls_server_config(
 fn client_verifier(
     ca_file: &Path,
 ) -> error_stack::Result<StdArc<dyn ClientCertVerifier>, SyslogConfigError> {
-    const KEY: &str = "tls_client_ca_file";
-    let unusable = || SyslogConfigError::TlsFile { key: KEY };
+    let unusable = || SyslogConfigError::TlsFile {
+        key: syslog_decl::TLS_CLIENT_CA.name,
+    };
     let refused = || SyslogConfigError::ClientAuthority {
-        key: KEY,
+        key: syslog_decl::TLS_CLIENT_CA.name,
         path: ca_file.to_path_buf(),
     };
     let file = TlsFile::read(ca_file.to_path_buf(), "TLS client CA certificate")
@@ -143,8 +146,13 @@ fn client_verifier(
 )]
 mod tests {
     use nervix_connector_fake::DamagedKeyFile;
+    use nervix_models::ClientConfigEntry;
 
     use super::*;
+
+    fn reader(entries: &[ClientConfigEntry]) -> ClientConfigReader<'_> {
+        ClientConfigReader::for_connector::<syslog_decl::SyslogDeclarations>(entries)
+    }
 
     #[test]
     fn syslog_tls_material_read_failures_keep_their_context() {
@@ -153,7 +161,7 @@ mod tests {
             key: "tls_ca_file".to_string(),
             value: missing.to_string(),
         }];
-        let error = tls_client_config(&collector, &Default::default())
+        let error = tls_client_config(reader(&collector), &Default::default())
             .expect_err("a missing collector CA file must fail");
         assert!(matches!(
             error.current_context(),
@@ -208,11 +216,11 @@ mod tests {
             key: "tls_ca_file".to_string(),
             value: "/definitely/missing/nervix-syslog-tls.pem".to_string(),
         }];
-        let provided = RustlsClientConfigProvider::new(&entries, &Default::default())
+        let provided = RustlsClientConfigProvider::new(reader(&entries), &Default::default())
             .build_with_default_roots()
             .expect_err("a missing trust root fails the shared provider");
 
-        let error = tls_client_config(&entries, &Default::default())
+        let error = tls_client_config(reader(&entries), &Default::default())
             .expect_err("a missing trust root fails the collector");
 
         assert!(error.contains::<nervix_connector::TlsClientConfigError>());
@@ -423,7 +431,7 @@ mod tests {
                     value: file.display().to_string(),
                 },
             ];
-            let error = tls_client_config(&entries, &Default::default())
+            let error = tls_client_config(reader(&entries), &Default::default())
                 .expect_err("a damaged key file must fail the collector");
             damaged.assert_withheld_by(&error);
             let shown = format!("{error:#}");

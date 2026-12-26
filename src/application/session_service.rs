@@ -653,19 +653,27 @@ impl CompletionSnapshot<'_> {
             SemanticReference::StateTableOrderingKeyField(reorderer) => {
                 self.state_table_ordering_key_candidates(&reorderer, &prefix)
             }
+            SemanticReference::StateTableCorrelationKeyField(correlator) => {
+                self.state_table_correlation_key_candidates(&correlator, &prefix)
+            }
             SemanticReference::BuiltinFunction(scope) => {
                 let mut names = FunctionName::ordinary_completion_names();
                 match scope {
                     BuiltinFunctionScope::Ordinary => {}
+                    BuiltinFunctionScope::StateRowValue => {
+                        names = FunctionName::deterministic_completion_names();
+                    }
                     BuiltinFunctionScope::NodeSelector => {
                         names = FunctionName::node_selector_completion_names();
                     }
-                    BuiltinFunctionScope::IngestorEntity(kind) if kind.reads_headers() => {
+                    BuiltinFunctionScope::IngestorEntity(kind)
+                        if nervix_models::IngestorEntityCapabilities::of(kind).reads_headers() =>
+                    {
                         names.push(FunctionName::ReadHeader.as_str().to_string());
                         names.push(FunctionName::ReadHeaders.as_str().to_string());
                     }
                     BuiltinFunctionScope::EmitterInvocation(kind)
-                        if kind.capabilities().writes_headers() =>
+                        if nervix_models::EmitterEntityCapabilities::of(kind).writes_headers() =>
                     {
                         names.push(FunctionName::WriteHeader.as_str().to_string());
                     }
@@ -1146,6 +1154,7 @@ fn choices_for(request: &ChoiceLookupRequest) -> Result<Vec<Choice>, ChoiceStatu
         | ChoiceTarget::EmitterMySqlTableReference
         | ChoiceTarget::EmitterMongoDbCollectionReference
         | ChoiceTarget::EmitterIcebergTableReference
+        | ChoiceTarget::EmitterPrometheusExpositionReference
         | ChoiceTarget::EmitterIcebergCatalog
         | ChoiceTarget::EmitterCodec
         | ChoiceTarget::EmitterCompatibleInputRelay
@@ -1448,6 +1457,7 @@ impl SessionServiceImpl {
             | ChoiceTarget::EmitterMySqlTableReference
             | ChoiceTarget::EmitterMongoDbCollectionReference
             | ChoiceTarget::EmitterIcebergTableReference
+            | ChoiceTarget::EmitterPrometheusExpositionReference
             | ChoiceTarget::EmitterIcebergCatalog
             | ChoiceTarget::EmitterCodec
             | ChoiceTarget::EmitterCompatibleInputRelay
@@ -1734,9 +1744,10 @@ impl SessionServiceImpl {
                 )
             )
         });
-        // A DESCRIBE of a stateful entity waits for every unit's owner with no limit and changes
-        // nothing, so it never admits itself: a cancellation always stops it and frees the lane.
-        let describes_summaries_only = client_statements.iter().all(|parsed| {
+        // A read of an entity's state changes nothing and can wait long for the owners of its
+        // units, a DESCRIBE with no limit, so it never admits itself: a cancellation always stops it
+        // and frees the lane.
+        let reads_entity_state_only = client_statements.iter().all(|parsed| {
             matches!(
                 parsed.statement,
                 ClientStatement::Server(
@@ -1747,6 +1758,9 @@ impl SessionServiceImpl {
                         | Statement::DescribeInferencer(_)
                         | Statement::DescribeRelay(_)
                         | Statement::DescribeParametrizer(_)
+                        | Statement::ShowRelayMaterializedState(_)
+                        | Statement::ShowProcessorState(_)
+                        | Statement::ShowWasmProcessorState(_)
                 )
             )
         });
@@ -1756,7 +1770,7 @@ impl SessionServiceImpl {
             client_statements.as_slice(),
             [parsed] if matches!(
                 parsed.statement,
-                ClientStatement::Server(Statement::DeleteState(_))
+                ClientStatement::Server(Statement::ChangeState(_))
             )
         );
         // A request that only inspects a transaction reads it rather than changing it, so it
@@ -2015,7 +2029,7 @@ impl SessionServiceImpl {
             None => {
                 if answers_its_cancellation {
                     admission.admit_answering()?;
-                } else if !describes_summaries_only {
+                } else if !reads_entity_state_only {
                     admission.admit()?;
                 }
                 let result = Box::pin(self.process_session_command_operations(

@@ -135,7 +135,7 @@ semaphore has its own permits, so work saturating one cannot take the permits of
 | Semaphore | Concurrent jobs | Work |
 | --- | --- | --- |
 | Data path | One for each CPU | Data-plane and interconnect work above 64 KiB that cannot yield, such as relay body and interconnect message encoding and decoding, client batch decoding, expressions over batches above 1,024 messages and ingest branch preparation; and operator-supplied code the node cannot bound: UDF-bearing expressions, JAQ transformations, inferencer model runs and the render of a WASM guest's state |
-| Control | 1 | Heavy control-plane work that cannot yield: compiling UDFs, WASM modules and protobuf descriptors, inspecting ONNX models, licensing verification, restore parsing, planning and conversion, backup section captures and state-inspection captures |
+| Control | 1 | Heavy control-plane work that cannot yield: compiling UDFs, WASM modules and protobuf descriptors, inspecting ONNX models, licensing verification, restore parsing, planning and conversion, backup section captures, and the pages and counts of state inspections |
 | Password | 1 | Password hashing and verification for users being created or authenticated |
 
 A job behind a semaphore waits for a permit holding no thread and runs on a protected blocking
@@ -378,8 +378,8 @@ The claim does not itself resize executor pools or memory budgets.
   admission budget has passed. Lowering `REMOTE_RELAY_TOTAL_TIMEOUT` shortens the retention of the
   channels opened afterwards, and `nervix_interconnect_relay_channel_watermarks`
   shows how many watermarks a node keeps. Management subquotas independently reserve streams for discovery, liveness,
-  replaceable domain-clock progress, relay admission, cancellation, and terminal outcomes even when
-  ordinary management requests are full.
+  replaceable domain-clock progress, relay admission, cancellation, and the relay acknowledgement
+  stream even when ordinary management requests are full.
   Bulk subquotas independently reserve streams for resource transfer and for runtime and Raft
   snapshot transfer. A runtime state snapshot is described before it is fetched, so a node that
   already holds the current revision causes no scan and no encoding on the node that owns it.

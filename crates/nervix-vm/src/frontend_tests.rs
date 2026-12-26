@@ -915,6 +915,32 @@ fn state_table_scope_policy_lowers_three_scopes_and_rejects_disallowed_ones() {
     );
 }
 
+/// A correlator's `left` and `right` tables read the key their records wait under in a scope of its
+/// own, beside a `state` column of the same name.
+#[test]
+fn state_table_scope_policy_lowers_the_correlation_key_scope_apart_from_state() {
+    let lowered = lower_expression(
+        &expression("correlation_key.order_id = state.order_id"),
+        SemanticScopePolicy::state_table(true),
+    )
+    .expect("a correlation key condition must lower");
+    let Expr::Binary { left, right, .. } = &lowered.inner else {
+        panic!("the condition lowers to a comparison: {lowered:?}");
+    };
+    let field_of = |expr: &SpannedExpr| match &expr.inner {
+        Expr::FieldRef(field) => (field.relay.clone(), field.field.clone()),
+        other => panic!("each side reads a field: {other:?}"),
+    };
+    assert_eq!(
+        field_of(left),
+        ("correlation_key".to_string(), "order_id".to_string())
+    );
+    assert_eq!(
+        field_of(right),
+        ("state".to_string(), "order_id".to_string())
+    );
+}
+
 /// A reorderer's `pending` table reads its rows' ordering key in a scope of its own, beside a
 /// `state` column of the same name, and no other expression reads that scope.
 #[test]
@@ -947,6 +973,17 @@ fn state_table_scope_policy_lowers_the_ordering_key_scope_apart_from_state() {
             &expression("ordering_key.sequence = 1"),
             SemanticScopePolicy::read_only("input"),
         ),
-        FrontendErrorKind::OrderingKeyScopeOutsideStateTable,
+        FrontendErrorKind::KeyScopeOutsideStateTable {
+            scope: "ordering_key",
+        },
+    );
+    assert_frontend_error(
+        lower_expression(
+            &expression("correlation_key.order_id = 1"),
+            SemanticScopePolicy::read_only("left"),
+        ),
+        FrontendErrorKind::KeyScopeOutsideStateTable {
+            scope: "correlation_key",
+        },
     );
 }

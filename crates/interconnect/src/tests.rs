@@ -356,6 +356,11 @@ impl ConnectedTransports {
     pub(crate) fn reissued_tls_a(&self) -> TlsConfigBundle {
         self._authority.issue("test-cluster", &self.node_a)
     }
+
+    /// New credentials for the second transport's own identity, from the fixture's authority.
+    fn reissued_tls_b(&self) -> TlsConfigBundle {
+        self._authority.issue("test-cluster", &self.node_b)
+    }
 }
 
 pub(crate) async fn connected_transports() -> ConnectedTransports {
@@ -718,7 +723,10 @@ async fn rejected_tls_replacement_keeps_the_previous_identity_usable() {
     transport_b.shutdown(crate::test_teardown_ceiling()).await;
 }
 
+mod acknowledgement_stream;
 mod bootstrap;
+mod broken_stream;
+mod cable;
 mod coordination;
 mod joint_requests;
 mod one_way_control;
@@ -726,6 +734,7 @@ mod peer_retry;
 mod peer_rotation;
 mod relay_body_queue;
 mod relay_grant_capacity;
+mod relay_membership;
 mod relay_owners;
 mod relay_row_descriptions;
 mod relay_send_progress;

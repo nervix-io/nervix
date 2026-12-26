@@ -8,8 +8,8 @@
 //!   and which node runs one of its units.
 //! - **Depends on.** Committed schedules, the one declaration of state per graph node kind, the
 //!   fingerprint of a graph node's definition and the direct lookup of a condition.
-//! - **Must not know.** How a condition is compiled, how a unit's rows are changed, who asked for
-//!   the change, or how its answer is rendered.
+//! - **Must not know.** How a condition or a `SET` list is compiled, how a unit's rows are changed,
+//!   who asked for the change, or how its answer is rendered.
 
 #![cfg_attr(
     nervix_lint,
@@ -32,7 +32,7 @@ use strum::IntoEnumIterator as _;
 use thiserror::Error;
 
 use crate::{
-    application::observation::state_table_plan::{plan_direct_lookup, unknown_table_detail},
+    application::observation::state_table_plan::{plan_partition_lookup, unknown_table_detail},
     registry::{ExecutionRevisionError, OwnedModels},
 };
 
@@ -64,10 +64,13 @@ pub(super) enum StateChangeRefusal {
     /// report is beneath.
     #[error("the definition of {} '{}' could not be read", .target.kind.as_str(), .target.identifier)]
     Definition { target: NodeRef },
+    /// What is wrong with the list is beneath.
+    #[error("the SET list of the statement is not valid")]
+    InvalidAssignments,
     #[error("the condition of the statement is not valid: {}", refusal_text(.refusal))]
     InvalidCondition { refusal: StateInspectionRefusal },
     /// The interconnect's report is beneath.
-    #[error("the condition of the statement is too large to send to the nodes that keep the state")]
+    #[error("the statement is too large to send to the nodes that keep the state")]
     TooLarge,
 }
 
@@ -116,19 +119,24 @@ impl fmt::Display for UnacceptedChange<'_> {
         formatter.write_str("; ")?;
         let mut accepting = false;
         for table in kind.state_tables() {
-            for operation in table.accepted_changes() {
-                if accepting {
-                    formatter.write_str(", ")?;
-                } else {
-                    write!(
-                        formatter,
-                        "tables of this {} that accept a change: ",
-                        kind.as_str()
-                    )?;
-                }
-                accepting = true;
-                write!(formatter, "{} ({})", table.name(), operation.keyword())?;
+            let Some((first, others)) = table.accepted_changes().split_first() else {
+                continue;
+            };
+            if accepting {
+                formatter.write_str(", ")?;
+            } else {
+                write!(
+                    formatter,
+                    "tables of this {} that accept a change: ",
+                    kind.as_str()
+                )?;
             }
+            accepting = true;
+            write!(formatter, "{} ({}", table.name(), first.keyword())?;
+            for operation in others {
+                write!(formatter, ", {}", operation.keyword())?;
+            }
+            formatter.write_str(")")?;
         }
         if !accepting {
             write!(
@@ -283,7 +291,7 @@ impl StateChangeTarget {
             domain,
             change.target.node_ref(),
             change.table,
-            change.operation,
+            change.row_change.operation(),
         )
     }
 
@@ -383,10 +391,10 @@ impl StateChangeTarget {
             None => &ResolvedParametrization::Unparametrized,
         };
         let transition = self.partition_transition(&domain.schedule);
-        let lookup = plan_direct_lookup(condition, parametrization, transition.is_some());
+        let lookup = plan_partition_lookup(condition, parametrization, transition.is_some());
         let mut holders = Vec::new();
         for unit in placement.units.keys().copied() {
-            if lookup.is_empty() || !lookup.partition.matches_unit(unit) {
+            if !lookup.matches_unit(unit) {
                 units.excluded.push(unit);
                 continue;
             }

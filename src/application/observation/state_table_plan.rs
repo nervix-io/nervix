@@ -1,13 +1,13 @@
-//! Pure direct-lookup planning and column layout for the statements that name a state table and an
+//! Pure partition lookup and column layout for the statements that name a state table and an
 //! optional `WHERE <condition>`.
 //!
 //! Layer: decisions.
-//! - **Owns.** Extracting direct partition and branch lookups from top-level `WHERE` conjuncts,
-//!   mapping scheduled units to partition numbers, building flat state-table column declarations,
-//!   and formatting offered-table / offered-column refusal details.
+//! - **Owns.** Extracting the partitions a read has to visit, and the branch key a condition fixes,
+//!   from top-level `WHERE` conjuncts, mapping scheduled units to partition numbers, building flat
+//!   state-table column declarations, and formatting offered-table / offered-column refusal details.
 //! - **Depends on.** Vocabulary models (`Expression`, `SchemaField`, `ResolvedParametrization`,
-//!   `BranchKeyFingerprint`, `StateTableColumn`, `Unit`), typed runtime values and canonical JSON
-//!   value serialization.
+//!   `BranchKeyFingerprint`, `StateTableColumn`, `Unit`), the expression VM's rules for converting a
+//!   constant, typed runtime values and canonical JSON value serialization.
 //! - **Must not know.** Runtime tasks, Arrow batches, interconnect exchanges, sessions or clocks.
 
 #![cfg_attr(
@@ -18,17 +18,16 @@
 use std::collections::BTreeMap;
 
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_approx_into::ApproxInto as _;
 use nervix_models::{
-    BinaryOperator, BranchKeyFingerprint, ConversionFunction, Expression, FieldName,
-    FieldReference, FieldScope, Literal, ModelKind, ParseAsType, ResolvedParametrization,
-    ResolvedParametrizerPartitions, SchemaField, StateInspectionBranchSelection, StateTable,
+    BinaryOperator, BranchKeyFingerprint, ConversionFunction, DecimalDigits, DecimalValue,
+    Expression, FieldName, FieldReference, FieldScope, Literal, ModelKind, ParseAsType,
+    ResolvedParametrization, ResolvedParametrizerPartitions, SchemaField, StateTable,
     StateTableColumn, StateTableColumnScope, UnaryOperator, Unit, UnitKind,
 };
 use ordered_float::OrderedFloat;
 use serde_json::{Number as JsonNumber, Value as JsonValue};
 
-use crate::runtime_schema::RuntimeValue;
+use crate::{runtime::state_table_filter::StateTableKey, runtime_schema::RuntimeValue};
 
 /// Which partition owner(s) a state-table read must contact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +36,8 @@ pub(crate) enum PartitionLookup {
     All,
     /// Contact only the unit owning this partition number.
     Only(u32),
-    /// The condition's partition constraints are contradictory; zero units need to be contacted.
+    /// The condition contradicts itself on the partition or the branch, so no row can match and
+    /// no unit needs to be contacted.
     Empty,
 }
 
@@ -61,42 +61,6 @@ impl PartitionLookup {
     }
 }
 
-/// Which branch(es) inside each contacted unit a state-table read must inspect.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BranchLookup {
-    /// Walk every branch in the unit's table.
-    All,
-    /// Look up this single branch directly by fingerprint.
-    Only(BranchKeyFingerprint),
-    /// The condition's branch constraints are contradictory; zero rows can match.
-    Empty,
-}
-
-/// The direct partition and branch lookup plan extracted from a `WHERE` condition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DirectStateTableLookup {
-    pub(crate) partition: PartitionLookup,
-    pub(crate) branch: BranchLookup,
-}
-
-impl DirectStateTableLookup {
-    /// Whether the direct lookup already proves no row can match without contacting any owner.
-    pub(crate) fn is_empty(self) -> bool {
-        self.partition == PartitionLookup::Empty || self.branch == BranchLookup::Empty
-    }
-
-    /// The owner-side branch selection to send to each contacted unit.
-    pub(crate) fn owner_selection(self, parametrized: bool) -> StateInspectionBranchSelection {
-        if !parametrized {
-            return StateInspectionBranchSelection::Unparametrized;
-        }
-        match self.branch {
-            BranchLookup::Only(fingerprint) => StateInspectionBranchSelection::Branch(fingerprint),
-            BranchLookup::All | BranchLookup::Empty => StateInspectionBranchSelection::All,
-        }
-    }
-}
-
 /// The `partition` column value (`U32`) for a scheduled unit of a parametrized node.
 ///
 /// A single-partition parametrizer schedules `Unit::SINGLE`, whose partition number is `0`.
@@ -108,17 +72,17 @@ pub(crate) fn partition_number_of_unit(unit: Unit) -> u32 {
     }
 }
 
-/// Extracts direct partition and single-branch lookup hints from top-level `AND` conjuncts of
-/// `where_clause`.
+/// The partitions the top-level `AND` conjuncts of `where_clause` leave a read to visit.
 ///
 /// Any conjunct that is not a simple literal equality on `partition` or `branch.<field>` is left
 /// for the owner-side VM filter. On a non-transitioning direct-hash parametrizer, fixing every
-/// branch field also narrows the partition lookup to the branch's single owning partition.
-pub(crate) fn plan_direct_lookup(
+/// branch field also narrows the lookup to the branch's single owning partition. Two different
+/// values for one branch field leave none.
+pub(crate) fn plan_partition_lookup(
     where_clause: Option<&Expression>,
     parametrization: &ResolvedParametrization,
     moving_partitions: bool,
-) -> DirectStateTableLookup {
+) -> PartitionLookup {
     let (branch_fields, partitions) = match parametrization {
         ResolvedParametrization::Parametrized {
             schema, partitions, ..
@@ -126,39 +90,27 @@ pub(crate) fn plan_direct_lookup(
         ResolvedParametrization::AwaitingTopology { schema, .. } if !schema.fields.is_empty() => {
             (schema.fields.as_slice(), None)
         }
-        _ => {
-            return DirectStateTableLookup {
-                partition: PartitionLookup::All,
-                branch: BranchLookup::All,
-            };
-        }
+        _ => return PartitionLookup::All,
     };
     let Some(condition) = where_clause else {
-        return DirectStateTableLookup {
-            partition: PartitionLookup::All,
-            branch: BranchLookup::All,
-        };
+        return PartitionLookup::All;
     };
 
-    let mut partition = fixed_partition(condition);
-    let branch = match fixed_branch(condition, branch_fields) {
-        FixedBranch::Open => BranchLookup::All,
-        FixedBranch::Contradictory => BranchLookup::Empty,
-        FixedBranch::Key(key) => {
-            let fingerprint = BranchKeyFingerprint::of_canonical_text(&canonical_key_text(&key));
-            if !moving_partitions
-                && let Some(ResolvedParametrizerPartitions::Direct(count)) = partitions
-            {
-                let owner_unit = ResolvedParametrizerPartitions::Direct(count)
-                    .unit_of(fingerprint.partition_seed());
-                partition = partition
-                    .intersect(PartitionLookup::Only(partition_number_of_unit(owner_unit)));
-            }
-            BranchLookup::Only(fingerprint)
-        }
+    let partition = fixed_partition(condition);
+    let key = match fixed_branch(condition, branch_fields) {
+        FixedBranch::Open => return partition,
+        FixedBranch::Contradictory => return PartitionLookup::Empty,
+        FixedBranch::Key(key) => key,
     };
-
-    DirectStateTableLookup { partition, branch }
+    let Some(partitions @ ResolvedParametrizerPartitions::Direct(_)) = partitions else {
+        return partition;
+    };
+    if moving_partitions {
+        return partition;
+    }
+    let fingerprint = BranchKeyFingerprint::of_canonical_text(&canonical_key_text(&key));
+    let owner = partitions.unit_of(fingerprint.partition_seed());
+    partition.intersect(PartitionLookup::Only(partition_number_of_unit(owner)))
 }
 
 /// What the top-level `AND` conjuncts of a condition say about the branch key.
@@ -245,7 +197,7 @@ fn literal_equalities(condition: &Expression) -> impl Iterator<Item = LiteralEqu
     })
 }
 
-fn collect_conjuncts<'a>(expr: &'a Expression, out: &mut Vec<&'a Expression>) {
+pub(super) fn collect_conjuncts<'a>(expr: &'a Expression, out: &mut Vec<&'a Expression>) {
     if let Expression::Binary {
         operator: BinaryOperator::And,
         left,
@@ -273,7 +225,7 @@ fn match_field_equality<'a>(
     }
 }
 
-fn extract_signed_integer(expr: &Expression) -> Option<i128> {
+pub(super) fn extract_signed_integer(expr: &Expression) -> Option<i128> {
     match expr {
         Expression::Literal(Literal::I64(value)) => Some(i128::from(*value)),
         Expression::Unary {
@@ -339,10 +291,12 @@ fn extract_branch_literal(expr: &Expression, expected: &ParseAsType) -> Option<R
         | ParseAsType::U32
         | ParseAsType::U64 => extract_branch_integer_literal(inner, expected),
         ParseAsType::F32 | ParseAsType::F64 => extract_branch_float_literal(inner, expected),
-        // No literal writes a DECIMAL yet, so a decimal key field is never fixed by one.
+        ParseAsType::Decimal(decimal) => {
+            let value = extract_decimal(expr, decimal.digits())?;
+            Some(RuntimeValue::Decimal(Box::new(value)))
+        }
         ParseAsType::Bytes
         | ParseAsType::Datetime
-        | ParseAsType::Decimal(_)
         | ParseAsType::Array { .. }
         | ParseAsType::Vec { .. } => None,
     }
@@ -376,10 +330,7 @@ fn extract_branch_float_literal(
     }
     match expected {
         ParseAsType::F32 => {
-            let narrowed: f32 = value.approx_into();
-            if !narrowed.is_finite() || narrowed == 0.0 {
-                return None;
-            }
+            let narrowed = nervix_vm::closest_f32(value)?;
             Some(RuntimeValue::F32(OrderedFloat(narrowed)))
         }
         ParseAsType::F64 => Some(RuntimeValue::F64(OrderedFloat(value))),
@@ -429,7 +380,7 @@ fn canonical_float_json(value: f64) -> JsonValue {
         .assured("a float literal fixes a key field only while it is finite")
 }
 
-fn extract_float_literal(expr: &Expression) -> Option<f64> {
+pub(super) fn extract_float_literal(expr: &Expression) -> Option<f64> {
     match expr {
         Expression::Literal(Literal::F64(value)) => Some(value.value()),
         Expression::Unary {
@@ -443,20 +394,56 @@ fn extract_float_literal(expr: &Expression) -> Option<f64> {
     }
 }
 
+/// The number of a decimal constant, which is the text a `PARSE` reads or an integer that is cast,
+/// in the `digits` of the field it is compared with.
+///
+/// Two decimals compare by their numbers, whatever digits each of them is declared with. A constant
+/// that does not convert to the digits it names itself gives nothing, and neither does a number
+/// that `digits` cannot hold exactly.
+pub(super) fn extract_decimal(expr: &Expression, digits: DecimalDigits) -> Option<DecimalValue> {
+    let Expression::Conversion {
+        expression,
+        function,
+        target: Some(ParseAsType::Decimal(named)),
+    } = expr
+    else {
+        return None;
+    };
+    let named = named.digits();
+    let number = match function {
+        ConversionFunction::Parse | ConversionFunction::TryParse => {
+            let Expression::Literal(Literal::String(text)) = expression.as_ref() else {
+                return None;
+            };
+            nervix_vm::read_decimal(text, named).ok()?
+        }
+        ConversionFunction::Cast | ConversionFunction::TryCast => {
+            let value = extract_signed_integer(expression)?;
+            DecimalValue::from_integer(value, named).ok()?
+        }
+    };
+    number.rescale(digits).ok()
+}
+
 /// Builds the ordered flat columns of a `StateTablePage`:
 /// - when parametrized: `partition` (`U32`), every `branch.<field>`, then every `state.<column>`.
 /// - when unparametrized: every `state.<column>`.
 ///
-/// A reorderer's `pending` table ends with every `ordering_key.<field>` of `ordering_key`, the
-/// fields of the key its rows are ordered by, which every other table leaves empty.
+/// A keyed table ends with every field of `key`, the key its rows carry: a reorderer's `pending`
+/// table its `ordering_key.<field>` columns and a correlator's `left` and `right` tables their
+/// `correlation_key.<field>` columns. Every other table has no key.
 pub(crate) fn state_table_columns(
     parametrized: bool,
     branch_fields: &[SchemaField],
     state_fields: &[SchemaField],
-    ordering_key: &[SchemaField],
+    key: Option<StateTableKey<'_>>,
 ) -> Vec<StateTableColumn> {
+    let key_fields = match key {
+        Some(key) => key.fields,
+        None => &[],
+    };
     let capacity =
-        usize::from(parametrized) + branch_fields.len() + state_fields.len() + ordering_key.len();
+        usize::from(parametrized) + branch_fields.len() + state_fields.len() + key_fields.len();
     let mut columns = Vec::with_capacity(capacity);
     if parametrized {
         columns.push(StateTableColumn {
@@ -481,11 +468,13 @@ pub(crate) fn state_table_columns(
             field: field.clone(),
         });
     }
-    for field in ordering_key {
-        columns.push(StateTableColumn {
-            scope: StateTableColumnScope::OrderingKey,
-            field: field.clone(),
-        });
+    if let Some(key) = key {
+        for field in key.fields {
+            columns.push(StateTableColumn {
+                scope: key.scope.column_scope(),
+                field: field.clone(),
+            });
+        }
     }
     columns
 }
@@ -522,7 +511,7 @@ pub(crate) fn unknown_column_detail(
 mod tests {
     use std::num::NonZeroU16;
 
-    use nervix_models::{CreateSchema, Float64Literal, ParametrizerName, SchemaName};
+    use nervix_models::{CreateSchema, DecimalType, Float64Literal, ParametrizerName, SchemaName};
 
     use super::*;
 
@@ -606,15 +595,14 @@ mod tests {
             eq(bare("partition"), Expression::Literal(Literal::I64(2))),
             eq(state_ref("txn_id"), Expression::Literal(Literal::I64(99))),
         );
-        let plan = plan_direct_lookup(Some(&cond), &param, false);
-        assert_eq!(plan.partition, PartitionLookup::Only(2));
-        assert_eq!(plan.branch, BranchLookup::All);
-        assert!(plan.partition.matches_unit(Unit::partition(2)));
-        assert!(!plan.partition.matches_unit(Unit::partition(1)));
+        let lookup = plan_partition_lookup(Some(&cond), &param, false);
+        assert_eq!(lookup, PartitionLookup::Only(2));
+        assert!(lookup.matches_unit(Unit::partition(2)));
+        assert!(!lookup.matches_unit(Unit::partition(1)));
 
         let reversed = eq(Expression::Literal(Literal::I64(3)), bare("partition"));
         assert_eq!(
-            plan_direct_lookup(Some(&reversed), &param, false).partition,
+            plan_partition_lookup(Some(&reversed), &param, false),
             PartitionLookup::Only(3)
         );
 
@@ -622,9 +610,25 @@ mod tests {
             eq(bare("partition"), Expression::Literal(Literal::I64(1))),
             eq(bare("partition"), Expression::Literal(Literal::I64(2))),
         );
-        let empty = plan_direct_lookup(Some(&contradiction), &param, false);
-        assert!(empty.is_empty());
-        assert_eq!(empty.partition, PartitionLookup::Empty);
+        assert_eq!(
+            plan_partition_lookup(Some(&contradiction), &param, false),
+            PartitionLookup::Empty
+        );
+
+        let two_tenants = and(
+            eq(
+                branch_ref("tenant"),
+                Expression::Literal(Literal::String("acme".to_string())),
+            ),
+            eq(
+                branch_ref("tenant"),
+                Expression::Literal(Literal::String("globex".to_string())),
+            ),
+        );
+        assert_eq!(
+            plan_partition_lookup(Some(&two_tenants), &param, false),
+            PartitionLookup::Empty
+        );
     }
 
     #[test]
@@ -704,6 +708,7 @@ mod tests {
                 ("a", RuntimeValue::U8(255)),
                 ("c", RuntimeValue::String(String::new())),
             ],
+            vec![("price", decimal("-0.05", 10, 2))],
         ];
         for key in keys {
             let key = key
@@ -725,7 +730,7 @@ mod tests {
     }
 
     #[test]
-    fn full_branch_key_uses_direct_branch_lookup_and_prunes_direct_partition() {
+    fn full_branch_key_prunes_to_the_partition_a_direct_parametrizer_places_it_in() {
         let param = direct_parametrization(
             vec![
                 field("tenant", ParseAsType::String),
@@ -733,20 +738,17 @@ mod tests {
             ],
             4,
         );
-        // Partial key cannot use direct lookup.
+        // A part of the key names no partition.
         let partial = eq(
             branch_ref("tenant"),
             Expression::Literal(Literal::String("acme".to_string())),
         );
         assert_eq!(
-            plan_direct_lookup(Some(&partial), &param, false),
-            DirectStateTableLookup {
-                partition: PartitionLookup::All,
-                branch: BranchLookup::All,
-            }
+            plan_partition_lookup(Some(&partial), &param, false),
+            PartitionLookup::All
         );
 
-        // Full key resolves exact fingerprint and owning partition when direct & not moving.
+        // The whole key names its owning partition when that one is direct and not moving.
         let full = and(
             eq(
                 branch_ref("tenant"),
@@ -760,14 +762,16 @@ mod tests {
             .unit_of(expected_fp.partition_seed());
         let expected_part = partition_number_of_unit(expected_unit);
 
-        let plan = plan_direct_lookup(Some(&full), &param, false);
-        assert_eq!(plan.branch, BranchLookup::Only(expected_fp));
-        assert_eq!(plan.partition, PartitionLookup::Only(expected_part));
+        assert_eq!(
+            plan_partition_lookup(Some(&full), &param, false),
+            PartitionLookup::Only(expected_part)
+        );
 
         // During a partition transition or on inherited partitions, keep PartitionLookup::All.
-        let moving = plan_direct_lookup(Some(&full), &param, true);
-        assert_eq!(moving.branch, BranchLookup::Only(expected_fp));
-        assert_eq!(moving.partition, PartitionLookup::All);
+        assert_eq!(
+            plan_partition_lookup(Some(&full), &param, true),
+            PartitionLookup::All
+        );
 
         let inherited = inherited_parametrization(
             vec![
@@ -776,9 +780,10 @@ mod tests {
             ],
             4,
         );
-        let inherited_plan = plan_direct_lookup(Some(&full), &inherited, false);
-        assert_eq!(inherited_plan.branch, BranchLookup::Only(expected_fp));
-        assert_eq!(inherited_plan.partition, PartitionLookup::All);
+        assert_eq!(
+            plan_partition_lookup(Some(&full), &inherited, false),
+            PartitionLookup::All
+        );
 
         // Contradictory partition + full direct branch key yields Empty.
         let wrong_part = (expected_part + 1) % 4;
@@ -789,19 +794,98 @@ mod tests {
                 Expression::Literal(Literal::I64(i64::from(wrong_part))),
             ),
         );
-        assert!(plan_direct_lookup(Some(&conflicting), &param, false).is_empty());
+        assert_eq!(
+            plan_partition_lookup(Some(&conflicting), &param, false),
+            PartitionLookup::Empty
+        );
+    }
+
+    fn decimal(text: &str, precision: u64, scale: u64) -> RuntimeValue {
+        let digits = DecimalDigits::new(precision, scale).assured("valid test digits");
+        let value = DecimalValue::read(text, digits).assured("a test number its digits hold");
+        RuntimeValue::Decimal(Box::new(value))
+    }
+
+    /// Decimals of other digits compare by their numbers, so a constant fixes a key field by its
+    /// number, whatever digits it is written with.
+    #[test]
+    fn a_decimal_constant_of_any_digits_fixes_a_decimal_key_field() {
+        let price = |precision, scale| {
+            let digits = DecimalType::new(precision, scale).assured("valid test digits");
+            ParseAsType::Decimal(digits)
+        };
+        let converted = |function, target, written| Expression::Conversion {
+            expression: Box::new(Expression::Literal(written)),
+            function,
+            target: Some(target),
+        };
+        let parsed = |target, text: &str| {
+            let text = Literal::String(text.to_string());
+            converted(ConversionFunction::Parse, target, text)
+        };
+        let fields = [field("price", price(10, 2))];
+        for (constant, number) in [
+            (parsed(price(10, 2), "19.9"), "19.90"),
+            (parsed(price(40, 4), "-0.0500"), "-0.05"),
+            (
+                converted(ConversionFunction::Cast, price(12, 3), Literal::I64(5)),
+                "5.00",
+            ),
+        ] {
+            let condition = eq(branch_ref("price"), constant);
+            let key = BTreeMap::from([(fields[0].name.clone(), decimal(number, 10, 2))]);
+            assert_eq!(
+                fixed_branch(&condition, &fields),
+                FixedBranch::Key(key.clone()),
+                "{number}"
+            );
+            let running = crate::runtime::BranchKey::from_fields(key)
+                .assured("the fixture's key has a field");
+            let count = NonZeroU16::new(4).assured("non-zero partition count");
+            let owner = ResolvedParametrizerPartitions::Direct(count)
+                .unit_of(running.fingerprint().partition_seed());
+            assert_eq!(
+                plan_partition_lookup(
+                    Some(&condition),
+                    &direct_parametrization(fields.to_vec(), 4),
+                    false
+                ),
+                PartitionLookup::Only(partition_number_of_unit(owner)),
+                "{number}"
+            );
+        }
+
+        // No price has this number, and the condition says so for every branch it is judged on.
+        let between_two_prices = eq(branch_ref("price"), parsed(price(10, 3), "19.995"));
+        // The condition is refused as a whole when its constant does not convert to the digits it
+        // names, and when a decimal is compared with a value of another type.
+        let more_digits_than_it_names = eq(branch_ref("price"), parsed(price(10, 1), "19.95"));
+        let no_text_of_a_decimal = eq(branch_ref("price"), parsed(price(10, 2), "1.995e1"));
+        let written_as_a_text = eq(
+            branch_ref("price"),
+            Expression::Literal(Literal::String("19.90".to_string())),
+        );
+        for open in [
+            between_two_prices,
+            more_digits_than_it_names,
+            no_text_of_a_decimal,
+            written_as_a_text,
+        ] {
+            assert_eq!(fixed_branch(&open, &fields), FixedBranch::Open, "{open:?}");
+        }
     }
 
     #[test]
-    fn float_zero_declines_direct_branch_lookup_for_ieee_safety() {
+    fn float_zero_names_no_partition_for_ieee_safety() {
         let param = direct_parametrization(vec![field("score", ParseAsType::F64)], 2);
         let zero = eq(
             branch_ref("score"),
             Expression::Literal(Literal::F64(Float64Literal::new(0.0))),
         );
-        let plan = plan_direct_lookup(Some(&zero), &param, false);
-        assert_eq!(plan.branch, BranchLookup::All);
-        assert_eq!(plan.partition, PartitionLookup::All);
+        assert_eq!(
+            plan_partition_lookup(Some(&zero), &param, false),
+            PartitionLookup::All
+        );
     }
 
     #[test]
@@ -809,7 +893,7 @@ mod tests {
         let branch = vec![field("tenant", ParseAsType::String)];
         let state = vec![field("txn_id", ParseAsType::I64)];
 
-        let param_cols = state_table_columns(true, &branch, &state, &[]);
+        let param_cols = state_table_columns(true, &branch, &state, None);
         assert_eq!(
             param_cols
                 .iter()
@@ -818,7 +902,7 @@ mod tests {
             vec!["partition", "branch.tenant", "state.txn_id"]
         );
 
-        let unparam_cols = state_table_columns(false, &[], &state, &[]);
+        let unparam_cols = state_table_columns(false, &[], &state, None);
         assert_eq!(
             unparam_cols
                 .iter()

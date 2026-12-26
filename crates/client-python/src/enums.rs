@@ -91,6 +91,7 @@ host_enum! { StopCutReason from StopCutReason {
 
 host_enum! { StateChangeOperation from StateChangeOperation {
     Delete = 1 as "DELETE",
+    Update = 2 as "UPDATE",
 } }
 
 host_enum! { PartitionChangeOutcome from PartitionChangeOutcome {
@@ -110,6 +111,7 @@ host_enum! { StateChangeFailure from StateChangeFailure {
     RowsTooLarge = 2 as "ROWS_TOO_LARGE",
     Interrupted = 3 as "INTERRUPTED",
     Refused = 4 as "REFUSED",
+    AssignmentFailed = 5 as "ASSIGNMENT_FAILED",
 } }
 
 host_enum! { InspectionRejection from InspectionRejection {
@@ -132,6 +134,7 @@ host_enum! { InspectionColumnScope from InspectionColumnScope {
     Branch = 2 as "BRANCH",
     State = 3 as "STATE",
     OrderingKey = 4 as "ORDERING_KEY",
+    CorrelationKey = 5 as "CORRELATION_KEY",
 } }
 
 host_enum! { InspectionStage from InspectionStage {
@@ -404,7 +407,7 @@ host_enum! {
     SubmissionResult from SubmissionResult {
         NotAdmitted = 1 as "NOT_ADMITTED",
         Completed = 2 as "COMPLETED",
-        ProcessingFailed = 3 as "PROCESSING_FAILED",
+        RowOutcomes = 3 as "ROW_OUTCOMES",
         OutcomeUnknown = 4 as "OUTCOME_UNKNOWN",
     }
 }
@@ -436,17 +439,17 @@ host_enum! {
 }
 
 host_enum! {
-    /// Why an admitted batch's acknowledgement failed.
-    ProcessingFailure from ProcessingFailure {
+    /// The result of an admitted row that did not complete.
+    SubmissionRowResult from SubmissionRowResult {
         AckTimedOut = 1 as "ACK_TIMED_OUT",
         Rejected = 2 as "REJECTED",
+        Interrupted = 3 as "INTERRUPTED",
     }
 }
 
 host_enum! {
     /// Why no terminal result could be established for a batch.
     Uncertainty from Uncertainty {
-        Interrupted = 1 as "INTERRUPTED",
         OwnerLost = 2 as "OWNER_LOST",
         SessionLost = 3 as "SESSION_LOST",
     }
@@ -521,7 +524,7 @@ fn register_producer_enums(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<SubmissionResult>()?;
     module.add_class::<SubmissionRefusal>()?;
     module.add_class::<BatchDefect>()?;
-    module.add_class::<ProcessingFailure>()?;
+    module.add_class::<SubmissionRowResult>()?;
     module.add_class::<Uncertainty>()?;
     Ok(())
 }

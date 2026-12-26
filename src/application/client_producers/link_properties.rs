@@ -30,12 +30,12 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::{Arbitrary, Domain, fields_of_every_type};
 use nervix_client_wire::SessionLimits;
 use nervix_execution::Executor;
-use nervix_interconnect::{DuplexCodec, TransportError};
+use nervix_interconnect::{DuplexCodec, ForwardedProducerRowsPart, TransportError};
 use nervix_models::{
     AckWindow, ClientAttachmentId, ClientBatchDefect, ClientEndpointContract,
     ClientOutcomeUncertainty, ClientProcessingFailure, ClientProducerAdmission,
     ClientProducerDescription, ClientProducerEndReason, ClientProducerGrant, ClientProducerLimits,
-    ClientProducerPolicy, ClientProducerRefusal, ClientProducerSessionBytes,
+    ClientProducerPolicy, ClientProducerRefusal, ClientProducerSessionBytes, ClientRowResult,
     ClientSubmissionOutcome, ClientSubmissionRefusal, ClusterNodeName, DomainName, IngestorName,
     MAX_CLIENT_PRODUCER_BATCHES, UserName,
 };
@@ -93,6 +93,7 @@ enum LinkFrameKind {
     CreditNotGranted,
     Admitting,
     Outcome,
+    Rows,
     Admission,
     Ended,
     Closed,
@@ -125,6 +126,7 @@ impl LinkFrameKind {
             | Self::CreditNotGranted
             | Self::Admitting
             | Self::Outcome
+            | Self::Rows
             | Self::Admission
             | Self::Ended
             | Self::Closed
@@ -138,6 +140,7 @@ impl LinkFrameKind {
             Self::Opening => LinkFrame::Opening(OpenClientProducerLink {
                 serving_node: arbitrary.rule_name::<ClusterNodeName>(),
                 heartbeat: arbitrary.entropy().announced_link_heartbeat(),
+                receive_frame_bytes: arbitrary.positive_u64(),
             }),
             Self::LinkOpened => LinkFrame::Event(ClientProducerLinkEvent::LinkOpened {
                 heartbeat: arbitrary.entropy().announced_link_heartbeat(),
@@ -196,7 +199,10 @@ impl LinkFrameKind {
             Self::Outcome => {
                 let key = arbitrary.entropy().any_u64();
                 let submission = arbitrary.positive_u64();
-                let outcome = arbitrary.client_submission_outcome();
+                let outcome = match arbitrary.client_submission_outcome() {
+                    ClientSubmissionOutcome::Rows(_) => ClientSubmissionOutcome::Completed,
+                    other => other,
+                };
                 let detail = if arbitrary.entropy().flag() {
                     Some(arbitrary.string())
                 } else {
@@ -207,6 +213,19 @@ impl LinkFrameKind {
                     submission,
                     outcome,
                     detail,
+                })
+            }
+            Self::Rows => {
+                let key = arbitrary.entropy().any_u64();
+                let submission = arbitrary.positive_u64();
+                let rows = arbitrary.client_submission_rows();
+                let part = ForwardedProducerRowsPart::split(rows, arbitrary.entropy().any_u64())
+                    .next()
+                    .assured("the generator records at least one row result");
+                LinkFrame::Event(ClientProducerLinkEvent::Rows {
+                    key,
+                    submission,
+                    part,
                 })
             }
             Self::Admission => LinkFrame::Event(ClientProducerLinkEvent::Admission {
@@ -258,6 +277,7 @@ impl LinkFrame {
                 ClientProducerLinkEvent::CreditNotGranted { .. } => LinkFrameKind::CreditNotGranted,
                 ClientProducerLinkEvent::Admitting { .. } => LinkFrameKind::Admitting,
                 ClientProducerLinkEvent::Outcome { .. } => LinkFrameKind::Outcome,
+                ClientProducerLinkEvent::Rows { .. } => LinkFrameKind::Rows,
                 ClientProducerLinkEvent::Admission { .. } => LinkFrameKind::Admission,
                 ClientProducerLinkEvent::Ended { .. } => LinkFrameKind::Ended,
                 ClientProducerLinkEvent::Closed { .. } => LinkFrameKind::Closed,
@@ -354,17 +374,13 @@ fn every_submission_outcome() -> Vec<ClientSubmissionOutcome> {
     ] {
         outcomes.push(ClientSubmissionOutcome::NotAdmitted(refusal));
     }
-    for failure in ClientProcessingFailure::iter() {
-        outcomes.push(ClientSubmissionOutcome::ProcessingFailed(failure));
-    }
     for uncertainty in ClientOutcomeUncertainty::iter() {
         outcomes.push(ClientSubmissionOutcome::OutcomeUnknown(uncertainty));
     }
     for outcome in &outcomes {
         match outcome {
-            ClientSubmissionOutcome::Completed
-            | ClientSubmissionOutcome::ProcessingFailed(_)
-            | ClientSubmissionOutcome::OutcomeUnknown(_) => {}
+            ClientSubmissionOutcome::Completed | ClientSubmissionOutcome::OutcomeUnknown(_) => {}
+            ClientSubmissionOutcome::Rows(_) => unreachable!("row results travel as parts"),
             ClientSubmissionOutcome::NotAdmitted(refusal) => match refusal {
                 ClientSubmissionRefusal::InvalidBatch(_)
                 | ClientSubmissionRefusal::Suspended
@@ -414,6 +430,7 @@ fn boundary_frames() -> Vec<LinkFrame> {
             serving_node: ClusterNodeName::parse("serving-node")
                 .assured("a literal cluster node name"),
             heartbeat: nervix_models::ClientLinkCapabilities::default().announced_heartbeat(),
+            receive_frame_bytes: NonZeroU64::MIN,
         }),
         LinkFrame::Item(ClientProducerLinkItem::Heartbeat),
         LinkFrame::Event(ClientProducerLinkEvent::Heartbeat),
@@ -435,6 +452,7 @@ fn boundary_frames() -> Vec<LinkFrame> {
         frames.push(LinkFrame::Opening(OpenClientProducerLink {
             serving_node: ClusterNodeName::parse("serving-node").assured("a valid node name"),
             heartbeat,
+            receive_frame_bytes: NonZeroU64::MAX,
         }));
         frames.push(LinkFrame::Event(ClientProducerLinkEvent::LinkOpened {
             heartbeat,
@@ -505,11 +523,27 @@ fn boundary_frames() -> Vec<LinkFrame> {
             frames.push(LinkFrame::Event(ClientProducerLinkEvent::Outcome {
                 key: u64::MAX,
                 submission: NonZeroU64::MAX,
-                outcome,
+                outcome: outcome.clone(),
                 detail,
             }));
         }
     }
+    let ClientSubmissionOutcome::Rows(rows) = ClientSubmissionOutcome::from_row_results(
+        ClientProcessingFailure::iter()
+            .map(|failure| Some(ClientRowResult::failed(failure)))
+            .chain([Some(ClientRowResult::Interrupted), None])
+            .collect::<Vec<_>>()
+            .into_iter(),
+    ) else {
+        unreachable!("the boundary rows contain every noncompleted result");
+    };
+    frames.extend(ForwardedProducerRowsPart::split(*rows, 0).map(|part| {
+        LinkFrame::Event(ClientProducerLinkEvent::Rows {
+            key: u64::MAX,
+            submission: NonZeroU64::MAX,
+            part,
+        })
+    }));
     for duration in [Duration::ZERO, Duration::from_nanos(1), Duration::MAX] {
         for window in [
             AckWindow::Sequential,

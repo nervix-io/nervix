@@ -522,7 +522,7 @@ nor a submitted batch can be withdrawn, so `RequestCancelled` never answers any 
 | `DetachDomainClockRequest` | `DomainClockDetachOutcome` |
 | `OpenIngestorRequest` | `OpenIngestorOutcome` |
 | `ProducerCreditRequest` | `ProducerCreditOutcome` |
-| `SubmitBatchRequest` | `SubmissionOutcome` |
+| `SubmitBatchRequest` | `SubmissionOutcome` or a sequence of `SubmissionRowsPart` replies |
 | `CloseIngestorRequest` | `CloseIngestorOutcome` |
 | `OpenEmitterRequest` | `OpenEmitterOutcome` |
 | `ReadEmitterBatchRequest` | `ReadEmitterBatchOutcome` |
@@ -536,10 +536,11 @@ stops reading that session, interrupts every request still waiting on it, and ke
 among them uncertain under its own reference. It adopts no subscription, clock attachment,
 producer, transaction or redirect from the reply. The Rust client recovers each interrupted request
 as after any other lost session: it repeats a command under its original reference on a restored
-session, or reports `UncertainCommand` with that reference when recovery cannot finish. A reply
-whose request no longer waits, because its caller stopped waiting, is not this violation: it
-completes no request, and the reader still follows the subscription, clock or producer it opens,
-as it does for every late reply.
+session, or reports `UncertainCommand` with that reference when recovery cannot finish. An `UPDATE ...
+STATE` [has no recorded outcome](#what-is-recorded), so the client reports it as uncertain without
+repeating it. A reply whose request no longer waits, because its caller stopped waiting, is not this
+violation: it completes no request, and the reader still follows the subscription, clock or producer
+it opens, as it does for every late reply.
 
 ### Progress Reports
 
@@ -711,7 +712,8 @@ timeout; such a session ends only with its transport.
 `Requested` when the target is in flight, or `NotInFlight` when it is not. The target still receives
 its own terminal reply: `RequestCancelled`, or its ordinary reply if it finished before the
 cancellation took hold or answers its cancellation itself, as a statement that changes state rows
-does. The two replies can arrive in either order.
+does. The two replies can arrive in either order. Nothing of the target follows its terminal reply:
+a record it was still sending ends with the parts already queued.
 
 Whether a cancellation stops an effect depends on one atomic decision per request. A request admits
 itself immediately before its first effect, and a cancellation that arrives first decides the
@@ -722,8 +724,8 @@ request cancelled for good. `RequestCancelled` reports which came first:
   effect continues and is recovered by its execution reference, exactly as after a lost reply; what
   an admitted cancellation leaves of the other ordered requests is described below.
 
-A `DELETE ... STATE` that began is never answered by `RequestCancelled`. Its cancellation calls the
-statement itself off: no further branch starts, a branch being changed finishes, and the reply is the
+A `DELETE ... STATE` or `UPDATE ... STATE` that began is never answered by `RequestCancelled`. Its
+cancellation calls the statement itself off: no further branch starts, a branch being changed finishes, and the reply is the
 statement's ordinary `CommandOutcome`, whose [report](#state-change-report) says what every partition
 had changed by then. One called off while its node still catches up with the cluster fails without a
 report, because it has changed nothing. A session that ends calls the statements it was still serving
@@ -735,15 +737,16 @@ have admitted cannot be withdrawn.
 
 A command admits itself just before its durable admission or first effect. Transaction attach,
 subscribe, unsubscribe, clock requests, and producer and consumer opens admit themselves when the
-ordered lane starts serving them; a concurrent request, and a `DESCRIBE` that streams a summary, never admits itself, so cancelling one
-always stops it. A command cancelled after admission keeps the ordered lane until its work finishes,
-and an attach cancelled after admission still binds the transaction. A domain clock attach cancelled
-after admission also keeps the ordered lane until it is served, but then attaches nothing, because
-the server delivers only an attachment whose reply it queued; a domain clock detach cancelled after
-admission has still detached, and sending it again reports the session's state. A cancellation never
-rolls back admitted work: it is how a client stops waiting, not how it undoes a command, and undoing
-is a new command. `CANCEL '<id>'` is such a command: it calls off the waiting operation itself, where
-a `CancelRequest` for the same command only ends this client's wait for it.
+ordered lane starts serving them; a concurrent request, a `DESCRIBE` that streams a summary and a
+`SHOW ... STATE` never admit themselves, so cancelling one always stops it. A command cancelled
+after admission keeps the ordered lane until its work finishes, and an attach cancelled after
+admission still binds the transaction. A domain clock attach cancelled after admission also keeps
+the ordered lane until it is served, but then attaches nothing, because the server delivers only an
+attachment whose reply it queued; a domain clock detach cancelled after admission has still
+detached, and sending it again reports the session's state. A cancellation never rolls back admitted
+work: it is how a client stops waiting, not how it undoes a command, and undoing is a new command.
+`CANCEL '<id>'` is such a command: it calls off the waiting operation itself, where a
+`CancelRequest` for the same command only ends this client's wait for it.
 
 ### Rejections
 
@@ -804,7 +807,8 @@ request's. A matching transport request identity alone does not establish that t
 to the command. A mismatch is a protocol violation: the client stops reading that session,
 interrupts every request still waiting on it, and keeps each command uncertain under its own
 reference. The Rust client uses its ordinary lost-session recovery to repeat the whole command on
-a restored session, or reports `UncertainCommand` with that reference if recovery cannot finish.
+a restored session, or reports `UncertainCommand` with that reference if recovery cannot finish, and
+at once for an `UPDATE ... STATE`.
 No disposition, redirect or transaction carried by the foreign outcome is adopted.
 
 The disposition is the one field a client decides from; the message is for a person. Each
@@ -838,17 +842,20 @@ because a client recovers from both the same way.
 from the durable record of an earlier attempt with the same reference, `Recovered`. A recovered
 failure is the same failure: its message and diagnostics are the ones retained when it happened.
 
-Every `OutcomeUnknown` cause permits a repeat under the same execution reference. For
-`LeadershipLost`, the Rust client waits until the session names a usable leader or sends
-`LeaderWriteReady` for the node already serving the session. If the session ends first, the
-client recovers it before repeating the command. `StillApplying` and `NotYetAuthoritative` use
-the configured retry delay because their resolution has no session announcement.
+Every `OutcomeUnknown` cause permits a repeat under the same execution reference, except for an
+`UPDATE ... STATE`: [nothing records its outcome](#what-is-recorded), so the client gives such an
+answer to its caller. For `LeadershipLost`, the Rust client waits until the session names a usable
+leader or sends `LeaderWriteReady` for the node already serving the session. If the session ends
+first, the client recovers it before repeating the command. `StillApplying` and
+`NotYetAuthoritative` use the configured retry delay because their resolution has no session
+announcement.
 
 The console starts its per-command wait at 250 milliseconds and doubles it up to five seconds
 while the answer remains unknown. An observation that its node leads and the end of the session
 each end that wait at once. The console keeps processing session messages meanwhile.
 Held commands retain their issue order, and the selected domain, clock and subscription tabs keep
-their existing attachments. Only a terminal disposition is rendered as the command's outcome.
+their existing attachments. Only a terminal disposition is rendered as the command's outcome, or the
+unknown one of an `UPDATE ... STATE`, which the console does not repeat.
 
 When leadership moves or the leader cannot confirm its lease while applying an admitted
 `ACTIVATE LICENSE`, `RELEASE LICENSE` or `ROTATE LICENSE CLUSTER KEY`, the command stays pending
@@ -952,11 +959,14 @@ ordinary request carries at most one persistent statement; several statements in
 form a transaction request.
 
 Reads record nothing. `SHOW`, `DESCRIBE`, `LOOKUP`, `DESCRIBE TRANSACTION`, and `SHOW TRANSACTIONS`
-accept any well-formed reference, and repeating one reads again. A `DELETE ... STATE` records nothing
-either: it is no part of any transaction, and nothing of it is kept once it is answered ([Changing
-State](./state-inspection.md#changing-state)). Repeating one runs it again, on the rows that match
-then, and the reply reports that run alone. Uploads have an identity of their own and are covered in
-[Resource Uploads](#resource-uploads).
+accept any well-formed reference, and repeating one reads again. A `DELETE ... STATE` and an `UPDATE
+... STATE` record nothing either: they are no part of any transaction, and nothing of them is kept once
+they are answered ([Changing State](./state-inspection.md#changing-state)). Repeating one runs it
+again, on the rows that match then, and the reply reports that run alone. A repeated `DELETE` removes
+what matches by then, so a client can send it again after a lost session. A repeated `UPDATE` can
+change a row that the first run has changed already, such as with `SET quota = state.quota + 1`, so a
+client sends one again only while no session can have received it. Uploads have an identity of their
+own and are covered in [Resource Uploads](#resource-uploads).
 
 The record binds the reference to one semantic request: the authenticated owner, the request's
 domain, the expected transaction position, and a digest of what the request asks for. For an
@@ -987,8 +997,8 @@ the reply to a repetition are identical except for their origin. The record keep
 message, diagnostics, per-statement outcomes, transaction status, operation admission, the
 archive summary of a completed backup, the report of a restore, and the drop and stop reports. It
 does not keep the typed inspection, WASM state, or resource description that a describing statement
-returns, because those statements are reads and record nothing, nor the report of a
-`DELETE ... STATE`, which records nothing either.
+returns, because those statements are reads and record nothing, nor the report of a `DELETE ... STATE`
+or an `UPDATE ... STATE`, which record nothing either.
 
 An execution whose attempt returns `OutcomeUnknown`, a leader redirect, or `TransactionDetached`
 stays applying. The finalization boundary returns that disposition unchanged and leaves recovery
@@ -1352,8 +1362,9 @@ answer: `SHOW CLUSTER STATUS`, `DESCRIBE CLUSTER`, `SHOW TRANSACTIONS`, `SHOW CR
 `LOOKUP`, and
 the `DESCRIBE` statements of domains, resources, endpoints, lookups, placements, UDFs, relocations,
 relays, ingestors, junctions, deduplicators, reingestors, correlators, reorderers, window
-processors, WASM processors, and emitters. It also runs a `DELETE ... STATE`, which it plans against
-its own newest committed state and sends to the nodes that hold the rows. Every other
+processors, WASM processors, and emitters. It also runs a `DELETE ... STATE` and an `UPDATE ...
+STATE`, which it plans against its own newest committed state and sends to the nodes that hold the
+rows. Every other
 statement needs the leader, and so do every transaction request, transaction attach and inspection,
 and uploads. A follower answers them with `LeaderRedirect` before anything is admitted, and the
 client reconnects to the leader and repeats the request. Because persistent commands and
@@ -1456,7 +1467,8 @@ The requests of steps 2 and 4 are sent before step 5 begins, not merely started,
 can never overtake them on the ordered lane. A command the application sends meanwhile waits for
 them as well, because it may begin a transaction. Only then does the client repeat outstanding
 commands, each under its original execution reference and, for an append, its original expected
-position.
+position. An `UPDATE ... STATE` that the lost session may have received is not among them. Its call has
+ended as uncertain, because [nothing records its outcome](#what-is-recorded).
 
 Once the new session is open, steps 2 to 4 run to their end even when the call that opened it is
 cancelled, is dropped or reaches its deadline. Nothing the client holds is left interrupted on a
@@ -2076,15 +2088,14 @@ and it cannot be opened while the session holds a transaction.
 `SubmitBatchRequest` carries the producer, the request identity of the granted credit it uses, and
 one canonical Arrow IPC stream as opaque bytes. One credit carries one batch of at most its bytes.
 The receive loop takes the credit and hands the batch, with the memory the credit holds, to the
-producer's task without waiting for anything; the batch's reply, a `SubmissionOutcome`, follows
-whenever its outcome is decided, and the batch's memory and its share of the window are released
-when that reply is queued. The session never decodes a batch: the node that executes the ingestor
-validates and admits it. A batch that names no granted credit of its producer, a credit already
-used, or a credit smaller than the batch is answered at once as not admitted with
-`CreditExceeded`, and the producer is closed and later ended as `ProtocolViolated`; the batches it
-already submitted still receive their outcomes. A batch answered as temporarily not admitted has
-released its credit with that answer, so the client asks for credit again before it sends the
-batch again.
+producer's task without waiting for anything. A `SubmissionOutcome` or an ordered sequence of
+`SubmissionRowsPart` replies follows when the outcome is decided. The producer releases the batch's
+memory and its share of the window before queuing the reply. The session never decodes a batch.
+The node that executes the ingestor validates and admits it. A batch that names no granted credit of its
+producer, a credit already used, or a credit smaller than the batch is answered at once as not
+admitted with `CreditExceeded`. The producer is closed and later ended as `ProtocolViolated`.
+Its earlier submissions still receive their outcomes. A temporarily refused batch has released its
+credit with that answer, so the client asks for credit before sending the batch again.
 
 `CloseIngestorRequest` stops admission for the producer: its queued batches are refused, its
 admitted batches are answered as they resolve, its credit requests still waiting are answered
@@ -2094,29 +2105,38 @@ every batch has its outcome, or `NotOpen` when the session holds no producer by 
 
 ### Outcomes, Admission, And Ends
 
-`SubmissionOutcome` carries one terminal `ClientSubmissionOutcome` and a bounded, non-sensitive
-message. The four outcomes keep the boundary's four facts apart:
+Every submitted batch has one terminal outcome. When any row has a result other than completed,
+the outcome lists those rows in submission order. Row indexes start at zero.
 
 - **`NotAdmitted`.** No row entered the graph. The cause is an `InvalidBatch` defect, `Suspended`,
   `Busy`, `Draining`, `ProducerEnded`, or `CreditExceeded`. `InvalidBatch` and `CreditExceeded` are
   final for the batch. The others refuse it for the attachment's sake: after `Suspended`, `Busy` or
   `Draining` the same batch can be admitted there once admission is open, and after any of them on
   the producer's next attachment.
-- **`Completed`.** The batch's ingestor acknowledgement root resolved successfully.
-- **`ProcessingFailed`.** The batch was admitted and its acknowledgement failed, with `AckTimedOut`
-  or `Rejected`. Some effects may have happened.
-- **`OutcomeUnknown`.** The batch may have been admitted, and no terminal result can be established:
-  `Interrupted` when the ingestor's execution stopped or the producer ended with the batch
-  unresolved, `OwnerLost` when the node that executes it, or the connection to that node, was lost.
+- **`Completed`.** Every row completed under the graph's acknowledgement rules. This reply
+  carries no row table.
+- **Row results.** The typed table names each row whose acknowledgement failed or remained
+  unresolved. A failure is `AckTimedOut` or `Rejected` and carries a bounded, non-sensitive
+  message. `Interrupted` names a row still unresolved when execution stopped or the producer
+  ended. The acknowledged rows complete even when other rows in the same batch fail or are
+  interrupted.
+- **`OutcomeUnknown`.** `OwnerLost` means the node executing the ingestor, or the connection to
+  it, was lost before the serving node could establish the batch's results.
 
-A transport receipt is never an outcome, and a reply is never sent before the outcome is decided.
-`Rejected` can be decided when one branch's acknowledgement fails, while another branch of the
-same submission still holds buffered work. It is not a flush or drain barrier. Later submissions
-follow the configured route buffering too, so their rows can share a branch buffer with those
-remaining rows.
+A row table can be larger than the connection's reply byte or collection limits. The server sends
+`SubmissionRowsPart` frames with the submission request ID after every row has a result. Each part
+carries the original row count, the total number of noncompleted rows and the offset of its first
+entry in that ordered list. Its entries carry the original row index, a typed result and up to
+256 bytes of diagnostic text. The frame's negotiated string limit may shorten that text.
+The client verifies the counts, order and original row indices across parts. It returns one batch
+outcome only after the complete table arrives.
+
+An individual row can be rejected when one of its routes fails, even if another route has already
+produced an effect. Later submissions follow the configured route buffering, so their rows can
+share a branch buffer with earlier rows.
 The session never replays a batch: the client decides. A batch that was not admitted left nothing in
-the graph, so sending it again unchanged repeats nothing; one that failed or whose outcome is unknown
-may already have had effects.
+the graph, so sending it again unchanged repeats nothing. A row that failed or whose outcome is
+unknown may already have had effects.
 
 `ProducerAdmissionChanged` tells the client that admission is `Suspended` or `Open` again. Changes
 are coalesced, so a client that reads late receives the newest state. `ProducerEnded` carries a
@@ -2754,7 +2774,9 @@ connection without warning. A command whose reply was not received may or may no
 admitted, and the client cannot tell which from the connection. It repeats the command under the
 same execution reference on whichever node now leads. If the command was admitted, the new leader
 resumes it from its durable progress, and the repetition joins it or returns its retained outcome
-with origin `Recovered`; if it was not, the repetition admits it for the first time.
+with origin `Recovered`; if it was not, the repetition admits it for the first time. The statements
+that change state rows are never admitted to a record: a repeated `DELETE ... STATE` runs again, and
+the client does not repeat an `UPDATE ... STATE` ([What Is Recorded](#what-is-recorded)).
 
 **Leadership change.** A gRPC session on the former leader receives `LeadershipObserved` naming the
 new leader, or no leader during an election, and its next leader operation is redirected. A command
@@ -2902,7 +2924,8 @@ The protocol guarantees:
   read. A reply larger than a frame arrives whole or not at all.
 - **One outcome per identity.** Repeating a command under the execution reference that admitted it
   joins the admitted execution or returns its retained outcome. It never applies the effect a second
-  time, and a reference whose record was reclaimed is refused rather than run again.
+  time, and a reference whose record was reclaimed is refused rather than run again. The statements
+  that change state rows have no record, and run again when they are repeated.
 - **Exact proof.** The outcome of an append or a commit comes only from the record of that exact
   request, never from the state of the transaction as a whole.
 - **Written order.** The requests that change a session run in the order the client wrote them.
@@ -2919,9 +2942,8 @@ The protocol guarantees:
   after its refusal, as soon as its cause passes while the session lives, a cause that passed while
   the open was judged included; a session that reads late still receives it, and an ended session
   is told nothing.
-- **One outcome per batch.** Every submitted batch receives exactly one terminal outcome, never
-  completed before its acknowledgement root resolved, and a producer's end follows every outcome it
-  owed.
+- **One outcome per batch.** Every submitted batch receives exactly one terminal outcome after
+  its row results are decided. A producer's end follows every outcome it owed.
 - **Verifiable archives.** A backup's archive arrives with the size and digest its recorded outcome
   names, and a download that ends early leaves it retained for another attempt.
 
@@ -3197,17 +3219,19 @@ contracts.
 
 ## State Change Report
 
-`CommandOutcome.state_change` carries a `StateChangeReport` when the command was a `DELETE ... STATE`
-that began, whatever its disposition: `CommandCompleted` when every partition was changed as the
-statement asks, and `RequestFailed` when the statement was cancelled or a branch could not be changed.
+`CommandOutcome.state_change` carries a `StateChangeReport` when the command was a `DELETE ... STATE` or
+`UPDATE ... STATE` that began, whatever its disposition: `CommandCompleted` when every partition was
+changed as the statement asks, and `RequestFailed` when the statement was cancelled or a branch could
+not be changed.
 What the report counts as changed stays changed in both cases. A statement refused before it changed
 anything carries none. Nor does one called off while its node still catches up with the cluster, which
 has changed nothing either, or any other command. [Changing
 State](./state-inspection.md#changing-state) owns what the statement does and what its counts mean.
 
 The report names the changed graph node in `entity`, the state table by the name its statements use in
-`state_table`, and the `operation`. `partitions` lists every unit of the graph node once, in ascending
-unit order: a `PlacementUnit`, which is unnumbered for a graph node that runs as one unit, the counts
+`state_table`, and the `operation`, `Delete` or `Update`. `partitions` lists every unit of the graph
+node once, in ascending unit order: a `PlacementUnit`, which is unnumbered for a graph node that runs
+as one unit, the counts
 `branches_examined`, `branches_changed`, `rows_changed` and `rows_in_flight`, and exactly one
 `outcome`:
 
@@ -3222,8 +3246,9 @@ of their unit and then of their fingerprint, and `failed_branches_not_shown` cou
 branch key can be sensitive, so a branch is named by its 32-byte fingerprint only, which is absent on a
 graph node without branches. Its `failure` is `ConditionFailed` when the condition could not be
 evaluated on one of its rows, `RowsTooLarge` when a row needs more memory for the condition than the
-node can ever give one evaluation, or `Interrupted` when the branch's task ended before the change was
-done. A branch with either of the first two reasons kept all of its rows.
+node can ever give one evaluation, `AssignmentFailed` when a value of an update's `SET` list could not
+be computed for one of its rows, or `Interrupted` when the branch's task ended before the change was
+done. A branch with any reason but `Interrupted` kept all of its rows as they were.
 
 The message is rendered from the same value, so a client reads the tables and shows the message. The
 receiver refuses a table the entity's kind does not have, a unit or a failed branch out of order or
@@ -3242,14 +3267,18 @@ is exactly one `Page` (`StateInspectionPage`), `Table` (`StateTablePage`), or `R
 `StateTablePage` answers `SHOW ... STATE <table>` for materialized relays, deduplicators,
 reorderers, correlators, window processors and inferencers. It carries the table `name`, an
 ordered list of `StateTableColumn` values (each pairing `StateTableColumnScope` — `Partition`,
-`Branch`, `State` or `OrderingKey` — with its unmodified `RowField`, rendered as `partition`,
-`branch.<field>`, `state.<column>` or `ordering_key.<field>`), bounded unparametrized `NXRB`
+`Branch`, `State`, `OrderingKey` or `CorrelationKey` — with its unmodified `RowField`, rendered as
+`partition`, `branch.<field>`, `state.<column>`, `ordering_key.<field>` or
+`correlation_key.<field>`), bounded unparametrized `NXRB`
 RowBatch `frames` conforming positionally to those columns, `rows` counting the rows returned in
-this page, and an optional `continuation`. Columns appear in scope order (`Partition` -> `Branch`
--> `State` -> `OrderingKey`) with unique names within each scope, so a column of one scope may share
-its name with a column of another; unparametrized nodes carry no `Partition` or `Branch` columns.
-Only a reorderer's `pending` table carries `OrderingKey` columns: the fields of the key each held
-row is ordered by, in the key schema's order.
+this page, and an optional `continuation`. A page that has not come to the end of its read carries
+one, also when it holds fewer rows than the statement asked for, or none. Columns appear in scope
+order (`Partition` -> `Branch` -> `State` -> one key scope) with unique names within each scope, so
+a column of one scope may share its name with a column of another; unparametrized nodes carry no
+`Partition` or `Branch` columns. Only a reorderer's `pending` table carries `OrderingKey` columns:
+the fields of the key each held row is ordered by, in the key schema's order. Only a correlator's
+`left` and `right` tables carry `CorrelationKey` columns: the fields of the key each waiting record
+waits under, in the key schema's order. A table carries the columns of at most one key scope.
 
 `StateInspectionPage` answers `DESCRIBE LICENSE`, `SHOW OPERATIONS`, and `SHOW WASM PROCESSOR ...
 STATE`. It contains complete counts, unit count, ordered unit entries and an optional continuation.
@@ -3296,6 +3325,10 @@ declared sensitive is a redacted cell, and any sensitive input or key redacts ev
 cell. The [processor inspection tables](./processors.md#inspect-retained-window-state) define
 each table's columns. All clients preserve both `StateTablePage` and `StateInspectionPage`
 through their typed inspection surface.
+
+A `SHOW ... STATE` changes nothing and never admits itself. A `CancelRequest` therefore always stops
+it, answered as cancelled before admission, whatever it waits for and whether or not a WASM read has
+sent records by then.
 
 A `DESCRIBE` of a deduplicator, window processor, reorderer, correlator, inferencer or materialized
 relay delivers typed `DescribeRecord` responses under the command's request ID before its one

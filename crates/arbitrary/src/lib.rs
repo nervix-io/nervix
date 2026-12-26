@@ -48,6 +48,7 @@ mod remote;
 mod route;
 mod schema;
 mod state_change;
+mod state_table;
 mod statement;
 mod stored;
 mod text;
@@ -157,8 +158,8 @@ mod tests {
                     let emitter = arbitrary.create_emitter_to(kind);
                     assert_eq!(emitter.connector.kind(), kind, "{domain:?}");
                     assert!(
-                        kind.capabilities()
-                            .accepts_publishing_mode_kind(emitter.connector.publishing().kind()),
+                        nervix_models::EmitterEntityCapabilities::of(kind)
+                            .accepts_publishing(emitter.connector.publishing()),
                         "{domain:?} {kind:?}"
                     );
                     assert_eq!(
@@ -172,8 +173,7 @@ mod tests {
                                 .connector
                                 .publishing()
                                 .retry_policy()
-                                .lost_in_flight
-                                .is_some(),
+                                .is_some_and(|policy| policy.lost_in_flight.is_some()),
                             "a current NATS SUBJECT emitter must write its action: {domain:?}"
                         );
                     }
@@ -470,7 +470,7 @@ mod tests {
         match outcome {
             nervix_models::ClientSubmissionOutcome::NotAdmitted(_) => 0,
             nervix_models::ClientSubmissionOutcome::Completed => 1,
-            nervix_models::ClientSubmissionOutcome::ProcessingFailed(_) => 2,
+            nervix_models::ClientSubmissionOutcome::Rows(_) => 2,
             nervix_models::ClientSubmissionOutcome::OutcomeUnknown(_) => 3,
         }
     }

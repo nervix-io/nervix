@@ -37,6 +37,9 @@ pub enum KeyedProcessorKind {
     Deduplicator,
     #[strum(serialize = "reorderer")]
     Reorderer,
+    /// One side of a correlator, which constructs the key from its own record.
+    #[strum(serialize = "correlator")]
+    Correlator(nervix_models::CorrelatorSide),
 }
 
 impl KeyedProcessorKind {
@@ -45,6 +48,8 @@ impl KeyedProcessorKind {
         match self {
             Self::Deduplicator => "DEDUPLICATE ON",
             Self::Reorderer => "BY",
+            Self::Correlator(nervix_models::CorrelatorSide::Left) => "CORRELATE BY LEFT",
+            Self::Correlator(nervix_models::CorrelatorSide::Right) => "CORRELATE BY RIGHT",
         }
     }
 }
@@ -58,7 +63,12 @@ struct DeclaredIngestorPayload(IngestorEntityKind);
 impl fmt::Display for DeclaredIngestorPayload {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("declare only ")?;
-        for (index, field) in self.0.capabilities().payload.fields().iter().enumerate() {
+        for (index, field) in nervix_models::IngestorEntityCapabilities::of(self.0)
+            .payload
+            .fields()
+            .iter()
+            .enumerate()
+        {
             if index != 0 {
                 formatter.write_str(" and ")?;
             }
@@ -123,7 +133,7 @@ impl fmt::Display for IngestorPayloadReadSite {
 
 impl fmt::Display for DeclaredIngestorMetadata {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let declared = self.0.capabilities().metadata;
+        let declared = nervix_models::IngestorEntityCapabilities::of(self.0).metadata;
         let Some((last, earlier)) = declared.fields().split_last() else {
             return formatter.write_str("declare no metadata field");
         };
@@ -200,6 +210,14 @@ pub(crate) enum ConnectorDeclarationIssue {
     },
     #[error("duplicate VALUES key '{key}'")]
     DuplicateValue { key: String },
+    #[error("duplicate LABELS key '{key}'")]
+    DuplicateLabel { key: String },
+    #[error("VALUES requires key '{key}'")]
+    MissingRequiredValue { key: &'static str },
+    #[error("Prometheus metric HELP must not be empty")]
+    EmptyPrometheusHelp,
+    #[error("invalid Prometheus label name '{key}'")]
+    InvalidPrometheusLabelName { key: String },
     #[error("{} VALUES key {key:?} contains a NUL byte", ConnectorKind::MongoDb)]
     MongoDbFieldName { key: String },
     #[error(
@@ -350,7 +368,7 @@ pub(crate) enum OtelMappingIssue {
     LiteralValue {
         signal: OtelMappingSignal,
         key: &'static str,
-        rule: nervix_models::OtelValueRule,
+        rule: nervix_models::ValueFieldRule,
     },
     UnsupportedValue {
         signal: OtelMappingSignal,
@@ -618,6 +636,29 @@ pub(crate) enum RegistryError {
         required: EndpointType,
         found: EndpointType,
     },
+    #[error(
+        "{kind} emitter '{emitter}' in domain '{domain}' requires a {required} ENDPOINT, but \
+         endpoint '{endpoint}' is {found} ENDPOINT"
+    )]
+    EmitterEndpointTypeMismatch {
+        domain: DomainName,
+        emitter: ModelName,
+        kind: EmitterEntityKind,
+        endpoint: EndpointName,
+        required: EndpointType,
+        found: EndpointType,
+    },
+    #[error(
+        "PROMETHEUS EXPOSITION emitter '{emitter}' in domain '{domain}' conflicts with emitter \
+         '{other}' on metric family '{metric}': {reason}"
+    )]
+    PrometheusMetricFamilyMismatch {
+        domain: DomainName,
+        emitter: ModelName,
+        other: ModelName,
+        metric: String,
+        reason: String,
+    },
     /// The Prometheus client context above the vocabulary's key/API-root report.
     #[error(
         "{} client '{client}' in domain '{domain}' cannot use its CONFIG",
@@ -709,30 +750,6 @@ pub(crate) enum RegistryError {
         codec: ModelName,
         field: FieldName,
     },
-    /// The guest protocol has no `DECIMAL` type, so a WASM processor whose input or output schema
-    /// holds one, alone or as a list element, is refused before its guest is loaded.
-    #[error(
-        "WASM processor '{processor}' in domain '{domain}' cannot pass DECIMAL field '{field}' to \
-         its guest: a WASM guest does not read or write a DECIMAL"
-    )]
-    WasmDecimalField {
-        domain: DomainName,
-        processor: ModelName,
-        field: FieldName,
-    },
-    /// No column bridge reads a `DECIMAL` argument, so the UDF is refused before it compiles.
-    #[error(
-        "UDF '{udf}' in domain '{domain}' cannot take DECIMAL argument '{argument}': a UDF does \
-         not read a DECIMAL"
-    )]
-    UdfDecimalArgument {
-        domain: DomainName,
-        udf: ModelName,
-        argument: FieldName,
-    },
-    /// No column bridge writes a `DECIMAL` result, so the UDF is refused before it compiles.
-    #[error("UDF '{udf}' in domain '{domain}' cannot return a DECIMAL: a UDF does not write one")]
-    UdfDecimalReturn { domain: DomainName, udf: ModelName },
     #[error("parametrizer '{parametrizer}' in domain '{domain}' uses BYTES in field '{field}'")]
     BranchFieldContainsBytes {
         domain: DomainName,

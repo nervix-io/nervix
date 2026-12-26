@@ -62,11 +62,10 @@ SUBMISSION_REFUSALS = {
     nx.SubmissionRefusal.CREDIT_EXCEEDED: "credit_exceeded",
 }
 PROCESSING_FAILURES = {
-    nx.ProcessingFailure.ACK_TIMED_OUT: "ack_timeout",
-    nx.ProcessingFailure.REJECTED: "rejected",
+    nx.SubmissionRowResult.ACK_TIMED_OUT: "ack_timeout",
+    nx.SubmissionRowResult.REJECTED: "rejected",
 }
 UNCERTAINTIES = {
-    nx.Uncertainty.INTERRUPTED: "interrupted",
     nx.Uncertainty.OWNER_LOST: "owner_lost",
     nx.Uncertainty.SESSION_LOST: "session_lost",
 }
@@ -1041,9 +1040,14 @@ def outcome_of(outcome: nx.SubmissionOutcome) -> tuple[str, str]:
         return "completed", ""
     if outcome.result == nx.SubmissionResult.NOT_ADMITTED:
         return "not_admitted", SUBMISSION_REFUSALS[outcome.refusal]
-    if outcome.result == nx.SubmissionResult.PROCESSING_FAILED:
-        return "processing_failed", PROCESSING_FAILURES[outcome.failure]
     return "outcome_unknown", UNCERTAINTIES[outcome.uncertainty]
+
+def row_outcome_of(entry: nx.SubmissionRow | None) -> tuple[str, str]:
+    if entry is None:
+        return "completed", ""
+    if entry.result == nx.SubmissionRowResult.INTERRUPTED:
+        return "outcome_unknown", "interrupted"
+    return "processing_failed", PROCESSING_FAILURES[entry.result]
 
 
 def outcome_line(tick: int, readings: int, kind: str, cause: str) -> str:
@@ -1430,12 +1434,21 @@ class Run:
     def await_outcome(self, producer: Producer, tick: int, reading_ids: list[str],
                       size: int, submission: int) -> None:
         outcome = producer.endpoint.rejoin(submission)
-        kind, cause = outcome_of(outcome)
-        del outcome
         with self.credit:
             producer.outstanding["batches"] -= 1
             producer.outstanding["bytes"] -= size
             self.credit.notify_all()
+        if outcome.result == nx.SubmissionResult.ROW_OUTCOMES:
+            incomplete = {entry.row: entry for entry in outcome.incomplete}
+            for row, reading_id in enumerate(reading_ids):
+                kind, cause = row_outcome_of(incomplete.get(row))
+                self.record_outcome(tick, [reading_id], kind, cause, row)
+        else:
+            kind, cause = outcome_of(outcome)
+            self.record_outcome(tick, reading_ids, kind, cause)
+
+    def record_outcome(self, tick: int, reading_ids: list[str], kind: str, cause: str,
+                       row: int | None = None) -> None:
         if kind == "completed":
             assert self.effects is not None
             pending = self.effects.pending_effects(reading_ids)
@@ -1447,7 +1460,8 @@ class Run:
         except OSError as failure:
             error_line(f"cannot append to the ledger: {failure}")
         self.counters.outcome(kind, len(reading_ids))
-        line(outcome_line(tick, len(reading_ids), kind, cause))
+        suffix = f" row={row}" if row is not None else ""
+        line(outcome_line(tick, len(reading_ids), kind, cause) + suffix)
 
     def follow(self, pace: Pace, grid: TickGrid) -> TickGrid | None:
         """Follows the domain into a later START generation, when the run is asked to."""

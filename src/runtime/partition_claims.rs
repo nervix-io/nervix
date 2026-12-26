@@ -60,8 +60,8 @@ use crate::registry::ExecutionNode;
 mod shuttle_tests;
 
 /// The partition transition one unit of a branch-keyed processor executes in, as its plan carries
-/// it: present only while keys placed under the parametrizer's previous count may lie outside their
-/// partition.
+/// it: present only while keys placed under the parametrizer's previous count or an earlier one
+/// may lie outside their partition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct UnitPartitionTransition {
     pub(super) parametrizer: ParametrizerName,
@@ -70,6 +70,9 @@ pub(super) struct UnitPartitionTransition {
     pub(super) current: RelayPartitioning,
     /// How the previous count placed them.
     pub(super) previous: RelayPartitioning,
+    /// The units beyond the current count's that this node stays scheduled as for keys placed
+    /// under the previous count or an earlier one.
+    pub(super) holding: BTreeSet<Unit>,
     /// The unit this execution is.
     pub(super) unit: Unit,
 }
@@ -83,8 +86,19 @@ impl UnitPartitionTransition {
             epoch: transition.epoch,
             current: RelayPartitioning::of(node.resolved_parametrization.as_ref()),
             previous: RelayPartitioning::of_partitions(transition.previous),
+            holding: transition.holding.iter().copied().collect(),
             unit,
         })
+    }
+
+    /// Every unit that may still hold a branch during this transition: the current count's units,
+    /// the previous count's units, and any holding unit kept from an earlier layout.
+    pub(super) fn units(&self) -> BTreeSet<Unit> {
+        let mut units = BTreeSet::new();
+        units.extend(self.current.units());
+        units.extend(self.previous.units());
+        units.extend(self.holding.iter().copied());
+        units
     }
 
     /// Whether this unit holds `key` outside its partition under the current count.
@@ -111,28 +125,27 @@ impl UnitPartitionTransition {
         self.current.is_inherited() || self.previous.is_inherited()
     }
 
-    /// The units of the previous count other than this one: every unit that may hold a key this
-    /// unit owns now, and so every unit this unit reads its catalog from.
+    /// The units of the previous count and any earlier holding units other than this one: every
+    /// unit that may hold a key this unit owns now, and so every unit this unit reads its catalog
+    /// from.
     pub(super) fn catalog_peers(&self) -> Vec<Unit> {
-        let mut peers = Vec::new();
-        for unit in self.previous.units() {
-            if unit != self.unit {
-                peers.push(unit);
-            }
-        }
-        peers
+        let mut peers = BTreeSet::new();
+        peers.extend(self.previous.units());
+        peers.extend(self.holding.iter().copied());
+        peers.remove(&self.unit);
+        peers.into_iter().collect()
     }
 
     /// Whether the current count schedules this unit, rather than keeping it only because the
-    /// previous count placed keys in it.
+    /// previous count or an earlier one placed keys in it.
     pub(super) fn is_current_unit(&self) -> bool {
         self.current.units().contains(&self.unit)
     }
 
-    /// Whether the previous count placed keys in this unit, so other units may claim some of them
-    /// and ask it to forget them.
+    /// Whether the previous count or an earlier retained layout placed keys in this unit, so other
+    /// units may claim some of them and ask it to forget them.
     pub(super) fn is_previous_unit(&self) -> bool {
-        self.previous.units().contains(&self.unit)
+        self.previous.units().contains(&self.unit) || self.holding.contains(&self.unit)
     }
 
     /// Whether the previous count placed `key` in another unit, so it may still lie there.
@@ -141,6 +154,12 @@ impl UnitPartitionTransition {
             return key.is_some();
         }
         self.previous.places_outside(self.unit, key)
+    }
+
+    /// Whether the change of the count moves `key` to this unit, which claims it from the unit the
+    /// previous count placed it in. No count tells this for a key of an inherited parametrizer.
+    pub(super) fn moves_here(&self, key: &Option<BranchKey>) -> bool {
+        !self.misplaces(key) && self.may_lie_elsewhere(key)
     }
 }
 
@@ -766,6 +785,9 @@ enum ClaimStepWait {
     /// A change of what one of these holding units publishes about the transition, or the
     /// domain's next installed revision, which can move them.
     Holders(BTreeSet<Unit>),
+    /// Nothing: the end of the step's unit's moves ended its fetch, which waited for a connection,
+    /// so nobody waits for the step any more.
+    Ended,
     /// Nothing ends the failure, so the step is not taken again.
     Never,
 }
@@ -1365,7 +1387,8 @@ impl Runtime {
 
 impl Runtime {
     /// Takes one claim step with `attempt` until it succeeds or fails on a cause nothing announces
-    /// the end of. Absent once `ended`, the end of the step's unit's moves, ends its wait.
+    /// the end of. Absent once `ended`, the end of the step's unit's moves, ends its wait, or the
+    /// wait of the attempt's fetch for a connection.
     ///
     /// Before each attempt the step subscribes to every announcement that ends a cause it may fail
     /// on, so one that comes while the attempt runs takes the step again. A topology that changed
@@ -1414,6 +1437,9 @@ impl Runtime {
             if let ClaimStepWait::Never = wait {
                 return Some(Err(error));
             }
+            if let ClaimStepWait::Ended = wait {
+                return None;
+            }
             debug!(
                 domain = domain.as_str(),
                 entity = %entity.identifier,
@@ -1421,7 +1447,7 @@ impl Runtime {
                 "a partition claim step waits for what can end its failure"
             );
             let waited = match wait {
-                ClaimStepWait::Never | ClaimStepWait::Now => continue,
+                ClaimStepWait::Never | ClaimStepWait::Ended | ClaimStepWait::Now => continue,
                 // The end of the unit's moves wins over what arrives with it.
                 ClaimStepWait::Revision => {
                     nervix_primitives::select! {
@@ -1509,12 +1535,12 @@ impl Runtime {
                             Err(_) => ClaimStepWait::Revision,
                         }
                     }
+                    Some(RetryEnd::CallerStopped) => ClaimStepWait::Ended,
                     // A request with no end of its retries was never sent: this node has no
                     // interconnect, and nothing announces one, since a node attaches its
                     // interconnect as it joins, before any graph runs.
                     Some(
                         RetryEnd::TransportStopped
-                        | RetryEnd::CallerStopped
                         | RetryEnd::DeadlinePassed
                         | RetryEnd::Unavoidable,
                     )
@@ -1594,7 +1620,7 @@ impl Runtime {
 
 /// Resolves once the domain installs a revision after the subscription was taken or last seen;
 /// never while this node holds no lifecycle of the domain.
-async fn revision_changed(revisions: &mut Option<watch::Receiver<u64>>) {
+pub(super) async fn revision_changed(revisions: &mut Option<watch::Receiver<u64>>) {
     match revisions {
         Some(revisions) => {
             if revisions.changed().await.is_err() {
@@ -2497,6 +2523,7 @@ mod tests {
                 epoch: PartitionEpochNumber::FIRST.next(),
                 current: RelayPartitioning::Whole,
                 previous: RelayPartitioning::Whole,
+                holding: BTreeSet::new(),
                 unit: HOLDER,
             },
             [],
@@ -2529,6 +2556,7 @@ mod tests {
             epoch: PartitionEpochNumber::FIRST.next(),
             current: RelayPartitioning::of_partitions(partitions(current)),
             previous: RelayPartitioning::of_partitions(partitions(previous)),
+            holding: BTreeSet::new(),
             unit: Unit::partition(unit),
         };
         assert!(changing(8, 4, 3).is_current_unit());
@@ -2552,6 +2580,7 @@ mod tests {
             epoch: PartitionEpochNumber::FIRST.next(),
             current: RelayPartitioning::of_partitions(partitions(8)),
             previous: RelayPartitioning::of_partitions(partitions(4)),
+            holding: BTreeSet::new(),
             unit: Unit::partition(1),
         };
         let beta = Some(tenant("beta"));
@@ -2568,5 +2597,44 @@ mod tests {
             transition.catalog_peers(),
             vec![Unit::partition(0), Unit::partition(2), Unit::partition(3)]
         );
+    }
+
+    #[test]
+    fn a_lingering_holding_unit_joins_the_transitions_units_and_peers() {
+        let inherited = |count: u16| {
+            nervix_models::ResolvedParametrizerPartitions::Inherited(
+                std::num::NonZeroU16::new(count).assured("the test counts are positive"),
+            )
+        };
+        let transition = |unit| UnitPartitionTransition {
+            parametrizer: ParametrizerName::parse("by_tenant")
+                .assured("the test parametrizer name is valid"),
+            epoch: PartitionEpochNumber::FIRST.next().next(),
+            current: RelayPartitioning::of_partitions(inherited(8)),
+            previous: RelayPartitioning::of_partitions(inherited(4)),
+            holding: BTreeSet::from([Unit::SINGLE]),
+            unit,
+        };
+        let single = transition(Unit::SINGLE);
+        assert!(!single.is_current_unit());
+        assert!(single.is_previous_unit());
+        assert!(single.misplaces(&Some(tenant("quiet"))));
+        assert!(single.units().contains(&Unit::SINGLE));
+        assert_eq!(single.units().len(), 9);
+        assert_eq!(
+            single.catalog_peers(),
+            vec![
+                Unit::partition(0),
+                Unit::partition(1),
+                Unit::partition(2),
+                Unit::partition(3),
+            ]
+        );
+
+        let claimant = transition(Unit::partition(6));
+        assert!(claimant.is_current_unit());
+        assert!(!claimant.is_previous_unit());
+        assert!(claimant.units().contains(&Unit::SINGLE));
+        assert!(claimant.catalog_peers().contains(&Unit::SINGLE));
     }
 }

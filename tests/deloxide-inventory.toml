@@ -5737,6 +5737,32 @@ workloads = [
 ]
 
 [[owner]]
+gap = "The listed workloads take the pause buffer's lock here when an ingestor unit ends for good: its ingestor is dropped, its domain stops or its node no longer runs it. None of them ends a unit while a listener between two copies is still filling that buffer; the Shuttle check shuttle_a_listener_keeps_reading_between_copies_and_hands_on_in_order covers that ending."
+path = "src/runtime/ingestor_quiesce_replacement.rs"
+workloads = [
+  "scenario.mqtt-session-drop",
+  "stress.mqtt-session-drop",
+  "scenario.pulsar-subscription-drop",
+  "stress.pulsar-subscription-drop",
+  "scenario.websocket-source-drop",
+  "stress.websocket-source-drop",
+  "scenario.websocket-source-move",
+  "stress.websocket-source-move",
+  "scenario.mqtt-retirement-across-stop-start",
+  "stress.mqtt-retirement-across-stop-start",
+]
+
+[[owner]]
+gap = "The listed workloads change only the decoder of a Redis or WebSocket ingestor that stays connected through its pause, so they reach the lock when the change asks for the listener, when the ending copy leaves it and when the next copy takes it. They end no unit and change no subscription while a listener waits between two copies; the Shuttle check shuttle_a_listener_keeps_reading_between_copies_and_hands_on_in_order and ingestor_listener_replacement.feature, outside the lane, cover those. The connection's reads and the signal that ends the listener are async and untracked."
+path = "src/runtime/ingestors/connector_replacement.rs"
+workloads = [
+  "scenario.redis-subscription-quiesce",
+  "stress.redis-subscription-quiesce",
+  "scenario.websocket-declaration-buffer",
+  "stress.websocket-declaration-buffer",
+]
+
+[[owner]]
 path = "src/runtime/materialized_state.rs"
 workloads = [
   "scenario.runtime-settings-materialized-capacity",
@@ -7975,9 +8001,9 @@ coverage = "The cluster policy commit, committed node capability reads, and tear
 examples = 2
 feature = "tests/features/cluster/runtime_settings.feature"
 id = "scenario.runtime-settings-independent-cadences"
-invariant = "Changing the delivery deadline leaves the relay and replica cadences at their defaults."
+invariant = "Changing the delivery deadline leaves the runtime cadences at their defaults."
 invocation = "scenarios"
-scenario = "Relay and replica cadences keep their defaults beside a changed delivery deadline on <cluster_size> nodes"
+scenario = "Runtime cadences keep their defaults beside a changed delivery deadline on <cluster_size> nodes"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -7985,9 +8011,9 @@ coverage = "Under scheduling stress: The policy commit, capability reads, and te
 examples = 2
 feature = "tests/features/cluster/runtime_settings.feature"
 id = "stress.runtime-settings-independent-cadences"
-invariant = "Changing the delivery deadline leaves the relay and replica cadences at their defaults."
+invariant = "Changing the delivery deadline leaves the runtime cadences at their defaults."
 invocation = "stress-scenarios"
-scenario = "Relay and replica cadences keep their defaults beside a changed delivery deadline on <cluster_size> nodes"
+scenario = "Runtime cadences keep their defaults beside a changed delivery deadline on <cluster_size> nodes"
 selections = ["deloxide-stress"]
 
 [[workload]]
@@ -7995,9 +8021,9 @@ coverage = "Node capability publication and teardown reach tracked control-plane
 examples = 2
 feature = "tests/features/cluster/runtime_settings.feature"
 id = "scenario.runtime-settings-cadence-overrides"
-invariant = "A node commits and describes all three explicit relay and replica cadences."
+invariant = "A node commits and describes its explicit replica cadence."
 invocation = "scenarios"
-scenario = "A node publishes its relay and replica cadence overrides on <cluster_size> nodes"
+scenario = "A node publishes its replica cadence override on <cluster_size> nodes"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -8005,9 +8031,9 @@ coverage = "Under scheduling stress: Capability publication and teardown reach t
 examples = 2
 feature = "tests/features/cluster/runtime_settings.feature"
 id = "stress.runtime-settings-cadence-overrides"
-invariant = "A node commits and describes all three explicit relay and replica cadences."
+invariant = "A node commits and describes its explicit replica cadence."
 invocation = "stress-scenarios"
-scenario = "A node publishes its relay and replica cadence overrides on <cluster_size> nodes"
+scenario = "A node publishes its replica cadence override on <cluster_size> nodes"
 selections = ["deloxide-stress"]
 
 [[workload]]
@@ -8355,7 +8381,7 @@ coverage = "Inference inspection captures replica confirmations through the chec
 examples = 6
 feature = "tests/features/runtime/inferencer_state_inspection.feature"
 id = "scenario.inferencer-inspection"
-invariant = "Stateful inference publishes typed named-field inspection pages with complete branch headers, exact values or field redaction, bounded paging and stale-cut refusal."
+invariant = "Stateful inference publishes typed named-field inspection pages with complete branch headers, exact values or field redaction, and bounded paging that goes on from its position after the state changed."
 invocation = "scenarios"
 scenario = "Stateful inference publishes typed named-field inspection pages"
 selections = ["deloxide", "deloxide-order"]
@@ -8365,7 +8391,7 @@ coverage = "Under scheduling stress: inference inspection captures replica confi
 examples = 6
 feature = "tests/features/runtime/inferencer_state_inspection.feature"
 id = "stress.inferencer-inspection"
-invariant = "Stateful inference publishes typed named-field inspection pages with complete branch headers, exact values or field redaction, bounded paging and stale-cut refusal."
+invariant = "Stateful inference publishes typed named-field inspection pages with complete branch headers, exact values or field redaction, and bounded paging that goes on from its position after the state changed."
 invocation = "stress-scenarios"
 scenario = "Stateful inference publishes typed named-field inspection pages"
 selections = ["deloxide-stress"]
@@ -8612,4 +8638,16 @@ workloads = [
   "stress.inferencer-inspection",
   "scenario.inferencer-relocation",
   "stress.inferencer-relocation",
+]
+
+[[owner]]
+gap = "The current campaign pause leaves runtime acquisition evidence pending. The listed workloads run an inferencer with one replica, whose questions and fetches reach the lock beside its owner's periodic writes and handoff captures. None runs two replicas, so none has the owner keep a replaced copy for one replica while the other asks; the Shuttle checks in src/runtime/inferencer_state_shuttle_tests.rs cover that. The guard covers one read or change of what the replicas of one branch were told of, takes no other lock and never crosses an await, and a kept copy is released after it."
+path = "src/runtime/described_copies.rs"
+workloads = [
+  "scenario.inferencer-replica",
+  "stress.inferencer-replica",
+  "scenario.inferencer-fenced-owner",
+  "stress.inferencer-fenced-owner",
+  "scenario.inferencer-promoted-acknowledgement",
+  "stress.inferencer-promoted-acknowledgement",
 ]

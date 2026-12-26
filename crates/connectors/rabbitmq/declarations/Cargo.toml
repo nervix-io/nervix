@@ -1,0 +1,12 @@
+[package]
+description = "Driver-free declaration contract for the RabbitMQ connector"
+edition.workspace = true
+license-file.workspace = true
+name = "nervix-connector-rabbitmq-declarations"
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nervix-connector-declarations = { workspace = true }

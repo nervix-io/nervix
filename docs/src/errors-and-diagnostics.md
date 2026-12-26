@@ -549,7 +549,7 @@ generation as committed. Successful replies build no failure context.
 | Arrow record and batch layer | Schema, field, column, row, and batch construction or decoding failures | Reject a malformed batch or a field operation without inventing a replacement value. |
 | Bounded execution | A memory charge larger than its whole class, or taken from a class that closed because the node stops (`AdmissionError`), a budgeted buffer that would pass its operation's limit (`BufferGrowthError::LimitExceeded`), a closed pool (`ExecutionError`), and a job that stopped at a `Cancelled` check because its caller stopped waiting | The job's owner maps each to its own typed outcome. A full memory class or held permits are never a failure: the executor's budgets and semaphores are backpressure, so every charge waits for room and every job waits for a permit in FIFO order, requests included, with nothing bounding how many wait, and whatever feeds the waiting work is held back meanwhile. A caller bounds the wait by its own limit (a statement's deadline, an HTTP body's deadline, an interconnect request's deadline) or by dropping it, which gives up its turn. Work that already holds part of a class never waits for more of it: it takes its whole working set as one share up front (`Executor::reserve_allowance`, `Executor::within_allowance`), and a charge its share has no room for fails at once with the share it needs (`Shortfall`), so its owner gives everything back and runs it again within that share, waited for while it holds nothing. An optional extra the work goes without when its share has no room for it now, such as a row after an inspection page's first, takes `Executor::try_reserve` or `Reservation::try_grow_to`, which never record a shortfall, so the work's own answer without the extra stands and it does not run again. A synchronous job whose buffer finds its class full does the same (`BufferGrowthError::NotCharged` with the `Shortfall` beneath it, `Executor::run_growing`). None of these reaches a caller as a refusal: an endpoint body, a client batch, an inspection, a request one node sends another and its answer, an ack resolution, a checkpoint, a state transfer, a backup cut, a restore conversion and an Iceberg commit all wait, and an answer whose caller ends its exchange or passes its deadline gives back its place and its charge. A processor task's restore of its branches waits for its permit and room too: its executor handle tells the task while the restore waits. The task can answer a checkpoint or inspection during the wait. A handover with queued input waits for the restore and processes that input before handing over ([Restoring Processor Branches](./shutdown.md#restoring-processor-branches)). A claimed key's branch build and a new key's branch build wait the same way beside the task's commands, and neither is refused and tried again later ([Control Commands Beside Data Work](./data-plane-concurrency.md#control-commands-beside-data-work)). A materialized snapshot's open waits for room for each section and for the state-read share it keeps, rather than answering an inspection as not ready or failing an installation. An Iceberg commit that waits for room shows the wait as its emitter's transient status until the charge is granted. A job's panic is not one of these outcomes: it ends the process before its caller hears of it ([Panics End The Process](#panics-end-the-process)). |
 | Expression VM frontend and runtime bridge | Invalid expression scopes, types, sensitivity, compiled program inputs, and evaluation failures | Refuse a model during validation, or classify an affected row or batch during execution. [VM Functions](./vm-functions.md) owns execution detail. |
-| Stateful processors | Branch-local deduplication, ordering, window, correlation, inference, and WASM execution or state failures, and a processor task's restore of the branches its lifecycle checkpoint names (`ProcessorBranchTaskError`) | Apply the processor's message or node policy, or fail a checkpoint and its held acknowledgements. A restore that fails installs no branch and stays pending: it waits for what can end its failure, the node's next published state assignment or installed lifecycle, and a failure that nothing on the node announces the end of is reported once and not tried again on this node. Meanwhile the task holds its input and refuses a lifecycle checkpoint or guest-state reset with `BranchesUnrestored` until an attempt succeeds. [Shutdown And Recovery](./shutdown.md#restoring-processor-branches) owns that sequence. |
+| Stateful processors | Branch-local deduplication, ordering, window, correlation, inference, and WASM execution or state failures, and a processor task's restore of the branches its lifecycle checkpoint names (`ProcessorBranchTaskError`) | Apply the processor's message or node policy, or fail a checkpoint and its held acknowledgements. A restore that fails installs no branch and stays pending: it waits for what can end its failure, the node's next published state assignment or installed lifecycle, or the word of its partition's owner on a key that a change of the partition count moves to the unit, and a failure that nothing on the node announces the end of is reported once and not tried again on this node. Meanwhile the task holds its input and refuses a lifecycle checkpoint or guest-state reset with `BranchesUnrestored` until an attempt succeeds. [Shutdown And Recovery](./shutdown.md#restoring-processor-branches) owns that sequence. |
 | Connector crates and host | Integration-specific configuration, decoding, external ingestor and emitter outcomes; host-owned routing, retry, flush, and acknowledgement failures | Separate a record rejection from an ingestor or emitter failure and follow the configured retry or acknowledgement contract. [Connector Crates And The Connector Contract](./connector-contract.md) owns those contracts. |
 | Materialized state and lookups | Dependency resolution, field and schema checks, defaults, lookup evaluation, snapshot opening, and state exchange | Use a declared absence policy only for unavailable state; report a genuine failed read or invalid state. |
 | Ingest grouping and relay batching | Route grouping, branch-key construction, Arrow batch assembly, relay admission, and delivery failures | Keep the affected branch and fail or retry the correct in-memory attempt. |
@@ -768,11 +768,11 @@ mismatch, an AVRO array nested to another depth than the internal `ARRAY` and `V
 on bytes the format carries natively. A rule whose field's innermost elements are not
 of the rule's type is the registry's `InvalidModel` refusal of the codec.
 
-A `DECIMAL`, alone or as a list element, is refused by the boundary that cannot carry it, under an
-error of its own that names the field: `RegistryError::CodecDecimalField` for any codec before its
-wire fields are compared, `WasmDecimalField` for the input and output schemas of a WASM processor,
-and `UdfDecimalArgument` and `UdfDecimalReturn` for a UDF. A store's refusal is its declared
-`RejectedType`, and an expression's is the VM's compile error.
+A codec unable to carry a `DECIMAL` reports `RegistryError::CodecDecimalField` with the field's
+name. A store's refusal is its declared `RejectedType`, and an expression's is the VM's compile
+error. When a WASM guest generates an oversized decimal value, the output route's
+`ON VALIDATION ERROR` arms receive the row and the name of the field. A Roto decimal operation
+that overflows reports a row error with code `overflow`.
 
 Codec compilation, decoding and encoding return `CodecError` reports. The codec context names the
 codec, and the field when one is at fault, and the typed reason stays beneath it: a
@@ -966,19 +966,23 @@ authority.
 
 ### Node-Owned Files
 
-The resource store and snapshot staging run every storage operation on their files through the
-node's file boundary, `NodeFiles`, which belongs to the engines layer. The operation keeps its
-ordinary typed report: a failed manifest read still returns `ResourceStoreError::ReadFile` with the
-operating system's error beneath it, and a failed staged write `SnapshotStagingError::Write`. When
-that operating-system error, found directly or beneath an error that wraps it with a path, is a
-fault of the storage itself, the boundary also hands a `NodeFileFault` to the node's owner before
-the report returns. The fault is a typed value: the file family, the operation and the operating
-system's error code, with no path or name. The control plane converts it once, into the fatal cause
+The resource store, snapshot staging, and consumers that read installed resource content (lookup
+files, WASM modules, protobuf sources and imports, and VHOST TLS material, plus the leader's
+lookup path check) run every storage operation on their files through the node's file boundary,
+`NodeFiles`, which belongs to the engines layer. The operation keeps its ordinary typed report: a
+failed manifest read still returns `ResourceStoreError::ReadFile` with the operating system's error
+beneath it, and a failed staged write `SnapshotStagingError::Write`. When that operating-system
+error, found directly or beneath an error that wraps it with a path, is a fault of the storage
+itself, the boundary also hands a `NodeFileFault` to the node's owner before the report returns.
+The fault is a typed value: the file family, the operation and the operating system's error code,
+with no path or name. The control plane converts it once, into the fatal cause
 `node-owned file failed: <operation> of <file>: <error>`, and the process ends at once, as
 [Storage Faults In Node-Owned Files](./shutdown.md#storage-faults-in-node-owned-files) describes.
-Errors that Nervix raises itself, such as a quota, a cancellation or an invalid archive, carry no
-operating-system code and never reach the owner; a decision about them still reads the typed
-context.
+Errors that Nervix raises itself, such as a quota, a cancellation, a missing lookup file or an
+invalid archive, schema, WASM module or certificate, carry no storage-fault operating-system code
+and never reach the owner; a decision about them still reads the typed context. ONNX model and
+weights loads keep their ordinary inferencer error because ONNX Runtime can report a disk read
+failure with the same parse error it uses for a damaged model.
 
 ### Name Resolution
 
@@ -2332,9 +2336,10 @@ without running the model again.
 
 Inference inspection uses the shared typed state-inspection refusals. A stateless inferencer is
 `NOT_MATERIALIZED`; missing installed state or an unavailable owner is refused rather than replaced
-with zeros. Native tensor access retains `InferencerError::StateTensor { index }` beneath the
-page's typed column error. Invalid positions and changed publication cuts refuse continuation;
-row, byte, descriptor and executor admission bounds keep their existing typed outcomes.
+with zeros. Native tensor access retains `InferencerError::StateTensor { index }` beneath the page's
+typed column error. A continuation whose position does not belong to the table is refused as stale,
+and a later publication never refuses one. A page that uses up its rows, bytes, memory or time ends
+with what it has.
 
 ### Client Inspection Admission
 
@@ -2704,7 +2709,7 @@ What each failure gets:
 
 | Failure | Class |
 | --- | --- |
-| An expression of any clause (`SET`, `INHERIT`, route `WHERE`, `FILTER WHERE`, `FROM ... WHERE`, `CORRELATE WHERE`, `INVOKE`, `VALUES`, a `DEDUPLICATE ON` or reorderer `BY` key part, an envelope or ordering-group expression, a window aggregate argument, a `RATE LIMIT` measure) | `evaluation` |
+| An expression of any clause (`SET`, `INHERIT`, route `WHERE`, `FILTER WHERE`, `FROM ... WHERE`, `INVOKE`, `VALUES`, a `DEDUPLICATE ON`, reorderer `BY` or correlator `CORRELATE BY` key part, an envelope or ordering-group expression, a window aggregate argument, a `RATE LIMIT` measure) | `evaluation` |
 | A window result's calculation fails, for example by dividing by zero | `evaluation` |
 | Nervix cannot build the output row or batch of a window result | `internal` |
 | A payload its codec refuses (a [decode rejection](#decode-rejections)), a row its codec cannot encode, a batch container the codec cannot write, an HTTP answer whose body is not in the `RESPONSE FORMAT` its `ON RESPONSE` arms read | `codec` |
@@ -2923,9 +2928,8 @@ operation as fields. The payload is never presented again, whatever the arms do:
 acknowledgement root resolves with the rest of its batch once what the arms send is accepted, and
 `nervix_ingestor_rate_limit_rejected_total` or `nervix_ingestor_rate_limit_program_rejections_total`
 counts a permanent rejection; `nervix_ingestor_rate_limit_throttled_total` counts a throttle.
-A `CLIENT PRODUCER` batch rejected this way is answered `processing_failed` with cause
-`rejected` and the same record as its detail, while the ingestor's own arms run beside that answer
-with a null `error.payload`. A measure that could not run at all, as opposed to failing for one
+A `CLIENT PRODUCER` batch rejected this way records each row as `Rejected` in its outcome. The
+ingestor's own arms receive the rate limit error with a null `error.payload`. A measure that could not run at all, as opposed to failing for one
 payload, ends the intake of its batch as `IngestorIntakeError::RateLimit`, which the host reports as
 an ingestor error before the batch is presented again.
 
@@ -3697,29 +3701,37 @@ names no branch field value. Materialized-state inspection refuses a missing sch
 schema or resolved branch metadata as `not_ready`; it never substitutes an empty sensitivity set.
 Local and remote report failures retain their complete cause chain in that `debug` record.
 
-Processor state inspection reports `not_ready` when installation or forget changes a branch catalog
-between its partition census and owner page, or when two holders identify no installed claimant. It
-returns no partial page or inflated counts. A census that exceeds the session byte budget is
-`reply_too_large`. A full memory class holds an inspection back until it has room, within the read
-deadline, and is never a refusal. A page that runs short of the share of a read that keeps a census
-is reported at `debug` as `not_ready` and never reaches the reader: the whole read runs again within
-a larger share. Unavailable owners and expired read deadlines retain their existing typed outcomes.
-These refusals contain no branch field values.
+While a partition count changes, a table read reports `not_ready` when two copies of a branch count
+the same, so it never lists a branch twice. The description of a relay reports it when installation
+or forget changes a unit's keys between their census and their count, so it never prints inflated
+counts. A census that exceeds the session byte budget is `reply_too_large`. A full memory class
+holds an inspection back until it has room and is never a refusal: a table page that has looked at
+nothing when its time is up says so, and its reply ends with a continuation. A count that runs short
+of the share of a description that keeps a census is reported at `debug` as `not_ready` and never
+reaches the reader, because the description asks again within a larger share.
+
+An owner that refuses a page names the later committed state that explains it, when it has applied
+one. The coordinator then plans the rest of its reply by that state, and only the refusal of an
+unchanged schedule reaches the reader ([When the schedule changes during a
+reply](./state-inspection.md#when-the-schedule-changes-during-a-reply)). A table read reports
+`deadline` only when it could not even be planned in its time. Unavailable owners keep their typed
+outcome. These refusals contain no branch field values.
 
 ### State Changes
 
-A `DELETE ... STATE` that cannot run is refused before it changes anything, for example because its
-table accepts no change or its condition is not valid. The refusal is a typed error of the
-statement's plan. The command fails with it as its message and carries no report.
+A `DELETE ... STATE` or `UPDATE ... STATE` that cannot run is refused before it changes anything, for
+example because its table does not accept the change, or because its condition or its `SET` list is
+not valid. The refusal is a typed error of the statement's plan. The command fails with it as its
+message and carries no report.
 
 Once the statement runs, nothing that goes wrong in a partition becomes an error of the command.
 Each partition's row of the [typed report](./client-session-protocol.md#state-change-report) says
 whether the change was applied, was cancelled and why, or failed and why, and a second table names
 the branches on which it failed. The command is `Failed` when any partition was not changed as the
 statement asks, and its message is rendered from that report. A node that refuses a change logs the
-complete error report at `warn`, and a node that could not evaluate the condition for a group of rows
-logs it at `debug`. The report and the message rendered from it name a branch by its fingerprint
-alone, and carry no value of a row and no literal of the condition.
+complete error report at `warn`, and a node that could not evaluate the condition or the `SET` list
+for a group of rows logs it at `debug`. The report and the message rendered from it name a branch by
+its fingerprint alone, and carry no value of a row and no literal of the statement.
 
 ### Domain Clock Attachment
 
@@ -3928,17 +3940,16 @@ another kind, with outputs left untouched, and a non-null output pointer require
 A producer answers with typed values rather than command dispositions. A refused open carries a
 `ClientProducerRefusal`, every submitted batch one `ClientSubmissionOutcome`, and an ended producer
 one `ClientProducerEndReason`; see [Producers](./client-session-protocol.md#producers). The outcome
-classes are the failure classification for a batch, and a client decides from them alone:
-`NotAdmitted` guarantees that no row entered the graph, `ProcessingFailed` reports an admitted batch
-whose acknowledgement failed and may have had effects, and `OutcomeUnknown` reports a batch whose
-effects cannot be established. An invalid batch names one `ClientBatchDefect`; its message and the
-detail of a processing failure are bounded to 1 KiB, never quote a payload value, and are display
-text only. A temporary refusal, `Suspended` or `Busy`, is an ordinary outcome that a producer
+classes tell the application which results it can use. `NotAdmitted` guarantees that no row
+entered the graph. `Rows` names each admitted row that failed or was interrupted. A failed or
+interrupted row can still have effects. `OutcomeUnknown` describes a whole batch whose results
+could not be established. An invalid batch names one `ClientBatchDefect` and carries up to 1 KiB
+of display text. A row failure carries up to 256 bytes of display text. Both forms omit payload
+values. A temporary refusal, `Suspended` or `Busy`, is an ordinary outcome that a producer
 resends on its declared backoff, not a failure. A node with no room or data-path permit free to
 decode a batch holds the batch until they free; it answers `Busy` only while it stops and its executor
-admits no more work. A batch that fails after it was
-dispatched resolves its acknowledgement root negatively, which the producer receives as
-`ProcessingFailed` with `Rejected`.
+admits no more work. A negative acknowledgement after dispatch gives that row the `Rejected`
+result. The notice stream carries the graph node's diagnostic when its error policy publishes one.
 
 A consumer open is either `Opened` or a typed `EmitterOpenRefusal` for the domain, emitter kind,
 schema, execution availability or capacity. A settlement is an ordinary typed outcome:
@@ -4320,7 +4331,7 @@ the point where a value could otherwise enter a diagnostic:
 | A WASM guest's saved state and a checkpoint transfer | The revision, the lengths and the digest; never guest bytes |
 | A backup or a restore | The section path, the entity and the check that failed; never archive contents, password hashes, resource bytes, payload columns or branch field values |
 | Credentials that do not authenticate a call | The refusal alone, in the call's status |
-| A client batch's defect and the detail of a processing failure | Display text bounded to 1 KiB that quotes no payload value |
+| A client batch's defect or a row failure | Display text bounded to 1 KiB for a batch defect and 256 bytes for a row failure, without payload values |
 | A failure another node executed | That node's operator description, as opaque text beside an already typed class and subject |
 | A branch | The fingerprint of its key, as the next section describes |
 

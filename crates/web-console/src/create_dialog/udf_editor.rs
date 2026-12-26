@@ -18,6 +18,7 @@ use nervix_models::{ScalarKind, UdfLanguage};
 use super::{
     CreateSignals, event_target_checked, event_target_textarea_value, event_target_value,
     schema_draft::{CollectionLayer, SchemaTypeDraft},
+    schema_editor::DecimalDigitsFields,
     udf_draft::{UdfArgumentDraft, UdfDraft},
 };
 
@@ -46,18 +47,6 @@ impl TypeTarget {
     }
 }
 
-/// The scalar kinds a UDF signature names: every kind but `DECIMAL`, which no UDF column bridge
-/// reads or writes.
-fn udf_scalar_kinds() -> Vec<ScalarKind> {
-    let mut kinds = Vec::with_capacity(ScalarKind::ALL.len());
-    for kind in ScalarKind::ALL {
-        if kind.parameterless().is_some() {
-            kinds.push(kind);
-        }
-    }
-    kinds
-}
-
 fn change_type(
     signals: CreateSignals,
     target: TypeTarget,
@@ -78,11 +67,17 @@ fn UdfTypeEditor(
     class_name: &'static str,
 ) -> impl IntoView {
     let pending = move || signals.progress.get().is_pending();
+    let digits = Signal::derive(move || {
+        signals.udf.with(|draft| match target.of(draft) {
+            Some(ty) => ty.decimal.clone(),
+            None => Default::default(),
+        })
+    });
     view! {
         <fieldset class=format!("create-field-type {class_name}")>
             <legend>"Type"</legend>
             <div class="create-type-options">
-                <For each=udf_scalar_kinds
+                <For each=|| ScalarKind::ALL
                     key=|kind| kind.to_string()
                     children=move |kind| {
                         let label = kind.to_string();
@@ -96,6 +91,17 @@ fn UdfTypeEditor(
                         }
                     } />
             </div>
+            <Show when=move || signals.udf.with(|draft| {
+                target.of(draft).is_some_and(|ty| ty.scalar == Some(ScalarKind::Decimal))
+            }) fallback=|| ()>
+                <DecimalDigitsFields digits=digits pending=Signal::derive(pending)
+                    set_precision=Callback::new(move |value| {
+                        change_type(signals, target, |ty| ty.decimal.precision = value);
+                    })
+                    set_scale=Callback::new(move |value| {
+                        change_type(signals, target, |ty| ty.decimal.scale = value);
+                    }) />
+            </Show>
             <div class="create-type-layers">
                 <span>"Collection layers · inner to outer"</span>
                 <For each=move || {
@@ -310,7 +316,7 @@ mod tests {
     use leptos::prelude::*;
     use nervix_models::ScalarKind;
 
-    use super::{TypeTarget, change_type, udf_scalar_kinds};
+    use super::{TypeTarget, change_type};
     use crate::create_dialog::{CreateSignals, udf_draft::UdfArgumentDraft};
 
     #[test]
@@ -321,7 +327,9 @@ mod tests {
                 .udf
                 .update(|draft| draft.arguments.push(UdfArgumentDraft::default()));
             change_type(signals, TypeTarget::Argument(0), |ty| {
-                ty.scalar = Some(ScalarKind::I64);
+                ty.scalar = Some(ScalarKind::Decimal);
+                ty.decimal.precision = "40".to_string();
+                ty.decimal.scale = "4".to_string();
             });
             change_type(signals, TypeTarget::Return, |ty| {
                 ty.scalar = Some(ScalarKind::String);
@@ -330,16 +338,11 @@ mod tests {
                 ty.scalar = Some(ScalarKind::Bool);
             });
             let draft = signals.udf.get_untracked();
-            assert_eq!(draft.arguments[0].ty.scalar, Some(ScalarKind::I64));
+            assert_eq!(draft.arguments[0].ty.scalar, Some(ScalarKind::Decimal));
+            assert_eq!(draft.arguments[0].ty.decimal.precision, "40");
+            assert_eq!(draft.arguments[0].ty.decimal.scale, "4");
             assert_eq!(draft.returns.scalar, Some(ScalarKind::String));
             assert_eq!(draft.arguments.len(), 1);
         });
-    }
-
-    #[test]
-    fn a_udf_signature_offers_every_scalar_kind_but_decimal() {
-        let kinds = udf_scalar_kinds();
-        assert!(!kinds.contains(&ScalarKind::Decimal));
-        assert_eq!(kinds.len(), ScalarKind::ALL.len() - 1);
     }
 }

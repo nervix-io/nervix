@@ -40,6 +40,11 @@ mod message_times;
 mod partition_observation;
 pub use partition_observation::{PulsarPartitionObservationError, PulsarTopicPartitionInspector};
 
+impl nervix_connector::ConnectorDeclarations for PulsarTopicEmitter {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        nervix_connector_pulsar_declarations::PulsarDeclarations::DEFINED_NAMES;
+}
+
 impl nervix_connector::EmitterConnector for PulsarTopicEmitter {
     const KIND: nervix_models::EmitterEntityKind = Self::KIND;
     type Plan = PulsarTopicEmitterConfig;
@@ -81,18 +86,18 @@ use meticulous::OptionExt as _;
 #[cfg(test)]
 use nervix_connector::EmitterConnector as _;
 use nervix_connector::{
-    AckConfirmation, BrokerAnswer, BrokerPublishingMode, BrokerVerdict, ConfirmationWindow,
-    ConfirmationWindowError, EmitterFinish, EmitterFinishError, EmitterFinishResult, EmitterHost,
-    EmitterLifecycle, EmitterLifecycleError, EmitterOpenError, EmitterRecord, EmitterRecordId,
-    EmitterStartResult, EmitterWriteError, EntityVerificationError, MissingExternalEntity,
-    PerRecordOutcome, RecordEmitter, RecordKey, RejectedEmitterMember,
-    optional_client_config_value,
+    AckConfirmation, BrokerAnswer, BrokerPublishingMode, BrokerVerdict, ClientConfigReader,
+    ConfirmationWindow, ConfirmationWindowError, EmitterFinish, EmitterFinishError,
+    EmitterFinishResult, EmitterHost, EmitterLifecycle, EmitterLifecycleError, EmitterOpenError,
+    EmitterRecord, EmitterRecordId, EmitterStartResult, EmitterWriteError, EntityVerificationError,
+    MissingExternalEntity, PerRecordOutcome, RecordEmitter, RecordKey, RejectedEmitterMember,
 };
+use nervix_connector_pulsar_declarations::{NAMESPACE, PulsarDeclarations};
 use nervix_models::{
-    ClientConfigEntry, ConnectorKind, ConnectorOutcome, ExternalErrorCode,
-    ExternalOutcomeDeclaration, ExternalResponseCode, PULSAR_DELIVERY_DELAY_REFUSAL,
-    PULSAR_MAX_MESSAGE_SIZE_EXCEEDED, PULSAR_NOT_ALLOWED_ERROR, PULSAR_OUTBOUND_CAPACITY,
-    PULSAR_TOPIC_SIZE_REFUSAL, PulsarTopicName, Timestamp,
+    ClientConfigEntry, ConnectorKind, ConnectorOutcome, EmitterEntityCapabilities,
+    ExternalErrorCode, ExternalOutcomeDeclaration, ExternalResponseCode,
+    PULSAR_DELIVERY_DELAY_REFUSAL, PULSAR_MAX_MESSAGE_SIZE_EXCEEDED, PULSAR_NOT_ALLOWED_ERROR,
+    PULSAR_OUTBOUND_CAPACITY, PULSAR_TOPIC_SIZE_REFUSAL, PulsarTopicName, Timestamp,
 };
 use nervix_primitives::{
     sync::{
@@ -134,13 +139,8 @@ fn qualified_topic(config: &[ClientConfigEntry], topic: &PulsarTopicName) -> Str
     if name.contains("://") {
         return name.to_owned();
     }
-    let schema = PULSAR
-        .client()
-        .assured("the Pulsar connector declares a configured client")
-        .config;
-    let effective = schema.effective_entries(config);
-    let namespace = optional_client_config_value(&effective, "namespace")
-        .assured("the Pulsar client declaration defaults its namespace");
+    let reader = ClientConfigReader::for_connector::<PulsarDeclarations>(config);
+    let namespace = reader.defaulted(&NAMESPACE);
     format!("persistent://{namespace}/{name}")
 }
 
@@ -301,8 +301,7 @@ impl PulsarRecordError {
 
 /// The outcomes the PULSAR TOPIC emitter declares beside its external code.
 fn emitter_outcomes() -> &'static [ExternalOutcomeDeclaration] {
-    let declaration = PulsarTopicEmitter::KIND
-        .capabilities()
+    let declaration = EmitterEntityCapabilities::of(PulsarTopicEmitter::KIND)
         .external_code
         .assured("the PULSAR TOPIC emitter declares its external code");
     declaration.outcomes

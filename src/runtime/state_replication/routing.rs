@@ -188,6 +188,19 @@ impl MaterializedRelayPublication {
         }
     }
 
+    /// Whether any state of this relay unit is installed, of the whole unit or of one branch.
+    pub(in crate::runtime) fn holds_state(&self) -> bool {
+        let routes = self.current.load();
+        routes
+            .values()
+            .any(|route| route.materialized_read().is_some())
+    }
+
+    /// The state installed for the whole unit, which holds the records of all of its branches.
+    pub(in crate::runtime) fn unit_state(&self) -> Option<MaterializedRelayStateRead> {
+        self.current.load().get(&None)?.materialized_read()
+    }
+
     /// Whether a copy of any branch state of this relay unit is installed and current.
     pub(in crate::runtime) fn holds_current_state(&self) -> bool {
         self.current.load().values().any(|route| route.is_current())
@@ -300,6 +313,19 @@ pub(crate) struct StateReplicationRequest {
     pub(in crate::runtime) placement: RuntimeStatePlacement,
     pub(in crate::runtime) state: Option<StdArc<ReplicatedState>>,
     pub(in crate::runtime) owner: bool,
+    /// The other node that asks. A state that goes on changing keeps the copy it told the node of
+    /// until the node has fetched it. Absent when this node reads its own state.
+    pub(in crate::runtime) asked_by: Option<ClusterNodeName>,
+}
+
+impl StateReplicationRequest {
+    /// This request as `node`, another node, sent it.
+    pub(crate) fn asked_by(self, node: &ClusterNodeName) -> Self {
+        Self {
+            asked_by: Some(node.clone()),
+            ..self
+        }
+    }
 }
 
 /// The relationship established when a state is installed. Ending it clears its intake before
@@ -616,8 +642,7 @@ impl StateReplicationRouting {
             .collect()
     }
 
-    /// The inference state `placement` names while its route currently holds one, as
-    /// [`Self::visit_inferencers`] visits it.
+    /// The inference state `placement` names, while its route currently holds one.
     pub(in crate::runtime) fn inferencer(
         &self,
         placement: &RuntimeStatePlacement,
@@ -641,33 +666,6 @@ impl StateReplicationRouting {
             ReplicatedState::Reorderer(state) => Some(Arc::clone(state)),
             _ => None,
         }
-    }
-
-    /// Inspect current inference handles from one immutable routing cut. The visitor admits
-    /// retained handles before cloning them and can stop at cancellation or admission refusal.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(
-            reason = "the observer owns admitted capture and cancellation over an immutable \
-                      routing cut"
-        )
-    )]
-    pub(in crate::runtime) fn visit_inferencers<E>(
-        &self,
-        mut visit: impl FnMut(Option<&Arc<ReplicatedInferencerState>>) -> error_stack::Result<(), E>,
-    ) -> error_stack::Result<(), E> {
-        let routing = self.current.load();
-        for route in routing.routes.values() {
-            let current = route.current_state();
-            let state = match current.as_deref() {
-                Some(ReplicatedState::Inferencer(state)) => Some(state),
-                _ => None,
-            };
-            // Invoke the observer for every route, including another kind or an ended one,
-            // so its cancellation checks bound a scan with no matching inference state too.
-            visit(state)?;
-        }
-        Ok(())
     }
 
     pub(in crate::runtime) fn assigned_request(
@@ -708,6 +706,7 @@ impl StateReplicationRouting {
             placement,
             state,
             owner,
+            asked_by: None,
         })
     }
 

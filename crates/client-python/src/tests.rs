@@ -37,11 +37,14 @@ use nervix_client_core::{
         EmitterBatchReceived, EmitterCloseDisposition, EmitterOpened, OpenEmitterDisposition,
         OpenEmitterOutcome, OpenIngestorDisposition, OpenIngestorOutcome, ProducerOpened,
         ReadEmitterBatchOutcome, ReadEmitterDisposition, ReplyBody, ServerEvent, ServerMessage,
-        SessionLimits, SubmissionOutcome, SubscriptionRowsEncoder,
+        SessionLimits, SubmissionOutcome, SubmissionRowsPart, SubscriptionRowsEncoder,
     },
 };
 use nervix_client_host as host;
-use nervix_models::{ClientConsumerLimits, ClientSubmissionOutcome, ParseAsType, RelayName};
+use nervix_models::{
+    ClientConsumerLimits, ClientProcessingFailure, ClientRowOutcome, ClientRowResult,
+    ClientSubmissionOutcome, ParseAsType, RelayName,
+};
 use nervix_primitives::sync::Arc;
 use pyo3::{prelude::*, types::PyDict};
 use uuid::Uuid;
@@ -555,6 +558,47 @@ submitting.start()
         c"
 submitting.join()
 assert outcomes.pop().result == nx.SubmissionResult.COMPLETED
+builder = nx.BatchBuilder(producer.schema, 3)
+builder.fixed(0, 0, b''.join(value.to_bytes(4, sys.byteorder) for value in (5, 6, 7)))
+builder.offsets(1, 0, [0, 1, 1, 1])
+builder.varlen(1, 1, [0, 5], b'tag-5')
+batch = builder.finish()
+submitting = threading.Thread(target=submit)
+submitting.start()
+",
+    );
+    let (request_id, request) = server.next_request(&mut exchange);
+    assert!(matches!(request, ClientRequest::SubmitBatch(_)));
+    for (offset, row, result) in [
+        (
+            0,
+            0,
+            ClientRowResult::failed(ClientProcessingFailure::Rejected),
+        ),
+        (1, 2, ClientRowResult::Interrupted),
+    ] {
+        server.answer(
+            &exchange,
+            request_id,
+            ReplyBody::SubmissionRowsPart(Box::new(SubmissionRowsPart {
+                row_count: NonZeroU32::new(3).assured("the Python batch has three rows"),
+                total_results: NonZeroU32::new(2).assured("the fixture reports two entries"),
+                offset,
+                incomplete: vec![ClientRowOutcome { row, result }],
+            })),
+        );
+    }
+    script.run(
+        c"
+submitting.join()
+outcome = outcomes.pop()
+assert outcome.result == nx.SubmissionResult.ROW_OUTCOMES
+assert outcome.row_count == 3
+assert [(row.row, row.result) for row in outcome.incomplete] == [
+    (0, nx.SubmissionRowResult.REJECTED), (2, nx.SubmissionRowResult.INTERRUPTED),
+]
+assert outcome.incomplete[0].message
+assert outcome.incomplete[1].message == ''
 closing = threading.Thread(target=producer.close)
 closing.start()
 ",
@@ -580,6 +624,61 @@ gc.collect()
 ",
     );
     server.ends(&mut exchange);
+}
+
+#[test]
+fn a_malformed_row_sequence_leaves_the_python_submission_unknown() {
+    let mut server = TestServer::start();
+    let script = Script::new();
+    let address = server.address.to_string();
+    script.set("address", |py| {
+        Ok(address.into_pyobject(py)?.into_any().unbind())
+    });
+    script.run(
+        c"
+import threading
+session = nx.Session(f'http://{address}', domain='sim')
+fields = nx.Fields()
+fields.add('id', nx.FieldType.U32)
+fields.add('tags', nx.FieldType.LIST)
+fields.element(nx.FieldType.STRING)
+outcomes = []
+def submit():
+    producer = session.open_ingestor('sim', 'orders_in', fields, batches=2, bytes=4096)
+    token = nx.Cancel(deadline=5)
+    outcomes.append(producer.rejoin(producer.submit(b'fixture batch', cancel=token), cancel=token))
+submitting = threading.Thread(target=submit)
+submitting.start()
+",
+    );
+    let mut exchange = server.next_exchange();
+    let (request, body) = server.next_request(&mut exchange);
+    assert!(matches!(body, ClientRequest::OpenIngestor(_)));
+    server.answer(&exchange, request, opened_producer());
+    let (request, body) = server.next_request(&mut exchange);
+    assert!(matches!(body, ClientRequest::SubmitBatch(_)));
+    server.answer(
+        &exchange,
+        request,
+        ReplyBody::SubmissionRowsPart(Box::new(SubmissionRowsPart {
+            row_count: NonZeroU32::new(2).assured("the fixture claims two rows"),
+            total_results: NonZeroU32::new(2).assured("the fixture claims two results"),
+            offset: 1,
+            incomplete: vec![ClientRowOutcome {
+                row: 1,
+                result: ClientRowResult::Interrupted,
+            }],
+        })),
+    );
+    script.run(
+        c"
+submitting.join()
+outcome, = outcomes
+assert outcome.result == nx.SubmissionResult.OUTCOME_UNKNOWN
+assert outcome.uncertainty == nx.Uncertainty.SESSION_LOST
+assert outcome.incomplete == []
+",
+    );
 }
 
 #[test]

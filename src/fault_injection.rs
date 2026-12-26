@@ -127,6 +127,7 @@ mod relocation_commit;
 mod remote_acknowledgement_hold;
 pub use remote_acknowledgement_hold::RemoteAcknowledgementStep;
 mod replica_acknowledgement_hold;
+mod replica_copy_delays;
 mod request_progress;
 mod resource_discovery;
 mod resource_publication;
@@ -152,6 +153,9 @@ mod start_placement;
 mod state_change;
 mod state_count_answer;
 mod state_replica_offers;
+mod state_table_reads;
+pub use state_table_reads::ExaminedState;
+mod state_transfers;
 mod stop_delays;
 mod storage_keys;
 mod subscription_opening;
@@ -420,6 +424,8 @@ struct FaultInjectionState {
     native_metadata_interruptions: DashMap<CapturedStateOwner, u64, RandomState>,
     /// One-shot interruptions of a backup's next guest save after this many transfer chunks.
     guest_save_interruptions: DashMap<CapturedStateOwner, u64, RandomState>,
+    /// How many branches the state reads of each entity a scenario counts have come to.
+    examined_state: DashMap<DomainNodeRef, ExaminedState, RandomState>,
     /// One-shot failures, consumed by the next HTTPS listener configuration a node installs.
     failed_https_listener_installations: DashMap<ClusterNodeName, (), RandomState>,
     consensus_probes: DashMap<ClusterNodeName, ConsensusProbeState, RandomState>,
@@ -483,6 +489,9 @@ struct FaultInjectionState {
     /// its hold so the hold remains alive after its map guard drops.
     replica_acknowledgement_holds:
         DashMap<ReplicaAcknowledgementLink, Arc<ReplicaAcknowledgementHold>, RandomState>,
+    /// How late these replicas' requests for copies of one kind of runtime state reach the owner.
+    replica_copy_delays:
+        DashMap<replica_copy_delays::DelayedReplicaRequests, Duration, RandomState>,
     /// Gaps a scenario opens in the live view one node's acknowledgement watchers read. Each keeps
     /// whether a watcher read it, so a scenario waits for the read instead of assuming it.
     live_view_gaps: DashMap<LiveViewGap, watch::Sender<LiveViewGapState>, RandomState>,
@@ -575,6 +584,9 @@ struct FaultInjectionState {
     wasm_state_reset_fresh_initialization_failing: AtomicBool,
     /// While set, every node keeps the lists of branches it replicates of parametrizer partitions.
     replicated_branch_lists_kept: AtomicBool,
+    /// While set, every node refuses what the owners of parametrizer partitions tell it about their
+    /// branches.
+    branch_news_refused: AtomicBool,
     /// While set, every node that starts skips draining its admitted work when it shuts down.
     shutdown_drain_skipped: AtomicBool,
     listener_bind_ips: DashMap<ClusterNodeName, IpAddr, RandomState>,
@@ -761,6 +773,7 @@ impl Default for FaultInjection {
                 failed_restore_state_publications: DashMap::default(),
                 native_metadata_interruptions: DashMap::default(),
                 guest_save_interruptions: DashMap::default(),
+                examined_state: DashMap::default(),
                 failed_https_listener_installations: DashMap::default(),
                 consensus_probes: DashMap::default(),
                 storage_keys: DashMap::default(),
@@ -786,6 +799,7 @@ impl Default for FaultInjection {
                 lost_remote_acknowledgements: DashMap::default(),
                 remote_acknowledgement_holds: DashMap::default(),
                 replica_acknowledgement_holds: DashMap::default(),
+                replica_copy_delays: DashMap::default(),
                 live_view_gaps: DashMap::default(),
                 published_live_targets,
                 withheld_gossip_peers: DashMap::default(),
@@ -820,6 +834,7 @@ impl Default for FaultInjection {
                 branch_state_writes_held: watch::Sender::new(false),
                 wasm_state_reset_fresh_initialization_failing: AtomicBool::new(false),
                 replicated_branch_lists_kept: AtomicBool::new(false),
+                branch_news_refused: AtomicBool::new(false),
                 shutdown_drain_skipped: AtomicBool::new(false),
                 listener_bind_ips: DashMap::default(),
                 syslog_listener_faults,

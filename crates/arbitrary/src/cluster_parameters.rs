@@ -129,7 +129,6 @@ impl Arbitrary<'_> {
             reconnect_initial: Some(unit),
             reconnect_max: Some(unit * 2),
             branch_expiration_scan: Some(unit),
-            relay_memory_recheck: Some(unit * 2),
             state_publication_interval: Some(unit * 3),
             stop_report_after: Some(unit * 5),
             catch_up_concurrency: Some(count),

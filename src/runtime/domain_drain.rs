@@ -20,12 +20,14 @@
 //! A question about a whole domain either stands or settles. A standing question announces each
 //! new reading until its coordinator withdraws it, because only the coordinator sees every node's
 //! readings, and a node whose part drained still releases the work another node's flush sends it
-//! later. A settling question answers with the first reading that settles it.
+//! later. A settling question answers with the first reading that settles it. Which results a paused
+//! domain's units leave alone while it drains, [`super::domain_rest`] decides.
 //!
-//! Two questions name graph nodes instead. One asks them to deliver the rows they hold, for a hold
-//! elsewhere that waits until an ingestor's records are finished. It stands too, and announces
-//! nothing, because its coordinator reads what is left from the ingestor's own node. The other is
-//! answered once everything they held as it arrived is finished, and pauses none of them.
+//! Three questions name graph nodes instead. One asks them to deliver the rows they hold, for a
+//! hold elsewhere that waits until an ingestor's records are finished. It stands too, and announces
+//! nothing, because its coordinator reads what is left from the ingestor's own node. Another is
+//! answered once everything they held as it arrived is finished, and pauses none of them. The third
+//! is this node's own: a swap waits until the processors it ends hold nothing any more.
 
 #![cfg_attr(
     nervix_lint,
@@ -42,6 +44,7 @@
 use std::{collections::BTreeSet, convert::Infallible};
 
 use futures_util::stream::FuturesUnordered;
+use nervix_interconnect::PausedDrainStep;
 use nervix_primitives::sync::futures::Notified;
 
 use super::{
@@ -57,6 +60,11 @@ mod rehearsal;
 #[derive(Default)]
 struct DomainDrainOwners {
     counters: Vec<Arc<NodeQuiesceCounters>>,
+    /// Those of `counters` whose units start results as time passes.
+    timed_units: Vec<Arc<NodeQuiesceCounters>>,
+    /// Those of `counters` whose WASM guests can keep rows that no other count shows. Only a
+    /// question about graph nodes registers with them: a swap's reads how many guests do.
+    guest_units: Vec<Arc<NodeQuiesceCounters>>,
     acks: Option<Arc<AckRootTracker>>,
     relays: Vec<RelayBoundaryFanout>,
     generators: Option<Arc<DrainCount>>,
@@ -100,6 +108,12 @@ pub(in crate::runtime) enum FlushDemand {
     /// running, and another once work moved since the previous one, so a flush that finds nothing
     /// to move is not repeated until something does.
     WhileHolding,
+    /// As [`Self::WhileHolding`], while the domain's units rest. The question then also waits for what
+    /// a window or a guest collected, whose rows can carry no acknowledgement. So while a participant
+    /// that has yet to finish the running generation keeps the next one from starting, those of them
+    /// that hold something and owe no flush are asked alone: an emitter whose destination is down
+    /// holds up nobody else.
+    WhileResting,
     /// The node has every unit the question reaches flush at once, and again once work moved in them
     /// since, whatever its counts hold: the coordinator asks because records are unfinished
     /// somewhere, and a WASM guest can hold one that no count shows. Units that finish their flushes
@@ -214,6 +228,35 @@ impl DomainDrainOwners {
     }
 }
 
+impl DomainDrainOwners {
+    /// Has the units that start results as time passes flush what they hold, unless they owe a flush
+    /// already or nothing moved since `asked`, the domain's motion when they were asked before. Another
+    /// flush can move something on only after motion.
+    fn flush_timed_units(
+        &self,
+        flushes: &DomainForceFlush,
+        motion: &DomainMotion,
+        asked: &mut Option<DomainMotion>,
+    ) {
+        if let Some(before) = asked
+            && !motion.progressed_since(before)
+        {
+            return;
+        }
+        let mut holding = Vec::new();
+        for unit in &self.timed_units {
+            if unit.admitted_work() != 0 && unit.force_flush_obligations() == 0 {
+                holding.push(unit.clone());
+            }
+        }
+        if holding.is_empty() {
+            return;
+        }
+        flushes.request_for_units(&holding);
+        *asked = Some(motion.clone());
+    }
+}
+
 /// What started a run of a drain's read: the drain's registration with the owners of the work it
 /// waits for, or an announcement of one of them while the drain stayed registered. An owner counts
 /// work entering a buffer a force flush releases only while a drain observes it, so a drain that
@@ -251,6 +294,9 @@ impl DomainDrainOwners {
         }
         for counters in &self.counters {
             counts.push(counters.admitted_count().observe());
+        }
+        for unit in &self.guest_units {
+            counts.push(unit.unflushed_guest_count().observe());
         }
         if let (Some(acks), Some(acknowledgements)) = (&self.acks, acknowledgements) {
             counts.push(acknowledgements.count_of(acks).observe());
@@ -394,19 +440,26 @@ impl Runtime {
     /// withdraws the question. The part drained when no ingestor admits or has rows it took in left
     /// to hand on, no generator produces, no acknowledgement root is unresolved and no emitter holds
     /// a message. While the node holds any work of the domain it pushes the work on with force
-    /// flushes, the work that reaches it after its part drained included. First it ends the ordering
-    /// key of each of `ending_orderings` that runs here, whose key the change that paused the domain
-    /// replaces: their branches release what they hold, in that key's order, while the rest of the
-    /// domain still carries it on.
+    /// flushes, the work that reaches it after its part drained included.
+    ///
+    /// First it puts the domain's processor units on the course that `step` gives them, once: a
+    /// question that did so again later could undo what the next step's question did. The change that
+    /// paused the domain ends the state of the units of `ending`. A reorderer among them releases what
+    /// it holds, in the order of the key that ends, while the rest of the domain still carries it on.
     pub(crate) async fn drain_paused_domain(
         &self,
         domain: &DomainName,
         revision: u64,
-        ending_orderings: &[nervix_models::ReordererName],
+        step: PausedDrainStep,
+        ending: &[NodeRef],
         mut progress: impl FnMut(DomainDrainStatus),
     ) -> Infallible {
         self.wait_until_applied(domain, revision).await;
-        self.end_held_row_orderings(domain, ending_orderings);
+        self.begin_paused_drain_step(domain, revision, step, ending);
+        let flush = match step {
+            PausedDrainStep::Release => FlushDemand::WhileHolding,
+            PausedDrainStep::Rest => FlushDemand::WhileResting,
+        };
         loop {
             nervix_primitives::task::consume_budget().await;
             // No reading settles a standing question, so its hold ends only when the coordinator
@@ -416,53 +469,16 @@ impl Runtime {
                     domain,
                     reach: DrainReach::Domain,
                     acknowledgements: Some(DomainAcknowledgements::Every),
-                    flush: FlushDemand::WhileHolding,
-                    read: |runtime: &Self| runtime.domain_drain_status(domain),
+                    flush,
+                    read: |runtime: &Self| match step {
+                        PausedDrainStep::Release => runtime.domain_drain_status(domain),
+                        PausedDrainStep::Rest => runtime.domain_rest_status(domain),
+                    },
                     settled: |_: &DomainDrainStatus| false,
                 },
                 &mut progress,
             )
             .await;
-        }
-    }
-
-    /// Ends the ordering key of every unit on this node of each reorderer of `reorderers` in
-    /// `domain`. Each of their branches releases the rows it holds in the order of that key, and
-    /// every row that reaches it later at once, until the change replaces the unit or the domain
-    /// runs on without it.
-    fn end_held_row_orderings(
-        &self,
-        domain: &DomainName,
-        reorderers: &[nervix_models::ReordererName],
-    ) {
-        if reorderers.is_empty() {
-            return;
-        }
-        let mut ending = BTreeSet::new();
-        for reorderer in reorderers {
-            ending.insert(ModelName::from(reorderer));
-        }
-        let Some(execution) = self.inner.executions.get(domain) else {
-            return;
-        };
-        for (owner, task) in &execution.node_tasks {
-            if owner.node.kind == ModelKind::Reorderer && ending.contains(&owner.node.identifier) {
-                task.end_held_row_ordering();
-            }
-        }
-    }
-
-    /// Takes back every end of a held-row key in `domain`'s units on this node: the domain runs
-    /// on, and a change that ends a key applies by replacing the units it ends it for, so a unit
-    /// still here whose key ended belongs to a change that never applied.
-    pub(super) fn continue_held_row_orderings(&self, domain: &DomainName) {
-        let Some(execution) = self.inner.executions.get(domain) else {
-            return;
-        };
-        for (owner, task) in &execution.node_tasks {
-            if owner.node.kind == ModelKind::Reorderer {
-                task.continue_held_row_ordering();
-            }
         }
     }
 
@@ -591,6 +607,7 @@ impl Runtime {
             let owners = self.domain_drain_owners(domain, reach);
             let registration = owners.register(acknowledgements);
             let mut last_flush = None::<DomainMotion>;
+            let mut last_unit_flush = None::<DomainMotion>;
             loop {
                 nervix_primitives::task::consume_budget().await;
                 let mut changed = registration
@@ -612,6 +629,14 @@ impl Runtime {
                     let requested = match flush {
                         FlushDemand::WhileHolding => {
                             moved && motion.holds_work() && flushes.request_for_drain()
+                        }
+                        FlushDemand::WhileResting => {
+                            let requested =
+                                moved && motion.holds_work() && flushes.request_for_drain();
+                            if !requested {
+                                owners.flush_timed_units(flushes, &motion, &mut last_unit_flush);
+                            }
+                            requested
                         }
                         FlushDemand::WhileAsked => {
                             if moved {
@@ -751,6 +776,14 @@ impl Runtime {
                 .any(|hold| &hold.domain == domain && hold.targets.contains(&unit))
             {
                 continue;
+            }
+            if key.entity.node.kind.starts_results_in_time() {
+                owners.timed_units.push(counters.value().clone());
+            }
+            if let (DrainReach::GraphNodes(_), ModelKind::WasmProcessor) =
+                (reach, key.entity.node.kind)
+            {
+                owners.guest_units.push(counters.value().clone());
             }
             owners.counters.push(counters.value().clone());
         }

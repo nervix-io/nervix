@@ -163,7 +163,7 @@ mod tests {
     #[test]
     fn every_entity_declares_distinct_field_names_of_the_field_name_grammar() {
         for kind in IngestorEntityKind::all() {
-            let declared = kind.capabilities().metadata;
+            let declared = crate::IngestorEntityCapabilities::of(kind).metadata;
             let mut names = BTreeSet::new();
             for field in declared.fields() {
                 assert!(

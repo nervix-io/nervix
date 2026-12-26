@@ -739,8 +739,7 @@ fn declared_give_up_after(source: &str) -> Option<String> {
         .connector
         .publishing()
         .retry_policy()
-        .give_up_after
-        .clone()
+        .and_then(|policy| policy.give_up_after.clone())
 }
 
 #[rstest::rstest]

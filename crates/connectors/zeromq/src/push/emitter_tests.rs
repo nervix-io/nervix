@@ -16,11 +16,11 @@ use std::{
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    DeadlineElapsed, EmitterConnector as _, EmitterLifecycle as _, EmitterLifecycleError,
-    EmitterOpenError, EmitterRecord, EmitterRecordId, EmitterStartResult, EmitterWriteError,
-    PerRecordOutcomeParts, RecordEmitter,
+    ClientConfigKey, DeadlineElapsed, EmitterConnector as _, EmitterLifecycle as _,
+    EmitterLifecycleError, EmitterOpenError, EmitterRecord, EmitterRecordId, EmitterStartResult,
+    EmitterWriteError, PerRecordOutcomeParts, RecordEmitter,
 };
-use nervix_models::{ClientConfigEntry, DEFAULT_CONNECT_TIMEOUT, DeadlineKey, Timestamp};
+use nervix_models::{ClientConfigEntry, DEFAULT_CONNECT_TIMEOUT, Timestamp};
 use nervix_primitives::{
     net::{TcpListener, TcpSocket},
     stream::{Stream, StreamExt as _},
@@ -305,12 +305,12 @@ async fn publish(
 
 /// Asserts that `failure` ran out of the deadline `key` set to `bound`, with the elapsed deadline
 /// beneath it, and that its message leads the report, as the emitter shows it.
-fn assert_elapsed<C>(failure: &Report<C>, key: DeadlineKey, bound: Duration, message: &str) {
+fn assert_elapsed<C>(failure: &Report<C>, key: ClientConfigKey, bound: Duration, message: &str) {
     let elapsed = failure
         .frames()
         .find_map(|frame| frame.downcast_ref::<DeadlineElapsed>())
         .assured("the elapsed deadline stays beneath the failure");
-    assert_eq!(elapsed.key, key);
+    assert_eq!(elapsed.key, &key);
     assert_eq!(elapsed.bound, bound);
     assert_eq!(description(failure), message);
 }
@@ -338,7 +338,7 @@ async fn a_resume_whose_peer_refuses_every_connection_fails_at_connect_timeout_m
     );
     assert_elapsed(
         &failure,
-        DeadlineKey::ConnectTimeout,
+        ClientConfigKey::CONNECT_TIMEOUT,
         Duration::from_secs(1),
         "connecting to the ZeroMQ peer did not finish within connect_timeout_ms 1s",
     );
@@ -381,7 +381,7 @@ async fn a_resume_whose_peer_never_answers_its_handshake_fails_at_connect_timeou
     );
     assert_elapsed(
         &failure,
-        DeadlineKey::ConnectTimeout,
+        ClientConfigKey::CONNECT_TIMEOUT,
         Duration::from_secs(1),
         "connecting to the ZeroMQ peer did not finish within connect_timeout_ms 1s",
     );
@@ -403,7 +403,7 @@ async fn a_resume_without_connect_timeout_ms_takes_the_default_deadline() {
     assert_eq!(started.elapsed(), DEFAULT_CONNECT_TIMEOUT);
     assert_elapsed(
         &failure,
-        DeadlineKey::ConnectTimeout,
+        ClientConfigKey::CONNECT_TIMEOUT,
         DEFAULT_CONNECT_TIMEOUT,
         "connecting to the ZeroMQ peer did not finish within connect_timeout_ms 30s",
     );
@@ -476,7 +476,7 @@ async fn a_send_to_a_peer_that_stops_reading_fails_at_timeout_ms() {
     );
     assert_elapsed(
         &failure,
-        DeadlineKey::Timeout,
+        ClientConfigKey::TIMEOUT,
         Duration::from_secs(2),
         "sending a message to the ZeroMQ peer did not finish within timeout_ms 2s",
     );
@@ -614,7 +614,7 @@ fn a_send_the_driver_refuses_keeps_its_typed_cause() {
 #[nervix_primitives::test]
 async fn a_push_emitter_whose_peer_answers_nothing_fails_transiently_and_verifies_nothing() {
     assert_eq!(
-        ZeroMqPushEmitter::KIND.external_answers(),
+        nervix_models::EmitterEntityCapabilities::external_answers_of(ZeroMqPushEmitter::KIND),
         nervix_models::ExternalAnswers::None
     );
     let occupied = TcpListener::bind("127.0.0.1:0")

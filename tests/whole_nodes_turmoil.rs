@@ -5,16 +5,22 @@
 //! - **Depends on.** The complete server composition, native client, and the Turmoil scenario driver.
 //! - **Must not know.** The internal representation of the stores the restarted node reopens.
 
+#[path = "whole_nodes_turmoil/broken_transfer.rs"]
+mod broken_transfer;
 #[path = "whole_nodes_turmoil/credential_reload.rs"]
 mod credential_reload;
 #[path = "whole_nodes_turmoil/guest_replica.rs"]
 mod guest_replica;
 #[path = "whole_nodes_turmoil/hostname_handover.rs"]
 mod hostname_handover;
+#[path = "whole_nodes_turmoil/moved_read.rs"]
+mod moved_read;
 #[path = "common/node_detection.rs"]
 mod node_detection;
 #[path = "common/presented_certificate.rs"]
 mod presented_certificate;
+#[path = "whole_nodes_turmoil/producer_rows.rs"]
+mod producer_rows;
 #[path = "whole_nodes_turmoil/ready_replica.rs"]
 mod ready_replica;
 #[path = "whole_nodes_turmoil/replanned_commit.rs"]
@@ -41,8 +47,10 @@ use std::{
 };
 
 use arrow_array::{Int64Array, RecordBatch, StringArray};
+use broken_transfer::BrokenTransfer;
 use hostname_handover::HandoverFault;
 use meticulous::{OptionExt as _, ResultExt as _};
+use moved_read::MovedReadFault;
 use nervix_client_core::{
     Client, ClientError, CommandDisposition, CommandOutcome, ConnectOptions, DomainClockEvent,
     EmitterConsumer, Producer, ProducerOutcome, SubmissionId,
@@ -529,6 +537,40 @@ fn whole_nodes_offer_copies_again_to_a_replica_that_was_ready_while_its_owner_wa
 }
 
 #[test]
+fn whole_nodes_ask_again_for_a_copy_whose_link_breaks_on_the_way() {
+    Scenario {
+        name: "a replica whose copy breaks off asks for it again without a new offer",
+        fault_plan: "let a second node take units, so that a deduplicator with four large keys \
+                     and no more input gets its first replica, cut the link under three copies in \
+                     a row while a part of each has arrived, let the next one complete, then \
+                     crash the owner and require the promoted replica to hold every key",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::BrokenTransfer(BrokenTransfer::ReplicaCopy))
+    });
+}
+
+#[test]
+fn whole_nodes_ask_again_for_a_moved_keys_state_whose_link_breaks_on_the_way() {
+    Scenario {
+        name: "a partition whose fetch of a moved key's state breaks off asks for it again",
+        fault_plan: "raise a partition count so that some tenants move to partitions on another \
+                     node, cut the link while a part of the first tenant's state has arrived, \
+                     mend it, then require a record of every tenant to pass and the transition to \
+                     end",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::BrokenTransfer(BrokenTransfer::MovedKey))
+    });
+}
+
+#[test]
 fn whole_nodes_keep_restarted_owner_checkpoints_across_a_partition_and_failover() {
     Scenario {
         name: "a replica follows the current history after its owner restarts behind a broken link",
@@ -689,6 +731,23 @@ fn whole_nodes_keep_a_branch_on_another_node_until_its_delayed_removal_arrives()
 }
 
 #[test]
+fn whole_nodes_hand_batches_of_several_branches_across_a_slow_link_within_seconds() {
+    Scenario {
+        name: "a relay hands batches of several branches to a consumer behind a slow link",
+        fault_plan: "put a parametrized relay on one follower and the window processor that reads \
+                     it on the other, delay every message between the two followers by 180 ms in \
+                     each direction, and submit 16 batches of six branches in turn through the \
+                     relay's node without waiting; every batch completes within seconds",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::SlowLink)
+    });
+}
+
+#[test]
 fn whole_nodes_release_a_parked_message_through_its_held_question_across_link_loss_failover_and_moves()
  {
     for (fault, plan) in [
@@ -817,6 +876,34 @@ fn whole_nodes_read_filtered_state_table_from_remote_owner() {
 }
 
 #[test]
+fn whole_nodes_read_a_partitioned_relay_to_its_end_while_a_partition_moves() {
+    for (fault, plan) in [
+        (
+            MovedReadFault::MoveLearnedLate,
+            "hold a reply before it asks for a partition, move the partition to the leader while \
+             the leader's messages to the reader's node are held, then let them through",
+        ),
+        (
+            MovedReadFault::FormerOwnerUnreachable,
+            "hold a reply before it asks for a partition, break the link between the reader's \
+             node and the partition's owner, move the partition to the leader, and mend the link \
+             once the read has ended",
+        ),
+    ] {
+        Scenario {
+            name: plan,
+            fault_plan: plan,
+            seeds: &[41],
+        }
+        .check(configuration, |run| {
+            Fixture::new()
+                .assured("the simulation provisions node directories and certificates")
+                .run(run, Check::MovedRead(fault))
+        });
+    }
+}
+
+#[test]
 fn whole_nodes_delete_each_state_row_once_while_its_owner_is_cut_off_restarts_or_gives_it_away() {
     for (fault, plan) in [
         (
@@ -900,6 +987,7 @@ enum Check {
     Resources,
     ResourceJoin,
     ForwardedConsumers,
+    ForwardedProducerRows(producer_rows::ResultLink),
     Placement,
     OneWayLoss(OneWayLossTarget),
     BackupOwnerDeparture,
@@ -907,10 +995,12 @@ enum Check {
     ReplicaFreshness,
     ReturnedOwner,
     ReadyReplica,
+    BrokenTransfer(BrokenTransfer),
     RestartedOwnerHistory,
     FormerOwnerHistory,
     GuestReplica,
     BranchFollowing,
+    SlowLink,
     CredentialReload,
     FilteredStateTable,
     StateChange(StateChangeFault),
@@ -918,6 +1008,7 @@ enum Check {
     Retirement(RetirementFault),
     UnreplicatedState,
     RemoteWait(RemoteWaitFault),
+    MovedRead(MovedReadFault),
     Listener(ListenerFault),
     ClockAttachment(AttachmentFault),
     Registry(RegistryFault),
@@ -1045,6 +1136,13 @@ enum Fault {
         from: &'static str,
         to: &'static str,
     },
+    /// Every message between two nodes, in both directions, arrives `delay` after it was sent.
+    /// Turmoil sets a link's latency for both of its directions at once.
+    Latency {
+        node: &'static str,
+        peer: &'static str,
+        delay: Duration,
+    },
 }
 
 struct FaultRequest {
@@ -1077,6 +1175,7 @@ impl Fault {
             }
             Self::Restart(node) => simulation.bounce(node),
             Self::OneWayLoss { from, to } => simulation.partition_oneway(from, to),
+            Self::Latency { node, peer, delay } => simulation.set_link_latency(node, peer, delay),
         }
     }
 }
@@ -1216,16 +1315,19 @@ impl Fixture {
             | Check::Resources
             | Check::ResourceJoin
             | Check::BackupOwnerDeparture
+            | Check::ForwardedProducerRows(_)
             | Check::Placement
             | Check::ReplicaFreshness
             | Check::ReturnedOwner
             | Check::ReadyReplica
+            | Check::BrokenTransfer(_)
             | Check::RestartedOwnerHistory
             | Check::FormerOwnerHistory
             | Check::GuestReplica
             | Check::OneWayLoss(_)
             | Check::Barrier(_)
             | Check::BranchFollowing
+            | Check::SlowLink
             | Check::CredentialReload
             | Check::FilteredStateTable
             | Check::StateChange(_)
@@ -1233,6 +1335,7 @@ impl Fixture {
             | Check::Retirement(_)
             | Check::UnreplicatedState
             | Check::RemoteWait(_)
+            | Check::MovedRead(_)
             | Check::Listener(_)
             | Check::ClockAttachment(_)
             | Check::Registry(_)
@@ -1315,7 +1418,10 @@ impl Fixture {
         }
         if matches!(
             check,
-            Check::ReplicaFreshness | Check::RestartedOwnerHistory | Check::FormerOwnerHistory
+            Check::ReplicaFreshness
+                | Check::BrokenTransfer(BrokenTransfer::ReplicaCopy)
+                | Check::RestartedOwnerHistory
+                | Check::FormerOwnerHistory
         ) {
             // Checkpoints are saved every second until the scenario stops them. A replica never
             // asks its owner on its own, so it holds only what its owner offers.
@@ -1326,6 +1432,9 @@ impl Fixture {
                 None,
             )
             .map_err(|report| io::Error::other(report.into_error()))?;
+        }
+        if let Check::BrokenTransfer(_) = check {
+            settings.peer_receive.bulk_window_bytes = Some(broken_transfer::ACCEPTED_AHEAD);
         }
         if check == Check::GuestReplica {
             // The engine's preemption quantum passes in real time. Within the scenario it never
@@ -1355,6 +1464,11 @@ impl Fixture {
         if check == Check::UnreplicatedState {
             // Each unit has one replica, so only a state no replica keeps is lost with its owner.
             settings.scheduling = nervix_server::application::SchedulingSettings::resolve(Some(1))
+                .map_err(|report| io::Error::other(report.into_error()))?;
+        }
+        if let Check::MovedRead(_) = check {
+            // Only a partition's owner has its rows, so the node the read goes through has none.
+            settings.scheduling = nervix_server::application::SchedulingSettings::resolve(Some(0))
                 .map_err(|report| io::Error::other(report.into_error()))?;
         }
         if check == Check::BranchFollowing {
@@ -1475,6 +1589,16 @@ async fn exercise(
         Check::ForwardedConsumers => {
             return forwarded_consumers_plan(trace, &first, &second).await;
         }
+        Check::ForwardedProducerRows(link) => {
+            return producer_rows::exercise(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &leader,
+                link,
+            )
+            .await;
+        }
         Check::RecordDelivery => {
             return record_delivery_plan(trace, faults, pauses, leader).await;
         }
@@ -1497,6 +1621,26 @@ async fn exercise(
         }
         Check::ReadyReplica => {
             return ready_replica::ready_replica_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &pauses,
+                &leader,
+            )
+            .await;
+        }
+        Check::BrokenTransfer(BrokenTransfer::ReplicaCopy) => {
+            return broken_transfer::broken_copy_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &pauses,
+                &leader,
+            )
+            .await;
+        }
+        Check::BrokenTransfer(BrokenTransfer::MovedKey) => {
+            return broken_transfer::broken_claim_plan(
                 trace,
                 [&first, &second, &third],
                 &faults,
@@ -1541,6 +1685,9 @@ async fn exercise(
         }
         Check::BranchFollowing => {
             return branch_following_plan(trace, [&first, &second, &third], &faults, &leader).await;
+        }
+        Check::SlowLink => {
+            return slow_link_plan(trace, [&first, &second, &third], &faults, &leader).await;
         }
         Check::CredentialReload => {
             let root = resource_dir
@@ -1588,6 +1735,17 @@ async fn exercise(
                 trace,
                 [&first, &second, &third],
                 &faults,
+                &leader,
+                fault,
+            )
+            .await;
+        }
+        Check::MovedRead(fault) => {
+            return moved_read::moved_read_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &pauses,
                 &leader,
                 fault,
             )
@@ -3580,12 +3738,254 @@ async fn branch_following_plan(
     Ok(())
 }
 
+/// The delay the slow link adds to every message between the relay's node and its reader's node.
+/// The chaos `delay` profile puts 180 ms on one direction; Turmoil delays both directions of a link
+/// together, so here each round trip crosses it twice.
+const SLOW_LINK_DELAY: Duration = Duration::from_millis(180);
+/// The branches of the batches, one batch of each in turn, as `relocated-chain` writes them.
+const SLOW_LINK_BRANCHES: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
+/// The batches the producer submits without waiting for any of them: as many as the relay holds.
+const SLOW_LINK_BATCHES: usize = 16;
+/// The rows of each batch. The window answers each row's acknowledgement when it takes the batch
+/// in, so every batch sends this many acknowledgements back across the slow link.
+const SLOW_LINK_ROWS: i64 = 8;
+/// The most the 16 batches may take, from the first submission to the last completion. Batches of
+/// six branches cross in three rounds, and a round costs four crossings of the link: the grant
+/// request, the grant, the body and the admission outcome, 2.2 s for all three. The bound leaves
+/// room for the last batch's activity report, which crosses the link and back before the window
+/// runs the batch, its rows' acknowledgements, and the producer's pace. Over the same link the
+/// relay took 18.6 s while it handed on one batch at a time.
+const SLOW_LINK_BOUND: Duration = Duration::from_secs(5);
+/// The fixed delay of every message between the observer and the relay's node, so each batch the
+/// producer submits arrives after the one before it, as long after as it was sent.
+const SLOW_LINK_SUBMISSION_LATENCY: Duration = Duration::from_millis(1);
+/// How long the producer waits after submitting a batch before it submits the next. Each batch then
+/// reaches the ingestor alone, as the readings of `relocated-chain`'s trickle do, and enters the
+/// relay as a batch of its own rather than together with the next ones of its branch.
+const SLOW_LINK_SUBMISSION_PACE: Duration = Duration::from_millis(20);
+/// How long the plan waits for submitted batches before it reports how many completed.
+const SLOW_LINK_PATIENCE: Duration = Duration::from_secs(120);
+
+/// A parametrized relay on one follower, fed by an ingestor on the same follower, and the window
+/// processor that reads it on the other. The relay holds up to 16 batches, as `direct_input` does
+/// in the chaos scenario `relocated-chain`.
+const SLOW_LINK_GRAPH: &str = "
+    CREATE SCHEMA branch_reading ( branch_name STRING, reading_id I64 );
+    CREATE SCHEMA reading_branch ( branch_name STRING );
+    CREATE SCHEMA reading_count ( branch_name STRING, samples I64 );
+    CREATE PARAMETRIZER by_reading_branch SCHEMA reading_branch TTL 1h MAX BRANCHES 16 EVICT LRU;
+    CREATE RELAY slow_readings SCHEMA branch_reading PARAMETRIZED BY by_reading_branch
+        CAPACITY 16;
+    CREATE RELAY slow_counts SCHEMA reading_count PARAMETRIZED BY by_reading_branch;
+    CREATE CLIENT PRODUCER INGESTOR slow_in FROM SCHEMA branch_reading
+        MODE ACK PARALLEL MAX 64 ACK TIMEOUT 10m RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO slow_readings INHERIT ALL
+            PARAMETRIZED BY by_reading_branch SET branch_name = message.branch_name
+            FLUSH IMMEDIATE;
+    CREATE WINDOW PROCESSOR slow_window FROM slow_readings ATTACHED
+        WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_reading_branch
+        TO slow_counts
+            SET branch_name = last(input.branch_name),
+                samples = count(input.reading_id);
+    CREATE PLACEMENT readings_on_owner FOR slow_in, slow_readings
+        REQUIRE NODES WHERE node.name = '{owner}';
+    CREATE PLACEMENT window_on_reader FOR slow_window, slow_counts
+        REQUIRE NODES WHERE node.name = '{reader}';
+";
+
+/// The relay on one follower hands 16 batches of six branches to the window processor on the other
+/// follower while every message between the two followers is 180 ms late. The producer submits
+/// them through the relay's node without waiting, so the relay holds them all. They complete within
+/// [`SLOW_LINK_BOUND`], rather than at the pace of one batch every second or more.
+async fn slow_link_plan(
+    trace: SemanticTrace,
+    sessions: [&Client; 3],
+    faults: &mpsc::Sender<FaultRequest>,
+    leader: &ClusterNodeName,
+) -> io::Result<()> {
+    let mut followers = NODES.into_iter().filter(|name| *name != leader.as_str());
+    let (Some(owner), Some(reader), None) = (followers.next(), followers.next(), followers.next())
+    else {
+        return Err(io::Error::other(format!(
+            "the leader {leader} is not one of the three simulated nodes"
+        )));
+    };
+    let session_of = |node: &str| {
+        sessions[NODES
+            .into_iter()
+            .position(|name| name == node)
+            .assured("the plan names one of the simulated nodes")]
+    };
+    let leader_session = session_of(leader.as_str());
+    command(leader_session, "CREATE UNPACED DOMAIN replay_domain;").await?;
+    for session in sessions {
+        session.set_domain(Some(domain())).await;
+    }
+    command(leader_session, "BEGIN;").await?;
+    command(
+        leader_session,
+        &SLOW_LINK_GRAPH
+            .replace("{owner}", owner)
+            .replace("{reader}", reader),
+    )
+    .await?;
+    command(leader_session, "COMMIT;").await?;
+    command(leader_session, "START;").await?;
+    request(
+        faults,
+        Fault::Latency {
+            node: owner,
+            peer: reader,
+            delay: SLOW_LINK_DELAY,
+        },
+    )
+    .await?;
+    trace.record(
+        "observer",
+        format!(
+            "slow_readings runs on {owner} and slow_window on {reader}; every message between \
+             them is 180 ms late"
+        ),
+    );
+    request(
+        faults,
+        Fault::Latency {
+            node: "observer",
+            peer: owner,
+            delay: SLOW_LINK_SUBMISSION_LATENCY,
+        },
+    )
+    .await?;
+    // The producer submits through the relay's own node, so its batches enter the relay there and
+    // the clock measures the relay's hand-on across the slow link alone.
+    let producer = open_slow_producer(session_of(owner)).await?;
+    let mut next_reading = 0;
+    // One batch of each branch first, so every branch exists on both followers before the clock
+    // starts.
+    let warm_up =
+        submit_slow_batches(&producer, SLOW_LINK_BRANCHES.len(), &mut next_reading).await?;
+    await_slow_batches(&producer, warm_up).await?;
+    trace.record("observer", "one batch of every branch completed");
+    let started = Instant::now();
+    let submissions = submit_slow_batches(&producer, SLOW_LINK_BATCHES, &mut next_reading).await?;
+    await_slow_batches(&producer, submissions).await?;
+    let elapsed = started.elapsed();
+    if elapsed > SLOW_LINK_BOUND {
+        return Err(io::Error::other(format!(
+            "{SLOW_LINK_BATCHES} batches of {} branches took {elapsed:?} to cross the slow link, \
+             more than {SLOW_LINK_BOUND:?}",
+            SLOW_LINK_BRANCHES.len()
+        )));
+    }
+    trace.record(
+        "observer",
+        format!("all {SLOW_LINK_BATCHES} batches completed within {SLOW_LINK_BOUND:?}"),
+    );
+    Ok(())
+}
+
+/// Opens a producer of `slow_in` whose window admits every batch the plan submits at once.
+async fn open_slow_producer(client: &Client) -> io::Result<Producer> {
+    let limits = ClientProducerLimits {
+        batches: NonZeroU32::new(16).assured("sixteen is positive"),
+        bytes: NonZeroU64::new(1024 * 1024).assured("the window holds sixteen small batches"),
+    };
+    let field = |name: &str, ty| SchemaField {
+        name: name.parse().assured("the fixture column name is valid"),
+        ty,
+        optional: false,
+        sensitive: false,
+    };
+    let fields = vec![
+        field("branch_name", ParseAsType::String),
+        field("reading_id", ParseAsType::I64),
+    ];
+    let name = "slow_in"
+        .parse()
+        .assured("the fixture ingestor name is valid");
+    client
+        .open_ingestor(domain(), name, fields, limits)
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))
+}
+
+/// Submits `count` batches of [`SLOW_LINK_ROWS`] rows each, the branches of
+/// [`SLOW_LINK_BRANCHES`] in turn, without waiting for any of them to complete.
+async fn submit_slow_batches(
+    producer: &Producer,
+    count: usize,
+    next_reading: &mut i64,
+) -> io::Result<Vec<SubmissionId>> {
+    let mut sent = Vec::with_capacity(count);
+    for index in 0..count {
+        consume_budget().await;
+        let branch = SLOW_LINK_BRANCHES[index % SLOW_LINK_BRANCHES.len()];
+        let mut readings = Vec::new();
+        for _ in 0..SLOW_LINK_ROWS {
+            readings.push(*next_reading);
+            *next_reading = next_reading
+                .checked_add(1)
+                .assured("the plan submits a few hundred readings");
+        }
+        let branches = readings.iter().map(|_| branch).collect::<Vec<_>>();
+        let columns: Vec<arrow_array::ArrayRef> = vec![
+            StdArc::new(StringArray::from(branches)),
+            StdArc::new(Int64Array::from(readings)),
+        ];
+        let rows = RecordBatch::try_new(StdArc::new(producer.arrow_schema()), columns)
+            .map_err(io::Error::other)?;
+        let batch = producer
+            .batch(&rows)
+            .map_err(|report| io::Error::other(report.into_error()))?;
+        let submission = producer
+            .submit(batch)
+            .await
+            .map_err(|report| io::Error::other(report.into_error()))?;
+        sent.push(submission);
+        sleep(SLOW_LINK_SUBMISSION_PACE).await;
+    }
+    Ok(sent)
+}
+
+/// Waits until every submission completed, for at most [`SLOW_LINK_PATIENCE`].
+async fn await_slow_batches(producer: &Producer, submissions: Vec<SubmissionId>) -> io::Result<()> {
+    let total = submissions.len();
+    let mut completed = 0_usize;
+    let waited = timeout(SLOW_LINK_PATIENCE, async {
+        for submission in submissions {
+            consume_budget().await;
+            let outcome = producer
+                .rejoin(submission)
+                .await
+                .map_err(|report| io::Error::other(report.into_error()))?;
+            if outcome != ProducerOutcome::Completed {
+                return Err(io::Error::other(format!(
+                    "a batch did not complete: {outcome:?}"
+                )));
+            }
+            completed = completed
+                .checked_add(1)
+                .assured("the plan submits at most sixteen batches at a time");
+        }
+        Ok(())
+    })
+    .await;
+    match waited {
+        Ok(result) => result,
+        Err(_) => Err(io::Error::other(format!(
+            "only {completed} of {total} batches completed within {SLOW_LINK_PATIENCE:?}"
+        ))),
+    }
+}
+
 /// A reorderer whose route holds every row it releases until an hourly flush, a correlator that
 /// holds every record until a partner that never comes, and a junction beside them. Detached, the
 /// two answer a row's share once they hold it, so a publication ends while they hold its rows.
 const HOLDING_GRAPH: &str = "
     CREATE SCHEMA tenant_event ( tenant STRING, value I64 );
     CREATE SCHEMA tenant_branch ( tenant STRING );
+    CREATE SCHEMA value_key ( value I64 );
     CREATE SCHEMA event_order ( value I64 );
     CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 1h MAX BRANCHES 16 EVICT LRU;
     CREATE RELAY incoming SCHEMA tenant_event PARAMETRIZED BY by_tenant;
@@ -3602,7 +4002,8 @@ const HOLDING_GRAPH: &str = "
         PARAMETRIZED BY by_tenant
         TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
     CREATE CORRELATOR pairs LEFT FROM incoming RIGHT FROM answers DETACHED
-        CORRELATE WHERE left.value = right.value MATCH EARLIEST MAX TIME 1h
+        CORRELATE BY SCHEMA value_key LEFT INHERIT value RIGHT INHERIT value
+        MATCH EARLIEST MAX TIME 1h
         ON CORRELATION TIMEOUT DROP, DROP PARAMETRIZED BY by_tenant
         TO paired SET tenant = left.tenant, value = left.value FLUSH IMMEDIATE;
     CREATE JUNCTION route FROM incoming PARAMETRIZED BY by_tenant
@@ -5701,10 +6102,20 @@ async fn retirement_fault_plan(
     for tenant in RETIREMENT_KEYS {
         publish_keyed(&reader, &domain, tenant, 2).await?;
     }
+    wait_for_retired_transition(&reader).await?;
+    trace.record(
+        "observer",
+        "the transition retired on the owner's answer to the current leader",
+    );
+    Ok(())
+}
+
+/// Waits until the first change of `by_tenant`'s partition count has ended.
+async fn wait_for_retired_transition(client: &Client) -> io::Result<()> {
     timeout(READY, async {
         loop {
             consume_budget().await;
-            if let Ok(outcome) = command(&reader, "DESCRIBE PARAMETRIZER by_tenant;").await
+            if let Ok(outcome) = command(client, "DESCRIBE PARAMETRIZER by_tenant;").await
                 && outcome.message.contains("partition epoch: 2")
                 && !outcome.message.contains("previous partitions")
             {
@@ -5714,12 +6125,7 @@ async fn retirement_fault_plan(
         }
     })
     .await
-    .map_err(|_| io::Error::other("the partition transition never retired"))?;
-    trace.record(
-        "observer",
-        "the transition retired on the owner's answer to the current leader",
-    );
-    Ok(())
+    .map_err(|_| io::Error::other("the partition transition never retired"))
 }
 
 /// Sends one record of `tenant` with `seq` through the keyed client producer, and waits for its

@@ -1,13 +1,13 @@
 //! `nx_submission_outcome`: the outcome of one submitted batch, as a host reads it.
 //!
-//! - **Owns.** Reading an outcome's class, refusal, batch defect, processing failure, uncertainty
-//!   and message through the C ABI, and freeing it.
+//! - **Owns.** Reading an outcome's class, refusal, batch defect, row results, uncertainty
+//!   and messages through the C ABI, and freeing it.
 //! - **Depends on.** The shared submission outcome and the C ABI boundary.
 //! - **Must not know.** How the outcome was decided, or what a host does about it.
 
 use nervix_client_host::{
-    BatchDefect, Failure, ProcessingFailure, SubmissionOutcome, SubmissionRefusal,
-    SubmissionResult, Uncertainty,
+    BatchDefect, Failure, SubmissionOutcome, SubmissionRefusal, SubmissionResult,
+    SubmissionRowResult, Uncertainty,
 };
 
 use crate::abi;
@@ -91,15 +91,51 @@ pub unsafe extern "C" fn nx_submission_outcome_defect(
 
 /// # Safety
 ///
-/// `outcome` is a live submission outcome; a non-null `failure` is writable.
+/// `outcome` is a live submission outcome.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nx_submission_outcome_failure(
+pub unsafe extern "C" fn nx_submission_outcome_row_count(outcome: *const SubmissionOutcome) -> u32 {
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires a live outcome.
+        unsafe { abi::accessor(outcome) }.row_count().unwrap_or(0)
+    })
+}
+
+/// # Safety
+/// `outcome` is a live submission outcome.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nx_submission_outcome_incomplete_count(
     outcome: *const SubmissionOutcome,
-    failure: *mut ProcessingFailure,
+) -> usize {
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires a live outcome.
+        unsafe { abi::accessor(outcome) }.incomplete_count()
+    })
+}
+
+/// # Safety
+/// `outcome` is a live submission outcome and every non-null out-parameter is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nx_submission_outcome_row(
+    outcome: *const SubmissionOutcome,
+    position: usize,
+    row: *mut u32,
+    result: *mut SubmissionRowResult,
+    message: *mut *const u8,
+    message_len: *mut usize,
 ) -> *mut Failure {
     abi::guarded(None, || {
-        // SAFETY: the header's contract is this function's.
-        abi::outcome(unsafe { write_cause(outcome, failure, SubmissionOutcome::failure) })
+        abi::outcome((|| {
+            abi::require_out(row, "row")?;
+            abi::require_out(result, "result")?;
+            // SAFETY: the caller guarantees a live outcome and writable outputs.
+            unsafe {
+                let entry = abi::handle(outcome, "outcome")?.row(position)?;
+                abi::write(row, entry.row);
+                abi::write(result, entry.result);
+                abi::write_bytes(message, message_len, entry.message.as_bytes());
+            }
+            Ok(())
+        })())
     })
 }
 

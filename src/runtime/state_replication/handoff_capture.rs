@@ -329,11 +329,20 @@ impl Runtime {
         let mut described = Vec::new();
         for placement in expected.difference(&captured) {
             nervix_primitives::task::consume_budget().await;
-            if placement.state.kind() == RuntimeStateKind::WasmProcessor {
-                let stored = self
-                    .store_guest_handoff_checkpoint(placement, source_is_passive)
-                    .await?
-                    .ok_or_else(|| missing(placement))?;
+            let stored = match placement.state.kind() {
+                RuntimeStateKind::WasmProcessor => {
+                    let guest = self
+                        .store_guest_handoff_checkpoint(placement, source_is_passive)
+                        .await?
+                        .ok_or_else(|| missing(placement))?;
+                    Some(guest)
+                }
+                RuntimeStateKind::Inferencer => {
+                    self.store_inference_handoff_checkpoint(placement).await?
+                }
+                _ => None,
+            };
+            if let Some(stored) = stored {
                 described.push((placement.clone(), stored));
                 continue;
             }
@@ -477,34 +486,58 @@ impl Runtime {
         ))
     }
 
-    /// The checkpoint a handoff carries for an expected placement that no walk of the frozen
-    /// entity's state captured.
+    /// Get the tensors a handoff carries for `placement`, a branch of a stateful inferencer, onto
+    /// this node's store, and describe them there.
     ///
-    /// A stateful inferencer branch keeps its tensors only in its routed publication, which the
-    /// freeze has just made current: it reflects every input the source admitted before the hold,
-    /// while the store holds at most the last periodic snapshot. The capture encodes that
-    /// publication, and falls back to the store only for a branch without a routed state, as in a
-    /// stopped domain. A reorderer branch keeps its held rows the same way, and stores its newest
-    /// publication first. Every other placement carries the newest checkpoint on this node's storage.
+    /// The branch keeps its tensors only in its routed publication, which the freeze has just made
+    /// current: it reflects every input the source admitted before the hold, while the store holds
+    /// at most the last periodic snapshot. A replica that was told of an earlier copy can still
+    /// fetch that one.
+    ///
+    /// `None` for a branch without a routed state, as in a stopped domain, which carries what the
+    /// store holds.
+    pub(in crate::runtime) async fn store_inference_handoff_checkpoint(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> OwnershipHandoffResult<Option<nervix_interconnect::StateSnapshotEnvelope>> {
+        let live = self
+            .inner
+            .state_replication_routing
+            .resolve(placement)
+            .and_then(|route| route.state());
+        let Some(live) = live else {
+            return Ok(None);
+        };
+        let ReplicatedState::Inferencer(state) = live.as_ref() else {
+            return Ok(None);
+        };
+        let store = self.inner.state_store.as_ref().ok_or_else(|| {
+            OwnershipHandoffError::checkpoint("this node has no state store to hand off from")
+        })?;
+        let stored = state
+            .describe_newest(None, None, store, &self.inner.executor)
+            .await
+            .change_context(OwnershipHandoffError::Persistence)?;
+        let Some(stored) = stored else {
+            return Err(OwnershipHandoffError::checkpoint(format!(
+                "{placement} holds a stored checkpoint its running state never published"
+            )));
+        };
+        self.announce_stored_checkpoint(placement, stored.metadata.lsm);
+        Ok(Some(
+            crate::runtime::state_checkpoint_transfer::envelope_of(stored.metadata),
+        ))
+    }
+
+    /// The checkpoint a handoff carries for an expected placement that no walk of the frozen
+    /// entity's state captured and no running guest or model stored.
+    ///
+    /// A reorderer branch keeps its held rows only in its routed publication, and stores its newest
+    /// one first. Every other placement carries the newest checkpoint on this node's storage.
     pub(super) async fn uncaptured_handoff_checkpoint(
         &self,
         placement: &RuntimeStatePlacement,
     ) -> OwnershipHandoffResult<Option<PersistedRuntimeStateEntry>> {
-        if placement.state.kind() == RuntimeStateKind::Inferencer {
-            let state = self
-                .inner
-                .state_replication_routing
-                .resolve(placement)
-                .and_then(|route| route.state());
-            if let Some(state) = state
-                && let ReplicatedState::Inferencer(state) = state.as_ref()
-            {
-                return state
-                    .snapshot_after(None, &self.inner.executor)
-                    .await
-                    .change_context(OwnershipHandoffError::Persistence);
-            }
-        }
         let Some(store) = self.inner.state_store.as_ref() else {
             return Ok(None);
         };

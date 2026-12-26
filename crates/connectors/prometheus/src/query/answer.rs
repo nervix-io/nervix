@@ -837,9 +837,10 @@ mod tests {
                         ]
                     )
                 );
-                let declared = IngestorEntityKind::Prometheus(PrometheusIngestorEntity::Query)
-                    .capabilities()
-                    .metadata;
+                let declared = nervix_models::IngestorEntityCapabilities::of(
+                    IngestorEntityKind::Prometheus(PrometheusIngestorEntity::Query),
+                )
+                .metadata;
                 let types: Vec<_> = metadata
                     .values()
                     .iter()

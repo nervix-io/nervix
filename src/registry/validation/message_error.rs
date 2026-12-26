@@ -185,7 +185,10 @@ pub(in crate::registry) fn validate_model_error_arms(
             let schemas = MessageErrorSchemas {
                 input: Some(input),
                 allow_header_reads: node.input.reads_headers(),
-                ingest_metadata: Some(node.input.entity_kind().capabilities().metadata),
+                ingest_metadata: Some(
+                    nervix_models::IngestorEntityCapabilities::of(node.input.entity_kind())
+                        .metadata,
+                ),
                 ..MessageErrorSchemas::default()
             };
             let rowless = ingestor_rowless_classes(&node.input);
@@ -431,9 +434,7 @@ fn ingestor_rowless_classes(input: &nervix_models::IngestorInput) -> Vec<Message
     // A payload costing more than a clause's burst is refused before it becomes rows.
     if !clauses.is_empty() {
         classes.push(MessageErrorClass::LIMIT);
-        let handling = input
-            .entity_kind()
-            .capabilities()
+        let handling = nervix_models::IngestorEntityCapabilities::of(input.entity_kind())
             .rate_limit
             .handling(input.delivery_kind());
         // A source read budget cannot know the exact charge of a measured payload.
@@ -1270,9 +1271,9 @@ mod tests {
             kind: ModelKind::Correlator,
             route: None,
             statement: "CREATE CORRELATOR handling LEFT FROM readings RIGHT FROM references \
-                        CORRELATE WHERE left.id = right.id MATCH EARLIEST MAX TIME 5s ON \
-                        CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED {arms} TO totals SET id = \
-                        left.id, amount = right.amount FLUSH IMMEDIATE;",
+                        CORRELATE BY SCHEMA reading_key LEFT INHERIT id RIGHT INHERIT id MATCH \
+                        EARLIEST MAX TIME 5s ON CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED \
+                        {arms} TO totals SET id = left.id, amount = right.amount FLUSH IMMEDIATE;",
         },
         ArmOwner {
             kind: ModelKind::Inferencer,
@@ -1331,9 +1332,9 @@ mod tests {
             kind: ModelKind::Correlator,
             route: Some("totals"),
             statement: "CREATE CORRELATOR handling LEFT FROM readings RIGHT FROM references \
-                        CORRELATE WHERE left.id = right.id MATCH EARLIEST MAX TIME 5s ON \
-                        CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED TO totals SET id = left.id, \
-                        amount = right.amount FLUSH IMMEDIATE {arms};",
+                        CORRELATE BY SCHEMA reading_key LEFT INHERIT id RIGHT INHERIT id MATCH \
+                        EARLIEST MAX TIME 5s ON CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED TO \
+                        totals SET id = left.id, amount = right.amount FLUSH IMMEDIATE {arms};",
         },
         ArmOwner {
             kind: ModelKind::Inferencer,
@@ -1374,6 +1375,7 @@ mod tests {
     fn owner_with(owner: &ArmOwner, arms: &str) -> Vec<Model> {
         vec![
             parsed("CREATE SCHEMA reading (id STRING, amount I64, vector ARRAY<F32, 2>);"),
+            parsed("CREATE SCHEMA reading_key (id STRING);"),
             parsed("CREATE SCHEMA total (id STRING, amount I64);"),
             parsed(
                 "CREATE SCHEMA failure (id STRING, reason STRING, note STRING OPTIONAL, attempts \

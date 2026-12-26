@@ -36,7 +36,14 @@ const STALLED: &str = "stalled";
 const HEALTHY: &str = "healthy";
 
 /// Shared management streams one connection leases, from the documented management partition.
-const MANAGEMENT_SHARED_STREAMS: usize = 32;
+const MANAGEMENT_SHARED_STREAMS: usize = 34;
+/// The acknowledgement stream the hub keeps open to the healthy peer once it has answered that
+/// peer's relay delivery, in a management slot of its own subquota, for as long as the peer lives.
+const ACKNOWLEDGEMENT_STREAMS_TO_THE_HEALTHY_PEER: usize = 1;
+/// The management streams the hub leases once it has answered the healthy peer's relay delivery:
+/// the stalled peer's shared streams and the acknowledgement stream to the healthy peer.
+const MANAGEMENT_STREAMS_AFTER_HEALTHY_EXCHANGE: usize =
+    MANAGEMENT_SHARED_STREAMS + ACKNOWLEDGEMENT_STREAMS_TO_THE_HEALTHY_PEER;
 /// Shared bulk requests one burst sends to a peer whose bulk connection has one shared stream.
 const BURST_REQUESTS: usize = 11;
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
@@ -665,12 +672,12 @@ impl PeerHost {
         let started = turmoil::elapsed();
         let error = match self
             .transport
-            .request_stream_by(
+            .request_stream_waiting_until(
                 &self.hub,
-                ResourceStream,
                 nervix_interconnect::ExchangeDeadline::Caller(
                     nervix_primitives::time::Instant::now() + SLOT_WAIT,
                 ),
+                || ResourceStream,
             )
             .await
         {
@@ -678,16 +685,12 @@ impl PeerHost {
             Err(error) => error,
         };
         assert!(
-            matches!(error.current_context(), RequestError::Stream { .. }),
-            "{error:?}"
-        );
-        assert!(
             matches!(
-                error.downcast_ref::<TransportError>(),
-                Some(TransportError::DeadlinePassed {
+                error.current_context(),
+                RequestError::DeadlinePassed {
                     deadline: nervix_interconnect::ExchangeDeadlineKind::Caller,
                     ..
-                })
+                }
             ),
             "the third stream ends at its caller's deadline: {error:?}"
         );
@@ -1131,7 +1134,7 @@ impl HubHost {
         let isolated = self.observe();
         assert_eq!(
             isolated.leased(PoolClass::Management),
-            MANAGEMENT_SHARED_STREAMS
+            MANAGEMENT_STREAMS_AFTER_HEALTHY_EXCHANGE
         );
         self.trace
             .record(HUB, "the healthy peer's pools served the hub and the peer");
@@ -1545,7 +1548,11 @@ impl HubHost {
             "membership removal waited {ended:?} for the departed peer"
         );
         let released = self.observe();
-        assert_eq!(released.leased(PoolClass::Management), 0, "{released:?}");
+        assert_eq!(
+            released.leased(PoolClass::Management),
+            ACKNOWLEDGEMENT_STREAMS_TO_THE_HEALTHY_PEER,
+            "{released:?}"
+        );
         assert_eq!(
             released.pending(ConnectionDirection::Outbound, RequestSubquota::Shared),
             0

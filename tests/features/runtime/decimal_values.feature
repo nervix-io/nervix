@@ -221,15 +221,16 @@ Feature: Decimal values
       | 3            |
 
   @client_ingestor
-  Scenario Outline: A correlator pairs the records of a branch whose decimals are one number, whatever their digits
+  Scenario Outline: A correlator pairs the records of a branch whose decimal keys are one number, whatever digits their text wrote
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA bid (desk STRING, id STRING, price DECIMAL< 10, 2 >);
-      CREATE SCHEMA ask (desk STRING, id STRING, price DECIMAL< 40, 4 >);
-      CREATE SCHEMA matched (desk STRING, bid_id STRING, ask_id STRING, bid DECIMAL< 10, 2 >, ask DECIMAL< 40, 4 >);
+      CREATE SCHEMA ask (desk STRING, id STRING, price DECIMAL< 10, 2 >);
+      CREATE SCHEMA matched (desk STRING, bid_id STRING, ask_id STRING, bid DECIMAL< 10, 2 >, ask DECIMAL< 10, 2 >);
+      CREATE SCHEMA price_key (price DECIMAL< 10, 2 >);
       CREATE SCHEMA desk_branch (desk STRING);
       CREATE PARAMETRIZER by_desk SCHEMA desk_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY bids SCHEMA bid PARAMETRIZED BY by_desk;
@@ -250,7 +251,7 @@ Feature: Decimal values
       CREATE CORRELATOR match_prices
         LEFT FROM bids
         RIGHT FROM asks
-        CORRELATE WHERE left.price = right.price
+        CORRELATE BY SCHEMA price_key LEFT INHERIT price RIGHT INHERIT price
         MATCH EARLIEST
         MAX TIME 10m
         ON CORRELATION TIMEOUT DROP, DROP
@@ -263,7 +264,7 @@ Feature: Decimal values
       """
     And client "app" is connected to the leader node
     When client "app" opens producer "bids" on ingestor "bids_in" expecting fields "desk STRING, id STRING, price DECIMAL< 10, 2 >"
-    And client "app" opens producer "asks" on ingestor "asks_in" expecting fields "desk STRING, id STRING, price DECIMAL< 40, 4 >"
+    And client "app" opens producer "asks" on ingestor "asks_in" expecting fields "desk STRING, id STRING, price DECIMAL< 10, 2 >"
     And producer "bids" submits batch "bids" with rows
       | desk  | id | price |
       | rates | b1 | 19.90 |
@@ -278,9 +279,9 @@ Feature: Decimal values
     And batch "asks" completes
     And within "30s" the relay subscription receives exactly one payload for each fragment set
       """
-      key={"desk":"rates"} | "bid_id":"b1" | "ask_id":"a2" | "bid":19.90 | "ask":19.9000
-      key={"desk":"fx"} | "bid_id":"b2" | "ask_id":"a3" | "bid":19.90 | "ask":19.9000
-      key={"desk":"rates"} | "bid_id":"b3" | "ask_id":"a1" | "bid":-0.05 | "ask":-0.0500
+      key={"desk":"rates"} | "bid_id":"b1" | "ask_id":"a2" | "bid":19.90 | "ask":19.90
+      key={"desk":"fx"} | "bid_id":"b2" | "ask_id":"a3" | "bid":19.90 | "ask":19.90
+      key={"desk":"rates"} | "bid_id":"b3" | "ask_id":"a1" | "bid":-0.05 | "ask":-0.05
       """
 
     Examples:
@@ -435,14 +436,10 @@ Feature: Decimal values
       """
     When each of these Plexus statements is refused with its diagnostic
       | statement                                                                                                                                                                                                                                                                      | diagnostic                                                                                                               |
-      | CREATE UDF price_of WITH ROTO_0_13 ARGS (value DECIMAL< 10, 2 >) RETURNS I64 CODE $roto$ fn price_of(value: I64Column) -> I64Column { value } $roto$;                                                                                                                          | cannot take DECIMAL argument 'value': a UDF does not read a DECIMAL                                                      |
-      | CREATE UDF total_of WITH ROTO_0_13 ARGS (value I64) RETURNS VEC< DECIMAL< 10, 2 > > CODE $roto$ fn total_of(value: I64Column) -> I64Column { value } $roto$;                                                                                                                   | cannot return a DECIMAL: a UDF does not write one                                                                        |
-      | CREATE JUNCTION add_prices FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = 1.0, total = input.price + input.price FLUSH IMMEDIATE;                                                                                                               | a DECIMAL takes comparisons only                                                                                         |
       | CREATE JUNCTION compare_price FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = 1.0 WHERE input.price > input.amount FLUSH IMMEDIATE;                                                                                                              | requires matching operand types                                                                                          |
       | CREATE WIRE JSON CODEC priced_codec FROM WIRE SCHEMA price_json TO SCHEMA price_only;                                                                                                                                                                                          | json field 'price' needs wire number for its <price_type>                                                                |
       | CREATE WIRE CBOR CODEC priced_codec FROM WIRE SCHEMA price_cbor TO SCHEMA price_only;                                                                                                                                                                                          | cbor field 'price' type mismatch: wire text                                                                              |
       | CREATE WIRE AVRO CODEC priced_codec FROM WIRE SCHEMA price_avro TO SCHEMA price_only;                                                                                                                                                                                          | avro field 'price' type mismatch: wire string                                                                            |
-      | CREATE JUNCTION drop_sign FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = 1.0, total = abs(input.price) FLUSH IMMEDIATE;                                                                                                                         | function 'abs' requires numeric input, found                                                                             |
       | CREATE JUNCTION average_prices FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = mean(input.prices) FLUSH IMMEDIATE;                                                                                                                               | function 'mean' requires numeric input, found                                                                            |
       | CREATE JUNCTION add_lists FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = 1.0, totals = list_add(input.prices, input.prices) FLUSH IMMEDIATE;                                                                                                    | function 'list_add' requires numeric input, found                                                                        |
       | CREATE WINDOW PROCESSOR top_prices FROM priced_events WIDTH 3 MESSAGES STEP 3 MESSAGES UNPARAMETRIZED TO scored_events SET id = FIRST(input.id), score = 1.0, total = MAX(input.price);                                                                                        | function 'MAX' takes no DECIMAL argument                                                                                 |
@@ -457,9 +454,8 @@ Feature: Decimal values
       | 1            | DECIMAL<10, 2> |
       | 3            | DECIMAL<10, 2> |
 
-  Scenario Outline: A WASM processor and an inferencer tensor refuse a DECIMAL when they are created
+  Scenario Outline: An inferencer tensor refuses a DECIMAL when the inferencer is created
     Given a <cluster_size> node nervix cluster is started
-    And node "node-1" has WASM processor fixture resource directory "wasm_processor"
     And node "node-1" has ONNX fixture resource directory "onnx_model"
     And the leader node is configured with these Plexus commands
       """
@@ -467,37 +463,17 @@ Feature: Decimal values
       """
     When these Plexus commands are executed through the client on the leader node
       """
-      CREATE RESOURCE guest;
-      UPLOAD RESOURCE guest VERSION '{{wasm_processor}}';
       CREATE RESOURCE model;
       UPLOAD RESOURCE model VERSION '{{onnx_model}}';
       """
     And these Plexus commands are executed on the leader node
       """
-      CREATE SCHEMA metric (value I32);
-      CREATE SCHEMA priced (value I32, price DECIMAL< 10, 2 >);
       CREATE SCHEMA priced_list (value I32, prices VEC< DECIMAL< 40, 4 > >);
       CREATE SCHEMA scored (score <score_type>);
-      CREATE RELAY metrics SCHEMA metric UNPARAMETRIZED;
-      CREATE RELAY priced_metrics SCHEMA priced UNPARAMETRIZED;
       CREATE RELAY listed_metrics SCHEMA priced_list UNPARAMETRIZED;
       CREATE RELAY scores SCHEMA scored UNPARAMETRIZED;
       """
-    When these Plexus commands fail with "cannot pass DECIMAL field 'price' to its guest: a WASM guest does not read or write a DECIMAL"
-      """
-      CREATE WASM PROCESSOR filtering FROM priced_metrics
-        USING RESOURCE guest VERSION 1 FILE 'processors/filter_even.wasm'
-        MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096
-        UNPARAMETRIZED TO metrics SET value = value;
-      """
-    And these Plexus commands fail with "cannot pass DECIMAL field 'prices' to its guest: a WASM guest does not read or write a DECIMAL"
-      """
-      CREATE WASM PROCESSOR filtering FROM metrics
-        USING RESOURCE guest VERSION 1 FILE 'processors/filter_even.wasm'
-        MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096
-        UNPARAMETRIZED TO listed_metrics SET value = value, prices = prices;
-      """
-    And these Plexus commands fail with "inference input 'features' requires"
+    When these Plexus commands fail with "inference input 'features' requires"
       """
       CREATE INFERENCER scoring FROM listed_metrics
         USING RESOURCE model VERSION 1

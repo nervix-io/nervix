@@ -150,6 +150,7 @@ pub(crate) fn named_scope(name: &str) -> Option<FieldScope> {
         "error" => Some(FieldScope::Error),
         "state" => Some(FieldScope::State),
         nervix_models::ORDERING_KEY_SCOPE => Some(FieldScope::OrderingKey),
+        nervix_models::CORRELATION_KEY_SCOPE => Some(FieldScope::CorrelationKey),
         _ => None,
     }
 }

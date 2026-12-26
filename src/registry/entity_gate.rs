@@ -863,6 +863,7 @@ fn model_change_relays_for_schedule(
     changed_entities: &BTreeSet<NodeRef>,
 ) -> Vec<RelayName> {
     let mut relays = Vec::new();
+    let mut sampled_by_affected = BTreeSet::new();
     for entity in affected_entities {
         if changed_entities.contains(entity) && entity.kind == ModelKind::Relay {
             relays.push(RelayName::from(&entity.identifier));
@@ -873,17 +874,24 @@ fn model_change_relays_for_schedule(
         let Some(node) = schedule.nodes.get(entity) else {
             continue;
         };
-        relays.extend(node.config.relay_access().intake().cloned());
+        let access = node.config.relay_access();
+        sampled_by_affected.extend(access.sampled());
+        relays.extend(access.intake().cloned());
     }
     relays.sort_by(|left, right| left.as_str().cmp(right.as_str()));
     relays.dedup();
 
     // A relay only the affected nodes write into stays open: they stop writing once they drained,
     // and what they still hold has to reach it first. A relay nothing writes into is held, since
-    // nothing waits for it.
+    // nothing waits for it, and a relay an affected generator samples is held too, since a
+    // generator goes on producing for as long as that relay stays open.
     let producers = relay_producers(schedule, affected_entities);
     let mut held = Vec::new();
     for relay in &relays {
+        if sampled_by_affected.contains(relay) {
+            held.push(relay.clone());
+            continue;
+        }
         match producers.get(relay) {
             Some(RelayProducers::OnlyAffected) => {}
             Some(RelayProducers::External) | None => held.push(relay.clone()),
@@ -1184,6 +1192,7 @@ mod tests {
     const GATED_GRAPH: &str = "
         CREATE UNPACED DOMAIN gates;
         CREATE SCHEMA rec ( k STRING, v I64 );
+        CREATE SCHEMA rec_key ( k STRING );
         CREATE RELAY input SCHEMA rec UNPARAMETRIZED;
         CREATE RELAY second_input SCHEMA rec UNPARAMETRIZED;
         CREATE RELAY elsewhere SCHEMA rec UNPARAMETRIZED;
@@ -1250,7 +1259,8 @@ mod tests {
             std::slice::from_ref(&input),
         );
         let correlator = "CREATE CORRELATOR changed LEFT FROM input RIGHT FROM second_input
-                            CORRELATE WHERE left.k = right.k MATCH EARLIEST MAX TIME 30s
+                            CORRELATE BY SCHEMA rec_key LEFT INHERIT k RIGHT INHERIT k
+                            MATCH EARLIEST MAX TIME 30s
                             ON CORRELATION TIMEOUT SEND TO aside, DROP UNPARAMETRIZED
                             TO other SET k = left.k, v = right.v FLUSH IMMEDIATE;";
         assert_eq!(
@@ -1313,7 +1323,8 @@ mod tests {
             way: "a correlation timeout",
             kind: ModelKind::Correlator,
             node: "CREATE CORRELATOR {name} LEFT FROM {from} RIGHT FROM second_input
-                     CORRELATE WHERE left.k = right.k MATCH EARLIEST MAX TIME 30s
+                     CORRELATE BY SCHEMA rec_key LEFT INHERIT k RIGHT INHERIT k
+                     MATCH EARLIEST MAX TIME 30s
                      ON CORRELATION TIMEOUT SEND TO aside, DROP UNPARAMETRIZED
                      TO other SET k = left.k, v = right.v FLUSH IMMEDIATE;",
             also_reads: &["second_input"],
@@ -1577,6 +1588,140 @@ mod tests {
                 EntityHoldDrain::Emptied,
             ),
             "one cluster node runs everything the move holds"
+        );
+    }
+
+    /// Changing a parametrizer's partition count affects every node that writes into, reads or
+    /// samples its relays. A generator still goes on sampling for as long as the relay it samples
+    /// stays open, so the count change must hold that relay too — closing it only after every
+    /// writer of it has drained, while relays strictly downstream of the generator stay open.
+    #[test]
+    fn a_count_change_holds_the_relay_a_generator_samples_and_drains_its_writers_first() {
+        let (domain, models) = example_graph_models(
+            "repartition_sampled",
+            "
+            CREATE UNPACED DOMAIN repartition_sampled;
+            CREATE SCHEMA rec ( tenant STRING, seq I64 );
+            CREATE WIRE JSON SCHEMA rec_wire MODE STRICT ( tenant string, seq integer );
+            CREATE WIRE JSON CODEC rec_codec FROM WIRE SCHEMA rec_wire TO SCHEMA rec;
+            CREATE SCHEMA tenant_key ( tenant STRING );
+            CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4
+              MAX BRANCHES 1024 EVICT LRU;
+            CREATE RELAY incoming SCHEMA rec PARAMETRIZED BY by_tenant;
+            CREATE RELAY events SCHEMA rec PARAMETRIZED BY by_tenant
+              WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+            CREATE RELAY samples SCHEMA rec PARAMETRIZED BY by_tenant;
+            CREATE VHOST edge repartition.example.com;
+            CREATE HTTP ENDPOINT ingress ON edge PATH '/in';
+            CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
+              ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING rec_codec
+              TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+              FLUSH IMMEDIATE;
+            CREATE JUNCTION feeder FROM incoming PARAMETRIZED BY by_tenant
+              TO events INHERIT ALL FLUSH IMMEDIATE;
+            CREATE GENERATOR sampler USING MATERIALIZED STATE events EACH 200ms
+              PARAMETRIZED BY by_tenant
+              TO samples SET tenant = relay_state.events.tenant, seq = relay_state.events.seq
+              FLUSH IMMEDIATE;
+            ",
+        );
+        let nodes = models
+            .into_iter()
+            .map(|model| placed_on(model, &["node-1"]));
+        let base = ScheduledDomain::new(domain, nodes, Vec::new());
+        let source = NodeRef::new(ModelKind::Ingestor, named::<ModelName>("source"));
+        let feeder = NodeRef::new(ModelKind::Junction, named::<ModelName>("feeder"));
+        let sampler = NodeRef::new(ModelKind::Generator, named::<ModelName>("sampler"));
+        let incoming_node = NodeRef::new(ModelKind::Relay, named::<ModelName>("incoming"));
+        let events_node = NodeRef::new(ModelKind::Relay, named::<ModelName>("events"));
+        let samples_node = NodeRef::new(ModelKind::Relay, named::<ModelName>("samples"));
+        let affected = vec![
+            source.clone(),
+            feeder.clone(),
+            sampler,
+            incoming_node,
+            events_node,
+            samples_node,
+        ];
+
+        let plan =
+            EntityGatePlan::for_model_change(Some(&base.schedule), affected.clone(), affected);
+
+        assert_eq!(
+            plan.relays(),
+            ["events", "incoming"].map(named::<RelayName>),
+            "the sampled relay and the relay feeding it are held, while `samples` stays open so \
+             the generator can flush"
+        );
+        assert_eq!(
+            plan.hold_order(Some(&base)),
+            EntityHoldOrder::of_phases(
+                vec![
+                    EntityHoldPhase::new(
+                        Vec::new(),
+                        EntityGateTargets::Entities(vec![source]),
+                        EntityHoldDrain::Acknowledged,
+                    ),
+                    EntityHoldPhase::new(
+                        vec![named("incoming")],
+                        EntityGateTargets::Entities(vec![feeder]),
+                        EntityHoldDrain::Emptied,
+                    ),
+                ],
+                EntityHoldDrain::Emptied,
+            ),
+            "the ingestor and `feeder` drain before `events` closes under the whole hold"
+        );
+    }
+
+    /// Altering a generator together with the sole writer of its sampled relay follows the same
+    /// rule: the relay stays open until the writer drains, then closes so the generator pauses.
+    #[test]
+    fn an_alteration_of_a_generator_and_its_sole_writer_holds_the_sampled_relay_after_the_writer_drains()
+     {
+        let (domain, models) = example_graph_models(
+            "alter_sampled",
+            "
+            CREATE UNPACED DOMAIN alter_sampled;
+            CREATE SCHEMA rec ( k STRING, v I64 );
+            CREATE RELAY input SCHEMA rec UNPARAMETRIZED;
+            CREATE RELAY sampled SCHEMA rec UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY \
+             TIMESTAMP;
+            CREATE RELAY result SCHEMA rec UNPARAMETRIZED;
+            CREATE JUNCTION feeder FROM input UNPARAMETRIZED
+              TO sampled INHERIT ALL FLUSH IMMEDIATE;
+            CREATE GENERATOR synth USING MATERIALIZED STATE sampled EACH 1s UNPARAMETRIZED
+              TO result SET k = relay_state.sampled.k, v = relay_state.sampled.v FLUSH IMMEDIATE;
+            ",
+        );
+        let nodes = models.into_iter().map(|model| {
+            let host = if model.kind() == ModelKind::Junction {
+                "node-1"
+            } else {
+                "node-2"
+            };
+            placed_on(model, &[host])
+        });
+        let base = ScheduledDomain::new(domain, nodes, Vec::new());
+        let feeder = NodeRef::new(ModelKind::Junction, named::<ModelName>("feeder"));
+        let synth = NodeRef::new(ModelKind::Generator, named::<ModelName>("synth"));
+        let affected = vec![feeder.clone(), synth];
+
+        let plan =
+            EntityGatePlan::for_model_change(Some(&base.schedule), affected.clone(), affected);
+
+        assert_eq!(plan.relays(), ["input", "sampled"].map(named::<RelayName>));
+        assert_eq!(
+            plan.hold_order(Some(&base)),
+            EntityHoldOrder::of_phases(
+                vec![EntityHoldPhase::new(
+                    vec![named("input")],
+                    EntityGateTargets::Entities(vec![feeder]),
+                    EntityHoldDrain::EmptiedOnceHandedOn,
+                )],
+                EntityHoldDrain::Emptied,
+            ),
+            "`feeder` drains across cluster nodes before `sampled` closes"
         );
     }
 

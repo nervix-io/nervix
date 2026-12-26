@@ -311,6 +311,58 @@ fn charged_bytes_another_handle_shares_lend_nothing_and_take_nothing_back() {
     assert_eq!(relay().reserved_bytes, 600);
 }
 
+/// Bytes whose charge has an owner give all of it back to the owner, the room beyond the bytes
+/// included, once their last handle drops, wherever it drops, and never to the class meanwhile. An
+/// owner that stopped waiting leaves the charge to the class, and such bytes are never taken apart.
+#[test]
+fn charged_bytes_with_an_owner_give_their_whole_charge_back_to_it_once_the_last_handle_drops() {
+    use futures_util::FutureExt as _;
+
+    let executor = Executor::default();
+    let reserved = || executor.memory(MemoryClass::Relay).reserved_bytes;
+    let charge = executor
+        .try_reserve(MemoryClass::Relay, 1_000)
+        .expect("an empty relay budget takes a small room");
+    let (body, returning) = crate::ChargedBytes::from_owned_returning(vec![7; 100], charge);
+    let sent = body.slice(0, 50).expect("the window lies inside the body");
+    let body = body
+        .try_into_parts()
+        .expect_err("bytes whose charge has an owner are never taken apart");
+    drop(body);
+    let mut returned = std::pin::pin!(returning.returned());
+    assert!(
+        returned.as_mut().now_or_never().is_none(),
+        "a handle another holder keeps holds the charge"
+    );
+    assert_eq!(reserved(), 1_000, "the class keeps counting the held bytes");
+
+    drop(sent);
+    let room = returned
+        .now_or_never()
+        .expect("the last handle's drop hands the charge back at once");
+    assert_eq!(
+        room.bytes(),
+        1_000,
+        "the room beyond the bytes comes back too"
+    );
+    assert_eq!(reserved(), 1_000, "the owner holds the room, not the class");
+    drop(room);
+    assert_eq!(reserved(), 0);
+
+    let charge = executor
+        .try_reserve(MemoryClass::Relay, 100)
+        .expect("an empty relay budget takes a small body");
+    let (body, returning) = crate::ChargedBytes::from_owned_returning(vec![7; 100], charge);
+    drop(returning);
+    assert_eq!(reserved(), 100, "the bytes still hold their charge");
+    drop(body);
+    assert_eq!(
+        reserved(),
+        0,
+        "an owner that stopped waiting leaves the charge to the class"
+    );
+}
+
 #[test]
 fn charged_bytes_hand_back_their_allocation_and_charge_only_to_their_only_whole_holder() {
     let executor = Executor::default();
@@ -1470,6 +1522,51 @@ async fn a_job_runs_inline_or_behind_its_semaphore_as_its_form_says() {
         .expect("the control semaphore has a free permit");
     let control = executor.snapshot().semaphore(CpuSemaphore::Control);
     assert_eq!((control.admitted, control.completed), (1, 1));
+}
+
+/// A cooperative loop lets the other tasks of its worker run once it has gone through a unit of
+/// items or of their bytes, whichever comes first.
+#[nervix_primitives::test]
+async fn a_cooperative_loop_yields_after_a_unit_of_items_or_of_bytes() {
+    let half = crate::COOPERATIVE_UNIT_BYTES / 2;
+    for (bytes, items) in [
+        (0, crate::COOPERATIVE_UNIT_ITEMS),
+        (1, crate::COOPERATIVE_UNIT_ITEMS),
+        (half, 2),
+        (half + 1, 2),
+        (crate::COOPERATIVE_UNIT_BYTES, 1),
+        (u64::MAX, 1),
+    ] {
+        let mut units = crate::CooperativeUnits::new();
+        for round in 0..3 {
+            for item in 1..=items {
+                let mut step = std::pin::pin!(units.item_of_bytes(bytes));
+                let yielded = futures_util::poll!(step.as_mut()).is_pending();
+                let what = format!("item {item} of round {round} with {bytes} bytes");
+                assert_eq!(yielded, item == items, "{what}");
+                if yielded {
+                    assert!(step.await, "{what} ends a unit and says so");
+                }
+            }
+        }
+    }
+}
+
+/// A job whose time follows the items it visits runs inline for as many as one cooperative unit
+/// holds, and behind its semaphore for one more.
+#[test]
+fn a_job_of_items_runs_inline_for_one_cooperative_unit() {
+    let form = |items| crate::CpuForm::for_items(items, CpuSemaphore::Control);
+    for items in [0, 1, crate::COOPERATIVE_UNIT_ITEMS] {
+        assert_eq!(form(items), crate::CpuForm::Inline, "{items} items");
+    }
+    for items in [crate::COOPERATIVE_UNIT_ITEMS + 1, usize::MAX] {
+        assert_eq!(
+            form(items),
+            crate::CpuForm::Behind(CpuSemaphore::Control),
+            "{items} items"
+        );
+    }
 }
 
 #[cfg(not(feature = "turmoil"))]

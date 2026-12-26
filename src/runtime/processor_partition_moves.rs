@@ -52,6 +52,7 @@ use super::{
     OwnershipHandoffFreezeWatch, ProcessorBranchLifetime, ProcessorBranchTask,
     ProcessorNodeCommand, ProcessorRuntimeContext, RetainedStateOpening, Runtime, RuntimeStateKind,
     RuntimeStatePlacement, WindowRecoveries,
+    branch_listing::ListConfirmation,
     branch_lru_state::BranchLruSnapshotError,
     branch_runtime::branch_lru_placement,
     capacity_attempt::CapacityAttempt,
@@ -76,6 +77,10 @@ pub(super) use offered_claims::{OfferedKey, TakenOffer};
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "processor_partition_moves_shuttle_tests.rs"]
 mod shuttle_tests;
+
+#[cfg(test)]
+#[path = "processor_claim_fetch_tests.rs"]
+mod claim_fetch_tests;
 
 /// The branches of one processor unit, each live or released to the unit claiming it.
 pub(super) type ProcessorBranches = BranchRegistry<Option<BranchKey>, ProcessorBranchSlot>;
@@ -340,10 +345,9 @@ impl ProcessorPartitionMoves {
         );
         // The keys of an inherited parametrizer have no partition of their own to compare: each is
         // located when its first input asks for it, which finds a holder that still names it.
-        let may_owe_forgets = !transition.needs_key_lookup()
-            && entries.iter().any(|entry| {
-                !transition.misplaces(&entry.key) && transition.may_lie_elsewhere(&entry.key)
-            });
+        let may_owe_forgets = entries
+            .iter()
+            .any(|entry| transition.moves_here(&entry.key));
         let claimant = PartitionClaimant::for_transition(capacity, &transition);
         let builds = CancellationToken::new();
         let builds_end = builds.clone().drop_guard();
@@ -746,7 +750,7 @@ impl ProcessorPartitionMoves {
                         nervix_primitives::expect_lint!(
                             nervix::lifecycle_call,
                             "a claim moves one key's state between units once per key and epoch",
-                            runtime.claim_processor_key(&subject, state, &key, time)
+                            runtime.claim_processor_key(&subject, state, &key, time, &ended)
                         )
                     }
                 )
@@ -889,6 +893,7 @@ impl ProcessorPartitionMoves {
         context: &ProcessorRuntimeContext,
         template: &BranchTemplate,
         instances: &mut ProcessorBranches,
+        confirmation: &ListConfirmation,
         progress: ClaimProgress,
     ) -> ClaimProgressOutcome {
         let runtime = &context.runtime_handle;
@@ -930,7 +935,7 @@ impl ProcessorPartitionMoves {
                     }
                 }
                 self.publish();
-                self.settle_owed_forgets(runtime, domain, instances);
+                self.settle_owed_forgets(runtime, domain, instances, confirmation);
             }
             ClaimProgress::CatalogRead(Err(error)) => {
                 error!(
@@ -1069,26 +1074,31 @@ impl ProcessorPartitionMoves {
     /// key, once a lifecycle this unit stored names it. The unit calls this when its catalog was
     /// read, and again whenever it compared its branches with its partition's table.
     ///
-    /// Not every restored branch is one this unit claimed. The unit confirms a forget once its own
-    /// node has stored it, but a replica's copy of the unit's lifecycle can be older. So a unit
-    /// restored from such a copy can bring back a key that another unit has taken over since. It
-    /// leaves such a key out as it restores, except inside a later transition whose count places
-    /// the key here again: the branch it brings back then can be outdated, while the key's newest
-    /// state lies in the other unit. The partition stores and publishes a key's lifetime before any
-    /// record of the key reaches this unit, so this unit claimed no branch whose lifetime the table
-    /// does not name. The unit ends such a branch as it compares its branches with the table, for
-    /// the first time at its start, and the key's next input claims the key from its holder.
+    /// Not every branch a lifecycle names is one this unit claimed. The unit confirms a forget once
+    /// its own node has stored it, but a replica's copy of the unit's lifecycle can be older. So a
+    /// unit that restores from such a copy can find a key there that another unit has taken over
+    /// since, and its restore leaves the key out, also inside a later transition whose count places
+    /// the key here again. Whether a branch it did bring back is one this unit claimed, the table
+    /// tells: the partition stores and publishes a key's lifetime before this unit takes a record of
+    /// the key in and before the key's holder offers it, so this unit claimed no branch whose
+    /// lifetime the table does not name.
     ///
     /// A key stays undecided while this node does not know that table, and while a step changes the
     /// key's branch: the partition can take over the key's lifetime while the unit stops a branch
-    /// the table did not name, and the table then names that branch as well.
+    /// the table did not name, and the table then names that branch as well. Every key is undecided
+    /// until the owner of the table confirmed it, since a table this node held from before can
+    /// still name a lifetime that ended.
     pub(super) fn settle_owed_forgets(
         &mut self,
         runtime: &Runtime,
         domain: &DomainName,
         instances: &mut ProcessorBranches,
+        confirmation: &ListConfirmation,
     ) {
-        if !self.may_owe_forgets || !self.claimant.has_read_catalog() {
+        if !self.may_owe_forgets
+            || !self.claimant.has_read_catalog()
+            || !confirmation.own_list_decides()
+        {
             return;
         }
         let mut owed = ReadCatalog::default();
@@ -1984,16 +1994,17 @@ async fn forget_branch(
         ModelName::from(&template.owner.node.identifier),
         &branch.key,
         task,
-        ProcessorBranchStopMode::Evict,
+        ProcessorBranchStopMode::Forget,
         context.runtime_handle.graceful_task_stop(),
     )
     .await;
 }
 
 impl Runtime {
-    /// Claims `key` for the claimant `subject` names: asks its holder to release it at `time`, fetches each
-    /// released checkpoint over the bulk pool and installs it under the claimant's placement as
-    /// that placement's newest revision.
+    /// Claims `key` for the claimant `subject` names: asks its holder to release it at `time`,
+    /// fetches each released checkpoint over the bulk pool and installs it under the claimant's
+    /// placement as that placement's newest revision. `ended`, the end of the claimant's moves, ends
+    /// a fetch that waits for a connection to the holder.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -2007,6 +2018,7 @@ impl Runtime {
         state: RuntimeStateKind,
         key: &BranchKey,
         time: PartitionReleaseTime,
+        ended: &CancellationToken,
     ) -> error_stack::Result<ClaimedKey, PartitionClaimError> {
         let (released, start) = match self.request_partition_release(subject, key, time).await? {
             PartitionClaimOutcome::NotHeld => return Ok(ClaimedKey::Absent),
@@ -2055,13 +2067,15 @@ impl Runtime {
                     &checkpoint.snapshot,
                 )
             };
-            // A fetch that fails on the way is requested again by the transport, once a
-            // connection to the holder can carry it; the holder keeps what it released until this
-            // unit asks it to forget.
+            // A fetch whose connection is lost is requested again by the transport, once another
+            // connection to the holder can carry it. The holder keeps what it released until this
+            // unit asks it to forget. Nobody waits for the key any more once this unit's moves
+            // ended.
             let received = match self.inner.remote_dispatcher.load_full() {
                 Some(dispatcher) if !self.is_local_node(&holder_owner) => {
                     dispatcher
                         .retry_stream::<nervix_interconnect::FetchStateCheckpoint>(&holder_owner)
+                        .ended_by(ended)
                         .until_answered(receive)
                         .await
                 }

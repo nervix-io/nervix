@@ -15,6 +15,7 @@ Feature: A domain's graph has no loops
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA rec ( k STRING, v I64 );
+      CREATE SCHEMA rec_key ( k STRING );
       CREATE RELAY a SCHEMA rec UNPARAMETRIZED;
       CREATE RELAY b SCHEMA rec UNPARAMETRIZED;
       CREATE RELAY c SCHEMA rec UNPARAMETRIZED;
@@ -64,7 +65,7 @@ Feature: A domain's graph has no loops
       CREATE CORRELATOR timeout_correlator
         LEFT FROM a
         RIGHT FROM b
-        CORRELATE WHERE left.k = right.k
+        CORRELATE BY SCHEMA rec_key LEFT INHERIT k RIGHT INHERIT k
         MATCH EARLIEST
         MAX TIME 30s
         ON CORRELATION TIMEOUT SEND TO a, DROP
@@ -131,7 +132,7 @@ Feature: A domain's graph has no loops
       CREATE CORRELATOR timeout_correlator
         LEFT FROM a
         RIGHT FROM b
-        CORRELATE WHERE left.k = right.k
+        CORRELATE BY SCHEMA rec_key LEFT INHERIT k RIGHT INHERIT k
         MATCH EARLIEST
         MAX TIME 30s
         ON CORRELATION TIMEOUT SEND TO c, DROP

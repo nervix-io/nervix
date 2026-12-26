@@ -338,6 +338,7 @@ mod standalone_transaction;
 mod start_placement;
 mod state_benchmark;
 mod state_changes;
+mod state_reads_in_key_order;
 mod storage_keys;
 mod storage_keys_metadata;
 mod store_encodings;
@@ -712,6 +713,8 @@ struct ScenarioWorld {
     inspection_observations: materialized_state_inspection::Observations,
     /// The continuation a reorderer or correlator state page saved for a later resume.
     processor_state_observations: processor_state_inspection::Observations,
+    /// The records a scenario has ready to arrive while it reads state.
+    state_read_observations: state_reads_in_key_order::Observations,
     /// The exact source of the last request a named client submitted, which the spans of that
     /// request's diagnostics index.
     last_client_request: Option<String>,
@@ -13234,6 +13237,71 @@ async fn given_node_has_unreadable_generated_column_wasm_processor_fixture_resou
 }
 
 #[given(
+    expr = "node {string} has a WASM fixture emitting prices for two outputs in resource \
+            directory {string}"
+)]
+async fn given_node_has_decimal_output_wasm_processor_fixture(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    placeholder: String,
+) {
+    use arrow_array::Decimal128Array;
+
+    let price_type = ArrowDataType::Decimal128(5, 2);
+    let audit_type = ArrowDataType::Decimal128(6, 2);
+    let schema = StdArc::new(ArrowSchema::new(vec![
+        ArrowField::new("", price_type.clone(), false),
+        ArrowField::new("", audit_type.clone(), false),
+    ]));
+    let prices = Decimal128Array::from(vec![1_999, 100_000]).with_data_type(price_type);
+    let audit = Decimal128Array::from(vec![2_599, 100_000]).with_data_type(audit_type);
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![StdArc::new(prices), StdArc::new(audit)],
+    )
+    .expect("Arrow accepts the overflowing coefficient in the first generated column");
+    let mut writer =
+        StreamWriter::try_new(Vec::new(), &schema).expect("the generated column stream must open");
+    writer.write(&batch).expect("the guest must emit its batch");
+    let stream = writer.into_inner().expect("the stream must close");
+    // One input produces both rows at both destinations. Each output holds its share until that
+    // row arrives or its destination handles the validation error.
+    let source = WasmAckToken(1);
+    let sidecar = WasmAckSidecar {
+        rows: vec![
+            WasmOutputRow {
+                tokens: vec![source],
+                source_token: Some(source),
+            };
+            2
+        ],
+        ..WasmAckSidecar::default()
+    };
+    let output = WasmEnvelope::output(
+        stream,
+        vec![
+            WasmRoutedOutput::new(
+                "prices",
+                vec![WasmOutputColumnRef::generated(0)],
+                sidecar.clone(),
+            ),
+            WasmRoutedOutput::new(
+                "audited_prices",
+                vec![WasmOutputColumnRef::generated(1)],
+                sidecar,
+            ),
+        ],
+    );
+    place_generated_wasm_processor_fixture(
+        world,
+        &node_id,
+        &placeholder,
+        static_wasm_output_fixture(&output),
+    )
+    .await;
+}
+
+#[given(
     expr = "node {string} has a WASM fixture returning an uninitialized column to relay {string} \
             in resource directory {string}"
 )]
@@ -13783,7 +13851,7 @@ fn unreadable_generated_column_wasm_fixture(
     defect: GeneratedColumnDefect,
 ) -> Vec<u8> {
     let generated_arrow_ipc_batch = defect.stream();
-    let encoded = WasmEnvelope::output(
+    let envelope = WasmEnvelope::output(
         generated_arrow_ipc_batch,
         vec![WasmRoutedOutput::new(
             output_relay,
@@ -13793,9 +13861,15 @@ fn unreadable_generated_column_wasm_fixture(
                 ..WasmAckSidecar::default()
             },
         )],
-    )
-    .encode()
-    .expect("the WASM output fixture must encode");
+    );
+    static_wasm_output_fixture(&envelope)
+}
+
+/// Emits a prepared output once per guest callback.
+fn static_wasm_output_fixture(envelope: &WasmEnvelope) -> Vec<u8> {
+    let encoded = envelope
+        .encode()
+        .expect("the WASM output fixture must encode");
     let encoded_wat = encoded
         .iter()
         .map(|byte| format!("\\{byte:02x}"))
@@ -16263,12 +16337,15 @@ fn link_break_request(request: &str) -> LinkBreakRequest {
         "domain clock progress" => LinkBreakRequest::DomainClockProgress,
         "record acknowledgement" => LinkBreakRequest::RecordAcknowledgement,
         "application progress report" => LinkBreakRequest::ApplicationProgressReport,
+        "state copy" => LinkBreakRequest::StateCopy,
+        "moved key state" => LinkBreakRequest::MovedKeyState,
         other => panic!("no scenario breaks a link under a request named '{other}'"),
     }
 }
 
 /// Arms the transport of whichever node next sends `request` to `node_id` to close the connection
-/// that request leased before it is sent, as a link that breaks while the request is on its way.
+/// that request leased before it is sent, or once a part of what it fetches has arrived, as a link
+/// that breaks while the request is on its way.
 #[when(expr = "the link to node {string} breaks under the next {string} sent to it")]
 fn when_link_breaks_under_next_request(
     world: &mut ScenarioWorld,
@@ -16282,6 +16359,27 @@ fn when_link_breaks_under_next_request(
     );
 }
 
+/// Arms the same break under each of the next `count` requests of the kind. A sender that is told
+/// to send again by something else than the link's return goes on after one break, and so passes
+/// for one that sends again by itself.
+#[when(
+    expr = "the link to node {string} breaks under each of the next {int} {string} requests sent \
+            to it"
+)]
+fn when_link_breaks_under_each_of_the_next_requests(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    count: usize,
+    request: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    world.fault_injection.break_link_under_each_of_next(
+        crate::common::cluster::node_name(&node_id),
+        link_break_request(&request),
+        count,
+    );
+}
+
 /// Waits for a sender to take the link break armed under `request` to `node_id`, and for its
 /// link to break, so a scenario that releases several senders knows which one took it.
 #[then(expr = "within {string} the link to node {string} broke under a {string}")]
@@ -16291,18 +16389,44 @@ async fn then_link_eventually_broke_under_request(
     node_id: String,
     request: String,
 ) {
-    let node_id = expand_placeholders(world, &node_id);
-    let bound = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    wait_for_broken_links(world, &duration, &node_id, &request, 1).await;
+}
+
+#[then(expr = "within {string} the link to node {string} broke under {int} {string} requests")]
+async fn then_link_eventually_broke_under_requests(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node_id: String,
+    count: usize,
+    request: String,
+) {
+    wait_for_broken_links(world, &duration, &node_id, &request, count).await;
+}
+
+/// Waits until the link to `node_id` broke under `count` of the requests a scenario armed.
+async fn wait_for_broken_links(
+    world: &ScenarioWorld,
+    duration: &str,
+    node_id: &str,
+    request: &str,
+    count: usize,
+) {
+    let node_id = expand_placeholders(world, node_id);
+    let bound = parse_duration_text(duration).expect("step duration must be a valid duration");
     let receiver = crate::common::cluster::node_name(&node_id);
-    let request_kind = link_break_request(&request);
+    let request_kind = link_break_request(request);
     let deadline = Instant::now() + bound;
-    while !world
-        .fault_injection
-        .link_broke_under(&receiver, request_kind)
-    {
+    loop {
+        let broken = world
+            .fault_injection
+            .links_broken_under(&receiver, request_kind);
+        if broken >= count {
+            return;
+        }
         assert!(
             Instant::now() < deadline,
-            "no node broke its link to node '{node_id}' under a {request} within {duration}"
+            "within {duration}, the link to node '{node_id}' broke under {broken} {request} \
+             requests, not under {count}: no further one was sent"
         );
         nervix_primitives::time::sleep(Duration::from_millis(20)).await;
     }
@@ -36409,6 +36533,143 @@ async fn when_redis_message_is_published(
         .expect("failed to publish redis message");
 }
 
+#[when(expr = "One Redis message is published to channel {string}")]
+async fn when_one_redis_message_is_published(
+    world: &mut ScenarioWorld,
+    channel: String,
+    #[step] step: &Step,
+) {
+    let channel = expand_placeholders(world, &channel);
+    let payload = expand_placeholders(world, docstring(step));
+    world
+        .cluster()
+        .publish_redis_once(&channel, &payload)
+        .await
+        .expect("Redis accepts the publication without waiting for a subscriber");
+}
+
+#[when(
+    expr = "{string} publishes numbered readings to {string} starting at {int} as these Plexus \
+            commands run"
+)]
+async fn when_readings_flow_through_alterations(
+    world: &mut ScenarioWorld,
+    broker: String,
+    source: String,
+    first: i64,
+    #[step] step: &Step,
+) {
+    let source = expand_placeholders(world, &source);
+    let commands = expand_placeholders(world, docstring(step));
+    let node = current_leader_node(world).await;
+    let stop = CancellationToken::new();
+    let (last, outcome) = nervix_primitives::time::timeout(Duration::from_secs(90), async {
+        let publishing = async {
+            let mut next = first;
+            loop {
+                let payload = serde_json::json!({"tenant": "acme", "seq": next}).to_string();
+                match broker.as_str() {
+                    "NATS" => world
+                        .cluster()
+                        .publish_nats_payloads(&source, &[payload])
+                        .await
+                        .assured("NATS accepted one numbered reading"),
+                    "Redis" => {
+                        world
+                            .cluster()
+                            .publish_redis_once(&source, &payload)
+                            .await
+                            .assured("Redis accepted one numbered reading");
+                    }
+                    _ => panic!("unexpected publication source {broker}"),
+                }
+                next += 1;
+                nervix_primitives::select! {
+                    biased;
+                    () = stop.cancelled() => return next,
+                    () = nervix_primitives::time::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+        };
+        let altering = async {
+            let outcome = run_plexus_commands_on_node(world, &node, &commands).await;
+            stop.cancel();
+            outcome
+        };
+        futures_util::future::join(publishing, altering).await
+    })
+    .await
+    .assured("the publisher and all alterations finish within the scenario budget");
+    outcome.assured("each live alteration succeeds");
+    assert!(last > first, "the publisher ran during the alterations");
+    world
+        .placeholders
+        .insert("stream_end".into(), last.to_string());
+}
+
+/// Reads up to the first reading sent after the final alteration. Each earlier reading must
+/// appear once in increasing order or be accounted for by the ingestor's pause drop counter.
+#[then(
+    expr = "within {string} the relay accounts for the stream from {int} under {string} with \
+            {int} earlier drops"
+)]
+async fn then_the_relay_accounts_for_the_stream(
+    world: &mut ScenarioWorld,
+    budget: String,
+    first: i64,
+    mode: String,
+    earlier_drops: i64,
+) {
+    let last = world.placeholders["stream_end"]
+        .parse::<i64>()
+        .assured("the step stored the final sequence");
+    let budget = parse_duration_text(&budget).assured("the step specifies a receive budget");
+    let session = world
+        .active_session
+        .as_mut()
+        .assured("the scenario subscribed to the relay");
+    let received = nervix_primitives::time::timeout(budget, async {
+        let mut previous = first - 1;
+        let mut received = 0;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let event = session
+                .try_next_subscription(budget)
+                .await
+                .assured("the output subscription stays connected")
+                .assured("the output contains the final reading");
+            let (_, payload) = event
+                .payload
+                .split_once(" payload=")
+                .assured("the relay reports a branch and a payload");
+            let row: serde_json::Value =
+                serde_json::from_str(payload).assured("each reading is a JSON object");
+            let seq = row["seq"].as_i64().assured("the reading has a sequence");
+            assert!(
+                seq > previous && seq <= last,
+                "received reading {seq} after {previous}, through {last}"
+            );
+            if seq == last {
+                return received;
+            }
+            received += 1;
+            previous = seq;
+        }
+    })
+    .await
+    .assured("the output received the final reading within the test budget");
+    let missing = last - first - received;
+    if mode == "BUFFER" {
+        assert_eq!(
+            missing, 0,
+            "the pause buffer kept all the streamed readings"
+        );
+    }
+    world
+        .placeholders
+        .insert("stream_drops".into(), (earlier_drops + missing).to_string());
+}
+
 /// Publishes once without waiting for a subscriber, and requires that Redis delivered the message
 /// to none: no subscription, the scenario's own included, matches the channel.
 #[when(expr = "Redis message is published to channel {string} that no subscription receives")]
@@ -38858,6 +39119,141 @@ async fn assert_empty_prometheus_exposition(
         );
         let body = response.bytes().await.expect("the scrape body can be read");
         assert!(body.is_empty(), "{node} answered with {body:?}");
+    }
+}
+
+async fn scrape_all_nodes_prometheus_exposition(
+    world: &ScenarioWorld,
+    host: &str,
+    path: &str,
+) -> Vec<(String, String)> {
+    let mut results = Vec::new();
+    for node in world.cluster().node_ids() {
+        let response = world
+            .cluster()
+            .request_endpoint(&node, reqwest::Method::GET, host, path, None)
+            .await
+            .unwrap_or_else(|error| panic!("could not scrape {node}: {error}"));
+        assert_eq!(response.status(), reqwest::StatusCode::OK, "{node}");
+        assert_eq!(
+            response.headers()[reqwest::header::CONTENT_TYPE],
+            "text/plain; version=0.0.4; charset=utf-8",
+            "{node}"
+        );
+        let body = response.text().await.expect("the scrape body is UTF-8");
+        results.push((node, body));
+    }
+    results
+}
+
+#[then(
+    expr = "within {string} exactly one node serves Prometheus exposition lines for host {string} \
+            path {string} and all other nodes serve empty exposition"
+)]
+async fn then_exactly_one_node_serves_prometheus_exposition(
+    world: &mut ScenarioWorld,
+    timeout: String,
+    host: String,
+    path: String,
+    #[step] step: &Step,
+) {
+    let duration = parse_duration_text(&timeout).expect("valid timeout duration");
+    let deadline = Instant::now() + duration;
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let expected: Vec<String> = expand_placeholders(world, docstring(step))
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    loop {
+        let scrapes = scrape_all_nodes_prometheus_exposition(world, &host, &path).await;
+        let non_empty: Vec<&(String, String)> = scrapes
+            .iter()
+            .filter(|(_, body)| !body.is_empty())
+            .collect();
+        if non_empty.len() == 1
+            && expected
+                .iter()
+                .all(|line| non_empty[0].1.lines().any(|actual| actual == line))
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Prometheus exposition for host '{host}' path '{path}' did not match within \
+             {timeout}; expected single non-empty owner with {expected:?}, got {scrapes:?}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[then(
+    expr = "within {string} the Prometheus exposition across all nodes for host {string} path \
+            {string} serves each series on one owning node"
+)]
+async fn then_prometheus_exposition_across_nodes_serves_each_series_once(
+    world: &mut ScenarioWorld,
+    timeout: String,
+    host: String,
+    path: String,
+    #[step] step: &Step,
+) {
+    let duration = parse_duration_text(&timeout).expect("valid timeout duration");
+    let deadline = Instant::now() + duration;
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let expected: Vec<String> = expand_placeholders(world, docstring(step))
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    loop {
+        let scrapes = scrape_all_nodes_prometheus_exposition(world, &host, &path).await;
+        let all_matched = expected.iter().all(|line| {
+            let matches = scrapes
+                .iter()
+                .filter(|(_, body)| body.lines().any(|actual| actual == line))
+                .count();
+            if line.starts_with('#') {
+                matches >= 1
+            } else {
+                matches == 1
+            }
+        });
+        if all_matched {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Prometheus exposition across nodes for host '{host}' path '{path}' did not match \
+             within {timeout}; expected {expected:?}, got {scrapes:?}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[then(
+    expr = "the Prometheus exposition across all nodes for host {string} path {string} does not \
+            contain {string}"
+)]
+async fn then_prometheus_exposition_does_not_contain(
+    world: &mut ScenarioWorld,
+    host: String,
+    path: String,
+    forbidden: String,
+) {
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let forbidden = expand_placeholders(world, &forbidden);
+    let scrapes = scrape_all_nodes_prometheus_exposition(world, &host, &path).await;
+    for (node, body) in scrapes {
+        assert!(
+            !body.contains(&forbidden),
+            "node '{node}' unexpectedly exposed '{forbidden}' in:\n{body}"
+        );
     }
 }
 
