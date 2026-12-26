@@ -1943,6 +1943,102 @@ static void test_state_change_report_says_what_each_partition_changed(void) {
     nx_state_change_report *none = NULL;
     suite_kind(nx_outcome_state_change(other, &none), NX_ERROR_INVALID_ARGUMENT);
     REQUIRE(none == NULL);
+
+    /* Stateful inferencer UPDATE and DELETE in a dedicated domain so the suite domain keeps no resources. */
+    char infer_domain[256], create_domain[320], upload_query[1200];
+    int n = snprintf(infer_domain, sizeof infer_domain, "%s_c_infer", suite_env("NERVIX_PROBE_DOMAIN"));
+    REQUIRE(n > 0 && (size_t)n < sizeof infer_domain);
+    n = snprintf(create_domain, sizeof create_domain, "CREATE UNPACED DOMAIN %s;", infer_domain);
+    REQUIRE(n > 0 && (size_t)n < sizeof create_domain);
+    suite_completed(session, create_domain);
+    nx_session *infer = suite_connect(NULL, infer_domain);
+    suite_completed(infer, "CREATE RESOURCE inference;");
+    n = snprintf(upload_query, sizeof upload_query, "UPLOAD RESOURCE inference VERSION '%s';",
+                 suite_env("NERVIX_SUITE_ONNX_DIRECTORY"));
+    REQUIRE(n > 0 && (size_t)n < sizeof upload_query);
+    nx_execution *upload = suite_prepare(infer, upload_query);
+    nx_outcome *uploaded = NULL;
+    suite_check(nx_session_execute(infer, upload, suite_deadline(120000), &uploaded));
+    HOLD(nx_outcome, uploaded);
+    REQUIRE(nx_outcome_disposition(uploaded) == NX_DISPOSITION_COMPLETED);
+    suite_completed(infer, "CREATE SCHEMA feat ( sensor U32, x F32, y F32 );");
+    suite_completed(infer, "CREATE SCHEMA scored ( score ARRAY<F32, 1> );");
+    suite_completed(infer, "CREATE SCHEMA running_state ( total ARRAY<F32, 2> );");
+    suite_completed(infer, "CREATE SCHEMA sensor_key ( sensor U32 );");
+    suite_completed(infer,
+        "CREATE PARAMETRIZER by_sensor SCHEMA sensor_key TTL 1h PARTITIONS 2 MAX BRANCHES 64 EVICT LRU;");
+    suite_completed(infer, "CREATE RELAY feats SCHEMA feat PARAMETRIZED BY by_sensor;");
+    suite_completed(infer, "CREATE RELAY scores SCHEMA scored PARAMETRIZED BY by_sensor;");
+    suite_completed(infer,
+        "CREATE CLIENT PRODUCER INGESTOR feats_in FROM SCHEMA feat "
+        "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
+        "TIMESTAMP NOW TO feats INHERIT ALL PARAMETRIZED BY by_sensor SET sensor = message.sensor FLUSH IMMEDIATE;");
+    suite_completed(infer,
+        "CREATE INFERENCER running FROM feats "
+        "USING RESOURCE inference VERSION 1 FILE 'running_sum.onnx' WORKING MEMORY RELEASED "
+        "INPUTS { 'features' DENSE TENSOR<F32>[2] = [input.x, input.y], 'state_in' DENSE TENSOR<F32>[2] = state.total } "
+        "STATE SCHEMA running_state INITIALIZE { total = [1.0, 10.0] } "
+        "SAVE { total = 'state_out' DENSE TENSOR<F32>[2] } "
+        "OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] } "
+        "PARAMETRIZED BY by_sensor TO scores SET score = score FLUSH IMMEDIATE;");
+    suite_completed(infer, "START;");
+    nx_fields *infer_fields = nx_fields_new();
+    HOLD(nx_fields, infer_fields);
+    suite_check(nx_fields_add(infer_fields, suite_bytes("sensor"), 6, NX_TYPE_U32, 0, false, false));
+    suite_check(nx_fields_add(infer_fields, suite_bytes("x"), 1, NX_TYPE_F32, 0, false, false));
+    suite_check(nx_fields_add(infer_fields, suite_bytes("y"), 1, NX_TYPE_F32, 0, false, false));
+    nx_producer *infer_producer = NULL;
+    suite_check(nx_session_open_ingestor(infer, suite_bytes(infer_domain), strlen(infer_domain),
+                  suite_bytes("feats_in"), 8, infer_fields, 1, 1u << 20,
+                  suite_deadline(120000), &infer_producer));
+    HOLD(nx_producer, infer_producer);
+    nx_schema *infer_schema = NULL;
+    suite_check(nx_producer_schema(infer_producer, &infer_schema));
+    HOLD(nx_schema, infer_schema);
+    nx_batch_builder *infer_builder = NULL;
+    suite_check(nx_batch_builder_new(infer_schema, 2, &infer_builder));
+    HOLD(nx_batch_builder, infer_builder);
+    uint32_t infer_sensors[] = {1, 2};
+    float infer_xs[] = {1.0f, 100.0f};
+    float infer_ys[] = {10.0f, 1000.0f};
+    suite_check(nx_batch_builder_fixed(infer_builder, 0, 0, infer_sensors, sizeof infer_sensors));
+    suite_check(nx_batch_builder_fixed(infer_builder, 1, 0, infer_xs, sizeof infer_xs));
+    suite_check(nx_batch_builder_fixed(infer_builder, 2, 0, infer_ys, sizeof infer_ys));
+    nx_batch *infer_batch = NULL;
+    suite_check(nx_batch_builder_finish(infer_builder, &infer_batch));
+    HOLD(nx_batch, infer_batch);
+    uint64_t infer_sub = suite_submit(infer_producer, infer_batch);
+    REQUIRE(nx_submission_outcome_result(suite_rejoin(infer_producer, infer_sub)) == NX_SUBMISSION_COMPLETED);
+    suite_check(nx_producer_close(infer_producer, suite_deadline(120000)));
+    suite_drop(infer_producer);
+    suite_await_state_rows(infer, "SHOW INFERENCER running STATE state FORMAT JSON;", 2);
+
+    nx_outcome *updated_infer = suite_completed(infer,
+        "UPDATE INFERENCER running STATE state SET total = [50.0, 500.0] WHERE branch.sensor = 1;");
+    report = NULL;
+    suite_check(nx_outcome_state_change(updated_infer, &report));
+    HOLD(nx_state_change_report, report);
+    nx_state_change_report_entity(report, &kind, &kind_len, &name, &name_len);
+    REQUIRE(suite_equal(kind, kind_len, "INFERENCER") && suite_equal(name, name_len, "running"));
+    nx_state_change_report_table(report, &name, &name_len);
+    REQUIRE(suite_equal(name, name_len, "state"));
+    REQUIRE(nx_state_change_report_operation(report) == NX_STATE_CHANGE_UPDATE);
+    REQUIRE(suite_changed_rows(report, NX_PARTITION_CHANGE_APPLIED) == 1);
+    REQUIRE(suite_state_rows(infer,
+        "SHOW INFERENCER running STATE state WHERE max(state.total) > 400.0 AND max(state.total) < 600.0 FORMAT JSON;") == 1);
+
+    nx_outcome *deleted_infer = suite_completed(infer,
+        "DELETE INFERENCER running STATE state WHERE branch.sensor = 2;");
+    report = NULL;
+    suite_check(nx_outcome_state_change(deleted_infer, &report));
+    HOLD(nx_state_change_report, report);
+    nx_state_change_report_entity(report, &kind, &kind_len, &name, &name_len);
+    REQUIRE(suite_equal(kind, kind_len, "INFERENCER") && suite_equal(name, name_len, "running"));
+    nx_state_change_report_table(report, &name, &name_len);
+    REQUIRE(suite_equal(name, name_len, "state"));
+    REQUIRE(nx_state_change_report_operation(report) == NX_STATE_CHANGE_DELETE);
+    REQUIRE(suite_changed_rows(report, NX_PARTITION_CHANGE_APPLIED) == 1);
+    REQUIRE(suite_state_rows(infer, "SHOW INFERENCER running STATE state FORMAT JSON;") == 1);
 }
 
 /* Asks for more replicas than the cluster has servers, which only the statement's own limit ends.

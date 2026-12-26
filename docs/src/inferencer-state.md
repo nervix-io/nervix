@@ -414,6 +414,7 @@ effects need an emitter whose writes are idempotent.
 | --- | --- |
 | `DESCRIBE INFERENCER <name>` | The pinned resource version and file, the working memory, the execution mode, the static state bytes per branch, the state schema and each state field's type, `INITIALIZE` value, reading input and `SAVE` output, the complete declaration, the parametrization and routes, and per unit its owner and replicas, the branches in its published state and their native tensor bytes (also shown as `private state bytes`), the loaded model sessions its branches run, each once, and the native memory those hold, and the working memory of their runs in progress, and publication, persistence and replica progress, rendered as text; any node serves it by asking the unit owners for their typed facts |
 | `SHOW INFERENCER <name> STATE <table>` | Through the shared state-table envelope: the `header` table, one row per selected branch with its fingerprint, incarnation, publication and persisted revisions, tensor bytes, replica counts and persistence stage; the `state` table, one row per branch with one typed column per state field, which `WHERE state.<field>` filters |
+| `DELETE INFERENCER <name> STATE state` and `UPDATE INFERENCER <name> STATE state SET ...` | Through the [shared state-change path](./state-inspection.md#changing-state): `DELETE` removes each selected branch's carried record and publishes empty state so the branch's next accepted message starts from `INITIALIZE`; `UPDATE` replaces named fields with exact `F32` bits between two model calls and publishes the next generation for snapshots, replicas, restarts and planned moves; `header` stays read-only and stateless inferencers are refused |
 | Metrics | `nervix_inferencer_state_bytes`, `nervix_inferencer_sessions`, `nervix_inferencer_session_bytes`, `nervix_inferencer_run_bytes`, `nervix_inferencer_snapshot_failures_total`, `nervix_inferencer_restored_branches_total` and `nervix_inferencer_reset_branches_total` per unit |
 | `SHOW CLUSTER STATUS` | A forced recovery's `state_recovery` outcome and the `inferencer` component it reset, with the cause |
 | Server log | A failed snapshot publication or persistence at `warn`, at most once per unit per snapshot interval |
@@ -461,8 +462,11 @@ Nervix does not provide, and these limits apply:
 - **State across model versions.** A rebinding to another version always starts from `INITIALIZE`.
 - **Dense `F32` state with fixed axes**, within one 8 MiB snapshot section per branch.
 - **No batched stateful execution.** A stateful inferencer cannot declare `BATCH`.
-- **No reset command.** Rebinding, redeclaration, a state schema change and eviction start fresh
-  state; Nervix has no statement that resets an inferencer's record.
+- **No separate reset command.** Deleting a branch's carried record with
+  `DELETE INFERENCER <name> STATE state [WHERE ...]` is the reset (the next accepted message starts
+  from `INITIALIZE`); `UPDATE INFERENCER <name> STATE state SET ... [WHERE ...]` corrects fields in
+  place with exact `F32` bits between model calls. Rebinding, redeclaration, a state schema change
+  and eviction also start fresh state.
 - **Evicted branches lose their state.** A key that returns after eviction starts from `INITIALIZE`.
 - **An enforced stop** keeps the last snapshot taken before it, not the state at the moment of the
   stop.
@@ -487,6 +491,7 @@ nodes with interleaved records of two branches, and through checks over the prod
 | The derived bound | `inferencer_state_lifecycle.feature` "An inferencer whose declared state exceeds a snapshot section is refused before storage"; `inferencer_named_state.feature` "An incomplete, non-constant or mistyped named state declaration is refused before activation" and "Model inputs read named state fields whole, exactly once and at their exact shape" |
 | Named fields | `inferencer_named_state.feature`: two branches starting from the same nonzero total and resuming their own totals after a restart; a refused call keeping every field of a two-field record whose ports are named unlike its fields; every refusal of an incomplete, non-constant or mistyped declaration, of a missing, repeated or unknown target, of a `SAVE` value that is not a model output and of a mismatched port shape; `SHOW CREATE` and `DESCRIBE`; the state schema as a dependency changed only together with its inferencer |
 | Inspection and redaction | `inferencer_describe.feature`, `inferencer_state_inspection.feature`, and `inferencer_state.feature` "Stateful model diagnostics keep private values out of the server log under trace logging" |
+| Operator delete and update | `inferencer_state_changes.feature` (1-node and 3-node delete-to-`INITIALIZE`, bit-exact `UPDATE`, refusals, restart, planned move and replica failover); the Shuttle check racing a change against a model call and its publication over the branch task |
 | Eviction racing replacement | The Shuttle check `shuttle_inferencer_eviction_racing_replacement_keeps_the_successor_route` |
 | Bit-exact representations | The registered Bolero targets `inferencer-state-snapshots`, `inferencer-state-snapshots-malformed`, `inferencer-native-snapshot-projection`, `backup-inferencer-values`, `inferencer-tensor-columns`, `inferencer-describe-envelope` and `interconnect-state-table-page` |
 

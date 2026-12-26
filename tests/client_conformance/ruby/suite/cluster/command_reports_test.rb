@@ -143,6 +143,76 @@ module RubySuite
       assert_equal 1, records_kept(relay, 'state.reading = 0')
       assert_equal 3, records_kept(relay, 'state.reading > 10')
       assert_nil execute('SHOW NODES;').state_change
+
+      # Stateful inferencer UPDATE and DELETE in a dedicated domain so cluster.domain keeps no resources.
+      infer_domain = "#{cluster.domain}_#{unique('infer')}"
+      completed("CREATE UNPACED DOMAIN #{infer_domain};")
+      infer = cluster.connect(domain: infer_domain)
+      begin
+        completed('CREATE RESOURCE inference;', infer)
+        upload = infer.prepare("UPLOAD RESOURCE inference VERSION '#{cluster.onnx_fixtures}';")
+        uploaded = infer.execute(upload, cancel: RubySuite.deadline)
+        assert_equal NX::Disposition::COMPLETED, uploaded.disposition, uploaded.message
+        [
+          'CREATE SCHEMA feat ( sensor U32, x F32, y F32 );',
+          'CREATE SCHEMA scored ( score ARRAY<F32, 1> );',
+          'CREATE SCHEMA running_state ( total ARRAY<F32, 2> );',
+          'CREATE SCHEMA sensor_key ( sensor U32 );',
+          'CREATE PARAMETRIZER by_sensor SCHEMA sensor_key TTL 1h PARTITIONS 2 MAX BRANCHES 64 EVICT LRU;',
+          'CREATE RELAY feats SCHEMA feat PARAMETRIZED BY by_sensor;',
+          'CREATE RELAY scores SCHEMA scored PARAMETRIZED BY by_sensor;',
+          'CREATE CLIENT PRODUCER INGESTOR feats_in FROM SCHEMA feat ' \
+          'MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND ' \
+          'TIMESTAMP NOW TO feats INHERIT ALL PARAMETRIZED BY by_sensor SET sensor = message.sensor FLUSH IMMEDIATE;',
+          'CREATE INFERENCER running FROM feats ' \
+          "USING RESOURCE inference VERSION 1 FILE 'running_sum.onnx' WORKING MEMORY RELEASED " \
+          "INPUTS { 'features' DENSE TENSOR<F32>[2] = [input.x, input.y], 'state_in' DENSE TENSOR<F32>[2] = state.total } " \
+          "STATE SCHEMA running_state INITIALIZE { total = [1.0, 10.0] } SAVE { total = 'state_out' DENSE TENSOR<F32>[2] } " \
+          "OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] } PARAMETRIZED BY by_sensor " \
+          'TO scores SET score = score FLUSH IMMEDIATE;',
+          'START;'
+        ].each { |statement| completed(statement, infer) }
+        fields = NX::Fields.new
+        fields.add('sensor', NX::FieldType::U32)
+        fields.add('x', NX::FieldType::F32)
+        fields.add('y', NX::FieldType::F32)
+        writing = infer.open_ingestor(infer_domain, 'feats_in', fields,
+                                      batches: 1, bytes: 1 << 20, cancel: RubySuite.deadline)
+        begin
+          builder = NX::BatchBuilder.new(writing.schema, 2)
+          builder.fixed(0, 0, [1, 2].pack('L2'))
+          builder.fixed(1, 0, [1.0, 100.0].pack('f2'))
+          builder.fixed(2, 0, [10.0, 1000.0].pack('f2'))
+          outcome = writing.rejoin(writing.submit(builder.finish, cancel: RubySuite.deadline), cancel: RubySuite.deadline)
+          assert_equal NX::SubmissionResult::COMPLETED, outcome.result
+        ensure
+          writing.close(cancel: RubySuite.deadline)
+        end
+        infer_rows = lambda do |where|
+          completed("SHOW INFERENCER running STATE state #{where} FORMAT JSON;", infer)
+            .state_inspection.table.rows
+        end
+        RubySuite.wait_until('the inferencer carrying two branch states') { infer_rows.call('') == 2 }
+        updated_infer = completed(
+          'UPDATE INFERENCER running STATE state SET total = [50.0, 500.0] WHERE branch.sensor = 1;',
+          infer
+        ).state_change
+        assert_equal ['INFERENCER', 'running'], [updated_infer.entity_kind, updated_infer.entity]
+        assert_equal ['state', NX::StateChangeOperation::UPDATE], [updated_infer.table, updated_infer.operation]
+        assert_equal 1, updated_infer.partitions.sum(&:rows_changed)
+        assert_equal 1, infer_rows.call('WHERE max(state.total) > 400.0 AND max(state.total) < 600.0')
+
+        deleted_infer = completed(
+          'DELETE INFERENCER running STATE state WHERE branch.sensor = 2;',
+          infer
+        ).state_change
+        assert_equal ['INFERENCER', 'running'], [deleted_infer.entity_kind, deleted_infer.entity]
+        assert_equal ['state', NX::StateChangeOperation::DELETE], [deleted_infer.table, deleted_infer.operation]
+        assert_equal 1, deleted_infer.partitions.sum(&:rows_changed)
+        assert_equal 1, infer_rows.call('')
+      ensure
+        infer.close
+      end
     end
 
     def test_a_sync_report_says_how_far_each_partition_came

@@ -325,17 +325,21 @@ waited in. `STOP` of a domain with one order that a web service refuses and two 
 answers `cut because it cannot be saved yet: node-1: emitter 'published': an emitter's undelivered
 records (3)`.
 
-A destination can come back while the domain stops. A retry that comes due then publishes as usual,
-and its records are delivered. This goes on until each node ends the domain's tasks. An emitter then
-lets an attempt it has on the wire run to its outcome, begins no other, and only then counts what it
-still holds. A record that fails in an emitter once its node has listed what the rest of the graph
-holds counts there too, and reaches no `ON … ERROR` arm. A completed stop therefore never lists a
-record its connector confirmed. The ingestors of a node end before its emitters do, so a source with
-acknowledgements may hear nothing about a record delivered that late, and then sends it once more
-after `START`. Only an attempt whose destination gives no answer within `DOMAIN_DRAIN_TIMEOUT` ends
-with its outcome open: its records are listed as undelivered, and `publishes on the wire (1)` beside
-them says that the destination may have taken them all the same. An enforced stop waits for no
-answer, so a destination may have taken a record which that stop lists, too.
+A destination can come back while the domain stops. While the stop is still draining other work in
+motion, a retry that comes due publishes as usual, and its records are delivered and confirmed to
+their source. Once the stop enters its confirmation step to verify that nothing is in motion, each retrying
+emitter rests and begins no further retry attempts until the stop ends or is called off; if the
+stop is called off, retrying emitters resume immediately. Any publish that was
+already on the wire before the emitter rested finishes and confirms its source before the stop
+concludes that the domain is at rest, and if teardown begins with an attempt still on the wire, the
+emitter lets that attempt run to its outcome before counting what it still holds. A record that
+fails in an emitter once its node has listed what the rest of the graph holds counts there too, and
+reaches no `ON … ERROR` arm. A completed stop therefore never delivers a record without telling its
+source and never lists a record its connector confirmed. Only an attempt whose destination gives no
+answer within `DOMAIN_DRAIN_TIMEOUT` ends with its outcome open: its records are listed as
+undelivered, and `publishes on the wire (1)` beside them says that the destination may have taken
+them all the same. An enforced stop waits for no answer, so a destination may have taken a record
+which that stop lists, too.
 
 The command's outcome carries the same facts as a typed [stop
 report](client-session-protocol.md#drop-and-stop-reports): the ending, the request that enforced it

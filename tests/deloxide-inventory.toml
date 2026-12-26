@@ -1676,9 +1676,9 @@ selections = [
 test = "runtime::materialized_read::reuse_tests::diagnostic_replaced_materialized_snapshot_cache"
 
 [[workload]]
-coverage = "Captured timing cohorts retain their own admission bounds, late sweeps skip missed ticks, and the earliest wake deadline coalesces registrations under its tracked guard without retaining that guard during position scans. Runtime teardown cancels already-due scans before the registry resolves retained acknowledgements. Timers, Notify and scheduling are untracked."
+coverage = "Captured timing cohorts retain their own admission bounds, late sweeps skip missed ticks, and the earliest wake deadline coalesces registrations under its tracked guard without retaining that guard during position scans. A delivery that waits for its records to return asks under the tracked position guard, and a sweep and a shutdown tell it once they released that guard. Runtime teardown cancels already-due scans before the registry resolves retained acknowledgements. Timers, Notify, one-shot channels and scheduling are untracked."
 id = "owner.remote-ack-sweeps"
-invariant = "One fresh diagnostic process ends overrunning acknowledgement sweeps through runtime teardown after the sweep in progress, lets the registry resolve the acknowledgement that sweep kept, and records no finding."
+invariant = "One fresh diagnostic process returns a delivery's records once a sweep or a shutdown ended the last of them, ends overrunning acknowledgement sweeps through runtime teardown after the sweep in progress, lets the registry resolve the acknowledgement that sweep kept, and records no finding."
 invocation = "owner-tests"
 selections = ["deloxide", "deloxide-order", "deloxide-stress"]
 test = "runtime::remote_dispatch::tests::deloxide_remote_ack_sweeps"

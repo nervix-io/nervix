@@ -820,7 +820,10 @@ replace any record.
 ```text
 DELETE RELAY <relay> MATERIALIZED STATE <table> [ WHERE <condition> ] [ CANCEL AFTER <duration> ]
 DELETE DEDUPLICATOR <deduplicator> STATE <table> [ WHERE <condition> ] [ CANCEL AFTER <duration> ]
+DELETE INFERENCER <inferencer> STATE <table> [ WHERE <condition> ] [ CANCEL AFTER <duration> ]
 UPDATE RELAY <relay> MATERIALIZED STATE <table> SET <field> = <expression>, ...
+  [ WHERE <condition> ] [ CANCEL AFTER <duration> ]
+UPDATE INFERENCER <inferencer> STATE <table> SET <field> = <expression>, ...
   [ WHERE <condition> ] [ CANCEL AFTER <duration> ]
 ```
 
@@ -831,8 +834,10 @@ Without `WHERE` the statement changes every row of the table in every branch.
 | `keys` of a deduplicator | `DELETE` | The branch forgets the key, and the next row with it passes as a first row. |
 | `record` of a materialized relay | `DELETE` | The branch has no record. From its next batch on, each consumer follows the `REQUIRED WAIT`, `REQUIRED SKIP` or `DEFAULT` it declares, and the next record that arrives becomes the branch's record. |
 | `record` of a materialized relay | `UPDATE` | The branch has the corrected record. Each consumer reads it from its next batch on, until a newer record arrives. |
+| `state` of a stateful inferencer | `DELETE` | The branch has no carried record, and empty state is published. Its next accepted message starts from `INITIALIZE`, exactly as for a fresh branch. |
+| `state` of a stateful inferencer | `UPDATE` | The branch carries the corrected fields between two model calls, with exact `F32` bits preserved, and publishes the record as its next generation for snapshots, replicas, restarts and planned moves. |
 | `pending` of a reorderer, `left` and `right` of a correlator | Nothing | The rows are messages that wait to be sent. Removing one would lose it. |
-| `rows`, `accumulators` and `header` of a window processor, `state` and `header` of an inferencer | Nothing | The node computes its next results from them, and no statement changes them. |
+| `rows`, `accumulators` and `header` of a window processor, `header` of an inferencer | Nothing | The node computes its next results or lifecycle facts from them, and no statement changes them. |
 
 A statement that a table does not accept is refused before anything happens, and the refusal names
 the tables that do accept it. The grammar therefore reads the head of every kind that has tables.

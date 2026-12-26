@@ -52,8 +52,10 @@ pub mod domain_stop;
 pub mod domain_sync;
 pub mod entity_drop;
 mod relay_message_span;
+mod relay_parts_memory;
 mod remote_ack_watch_charge;
 pub use relay_message_span::{RelayMessagePosition, RelayMessageSpan};
+pub use relay_parts_memory::{RelayPartsHold, RelayPartsMemory};
 pub use remote_ack_watch_charge::RemoteAckWatchCharge;
 mod connection;
 mod entropy;
@@ -395,9 +397,7 @@ impl RelayAdmissionStatus {
 pub enum RelayGrantRefusal {
     /// The receiver had no room for the grant within the wait its sender declared: relay memory for
     /// the request, or for the body, the largest decoded batch, the decode scratch and the
-    /// acknowledgement watches a grant reserves together, or a worker to decode the request. A grant
-    /// the whole budget could never hold is refused this way only when its batch decodes into too
-    /// little to be asked for in parts.
+    /// acknowledgement watches a grant reserves together, or a worker to decode the request.
     Memory,
     /// The application queue has no item left for another delivery, or the application that reads it
     /// has ended, as a stopping node's does before its transport.
@@ -408,13 +408,15 @@ pub enum RelayGrantRefusal {
     ChannelBusy,
     /// The grant names a sender process epoch other than its authenticated connection's.
     SenderEpoch,
-    /// The grant names a body or a decoded batch beyond the receiver's bounds, or rows whose
-    /// acknowledgement watches the receiver's whole relay budget could never hold beside them. The
-    /// receiver answers with the bounds it asks for the batch's parts within.
+    /// The grant names a body or a decoded batch beyond the receiver's bounds. The receiver answers
+    /// with the bounds it asks for the batch's parts within.
     ReceiveBounds,
-    /// The grant request is longer than the receiver reads for one relay operation. It describes
-    /// every row of the batch, so a batch of very many rows outgrows it whatever its body takes,
-    /// and its sender asks for a part of the batch instead.
+    /// The grant is about more rows than the receiver takes in one delivery, whatever their body
+    /// takes. Its request, which describes every one of them, is longer than the receiver reads for
+    /// one relay operation. Or the receiver's relay memory could never hold the delivery with what
+    /// it keeps about every row until the row is answered: at all, or beside the batches the
+    /// receiver itself sends in parts, whose rows this delivery can be bringing back. The sender
+    /// asks for fewer of the rows instead.
     RowDescriptions,
     /// The grant carries no admission registration.
     MissingAdmission,
@@ -1657,6 +1659,12 @@ impl Transport {
         self.inner
             .hand_over_acknowledgement(peer_node_id, acknowledgement)
             .await
+    }
+
+    /// How much of this node's relay memory the batches it sends in parts hold. Whoever sends them
+    /// counts it here, and this transport asks other nodes for deliveries that fit beside it.
+    pub fn relay_parts_memory(&self) -> &RelayPartsMemory {
+        self.inner.relay_parts_memory()
     }
 
     /// The question `payload` asks its receiver, written into `room`, relay memory its delivery

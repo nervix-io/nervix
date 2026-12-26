@@ -243,6 +243,83 @@ def test_a_state_change_report_says_what_each_partition_changed(
     assert records_kept(session, relay, "state.reading > 10") == 3
     assert execute(session, "SHOW NODES;").state_change is None
 
+    # Stateful inferencer UPDATE and DELETE through a dedicated domain so cluster.domain keeps no resources.
+    infer_domain = f"{cluster.domain}_infer_{unique}"
+    completed(session, f"CREATE UNPACED DOMAIN {infer_domain};")
+    with cluster.connect(domain=infer_domain) as infer:
+        completed(infer, "CREATE RESOURCE inference;")
+        upload = infer.prepare(
+            f"UPLOAD RESOURCE inference VERSION '{cluster.onnx_fixtures}';"
+        )
+        assert infer.execute(upload, cancel=deadline()).disposition == nx.Disposition.COMPLETED
+        for statement in (
+            "CREATE SCHEMA feat ( sensor U32, x F32, y F32 );",
+            "CREATE SCHEMA scored ( score ARRAY<F32, 1> );",
+            "CREATE SCHEMA running_state ( total ARRAY<F32, 2> );",
+            "CREATE SCHEMA sensor_key ( sensor U32 );",
+            "CREATE PARAMETRIZER by_sensor SCHEMA sensor_key TTL 1h PARTITIONS 2 MAX BRANCHES 64 EVICT LRU;",
+            "CREATE RELAY feats SCHEMA feat PARAMETRIZED BY by_sensor;",
+            "CREATE RELAY scores SCHEMA scored PARAMETRIZED BY by_sensor;",
+            """CREATE CLIENT PRODUCER INGESTOR feats_in FROM SCHEMA feat
+                MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
+                ON QUIESCE SUSPEND TIMESTAMP NOW TO feats INHERIT ALL
+                PARAMETRIZED BY by_sensor SET sensor = message.sensor FLUSH IMMEDIATE;""",
+            """CREATE INFERENCER running FROM feats
+                USING RESOURCE inference VERSION 1 FILE 'running_sum.onnx' WORKING MEMORY RELEASED
+                INPUTS {
+                    'features' DENSE TENSOR<F32>[2] = [input.x, input.y],
+                    'state_in' DENSE TENSOR<F32>[2] = state.total
+                }
+                STATE SCHEMA running_state
+                    INITIALIZE { total = [1.0, 10.0] }
+                    SAVE { total = 'state_out' DENSE TENSOR<F32>[2] }
+                OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
+                PARAMETRIZED BY by_sensor
+                TO scores SET score = score FLUSH IMMEDIATE;""",
+            "START;",
+        ):
+            completed(infer, statement)
+        fields = nx.Fields()
+        fields.add("sensor", nx.FieldType.U32)
+        fields.add("x", nx.FieldType.F32)
+        fields.add("y", nx.FieldType.F32)
+        with infer.open_ingestor(
+            infer_domain, "feats_in", fields, batches=1, bytes=1 << 20, cancel=deadline()
+        ) as producer:
+            builder = nx.BatchBuilder(producer.schema, 2)
+            builder.fixed(0, 0, struct.pack("=2I", 1, 2))
+            builder.fixed(1, 0, struct.pack("=2f", 1.0, 100.0))
+            builder.fixed(2, 0, struct.pack("=2f", 10.0, 1000.0))
+            submission = producer.submit(builder.finish(), cancel=deadline())
+            assert producer.rejoin(submission, cancel=deadline()).result == nx.SubmissionResult.COMPLETED
+
+        def infer_rows(where: str) -> int:
+            out = completed(infer, f"SHOW INFERENCER running STATE state {where} FORMAT JSON;")
+            insp = out.state_inspection
+            assert insp is not None and insp.table is not None
+            return insp.table.rows
+
+        wait_until(lambda: infer_rows("") == 2, "the inferencer carrying two branch states")
+        updated_infer = completed(
+            infer,
+            "UPDATE INFERENCER running STATE state SET total = [50.0, 500.0] WHERE branch.sensor = 1;",
+        ).state_change
+        assert updated_infer is not None
+        assert (updated_infer.entity_kind, updated_infer.entity) == ("INFERENCER", "running")
+        assert (updated_infer.table, updated_infer.operation) == ("state", nx.StateChangeOperation.UPDATE)
+        assert sum(change.rows_changed for change in updated_infer.partitions) == 1
+        assert infer_rows("WHERE max(state.total) > 400.0 AND max(state.total) < 600.0") == 1
+
+        deleted_infer = completed(
+            infer,
+            "DELETE INFERENCER running STATE state WHERE branch.sensor = 2;",
+        ).state_change
+        assert deleted_infer is not None
+        assert (deleted_infer.entity_kind, deleted_infer.entity) == ("INFERENCER", "running")
+        assert (deleted_infer.table, deleted_infer.operation) == ("state", nx.StateChangeOperation.DELETE)
+        assert sum(change.rows_changed for change in deleted_infer.partitions) == 1
+        assert infer_rows("") == 1
+
 
 def test_a_sync_report_says_how_far_each_partition_came(
     cluster: Cluster, session: nx.Session, unique: str

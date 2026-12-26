@@ -1060,6 +1060,8 @@ impl BranchRuntime {
         );
         self.metrics.source_dirty.mark();
         if let Err(rejected) = self.dispatch_stream(&root_relay, &batch).await {
+            // The relay's owner on another node can take the first rows before the rest fails.
+            let refused = rejected.release_taken(&batch.acks);
             let error = rejected
                 .cause
                 .change_context(RouteOutputError::Forward { relay: root_relay });
@@ -1067,7 +1069,7 @@ impl BranchRuntime {
                 self.runtime.handle_batch_failure_for_acks(
                     &self.domain,
                     &self.owner.node,
-                    batch.acks.iter(),
+                    refused,
                     // The entrypoint's own route machinery failed, as a processor's internal error.
                     MessageErrorClass::INTERNAL,
                     &error,
@@ -1077,7 +1079,7 @@ impl BranchRuntime {
                     &self.domain,
                     self.owner.node.kind,
                     &self.owner.node.identifier,
-                    batch.acks.iter(),
+                    refused,
                     &error,
                 );
             }
