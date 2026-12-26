@@ -145,6 +145,11 @@ impl RedeliveringIngestor {
     }
 }
 
+impl nervix_connector::ConnectorDeclarations for RedeliveringIngestor {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        nervix_models::defined_names(Self::KIND.connector());
+}
+
 #[async_trait]
 impl IngestorConnector for RedeliveringIngestor {
     const KIND: nervix_models::IngestorEntityKind =
@@ -454,6 +459,11 @@ enum ScriptedRead {
     Failure,
     ResumeRequired,
     Deliver,
+}
+
+impl nervix_connector::ConnectorDeclarations for ClosingIngestor {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        nervix_models::defined_names(Self::KIND.connector());
 }
 
 #[async_trait]

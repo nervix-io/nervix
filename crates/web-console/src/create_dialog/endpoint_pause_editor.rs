@@ -15,8 +15,8 @@ use leptos::prelude::*;
 use nervix_models::{
     AlterIngestor, AlterIngestorOperation, AlterTransportIngestorOperation, DomainName,
     HttpIngestorEntity, HttpRequestIngestorAlteration, IngestQuiesceMode, IngestorAlteration,
-    IngestorEntityKind, IngestorName, Model, Statement, WebsocketsIngestorAlteration,
-    WebsocketsIngestorEntity,
+    IngestorEntityCapabilities, IngestorEntityKind, IngestorName, Model, Statement,
+    WebsocketsIngestorAlteration, WebsocketsIngestorEntity,
 };
 use nervix_plexus::client_statement::{ClientStatement, parse_client_statement};
 
@@ -94,9 +94,7 @@ impl EndpointPauseDraft {
             return Err(Report::new(ReadPauseSettingsError::ExpectedIngestor));
         };
         let Some(entity) = ingestor.input.transport_entity().filter(|entity| {
-            entity
-                .kind()
-                .capabilities()
+            IngestorEntityCapabilities::of(entity.kind())
                 .reference
                 .endpoint_type()
                 .is_some()

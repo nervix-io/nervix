@@ -12,11 +12,12 @@ use std::num::NonZeroUsize;
 use meticulous::OptionExt as _;
 use nervix_arbitrary::{Arbitrary, Domain};
 use nervix_models::{
-    ChoiceRequirement, ClickHouseEmitterEntity, ClientConfigReaders, ClientEmitterEntity,
-    ClientIngestorEntity, ClientPooling, ConnectorKind, EmitterBatchLegality, EmitterBody,
-    EmitterBodyForm, EmitterEntityKind, EmitterPublishingModeKind, EmitterReferenceKind,
-    EndpointType, EnvelopeClauseKind, ExternalName, HttpEmitterEntity, HttpIngestorEntity,
-    IcebergEmitterEntity, IcebergStorageBackend, IngestDeliveryKind, IngestQuiesceKind,
+    ChoiceRequirement, ClickHouseEmitterEntity, ClientConfigReaders, ClientDeclaration,
+    ClientEmitterEntity, ClientIngestorEntity, ClientPooling, ConnectorKind, EmitterBatchLegality,
+    EmitterBody, EmitterBodyForm, EmitterEntityCapabilities, EmitterEntityKind,
+    EmitterPublishingModeKind, EmitterReferenceKind, EndpointType, EnvelopeClauseKind,
+    ExternalName, HttpEmitterEntity, HttpIngestorEntity, IcebergEmitterEntity,
+    IcebergStorageBackend, IngestDeliveryKind, IngestQuiesceKind, IngestorEntityCapabilities,
     IngestorEntityKind, IngestorReferenceKind, KafkaConsumerGroupName, KafkaEmitterEntity,
     KafkaIngestorEntity, KafkaTopicName, LocatorDeclaration, LocatorName, MongoDbEmitterEntity,
     MqttEmitterEntity, MqttIngestorEntity, MqttTopicFilter, MySqlEmitterEntity, NatsConsumerName,
@@ -27,7 +28,7 @@ use nervix_models::{
     RabbitMqExchangeName, RabbitMqIngestorEntity, RabbitMqQueueName, RedisChannelName,
     RedisEmitterEntity, RedisIngestorEntity, RuntimeCapability, SentryEmitterEntity,
     SqsEmitterEntity, SqsIngestorEntity, SqsQueueName, SyslogEmitterEntity, SyslogIngestorEntity,
-    WebsocketsIngestorEntity, ZeroMqEmitterEntity, ZeroMqIngestorEntity,
+    WebsocketsIngestorEntity, ZeroMqEmitterEntity, ZeroMqIngestorEntity, defined_names,
 };
 use strum::IntoEnumIterator as _;
 
@@ -208,7 +209,7 @@ fn locator_shape(locator: Option<LocatorDeclaration>) -> Option<(&'static str, &
 fn every_source_pair_declares_its_modes_quiesce_modes_locator_and_options() {
     for kind in IngestorEntityKind::all() {
         let expected = source_surface(kind);
-        let declared = kind.capabilities();
+        let declared = IngestorEntityCapabilities::of(kind);
         let mut delivery = Vec::new();
         for declared_delivery in declared.delivery {
             delivery.push((
@@ -401,7 +402,7 @@ fn every_emitter_pair_declares_its_reference_locator_options_and_envelope_clause
 
     for kind in EmitterEntityKind::all() {
         let expected = emitter_surface(kind);
-        let declared = kind.capabilities();
+        let declared = EmitterEntityCapabilities::of(kind);
         assert_eq!(declared.reference, expected.reference, "{kind}");
         assert_eq!(locator_shape(declared.locator), expected.locator, "{kind}");
         assert_eq!(option_shapes(declared.options), expected.options, "{kind}");
@@ -428,8 +429,8 @@ fn every_emitter_pair_declares_its_reference_locator_options_and_envelope_clause
             _ => &[],
         };
         assert_eq!(
-            declared
-                .properties
+            defined_names(kind.connector())
+                .properties_for(kind)
                 .iter()
                 .map(|property| (property.name, property.ty))
                 .collect::<Vec<_>>(),
@@ -444,8 +445,9 @@ fn every_emitter_pair_declares_its_reference_locator_options_and_envelope_clause
 #[test]
 fn only_an_entity_whose_records_a_codec_encodes_declares_an_envelope() {
     for kind in EmitterEntityKind::all() {
-        let declared = kind.capabilities();
-        if declared.envelope.is_empty() && declared.properties.is_empty() {
+        let declared = EmitterEntityCapabilities::of(kind);
+        let declared_properties = defined_names(kind.connector()).properties_for(kind);
+        if declared.envelope.is_empty() && declared_properties.is_empty() {
             continue;
         }
         assert_eq!(
@@ -458,7 +460,8 @@ fn only_an_entity_whose_records_a_codec_encodes_declares_an_envelope() {
 
 #[test]
 fn an_iceberg_emitter_declares_every_object_store_its_backend_names() {
-    let declared = EmitterEntityKind::Iceberg(IcebergEmitterEntity::Table).capabilities();
+    let declared =
+        EmitterEntityCapabilities::of(EmitterEntityKind::Iceberg(IcebergEmitterEntity::Table));
     for backend in [
         IcebergStorageBackend::S3,
         IcebergStorageBackend::Gcs,
@@ -507,17 +510,17 @@ fn every_external_name_declares_its_label_and_an_example_its_rule_admits() {
 fn every_option() -> Vec<(String, OptionDeclaration)> {
     let mut options = Vec::new();
     for kind in IngestorEntityKind::all() {
-        for option in kind.capabilities().options {
+        for option in IngestorEntityCapabilities::of(kind).options {
             options.push((format!("{kind} INGESTOR"), *option));
         }
     }
     for kind in EmitterEntityKind::all() {
-        for option in kind.capabilities().options {
+        for option in EmitterEntityCapabilities::of(kind).options {
             options.push((format!("{kind} EMITTER"), *option));
         }
     }
     for connector in ConnectorKind::iter() {
-        let Some(client) = connector.client() else {
+        let Some(client) = ClientDeclaration::of(connector) else {
             continue;
         };
         for option in client.options {
@@ -584,7 +587,7 @@ fn every_option_example_writes_its_keywords_and_defaults_are_declared_values_or_
 #[test]
 fn every_requirement_names_a_choice_its_entity_declares() {
     for kind in IngestorEntityKind::all() {
-        let declared = kind.capabilities();
+        let declared = IngestorEntityCapabilities::of(kind);
         let mut requirements: Vec<ChoiceRequirement> = Vec::new();
         for delivery in declared.delivery {
             requirements.extend_from_slice(delivery.requires);
@@ -615,7 +618,7 @@ fn every_requirement_names_a_choice_its_entity_declares() {
 #[test]
 fn every_delivery_and_publishing_mode_kind_is_declared_at_most_once() {
     for kind in IngestorEntityKind::all() {
-        let declared = kind.capabilities();
+        let declared = IngestorEntityCapabilities::of(kind);
         for delivery in IngestDeliveryKind::iter() {
             let mut count = 0;
             for declared_delivery in declared.delivery {
@@ -636,7 +639,7 @@ fn every_delivery_and_publishing_mode_kind_is_declared_at_most_once() {
         }
     }
     for kind in EmitterEntityKind::all() {
-        let declared = kind.capabilities();
+        let declared = EmitterEntityCapabilities::of(kind);
         for mode in EmitterPublishingModeKind::iter() {
             let mut count = 0;
             for declared_mode in declared.publishing_modes {
@@ -670,11 +673,11 @@ fn every_client_declares_its_pooling_and_its_current_key_schema() {
             _ => Some(ClientPooling::Unpooled),
         };
         assert_eq!(
-            connector.client().map(|client| client.pooling),
+            ClientDeclaration::of(connector).map(|client| client.pooling),
             expected_pool,
             "{connector}"
         );
-        if let Some(client) = connector.client() {
+        if let Some(client) = ClientDeclaration::of(connector) {
             assert!(
                 !client.config.keys().is_empty(),
                 "{connector} declares its current keys"
@@ -685,8 +688,7 @@ fn every_client_declares_its_pooling_and_its_current_key_schema() {
             }
         }
     }
-    let websockets = ConnectorKind::Websockets
-        .client()
+    let websockets = ClientDeclaration::of(ConnectorKind::Websockets)
         .assured("a WebSockets client is a configured client");
     assert_eq!(
         option_shapes(websockets.options),
@@ -698,7 +700,7 @@ fn every_client_declares_its_pooling_and_its_current_key_schema() {
 fn each_config_reader_references_its_client_in_its_declared_block() {
     use nervix_models::{ClientConfigBlock, ClientConfigEntity};
     for connector in ConnectorKind::iter() {
-        let Some(client) = connector.client() else {
+        let Some(client) = ClientDeclaration::of(connector) else {
             continue;
         };
         for key in client.config.keys() {
@@ -714,13 +716,15 @@ fn each_config_reader_references_its_client_in_its_declared_block() {
                 assert!(key.block == ClientConfigBlock::Global || key.block == entity.block());
                 match entity {
                     ClientConfigEntity::Ingestor(kind) => assert_eq!(
-                        kind.capabilities().reference,
+                        IngestorEntityCapabilities::of(*kind).reference,
                         IngestorReferenceKind::Client(connector),
                         "{connector} key '{}' names an ingestor with a different reference",
                         key.name,
                     ),
                     ClientConfigEntity::Emitter(kind) => assert!(
-                        kind.capabilities().reference.admits_client(connector),
+                        EmitterEntityCapabilities::of(*kind)
+                            .reference
+                            .admits_client(connector),
                         "{connector} key '{}' names an emitter with a different reference",
                         key.name,
                     ),
@@ -740,8 +744,7 @@ fn the_runtime_capabilities_of_a_pair_are_its_modes_options_metadata_batching_an
     };
     assert_eq!(
         named(
-            IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic)
-                .capabilities()
+            IngestorEntityCapabilities::of(IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic))
                 .runtime_capabilities()
         ),
         [
@@ -764,12 +767,9 @@ fn the_runtime_capabilities_of_a_pair_are_its_modes_options_metadata_batching_an
             "payload.bytes",
         ]
     );
+    let sqs = EmitterEntityKind::Sqs(SqsEmitterEntity::Queue);
     assert_eq!(
-        named(
-            EmitterEntityKind::Sqs(SqsEmitterEntity::Queue)
-                .capabilities()
-                .runtime_capabilities()
-        ),
+        named(EmitterEntityCapabilities::of(sqs).runtime_capabilities(sqs)),
         [
             "MODE ACK",
             "GIVE UP AFTER",
@@ -783,12 +783,9 @@ fn the_runtime_capabilities_of_a_pair_are_its_modes_options_metadata_batching_an
             "STALLED PEER timeout_ms",
         ]
     );
+    let http = EmitterEntityKind::Http(HttpEmitterEntity::Request);
     assert_eq!(
-        named(
-            EmitterEntityKind::Http(HttpEmitterEntity::Request)
-                .capabilities()
-                .runtime_capabilities()
-        ),
+        named(EmitterEntityCapabilities::of(http).runtime_capabilities(http)),
         [
             "MODE ACK",
             "GIVE UP AFTER",
@@ -884,7 +881,7 @@ fn assert_generated_ingestor_states_what_its_entity_declares(bytes: &[u8]) {
     let count = NonZeroUsize::new(sources.len()).assured("the vocabulary declares sources");
     let entity_kind = sources[arbitrary.entropy().index(count)];
     let ingestor = arbitrary.create_ingestor_from(entity_kind);
-    let declared = entity_kind.capabilities();
+    let declared = IngestorEntityCapabilities::of(entity_kind);
     if let Some(source) = ingestor.input.transport_entity() {
         let delivery = declared
             .declared_delivery(source.acknowledgement().kind())
@@ -930,7 +927,7 @@ fn assert_generated_emitter_states_what_its_entity_declares(bytes: &[u8]) {
     let count = NonZeroUsize::new(emitters.len()).assured("the vocabulary declares emitters");
     let emitter_kind = emitters[arbitrary.entropy().index(count)];
     let emitter = arbitrary.create_emitter_to(emitter_kind);
-    let declared = emitter_kind.capabilities();
+    let declared = EmitterEntityCapabilities::of(emitter_kind);
     assert!(
         declared.accepts_publishing(emitter.connector.publishing()),
         "{emitter_kind} names an undeclared mode: {:?}",

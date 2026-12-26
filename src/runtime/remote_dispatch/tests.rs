@@ -124,7 +124,7 @@ async fn runtime_shutdown_cancels_remote_ack_watcher_tasks() {
     let runtime = Runtime::default();
     let (started_tx, started_rx) = oneshot::channel();
     let (dropped_tx, dropped_rx) = oneshot::channel();
-    runtime.spawn_remote_ack_watcher_task(async move {
+    runtime.spawn_remote_ack_watcher_task(move || async move {
         let _notice = DropNotice(Some(dropped_tx));
         started_tx
             .send(())
@@ -277,21 +277,41 @@ async fn joined_runtime() -> (Runtime, StdArc<RemoteDispatcher>) {
 
 #[nervix_primitives::test]
 async fn a_cancelled_remote_delivery_resolves_its_records_and_returns_its_owner() {
+    use crate::runtime::{
+        relay_boundary::RelayOutboundSlot,
+        relay_delivery_charge::tests::{course, prepare},
+        relay_slicing::OutboundRelayBody,
+        test_fixtures::test_schema,
+    };
+
     let (runtime, dispatcher) = joined_runtime().await;
     let (acks, completion) = AckSet::root();
-    let storage = dispatcher
-        .store_pending_acks(
-            &receiving_node(),
-            vec![acks],
-            Instant::now() + REMOTE_RELAY_TOTAL_TIMEOUT,
-            nervix_models::RemoteAckTiming::default(),
-            std::future::pending(),
-        )
+    let rows = test_schema(&[("value", nervix_models::ParseAsType::String)])
+        .batch_from_test_rows([[(
+            "value".to_string(),
+            crate::runtime_schema::RuntimeValue::String("a".to_string()),
+        )]])
+        .assured("the fixture batch builds");
+    let slot = RelayOutboundSlot::new();
+    let _gate = slot
+        .lock_for_delivery()
         .await
-        .assured("the fixture delivery fits");
-    let RemoteAckStorage::Stored(delivery) = storage else {
-        panic!("an uncancelled delivery with room stores its records");
-    };
+        .assured("the fixture channel stays open");
+    let receiver = receiving_node();
+    let mut outbound = OutboundRelayBody::new(&rows);
+    let prepared = prepare(
+        &dispatcher,
+        course(&dispatcher, &receiver, &slot),
+        &mut outbound,
+        Some(vec![acks]),
+    )
+    .await;
+    let delivery = prepared
+        .records
+        .assured("a delivery that reports acknowledgements stores their records");
+    drop(prepared.payload);
+    drop(prepared.question);
+    drop(outbound);
     let registration = delivery.registrations()[0]
         .clone()
         .assured("the fixture row has an acknowledgement");
@@ -744,7 +764,7 @@ async fn a_node_outside_a_cluster_resolves_nothing() {
     let ack_id = runtime
         .inner
         .remote_dispatch
-        .register_ack(receiving_node(), acks)
+        .register_ack(runtime.executor(), receiving_node(), acks)
         .assured("the fixture has free correlation capacity");
     let completion = completion.wait();
     tokio::pin!(completion);
@@ -1130,10 +1150,10 @@ struct ForwardedAck {
 
 impl ForwardedAck {
     fn registered() -> Self {
-        let registry = RemoteDispatchRegistry::with_capacity(8);
+        let registry = RemoteDispatchRegistry::new(8);
         let (acks, completion) = AckSet::root();
         let ack_id = registry
-            .register_ack(receiving_node(), acks)
+            .register_ack(&Executor::default(), receiving_node(), acks)
             .assured("the fixture has free correlation capacity");
         Self {
             registry,
@@ -1242,13 +1262,14 @@ async fn an_admitted_acknowledgement_fails_once_membership_removes_its_receiver(
 
 #[nervix_primitives::test]
 async fn one_sweep_counts_every_acknowledgement_it_fails_against_its_receiver() {
-    let registry = RemoteDispatchRegistry::with_capacity(8);
+    let registry = RemoteDispatchRegistry::new(8);
+    let executor = Executor::default();
     let membership = TestMembership::default();
     let mut completions = Vec::new();
     for _ in 0..2 {
         let (acks, completion) = AckSet::root();
         let ack_id = registry
-            .register_ack(receiving_node(), acks)
+            .register_ack(&executor, receiving_node(), acks)
             .assured("the fixture has free correlation capacity");
         registry.admit_ack(ack_id, RECEIVER_RUN);
         completions.push(completion);
@@ -1316,10 +1337,10 @@ async fn a_terminal_outcome_leaves_the_sweep_nothing_to_fail() {
 
 #[nervix_primitives::test(start_paused = true)]
 async fn the_running_sweep_keeps_an_acknowledgement_whose_receiver_run_lives() {
-    let registry = Arc::new(RemoteDispatchRegistry::with_capacity(8));
+    let registry = Arc::new(RemoteDispatchRegistry::new(8));
     let (acks, completion) = AckSet::root();
     let ack_id = registry
-        .register_ack(receiving_node(), acks)
+        .register_ack(&Executor::default(), receiving_node(), acks)
         .assured("the fixture has free correlation capacity");
     registry.admit_ack(ack_id, RECEIVER_RUN);
     let sweeping = registry.clone();
@@ -1339,11 +1360,11 @@ async fn the_running_sweep_keeps_an_acknowledgement_whose_receiver_run_lives() {
 
 #[nervix_primitives::test(start_paused = true)]
 async fn the_running_sweep_fails_an_acknowledgement_once_its_receiver_run_ends() {
-    let registry = Arc::new(RemoteDispatchRegistry::with_capacity(8));
+    let registry = Arc::new(RemoteDispatchRegistry::new(8));
     let membership = Arc::new(TestMembership::default());
     let (acks, completion) = AckSet::root();
     let ack_id = registry
-        .register_ack(receiving_node(), acks)
+        .register_ack(&Executor::default(), receiving_node(), acks)
         .assured("the fixture has free correlation capacity");
     registry.admit_ack(ack_id, RECEIVER_RUN);
     let sweeping = registry.clone();
@@ -1386,14 +1407,14 @@ async fn teardown_ends_the_acknowledgement_sweeps_after_the_overrunning_sweep_it
     let registry = runtime.inner.remote_dispatch.clone();
     let (acks, completion) = AckSet::root();
     let ack_id = registry
-        .register_ack(receiving_node(), acks)
+        .register_ack(runtime.executor(), receiving_node(), acks)
         .assured("the fixture has free correlation capacity");
     registry.admit_ack(ack_id, RECEIVER_RUN);
     let sweeps = Arc::new(AtomicUsize::new(0));
     let teardown = runtime.inner.remote_ack_watcher_shutdown.clone();
     let swept = sweeps.clone();
     let cancelling = teardown.clone();
-    runtime.spawn_remote_ack_watcher_task(async move {
+    runtime.spawn_remote_ack_watcher_task(move || async move {
         let changed = Notify::new();
         let next_sweep = nervix_primitives::sync::blocking::Mutex::new(None);
         PendingAckSweeps::watching(&changed, &next_sweep)

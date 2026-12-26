@@ -94,7 +94,8 @@ Clearing the guest's own fields is an ordinary application-state mutation that t
 Each input or output payload is one size-prefixed FlatBuffer whose root is the
 `Message` union in
 [`nervix_wasm.fbs`](../../crates/nervix-wasm-protocol/schema/nervix_wasm.fbs).
-Every buffer carries the `NVWZ` file identifier. The ABI function's size
+Every buffer carries the `NVXA` file identifier. Rebuild guests with the current
+SDK or generated bindings when the identifier changes. The ABI function's size
 argument or return value must agree with the internal FlatBuffers size prefix.
 Arrow IPC values are FlatBuffers byte vectors and are read as borrowed slices
 without deserializing or copying them. Crossing the WebAssembly linear-memory
@@ -159,6 +160,12 @@ Generated field names must be empty. The host compares all other field
 properties with every referencing destination field, including data type,
 nullability, timestamp properties, nested types, fixed lengths, and metadata.
 Each referencing route must have the generated batch's row count.
+
+`ProcessorTypeKind.Decimal` declares `decimal_precision` and `decimal_scale`. The
+Arrow type is `Decimal128` through 38 digits and `Decimal256` through 76, including
+inside lists. A generated coefficient that exceeds its precision raises a
+validation error for that row on the named output. Valid rows and other outputs
+continue.
 
 Generated row `R` is positional. Input row `R` is selected independently by
 that routed row's `source_token`. Routes that need different generated row

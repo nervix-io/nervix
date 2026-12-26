@@ -382,12 +382,12 @@ mod reingestor;
 mod relay_batch;
 mod relay_boundary;
 mod relay_channel;
+mod relay_delivery_charge;
 mod relay_held_messages;
 mod relay_interaction;
 #[cfg(feature = "benchmarks")]
 #[doc(hidden)]
 pub mod relay_interaction_benchmark;
-mod relay_memory_hold;
 mod relay_owner_order;
 mod relay_processor_node;
 mod relay_refusal;
@@ -399,6 +399,7 @@ mod relay_subscription;
 mod relay_transit;
 mod remote_ack_owner;
 mod remote_ack_registrar;
+mod remote_ack_watcher;
 mod remote_dispatch;
 mod remote_unit_watch;
 mod reorderer;
@@ -753,7 +754,7 @@ use relay_transit::{
     RelayReceivedAdmission, RelayTransit,
 };
 use remote_ack_owner::RemoteDispatchRegistry;
-use remote_dispatch::{RemoteAckStorage, RemoteDispatcher, SharedRemoteAckTiming};
+use remote_dispatch::{RemoteDispatcher, SharedRemoteAckTiming};
 use reorderer::{
     HeldRowsCopy, ReordererFlushContext, ResumedRowTarget, RowKey, flush_branch_reorderer_output,
 };

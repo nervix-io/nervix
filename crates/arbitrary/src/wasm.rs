@@ -11,10 +11,11 @@
 )]
 
 use meticulous::ResultExt as _;
+use nervix_models::{DecimalType, DecimalValue};
 use nervix_wasm_protocol::{
-    AckSidecar, AckToken, AckTokenSet, BranchInit, Envelope, GuestSnapshot, MessageErrorSet,
-    NackSet, OutputColumnRef, OutputRow, ProcessorField, ProcessorSchema, ProcessorType,
-    RoutedOutput, StateDescription, StateSection,
+    AckSidecar, AckToken, AckTokenSet, BranchInit, DecimalDigits, Envelope, GuestSnapshot,
+    MessageErrorSet, NackSet, OutputColumnRef, OutputRow, ProcessorField, ProcessorSchema,
+    ProcessorType, RoutedOutput, StateDescription, StateSection,
 };
 
 use crate::{Arbitrary, Domain, Entropy};
@@ -34,6 +35,10 @@ impl<'a> WasmValues<'a> {
 
     pub fn entropy(&mut self) -> &mut Entropy<'a> {
         self.arbitrary.entropy()
+    }
+
+    pub fn decimal_value(&mut self, digits: DecimalDigits) -> DecimalValue {
+        self.arbitrary.decimal_value(DecimalType::from(digits))
     }
 
     pub fn bytes(&mut self) -> Vec<u8> {
@@ -85,7 +90,8 @@ impl<'a> WasmValues<'a> {
     }
 
     /// How many scalar kinds [`WasmValues::scalar`] selects among.
-    pub const SCALAR_KINDS: u8 = 15;
+    pub const SCALAR_KINDS: u8 = 16;
+    const DECIMAL_KIND: u8 = 15;
     /// The selector of an `ARRAY`, the first kind after the scalars.
     pub const ARRAY_KIND: u8 = Self::SCALAR_KINDS;
     /// The selector of a `VEC`, the last kind.
@@ -99,6 +105,7 @@ impl<'a> WasmValues<'a> {
         };
         let kind = self.entropy().byte() % kinds;
         match kind {
+            Self::DECIMAL_KIND => ProcessorType::Decimal(self.arbitrary.decimal_type().digits()),
             Self::ARRAY_KIND => ProcessorType::Array {
                 element: Box::new(self.processor_type(depth - 1)),
                 len: u32::try_from(self.entropy().boundary_biased(0..=u64::from(u32::MAX)))
@@ -111,8 +118,7 @@ impl<'a> WasmValues<'a> {
         }
     }
 
-    /// The [`WasmValues::SCALAR_KINDS`] scalar kinds, in schema order with BYTES and DURATION
-    /// last.
+    /// One representative of each [`WasmValues::SCALAR_KINDS`] scalar kind.
     pub fn scalar(kind: u8) -> ProcessorType {
         match kind {
             0 => ProcessorType::U8,
@@ -130,6 +136,9 @@ impl<'a> WasmValues<'a> {
             12 => ProcessorType::F64,
             13 => ProcessorType::Bytes,
             14 => ProcessorType::Duration,
+            Self::DECIMAL_KIND => ProcessorType::Decimal(
+                DecimalDigits::new(40, 4).assured("40 digits include four fractional digits"),
+            ),
             _ => panic!("a scalar selector must be below SCALAR_KINDS"),
         }
     }

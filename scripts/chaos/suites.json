@@ -1023,6 +1023,13 @@
           "run": ["crowded-links"]
         },
         {
+          "id": "crowded-sender",
+          "shard": 13,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of Node Memory 37; budget estimated before the first CI measurement",
+          "run": ["crowded-sender"]
+        },
+        {
           "id": "inferencer-errors",
           "shard": 18,
           "budget_minutes": 8,
