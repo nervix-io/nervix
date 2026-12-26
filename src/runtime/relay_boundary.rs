@@ -977,8 +977,11 @@ impl RelayConsumerFanout {
     #[cfg_attr(
         nervix_lint,
         nervix::context(
-            observer,
-            reason = "a stop drain observes retained transit and unplaced consumer state"
+            bounded,
+            reason = "a stop drain reads the map of unit audiences once per pass to split paused \
+                      unplaced-partition transit from active work",
+            key = "one relay's scheduled units",
+            bound = "one short lock reading atomic transit counters; released before returning"
         )
     )]
     pub(super) fn outstanding_work_for_stop(&self) -> (usize, usize) {
@@ -1009,7 +1012,8 @@ impl RelayConsumerFanout {
         };
         let held = paused_transit.min(transit_held);
         let in_motion = transit_held
-            .saturating_sub(held)
+            .checked_sub(held)
+            .verified("held is bounded by transit_held")
             .checked_add(runtime_buffers)
             .assured("both counts total batches this node already holds in memory");
         (in_motion, held)
@@ -3205,7 +3209,10 @@ fn release_held_unplaced_batches(
         if services.is_dropped() {
             batch.ack_success();
         } else {
-            let _ = RelayRejection::refuse(&batch, RelayRefusal::ConsumerUnplaced);
+            RelayRejection::refuse(&batch, RelayRefusal::ConsumerUnplaced).discarded(
+                "the batch is acknowledged here, and the owner task has no second consumer for a \
+                 rejected copy",
+            );
             batch.ack_success();
         }
         if let Some(order) = hand_on {
@@ -3219,7 +3226,9 @@ async fn wait_domain_stopping_change(
 ) {
     match domain_stopping {
         Some(stopping) => {
-            let _ = stopping.changed().await;
+            stopping.changed().await.means_peer_left(
+                "the domain clock lifecycle ended while the relay owner held unplaced batches",
+            );
         }
         None => std::future::pending::<()>().await,
     }
