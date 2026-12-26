@@ -83,6 +83,7 @@ mod gossip_state_turns;
 mod handoff_gate_link;
 mod health_links;
 mod health_rounds;
+mod heard_replica_refusals;
 mod https_listener_confirmation;
 mod iceberg_staging_removal;
 mod ingestor_fault;
@@ -186,6 +187,7 @@ pub(crate) use entity_drain::ObservedEntityDrain;
 use entity_swap::{EntitySwapFaultKey, EntitySwapPauses};
 use execution::NodeExecution;
 use handoff_gate_link::HandoffGateLink;
+use heard_replica_refusals::HeardReplicaRefusals;
 use interest_visibility::InterestVisibilityRefusal;
 use listener_accept::ListenerAcceptFailures;
 pub(crate) use listener_accept::ListenerAcceptFaults;
@@ -579,6 +581,9 @@ struct FaultInjectionState {
     /// either is set, every node answers every checkpoint offer it receives that it is not ready
     /// for it, and once both are cleared it tells each owner it declined that it is ready again.
     state_replica_refusals: watch::Sender<StateReplicaRefusals>,
+    /// The replicas that owners last heard refusing their offers, so a scenario waits for a refusal
+    /// to arrive instead of assuming it.
+    heard_replica_refusals: watch::Sender<HeardReplicaRefusals>,
     /// While set, every write of a branch-local state snapshot waits, on every node.
     branch_state_writes_held: watch::Sender<bool>,
     /// While set, every coordinated WASM reset fails while building its fresh guest instance.
@@ -831,6 +836,7 @@ impl Default for FaultInjection {
                 domain_clock_initial_elapsed: DashMap::default(),
                 state_replicas_skip_first_synchronization: AtomicBool::new(false),
                 state_replica_refusals: watch::Sender::new(StateReplicaRefusals::default()),
+                heard_replica_refusals: watch::Sender::new(HeardReplicaRefusals::default()),
                 branch_state_writes_held: watch::Sender::new(false),
                 wasm_state_reset_fresh_initialization_failing: AtomicBool::new(false),
                 replicated_branch_lists_kept: AtomicBool::new(false),

@@ -979,17 +979,17 @@ fn membership_publication_replaces_the_process_identity_for_remote_ack_watchers(
     let name = ClusterNodeName::parse("node-1").assured("the fixture node is valid");
     publication.publish(&BTreeMap::from([(node, state)]), &BTreeMap::new());
     assert_eq!(
-        publication.live_runs.load().get(&name),
-        Some(&ClusterNodeIncarnation::new(7))
+        publication.live_run(&name),
+        Some(ClusterNodeIncarnation::new(7))
     );
     let (node, state) = subscription_state("node-1", 8, 7101, &[]);
     publication.publish(&BTreeMap::from([(node, state)]), &BTreeMap::new());
     assert_eq!(
-        publication.live_runs.load().get(&name),
-        Some(&ClusterNodeIncarnation::new(8))
+        publication.live_run(&name),
+        Some(ClusterNodeIncarnation::new(8))
     );
     publication.publish(&BTreeMap::new(), &BTreeMap::new());
-    assert!(publication.live_runs.load().is_empty());
+    assert_eq!(publication.live_run(&name), None);
 }
 
 #[test]

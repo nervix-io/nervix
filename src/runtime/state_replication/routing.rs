@@ -170,7 +170,8 @@ impl MaterializedRelayPublication {
     }
 
     /// Visit the route of every branch state of this relay unit in one immutable publication, so
-    /// the owner applies a replica's readiness for the unit to each branch's replication.
+    /// the owner applies a replica's readiness for the unit to each branch's replication. The
+    /// routes come in the order of a hash map, as in [`StateReplicationRouting::visit_every_route`].
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(reason = "the owner applies one replica's readiness switch to each \
@@ -427,6 +428,26 @@ impl StateReplicationRoute {
         assignment.owned_replicas(&self.placement, local).cloned()
     }
 
+    /// Whether the node `local` owns the state this route installs, and its schedule names
+    /// `replica` one of the state's replicas.
+    pub(in crate::runtime) fn offers_to(
+        &self,
+        local: &ClusterNodeName,
+        replica: &ClusterNodeName,
+    ) -> bool {
+        if self.state.load().is_none() {
+            return false;
+        }
+        let assignment = self.assignment.load();
+        let Some(assignment) = assignment.as_deref() else {
+            return false;
+        };
+        match assignment.owned_replicas(&self.placement, local) {
+            Some(replicas) => replicas.contains(replica),
+            None => false,
+        }
+    }
+
     pub(in crate::runtime) fn placement(&self) -> &RuntimeStatePlacement {
         &self.placement
     }
@@ -485,6 +506,40 @@ impl StateReplicationRouting {
             {
                 state.replication().set_lineage(*lineage);
             }
+        }
+    }
+
+    /// Visit the route of every state this node installed, on the caller's task in cooperative
+    /// units of routes.
+    ///
+    /// The routes are read by a read-modify-write, as [`Self::set_checkpoint_lineages`] reads them.
+    /// A route that this read misses is published after it. So whoever resolves that route sees
+    /// everything the caller had seen when the visit began.
+    ///
+    /// The routes come in the order of a hash map, which every process draws anew. A caller that
+    /// sends something for some of them puts those in an order of its own first.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a schedule that names a replica anew, or a node that runs anew, is looked \
+                      up once in every installed route"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies one synchronous look at each route; no \
+                                   guard is held across the yields between the units")
+    )]
+    pub(in crate::runtime) async fn visit_every_route(
+        &self,
+        mut visit: impl FnMut(&Arc<StateReplicationRoute>),
+    ) {
+        let published = self.current.rcu(StdArc::clone);
+        let mut cooperative = nervix_execution::CooperativeUnits::new();
+        for route in published.routes.values() {
+            cooperative.item().await;
+            visit(route);
         }
     }
 

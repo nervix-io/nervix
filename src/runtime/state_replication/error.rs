@@ -88,8 +88,8 @@ impl StateReplicationError {
 
     /// Whether a replica's synchronization that failed with `report` ends its part in the
     /// placement's offers: a copy that arrived damaged, whose length or digest differs from what
-    /// the owner described, or one this node's store failed to take, which refuses every later
-    /// write. Neither is fetched again, so the replica tells the owner it is not ready.
+    /// the owner described, or one this node's store did not take. The replica then refuses the
+    /// owner's later offers, so that it does not fetch one copy after another it cannot keep.
     pub(crate) fn declines_later_offers(report: &Report<Self>) -> bool {
         if report.current_context().is_local_persistence()
             || report.downcast_ref::<RuntimePersistenceError>().is_some()
@@ -169,9 +169,9 @@ mod tests {
         );
     }
 
-    /// A replica declines later offers only for a failure that fetching again cannot clear: its
-    /// own store refusing the write, or a copy that arrived damaged. A copy that is not where it
-    /// was described, or a refusal by the owner, is answered by the owner's next offer instead.
+    /// A replica declines later offers only when it cannot keep a copy: its own store did not take
+    /// it, or it arrived damaged. A copy that is not where it was described, or a refusal by the
+    /// owner, is answered by the owner's next offer instead.
     #[test]
     fn only_a_store_failure_or_a_damaged_copy_declines_later_offers() {
         let placement = RuntimeStatePlacement {
