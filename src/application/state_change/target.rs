@@ -21,12 +21,12 @@ use std::{collections::BTreeSet, fmt};
 use error_stack::Report;
 use nervix_interconnect::state_change::StateTableChange;
 use nervix_models::{
-    ClusterNodeName, ClusterSchedule, CreateDeduplicator, CreateRelay, CreateSchema,
-    DeduplicatorName, DomainName, DomainSchedule, Expression, FieldName, Model, ModelKind,
-    NodeDefinitionFingerprint, NodeRef, ParametrizerName, PartitionEpochNumber, PlacedNode,
-    ProcessorStateSection, RelayName, ResolvedParametrization, ResolvedParametrizerPartitions,
-    ScheduledDomain, SchemaField, StateChangeOperation, StateInspectionRefusal, StateOrigin,
-    StateTable, StateTableTarget, Unit,
+    ClusterNodeName, ClusterSchedule, CreateDeduplicator, CreateInferencer, CreateRelay,
+    CreateSchema, DeduplicatorName, DomainName, DomainSchedule, Expression, FieldName,
+    InferencerName, Model, ModelKind, NodeDefinitionFingerprint, NodeRef, ParametrizerName,
+    PartitionEpochNumber, PlacedNode, ProcessorStateSection, RelayName, ResolvedParametrization,
+    ResolvedParametrizerPartitions, ScheduledDomain, SchemaField, StateChangeOperation,
+    StateInspectionRefusal, StateOrigin, StateTable, StateTableTarget, Unit,
 };
 use strum::IntoEnumIterator as _;
 use thiserror::Error;
@@ -45,6 +45,8 @@ pub(super) enum StateChangeRefusal {
     UnknownTarget { target: NodeRef },
     #[error("relay '{relay}' keeps no materialized state")]
     NotMaterialized { relay: RelayName },
+    #[error("inferencer '{inferencer}' keeps no carried state")]
+    NoCarriedState { inferencer: InferencerName },
     #[error("{}", unknown_table_detail(.target.kind, .requested))]
     UnknownTable {
         target: NodeRef,
@@ -228,6 +230,12 @@ pub(super) enum TargetRows {
         relay: RelayName,
         record: Vec<SchemaField>,
     },
+    /// The carried record each branch of a stateful inferencer keeps, with its declared fields and
+    /// the sensitivity inherited from its inputs and branch key.
+    InferencerState {
+        inferencer: InferencerName,
+        fields: Vec<SchemaField>,
+    },
 }
 
 /// The graph node whose state a statement changes, as one committed schedule declares it.
@@ -264,6 +272,13 @@ impl StateChangeTarget {
         {
             return Err(Report::new(StateChangeRefusal::NotMaterialized {
                 relay: relay.name.clone(),
+            }));
+        }
+        if let Model::Inferencer(inferencer) = scheduled.config.as_ref()
+            && inferencer.state.is_none()
+        {
+            return Err(Report::new(StateChangeRefusal::NoCarriedState {
+                inferencer: inferencer.name.clone(),
             }));
         }
         let Some(table) = node.kind.state_table(table.as_str()) else {
@@ -334,14 +349,49 @@ impl StateChangeTarget {
                     key: schema.fields.clone(),
                 }
             }
+            StateTable::Section(ProcessorStateSection::State) => {
+                let inferencer = schedule
+                    .configured::<CreateInferencer>(node.identifier.clone())
+                    .ok_or_else(not_ready)?;
+                let Some(state) = &inferencer.state else {
+                    return Err(Report::new(StateChangeRefusal::NoCarriedState {
+                        inferencer: inferencer.name.clone(),
+                    }));
+                };
+                let state_schema = schedule
+                    .configured::<CreateSchema>(&state.schema)
+                    .ok_or_else(not_ready)?;
+                let relay_name = inferencer.from.relays().first().ok_or_else(not_ready)?;
+                let relay = schedule
+                    .configured::<CreateRelay>(relay_name)
+                    .ok_or_else(not_ready)?;
+                let input_schema = schedule
+                    .configured::<CreateSchema>(&relay.schema)
+                    .ok_or_else(not_ready)?;
+                let scheduled_node = schedule.nodes.get(&node).ok_or_else(not_ready)?;
+                let branch = match &scheduled_node.resolved_parametrization {
+                    Some(parametrization) => parametrization.fields(),
+                    None => &[],
+                };
+                let sensitive = input_schema
+                    .fields
+                    .iter()
+                    .chain(branch)
+                    .any(|field| field.sensitive);
+                let fields =
+                    ProcessorStateSection::State.inferencer_fields(&state_schema.fields, sensitive);
+                TargetRows::InferencerState {
+                    inferencer: inferencer.name.clone(),
+                    fields,
+                }
+            }
             StateTable::Section(
                 ProcessorStateSection::Pending
                 | ProcessorStateSection::Left
                 | ProcessorStateSection::Right
                 | ProcessorStateSection::Rows
                 | ProcessorStateSection::Header
-                | ProcessorStateSection::Accumulators
-                | ProcessorStateSection::State,
+                | ProcessorStateSection::Accumulators,
             ) => {
                 return Err(Report::new(StateChangeRefusal::ChangeNotAccepted {
                     target: node,

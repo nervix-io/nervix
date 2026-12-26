@@ -24,7 +24,7 @@ use nervix_primitives::sync::StdArc;
 use nervix_vm::{
     CompileBinding, CompileOptions, DeclaredResult, OutputMode, SchemaSensitivity,
     SemanticScopePolicy, compile_program_with_options_for_bindings_with_sensitivity,
-    infer_set_expr_types_for_bindings_with_udfs, lower_assignment_value,
+    lower_assignment_value,
     program::{FieldRef, Program},
 };
 
@@ -103,20 +103,8 @@ pub(in crate::registry) enum InferencerStateValidationError {
     Nondeterministic,
     #[error("failed to lower INITIALIZE")]
     LowerInitial,
-    #[error("failed to type-check INITIALIZE")]
-    CompileInitial,
-    #[error("INITIALIZE produced no value")]
-    NoInitialValue,
-    #[error(
-        "INITIALIZE gives state field '{field}' a value of type {actual:?} (nullable: \
-         {nullable}); the field is {expected}"
-    )]
-    InitialType {
-        field: FieldName,
-        expected: String,
-        actual: arrow_schema::DataType,
-        nullable: bool,
-    },
+    #[error("INITIALIZE gives state field '{field}' an invalid value")]
+    CompileInitial { field: FieldName },
 }
 
 /// Validates the carried state an inferencer declares against its state schema, and refuses a
@@ -421,33 +409,13 @@ fn ensure_initial_constant(
     let parsed = Program::single_assignment(
         FieldRef {
             relay: "initial".to_owned(),
-            field: "initial_tensor".to_owned(),
+            field: field.as_str().to_owned(),
         },
         value,
     );
-    let inferred = infer_set_expr_types_for_bindings_with_udfs(
-        &parsed,
-        [
-            CompileBinding::readonly("input", StdArc::new(arrow_schema::Schema::empty())),
-            CompileBinding::writeonly("initial", StdArc::new(arrow_schema::Schema::empty())),
-        ],
-        udf_compile_options(models, CompileOptions::default()).udf_signatures,
-    )
-    .change_context(InferencerStateValidationError::CompileInitial)?;
-    let inferred = inferred
-        .first()
-        .ok_or_else(|| Report::new(InferencerStateValidationError::NoInitialValue))?;
-    if !tensor.matches_initial_type(&inferred.data_type) || inferred.nullable {
-        return Err(Report::new(InferencerStateValidationError::InitialType {
-            field: field.clone(),
-            expected: tensor.message_type().to_canonical_plexus(),
-            actual: inferred.data_type.clone(),
-            nullable: inferred.nullable,
-        }));
-    }
     let output_schema = StdArc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
-        "initial_tensor",
-        inferred.data_type.clone(),
+        field.as_str(),
+        declared,
         false,
     )]));
     compile_program_with_options_for_bindings_with_sensitivity(
@@ -466,32 +434,10 @@ fn ensure_initial_constant(
             },
         ),
     )
-    .change_context(InferencerStateValidationError::CompileInitial)?;
+    .change_context_lazy(|| InferencerStateValidationError::CompileInitial {
+        field: field.clone(),
+    })?;
     Ok(())
-}
-
-trait StateInitialType {
-    fn matches_initial_type(&self, actual: &arrow_schema::DataType) -> bool;
-}
-
-impl StateInitialType for InferencerTensorSchema {
-    fn matches_initial_type(&self, actual: &arrow_schema::DataType) -> bool {
-        use arrow_schema::DataType;
-        let mut actual = actual;
-        for axis in &self.dimensions {
-            let InferencerTensorDimension::Fixed(size) = axis else {
-                return false;
-            };
-            let DataType::FixedSizeList(field, length) = actual else {
-                return false;
-            };
-            if u32::try_from(*length).ok() != Some(size.get()) || field.is_nullable() {
-                return false;
-            }
-            actual = field.data_type();
-        }
-        matches!(actual, DataType::Float32)
-    }
 }
 
 #[cfg(test)]

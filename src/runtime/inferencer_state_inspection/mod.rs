@@ -42,7 +42,7 @@ use super::{
 };
 use crate::registry::{InferencerStatePlan, InferencerStatePortPlan};
 
-mod columns;
+pub(in crate::runtime) mod columns;
 mod tables;
 
 #[cfg(all(test, not(any(feature = "shuttle", feature = "loom"))))]
