@@ -476,9 +476,10 @@ or `bulk` — and the execution class on admission series — `management`, `com
 `state_read`, `state_read_cache`, `bulk_window`, `restore_metadata` and `credentials` for memory.
 `semaphore` names a CPU semaphore: `data_path`, `password` or `control`. Execution byte-limit
 series use `operation` values `relay_encoded`, `relay_decoded`, `relay_scratch` and `bulk_chunk`.
-On transport series, `operation` is the reserved request subquota: `shared`, `append`, `resource`, `snapshot`,
-`discovery`, `liveness`, `progress`, `admission`, `cancellation`, `acknowledgements`,
-`state_claim`, `branch_claim`, `branch_publication` or `branch_table`.
+On transport series, `operation` is the reserved request subquota: `shared`, `append`, `transfer`,
+`snapshot`, `consensus`, `discovery`, `liveness`, `progress`, `drain`, `admission`,
+`cancellation`, `acknowledgements`, `state_claim`, `state_forget`, `branch_claim`,
+`branch_publication` or `branch_table`.
 
 Transport pools:
 
@@ -524,10 +525,10 @@ Relay admission:
   and its sender asks again; a count of them that keeps rising on a sender means its deliveries are
   waiting for the receiver's room, and its ingestors are held with them. A stopping node also refuses
   with `queue_item`, from the end of its relay intake until its interconnect stops. `receive_bounds`
-  asks the sender for the batch in smaller parts, because it exceeds the receiver's receive bounds or
-  because the receiver's whole relay memory could never hold the delivery. `row_descriptions` asks
-  for smaller parts too, because the batch has more rows than the receiver reads about in one
-  message. A sender that cannot describe so many rows itself cuts the batch before it asks, which
+  asks the sender for the batch in smaller parts, because it exceeds the receiver's receive bounds.
+  `row_descriptions` asks for smaller parts too, because the batch has more rows than the receiver
+  reads about in one message or has relay memory for, less what the batches it sends in parts itself
+  hold of it. A sender that cannot describe so many rows itself cuts the batch before it asks, which
   counts nothing here. Every other reason
   fails the delivery at once. See [Held Deliveries](./interconnect.md#held-deliveries)
 - `nervix_interconnect_relay_admissions_total` and

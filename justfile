@@ -6211,6 +6211,12 @@ test-chaos-replaced-owner:
 test-chaos-returned-replica:
     exec bash scripts/chaos/tests/returned-replica-self-test.sh
 
+# Run the restarted-replica option checks, its deployment, its record generator, the parts it gives
+# the nodes, the answers it requires in the owner's log, its expected results and its strict verdict
+# without the other external harness checks.
+test-chaos-restarted-replica:
+    exec bash scripts/chaos/tests/restarted-replica-self-test.sh
+
 # Run the replaced-state option checks, its record generator, the parts it gives the nodes, the
 # statements that place its graph and replace every state, its expected results and its strict verdict
 # without the other external harness checks.
@@ -6280,6 +6286,11 @@ test-chaos-moved-rows:
 test-chaos-interrupted-copy:
     exec bash scripts/chaos/tests/interrupted-copy-self-test.sh
 
+# Run the interrupted-takeover four-node option checks, its record generator, node roles, budget
+# installation check, placement/recovery parser, cut exercise rules and strict verdict without Docker.
+test-chaos-interrupted-takeover:
+    exec bash scripts/chaos/tests/interrupted-takeover-self-test.sh
+
 # Run the traded-keys option checks, its record generator, its expected pairs, the end of a change it
 # reads and its strict verdict without the other external harness checks.
 test-chaos-traded-keys:
@@ -6289,6 +6300,12 @@ test-chaos-traded-keys:
 # the steps it records and its strict verdict without the other external harness checks.
 test-chaos-new-keys:
     exec bash scripts/chaos/tests/new-keys-self-test.sh
+
+# Run the reset-moving-keys option checks, its records and what it waits for, how it holds its readings
+# until the reset begins, how its rounds correct that time, which rounds without a reset follow, and its
+# strict verdict without the other external harness checks.
+test-chaos-reset-moving-keys:
+    exec bash scripts/chaos/tests/reset-moving-keys-self-test.sh
 
 # Run the backup-moving-keys option checks, its record generator and expected orders, the placement
 # it relies on, the end of the change it reads and its strict verdict without the other external
@@ -6311,6 +6328,11 @@ test-chaos-stopped-requests:
 # external harness checks.
 test-chaos-stopped-confirmations:
     exec bash scripts/chaos/tests/stopped-confirmations-self-test.sh
+
+# Run the stopped-retry option checks, its record generator, its placement and retrying checks, its
+# reading of statements and its verdict without the other external harness checks.
+test-chaos-stopped-retry:
+    exec bash scripts/chaos/tests/stopped-retry-self-test.sh
 
 # Run the iceberg-commit-drop option checks, its record generator, its summaries of the endpoint's
 # answers and the drop's answer, its verdict, its Iceberg catalog client against a stub catalog and

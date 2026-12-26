@@ -53,6 +53,7 @@ Usage:
       [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run replaced-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run returned-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run restarted-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run replaced-state --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run wasm-replica-loss --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run wasm-reset-owner-loss --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -64,13 +65,16 @@ Usage:
   just chaos run moved-partition --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-rows --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run interrupted-copy --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run interrupted-takeover --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run traded-keys --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run new-keys --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run reset-moving-keys --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run backup-moving-keys --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run paused-endpoint --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-requests --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-confirmations --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-timers --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run stopped-retry --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run iceberg-commit-drop --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run paused-subscriber --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run kept-connections --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -268,8 +272,8 @@ correlator-comparison  Burst loads of orders from an acknowledged and an unackno
                        reported EVALUATION error for each payment whose key fails
                        topologies: one-node (--nodes 1), three-node (--nodes 3, default)
 window-result  A failed window calculation beside a good result, with exact output ledgers
-cbor-decimal   A CBOR payment and its float readings cross a Kafka relay unchanged
                and source replay checks for acknowledged and unacknowledged Kafka input (three-node)
+cbor-decimal   A CBOR payment and its float readings cross a Kafka relay unchanged
 inferencer-errors  Good and invalid model inputs from two Kafka sources on three nodes.
                    Both score destinations and the inferencer's own error ledger are exact.
 state-defaults  Readings from an acknowledged and an unacknowledged Kafka source that take the
@@ -299,6 +303,10 @@ replaced-owner  A window whose node is paused until another one replaces it, whi
 returned-replica  The same pause, return and loss of a window's node while another node keeps the
                   parametrizer's list of branches all along, so the returned node takes over a branch
                   that began while it was away, judged by an exact result ledger (three-node)
+restarted-replica  A replica that starts without a link to the leader, tells the owner of a window
+                   and of a source's position that it can't take their copies yet, and is
+                   restarted before it can take that back, and the loss of the owner after that,
+                   judged by exact ledgers of the window and of the source (three-node)
 replaced-state  A window whose readings get a field and lose it again while the domain runs, a
                 deduplicator that gets another key, an inferencer bound to another version of its
                 model and a guest whose state is reset, whose node is killed after that, so their
@@ -339,6 +347,11 @@ interrupted-copy  A deduplicator's first copy to its replica, cut again and agai
                   is on its way and no payment comes in, then a SIGKILL of the deduplicator's node
                   and every payment a second time, judged strictly: the first payment of each number
                   exactly once and no second one (three-node)
+interrupted-takeover  A deduplicator's owner dies via SIGKILL and a fourth node without a local copy
+                      takes over from the surviving cordoned replica over a slowed link that is cut
+                      mid-transfer inside OWNERSHIP_FORCED_RECOVERY_BUDGET, then every payment a
+                      second time, judged strictly: no state reset, the first payment of each number
+                      exactly once and no second one (four-node)
 traded-keys  Changes of a partition count in which two partitions take keys over from each other,
              fed by an acknowledged and an unacknowledged Kafka source, judged strictly: every
              reading delivered exactly once from its own partition, every window whole across a
@@ -346,6 +359,11 @@ traded-keys  Changes of a partition count in which two partitions take keys over
 new-keys  New customers after a change of a partition count ended and DRAIN NODE moved the partitions
           that would have held them before, with the graph, sources and strict verdict of traded-keys
           (three-node)
+reset-moving-keys  Resets of a WASM processor's state while the partitions of a changed count take
+                   customers over, and changes without a reset that bring customers back, fed by an
+                   acknowledged and an unacknowledged Kafka source, judged strictly: every customer's
+                   count begins again exactly once with each reset and never without one, every reading
+                   counted exactly once, and every change ended (one-node, three-node by default)
 backup-moving-keys  A backup with a pause while the partitions of a changed count take customers over
                     from each other, one node long before the others, and a copy restored from it,
                     judged strictly: the copy still knows every customer, both domains deliver every
@@ -364,6 +382,10 @@ stopped-confirmations  Four domain STOPs, each of which delivers the records an 
 stopped-timers  Eight domain STOPs while open windows behind a slow-flushing junction fall due
                 between the stop's confirmation and teardown on another node behind a slow link,
                 judged strictly: no cut reported, every result once after START (three-node)
+stopped-retry  Three domain STOPs while an HTTP emitter on a delayed node retries against a down
+               destination that recovers during teardown, after the Kafka source on another node
+               has already closed, judged strictly: every record is delivered exactly once after
+               START with no unconfirmed teardown delivery (three-node)
 iceberg-commit-drop  Drops an Iceberg emitter while the filesystem of its staging is frozen, so the
                      commit its catalog applied waits there to remove its staging file, judged
                      by the answer to every post that waited for the commit: each must be 200, the
@@ -385,10 +407,11 @@ kept-records  Alterations of an ingestor that reads an MQTT broker, while one no
 crowded-relays  A small server that owns sixteen relays takes a burst for all of them at once from an
                 acknowledged and an unacknowledged Kafka source on two other nodes, judged strictly:
                 every record exactly once and no negative acknowledgement (three-node)
-many-rows  A small server hands on a batch of 260,000 small records and takes another one, both longer
-           to describe than it can write or read at once, from an unacknowledged and an acknowledged
-           Kafka source, judged strictly: every record exactly once and no negative acknowledgement
-           (three-node)
+many-rows  A small server hands on a batch of 800,000 small records, more than it can follow at once,
+           and takes one of 260,000, longer to describe than it can read at once, and one of 16,000
+           records with lists, larger than it can take at once, from an unacknowledged, an
+           acknowledged and another unacknowledged Kafka source, judged strictly: every record
+           exactly once and no negative acknowledgement (three-node)
 crowded-links  A client on another node confirms deliveries and submits batches to a server whose memory
                for what other servers send is taken, judged strictly: every confirmation and every
                submission answered, and every record exactly once (three-node)
@@ -454,17 +477,20 @@ case "${command_name}" in
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | stopped-confirmations | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows | crowded-links | crowded-sender)
+            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows | crowded-links | crowded-sender)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            slow-replica | interrupted-copy)
+            slow-replica | interrupted-copy | interrupted-takeover)
+                exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
+                ;;
+            restarted-replica)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             hostname-handover)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal \
-                | held-rows | resumed-owner | backup-moving-keys)
+                | held-rows | resumed-owner | reset-moving-keys | backup-moving-keys)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             moved-timers | stopped-timers)

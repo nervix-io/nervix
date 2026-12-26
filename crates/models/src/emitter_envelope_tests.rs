@@ -366,7 +366,7 @@ fn an_emitter_presents_the_envelope_it_writes_among_its_inspection_rows() {
     assert_eq!(
         written.last().map(String::as_str),
         Some(
-            "envelope: PERSISTENT DELAY 1s MESSAGE ID 'id' PROPERTIES {'content_type' = \
+            "envelope: PERSISTENT DELAY 1s MESSAGE ID 'id' PROPERTIES {content_type = \
              'application/json'}"
         )
     );
@@ -374,7 +374,7 @@ fn an_emitter_presents_the_envelope_it_writes_among_its_inspection_rows() {
         envelope
             .to_canonical_plexus()
             .expect("the envelope renders"),
-        "PERSISTENT DELAY 1s MESSAGE ID 'id' PROPERTIES {'content_type' = 'application/json'}"
+        "PERSISTENT DELAY 1s MESSAGE ID 'id' PROPERTIES {content_type = 'application/json'}"
     );
     assert_eq!(
         EmitterEnvelope::default()
@@ -437,7 +437,7 @@ fn an_emitter_statement_writes_its_envelope_after_its_payload() {
         emitter.to_canonical_plexus().expect("the emitter renders"),
         "CREATE ZEROMQ PUSH EMITTER publish_events\n  FROM events\n  ATTACHED\n  TO zeromq_main\n    \
          MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s\n    ENCODE USING events_codec\n    \
-         PERSISTENT\n    MESSAGE ID 'id'\n    PROPERTIES {\n      'content_type' = \
-         'application/json',\n      'priority' = 5\n    }\n  FLUSH IMMEDIATE;"
+         PERSISTENT\n    MESSAGE ID 'id'\n    PROPERTIES {\n      content_type = \
+         'application/json',\n      priority = 5\n    }\n  FLUSH IMMEDIATE;"
     );
 }

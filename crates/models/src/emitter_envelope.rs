@@ -75,7 +75,7 @@ pub struct EmitterEnvelope {
     pub message_id: Option<Expression>,
     /// `DEDUPLICATION ID <expression>`.
     pub deduplication_id: Option<Expression>,
-    /// `PROPERTIES { '<key>' = <expression>, … }`, in the order the statement writes its keys.
+    /// `PROPERTIES { <key> = <expression>, … }`, in the order the statement writes its keys.
     pub properties: Vec<EnvelopeProperty>,
 }
 

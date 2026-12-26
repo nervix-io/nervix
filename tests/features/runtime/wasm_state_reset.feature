@@ -850,6 +850,538 @@ Feature: Coordinated WASM processor state reset
       | 1            | 0             |
       | 3            | 1             |
 
+  # Eight partitions move beta from partition 1 to 5 and leave gamma in 1. Beta's next record makes
+  # partition 5 take beta's guest state over. The scenario holds that takeover once partition 1 gave
+  # the state away and before partition 5 has it, so beta runs in neither for the whole reset.
+  # The guest notes every second record of a branch as even. Beta's records 2 and 3 wait for the
+  # takeover when the reset begins and record 4 joins them after it: counted afresh only record 3
+  # is even, and on top of the old count 2 and 4 would be. An ingestor may put records that reach it
+  # together into one batch, and the guest counts a batch once, so the scenario sends a record only
+  # after the one before it has left the ingestor.
+  @wasm_reset_moving_branch
+  Scenario Outline: A reset of every WASM branch also starts the branch afresh that is still moving when the reset ends
+    Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
+    And a state-counting WASM reset graph with 4 parametrizer partitions is running
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":1}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"gamma","sequence":1}
+      """
+    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have revision 1 on disk and on <replica_count> replicas
+    When the next partition install of WASM processor "counting_guest" is held
+    And these Plexus commands are executed through the client on the leader node
+      """
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":2}
+      """
+    Then within "60s" the partition install of WASM processor "counting_guest" reaches its hold
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":3}
+      """
+    Then cluster observability metric "nervix_messages_total" with labels eventually totals 2
+      """
+      domain="{{domain}}"
+      target_kind="RELAY"
+      target="counted_input_events"
+      direction="received"
+      partition="5"
+      """
+    When these Plexus commands are executed through the client on the leader node
+      """
+      RESET WASM PROCESSOR counting_guest STATE FOR ALL BRANCHES;
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":4}
+      """
+    And the held partition install of WASM processor "counting_guest" is released
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"beta"} | "tenant":"beta" | "note":"even"
+      """
+    And the relay subscription does not receive a payload within "1500ms"
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":5}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"gamma","sequence":2}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"beta"} | "tenant":"beta" | "note":"even"
+      """
+    And the relay subscription does not receive a payload within "1500ms"
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"gamma","sequence":3}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"gamma"} | "tenant":"gamma" | "note":"even"
+      """
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 1             |
+
+  # Four partitions move beta from partition 5 to 1, where gamma stays. The scenario holds beta's
+  # takeover and then the reset where it stopped gamma's guest, so beta's old state arrives in
+  # partition 1 after the reset began to replace the guests there and before it publishes the new
+  # lifetime. Beta's waiting record 2 runs only after the reset, as the first of the new count, so
+  # record 3 is even. On top of the old count record 2 would be.
+  @wasm_reset_moving_branch
+  Scenario Outline: A reset of every WASM branch also starts the branch afresh whose move ends while the reset is prepared
+    Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
+    And a state-counting WASM reset graph with 8 parametrizer partitions is running
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":1}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"gamma","sequence":1}
+      """
+    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have revision 1 on disk and on <replica_count> replicas
+    When the next partition install of WASM processor "counting_guest" is held
+    And these Plexus commands are executed through the client on the leader node
+      """
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 4;
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":2}
+      """
+    Then within "60s" the partition install of WASM processor "counting_guest" reaches its hold
+    When the next reset preparation of WASM processor "counting_guest" is held
+    And these Plexus commands begin executing in the background
+      """
+      RESET WASM PROCESSOR counting_guest STATE FOR ALL BRANCHES;
+      """
+    Then within "60s" the reset preparation of WASM processor "counting_guest" reaches its hold
+    When the held partition install of WASM processor "counting_guest" is released
+    Then the relay subscription does not receive a payload within "1500ms"
+    When the held reset preparation of WASM processor "counting_guest" is released
+    Then within "60s" the background Plexus execution reaches a successful outcome
+    And the relay subscription does not receive a payload within "1500ms"
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":3}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"gamma","sequence":2}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"beta"} | "tenant":"beta" | "note":"even"
+      """
+    And the relay subscription does not receive a payload within "1500ms"
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"gamma","sequence":3}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"gamma"} | "tenant":"gamma" | "note":"even"
+      """
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 1             |
+
+  # Each partition counts the lifetimes of its guest state for itself, so after a reset the old
+  # partitions are one lifetime ahead of those that a later partition change adds. Eight partitions
+  # move beta from partition 1 to the new partition 5, and four move it back. Gamma stays in 1. The
+  # first record after the growth is each branch's second since the reset, and the first one after the
+  # shrink its fourth. So each note says that the guest went on with its count. The second growth moves
+  # beta with what it counted in partition 1 since it came back, so its next record is the fifth, which
+  # gets no note, and the one after that the sixth.
+  @wasm_reset_then_partitions
+  Scenario Outline: A branch keeps its count since a WASM reset when the partition count grows, shrinks and grows again
+    Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
+    And a state-counting WASM reset graph with 4 parametrizer partitions is running
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":1}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"gamma","sequence":1}
+      """
+    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have revision 1 on disk and on <replica_count> replicas
+    When these Plexus commands are executed through the client on the leader node
+      """
+      RESET WASM PROCESSOR counting_guest STATE FOR ALL BRANCHES;
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":2}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"gamma","sequence":2}
+      """
+    Then the relay subscription does not receive a payload within "1500ms"
+    When these Plexus commands are executed through the client on the leader node
+      """
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":3}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"gamma","sequence":3}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"beta"} | "tenant":"beta" | "note":"even"
+      key={"tenant":"gamma"} | "tenant":"gamma" | "note":"even"
+      """
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":4}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"gamma","sequence":4}
+      """
+    Then the relay subscription does not receive a payload within "1500ms"
+    When these Plexus commands are executed through the client on the leader node
+      """
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 4;
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":5}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"gamma","sequence":5}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"beta"} | "tenant":"beta" | "note":"even"
+      key={"tenant":"gamma"} | "tenant":"gamma" | "note":"even"
+      """
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
+    When these Plexus commands are executed through the client on the leader node
+      """
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":6}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"gamma","sequence":6}
+      """
+    Then the relay subscription does not receive a payload within "1500ms"
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":7}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"gamma","sequence":7}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"beta"} | "tenant":"beta" | "note":"even"
+      key={"tenant":"gamma"} | "tenant":"gamma" | "note":"even"
+      """
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 1             |
+
+  # Beta is first seen after the reset and after the count grew, in the new partition 5. Four
+  # partitions move it to partition 1, which is one lifetime ahead of 5 because the reset reached it.
+  # Beta's count comes along although its lifetime has the lower number.
+  @wasm_reset_then_partitions
+  Scenario Outline: A branch that began in a partition added after a WASM reset keeps its count when that partition goes away
+    Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
+    And a state-counting WASM reset graph with 4 parametrizer partitions is running
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"gamma","sequence":1}
+      """
+    Then within "30s" the 1 branches of WASM PROCESSOR "counting_guest" have revision 1 on disk and on <replica_count> replicas
+    When these Plexus commands are executed through the client on the leader node
+      """
+      RESET WASM PROCESSOR counting_guest STATE FOR ALL BRANCHES;
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
+      """
+    Then within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":1}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"gamma","sequence":2}
+      """
+    Then the relay subscription does not receive a payload within "1500ms"
+    When these Plexus commands are executed through the client on the leader node
+      """
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 4;
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":2}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"gamma","sequence":3}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"beta"} | "tenant":"beta" | "note":"even"
+      key={"tenant":"gamma"} | "tenant":"gamma" | "note":"even"
+      """
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 1             |
+
+  # The relay accepted alpha's record 2 before the reset began and hands it to the processor while
+  # the reset replaces alpha's guest. Its source sends it once. The record waits for the fresh guest
+  # and is the first of the new count, so record 3 is even. Were it refused, record 3 would be first.
+  @wasm_reset_accepted_record
+  Scenario Outline: A record its relay accepted before a WASM reset runs once in the fresh branch
+    Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
+    And a parametrized state-counting WASM reset graph is running
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":1}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":1}
+      """
+    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have revision 1 on disk and on <replica_count> replicas
+    Given relay owner fan-out for domain "{{domain}}" is paused before dispatch
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":2}
+      """
+    Then the relay owner fan-out pause for domain "{{domain}}" is reached
+    When the next reset preparation of WASM processor "counting_guest" is held
+    And these Plexus commands begin executing in the background
+      """
+      RESET WASM PROCESSOR counting_guest STATE FOR ALL BRANCHES;
+      """
+    Then within "60s" the reset preparation of WASM processor "counting_guest" reaches its hold
+    When the relay owner fan-out pause for domain "{{domain}}" is released
+    Then relay owner fan-out for domain "{{domain}}" has finished
+    And the relay subscription does not receive a payload within "1500ms"
+    When the held reset preparation of WASM processor "counting_guest" is released
+    Then within "60s" the background Plexus execution reaches a successful outcome
+    And the relay subscription does not receive a payload within "1500ms"
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":3}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":2}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"alpha"} | "tenant":"alpha" | "note":"even"
+      """
+    And the relay subscription does not receive a payload within "1500ms"
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":3}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"beta"} | "tenant":"beta" | "note":"even"
+      """
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 1             |
+
+  # A server learns of a committed change a moment after the leader. Here the processor's server
+  # applies the reset late, while alpha's record 2 waits on it for the reset. The gate of the reset
+  # stays closed until that server knows how the reset went on, so the record waits as well, and runs
+  # as the first of the new count. Were the gate opened earlier, the record would be refused, and
+  # record 3 would be the first. A single server is never behind its own log, so this takes three.
+  @wasm_reset_accepted_record @wasm_reset_late_node
+  Scenario Outline: A record that waits for a WASM reset runs once although its node applies the reset's <entry> late
+    Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
+    And entity gate deadline is configured as "120s"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
+    And a non-node-1-owned parametrized state-counting WASM reset graph is running
+    When leadership is transferred to node "node-1"
+    And these Plexus commands are executed on the leader node
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the last cluster status owner for scheduled "wasm_processor" "counting_guest" is saved as placeholder "processor_owner"
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":1}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":1}
+      """
+    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have revision 1 on disk and on 1 replicas
+    Given relay owner fan-out for domain "{{domain}}" is paused before dispatch
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":2}
+      """
+    Then the relay owner fan-out pause for domain "{{domain}}" is reached
+    Given node "{{processor_owner}}" holds back its application of the "WASM reset <entry>" of execution reference "late-reset-{{test_id}}"
+    When the next reset preparation of WASM processor "counting_guest" is held
+    And this Plexus command request with execution reference "late-reset-{{test_id}}" begins executing in the background on the leader node
+      """
+      RESET WASM PROCESSOR counting_guest STATE FOR ALL BRANCHES;
+      """
+    Then within "60s" the reset preparation of WASM processor "counting_guest" reaches its hold
+    When the relay owner fan-out pause for domain "{{domain}}" is released
+    Then relay owner fan-out for domain "{{domain}}" has finished
+    And the relay subscription does not receive a payload within "1500ms"
+    When the held reset preparation of WASM processor "counting_guest" is released
+    Then node "{{processor_owner}}" holds back its application of the committed "WASM reset <entry>" of execution reference "late-reset-{{test_id}}"
+    And the background command request has not completed within "1500ms"
+    When node "{{processor_owner}}" applies the entries it held back
+    Then the background command request succeeds
+    And the relay subscription does not receive a payload within "1500ms"
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":3}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":2}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"alpha"} | "tenant":"alpha" | "note":"even"
+      """
+    And the relay subscription does not receive a payload within "1500ms"
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":3}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"beta"} | "tenant":"beta" | "note":"even"
+      """
+
+    Examples:
+      | entry       |
+      | publication |
+      | readiness   |
+
+  # The gate of a reset opens by itself at its deadline. Here the processor's server has not learned
+  # of the reset by then. The leader still records the reset as ready, so the server carries it out as
+  # soon as it has caught up, and both branches count from the start. Were the reset given up at the
+  # deadline instead, the processor would refuse every record from then on.
+  @wasm_reset_late_node
+  Scenario: A WASM reset ends although its gate opens before the owner's node applies it
+    Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
+    And entity gate deadline is configured as "20s"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
+    And a non-node-1-owned parametrized state-counting WASM reset graph is running
+    When leadership is transferred to node "node-1"
+    And these Plexus commands are executed on the leader node
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the last cluster status owner for scheduled "wasm_processor" "counting_guest" is saved as placeholder "processor_owner"
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":1}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":1}
+      """
+    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have revision 1 on disk and on 1 replicas
+    Given node "{{processor_owner}}" holds back its application of the "WASM reset publication" of execution reference "overtaken-reset-{{test_id}}"
+    And node "node-1" holds back its application of the "WASM reset readiness" of execution reference "overtaken-reset-{{test_id}}"
+    When this Plexus command request with execution reference "overtaken-reset-{{test_id}}" begins executing in the background on the leader node
+      """
+      RESET WASM PROCESSOR counting_guest STATE FOR ALL BRANCHES;
+      """
+    Then node "{{processor_owner}}" holds back its application of the committed "WASM reset publication" of execution reference "overtaken-reset-{{test_id}}"
+    And node "node-1" holds back its application of the committed "WASM reset readiness" of execution reference "overtaken-reset-{{test_id}}"
+    When node "node-1" applies the entries it held back
+    And node "{{processor_owner}}" applies the entries it held back
+    Then the background command request succeeds
+    # Every node has carried the reset out before it applies a later change of the graph.
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE RELAY settled_events SCHEMA counted_output_event UNPARAMETRIZED;
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":2}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":2}
+      """
+    Then the relay subscription does not receive a payload within "1500ms"
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":3}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"alpha"} | "tenant":"alpha" | "note":"even"
+      """
+    And the relay subscription does not receive a payload within "1500ms"
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":3}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"beta"} | "tenant":"beta" | "note":"even"
+      """
+
   Scenario Outline: Resetting an unparametrized WASM processor starts one explicit fresh lifetime
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started

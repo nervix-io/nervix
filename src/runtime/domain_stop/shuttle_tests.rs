@@ -537,3 +537,132 @@ fn shuttle_a_cancelled_stop_question_leaves_no_registration() {
         });
     });
 }
+
+/// A retry coming due while a stop confirms and settles a node either sees the emitter rest mark
+/// and starts no attempt, or starts before the mark and finishes before the emitter completes the
+/// confirming flush generation—so if it delivers, the settling step sees the acknowledgement on
+/// its way and never concludes that the node is at rest before the source hears of it.
+#[test]
+fn shuttle_a_retry_coming_due_during_stop_confirmation_is_either_rested_or_heard_by_its_source() {
+    explore(|| {
+        shuttle::future::block_on(async {
+            let runtime = Runtime::default();
+            let domain = domain();
+            crate::runtime::install_test_domain_status(
+                &runtime,
+                &domain,
+                nervix_models::DomainStatus::Stopping,
+            );
+            let clock = runtime
+                .domain_clock_lifecycle(&domain)
+                .assured("the stopping domain owns its clock lifecycle")
+                .bind()
+                .assured("a stopping domain's clock can be bound");
+            let emitter_ref = emitter_node("out");
+            let counters = runtime.node_quiesce_counters(&domain, emitter_ref.clone());
+            let mut participant = runtime.force_flush_participant(&domain, counters);
+            let emitter = RowHolder::install(&runtime, &domain, emitter_ref);
+
+            // The record is already held for retry (not in motion).
+            let (taken, mut completion) = emitter.take_row();
+            let held = taken.acknowledgement();
+            taken.let_go();
+
+            let delivered = Arc::new(AtomicBool::new(false));
+            let confirmed = Arc::new(AtomicBool::new(false));
+            let (stop_done_tx, mut stop_done_rx) = watch::channel(false);
+
+            let confirms = confirmed.clone();
+            let source = nervix_primitives::task::spawn(async move {
+                loop {
+                    nervix_primitives::task::consume_budget().await;
+                    if let AckProgress::Complete(outcome) = completion.wait_for_progress().await {
+                        assert_eq!(outcome, AckOutcome::Ack);
+                        break;
+                    }
+                }
+                nervix_primitives::task::yield_now().await;
+                confirms.store(true, Ordering::SeqCst);
+                drop(completion);
+            });
+
+            // Models the single-task emitter loop: it checks `clock.emitters_rest()` before
+            // starting a retry, completes any in-flight publish before handling a confirming
+            // force-flush generation, and starts no retry once rested.
+            let emitter_clock = clock.clone();
+            let emitter_delivered = delivered.clone();
+            let emitter_task = nervix_primitives::task::spawn(async move {
+                let mut tried = false;
+                let mut retry_due = std::pin::pin!(nervix_primitives::task::yield_now());
+                loop {
+                    nervix_primitives::task::consume_budget().await;
+                    if *stop_done_rx.borrow_and_update() {
+                        break;
+                    }
+                    nervix_primitives::select! {
+                        () = &mut retry_due, if !tried => {
+                            tried = true;
+                            if !emitter_clock.emitters_rest() {
+                                // Yield between reading `emitters_rest` and taking the row up to
+                                // model a retry already entering its Wake arm right as Confirm runs.
+                                nervix_primitives::task::yield_now().await;
+                                let row = emitter.take_up(held.clone());
+                                nervix_primitives::task::yield_now().await;
+                                emitter_delivered.store(true, Ordering::SeqCst);
+                                row.finish();
+                            }
+                        }
+                        flush = participant.changed() => {
+                            if let Ok(flush) = flush {
+                                flush.complete();
+                            }
+                        }
+                        changed = stop_done_rx.changed() => {
+                            if changed.is_err() || *stop_done_rx.borrow_and_update() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                // Once confirmation rested the node, a retry waking during teardown must see rest.
+                assert!(
+                    emitter_clock.emitters_rest(),
+                    "emitters must remain rested after confirmation settles"
+                );
+                participant
+            });
+
+            // Run confirm + settle rounds until the node rests cleanly.
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                let confirming = runtime.confirm_stopping_domain(&domain, 1);
+                if confirming.moving() {
+                    nervix_primitives::task::yield_now().await;
+                    continue;
+                }
+                let settled = runtime.settle_stopping_domain(&domain, |_| {}).await;
+                if !settled.moving() && confirming.motion == settled.motion {
+                    break;
+                }
+                nervix_primitives::task::yield_now().await;
+            }
+
+            assert!(
+                confirmed.load(Ordering::SeqCst) || !delivered.load(Ordering::SeqCst),
+                "the stop settled while a retry delivered a record whose source had not heard"
+            );
+            assert!(
+                clock.emitters_rest(),
+                "a settled stop must leave emitters rested for teardown"
+            );
+            // End the source waiter before `emitter_task` drops the held `AckSet` of a rested retry.
+            source.abort();
+            match source.await {
+                Ok(()) | Err(nervix_primitives::task::Cancelled) => {}
+            }
+            stop_done_tx.send_replace(true);
+            let participant = emitter_task.await.assured(CHECK_TASK_JOINS);
+            drop(participant);
+        });
+    });
+}

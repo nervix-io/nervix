@@ -326,6 +326,7 @@ mod rabbitmq_no_ack_window;
 mod rabbitmq_properties;
 mod redis_tls;
 mod relay_partitions;
+mod replica_refusals;
 mod restarted_voter;
 mod runtime_settings;
 mod schedule_records;
@@ -16497,6 +16498,42 @@ fn then_link_broke_under_request(world: &mut ScenarioWorld, node_id: String, req
     );
 }
 
+#[when(expr = "the next state transfer on node {string} pauses after its first chunk")]
+fn when_state_transfer_pauses_after_first_chunk(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .pause_state_transfer_after_first_chunk_on(crate::common::cluster::node_name(&node_id));
+}
+
+#[then(expr = "within {string} the state transfer pause on node {string} is reached")]
+async fn then_state_transfer_pause_is_reached(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node_id: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let bound = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    nervix_primitives::time::timeout(
+        bound,
+        world
+            .fault_injection
+            .wait_for_state_transfer_chunk_pause(&crate::common::cluster::node_name(&node_id)),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("node '{node_id}' did not reach its state transfer pause within {duration}")
+    });
+}
+
+#[when(expr = "the state transfer pause on node {string} is released")]
+fn when_state_transfer_pause_is_released(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .release_state_transfer_chunk_pause(&crate::common::cluster::node_name(&node_id));
+}
+
 #[then(expr = "node {string} refused a subscription interest visibility check")]
 fn then_node_refused_interest_visibility_check(world: &mut ScenarioWorld, node_id: String) {
     let node_id = expand_placeholders(world, &node_id);
@@ -18083,6 +18120,8 @@ fn held_command_write(name: &str) -> nervix_consensus::CommandWrite {
     match name {
         "admission" => nervix_consensus::CommandWrite::Admission,
         "outcome" => nervix_consensus::CommandWrite::Finalization,
+        "WASM reset publication" => nervix_consensus::CommandWrite::WasmResetPublication,
+        "WASM reset readiness" => nervix_consensus::CommandWrite::WasmResetReadiness,
         _ => panic!("undeclared command write {name}"),
     }
 }
@@ -27351,52 +27390,6 @@ async fn then_restoring_window_processor_receives_drained_input(
     });
 }
 
-/// The window processor's next claim of a moved key stops once the key's holder released it and
-/// before the claiming unit installs its state, wherever that unit runs.
-#[when(expr = "the next partition install of window processor {string} is held")]
-async fn when_window_processor_partition_install_is_held(
-    world: &mut ScenarioWorld,
-    processor: String,
-) {
-    let processor = window_processor_ref(world, &processor);
-    world
-        .fault_injection
-        .pause_processor_partition_install(processor);
-}
-
-#[then(
-    expr = "within {string} the partition install of window processor {string} reaches its hold"
-)]
-async fn then_window_processor_partition_install_reaches_its_hold(
-    world: &mut ScenarioWorld,
-    duration: String,
-    processor: String,
-) {
-    let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
-    let processor = window_processor_ref(world, &processor);
-    nervix_primitives::time::timeout(
-        duration,
-        world
-            .fault_injection
-            .wait_for_processor_partition_install(&processor),
-    )
-    .await
-    .unwrap_or_else(|_| {
-        panic!("the partition install of {processor:?} did not reach its hold within {duration:?}")
-    });
-}
-
-#[when(expr = "the held partition install of window processor {string} is released")]
-async fn when_held_window_processor_partition_install_is_released(
-    world: &mut ScenarioWorld,
-    processor: String,
-) {
-    let processor = window_processor_ref(world, &processor);
-    world
-        .fault_injection
-        .release_processor_partition_install(&processor);
-}
-
 /// Hold every byte of `class` memory on every node but `room`, so a charge that needs more room
 /// than that waits until the scenario releases the hold.
 fn hold_memory_on_every_node(
@@ -33910,6 +33903,35 @@ impl ReportedTakeover {
         };
         resets.split(',').collect()
     }
+}
+
+/// The guest state of this scheduled unit must continue from the former owner. A different unit's
+/// status line may say `unverified` even when this guest actually reset.
+#[then(
+    expr = "within {string} node {string} eventually reports scheduled {string} {string} taken \
+            over from {string} without resetting"
+)]
+async fn then_within_duration_node_eventually_reports_scheduled_takeover_without_reset(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node_id: String,
+    kind: String,
+    name: String,
+    source: String,
+) {
+    let takeover = ReportedTakeover::new(world, &duration, &node_id, [&kind, &name], &source);
+    takeover
+        .fields(
+            world,
+            "with state_recovery=unverified and no reset",
+            |fields| {
+                fields
+                    .iter()
+                    .any(|field| field == "state_recovery=unverified")
+                    && ReportedTakeover::resets(fields).is_empty()
+            },
+        )
+        .await;
 }
 
 /// Waits until the scheduled unit's `SHOW CLUSTER STATUS` line reports that its failover from the

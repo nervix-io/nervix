@@ -62,6 +62,37 @@ pub(super) struct PersistedForcedRecoveryPreparation {
     pub(super) checkpoints: Vec<(RuntimeStatePlacement, CheckpointMetadata)>,
 }
 
+/// A participant retains its confirmation hold when its process restarts before the coordinator
+/// publishes or discards the attempted takeover.
+#[derive(Debug, Archive, RkyvSerialize, RkyvDeserialize)]
+pub(super) struct StoredForcedRecoveryAcknowledgementHold {
+    pub(super) request: nervix_interconnect::PrepareForcedOwnershipRecoveryRequest,
+    pub(super) source_lineage: CheckpointLineage,
+}
+
+impl RuntimeStateStore {
+    pub(super) fn encode_forced_recovery_acknowledgement_hold(
+        request: &nervix_interconnect::PrepareForcedOwnershipRecoveryRequest,
+        source_lineage: CheckpointLineage,
+    ) -> Result<Vec<u8>, Report<RuntimePersistenceError>> {
+        rkyv::to_bytes::<rkyv::rancor::Error>(&StoredForcedRecoveryAcknowledgementHold {
+            request: request.clone(),
+            source_lineage,
+        })
+        .map(|bytes| bytes.to_vec())
+        .change_context(RuntimePersistenceError::EncodeState)
+    }
+
+    pub(super) fn decode_forced_recovery_acknowledgement_hold(
+        raw: &[u8],
+    ) -> Result<StoredForcedRecoveryAcknowledgementHold, Report<RuntimePersistenceError>> {
+        let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(raw.len());
+        aligned.extend_from_slice(raw);
+        rkyv::from_bytes::<StoredForcedRecoveryAcknowledgementHold, rkyv::rancor::Error>(&aligned)
+            .change_context(RuntimePersistenceError::DecodeState)
+    }
+}
+
 impl PersistedForcedRecoveryPreparation {
     pub(super) fn accepts(&self, transition: &ForcedRuntimeStateRecoveryTransition<'_>) -> bool {
         self.recovery.matches(transition)

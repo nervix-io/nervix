@@ -40,7 +40,7 @@ use shuttle::rand::{Rng as _, thread_rng};
 
 use super::{super::interconnect::take_drain_step, rested};
 use crate::{
-    runtime::{RowHolder, Runtime, picked},
+    runtime::{RowHolder, Runtime, ShuttleStoppingEmitter, picked},
     runtime_ack::{AckCompletion, AckOutcome, AckProgress, AckSet},
 };
 
@@ -126,8 +126,6 @@ struct StoppingNode {
     received: IncomingQueue,
     /// The turns the settling question takes to reach this node.
     settling_turns: usize,
-    /// Whether the settling question of any round has reached this node.
-    settling: Arc<AtomicBool>,
 }
 
 impl StoppingNode {
@@ -138,7 +136,6 @@ impl StoppingNode {
             runtime: Runtime::default(),
             received,
             settling_turns,
-            settling: Arc::new(AtomicBool::new(false)),
         };
         (node, envelopes)
     }
@@ -152,7 +149,6 @@ impl StoppingNode {
     ) -> StopDrainStatus {
         if step == StopDrainStep::Settle {
             linger(self.settling_turns).await;
-            self.settling.store(true, Ordering::SeqCst);
         }
         let applied = self.received.wait_until_applied();
         take_drain_step(&self.runtime, applied, domain, 1, step, progress).await
@@ -236,26 +232,38 @@ async fn apply_nothing(mut envelopes: IncomingEnvelopes) {
     );
 }
 
-/// The retry of a record that `node` holds. It takes the record up at some turn and delivers it,
-/// unless the settling question has reached the node before. A record that is still held then stays
-/// held, for the stop's teardown to cut: what a stop owes the source of one that a retry delivers
-/// after its last question is not what this check is about.
+/// The retry of a record that `delivering` holds. Like `EmitterTaskLoop::run`, this single task
+/// handles confirming force-flush generations and checks the domain clock's `emitters_rest()` mark
+/// before starting a retry attempt: once confirmation rests emitters, it starts no further attempt
+/// and leaves the record held for teardown to cut.
 async fn retry(
     publishing: RowHolder,
     held: AckSet,
-    node: StoppingNode,
+    mut stopping_emitter: ShuttleStoppingEmitter,
     delivered: Arc<AtomicBool>,
 ) {
     let turns = thread_rng().gen_range(0..LINGERING_TURNS);
-    linger(turns).await;
-    let row = publishing.take_up(held.clone());
-    if node.settling.load(Ordering::SeqCst) {
-        row.let_go();
-        // The record keeps its acknowledgement open for as long as it is held.
-        return std::future::pending().await;
+    let mut retry_due = std::pin::pin!(linger(turns));
+    let mut tried = false;
+    loop {
+        task::consume_budget().await;
+        nervix_primitives::select! {
+            () = &mut retry_due, if !tried => {
+                tried = true;
+                if !stopping_emitter.emitters_rest() {
+                    let row = publishing.take_up(held.clone());
+                    task::yield_now().await;
+                    delivered.store(true, Ordering::SeqCst);
+                    row.finish();
+                }
+            }
+            alive = stopping_emitter.handle_next_flush() => {
+                if !alive {
+                    return;
+                }
+            }
+        }
     }
-    delivered.store(true, Ordering::SeqCst);
-    row.finish();
 }
 
 /// Ends `running` in its order and waits until each of its tasks is gone. The check ends the
@@ -425,10 +433,15 @@ fn a_stop_rests_only_once_the_source_of_a_delivered_record_confirmed_it() {
                     source.clone(),
                     slow,
                 )));
+                let stopping_emitter = ShuttleStoppingEmitter::install(
+                    &delivering.runtime,
+                    &domain,
+                    holder(ModelKind::Emitter, "publish"),
+                );
                 running.push(task::spawn(retry(
                     publishing,
                     held,
-                    delivering.clone(),
+                    stopping_emitter,
                     retried.clone(),
                 )));
                 None
