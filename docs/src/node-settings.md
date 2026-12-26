@@ -381,8 +381,9 @@ connection until its own deadline, and its bytes are charged to its traffic clas
 size becomes known. The [stream slot layout](interconnect.md#traffic-and-resource-isolation) is
 fixed per connection, so a node's request capacity grows with every peer it has, without a
 derivation. An append stream keeps its slot for its whole lifetime, and the replication connection
-reserves a second slot for its replacement. Health checks, cancellations and terminal outcomes have
-slots of their own, so ordinary traffic cannot take their streams. No node-wide count refuses a
+reserves a second slot for its replacement; the relay acknowledgement stream does the same on the
+management connection. Health checks, cancellations and the acknowledgement stream have slots of
+their own, so ordinary traffic cannot take their streams. No node-wide count refuses a
 request: a slow peer holds back only the requests sent to it.
 
 The transport has no request or progress timeout. A typed request, a stream and a relay delivery
@@ -1207,7 +1208,7 @@ policy from the policy each node has installed.
 | `ENTITY_GATE_DEADLINE` | 30s | Budget for a coordinated entity gate |
 | `REMOTE_ACK_ALIVE_INTERVAL` | 100ms | Report cadence of a retained remote delivery and of held local work; paces a relay delivery's retries |
 | `REMOTE_ACK_SWEEP_INTERVAL` | 1s | How often a sender applies membership and the admission bound to the remote deliveries and acknowledgements it waits for |
-| `REMOTE_RELAY_TOTAL_TIMEOUT` | 5m | Total remote admission budget: the ceiling of one delivery |
+| `REMOTE_RELAY_TOTAL_TIMEOUT` | 5m | Total remote admission budget: the ceiling of one delivery, and of the time the rest of a batch [in parts](interconnect.md#held-deliveries) waits without an answer to any row before it |
 
 Every duration is positive and no longer than `u32::MAX` seconds. The sweep divides the total
 admission budget exactly, including its nanoseconds; an assignment that breaks that is refused with
@@ -1258,7 +1259,6 @@ environment variable, formed by uppercasing the option and replacing hyphens wit
 | `--connector-reconnect-initial-delay` | 250ms | First wait of host-owned retry: of an ingestor whose mode declares no `RETRY POLICY`, on its [retry cadence](ingestors.md#retry-cadence) |
 | `--connector-reconnect-max-delay` | 30s | Longest wait of host-owned retry, at least the first |
 | `--runtime-branch-expiration-scan` | 30s | Cadence of branch lifetime expiration scans |
-| `--runtime-relay-memory-recheck` | 10ms | Delay before a held relay delivery checks for room again |
 | `--runtime-state-publication-interval` | 1s | How often a changed runtime state's newest version reaches its replicas: the most often a branch publishes its state, a processor or parametrizer partition offers the lifecycle that names its new branches and a node's metric totals are offered |
 | `--runtime-stop-report-after` | 2s | How long a stop waits for a part of the graph before it reports, once, that the part is still finishing its work; it never ends the stop |
 | `--state-replica-catch-up-concurrency` | 16 | Checkpoint fetches admitted in one catch-up round |
@@ -1485,8 +1485,8 @@ and the refusal names both values. A derived management pool never falls below t
 relay pool, capped at 32 MiB each; `--execution-relay-scratch-bytes` defaults to one twelfth,
 capped at 16 MiB. All are positive. Validation requires two complete operations to fit relay,
 active read and cache pools independently. The encoded limit applies to a batch's body and, apart
-from it, to the request that describes the batch's rows to its receiver; a batch with more rows than
-one request describes travels in parts
+from it, to the request that describes the batch's rows to its receiver; a batch of several rows
+that exceeds either travels in parts
 ([Remote Relay Delivery](interconnect.md#remote-relay-delivery)).
 `--execution-resident-replication-batches` defaults
 to at most four, retaining command-budget room for an answer. `--execution-bulk-chunk-bytes`

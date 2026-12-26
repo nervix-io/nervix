@@ -154,8 +154,10 @@ Every other wait of a shutdown has a bound of its own:
   deadline passes, or when the node it is for took it or left the cluster. For a Kafka position kept
   with `OFFSET BY DOMAIN` the assigned state replicas answer. A replica that lost this node before it
   could answer does so once the two can reach each other again.
-- As its task ends, each emitter lets an attempt a retry just began run to its outcome and finishes
-  what its client holds, both within the domain drain timeout, as a domain's stop gives it.
+- Once the save begins confirming that a domain rests, retrying emitters begin no further retry
+  attempts (and remain at rest once the node's local sources have closed). As its task ends, each
+  emitter lets any attempt already on the wire run to its outcome and finishes what its client
+  holds, both within the domain drain timeout, as a domain's stop gives it.
 - The release of the cordon the moves set waits for what remains of the shutdown timeout, and for
   at least four Raft heartbeats, as [Releasing The Drain Cordon](#releasing-the-drain-cordon)
   describes.
@@ -696,21 +698,21 @@ publish or commit fails during a flush hands its records to its retry schedule r
 inline. A flush or a commit that was already waiting out a retry of its own as the domain began to
 stop hands them over at that moment.
 
-**What waits behind a retry.** An emitter that retries a record leaves its further input in its
+**What waits behind a retry or `REQUIRED WAIT`.** While the domain runs, an emitter that retries a
+record, or an emitter or reingestor waiting on `REQUIRED WAIT`, leaves its further input in its
 relays, and the routes and ingestors before them wait for room. What the save does with that input
 depends on whether the domain goes on without this node:
 
 - **The domain ends with this node.** No other node can take this node's work, and none that stays
-  runs a part of the domain. The emitter takes that input as well, as it does for a `STOP` of its
-  domain, so the batches behind the retried one, in a relay, in a route or in an ingestor's hand,
-  reach the emitter and rest there. A destination that is down therefore cannot hold the save. Only
-  an emitter with a `REQUIRED WAIT` dependency still leaves its input where it is, and the save
-  waits for its destination.
-- **The domain goes on elsewhere.** The emitter leaves that input where it is. The other nodes keep
-  what they hold for the emitter until its next owner runs and delivers it; a record the emitter
-  took now would only be cut with the rest of the save. A batch this node itself still holds for an
-  emitter whose destination is down, on this node or on another, keeps the save open until that
-  emitter can take it.
+  runs a part of the domain. The emitter or reingestor takes that queued input as well, as it does
+  for a `STOP` of its domain, so the batches behind the retried or waiting one, in a relay, in a
+  route or in an ingestor's hand, reach the emitter or reingestor in arrival order and rest there.
+  Neither a destination that is down nor missing required state therefore holds the save open.
+- **The domain goes on elsewhere.** The emitter or reingestor leaves that input where it is. The
+  other nodes keep what they hold for it until its next owner runs and delivers it; a record taken
+  now would only be cut with the rest of the save. A batch this node itself still holds for an
+  emitter whose destination is down, or for an emitter or reingestor waiting on `REQUIRED WAIT`, on
+  this node or on another, keeps the save open until that consumer can take it.
 
 Every domain goes on elsewhere while another node can take new work. When none can, because each of
 them is cordoned, lost or stopping too, or there is none, a domain goes on only where a node that
@@ -864,7 +866,8 @@ never holds the save open:
 
 - **Pending `REQUIRED WAIT` records.** A message suspended on absent materialized state cannot
   finish, because the dependency is not there. Every force flush retries it against the state that
-  is present.
+  is present before completing. In an emitter or reingestor, queued batches behind the waiting one
+  rest in the same ordered queue once the domain ends with this node.
 - **Records an emitter holds for a retry.** Its destination did not take them, and only its retry
   schedule would send them again. The records that waited behind them rest there too once the
   emitter took them, which it does when the domain ends with this node.
@@ -1286,6 +1289,14 @@ published schedule. A batch a relay owner routed to it for a moved consumer, and
 runtime afterwards, finds no attached consumer and fails its attached acknowledgements, so the
 ingestor redelivers the record to the new owner rather than committing it; see
 [Consumers That Leave The Receiver](interconnect.md#consumers-that-leave-the-receiver).
+
+What the moved runtime still holds leaves along the routes it had before it stops. State is another
+matter. The new owner went on from an earlier copy, so nobody keeps what this node still adds. From
+when it starts to apply the schedule, the node therefore refuses each row that would end there, such
+as one a window would count or a WASM guest would save, and the row's source sends it again to the
+new owner. [The holds of a schedule swap](data-plane-concurrency.md#the-holds-of-a-schedule-swap)
+names the rows this covers and who refuses them. Rows the node confirmed before that are lost with
+its state, as after a crash.
 
 Forced recovery is the path that publishes a schedule when the source cannot participate. It stages
 the destination's checkpoint inventory under the destination's process incarnation and the
@@ -2540,8 +2551,9 @@ Start from the outcome on each phase record.
   collector that needs longer to take the last spans.
 - **`graceful shutdown cut held work that has no saved form yet`.** Expected for work that only a
   timer or further input could move, such as records an emitter holds for a retry because its
-  destination is down, and those that waited behind them. An ingestor with external acknowledgements
-  redelivers the cut work after the restart.
+  destination is down, records an emitter or reingestor retains on `REQUIRED WAIT`, and those that
+  waited behind them. An ingestor with external acknowledgements redelivers the cut work after the
+  restart.
 - **`timed out reaching the leader before requesting a graceful shutdown drain`.** The node observed
   no leader before its shutdown timeout passed, so none of its units moved.
 - **`failed to drain local node before graceful shutdown`.** The leader moved only part of the

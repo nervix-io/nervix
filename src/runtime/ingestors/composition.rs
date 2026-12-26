@@ -236,6 +236,16 @@ where
     ) -> error_stack::Result<Box<dyn IngestorInstance<Host>>, IngestorStartError>;
 }
 
+/// Proves at compile time that a composed ingestor connector exposes the exact same declaration
+/// that the vocabulary reaches through its `ConnectorKind`.
+const fn assert_ingestor_declarations<C: IngestorConnector>() {
+    assert!(
+        C::DEFINED_NAMES.const_eq(&nervix_models::defined_names(C::KIND.connector())),
+        "composed ingestor connector declarations must match the vocabulary declaration for its \
+         connector"
+    );
+}
+
 /// The loop that reads one batch after another.
 pub(super) struct BrokerLoop;
 
@@ -248,7 +258,9 @@ where
         const {
             assert!(
                 matches!(
-                    P::Connector::KIND.capabilities().host.drive,
+                    nervix_models::IngestorEntityCapabilities::of(P::Connector::KIND)
+                        .host
+                        .drive,
                     IngestorDrive::Reads { .. }
                 ),
                 "the broker loop runs an entity whose declared policy has the host read it"
@@ -264,7 +276,7 @@ where
     ) -> error_stack::Result<Box<dyn IngestorInstance>, IngestorStartError> {
         let policy = BrokerIngestorPolicy::new(
             unit.acknowledgement,
-            P::Connector::KIND.capabilities().position_class,
+            nervix_models::IngestorEntityCapabilities::of(P::Connector::KIND).position_class,
             unit.runtime.inner.data_plane,
         );
         Ok(Box::new(BrokerIngestorInstance { connector, policy }))
@@ -290,7 +302,10 @@ where
 {
     fn of(plan: &P) -> Self {
         let declared = const {
-            match P::Connector::KIND.capabilities().host.drive {
+            match nervix_models::IngestorEntityCapabilities::of(P::Connector::KIND)
+                .host
+                .drive
+            {
                 IngestorDrive::Polls(polls) => {
                     assert!(
                         polls.batch.most_messages(u64::MAX) > 0,
@@ -350,7 +365,9 @@ where
         const {
             assert!(
                 matches!(
-                    P::Connector::KIND.capabilities().host.drive,
+                    nervix_models::IngestorEntityCapabilities::of(P::Connector::KIND)
+                        .host
+                        .drive,
                     IngestorDrive::Requests | IngestorDrive::Sessions
                 ),
                 "the request loop runs an entity fed by listeners or client sessions"
@@ -380,7 +397,10 @@ impl Runtime {
     where
         P: IngestorComposition<Host>,
     {
-        let declared = P::Connector::KIND.capabilities();
+        const {
+            assert_ingestor_declarations::<P::Connector>();
+        }
+        let declared = nervix_models::IngestorEntityCapabilities::of(P::Connector::KIND);
         let acknowledgement = plan.acknowledgement();
         let unit = ComposedUnit {
             runtime: self,

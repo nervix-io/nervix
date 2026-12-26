@@ -3,11 +3,12 @@
 //! Layer: vocabulary.
 //!
 //! - **Owns.** The shape every connector's entities and the unions over them are declared in: a
-//!   data enum over the entity Models, the kind that names each entity, the alterations of the
-//!   ingestors that read each entity, and the conversions from an entity Model or its operations
-//!   into the enums that hold them.
-//! - **Depends on.** The ingestor and emitter declarations each entity Model implements, and the
-//!   alteration operations an ingestor applies.
+//!   data enum over the entity Models, the alterations of the ingestors that read each entity,
+//!   metadata and capability bindings for the entity kinds from `nervix-connector-declarations`,
+//!   and the conversions from an entity Model or its operations into the enums that hold them.
+//! - **Depends on.** The connector and entity kinds from `nervix-connector-declarations`, the
+//!   ingestor and emitter declarations each entity Model implements, and the alteration operations
+//!   an ingestor applies.
 //! - **Must not know.** Any one connector, entity or capability.
 //!
 //! A connector module declares its own entities with [`connector_ingestors`] and
@@ -20,12 +21,9 @@
     nervix::layer(vocabulary, reason = "owns the vocabulary boundary declared above")
 )]
 
-/// Declares the kind that names each ingestor entity of one connector, and the pair each entity
-/// Model implements.
-///
-/// Each line gives the entity's keyword and the label a form shows for it. What the entity
-/// declares is read from its Model's [`IngestorDeclaration`](crate::IngestorDeclaration) implementation, so the
-/// kind states nothing a second time.
+/// Binds a connector's ingestor entity kind (declared in `nervix-connector-declarations`) to each
+/// entity Model's [`IngestorDeclaration`](crate::IngestorDeclaration) and
+/// [`IngestorEntityModel`](crate::IngestorEntityModel).
 macro_rules! connector_ingestor_kinds {
     (
         connector $Connector:ident = $connector_keyword:literal;
@@ -37,69 +35,35 @@ macro_rules! connector_ingestor_kinds {
             )+
         }
     ) => {
-        $(#[$entity_meta])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-        pub enum $Entity {
-            $(
-                $(#[$variant_meta])*
-                $Variant,
-            )+
-        }
-
-        impl $Entity {
-            /// Every ingestor entity of this connector, in declared order.
-            pub const ALL: &'static [Self] = &[$(Self::$Variant,)+];
-
-            /// What every ingestor of this entity declares.
-            pub const fn capabilities(self) -> $crate::IngestorEntityCapabilities {
-                match self {
-                    $(Self::$Variant => <$Model as $crate::IngestorDeclaration>::CAPABILITIES,)+
-                }
+        pub(crate) const fn ingestor_entity_capabilities(
+            entity: $crate::$Entity,
+        ) -> $crate::IngestorEntityCapabilities {
+            match entity {
+                $($crate::$Entity::$Variant => <$Model as $crate::IngestorDeclaration>::CAPABILITIES,)+
             }
         }
 
-        impl $crate::connector::ingestor::IngestorEntityMetadata for $Entity {
-            fn connector(&self) -> $crate::ConnectorKind {
-                $crate::ConnectorKind::$Connector
+        pub(crate) const fn ingestor_alternative_locators(
+            entity: $crate::$Entity,
+        ) -> &'static [$crate::LocatorDeclaration] {
+            match entity {
+                $($crate::$Entity::$Variant => <$Model as $crate::IngestorDeclaration>::ALTERNATIVE_LOCATORS,)+
             }
+        }
 
-            fn keyword(&self) -> &'static str {
-                match self {
-                    $(Self::$Variant => $keyword,)+
-                }
+        pub(crate) const fn ingestor_external_outcomes(
+            entity: $crate::$Entity,
+        ) -> &'static [$crate::ExternalOutcomeDeclaration] {
+            match entity {
+                $($crate::$Entity::$Variant => <$Model as $crate::IngestorDeclaration>::EXTERNAL_OUTCOMES,)+
             }
+        }
 
-            fn phrase(&self) -> &'static str {
-                match self {
-                    $(Self::$Variant => concat!($connector_keyword, " ", $keyword),)+
-                }
-            }
-
-            fn form_label(&self) -> &'static str {
-                match self {
-                    $(Self::$Variant => $form_label,)+
-                }
-            }
-
-            fn alternative_locators(&self) -> &'static [$crate::LocatorDeclaration] {
-                match self {
-                    $(Self::$Variant =>
-                        <$Model as $crate::IngestorDeclaration>::ALTERNATIVE_LOCATORS,)+
-                }
-            }
-
-            fn external_outcomes(&self) -> &'static [$crate::ExternalOutcomeDeclaration] {
-                match self {
-                    $(Self::$Variant =>
-                        <$Model as $crate::IngestorDeclaration>::EXTERNAL_OUTCOMES,)+
-                }
-            }
-
-            fn external_answers(&self) -> $crate::ExternalAnswers {
-                match self {
-                    $(Self::$Variant =>
-                        <$Model as $crate::IngestorDeclaration>::EXTERNAL_ANSWERS,)+
-                }
+        pub(crate) const fn ingestor_external_answers(
+            entity: $crate::$Entity,
+        ) -> $crate::ExternalAnswers {
+            match entity {
+                $($crate::$Entity::$Variant => <$Model as $crate::IngestorDeclaration>::EXTERNAL_ANSWERS,)+
             }
         }
 
@@ -138,7 +102,7 @@ macro_rules! connector_ingestor_kinds {
         $(
             impl $crate::IngestorEntityModel for $Model {
                 const KIND: $crate::IngestorEntityKind =
-                    $crate::IngestorEntityKind::$Connector($Entity::$Variant);
+                    $crate::IngestorEntityKind::$Connector($crate::$Entity::$Variant);
                 type Change = $Change;
             }
         )+
@@ -151,12 +115,9 @@ pub(crate) const ALTERED_PAIR_CHECKED: &str =
     "apply_alter compared the stored pair with the pair the alteration's head names before \
      applying any operation, and no operation changes the pair an input reads";
 
-/// Declares the ingestors of one connector: the union of its entity Models, the kind that names each
-/// entity, and the alterations of the ingestors that read each entity.
-///
-/// An alteration of one entity holds operations whose `SET FROM` states that entity's own Model
-/// and whose changes are that entity's own, so it can set no ingestor of another entity, and its
-/// operations decode a transport's payloads with the codec `SET DECODE USING` names.
+/// Declares the ingestors of one connector: the union of its entity Models and the alterations of
+/// the ingestors that read each entity, bound to its entity kind from
+/// `nervix-connector-declarations`.
 macro_rules! connector_ingestors {
     (
         connector $Connector:ident = $connector_keyword:literal;
@@ -193,9 +154,9 @@ macro_rules! connector_ingestors {
 
         impl $Ingestor {
             /// The entity this ingestor reads.
-            pub const fn entity(&self) -> $Entity {
+            pub const fn entity(&self) -> $crate::$Entity {
                 match self {
-                    $(Self::$Variant(_) => $Entity::$Variant,)+
+                    $(Self::$Variant(_) => $crate::$Entity::$Variant,)+
                 }
             }
         }
@@ -210,6 +171,12 @@ macro_rules! connector_ingestors {
             fn reference(&self) -> $crate::IngestorReference<'_> {
                 match self {
                     $(Self::$Variant(entity) => $crate::IngestorEntityBody::reference(entity),)+
+                }
+            }
+
+            fn client_mut(&mut self) -> Option<&mut $crate::ClientName> {
+                match self {
+                    $(Self::$Variant(entity) => $crate::IngestorEntityBody::client_mut(entity),)+
                 }
             }
 
@@ -298,9 +265,9 @@ macro_rules! connector_ingestors {
 
         impl $Alteration {
             /// The entity whose ingestors this alteration changes.
-            pub const fn entity(&self) -> $Entity {
+            pub const fn entity(&self) -> $crate::$Entity {
                 match self {
-                    $(Self::$Variant(_) => $Entity::$Variant,)+
+                    $(Self::$Variant(_) => $crate::$Entity::$Variant,)+
                 }
             }
 
@@ -399,11 +366,8 @@ macro_rules! connector_ingestors {
     };
 }
 
-/// Declares the emitters of one connector: the union of its entity Models and the kind that names
-/// each entity.
-///
-/// What an entity declares is read from its Model's [`EmitterDeclaration`](crate::EmitterDeclaration)
-/// implementation, so the kind states nothing a second time.
+/// Declares the emitters of one connector: the union of its entity Models, mode changes and entity
+/// changes, bound to its entity kind from `nervix-connector-declarations`.
 macro_rules! connector_emitters {
     (
         connector $Connector:ident = $connector_keyword:literal;
@@ -417,7 +381,7 @@ macro_rules! connector_emitters {
         pub enum $Entity:ident {
             $(
                 $(#[$variant_meta:meta])*
-                $Variant:ident($Model:ident, $Mode:ident, $EntityChange:ident) = $keyword:literal;
+                $Variant:ident($Model:ident, $(@ $no_mode:ident)? $Mode:ident, $EntityChange:ident) = $keyword:literal;
             )+
         }
     ) => {
@@ -452,8 +416,8 @@ macro_rules! connector_emitters {
 
         impl $Change {
             /// The entity whose emitters this change applies to.
-            pub const fn entity(&self) -> $Entity {
-                match self { $(Self::$Variant(_) => $Entity::$Variant,)+ }
+            pub const fn entity(&self) -> $crate::$Entity {
+                match self { $(Self::$Variant(_) => $crate::$Entity::$Variant,)+ }
             }
 
             /// The change as the `ALTER` operation that writes it.
@@ -467,8 +431,8 @@ macro_rules! connector_emitters {
         }
 
         impl $ModeChange {
-            pub const fn entity(&self) -> $Entity {
-                match self { $(Self::$Variant(_) => $Entity::$Variant,)+ }
+            pub const fn entity(&self) -> $crate::$Entity {
+                match self { $(Self::$Variant(_) => $crate::$Entity::$Variant,)+ }
             }
             pub fn publishing(&self) -> $crate::EmitterPublishing<'_> {
                 match self { $(Self::$Variant(mode) => mode.publishing(),)+ }
@@ -496,60 +460,16 @@ macro_rules! connector_emitters {
         }
 
         $(
-            impl $crate::EmitterEntityModel for $Model {
-                type PublishingMode = $Mode;
-                type Change = $EntityChange;
-                const KIND: $crate::EmitterEntityKind = $crate::EmitterEntityKind::$Connector($Entity::$Variant);
-            }
-            impl $crate::EmitterPublication for $Model {
-                fn publishing(&self) -> $crate::EmitterPublishing<'_> { self.mode.publishing() }
-                fn mode_change(&self) -> $crate::EmitterModeChange { self.mode.clone().into() }
-                fn replace_mode(&mut self, requested: &$crate::EmitterModeChange)
-                    -> ::error_stack::Result<(), $crate::AlterEmitterError> {
-                    if let $crate::EmitterModeChange::$Connector($ModeChange::$Variant(mode)) = requested {
-                        self.mode = mode.clone();
-                        Ok(())
-                    } else {
-                        Err(::error_stack::Report::new($crate::AlterEmitterError::DestinationKindMismatch {
-                            stored: <Self as $crate::EmitterEntityModel>::KIND,
-                            requested: requested.kind(),
-                        }))
-                    }
-                }
-                fn apply_change(&mut self, requested: &$crate::EmitterChange)
-                    -> ::error_stack::Result<(), $crate::AlterEmitterError> {
-                    if let $crate::EmitterChange::$Connector($Change::$Variant(change)) = requested {
-                        $crate::EmitterEntityChange::apply_to(change, self)
-                    } else {
-                        Err(::error_stack::Report::new($crate::AlterEmitterError::DestinationKindMismatch {
-                            stored: <Self as $crate::EmitterEntityModel>::KIND,
-                            requested: requested.kind(),
-                        }))
-                    }
-                }
-                fn set_lost_in_flight(&mut self, action: $crate::LostInFlightAction) {
-                    self.mode.retry_policy_mut().lost_in_flight = Some(action);
-                }
-            }
-            impl From<$Mode> for $ModeChange {
-                fn from(mode: $Mode) -> Self { Self::$Variant(mode) }
-            }
-            impl From<$Mode> for $crate::EmitterModeChange {
-                fn from(mode: $Mode) -> Self { Self::$Connector($ModeChange::$Variant(mode)) }
-            }
-            impl From<$EntityChange> for $Change {
-                fn from(change: $EntityChange) -> Self { Self::$Variant(change) }
-            }
-            impl From<$EntityChange> for $crate::EmitterChange {
-                fn from(change: $EntityChange) -> Self { Self::$Connector($Change::$Variant(change)) }
+            $crate::connector::entity_union::connector_emitter_impl! {
+                $Connector, $Entity, $ModeChange, $Change, $Variant, $Model, $Mode, $EntityChange $(, $no_mode)?
             }
         )+
 
         impl $Emitter {
             /// The entity this emitter writes.
-            pub const fn entity(&self) -> $Entity {
+            pub const fn entity(&self) -> $crate::$Entity {
                 match self {
-                    $(Self::$Variant(_) => $Entity::$Variant,)+
+                    $(Self::$Variant(_) => $crate::$Entity::$Variant,)+
                 }
             }
         }
@@ -618,66 +538,39 @@ macro_rules! connector_emitters {
             }
         )+
 
-        $(#[$entity_meta])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ::serde::Serialize, ::serde::Deserialize, ::rkyv::Archive, ::rkyv::Serialize, ::rkyv::Deserialize)]
-        pub enum $Entity {
-            $(
-                $(#[$variant_meta])*
-                $Variant,
-            )+
-        }
-
-        impl $Entity {
-            /// Every emitter entity of this connector, in declared order.
-            pub const ALL: &'static [Self] = &[$(Self::$Variant,)+];
-
-            /// What every emitter of this entity declares.
-            pub const fn capabilities(self) -> $crate::EmitterEntityCapabilities {
-                match self {
-                    $(Self::$Variant => <$Model as $crate::EmitterDeclaration>::CAPABILITIES,)+
-                }
+        pub(crate) const fn emitter_entity_capabilities(
+            entity: $crate::$Entity,
+        ) -> $crate::EmitterEntityCapabilities {
+            match entity {
+                $($crate::$Entity::$Variant => <$Model as $crate::EmitterDeclaration>::CAPABILITIES,)+
             }
         }
 
-        impl $crate::connector::emitter::EmitterEntityMetadata for $Entity {
-            fn connector(&self) -> $crate::ConnectorKind {
-                $crate::ConnectorKind::$Connector
+        pub(crate) const fn emitter_external_answers(
+            entity: $crate::$Entity,
+        ) -> $crate::ExternalAnswers {
+            match entity {
+                $($crate::$Entity::$Variant => <$Model as $crate::EmitterDeclaration>::EXTERNAL_ANSWERS,)+
             }
+        }
 
-            fn keyword(&self) -> &'static str {
-                match self {
-                    $(Self::$Variant => $keyword,)+
-                }
+        pub(crate) const fn emitter_store_encodings(
+            entity: $crate::$Entity,
+        ) -> Option<&'static $crate::StoreEncodings> {
+            match entity {
+                $($crate::$Entity::$Variant => <$Model as $crate::EmitterDeclaration>::STORE_ENCODINGS,)+
             }
+        }
 
-            fn phrase(&self) -> &'static str {
-                match self {
-                    $(Self::$Variant => concat!($connector_keyword, " ", $keyword),)+
-                }
-            }
-
-            fn external_answers(&self) -> $crate::ExternalAnswers {
-                match self {
-                    $(Self::$Variant =>
-                        <$Model as $crate::EmitterDeclaration>::EXTERNAL_ANSWERS,)+
-                }
-            }
-
-            fn store_encodings(&self) -> Option<&'static $crate::StoreEncodings> {
-                match self {
-                    $(Self::$Variant =>
-                        <$Model as $crate::EmitterDeclaration>::STORE_ENCODINGS,)+
-                }
-            }
-
-            fn external_outcomes(&self) -> &'static [$crate::ExternalOutcomeDeclaration] {
-                match self {
-                    $(Self::$Variant =>
-                        match <$Model as $crate::EmitterDeclaration>::CAPABILITIES.external_code {
-                            Some(code) => code.outcomes,
-                            None => <$Model as $crate::EmitterDeclaration>::EXTERNAL_OUTCOMES,
-                        },)+
-                }
+        pub(crate) const fn emitter_external_outcomes(
+            entity: $crate::$Entity,
+        ) -> &'static [$crate::ExternalOutcomeDeclaration] {
+            match entity {
+                $($crate::$Entity::$Variant =>
+                    match <$Model as $crate::EmitterDeclaration>::CAPABILITIES.external_code {
+                        Some(code) => code.outcomes,
+                        None => <$Model as $crate::EmitterDeclaration>::EXTERNAL_OUTCOMES,
+                    },)+
             }
         }
 
@@ -745,44 +638,15 @@ macro_rules! connector_emitters {
     };
 }
 
-/// Declares one of the two unions over every connector's entities: the Model union and the kind
-/// union that names each connector and entity pair.
-///
-/// A line names a connector with the enums its module declared. A connector listed under `kinds`
-/// has entities this union's Models never hold, so it appears in the kind union alone, and a kind
-/// union with such a connector also lists the pairs a Model exists for as `modeled`. The union
-/// reaches what a Model declares through `$Body` and how a kind is named through `$EntityKind`,
-/// which every listed enum implements; the forwarding methods themselves are written beside each
-/// invocation. What a pair declares is a constant, so the kind union answers for it in a constant
-/// context too, where a composition root checks an implementation against its declaration.
+/// Declares the Model union over every connector's entities, paired with the entity kind enum from
+/// `nervix-connector-declarations`.
 macro_rules! entity_union {
-    // A union that holds a Model of every pair has no narrower list of pairs than `all`.
-    (@modeled $Kind:ident; kinds {}; $($Connector:ident($Entity:ident),)+) => {};
-    (
-        @modeled $Kind:ident;
-        kinds { $($KindOnly:ident($KindOnlyEntity:ident),)+ };
-        $($Connector:ident($Entity:ident),)+
-    ) => {
-        impl $Kind {
-            /// Every pair this union holds a Model of, connector by connector in declared order.
-            pub fn modeled() -> impl Iterator<Item = Self> {
-                ::std::iter::empty()
-                    $(.chain($Entity::ALL.iter().copied().map(Self::$Connector)))+
-            }
-        }
-    };
     (
         $(#[$union_meta:meta])*
         pub enum $Union:ident as $Body:path;
-        $(#[$kind_meta:meta])*
-        pub enum $Kind:ident as $EntityKind:path;
-        $(#[$capabilities_meta:meta])*
-        capabilities $Capabilities:ty;
-        kinds {
-            $($KindOnly:ident($KindOnlyEntity:ident),)*
-        }
+        kind $Kind:ty;
         models {
-            $($Connector:ident($Model:ident, $Entity:ident),)+
+            $($Connector:ident($Model:ident),)+
         }
     ) => {
         $(#[$union_meta])*
@@ -805,7 +669,7 @@ macro_rules! entity_union {
             /// The connector and entity this Model is of.
             pub const fn kind(&self) -> $Kind {
                 match self {
-                    $(Self::$Connector(model) => $Kind::$Connector(model.entity()),)+
+                    $(Self::$Connector(model) => <$Kind>::$Connector(model.entity()),)+
                 }
             }
 
@@ -831,69 +695,11 @@ macro_rules! entity_union {
                 }
             }
         )+
-
-        $(#[$kind_meta])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-        pub enum $Kind {
-            $($KindOnly($KindOnlyEntity),)*
-            $($Connector($Entity),)+
-        }
-
-        impl $Kind {
-            /// Every connector and entity pair, connector by connector in declared order.
-            pub fn all() -> impl Iterator<Item = Self> {
-                ::std::iter::empty()
-                    $(.chain($KindOnlyEntity::ALL.iter().copied().map(Self::$KindOnly)))*
-                    $(.chain($Entity::ALL.iter().copied().map(Self::$Connector)))+
-            }
-
-            $(#[$capabilities_meta])*
-            pub const fn capabilities(self) -> $Capabilities {
-                match self {
-                    $(Self::$KindOnly(entity) => entity.capabilities(),)*
-                    $(Self::$Connector(entity) => entity.capabilities(),)+
-                }
-            }
-
-            /// How the entity of this pair is named.
-            fn entity(&self) -> &dyn $EntityKind {
-                match self {
-                    $(Self::$KindOnly(entity) => entity,)*
-                    $(Self::$Connector(entity) => entity,)+
-                }
-            }
-        }
-
-        $crate::connector::entity_union::entity_union!(
-            @modeled $Kind;
-            kinds { $($KindOnly($KindOnlyEntity),)* };
-            $($Connector($Entity),)+
-        );
-
-        $(
-            impl From<$KindOnlyEntity> for $Kind {
-                fn from(entity: $KindOnlyEntity) -> Self {
-                    Self::$KindOnly(entity)
-                }
-            }
-        )*
-
-        $(
-            impl From<$Entity> for $Kind {
-                fn from(entity: $Entity) -> Self {
-                    Self::$Connector(entity)
-                }
-            }
-        )+
     };
 }
 
 /// Declares the union of every connector's ingestor alterations, which an
 /// `ALTER <CONNECTOR> <ENTITY> INGESTOR` statement holds.
-///
-/// A line names a connector with the alteration enum its module declared, whose variants name the
-/// connector's entities. The union states the pair the statement's head names, applies the
-/// operations to an ingestor that reads it, and writes them back as canonical Plexus.
 macro_rules! ingestor_alteration_union {
     (
         $(#[$union_meta:meta])*
@@ -958,31 +764,168 @@ macro_rules! ingestor_alteration_union {
     };
 }
 
+macro_rules! connector_emitter_impl {
+    ($Connector:ident, $Entity:ident, $ModeChange:ident, $Change:ident, $Variant:ident, $Model:ident, $Mode:ident, $EntityChange:ident) => {
+        impl $crate::EmitterEntityModel for $Model {
+            type PublishingMode = $Mode;
+            type Change = $EntityChange;
+            const KIND: $crate::EmitterEntityKind =
+                $crate::EmitterEntityKind::$Connector($crate::$Entity::$Variant);
+        }
+        impl $crate::EmitterPublication for $Model {
+            fn publishing(&self) -> $crate::EmitterPublishing<'_> {
+                self.mode.publishing()
+            }
+            fn mode_change(&self) -> $crate::EmitterModeChange {
+                self.mode.clone().into()
+            }
+            fn replace_mode(
+                &mut self,
+                requested: &$crate::EmitterModeChange,
+            ) -> ::error_stack::Result<(), $crate::AlterEmitterError> {
+                if let $crate::EmitterModeChange::$Connector($ModeChange::$Variant(mode)) =
+                    requested
+                {
+                    self.mode = mode.clone();
+                    Ok(())
+                } else {
+                    Err(::error_stack::Report::new(
+                        $crate::AlterEmitterError::DestinationKindMismatch {
+                            stored: <Self as $crate::EmitterEntityModel>::KIND,
+                            requested: requested.kind(),
+                        },
+                    ))
+                }
+            }
+            fn apply_change(
+                &mut self,
+                requested: &$crate::EmitterChange,
+            ) -> ::error_stack::Result<(), $crate::AlterEmitterError> {
+                if let $crate::EmitterChange::$Connector($Change::$Variant(change)) = requested {
+                    $crate::EmitterEntityChange::apply_to(change, self)
+                } else {
+                    Err(::error_stack::Report::new(
+                        $crate::AlterEmitterError::DestinationKindMismatch {
+                            stored: <Self as $crate::EmitterEntityModel>::KIND,
+                            requested: requested.kind(),
+                        },
+                    ))
+                }
+            }
+            fn set_lost_in_flight(&mut self, action: $crate::LostInFlightAction) {
+                self.mode.retry_policy_mut().lost_in_flight = Some(action);
+            }
+        }
+        impl From<$Mode> for $ModeChange {
+            fn from(mode: $Mode) -> Self {
+                Self::$Variant(mode)
+            }
+        }
+        impl From<$Mode> for $crate::EmitterModeChange {
+            fn from(mode: $Mode) -> Self {
+                Self::$Connector($ModeChange::$Variant(mode))
+            }
+        }
+        impl From<$EntityChange> for $Change {
+            fn from(change: $EntityChange) -> Self {
+                Self::$Variant(change)
+            }
+        }
+        impl From<$EntityChange> for $crate::EmitterChange {
+            fn from(change: $EntityChange) -> Self {
+                Self::$Connector($Change::$Variant(change))
+            }
+        }
+    };
+    ($Connector:ident, $Entity:ident, $ModeChange:ident, $Change:ident, $Variant:ident, $Model:ident, $Mode:ident, $EntityChange:ident, no_mode) => {
+        impl $crate::EmitterEntityModel for $Model {
+            type PublishingMode = $Mode;
+            type Change = $EntityChange;
+            const KIND: $crate::EmitterEntityKind =
+                $crate::EmitterEntityKind::$Connector($crate::$Entity::$Variant);
+        }
+        impl $crate::EmitterPublication for $Model {
+            fn publishing(&self) -> $crate::EmitterPublishing<'_> {
+                $crate::EmitterPublishing::None
+            }
+            fn mode_change(&self) -> $crate::EmitterModeChange {
+                $Mode.into()
+            }
+            fn replace_mode(
+                &mut self,
+                requested: &$crate::EmitterModeChange,
+            ) -> ::error_stack::Result<(), $crate::AlterEmitterError> {
+                if let $crate::EmitterModeChange::$Connector($ModeChange::$Variant(_)) = requested {
+                    Ok(())
+                } else {
+                    Err(::error_stack::Report::new(
+                        $crate::AlterEmitterError::DestinationKindMismatch {
+                            stored: <Self as $crate::EmitterEntityModel>::KIND,
+                            requested: requested.kind(),
+                        },
+                    ))
+                }
+            }
+            fn apply_change(
+                &mut self,
+                requested: &$crate::EmitterChange,
+            ) -> ::error_stack::Result<(), $crate::AlterEmitterError> {
+                if let $crate::EmitterChange::$Connector($Change::$Variant(change)) = requested {
+                    $crate::EmitterEntityChange::apply_to(change, self)
+                } else {
+                    Err(::error_stack::Report::new(
+                        $crate::AlterEmitterError::DestinationKindMismatch {
+                            stored: <Self as $crate::EmitterEntityModel>::KIND,
+                            requested: requested.kind(),
+                        },
+                    ))
+                }
+            }
+            fn set_lost_in_flight(&mut self, _action: $crate::LostInFlightAction) {}
+        }
+        impl From<$Mode> for $ModeChange {
+            fn from(mode: $Mode) -> Self {
+                Self::$Variant(mode)
+            }
+        }
+        impl From<$Mode> for $crate::EmitterModeChange {
+            fn from(mode: $Mode) -> Self {
+                Self::$Connector($ModeChange::$Variant(mode))
+            }
+        }
+        impl From<$EntityChange> for $Change {
+            fn from(change: $EntityChange) -> Self {
+                Self::$Variant(change)
+            }
+        }
+        impl From<$EntityChange> for $crate::EmitterChange {
+            fn from(change: $EntityChange) -> Self {
+                Self::$Connector($Change::$Variant(change))
+            }
+        }
+    };
+}
+
+pub(crate) use connector_emitter_impl;
 pub(crate) use connector_emitters;
 pub(crate) use connector_ingestor_kinds;
 pub(crate) use connector_ingestors;
 pub(crate) use entity_union;
 pub(crate) use ingestor_alteration_union;
 
-/// Declare destination Models, their kinds, policy changes and entity changes from one connector
-/// catalog.
+/// Declare destination Models, policy changes and entity changes from one connector catalog.
 macro_rules! emitter_destinations {
     (
         $(#[$model_meta:meta])* pub enum $Model:ident as $Body:path;
-        $(#[$kind_meta:meta])* pub enum $Kind:ident as $EntityKind:path;
+        kind $Kind:ty;
         pub enum $Change:ident;
         $(#[$entity_change_meta:meta])* pub enum $EntityChangeUnion:ident;
-        models { $($Connector:ident($Destination:ident, $Entity:ident, $Mode:ident, $ConnectorChange:ident),)+ }
+        models { $($Connector:ident($Destination:ident, $Mode:ident, $ConnectorChange:ident),)+ }
     ) => {
         $crate::connector::entity_union::entity_union! {
             $(#[$model_meta])* pub enum $Model as $Body;
-            $(#[$kind_meta])*
-            #[derive(::serde::Serialize, ::serde::Deserialize, ::rkyv::Archive, ::rkyv::Serialize, ::rkyv::Deserialize)]
-            pub enum $Kind as $EntityKind;
-            /// What every emitter of this pair declares.
-            capabilities $crate::EmitterEntityCapabilities;
-            kinds {}
-            models { $($Connector($Destination, $Entity),)+ }
+            kind $Kind;
+            models { $($Connector($Destination),)+ }
         }
         /// A typed publishing-policy update whose variant names its exact emitter entity.
         #[derive(Debug, Clone, PartialEq, Eq, ::serde::Serialize, ::serde::Deserialize,
@@ -990,7 +933,7 @@ macro_rules! emitter_destinations {
         pub enum $Change { $($Connector($Mode),)+ }
         impl $Change {
             pub const fn kind(&self) -> $Kind {
-                match self { $(Self::$Connector(mode) => $Kind::$Connector(mode.entity()),)+ }
+                match self { $(Self::$Connector(mode) => <$Kind>::$Connector(mode.entity()),)+ }
             }
             pub fn publishing(&self) -> $crate::EmitterPublishing<'_> {
                 match self { $(Self::$Connector(mode) => mode.publishing(),)+ }
@@ -1004,7 +947,7 @@ macro_rules! emitter_destinations {
         impl $EntityChangeUnion {
             /// The connector and entity whose emitters this change applies to.
             pub const fn kind(&self) -> $Kind {
-                match self { $(Self::$Connector(change) => $Kind::$Connector(change.entity()),)+ }
+                match self { $(Self::$Connector(change) => <$Kind>::$Connector(change.entity()),)+ }
             }
 
             /// The change as the `ALTER` operation that writes it.

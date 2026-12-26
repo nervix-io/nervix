@@ -335,6 +335,13 @@
           "run": ["stopped-confirmations", "--nodes", "3"]
         },
         {
+          "id": "stopped-retry",
+          "shard": 7,
+          "budget_minutes": 12,
+          "note": "domain STOPs while a retrying emitter's destination recovers during teardown after the source closed",
+          "run": ["stopped-retry", "--nodes", "3"]
+        },
+        {
           "id": "iceberg-commit-drop-1",
           "shard": 15,
           "budget_minutes": 8,
@@ -1005,7 +1012,7 @@
           "id": "many-rows",
           "shard": 9,
           "budget_minutes": 12,
-          "note": "the chaos reproduction of Node Memory 38",
+          "note": "the chaos reproduction of Node Memory 38 and 39",
           "run": ["many-rows"]
         },
         {
@@ -1014,6 +1021,13 @@
           "budget_minutes": 12,
           "note": "the chaos reproduction of a client's confirmations and batches that a server forgot while it waited for memory; budget estimated before the first CI measurement",
           "run": ["crowded-links"]
+        },
+        {
+          "id": "crowded-sender",
+          "shard": 13,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of Node Memory 37; budget estimated before the first CI measurement",
+          "run": ["crowded-sender"]
         },
         {
           "id": "inferencer-errors",
@@ -1083,6 +1097,13 @@
           "budget_minutes": 12,
           "note": "the chaos reproduction of State Replication 03",
           "run": ["held-rows", "--nodes", "3"]
+        },
+        {
+          "id": "resumed-owner",
+          "shard": 12,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of a server that comes back after it was replaced and gave a relay up before the records an error arm had collected for it could leave",
+          "run": ["resumed-owner"]
         },
         {
           "id": "repartition-holder-loss",

@@ -593,7 +593,6 @@ impl<'bytes> GeneratedSettings<'bytes> {
                 reconnect_initial: Some(unit),
                 reconnect_max: Some(unit),
                 branch_expiration_scan: Some(unit),
-                relay_memory_recheck: Some(self.cluster_duration()),
                 state_publication_interval: Some(self.cluster_duration()),
                 stop_report_after: Some(self.cluster_duration()),
                 catch_up_concurrency: Some(count),

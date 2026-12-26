@@ -28,6 +28,9 @@ published to a package registry.
   shares, and C and C++ through its C ABI. Leader redirects, reconnection, request correlation,
   execution identity, and the restoration of subscriptions, domain clocks, producers and consumers
   behave the same in every language, because they are the same code.
+- **Producer row results.** A mixed batch gives the original row count and a typed result for
+  every row that failed or was interrupted. All row indices start at zero. A client receives one
+  complete batch outcome, even when the connection carries it in several frames.
 - **One recovery.** A call that ends before its outcome is known names the command's execution
   reference, and executing the same prepared execution again recovers that outcome instead of running
   the command twice.

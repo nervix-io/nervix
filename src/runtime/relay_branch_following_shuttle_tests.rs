@@ -125,7 +125,8 @@ fn shuttle_a_relay_owner_keeps_no_part_or_channel_of_a_branch_its_partition_remo
                 let mut changes = runtime
                     .branch_partition_changes(&domain, &named("by_tenant"), Unit::SINGLE)
                     .assured("the test partition is installed");
-                let (_shutdown, owner_stop) = watch::channel(false);
+                let (_ordering, orders) = watch::channel(RelayOwnerOrder::Serve);
+                let (_, tenure) = watch::channel(UnitTenure::Stays);
                 let mut branches = RelayOwnerBranchState {
                     instances: HashMap::default(),
                     global_metrics: runtime.inner.metrics.resolve_relay_metrics(
@@ -138,7 +139,8 @@ fn shuttle_a_relay_owner_keeps_no_part_or_channel_of_a_branch_its_partition_remo
                     ),
                     physical_node_id: None,
                     parametrizer: Some(named("by_tenant")),
-                    owner_stop,
+                    orders,
+                    tenure,
                 };
                 let remover = nervix_primitives::task::spawn(async move {
                     partition.publish(2, [(tenant("acme"), 1, BranchDecisionKind::Remove)]);
@@ -157,7 +159,7 @@ fn shuttle_a_relay_owner_keeps_no_part_or_channel_of_a_branch_its_partition_remo
                         Unit::SINGLE,
                         &services,
                         &mut branches,
-                        &batch,
+                        batch,
                     )
                     .await
                     .assured("the owner delivers the batch");

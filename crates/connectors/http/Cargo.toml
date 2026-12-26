@@ -28,6 +28,7 @@ hyper = { workspace = true, features = ["client", "http1", "http2"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 meticulous = { workspace = true }
 nervix-connector = { workspace = true }
+nervix-connector-http-declarations = { workspace = true }
 nervix-dns = { workspace = true }
 nervix-execution = { workspace = true }
 nervix-jaq = { workspace = true }

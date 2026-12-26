@@ -102,12 +102,14 @@ The registered families cover the decisions listed below.
 | Replica checkpoint progress | `nervix-checkpoint-replication` | `replica-progress-report`, `replica-progress-holding`, `replica-progress-awaiting` | Bounded sequences of up to four reports over three replica identities, every membership, full-width `u64` revisions | [Checkpoint replication](./data-plane-concurrency.md#checkpoint-replication) |
 | Whole-unit durations | `nervix-duration-interchange` | `duration-write-` and `duration-read-` for `nanoseconds`, `microseconds`, `milliseconds` and `seconds` | Full width: every `i64` nanosecond count written under every rounding rule, every `i128` whole count read | [Encoding Rules](./wire-schema-binding.md#encoding-rules) |
 | Decimal digits | `nervix-decimal` | `decimal-digits-bound` | Full width: every 256-bit unscaled integer under every precision from 1 to 76 and every scale up to it | [Decimals](./schemas-and-codecs.md#decimals) |
+| Decimal rounding | `nervix-decimal` | `decimal-rounding-choice-128`, `decimal-rounding-choice-256`, `decimal-rounding-step`, `decimal-rounding-value`, `decimal-rescale-rounded`, `decimal-rescale-exact` | Full width for the choice between two multiples: every positive step, and every count and remainder a division by it can give, in 128 and in 256 bits, under all five rules; and for the step: every decimal type and every `i16` number of digits to keep. Every value of six digits for a whole rounding and a whole change of scale, their divisions included | [Precision Rounding](./filter-map-functions.md#precision-rounding) |
 | Float conversions | `nervix-vm` | `conversion-float-whole-` for `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `u64` and `i64`, and `conversion-float-narrowing` | Full width: every `F64` bit pattern, against each integer type's range and against `F32` | [Conversions](./filter-map-functions.md#conversions) |
 | Parametrizer branch shares | `nervix-models` | `branch-shares-limit`, `branch-shares-partition`, `branch-shares-unit`, `branch-shares-groups` | Full width: every positive `u64` total, positive `u16` count for direct and inherited layouts, and `u32` partition index | [The Branch Maximum](./relay.md#the-branch-maximum) |
+| Producer row outcomes | `nervix-models` | `producer-submission-row-outcomes` | Every three-row sequence of completed, rejected, timed-out and interrupted decisions. The four witnesses cover zero, one, two and three noncompleted rows | [Outcomes, Admission, And Ends](./client-session-protocol.md#outcomes-admission-and-ends) |
 | Branch lifetimes of published state | `nervix-branches` | `branch-lifetime-own`, `branch-lifetime-order`, `branch-lifetime-creation` | Full width: every pair of `Option<u64>` incarnations, the branch's and the published state's | [The lifetimes of a branch key](./data-plane-concurrency.md#the-lifetimes-of-a-branch-key) |
 | Keys that move during a state change | `nervix-branches` | `moved-key-claimed`, `moved-key-own`, `moved-key-unknown-origin`, `moved-key-without-state` | Bounded sequences of up to three visits of one key, with every `u32` partition number and every pair of `u64` numbers that orders a unit's starts | [State changes](./data-plane-concurrency.md#state-changes) |
 | Order of installed revisions | `nervix-revision-installation` | `revision-installation-admission`, `revision-installation-switch` | Bounded sequences of up to four passes over full-width `u64` revisions, each completing its revision, leaving hostnames of it waiting or failing, and every asked `u64` revision | [Hostnames That Pass Between Domains](./execution-plans.md#hostnames-that-pass-between-domains) |
-| Parts of a relay batch | `nervix-relay-slicing` | `relay-part-fit`, `relay-part-cut`, `relay-part-admission`, `relay-part-bounds` | Full width: one step from every position in a batch of every `usize` length that has rows left, with every `u64` size and every pair of receive bounds | [Remote Relay Delivery](./interconnect.md#remote-relay-delivery) |
+| Parts of a relay batch | `nervix-relay-slicing` | `relay-part-fit`, `relay-part-cut`, `relay-part-admission`, `relay-part-bounds`, `relay-part-records` | Full width: one step from every position in a batch of every `usize` length that has rows left, with every `u64` size and every pair of receive bounds; and for `relay-part-records` every `u64` room, every `NonZeroU64` size of a row's record and every `u64` size beside the records | [Remote Relay Delivery](./interconnect.md#remote-relay-delivery) |
 
 Each family's decision meets all four criteria. The relay decides whether a batch fits, and a
 one-byte error keeps a batch waiting when it fits or admits one that does not. Its packed budget
@@ -126,10 +128,21 @@ a value from outside, a client's column, a peer's stream or a restored archive, 
 than its type, since Arrow carries any 256-bit integer in a decimal column; admitting one more digit
 lets a `DECIMAL<p, s>` hold a number its type does not. Its proof checks every unscaled integer
 against bounds it computes by multiplication, not the tables the check reads. The comparison of
-decimals of other digits and their change of scale decide which rows a route selects, change no
-value at a boundary and confuse no key, since keys of one type compare exact unscaled integers; their
-Bolero properties hold them to an independent big-integer reference at the edges of every width. The
-branch share rule decides how many live branches each partition may hold. Its proofs check the
+decimals of other digits and their exact change of scale decide which rows a route selects, change
+no value at a boundary and confuse no key, since keys of one type compare exact unscaled integers;
+their Bolero properties hold them to an independent big-integer reference at the edges of every
+width.
+The decimal rounding rule decides which of the two multiples beside a value it goes to, when a
+statement rounds a column or a number moves to fewer digits after the point. A wrong choice at a
+half, or one unit to either side of it, changes an amount against the rule the statement wrote. Its
+full-width proofs take the division by the step for granted. They check the choice for every count
+and remainder that a division can give against twice the remainder, where the rule compares the
+remainder with the rest of the step, and check the step itself against powers of ten written out
+beside them. Its bounded proofs run the division too, over every value of six digits, and check that
+a result with too many digits is refused. The solver finds the multiple below the value there, so no
+division checks a division. Divisions of longer values do not finish in the solver; Bolero
+properties hold those to the big-integer reference, as they do sums, products and quotients.
+The branch share rule decides how many live branches each partition may hold. Its proofs check the
 remainder boundary, the shares of scheduled units, and the groups shown by `DESCRIBE PARAMETRIZER`.
 The groups cover all partitions in order and add up to the effective maximum, including one branch
 per partition when the resolved count exceeds the declared total.
@@ -165,7 +178,11 @@ loses a row or delivers it twice, and a part taken for a fitting one, or a singl
 keeps the batch from ever arriving. Each proof takes one step from every position in a batch of
 every length. A new batch with rows is such a position, and every step leaves another one or the end
 of the batch, so the claims hold after any number of steps, and the admitted parts cover every row
-once and in order.
+once and in order. A second decision of this family says how many rows a node can follow until their
+receiver has answered them, each with a record in the node's relay memory. One row too many is a
+delivery whose memory the node never has, which loses the rows of a source that cannot send again,
+and too few cut a batch into parts it does not need. Its proof holds the answer to 128-bit sums for
+every size: the records of the rows fit to the last byte, and those of one row more do not.
 
 ### Where Another Method Owns The Claim
 
@@ -298,7 +315,8 @@ remainder boundary.
 
 Every proof names its solver, CaDiCaL for all current proofs, and its budget in `timeout_seconds`.
 The budget is 45 seconds unless measurement shows a proof needs more: the bounded writer's two step
-proofs have 90 seconds after the accepting step timed out at 45. The runner also bounds each
+proofs have 90 seconds after the accepting step timed out at 45, and the decimal proofs that work on
+256-bit integers or run a whole rounding have between 90 and 480. The runner also bounds each
 verifier invocation, compilation included, at 600 seconds. A timeout leaves the claim unverified
 and fails the run. A proof that does not finish is split by its natural partition, by unit, by
 membership or by step as the families above are, and never shrunk below the claim it registers.
@@ -320,12 +338,14 @@ ClickUp task. The mutation is never committed. The families were qualified this 
 | Bounded writes | The refusal latch removed | A one-byte write accepted after a refused two-byte write under a three-byte limit |
 | Replica progress | `>=` changed to `==` when a report is recorded | A stale report overwriting a newer one, failing the changed-flag assertion |
 | Whole-unit durations | The halfway comparison weakened | -1,500,000,000 nanoseconds written as -1 second instead of -2 |
+| Decimal rounding | A half that goes away from zero left where it is; a half sent to the odd multiple; a multiple itself moved up; the number of digits to keep read without its sign; one digit more dropped; the farther multiple taken on the wrong side below zero; a result of one digit too many admitted; a number below zero moved toward zero; a gain of digits computed as a loss; each alone | Half of a step beside the count 170141183460469231731687303715884105726 left at the lower multiple; a remainder of 2 under a step of 4 sent to the odd multiple 170141183460469231731687303715884105727; nothing left over and still moved up; a `DECIMAL<12, 10>` rounded to -171 digits and keeping them all; a `DECIMAL<31, 31>` rounded to 16 digits by a step of 10^16 instead of 10^15; -0.62 rounded to 1.00 instead of -1.00; 9999.32 rounded up to 10000.00 in six digits; -0.98 moved to 0 instead of -1; -7550.02 moved to -0.7551 instead of refused |
 | Float conversions | The whole-number check removed, the integer range limit made inclusive, the `F32` underflow check removed and the overflow check widened to the infinities, each alone | The largest subnormal converted to `U8` as 0; 256 converted to `U8` and 2^63 to `I64`, each saturated; -6.44e-232 narrowed to zero; `inf` refused although it keeps its value |
 | Parametrizer branch shares | The remainder boundary made inclusive, then the minimum share removed in a separate run | An extra share and an overflow at the boundary, and a partition with no share after removing the minimum |
 | Branch lifetimes of published state | The arm that makes state naming no lifetime unparametrized work's own removed; a later lifetime required to be more than one ahead; a created branch leaving a later lifetime's state; a removed branch leaving its own state; each alone | Unparametrized work withdrawing its own state; the next lifetime's state withdrawn instead of left, at incarnations 15852670688344145918 and one above; a created branch leaving incarnation 14411518807585587193's state; a removed branch leaving its own |
 | Keys that move during a state change | The comparison of a unit's starts made exclusive; the comparison of the units dropped; a state changed while its old unit's copy can still be read; a unit's own visit that settled the key ignored; a unit's own visit taken for another unit's; a state of a unit's own left alone because another unit had settled the key; each alone | A state changed twice after the very start that settled it, number 18446744073709551615, gave it away; a state taken over from the only unit passed over because partition 4294967295 had settled the key; a state removed while the copy in partition 4294967294 could still be read; a state changed again by the unit that had settled it; partition 1073741823 asking for a key that no other unit gave away; the own state of partition 4294967294 passed over because partition 4294967293 had settled the key |
 | Order of installed revisions | A completed revision admitted again; a revision whose hostnames wait refused; a new pass leaving earlier hostnames ready to switch; prepared hostnames switched for a newer revision; a revision whose last pass failed taken for one the node runs; each alone | Revision 18446744073709551612 admitted after it completed; revision 18446744073709551614 refused while its hostnames wait; hostnames of an earlier pass switched after a later pass failed; hostnames that revision 12435081943021009337 prepared switched for revision 12435081943022271707; revision 4611686069949270071 taken for one the node runs after its only pass failed |
 | Parts of a relay batch | A size equal to its bound refused; a body judged by the bound on the decoded size; a single row cut; a cut that drops one row instead of half of them; a next part as long as the admitted one although fewer rows are left; a next part that starts one row too far; the bounds of a later refusal replacing the earlier ones; each alone | A body of exactly its bound of 9223372036854775808 bytes refused; a body within its own bound refused because the decoded size had a bound of 1 byte; a part without rows; two of three rows kept; a part of 9771011857794982044 rows selected with 557242388561528765 left; a row that no part carries; a body of 9223372036854775807 bytes taken for fitting after a refusal that named 4611686018427387904 |
+| Records of the rows a node follows | What a delivery keeps beside its records left out of the sum; a room too small for that taken for the room of one row; an exact fit refused; each alone | A row of 13837099051097522210 bytes followed in a room of 18302628885633695742 bytes that also has to hold 11475171850540023807 beside it; a row followed in a room of 576460752303423488 bytes that has to hold 2882303761517117439 beside it; a row of 9223372036854775808 bytes refused in a room of exactly as many |
 
 The runner itself is qualified the same way: an impossible witness, a harness missing from the
 inventory and an unwinding bound too small for the registered depth each fail the run. The proofs

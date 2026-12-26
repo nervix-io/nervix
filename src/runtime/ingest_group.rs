@@ -440,12 +440,12 @@ pub(super) struct IngestGroupContribution<'a> {
 
 /// One validated client batch entering its ingestor's filter and routes as one ingest group.
 ///
-/// Every row shares the batch's ACK set, so the batch resolves once each of its rows has.
+/// Each ACK set names its original submitted row, before filtering and routing reorder it.
 pub(super) struct ClientBatchDispatch<'a> {
     pub(super) user: &'a UserName,
     pub(super) batch: RuntimeRecordBatch,
     pub(super) payload_bytes: usize,
-    pub(super) acks: AckSet,
+    pub(super) acks: Vec<AckSet>,
     pub(super) ingested_at: Timestamp,
 }
 
@@ -1620,6 +1620,11 @@ impl Runtime {
     /// force: the next delivery waits at the unit's dispatch gate, which the change holds until it
     /// has installed the route. Each further delivery follows another such change, so the rows go
     /// round at most once per route change that happens while they travel.
+    ///
+    /// The former owner can have admitted the first rows of `batch`, and it reports them alive to
+    /// their sources only until it answers them. Whoever handed `batch` over keeps a share of every
+    /// row until the last one is in the relay. So once rows follow their unit, every row of `batch`
+    /// is reported alive here until then.
     pub(in crate::runtime) async fn ingest_stream_boundary_message(
         &self,
         domain: &DomainName,
@@ -1647,29 +1652,48 @@ impl Runtime {
         let mut rerouted: Option<Box<RelayRecordBatch>> = None;
         loop {
             nervix_primitives::task::consume_budget().await;
-            let pending = match &rerouted {
-                Some(rows) => rows.as_ref(),
-                None => batch,
+            let (pending, reported): (&RelayRecordBatch, &[AckSet]) = match &rerouted {
+                Some(rows) => (rows, &batch.acks),
+                None => (batch, &[]),
             };
-            if self.owns_relay_unit(services, unit) {
-                return services.enqueue_owner_batch_as(pending, unit, entry).await;
-            }
-            let delivery = match entry {
-                OwnerEntry::Produced => {
-                    services
-                        .dispatch_to_owner(domain, relay, pending, unit)
-                        .await
-                }
-                OwnerEntry::Accepted => {
-                    services
-                        .forward_accepted_to_owner(domain, relay, pending, unit)
-                        .await
-                }
+            let delivery = {
+                let delivery = std::pin::pin!(
+                    self.deliver_to_unit_owner(domain, relay, services, pending, unit, entry)
+                );
+                services
+                    .remote_ack_timing
+                    .keep_alive_while_pending(reported, delivery)
+                    .await
             };
             match delivery {
                 OwnerDelivery::Admitted => return Ok(()),
                 OwnerDelivery::Failed(rejection) => return Err(rejection),
                 OwnerDelivery::Rerouted(rows) => rerouted = Some(rows),
+            }
+        }
+    }
+
+    /// Hands `batch` to the owner the route in force names for `unit`: to this node's owner buffer
+    /// of the unit, or in a delivery to the owner on another node.
+    async fn deliver_to_unit_owner(
+        &self,
+        domain: &DomainName,
+        relay: &RelayName,
+        services: &RelayBoundaryServices,
+        batch: &RelayRecordBatch,
+        unit: Unit,
+        entry: OwnerEntry,
+    ) -> OwnerDelivery {
+        if self.owns_relay_unit(services, unit) {
+            let entered = services.enqueue_owner_batch_as(batch, unit, entry).await;
+            return OwnerDelivery::from(entered);
+        }
+        match entry {
+            OwnerEntry::Produced => services.dispatch_to_owner(domain, relay, batch, unit).await,
+            OwnerEntry::Accepted => {
+                services
+                    .forward_accepted_to_owner(domain, relay, batch, unit)
+                    .await
             }
         }
     }
@@ -2514,8 +2538,6 @@ impl RequestIntake {
         } = dispatch;
         let row_count = batch.batch().num_rows();
         if row_count == 0 {
-            // An empty batch carries nothing to route, so it is complete once it is admitted.
-            acks.ack_success();
             return Ok(());
         }
         #[cfg(feature = "testing")]
@@ -2536,8 +2558,7 @@ impl RequestIntake {
         .change_context(IngestGroupError::Metadata {
             operation: IngestMetadataOperation::Finish,
         })?;
-        let mut row_acks = Vec::with_capacity(row_count);
-        acks.split_into(row_count, &mut row_acks);
+        debug_assert_eq!(acks.len(), row_count);
         // Every row of the batch was received at the one instant the batch was admitted.
         let record_metadata =
             RecordMetadataColumns::from_ingestion_nanos(vec![ingested_at.unix_nanos(); row_count]);
@@ -2545,7 +2566,7 @@ impl RequestIntake {
             batch: Arc::new(batch),
             record_metadata,
             ingest_metadata,
-            acks: row_acks,
+            acks,
         };
         let mut collector = self.collector(runtime, IngestMetadataProjection::none(), row_count);
         let domain = &self.context.domain;

@@ -38,6 +38,8 @@ mod list_shapes;
 
 #[path = "vm/conversions.rs"]
 mod conversions;
+#[path = "vm/decimal_arithmetic.rs"]
+mod decimal_arithmetic;
 #[path = "vm/list_conversions.rs"]
 mod list_conversions;
 #[path = "vm/node_selectors.rs"]
@@ -3119,6 +3121,7 @@ criterion_group!(
     batch_size_sweep_benches,
     conditional_arm_benches,
     numeric_kernel_benches,
+    decimal_arithmetic::benches,
     datetime_kernel_benches,
     duration_kernel_benches,
     calendar_kernel_benches,

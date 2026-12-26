@@ -318,6 +318,68 @@ fn relay_channel_cost() {
     assert!(channels.branches.load().is_empty());
 }
 
+/// A forced swap that moves a unit away from this node ends the unit's owner here once that owner
+/// has handed on what it holds. The channels it does that along stay open, and each receiver learns
+/// that it is withdrawn from this owner, whether a branch reaches it before the swap says so or
+/// after. The ingress learns nothing: it names the owner. Neither does another unit, whose owner
+/// stays.
+#[nervix_primitives::test]
+async fn withdrawing_a_leaving_owners_receivers_keeps_its_channels_open() {
+    use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation};
+    let (leaving, staying) = (Unit::partition(0), Unit::partition(1));
+    let channels = RelayChannels::for_units(&[leaving, staying]);
+    let branch = channels.bind_relay(&string_branch_key("tenant", "eta"), leaving);
+    let sibling = channels.bind_relay(&string_branch_key("tenant", "acme"), staying);
+    let domain = DomainName::parse("sales").expect("valid domain");
+    let relay = RelayName::parse("events").expect("valid relay");
+    let node = ClusterNodeName::parse("node-2").expect("valid node");
+    let mut index = SubscriptionInterestIndex::default();
+    index.record(
+        "sales",
+        "events",
+        &ClusterNodeIdentity::new(node.clone(), ClusterNodeIncarnation::new(1)),
+        1,
+    );
+    let snapshot = StdArc::new(index);
+    let subscriber = |branch: &RelayBranchChannels| {
+        branch
+            .subscriptions(snapshot.clone(), &domain, &relay)
+            .slot(&node, &relay)
+            .expect("live subscriber has a slot")
+    };
+    let consumer = branch.outbound(channel());
+    let subscribed = subscriber(&branch);
+
+    channels.withdraw_receivers_of(&BTreeSet::from([leaving]));
+
+    let first_reached_after = branch.outbound(RelayOutboundChannel {
+        node_id: ClusterNodeName::parse("node-3").expect("valid peer"),
+        ..channel()
+    });
+    for receiver in [&consumer, &subscribed, &first_reached_after] {
+        assert!(!receiver.cancellation().is_cancelled());
+        assert!(route_withdrawn(receiver));
+    }
+    let ingress = branch.ingress();
+    assert!(!ingress.cancellation().is_cancelled());
+    assert!(!route_withdrawn(&ingress));
+    for receiver in [sibling.outbound(channel()), subscriber(&sibling)] {
+        assert!(!route_withdrawn(&receiver), "the other unit's owner stays");
+    }
+
+    channels.replace_owner_of(&[leaving]);
+    for receiver in [&consumer, &subscribed, &first_reached_after] {
+        assert!(receiver.cancellation().is_cancelled());
+    }
+    for receiver in [branch.outbound(channel()), subscriber(&branch)] {
+        assert!(!receiver.cancellation().is_cancelled());
+        assert!(
+            !route_withdrawn(&receiver),
+            "the unit's next route withdraws nothing"
+        );
+    }
+}
+
 #[test]
 fn subscription_generations_preserve_equal_interests_and_release_withdrawn_peers() {
     use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation};

@@ -17,15 +17,15 @@ use std::num::NonZeroU32;
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    ClientConfig, ClientConfigBlock, ClientConfigEntry, ClientConfigSchema, ClientName,
-    ClientPoolBounds, ClientPoolBoundsError, ClientResourceMount, ConnectorKind,
+    ClientConfig, ClientConfigBlock, ClientConfigEntry, ClientConfigSchema, ClientDeclaration,
+    ClientName, ClientPoolBounds, ClientPoolBoundsError, ClientResourceMount, ConnectorKind,
     CreateClientAzureBlob, CreateClientClickHouse, CreateClientGcs, CreateClientHttp,
     CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb, CreateClientMqtt,
     CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
     CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
     CreateClientS3, CreateClientSentry, CreateClientSqs, CreateClientSyslog,
     CreateClientWebsockets, CreateClientZeroMq, Model, ModelKind, NodeRef,
-    RequestedResourceVersion, SignalingProtocolName,
+    RequestedResourceVersion, SignalingProtocolName, defined_names,
 };
 use strum::IntoEnumIterator as _;
 use thiserror::Error;
@@ -53,7 +53,7 @@ macro_rules! declare_transports {
             /// Offered clients are exactly the connectors with a current client declaration.
             pub(super) fn all() -> impl Iterator<Item = Self> {
                 ConnectorKind::iter().filter_map(|connector| {
-                    connector.client()?;
+                    ClientDeclaration::of(connector)?;
                     Some(match connector {
                         $(ConnectorKind::$variant => Self::$variant,)+
                         $(ConnectorKind::$pooled => Self::$pooled,)+
@@ -84,7 +84,10 @@ macro_rules! declare_transports {
             }
 
             pub(super) fn pooled(self) -> bool {
-                self.connector().client().assured("a client transport has a declaration").pooling == nervix_models::ClientPooling::Pooled
+                ClientDeclaration::of(self.connector())
+                    .assured("a client transport has a declaration")
+                    .pooling
+                    == nervix_models::ClientPooling::Pooled
             }
 
             pub(super) fn websockets(self) -> bool {
@@ -92,8 +95,7 @@ macro_rules! declare_transports {
             }
 
             pub(super) fn supports_request_limit(self) -> bool {
-                self.connector()
-                    .client()
+                ClientDeclaration::of(self.connector())
                     .assured("a client transport has a declaration")
                     .supports_request_limit()
             }
@@ -213,7 +215,8 @@ pub(super) struct CompletedClient {
 impl ClientDraft {
     pub(super) fn config_schema(&self) -> Option<ClientConfigSchema> {
         let transport = self.transport?;
-        Some(transport.connector().client()?.config)
+        let connector = transport.connector();
+        defined_names(connector).client_schema(connector)
     }
 
     pub(super) fn config_block(&self, index: usize) -> ClientConfigBlock {
@@ -358,11 +361,10 @@ impl ClientDraft {
                     },
                 });
         }
-        let schema = transport
-            .connector()
-            .client()
-            .assured("every client transport declares its configuration")
-            .config;
+        let connector = transport.connector();
+        let schema = defined_names(connector)
+            .client_schema(connector)
+            .assured("every client transport declares its configuration");
         for block in ClientConfigBlock::ALL {
             if let Some(entries) = presented_config.block(block) {
                 let inspected = schema.inspection_entries(entries);
@@ -419,8 +421,8 @@ mod tests {
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_arbitrary::{Arbitrary, Domain};
     use nervix_models::{
-        ClientConfigBlock, ClientName, ConnectorKind, CreateStatement, ModelKind, ModelName,
-        NodeRef, RequestedResourceVersion, ResourceName, Statement,
+        ClientConfigBlock, ClientDeclaration, ClientName, ConnectorKind, CreateStatement,
+        ModelKind, ModelName, NodeRef, RequestedResourceVersion, ResourceName, Statement,
     };
     use nervix_plexus::client_statement::{ClientStatement, parse_client_statement};
     use strum::IntoEnumIterator as _;
@@ -453,7 +455,7 @@ mod tests {
                 .map(ClientTransport::connector)
                 .collect::<Vec<_>>(),
             ConnectorKind::iter()
-                .filter(|kind| kind.client().is_some())
+                .filter(|kind| ClientDeclaration::of(*kind).is_some())
                 .collect::<Vec<_>>()
         );
         for transport in ClientTransport::all() {

@@ -15,9 +15,11 @@
 )]
 
 use error_stack::Report;
+use meticulous::OptionExt as _;
 use thiserror::Error;
 
-use super::RelayRecordBatch;
+use super::{RelayRecordBatch, remote_dispatch::RemoteDispatchError};
+use crate::runtime_ack::AckSet;
 
 /// The outcome of handing a batch to a relay: every row taken, or the rows the relay did not take
 /// and why.
@@ -38,10 +40,6 @@ pub(in crate::runtime) enum RelayRefusal {
     ConsumerUnplaced,
     #[error("relay owner buffer is unavailable")]
     OwnerBufferUnavailable,
-    #[error("relay partition routing changed before owner fan-out")]
-    PartitionRoutingChangedBeforeOwnerFanOut,
-    #[error("relay routing changed before owner fan-out")]
-    RoutingChangedBeforeOwnerFanOut,
     #[error("relay partition routing changed before routed delivery")]
     PartitionRoutingChangedBeforeRoutedDelivery,
     #[error("the batch's relay partition cannot be resolved")]
@@ -68,6 +66,10 @@ pub(in crate::runtime) enum RelayRefusal {
     RemoteAdmission,
     #[error("this branch holds no part of the relay")]
     MissingBranchPart,
+    #[error(
+        "another node has gone on from an earlier copy of the state the relay's rows end in here"
+    )]
+    StateLeftBehind,
     #[cfg(feature = "testing")]
     #[error("the fault injector refused the forward")]
     InjectedForwardRefusal,
@@ -106,6 +108,34 @@ impl RelayRejection {
         Self::new(batch.clone(), Report::new(refusal))
     }
 
+    /// Refuses every row of `batch` for `refusal` when no consumer was left to take `prepared`, the
+    /// copy made for them, answering each share that copy holds as [`Self::refused`] does.
+    pub(in crate::runtime) fn returned(
+        batch: &RelayRecordBatch,
+        prepared: &RelayRecordBatch,
+        refusal: RelayRefusal,
+    ) -> Box<Self> {
+        let reason = refusal.to_string();
+        for ack in &prepared.acks {
+            ack.no_ack(reason.clone());
+        }
+        Self::new(batch.clone(), Report::new(refusal))
+    }
+
+    /// Refuses `rows` for `refusal`, since their delivery to another node failed with `failure`,
+    /// and answers each share they hold as not processed, with the failure as the reason.
+    pub(super) fn undelivered(
+        rows: RelayRecordBatch,
+        failure: Report<RemoteDispatchError>,
+        refusal: RelayRefusal,
+    ) -> Box<Self> {
+        let reason = format!("{failure:#}");
+        for ack in &rows.acks {
+            ack.no_ack(reason.clone());
+        }
+        Self::new(rows, failure.change_context(refusal))
+    }
+
     /// The dispatch outcome that refuses every row of `batch` for `refusal`, answering its shares
     /// as [`Self::refused`] does.
     pub(in crate::runtime) fn refuse(
@@ -113,5 +143,21 @@ impl RelayRejection {
         refusal: RelayRefusal,
     ) -> RelayDispatchResult {
         Err(Self::refused(batch, refusal))
+    }
+
+    /// Answers the dispatcher's shares of the rows the relay took before it refused the rest, and
+    /// returns its shares of the refused rows, which the dispatcher answers as it reports the
+    /// refusal. `dispatched` are its shares of the whole batch. Whoever took the first rows holds
+    /// shares of its own, so the dispatcher's say nothing more about them.
+    pub(in crate::runtime) fn release_taken<'a>(&self, dispatched: &'a [AckSet]) -> &'a [AckSet] {
+        let taken = dispatched
+            .len()
+            .checked_sub(self.rows.acks.len())
+            .assured("a relay refuses the whole batch or the suffix it left");
+        let (taken, refused) = dispatched.split_at(taken);
+        for ack in taken {
+            ack.ack_success();
+        }
+        refused
     }
 }

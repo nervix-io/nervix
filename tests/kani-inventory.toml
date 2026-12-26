@@ -7,6 +7,18 @@ target = "x86_64-unknown-linux-gnu"
 version = 1
 
 [[proof]]
+assumptions = "the admitted batch has one terminal decision for each original row"
+bound = "every three-row sequence of completed, rejected, timed out or interrupted results, over the decision before diagnostic storage and wire encoding"
+harness = "client_producer::kani_proofs::the_submission_outcome_keeps_each_noncompleted_row_once"
+id = "producer-submission-row-outcomes"
+invariant = "every noncompleted row appears once at its original index with the recorded cause, and a wholly completed batch has the compact outcome"
+package = "nervix-models"
+solver = "cadical"
+source = "crates/models/src/client_producer.rs"
+timeout_seconds = 90
+witnesses = 4
+
+[[proof]]
 assumptions = "the declared total and resolved partition count are positive by type"
 bound = "every NonZeroU64 total and every NonZeroU16 count in both resolved layouts"
 harness = "parametrizer_partitions::kani_proofs::resolved_layout_reports_its_effective_limit"
@@ -439,6 +451,78 @@ timeout_seconds = 300
 witnesses = 5
 
 [[proof]]
+assumptions = "a count and a remainder that dividing a value by the step can give: the remainder is closer to zero than the step, and each has the value's sign or is zero"
+bound = "every positive 128-bit step, every such count and remainder, and all five rules"
+harness = "rounding::kani_proofs::every_rule_chooses_its_multiple_in_128_bits"
+id = "decimal-rounding-choice-128"
+invariant = "a value goes to the multiple of the step farther from zero exactly when its rule says so: past zero for up and down, never toward zero, from half of the step on for a half away from zero, and past half of it, or at it beside an odd count, for a half to even"
+package = "nervix-decimal"
+solver = "cadical"
+source = "crates/decimal/src/rounding/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 4
+
+[[proof]]
+assumptions = "a count and a remainder that dividing a value by the step can give: the remainder is closer to zero than the step, and each has the value's sign or is zero"
+bound = "every positive 256-bit step, every such count and remainder, and all five rules"
+harness = "rounding::kani_proofs::every_rule_chooses_its_multiple_in_256_bits"
+id = "decimal-rounding-choice-256"
+invariant = "a value goes to the multiple of the step farther from zero exactly when its rule says so: past zero for up and down, never toward zero, from half of the step on for a half away from zero, and past half of it, or at it beside an odd count, for a half to even"
+package = "nervix-decimal"
+solver = "cadical"
+source = "crates/decimal/src/rounding/kani_proofs.rs"
+timeout_seconds = 300
+witnesses = 4
+
+[[proof]]
+assumptions = "every declared decimal type: a precision from 1 to 76 and a scale up to it"
+bound = "every i16 number of digits to keep, in the width each type is stored in"
+harness = "rounding::kani_proofs::a_rounding_steps_by_ten_to_the_number_of_digits_it_drops"
+id = "decimal-rounding-step"
+invariant = "a rounding that drops no digit keeps every value, one whose power of ten the width holds steps by exactly that power, and only one beyond the width keeps zero alone"
+package = "nervix-decimal"
+solver = "cadical"
+source = "crates/decimal/src/rounding/kani_proofs.rs"
+timeout_seconds = 90
+witnesses = 5
+
+[[proof]]
+assumptions = "none: every value the digits hold"
+bound = "every value of DECIMAL<6, 2> rounded to no digit after the point, and all five rules"
+harness = "rounding::kani_proofs::a_value_of_six_digits_rounds_to_the_multiple_its_rule_names"
+id = "decimal-rounding-value"
+invariant = "a value becomes the multiple of the step its rule names, and is refused exactly when that multiple has more digits than the type"
+package = "nervix-decimal"
+solver = "cadical"
+source = "crates/decimal/src/rounding/kani_proofs.rs"
+timeout_seconds = 90
+witnesses = 4
+
+[[proof]]
+assumptions = "none: every value the digits hold"
+bound = "every number of DECIMAL<6, 2> moved to DECIMAL<4, 0>, and all five rules"
+harness = "rounding::kani_proofs::a_number_of_six_digits_moves_to_four_by_the_rule_it_is_given"
+id = "decimal-rescale-rounded"
+invariant = "a number moved to fewer digits after the point becomes the one its rule names in exactly the asked digits, and is refused exactly when they do not hold it"
+package = "nervix-decimal"
+solver = "cadical"
+source = "crates/decimal/src/rounding/kani_proofs.rs"
+timeout_seconds = 480
+witnesses = 2
+
+[[proof]]
+assumptions = "none: every value the digits hold"
+bound = "every number of DECIMAL<6, 2> moved to DECIMAL<6, 4>, and all five rules"
+harness = "rounding::kani_proofs::a_number_of_six_digits_gains_two_after_the_point_exactly"
+id = "decimal-rescale-exact"
+invariant = "a number moved to more digits after the point keeps its value under every rule, and is refused exactly when the digits do not hold it"
+package = "nervix-decimal"
+solver = "cadical"
+source = "crates/decimal/src/rounding/kani_proofs.rs"
+timeout_seconds = 480
+witnesses = 2
+
+[[proof]]
 assumptions = "none: every F64 bit pattern"
 bound = "all u64 bit patterns read as F64, against the U8 range"
 harness = "conversion::numbers::kani_proofs::f64_whole_numbers_inside_the_u8_range"
@@ -617,3 +701,15 @@ solver = "cadical"
 source = "crates/relay-slicing/src/kani_proofs.rs"
 timeout_seconds = 45
 witnesses = 3
+
+[[proof]]
+assumptions = "none: a room, one row's record and what a delivery keeps beside its records are each any number of bytes, a record at least one"
+bound = "every u64 room, every NonZeroU64 record size and every u64 size beside the records"
+harness = "kani_proofs::a_room_holds_the_records_of_exactly_the_rows_that_fit"
+id = "relay-part-records"
+invariant = "the records of the rows a room is said to hold, with what the delivery keeps beside them, fit in the room, and those of one row more do not; a room is said to hold no row exactly when not even one fits"
+package = "nervix-relay-slicing"
+solver = "cadical"
+source = "crates/relay-slicing/src/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 4

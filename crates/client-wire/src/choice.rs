@@ -94,6 +94,7 @@ pub enum ChoiceTarget {
     EmitterMySqlTableReference,
     EmitterMongoDbCollectionReference,
     EmitterIcebergTableReference,
+    EmitterPrometheusExpositionReference,
     EmitterIcebergCatalog,
     EmitterCodec,
     EmitterCompatibleInputRelay,
@@ -168,6 +169,7 @@ wire_enum!(ALL_CHOICE_TARGETS: ChoiceTarget => wire::ChoiceTarget {
     EmitterMySqlTableReference,
     EmitterMongoDbCollectionReference,
     EmitterIcebergTableReference,
+    EmitterPrometheusExpositionReference,
     EmitterIcebergCatalog,
     EmitterCodec,
     EmitterCompatibleInputRelay,
@@ -248,6 +250,9 @@ impl ChoiceTarget {
             nervix_models::EmitterEntityKind::Iceberg(
                 nervix_models::IcebergEmitterEntity::Table,
             ) => Self::EmitterIcebergTableReference,
+            nervix_models::EmitterEntityKind::Prometheus(
+                nervix_models::PrometheusEmitterEntity::Exposition,
+            ) => Self::EmitterPrometheusExpositionReference,
         }
     }
 
@@ -329,6 +334,11 @@ impl ChoiceTarget {
             Self::EmitterIcebergTableReference => Some(nervix_models::EmitterEntityKind::Iceberg(
                 nervix_models::IcebergEmitterEntity::Table,
             )),
+            Self::EmitterPrometheusExpositionReference => {
+                Some(nervix_models::EmitterEntityKind::Prometheus(
+                    nervix_models::PrometheusEmitterEntity::Exposition,
+                ))
+            }
             _ => None,
         }
     }
@@ -454,6 +464,7 @@ impl ChoiceTarget {
             | Self::EmitterMySqlTableReference
             | Self::EmitterMongoDbCollectionReference
             | Self::EmitterIcebergTableReference
+            | Self::EmitterPrometheusExpositionReference
             | Self::EmitterIcebergCatalog
             | Self::EmitterCodec
             | Self::EmitterCompatibleInputRelay

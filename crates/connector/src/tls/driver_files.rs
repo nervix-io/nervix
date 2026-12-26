@@ -140,7 +140,10 @@ mod tests {
     use nervix_tls::PemDamage;
     use tempfile::TempDir;
 
-    use super::{super::tests::TlsFixture, *};
+    use super::{
+        super::tests::{TlsFixture, tls_reader},
+        *,
+    };
     use crate::client_config::{client_tls_paths, tests::DamagedKeyFile};
 
     /// One file a client names.
@@ -182,7 +185,7 @@ mod tests {
         fn written() -> Self {
             let fixture = TlsFixture::generate();
             let directory = tempfile::tempdir().assured("a temporary directory can be created");
-            let mut paths = client_tls_paths(&[]);
+            let mut paths = client_tls_paths(tls_reader(&[]));
             for (named, content) in [
                 (AUTHORITY, fixture.authority_pem()),
                 (CERTIFICATE, fixture.server_certificate_pem()),
@@ -380,7 +383,7 @@ mod tests {
     /// of damaged ones.
     async fn describe_the_host_trust_store() {
         let missing = std::env::var_os(CHILD).assured("the parent names the missing file");
-        let no_files = client_tls_paths(&[]);
+        let no_files = client_tls_paths(tls_reader(&[]));
         let refused = refusal(no_files.clone(), DriverTrust::Host).await;
         let shown = shown(&refused);
         let missing = Path::new(&missing).display().to_string();

@@ -868,8 +868,9 @@ def submission_text(outcome):
         if outcome.refusal == nx.SubmissionRefusal.INVALID_BATCH:
             text += f" {lower(outcome.defect)}"
         return text
-    if result == nx.SubmissionResult.PROCESSING_FAILED:
-        return f"processing_failed {lower(outcome.failure)}"
+    if result == nx.SubmissionResult.ROW_OUTCOMES:
+        entries = " ".join(f"{entry.row}:{lower(entry.result)}" for entry in outcome.incomplete)
+        return f"row_outcomes rows={outcome.row_count} {entries}"
     return f"outcome_unknown {lower(outcome.uncertainty)}"
 
 
@@ -1135,12 +1136,21 @@ class Endpoints:
         del retained, retained_batch, view
         report(f"OUTCOME {self.outcome(producer, first)}")
 
-        # An application rejection finishes the batch through the emitter's error arms.
-        second = producer.submit(build(input_schema, [plain_row(10, "beta")]))
+        # Settle each branch separately and check the result of their shared submission.
+        second = producer.submit(build(input_schema, [plain_row(11, "acme"), plain_row(10, "beta")]))
         report("SUBMITTED second")
-        rejected = self.next(consumer)
-        report(f"REJECT {self.settle(rejected.reject, 'application refused')}")
-        del rejected
+        accepted = rejected = None
+        for _ in range(2):
+            delivery = self.next(consumer)
+            ids = batch_ids(delivery.batch, output)
+            if ids == [11]:
+                accepted = self.settle(delivery.ack)
+            elif ids == [10]:
+                rejected = self.settle(delivery.reject, "application refused")
+            del delivery
+        self.expect(accepted is not None and rejected is not None, "each branch has one delivery")
+        report(f"ACK {accepted}")
+        report(f"REJECT {rejected}")
         report(f"OUTCOME {self.outcome(producer, second)}")
 
         # Arrow data pyarrow built goes out and comes back through the PyCapsule interface.
