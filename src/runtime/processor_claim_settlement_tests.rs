@@ -4,10 +4,10 @@
 //!
 //! - **Owns.** Tests of the order an installed claim follows (the branch begins, a stored lifecycle
 //!   names its key, the key's input runs, its holder is asked to forget it), of what the unit's
-//!   stop, handoff and drop do with a claim that still waits, of the forgets a restored unit still
-//!   owes, and of the keys a restored unit leaves out because it gave them away; and the partitioned
-//!   window unit, driven or running, that the tests of a holder's forgets and of outdated copies
-//!   share.
+//!   stop, handoff and drop do with a claim that still waits, of the input it refuses once a node
+//!   that a claim needs is lost, of the forgets a restored unit still owes, and of the keys a
+//!   restored unit leaves out because it gave them away; and the partitioned window unit, driven or
+//!   running, that the tests of a holder's forgets and of outdated copies share.
 //! - **Depends on.** The window fixture of the processor restore tests, the production partition
 //!   moves and supervisor loop, and the runtime's executor fixtures.
 //! - **Must not know.** How a holder releases or forgets a key, or how state travels between nodes.
@@ -39,7 +39,10 @@ use crate::runtime::{
     branch_lru_state::BranchLruSnapshotError,
     branch_runtime::persist_branch_lru_snapshot,
     claimed_lifecycle::{ClaimedLifecycleSave, LifecycleSaveEnd},
-    partition_claims::{CatalogedKey, ForgetPage, ReadCatalog, UnitPartitionTransition},
+    lost_owners::LOST_OWNER_REFUSAL,
+    partition_claims::{
+        CatalogedKey, ForgetPage, PartitionClaimError, ReadCatalog, UnitPartitionTransition,
+    },
     partition_holdings::HolderReply,
     processor_branch_task::ProcessorBranchInput,
     processor_partition_moves::{
@@ -114,6 +117,23 @@ fn installed_claim(key: &BranchKey, incarnation: u64) -> ClaimProgress {
         }),
         offer: None,
     }
+}
+
+/// The latency of the one row in each of `inputs`, in their order.
+fn latencies_of(inputs: &[ProcessorBranchInput]) -> Vec<i64> {
+    let mut latencies = Vec::new();
+    for input in inputs {
+        let latency = input
+            .batch
+            .batch
+            .value(0, "latency")
+            .expect("the input's row has its latency column");
+        let Some(RuntimeValue::I64(latency)) = latency else {
+            panic!("a latency is an I64, found {latency:?}");
+        };
+        latencies.push(latency);
+    }
+    latencies
 }
 
 /// The counts of a unit that claims one key, whose input waits, and settled no claim before.
@@ -591,6 +611,13 @@ impl RepartitionedUnit {
         completion
     }
 
+    /// Why a claim step ended whose node waited for another one that is gone for good.
+    fn lost_owner(&self) -> Report<PartitionClaimError> {
+        Report::new(PartitionClaimError::OwnerLost {
+            entity: self.fixture.template.owner.node.clone(),
+        })
+    }
+
     /// Waits until the window of `key`, whose branch goes on as the claimed lifetime 4, holds rows
     /// of `latencies` in that order.
     async fn until_window_holds(&self, key: &BranchKey, latencies: &[i64]) {
@@ -680,6 +707,25 @@ async fn seek(
         .await
         .expect("the unit takes the lookup");
     found
+}
+
+/// Asserts that an input goes back to its source for `reason`, although it waited for its key.
+async fn assert_refused(completion: AckCompletion, reason: &str) {
+    assert_eq!(
+        ack_outcome(completion).await,
+        AckOutcome::NoAck(reason.to_string())
+    );
+}
+
+/// Asserts that the unit drops a statement's question without an answer, while it runs on.
+async fn assert_unanswered(question: oneshot::Receiver<Vec<StatePlace<UnitBranch>>>) {
+    let answer = timeout(WAIT, question)
+        .await
+        .expect("the unit drops the question of a claim it gave up");
+    assert!(
+        answer.is_err(),
+        "the unit cannot tell where the state of the key is"
+    );
 }
 
 /// Reports `progress` to the unit's task, as one of its claim tasks does.
@@ -911,19 +957,7 @@ impl<'unit> DrivenClaims<'unit> {
             ),
             "the holder of a key is asked to forget it only once a stored lifecycle names the key"
         );
-        let mut latencies = Vec::new();
-        for input in self.progress(recorded).released {
-            let latency = input
-                .batch
-                .batch
-                .value(0, "latency")
-                .expect("the input's row has its latency column");
-            let Some(RuntimeValue::I64(latency)) = latency else {
-                panic!("a latency is an I64, found {latency:?}");
-            };
-            latencies.push(latency);
-        }
-        latencies
+        latencies_of(&self.progress(recorded).released)
     }
 
     /// Waits until the holder of `expected` was asked to forget it and no other key, which fails
@@ -1605,6 +1639,107 @@ async fn a_unit_that_claimed_nothing_before_reads_no_catalog_at_its_start() {
     ));
 }
 
+/// While every node stops, a node that has to help move a key can be gone for good. The unit then
+/// refuses the input that waits for the key, which its source sends again. The key's holder stays
+/// known, so the next input asks for the key's state again instead of beginning without it.
+#[nervix_primitives::test]
+async fn a_unit_refuses_the_input_of_a_key_once_a_node_that_has_to_help_move_it_is_lost() {
+    let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = unit.start(&input).await;
+    let beta = tenant("beta");
+
+    let unread = unit.send(&input, &beta, 10).await;
+    // A checkpoint takes every queued input before it answers.
+    processor
+        .checkpoint()
+        .await
+        .expect("the processor checkpoints its branches");
+    report(
+        &processor,
+        ClaimProgress::CatalogRead(Err(unit.lost_owner())),
+    )
+    .await;
+    assert_refused(unread, LOST_OWNER_REFUSAL).await;
+    unit.until_counts(UnitPartitionCounts::default()).await;
+
+    let unclaimed = unit.send(&input, &beta, 20).await;
+    report_catalog(&processor, &[&beta]).await;
+    unit.until_counts(ONE_CLAIM).await;
+    let failed = ClaimProgress::Claimed {
+        key: beta.clone(),
+        result: Err(unit.lost_owner()),
+        offer: None,
+    };
+    report(&processor, failed).await;
+    assert_refused(unclaimed, LOST_OWNER_REFUSAL).await;
+    unit.until_counts(UnitPartitionCounts::default()).await;
+
+    let next = unit.send(&input, &beta, 30).await;
+    unit.until_counts(ONE_CLAIM).await;
+    report(&processor, installed_claim(&beta, 4)).await;
+    unit.until_window_holds(&beta, &[30]).await;
+    assert_eq!(ack_outcome(next).await, AckOutcome::Ack);
+    processor.stop().await;
+}
+
+/// A statement that changes the state of a key has the unit ask for the key as a record does, and
+/// that can end the same way. The state then still lies with its holder, so the unit cannot say that
+/// the key has none. It drops the statement's question, and the statement asks the unit's next run.
+#[nervix_primitives::test]
+async fn a_unit_answers_no_statement_about_a_key_once_a_node_that_has_to_help_move_it_is_lost() {
+    let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = unit.start(&input).await;
+    let beta = tenant("beta");
+    let sought = UnitPartitionCounts {
+        claiming: 0,
+        ..ONE_CLAIM
+    };
+
+    let unread = seek(&processor, &beta).await;
+    unit.until_counts(sought).await;
+    report(
+        &processor,
+        ClaimProgress::CatalogRead(Err(unit.lost_owner())),
+    )
+    .await;
+    assert_unanswered(unread).await;
+    unit.until_counts(UnitPartitionCounts::default()).await;
+
+    let unclaimed = seek(&processor, &beta).await;
+    unit.until_counts(sought).await;
+    report_catalog(&processor, &[&beta]).await;
+    unit.until_counts(ONE_CLAIM).await;
+    let failed = ClaimProgress::Claimed {
+        key: beta.clone(),
+        result: Err(unit.lost_owner()),
+        offer: None,
+    };
+    report(&processor, failed).await;
+    assert_unanswered(unclaimed).await;
+    unit.until_counts(UnitPartitionCounts::default()).await;
+
+    let found = seek(&processor, &beta).await;
+    unit.until_counts(ONE_CLAIM).await;
+    report(&processor, installed_claim(&beta, 4)).await;
+    let places = timeout(WAIT, found)
+        .await
+        .expect("the claim brings the key's branch here")
+        .expect("the unit answers the statement");
+    assert!(
+        matches!(
+            places.as_slice(),
+            [StatePlace::Here {
+                state: UnitBranch::Running { .. },
+                own: false,
+            }]
+        ),
+        "the unit still knew the key's holder, and asked it for the key again"
+    );
+    processor.stop().await;
+}
+
 /// The unit's loop saves the lifecycle beside its other work. While the save waits for memory the
 /// unit answers and the claimed key's input waits. Once the lifecycle is stored, the input runs.
 #[nervix_primitives::test]
@@ -2215,6 +2350,12 @@ async fn a_dropped_unit_releases_the_input_of_a_claim_that_waits_for_its_lifecyc
 )]
 #[path = "processor_key_offer_tests.rs"]
 mod key_offers;
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_renewed_key_tests.rs"]
+mod renewed_keys;
 
 // These tests run their units on the runtime a node starts with, which a Shuttle build has none of.
 #[cfg(not(feature = "shuttle"))]

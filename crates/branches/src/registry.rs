@@ -101,6 +101,15 @@ where
         self.version = version;
     }
 
+    /// Lets the next lifetime that begins in this registry have a number of at least `first`.
+    pub fn number_from(&mut self, first: u64) {
+        if self.next_version() < first {
+            self.version = first
+                .checked_sub(1)
+                .verified("a number that another one lies below is not zero");
+        }
+    }
+
     pub fn snapshot_entries(&self) -> Vec<BranchSnapshotEntry<K>> {
         self.entries
             .iter()
@@ -555,6 +564,23 @@ mod tests {
         registry.insert_external_changed(2, timestamp(2, 0), 3, ());
         assert_eq!(registry.version(), 9);
         assert_eq!(registry.snapshot_entries().len(), 2);
+    }
+
+    #[test]
+    fn lifetimes_are_numbered_from_a_lowest_number_and_never_backwards() {
+        let mut registry = BranchRegistry::new();
+        registry.insert_changed(1, timestamp(1, 0), ());
+        registry.number_from(40);
+        registry.insert_changed(2, timestamp(2, 0), ());
+        registry.insert_changed(3, timestamp(3, 0), ());
+        // A registry that counted past the number goes on from where it is.
+        for passed in [0, 40, 42] {
+            registry.number_from(passed);
+        }
+        registry.insert_changed(4, timestamp(4, 0), ());
+        let numbers = [1, 2, 3, 4].map(|key| registry.incarnation_of(&key));
+        assert_eq!(numbers, [Some(1), Some(40), Some(41), Some(42)]);
+        assert_eq!(registry.version(), 42);
     }
 
     #[test]

@@ -1,0 +1,144 @@
+BEGIN;
+
+// The graph of the grown-topic scenario: what Nervix remembers of every customer under a parametrizer
+// whose partitions follow those of the Kafka topic the orders arrive in. A deduplicator remembers the
+// orders of a customer, and a row of the materialized relay grown_rows names one of them.
+// The junction in front of the deduplicator collects each customer's orders until they fill a batch. So
+// a short order waits there while a long one passes at once, and an order the producer wrote later, to
+// another partition of the topic, can reach the deduplicator before one that Nervix read earlier.
+// The source reads on without waiting for acknowledgements. Otherwise an order that waits in the
+// junction would hold back every later order of its partition.
+
+CREATE SCHEMA grown_order (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  order_name STRING,
+  placed_first STRING,
+  read_from I64,
+  content STRING
+);
+CREATE SCHEMA grown_key (
+  branch_name STRING
+);
+CREATE SCHEMA grown_order_name (
+  order_name STRING
+);
+CREATE SCHEMA grown_row (
+  branch_name STRING,
+  order_name STRING
+);
+CREATE SCHEMA grown_delivery (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  order_name STRING,
+  placed_first STRING,
+  read_from I64,
+  content STRING,
+  row_order STRING
+);
+
+CREATE WIRE JSON SCHEMA grown_order_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  order_name STRING,
+  placed_first STRING,
+  read_from INTEGER,
+  content STRING
+);
+CREATE WIRE JSON CODEC grown_order_json
+  FROM WIRE SCHEMA grown_order_wire
+  TO SCHEMA grown_order;
+CREATE WIRE JSON SCHEMA grown_delivery_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  order_name STRING,
+  placed_first STRING,
+  read_from INTEGER,
+  content STRING,
+  row_order STRING
+);
+CREATE WIRE JSON CODEC grown_delivery_json
+  FROM WIRE SCHEMA grown_delivery_wire
+  TO SCHEMA grown_delivery;
+
+CREATE PARAMETRIZER by_grown_key SCHEMA grown_key TTL 1h PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+CREATE RELAY grown_arrived SCHEMA grown_order PARAMETRIZED BY by_grown_key CAPACITY 16;
+CREATE RELAY grown_collected SCHEMA grown_order PARAMETRIZED BY by_grown_key CAPACITY 16;
+CREATE RELAY grown_accepted SCHEMA grown_order PARAMETRIZED BY by_grown_key CAPACITY 16;
+CREATE RELAY grown_rows SCHEMA grown_row PARAMETRIZED BY by_grown_key CAPACITY 16 WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+CREATE RELAY grown_delivered SCHEMA grown_delivery PARAMETRIZED BY by_grown_key CAPACITY 16;
+
+CREATE KAFKA CLIENT grown_source
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  };
+CREATE KAFKA CLIENT grown_destination
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+CREATE KAFKA TOPIC INGESTOR grown_in
+  FROM grown_source TOPIC 'chaos_grown_input' OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION MODE NO ACK ON QUIESCE SUSPEND
+  DECODE USING grown_order_json
+  TO grown_arrived
+    INHERIT ALL
+    PARAMETRIZED BY by_grown_key SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE JUNCTION grown_collect
+  FROM grown_arrived
+  ATTACHED
+  PARAMETRIZED BY by_grown_key
+  TO grown_collected
+    INHERIT ALL
+    FLUSH EACH 10m MAX BATCH SIZE 512B;
+
+CREATE DEDUPLICATOR grown_dedup
+  FROM grown_collected
+  ATTACHED
+  DEDUPLICATE ON SCHEMA grown_order_name
+  INHERIT order_name
+  MAX TIME 1h
+  PARAMETRIZED BY by_grown_key
+  TO grown_accepted
+    INHERIT ALL
+    FLUSH IMMEDIATE;
+
+// The orders of the rounds 0 and 2 write the customer's row, each in the partition it came from.
+CREATE JUNCTION grown_note
+  FROM grown_arrived
+  ATTACHED
+  FILTER WHERE input.sequence = 0 OR input.sequence = 2
+  PARAMETRIZED BY by_grown_key
+  TO grown_rows
+    INHERIT branch_name, order_name
+    FLUSH IMMEDIATE;
+
+// Every order that passed the deduplicator leaves with the order its customer's row names.
+CREATE JUNCTION grown_recall
+  FROM grown_accepted
+  ATTACHED
+  PARAMETRIZED BY by_grown_key
+  USING MATERIALIZED STATE grown_rows DEFAULT { branch_name = 'forgotten', order_name = 'forgotten' }
+  TO grown_delivered
+    INHERIT ALL
+    SET row_order = relay_state.grown_rows.order_name
+    FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER grown_out
+  FROM grown_delivered
+  INSTANCES PER PARTITION
+  ATTACHED
+  TO grown_destination TOPIC 'chaos_grown_output'
+    MODE ACK SEQUENTIAL ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING grown_delivery_json
+    PARTITION FROM BRANCH
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;

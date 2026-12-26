@@ -809,8 +809,9 @@ node's teardown cut, the replicated command that calls off or forces through a w
 operation with the outcome its own record keeps, and the replicated commands that install and
 rotate the cluster's continuation secret, together with the `ROTATE CONTINUATION SECRET` statement
 the replicated command records keep. The current fingerprint also covers the offer of a branch key by
-the unit that holds it outside its partition, and the time at which a holder releases a branch, which
-can be only while it is at rest.
+the unit that holds it outside its partition, the demand by which such a unit has a key claimed that
+its own input waits for, and the time at which a holder releases a branch, which can be only while it
+is at rest.
 
 Emitter statements exchanged through the control plane use explicit `KEY` expressions and
 `PARTITION FROM BRANCH`, and SQS FIFO groups have one expression shape. The current
@@ -1040,10 +1041,14 @@ Two commands wait for more than that, and neither can keep a stream from what it
 
 A processor's unit takes its steps in the order they arrive, so a forget can wait behind a release,
 and both can wait for a [planned move](data-plane-concurrency.md#moving-a-parametrizer-partition):
-a unit that holds a batch until such a move has ended takes no step before. A forget that a claim
-waits for, because an outdated copy of the key must go before its latest state is taken over,
-therefore travels on `state_claim` beside the releases. The forgets that follow a claim, for which
-only the end of the transition waits, travel on their own `state_forget` joint-stream lane.
+a unit that holds a batch until such a move has ended takes no step before. A forget that something
+else waits for therefore travels on `state_claim` beside the releases. A claim waits for one when an
+outdated copy of the key must go before its latest state is taken over. Input waits for one when the
+unit that is asked to forget a key [keeps older records of the key
+back](data-plane-concurrency.md#records-of-one-key-in-two-partitions): once that unit keeps as much
+as it may, the processor before it finds no room in the relay between them. The forgets that follow
+a claim, for which only the end of the transition waits, travel on their own `state_forget`
+joint-stream lane.
 
 Each command lane keeps the Commands payload bound, so large branch-table pages retain the same
 page size.
@@ -1072,6 +1077,13 @@ their caller's deadline when all slots of that subquota are leased. Every peer b
 connections, so a node's capacity for each subquota follows the peers it has, and a slow peer holds
 back only the work sent to it. Every admitted operation is counted in flight by direction and
 subquota until it resolves.
+
+A [demand for a partition key](data-plane-concurrency.md#records-of-one-key-in-two-partitions) travels
+on the `shared` command lane. Its answer waits for nothing: the receiving node answers at once, and
+the unit the demand names takes it and claims the key afterwards, on the `state_claim` lane. So
+however many keys the units of one node wait for, their demands keep none of those claims from
+starting. A demand has the payload bound of a claim, so every key that can be claimed can be
+demanded.
 
 An [offer of a partition key](data-plane-concurrency.md#keys-whose-records-never-arrive) travels on
 the `shared` management lane until the receiving unit has installed the key or given it up. A node
@@ -4111,8 +4123,12 @@ nothing yet, no holdings published, or the revision of the holdings published th
 registration and publication of a unit's holdings advances. A unit that refused a forget because a
 planned move froze it publishes its holdings once more when the freeze ends, so the refused step is
 taken again even when the move was cancelled and nothing else changed. The owner answers as soon as
-what a named unit publishes differs from what the request names, at once when it differs now, and
-answers with no unit when it stops. A step waits at the node that owned the holder when it joined.
+what a named unit publishes differs from what the request names, at once when it differs now. It
+goes on answering while it [saves what it holds](shutdown.md#saving-what-the-node-holds) to stop,
+because the save can wait for a record that only the asking node's claim lets go on. Once all its
+units have ended, it answers every question that is still open without naming a unit, so none of them
+holds up the end of its connections, and the asking node then asks the owner's next run. A step waits
+at the node that owned the holder when it joined.
 Once a planned move gave the holder to another node and that one refuses the step as well, the step
 joins the wait there. The request has the lifetime, the retries and the one-per-pair bound of
 [Awaited Materialized Units](#awaited-materialized-units); a holder this node owns is waited for on

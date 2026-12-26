@@ -594,8 +594,15 @@ Keys then move one at a time, when they are needed:
   outdated copy that nobody asks for any more. The copies other nodes keep for the holder go with
   its next regular save, as when any other branch ends, and not with the save the confirmation waits
   for. A holder that is itself being moved to another node forgets no key until that move is over.
-  Release and forget can be repeated. A forget that comes late leaves a key that an older record
-  has brought back to its former unit since.
+  Release and forget can be repeated.
+- After a topic grew, older records of a key can still arrive in its former partition while newer ones
+  already go to another. The first record that either partition reads decides where the key's branch
+  goes on. If it is a newer one, the branch moves with its state, and an older record begins a branch
+  of its own in the former partition. That record waits there until the state has left. If it is an
+  older one, the branch and its state stay, and a newer record begins a branch of its own in the new
+  partition. So a deduplicator drops a repeated record in the partition that has the key's state and
+  accepts it in the other one. [Records of one key in two
+  partitions](data-plane-concurrency.md#records-of-one-key-in-two-partitions) gives the protocol.
 - A backup that pauses the domain can be made at any moment of the change and does not wait for it.
   From the moment a node copies its state for the backup until the domain runs again, the node begins
   to take over only keys that a record needs, and leaves every key it takes over in its former unit
@@ -644,7 +651,9 @@ gives the protocol and its bounds.
 
 - **One owner.** Each unit has one primary owner at a time, and each key has one partition at a
   time. During a repartition exactly one unit may hold a direct parametrizer's key outside its
-  partition. An inherited key can lie in several, and a claim takes its newest copy.
+  partition. An inherited key can lie in several, and a claim takes its newest copy. Its producer can
+  also place the key in another partition while older records of it still wait. Both partitions then
+  have a branch of the key, and exactly one of the two goes on with its state.
 - **Order.** One key's records pass through one owner on each relay and one emitter instance, in
   order, with the publishing exceptions [Emitter instances](emitters.md#emitter-instances) lists.
   Records of different partitions have no order between them.

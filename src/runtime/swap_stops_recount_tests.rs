@@ -17,9 +17,7 @@
 
 use std::time::Duration;
 
-use nervix_models::{
-    DomainNodeRef, Model, NodeParametrization, ParametrizerPartitionEpoch, ScheduledDomain,
-};
+use nervix_models::{DomainNodeRef, ParametrizerPartitionEpoch, ScheduledDomain};
 use nervix_primitives::time::{sleep, timeout};
 
 use super::*;
@@ -32,7 +30,7 @@ use crate::{
         test_fixtures::{
             SilentOwner,
             node_worker_stack::on_a_node_worker_stack,
-            running_domain::{relay_services, swap_running_domain},
+            running_domain::{relay_services, swap_running_domain, tenant_window},
             scheduled_domains::scheduled_repartitioning,
         },
     },
@@ -67,19 +65,10 @@ fn schedule(
     epoch: &ParametrizerPartitionEpoch,
     counts_on: &str,
 ) -> ScheduledDomain {
-    let window = scheduled_statement(
-        "CREATE WINDOW PROCESSOR counts FROM incoming ATTACHED WIDTH 100 MESSAGES STEP 100 \
-         MESSAGES MAX STATE SIZE 1MiB UNPARAMETRIZED TO totals SET seq = COUNT(input.seq)",
-    );
-    let mut window = *window.node.config;
-    let Model::WindowProcessor(declared) = &mut window else {
-        panic!("the statement creates a window processor");
-    };
-    declared.parametrized_by = NodeParametrization::parametrized_by(named("by_tenant"));
     let followers = [
         test_tenant_relay("incoming", None),
         test_tenant_relay("totals", None),
-        window,
+        tenant_window(),
     ];
     let mut scheduled = scheduled_repartitioning(domain, epoch, "node-2", followers);
     let counts_on = named::<ClusterNodeName>(counts_on);

@@ -43,6 +43,24 @@ pub(crate) enum RuntimeStopStep {
     Stopped,
 }
 
+impl RuntimeStopStep {
+    /// Whether every unit of the runtime has ended, so what its units publish changes no more.
+    pub(in crate::runtime) fn every_unit_has_ended(&self) -> bool {
+        match self {
+            Self::NotStopping
+            | Self::ClientIngestorEndpoints
+            | Self::Ingestors { .. }
+            | Self::Execution { .. } => false,
+            Self::SnapshotWrites
+            | Self::EntityGates
+            | Self::RemoteAcknowledgementWatchers
+            | Self::CheckpointAnnouncements
+            | Self::BlockingCleanups
+            | Self::Stopped => true,
+        }
+    }
+}
+
 impl fmt::Display for RuntimeStopStep {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

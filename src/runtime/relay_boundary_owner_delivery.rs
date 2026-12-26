@@ -349,6 +349,86 @@ impl RelayBoundaryServices {
         }
     }
 
+    /// Whether this node owns `unit` under the installed owner routes.
+    pub(super) fn is_owned_locally(&self, unit: Unit) -> bool {
+        self.is_owned_by(
+            self.remote_dispatcher
+                .as_deref()
+                .map(RemoteDispatcher::local_node_id),
+            unit,
+        )
+    }
+
+    /// Admits a deferred swap-handoff batch to this node's owner buffer of `unit` using
+    /// [`OwnerEntry::Accepted`]. Unlike [`Self::enqueue_owner_batch_as`], if a concurrent swap
+    /// moved `unit` off this node while this call waited at the relay's gates, it returns
+    /// [`DeferredLocalAdmission::MovedElsewhere`] without refusing the batch's acknowledgements so
+    /// the drainer forwards it to the new remote owner.
+    pub(super) async fn enqueue_deferred_owner_batch(
+        &self,
+        batch: &RelayRecordBatch,
+        unit: Unit,
+    ) -> DeferredLocalAdmission {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let full = {
+                let dispatch_gate = self.fanout.dispatch_gate();
+                let _permits = self
+                    .pass_owner_gates(&dispatch_gate, unit, &batch.key, OwnerEntry::Accepted)
+                    .await;
+                let Some(buffer) = self.fanout.owner_buffer(unit) else {
+                    if self.is_dropped() {
+                        return DeferredLocalAdmission::Dropped;
+                    }
+                    if !self.is_owned_locally(unit) {
+                        return DeferredLocalAdmission::MovedElsewhere;
+                    }
+                    let _rejection =
+                        RelayRejection::refused(batch, RelayRefusal::OwnerBufferUnavailable);
+                    return DeferredLocalAdmission::Failed;
+                };
+                let admission = RelayOwnerAdmission::new(self.transit_for_unit(unit).clone());
+                let held_messages = self.fanout.held_messages();
+                held_messages.claim_borrowed(batch);
+                let held_bytes = batch.held_bytes();
+                match buffer.batches.publication().try_broadcast_with(|| {
+                    let mut held = batch.attached();
+                    held.claimed = true;
+                    held.relay_hold = RelayHeldMessages::admit_local(
+                        held_messages,
+                        held.message_count(),
+                        held_bytes,
+                    );
+                    held
+                }) {
+                    Ok(_departures) => {
+                        admission.accept();
+                        buffer.observe_length();
+                        return DeferredLocalAdmission::Admitted;
+                    }
+                    Err(RelayTryBroadcast::Full) => buffer,
+                    Err(RelayTryBroadcast::Closed(closed)) => {
+                        if self.is_dropped() {
+                            closed.batch.ack_success();
+                            return DeferredLocalAdmission::Dropped;
+                        }
+                        if !self.is_owned_locally(unit) {
+                            closed.batch.ack_success();
+                            return DeferredLocalAdmission::MovedElsewhere;
+                        }
+                        let _rejection = RelayRejection::returned(
+                            batch,
+                            &closed.batch,
+                            RelayRefusal::OwnerBufferUnavailable,
+                        );
+                        return DeferredLocalAdmission::Failed;
+                    }
+                }
+            };
+            full.batches.publication().wait_for_room().await;
+        }
+    }
+
     /// Delivers `batch` to the owner of `unit` on another node.
     ///
     /// The owner reports the batch's records alive to their sources once it has admitted them, and
