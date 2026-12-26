@@ -2,10 +2,9 @@
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Deciding which installed relays a revision repartitions, ending their owner tasks,
-//!   building their services for the new unit set on the same fan-out with the same subscribers,
-//!   installing them in the domain's routing and starting the owner task of each unit of the new
-//!   count this node owns.
+//! - **Owns.** Deciding which installed relays a revision repartitions, building their services for
+//!   the new unit set on the same fan-out with the same subscribers, installing them in the
+//!   domain's routing and starting the owner task of each unit of the new count this node owns.
 //! - **Depends on.** The installed execution and its relay services, the revision's activation
 //!   plan, branch presences and the relay owner task.
 //! - **Must not know.** Plexus text, transaction planning, consensus, or how keys move between
@@ -32,8 +31,9 @@ use nervix_models::{ClusterNodeName, DomainName, ModelKind, ModelName, NodeRef, 
 use nervix_primitives::sync::Arc;
 
 use super::{
-    ExecutionBuildError, ExecutionRevision, ExecutionStep, RelayPartitioning,
-    RelaySubscriptionDefinition, RelayUnitRef, Runtime, RuntimeError,
+    ExecutionBuildError, ExecutionRevision, ExecutionStep, RelayBoundaryServices,
+    RelayPartitioning, RelaySubscriptionDefinition, RelayUnitRef, ResolvedParametrization, Runtime,
+    RuntimeError,
     entity_swap_restore::{EntitySwapJournal, RelayRepartitionSwap},
 };
 
@@ -96,11 +96,19 @@ impl<'a> InstalledRegistrations<'a> {
     }
 }
 
+impl RelayBoundaryServices {
+    /// Whether `parametrization` divides this relay into other units than the ones these services
+    /// serve.
+    pub(super) fn is_repartitioned_by(&self, parametrization: &ResolvedParametrization) -> bool {
+        self.partitioning != RelayPartitioning::of(Some(parametrization))
+    }
+}
+
 impl Runtime {
     /// Gives every relay whose parametrizer's partition count `revision` changes new boundary
     /// services for the new count, and returns those relays. The swap's gate holds every producer
-    /// and consumer of them; the swap replaces those entities next, and they register with the new
-    /// services.
+    /// and consumer of them, and every owner of the previous count here has ended since; the swap
+    /// replaces those entities next, and they register with the new services.
     pub(super) async fn repartition_relays(
         &self,
         domain: &DomainName,
@@ -123,11 +131,10 @@ impl Runtime {
                 return Ok(BTreeSet::new());
             };
             for relay in revision.activation.relays.values() {
-                let desired = RelayPartitioning::of(Some(&relay.parametrization));
                 let Some(services) = execution.relay_services.get(&relay.name) else {
                     continue;
                 };
-                if services.partitioning != desired {
+                if services.is_repartitioned_by(&relay.parametrization) {
                     repartitioned.push((relay.clone(), services.clone()));
                 }
             }
@@ -136,44 +143,6 @@ impl Runtime {
         for (relay, previous) in repartitioned {
             nervix_primitives::task::consume_budget().await;
             let step = journal.record(RelayRepartitionSwap::new(relay.name.clone()));
-            let owner_tasks = {
-                let Some(mut execution) = self.inner.executions.get_mut(domain) else {
-                    return Err(execution_unavailable());
-                };
-                let units = execution
-                    .relay_owner_tasks
-                    .keys()
-                    .filter(|owned| owned.relay == relay.name)
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let mut tasks = Vec::with_capacity(units.len());
-                for owned in units {
-                    if let Some(task) = execution.relay_owner_tasks.remove(&owned) {
-                        tasks.push((owned.unit, task));
-                    }
-                }
-                tasks
-            };
-            // Every owner ends, even after one fails as it drains: each is waited for until it has
-            // ended, and a restore starts each of them again.
-            let mut drain_failure = None;
-            for (unit, task) in owner_tasks {
-                nervix_primitives::task::consume_budget().await;
-                let stopped = task.stop(self.graceful_task_stop()).await;
-                journal.step(step).record_owner_stopped(unit);
-                if let Err(error) = stopped
-                    && drain_failure.is_none()
-                {
-                    drain_failure = Some(error);
-                }
-            }
-            if let Some(error) = drain_failure {
-                return Err(error
-                    .change_context(ExecutionBuildError::DrainRelay {
-                        relay: relay.name.clone(),
-                    })
-                    .change_context(build()));
-            }
             let node = revision
                 .nodes
                 .get(&NodeRef::new(

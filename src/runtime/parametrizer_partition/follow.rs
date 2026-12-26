@@ -64,7 +64,7 @@ impl FollowedPartition {
         else {
             return;
         };
-        let changes = service.changes();
+        let changes = service.decisions();
         self.followed = Some(FollowedService { service, changes });
     }
 

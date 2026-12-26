@@ -1,9 +1,13 @@
-//! Bounded selection from an immutable materialized relay generation.
+//! What one unit of a materialized relay holds: its complete counts, and its keys while the
+//! relay's partitions move.
 //!
 //! Layer: data plane.
-//! - **Owns.** Capturing native row views, complete selected counts and owner-side page selection.
-//! - **Depends on.** Typed placements, immutable Arrow generations and bounded execution.
-//! - **Must not know.** Models, Plexus, sessions, Row frames or presentation formats.
+//! - **Owns.** Walking one unit's installed or stored records for an operator's count, and the
+//!   memory a listing of their keys takes.
+//! - **Depends on.** Typed placements, the relay's published state, the stored copy of one unit's
+//!   state and bounded execution.
+//! - **Must not know.** Models, Plexus, sessions, how a table's rows are read or how counts are
+//!   presented.
 
 #![cfg_attr(
     nervix_lint,
@@ -13,167 +17,51 @@
     nervix_lint,
     nervix::context(
         observer,
-        reason = "operator inspections capture installed row views on explicit request"
+        reason = "operator inspections walk published rows on explicit request"
     )
 )]
 
+use std::collections::BTreeMap;
+
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::{AdmissionError, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation};
+use meticulous::OptionExt as _;
+use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation};
+use nervix_interconnect::MaterializedPartitionFilter;
 use nervix_models::{
-    BranchKeyFingerprint, DomainName, ModelKind, RelayName, StateInspectionBranchSelection,
-    StateInspectionCounts, StateInspectionStage, Unit,
+    BranchKeyFingerprint, DomainName, ModelKind, NodeRef, ParametrizerName,
+    ParametrizerPartitionEpoch, RelayName, ResolvedParametrization, StateInspectionCounts,
+    StateInspectionKeyCatalog, StatePartitioning, Unit,
 };
+use nervix_primitives::sync::{Arc, StdArc};
 
 use super::{
-    MaterializedGeneration, MaterializedGenerationRecord, RestoredMaterializedSnapshot, Runtime,
-    RuntimeStateKind, Timestamp,
-    materialized_snapshot::ResidentEncodingPlan,
-    state_table_filter::{
-        ChunkColumns, CompiledStateTableFilter, STATE_TABLE_FILTER_CHUNK_ROWS,
-        StateTableFilterError,
-    },
+    BranchKey, DomainRoutingSnapshot, Runtime, RuntimeStateKind, RuntimeStatePlacement,
+    processor_state_inspection::held_row_bytes, state_count::StateCount,
 };
-use crate::runtime_schema::batch_payload_bytes;
+use crate::runtime_schema::RuntimeRow;
 
 #[cfg(test)]
-#[path = "state_inspection_read_publication_tests.rs"]
-mod publication_tests;
-
-#[cfg(test)]
-#[path = "state_inspection_read_cost_tests.rs"]
-mod cost_tests;
+#[path = "state_inspection_read_tests.rs"]
+mod tests;
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum StatePageReadError {
+pub(crate) enum StateCountError {
     #[error("the materialized state assignment is not ready")]
     NotReady,
-    #[error("the state page could not obtain bounded execution or memory")]
+    #[error("the count could not obtain bounded execution or memory")]
     Admission,
     #[error("the stored generation could not be read")]
     Stored,
-    #[error("the continuation position does not belong to this generation")]
-    Position,
-    #[error("one selected row exceeds the page byte bound")]
-    RowTooLarge,
-    #[error("the read may include a row the unit released to the unit that claims it")]
-    Moving,
-    #[error("capturing the unit's state takes more memory than this node could ever hold")]
-    CaptureTooLarge,
-    #[error("evaluating the state-table WHERE filter failed")]
-    Filter,
+    #[error("the keys of the unit take more memory than their reader keeps for them")]
+    KeysTooLarge,
+    #[error("the keys of the unit changed since their reader learned of them")]
+    KeysChanged,
 }
 
-/// Owner-side compiled `WHERE` filter for a materialized relay's `record` table.
-pub(crate) struct MaterializedStateTableFilter {
-    pub(crate) filter: CompiledStateTableFilter,
-    pub(crate) partition: u32,
-    /// How many fields the relay's record has: the table's two watermark columns follow them.
-    pub(crate) payload_columns: usize,
-    pub(crate) now: Timestamp,
-}
-
-/// Effective owner-side bounds after the coordinator and local capability checks.
-pub(crate) struct MaterializedPageBounds {
-    pub(crate) rows: usize,
-    pub(crate) bytes: u64,
-}
-
-/// One owner's bounded row selection.
-pub(crate) struct MaterializedPageQuery {
-    pub(crate) unit: Unit,
-    pub(crate) selection: StateInspectionBranchSelection,
-    pub(crate) after: Option<(Option<BranchKeyFingerprint>, u64)>,
-    pub(crate) bounds: MaterializedPageBounds,
-    /// Optional owner-side VM `WHERE` predicate. When `None`, zero VM work is performed.
-    pub(crate) where_filter: Option<MaterializedStateTableFilter>,
-    /// What selecting the page's rows also sets aside for the reply that carries them.
-    pub(crate) reply: MaterializedPageReply,
-}
-
-/// How a materialized page reaches its reader, which decides what selecting its rows also sets
-/// aside.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MaterializedPageReply {
-    /// This node presents the page itself and writes its rows as Row frames: nothing is set aside.
-    Local,
-    /// Another node reads the page, which travels as a descriptor and a native snapshot container.
-    /// The page sets aside `descriptor` ahead, for encoding its descriptor and framing its stream,
-    /// and every row it selects sets aside what encoding that row into the container adds.
-    Remote { descriptor: u64 },
-}
-
-impl MaterializedPageReply {
-    /// The bulk share a page of at most `max_rows` rows and `max_bytes` bytes starts its capture
-    /// from. Every charge a page this node presents, or one that returns no row, takes is
-    /// required, so it starts from the least share and a capture whose share has no room for one
-    /// runs again within the share it needed. A page another node reads starts from the room the
-    /// class has free now ([`Executor::memory`]), up to the most its reply takes by its own
-    /// charges: its container's encoding of `max_rows` rows of `schema` and `max_bytes` of their
-    /// columns, and the descriptor it sets aside ahead. Its rows after the first are optional, so a page whose share has no room for
-    /// one ends before it.
-    pub(crate) fn initial_share(
-        self,
-        executor: &Executor,
-        schema: &arrow_schema::SchemaRef,
-        max_rows: u64,
-        max_bytes: u64,
-    ) -> u64 {
-        let Self::Remote { descriptor } = self else {
-            return 1;
-        };
-        if max_rows == 0 {
-            return 1;
-        }
-        let free = executor.memory(MemoryClass::Bulk).available_bytes();
-        // A bound past what the plan can count is past the class, whose free room alone then
-        // bounds the share.
-        let container = match ResidentEncodingPlan::bound(executor, schema, max_rows, max_bytes) {
-            Ok(container) => container,
-            Err(_past_the_class) => return free.max(1),
-        };
-        let Some(most) = container.checked_add(descriptor) else {
-            return free.max(1);
-        };
-        most.min(free).max(1)
-    }
-}
-
-/// What a page another node reads set aside for its reply.
-pub(crate) struct MaterializedReplyMemory {
-    /// Encodes the descriptor and frames the stream.
-    pub(crate) descriptor: Reservation,
-    /// Encodes the container of the selected rows: what [`ResidentEncodingPlan`] names for them.
-    pub(crate) container: Reservation,
-}
-
-pub(crate) struct MaterializedInspectionPage {
-    pub(crate) fingerprint: [u8; 32],
-    pub(crate) counts: StateInspectionCounts,
-    pub(crate) stage: StateInspectionStage,
-    pub(crate) generation: MaterializedGeneration,
-    pub(crate) offset: u64,
-    pub(crate) last_branch: Option<BranchKeyFingerprint>,
-    pub(crate) more: bool,
-    /// For filtered reads, the zero-based examined index of each returned record in order.
-    pub(crate) examined_offsets: Vec<u64>,
-    /// What the page set aside for the reply another node reads it through; absent for a page this
-    /// node presents.
-    pub(crate) reply: Option<MaterializedReplyMemory>,
-    _metadata: Reservation,
-    // Stored columns retain their decode admission while the page shares their Arrow arrays.
-    _stored: Option<RestoredMaterializedSnapshot>,
-}
-
-pub(crate) struct MaterializedStateCapture {
-    pub(crate) page: MaterializedInspectionPage,
-    /// While the relay's parametrizer moves keys between units, the stamp of the moves the unit
-    /// took part in, loaded before the page captured the unit's rows; absent outside a
-    /// transition.
-    pub(crate) partition_moves: Option<u64>,
-}
+type CountResult<T> = Result<T, Report<StateCountError>>;
 
 impl Runtime {
-    pub(crate) fn inspection_executor(&self) -> &nervix_execution::Executor {
+    pub(crate) fn inspection_executor(&self) -> &Executor {
         &self.inner.executor
     }
 
@@ -181,1129 +69,440 @@ impl Runtime {
         self.inner.inspection_settings
     }
 
-    /// The bulk share a page of `relay`'s materialized state in `domain` starts its capture from,
-    /// by [`MaterializedPageReply::initial_share`] for the relay's schema. A relay this node has not
-    /// installed starts from the least share; its capture refuses it as not ready.
-    pub(crate) fn materialized_page_share(
+    /// Counts every record `unit` of `relay` holds on this node and what they take, except the
+    /// copies `filter` leaves to another unit while the relay's partitions move.
+    ///
+    /// The count copies nothing and holds up no work on the state: it reads the one publication of
+    /// the unit's branches it finds, and each branch's row as it stands when its turn comes.
+    pub(crate) async fn count_materialized_state(
         &self,
         executor: &Executor,
         domain: &DomainName,
         relay: &RelayName,
-        reply: MaterializedPageReply,
-        max_rows: u64,
-        max_bytes: u64,
-    ) -> u64 {
-        let Some(routing) = self.domain_routing(domain) else {
-            return 1;
-        };
-        let routing = routing.load_full();
-        let Some(spec) = routing.materialized_stream_specs.get(relay) else {
-            return 1;
-        };
-        reply.initial_share(executor, &spec.schema, max_rows, max_bytes)
-    }
-
-    /// Captures one unit's materialized records and selects a bounded page of them, taking every
-    /// charge through `executor`.
-    ///
-    /// The caller runs the capture within allowances of the state-read and bulk classes
-    /// (`Executor::within_allowance`): every charge the capture requires draws from a share the
-    /// caller waited for while it held nothing, and a capture whose share has no room for one runs
-    /// again within the share it needed. The capture first counts the unit's records, then takes
-    /// everything capturing and selecting them requires: the views it copies, the identities of
-    /// their states, the largest state's own capture, the selected page's views and, for a page
-    /// another node reads, the reply's descriptor. Records added after
-    /// they were counted grow those charges, as required. A capture the whole bulk class could
-    /// never hold is refused at once. A page another node reads also sets aside, for every row it
-    /// selects, what encoding that row into its container adds: its first row is required, and
-    /// every later row is optional, taken only while the share has room for it now, so the page
-    /// ends early, with its continuation and complete counts, where the share's room ends.
-    ///
-    /// While the relay's parametrizer moves keys between units, the page answers only for the rows
-    /// the unit holds and has not released: it loads the unit's moves fence before it captures
-    /// anything, refuses a read that may include a row the unit released, refuses a page during
-    /// which the unit took part in a move, and reports the fence's stamp so the reader detects a
-    /// move between this page and another unit's.
-    pub(crate) async fn capture_materialized_state_page(
-        &self,
-        executor: &Executor,
-        domain: &DomainName,
-        relay: &RelayName,
-        query: MaterializedPageQuery,
-    ) -> Result<MaterializedStateCapture, Report<StatePageReadError>> {
-        let fenced = nervix_models::DomainNodeUnitRef::new(
-            nervix_models::DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, relay.clone()),
-            query.unit,
-        );
-        let fence = self.unit_moves_fence(&fenced);
-        let partition_moves = match &fence {
-            Some(fence) if !fence.admits(&query.selection) => {
-                return Err(Report::new(StatePageReadError::Moving));
-            }
-            Some(fence) => Some(fence.moves()),
-            None => None,
-        };
-        let mut capture = self
-            .capture_unit_materialized_state_page(executor, domain, relay, query)
+        unit: Unit,
+        filter: Option<MaterializedPartitionFilter>,
+    ) -> CountResult<StateInspectionCounts> {
+        let count = RecordCount::new(filter);
+        let count = self
+            .visit_unit_records(executor, domain, relay, unit, count)
             .await?;
-        if !self.unit_moves_held(&fenced, fence.as_ref()) {
-            return Err(Report::new(StatePageReadError::Moving));
-        }
-        capture.partition_moves = partition_moves;
-        Ok(capture)
+        count.finish()
     }
 
-    /// Captures one unit's materialized records and selects a bounded page of them.
-    async fn capture_unit_materialized_state_page(
+    /// Names the key of every record `unit` of `relay` holds on this node, within `max_bytes` of
+    /// memory. The caller runs it within an allowance of the bulk class: the catalog's charge draws
+    /// from a share the caller waited for while it held nothing.
+    pub(crate) async fn materialized_key_catalog(
         &self,
         executor: &Executor,
         domain: &DomainName,
         relay: &RelayName,
-        query: MaterializedPageQuery,
-    ) -> Result<MaterializedStateCapture, Report<StatePageReadError>> {
+        unit: Unit,
+        max_bytes: u64,
+    ) -> CountResult<StateInspectionKeyCatalog> {
+        let form = self.key_catalog_form(domain, relay)?;
+        let charge = executor
+            .reserve(MemoryClass::Bulk, 1)
+            .await
+            .change_context(StateCountError::Admission)?;
+        let listing = KeyListing {
+            form,
+            catalog: form.catalog(),
+            expected: 0,
+            max_bytes,
+            charge,
+        };
+        let listing = self
+            .visit_unit_records(executor, domain, relay, unit, listing)
+            .await?;
+        Ok(listing.catalog)
+    }
+
+    /// The form that holds every key a unit of `relay` can have on this node.
+    fn key_catalog_form(
+        &self,
+        domain: &DomainName,
+        relay: &RelayName,
+    ) -> CountResult<KeyCatalogForm> {
+        let not_ready = || Report::new(StateCountError::NotReady);
+        let execution = self.inner.executions.get(domain).ok_or_else(not_ready)?;
+        let revision = &execution.revision;
+        let relay = NodeRef::new(ModelKind::Relay, relay.clone());
+        let installed = revision.nodes.get(&relay).ok_or_else(not_ready)?;
+        Ok(KeyCatalogForm::of(
+            installed.resolved_parametrization.as_ref(),
+            &revision.partition_epochs,
+        ))
+    }
+
+    /// Shows `visitor` every record this node holds for `unit` of `relay`: those of the states
+    /// installed for the unit or, when the domain is stopped, those this node last stored.
+    async fn visit_unit_records<V: RecordVisitor>(
+        &self,
+        executor: &Executor,
+        domain: &DomainName,
+        relay: &RelayName,
+        unit: Unit,
+        visitor: V,
+    ) -> CountResult<V> {
         let placement = self
             .owner_state_placement_for_unit(
                 domain,
                 RuntimeStateKind::MaterializedRelay,
                 ModelKind::Relay,
                 relay,
-                query.unit,
+                unit,
                 None,
             )
-            .change_context(StatePageReadError::NotReady)?;
+            .change_context(StateCountError::NotReady)?;
         let routing = self
             .domain_routing(domain)
-            .ok_or_else(|| Report::new(StatePageReadError::NotReady))?
+            .ok_or_else(|| Report::new(StateCountError::NotReady))?
             .load_full();
-        let spec = routing
-            .materialized_stream_specs
-            .get(relay)
-            .ok_or_else(|| Report::new(StatePageReadError::NotReady))?;
-        let schema = spec.schema.clone();
-        let executor = executor.clone();
-        let census = UnitCensus::count(&executor, &routing, relay, query.unit).await?;
-        let memory = CaptureMemory::admit(&executor, &census, &query).await?;
-        let CaptureMemory {
-            views,
-            sources: source_charge,
-            state: state_charge,
-            selection: selection_memory,
-        } = memory;
-        let captured_routing = routing.clone();
-        let captured_relay = relay.clone();
-        let captured_schema = schema.clone();
-        let unit = query.unit;
-        let captured = executor
-            .run(CpuForm::Behind(CpuSemaphore::Control), views, move |mut charge, cancellation| {
-                let reads = captured_routing
-                    .materialized_stream_reads
-                    .get(&captured_relay)
-                    .ok_or_else(|| Report::new(StatePageReadError::NotReady))?;
-                let mut records = Vec::with_capacity(census.records);
-                #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "materialized or emitter state groups its data by branch; move it to the branch in https://app.clickup.com/t/86bd1z3bd"))]
-                let mut sources = Vec::with_capacity(census.states);
-                let mut source_charge = source_charge;
-                let mut state_charge = Some(state_charge);
-                reads.visit_unit_states(unit, |branch, state| {
-                    cancellation
-                        .check()
-                        .change_context(StatePageReadError::Admission)?;
-                    let admitted = state_charge
-                        .take()
-                        .ok_or_else(|| Report::new(StatePageReadError::Admission))?;
-                    // Keep the generation and its admission in one owner: tuple fields drop in
-                    // order, so row-view metadata is freed before its charge is released.
-                    let captured = state
-                        .capture_for_inspection(admitted)
-                        .change_context(StatePageReadError::Admission)?;
-                    let generation = &captured.0;
-                    reserve_views(&mut records, generation.records().len(), &mut charge)?;
-                    records.extend_from_slice(generation.records());
-                    reserve_views(&mut sources, 1, &mut source_charge)?;
-                    sources.push((
-                        branch.map(|branch| branch.fingerprint()),
-                        state.inspection_instance(),
-                        generation.revision(),
-                        generation.fence(),
-                        generation.branch_generation(),
-                    ));
-                    let (generation, admitted) = captured;
-                    drop(generation);
-                    state_charge = Some(admitted);
-                    Ok::<_, Report<StatePageReadError>>(())
-                })?;
-                if sources.is_empty() {
-                    return Ok(None);
-                }
-                records.sort_unstable_by(|a, b| {
-                    super::BranchKey::canonical_order(&a.branch, &b.branch)
-                });
-                sources.sort_unstable();
-                let mut digest = nervix_crypto::digest::Sha256::new();
-                digest.update(b"nervix/state-inspection/unit-generations");
-                let mut revision = 0;
-                let mut fence = 0;
-                let mut generation = 0;
-                for (branch, instance, rev, source_fence, membership) in sources {
-                    match branch {
-                        Some(branch) => {
-                            digest.update(&[1]);
-                            digest.update(branch.fingerprint());
-                        }
-                        None => digest.update(&[0]),
-                    }
-                    digest.update(&instance.to_be_bytes());
-                    digest.update(&rev.to_be_bytes());
-                    digest.update(&source_fence.to_be_bytes());
-                    digest.update(&membership.to_be_bytes());
-                    revision = revision.max(rev);
-                    fence = fence.max(source_fence);
-                    generation = generation.max(membership);
-                }
-                Ok::<_, Report<StatePageReadError>>(Some(PageSource {
-                    generation: MaterializedGeneration::new(
-                        revision,
-                        fence,
-                        generation,
-                        captured_schema,
-                        records,
-                    ),
-                    views: charge,
-                    stored: StoredSource::Live,
-                    sources: digest.finish(),
-                }))
-            })
-            .await
-            .change_context(StatePageReadError::Admission)??;
-        let source = match captured {
-            Some(captured) => captured,
-            None => {
-                self.stored_page_source(&executor, &placement, &schema)
-                    .await?
-            }
-        };
-        let selection = PageSelection {
+        let visible = VisibleRecords {
             runtime: self.clone(),
             routing,
             placement,
-            schema,
-            query,
-            memory: selection_memory,
         };
-        if selection.query.where_filter.is_some() {
-            return selection.select_filtered(&executor, source).await;
-        }
-        executor
-            .run(
-                CpuForm::Behind(CpuSemaphore::Control),
-                source.views,
-                move |views, cancellation| {
-                    selection.select(
-                        source.generation,
-                        source.stored,
-                        source.sources,
-                        views,
-                        cancellation,
-                    )
-                },
-            )
-            .await
-            .change_context(StatePageReadError::Admission)?
-    }
-
-    /// The records this node last persisted for `placement`, for a unit with no installed state
-    /// here.
-    async fn stored_page_source(
-        &self,
-        executor: &Executor,
-        placement: &super::RuntimeStatePlacement,
-        schema: &nervix_primitives::sync::StdArc<arrow_schema::Schema>,
-    ) -> Result<PageSource, Report<StatePageReadError>> {
-        let stored = self
-            .open_stored_materialized_snapshot(executor, None, placement)
-            .await
-            .change_context(StatePageReadError::Stored)?;
-        let count = match &stored {
-            Some(stored) => stored.records.len(),
-            None => 0,
-        };
-        let bytes = count
-            .checked_mul(std::mem::size_of::<MaterializedGenerationRecord>())
-            .ok_or_else(|| Report::new(StatePageReadError::Admission))?;
-        let views = executor
-            .reserve(
-                MemoryClass::Bulk,
-                u64::try_from(bytes)
-                    .map_err(|_| Report::new(StatePageReadError::Admission))?
-                    .max(1),
-            )
-            .await
-            .change_context(StatePageReadError::Admission)?;
-        let generation = match &stored {
-            Some(stored) => MaterializedGeneration::new(
-                stored.revision,
-                stored.fence,
-                stored.branch_generation,
-                schema.clone(),
-                stored
-                    .records
-                    .iter()
-                    .map(|record| MaterializedGenerationRecord {
-                        _identity: None,
-                        branch: record.branch.clone(),
-                        row: record.row.clone(),
-                    })
-                    .collect(),
-            ),
-            None => MaterializedGeneration::new(0, 0, 0, schema.clone(), Vec::new()),
-        };
-        Ok(PageSource {
-            generation,
-            views,
-            stored: StoredSource::Stored(stored),
-            sources: [0; 32],
-        })
-    }
-}
-
-/// What one unit's installed states hold, counted before any of them is captured.
-#[derive(Debug, Clone, Copy)]
-struct UnitCensus {
-    /// The unit's states.
-    states: usize,
-    /// The records they hold together.
-    records: usize,
-    /// The most records any one of them holds, which capturing that state copies at once.
-    largest: usize,
-}
-
-impl UnitCensus {
-    /// Counts `unit`'s installed states of `relay` and their records, holding nothing but the job.
-    async fn count(
-        executor: &Executor,
-        routing: &nervix_primitives::sync::StdArc<super::DomainRoutingSnapshot>,
-        relay: &RelayName,
-        unit: Unit,
-    ) -> Result<Self, Report<StatePageReadError>> {
-        let routing = routing.clone();
         let relay = relay.clone();
-        // The census holds nothing else, so its job waits for the room it takes.
-        let job = executor
-            .reserve(MemoryClass::Bulk, 1)
+        let (visible, visitor, installed) = run_count(executor, move |cancellation| {
+            let mut visitor = visitor;
+            let installed = visible.visit_installed(&relay, unit, &mut visitor, cancellation)?;
+            Ok((visible, visitor, installed))
+        })
+        .await?;
+        if installed {
+            return Ok(visitor);
+        }
+        // The copy a running domain's node stored can be from before the unit was here last.
+        if !self.has_stopped_execution(domain) {
+            return Err(Report::new(StateCountError::NotReady));
+        }
+        let stored = self
+            .open_stored_materialized_snapshot(executor, None, &visible.placement)
             .await
-            .change_context(StatePageReadError::Admission)?;
-        executor
-            .run(
-                CpuForm::Behind(CpuSemaphore::Control),
-                job,
-                move |_job, cancellation| {
-                    let reads = routing
-                        .materialized_stream_reads
-                        .get(&relay)
-                        .ok_or_else(|| Report::new(StatePageReadError::NotReady))?;
-                    let mut census = Self {
-                        states: 0,
-                        records: 0,
-                        largest: 0,
-                    };
-                    reads.visit_unit_states(unit, |_branch, state| {
-                        cancellation
-                            .check()
-                            .change_context(StatePageReadError::Admission)?;
-                        let records = state.inspection_records();
-                        census.states = census
-                            .states
-                            .checked_add(1)
-                            .ok_or_else(|| Report::new(StatePageReadError::CaptureTooLarge))?;
-                        census.records = census
-                            .records
-                            .checked_add(records)
-                            .ok_or_else(|| Report::new(StatePageReadError::CaptureTooLarge))?;
-                        census.largest = census.largest.max(records);
-                        Ok::<_, Report<StatePageReadError>>(())
-                    })?;
-                    Ok(census)
-                },
-            )
-            .await
-            .change_context(StatePageReadError::Admission)?
-    }
-}
-
-/// The bytes `count` values of `T` take.
-fn bytes_of<T>(count: usize) -> Result<u64, Report<StatePageReadError>> {
-    let bytes = count
-        .checked_mul(std::mem::size_of::<T>())
-        .ok_or_else(|| Report::new(StatePageReadError::CaptureTooLarge))?;
-    u64::try_from(bytes).map_err(|_| Report::new(StatePageReadError::CaptureTooLarge))
-}
-
-/// What selecting a page of `records` captured records takes: the selected views, at most
-/// `rows` of them.
-struct SelectionNeed {
-    selected: u64,
-}
-
-impl SelectionNeed {
-    /// The need for a page of at most `rows` rows.
-    fn of(records: usize, rows: usize) -> Result<Self, Report<StatePageReadError>> {
-        let too_large = || Report::new(StatePageReadError::CaptureTooLarge);
-        let selected = rows
-            .min(records)
-            .checked_mul(
-                std::mem::size_of::<MaterializedGenerationRecord>()
-                    + std::mem::size_of::<std::ops::Range<usize>>(),
-            )
-            .ok_or_else(too_large)?;
-        let selected = u64::try_from(selected).map_err(|_| too_large())?.max(1);
-        Ok(Self { selected })
-    }
-}
-
-/// The memory a capture admits ahead, split by what spends it.
-struct CaptureMemory {
-    /// The views the capture copies.
-    views: Reservation,
-    /// The identities of the captured states.
-    sources: Reservation,
-    /// One state's own capture at a time.
-    state: Reservation,
-    /// What selecting the page takes.
-    selection: SelectionMemory,
-}
-
-/// The memory selecting a page draws on.
-struct SelectionMemory {
-    selected: Reservation,
-    /// For a page another node reads, its descriptor's share.
-    descriptor: Option<Reservation>,
-}
-
-impl CaptureMemory {
-    /// Admits everything capturing the counted unit and selecting its page takes, holding nothing
-    /// while it waits for room. A capture the whole class could never hold is refused at once.
-    async fn admit(
-        executor: &Executor,
-        census: &UnitCensus,
-        query: &MaterializedPageQuery,
-    ) -> Result<Self, Report<StatePageReadError>> {
-        let too_large = || Report::new(StatePageReadError::CaptureTooLarge);
-        let views = bytes_of::<MaterializedGenerationRecord>(census.records)?;
-        // Each captured state's branch, instance, revision, fence and branch generation.
-        let sources =
-            bytes_of::<(Option<BranchKeyFingerprint>, u64, u64, u64, u64)>(census.states)?;
-        let state = bytes_of::<MaterializedGenerationRecord>(census.largest)?;
-        let selection = SelectionNeed::of(census.records, query.bounds.rows)?;
-        let descriptor = match query.reply {
-            MaterializedPageReply::Local => 0,
-            MaterializedPageReply::Remote { descriptor } => descriptor,
+            .change_context(StateCountError::Stored)?;
+        let Some(stored) = stored else {
+            return Ok(visitor);
         };
-        let mut total = views;
-        for part in [sources, state, selection.selected, descriptor] {
-            total = total.checked_add(part).ok_or_else(too_large)?;
-        }
-        let admitted = match executor.reserve(MemoryClass::Bulk, total.max(1)).await {
-            Ok(admitted) => admitted,
-            Err(refusal) => {
-                if let AdmissionError::ExceedsBudget { .. } = refusal.current_context() {
-                    return Err(refusal.change_context(StatePageReadError::CaptureTooLarge));
-                }
-                return Err(refusal.change_context(StatePageReadError::Admission));
+        run_count(executor, move |cancellation| {
+            let mut visitor = visitor;
+            visitor.expect(stored.records.len())?;
+            for record in &stored.records {
+                visible.visit(
+                    &record.branch,
+                    &record.row,
+                    Holding::Stored,
+                    &mut visitor,
+                    cancellation,
+                )?;
             }
-        };
-        let split = |charge: Reservation, bytes: u64| {
-            charge
-                .split(bytes)
-                .change_context(StatePageReadError::Admission)
-        };
-        let (views, rest) = split(admitted, views)?;
-        let (sources, rest) = split(rest, sources)?;
-        let (state, rest) = split(rest, state)?;
-        let (selected, rest) = split(rest, selection.selected)?;
-        let descriptor = match query.reply {
-            MaterializedPageReply::Local => None,
-            MaterializedPageReply::Remote { .. } => Some(rest),
-        };
-        Ok(Self {
-            views,
-            sources,
-            state,
-            selection: SelectionMemory {
-                selected,
-                descriptor,
-            },
+            Ok(visitor)
         })
+        .await
     }
 }
 
-/// Where a page's records come from.
-enum StoredSource {
-    /// The installed states, captured live.
-    Live,
-    /// What this node last persisted, kept open while the page shares its columns.
-    Stored(Option<RestoredMaterializedSnapshot>),
-}
-
-/// The records a page selects from, with the memory their views hold.
-struct PageSource {
-    generation: MaterializedGeneration,
-    views: Reservation,
-    stored: StoredSource,
-    /// The digest of the captured states' identities.
-    sources: [u8; 32],
-}
-
-/// One page's selection from its captured records.
-struct PageSelection {
-    runtime: Runtime,
-    routing: nervix_primitives::sync::StdArc<super::DomainRoutingSnapshot>,
-    placement: super::RuntimeStatePlacement,
-    schema: nervix_primitives::sync::StdArc<arrow_schema::Schema>,
-    query: MaterializedPageQuery,
-    memory: SelectionMemory,
-}
-
-/// What a page another node reads has set aside so far for its container, and the plan of what
-/// encoding its selected rows takes.
-struct ReplySetAside {
-    plan: ResidentEncodingPlan,
-    container: Reservation,
-}
-
-impl ReplySetAside {
-    /// Sets aside what encoding `record` into the container adds. The page's `first` row is
-    /// required: its part grows the container's charge, and a share without room for it runs the
-    /// capture again within a larger one. Every later row is optional: it joins only while the
-    /// share has room for its part now, and `Ok(false)` ends the page before it. A record whose
-    /// columns no container section can hold is too large.
-    fn admit(
-        &mut self,
-        record: &MaterializedGenerationRecord,
-        first: bool,
-    ) -> Result<bool, Report<StatePageReadError>> {
-        let next = self
-            .plan
-            .with(record)
-            .change_context(StatePageReadError::RowTooLarge)?;
-        let need = next
-            .need()
-            .change_context(StatePageReadError::RowTooLarge)?;
-        if first {
-            self.container
-                .grow_to(need)
-                .change_context(StatePageReadError::Admission)?;
-        } else if self.container.try_grow_to(need).is_err() {
-            return Ok(false);
-        }
-        self.plan = next;
-        Ok(true)
-    }
-}
-
-impl PageSelection {
-    /// Selects the page from `generation`, the unit's captured records in canonical order, whose
-    /// views `views` holds until the selection ends.
-    fn select(
-        self,
-        generation: MaterializedGeneration,
-        stored: StoredSource,
-        sources: [u8; 32],
-        views: Reservation,
-        cancellation: &nervix_execution::Cancellation,
-    ) -> Result<MaterializedStateCapture, Report<StatePageReadError>> {
-        let PageSelection {
-            runtime,
-            routing,
-            placement,
-            schema,
-            query,
-            memory,
-        } = self;
-        let SelectionMemory {
-            selected: mut metadata,
-            descriptor,
-        } = memory;
-        // A unit that grew since it was counted, or a stored unit, selects from more records than
-        // were admitted: the rest of its selection takes its room from the pool at once.
-        let need = SelectionNeed::of(generation.records().len(), query.bounds.rows)?;
-        metadata
-            .grow_to(need.selected)
-            .change_context(StatePageReadError::Admission)?;
-        let (descriptor, reply) = match descriptor {
-            Some(descriptor) => {
-                let (container, descriptor) = descriptor
-                    .split(0)
-                    .change_context(StatePageReadError::Admission)?;
-                let plan = ResidentEncodingPlan::new(runtime.inspection_executor(), &schema)
-                    .change_context(StatePageReadError::Admission)?;
-                let reply = ReplySetAside { plan, container };
-                (Some(descriptor), Some(reply))
-            }
-            None => (None, None),
-        };
-        let mut walk = PageWalk::new(
-            query,
-            &placement,
-            sources,
-            generation.records().len(),
-            matches!(stored, StoredSource::Live),
-            reply,
-        );
-        for record in generation.records() {
-            cancellation
-                .check()
-                .change_context(StatePageReadError::Admission)?;
-            if !runtime.materialized_stream_key_is_visible(
-                Some(&routing),
-                &placement,
-                &record.branch,
-            ) {
-                continue;
-            }
-            walk.visit(record)?;
-        }
-        drop(views);
-        walk.finish(PageEnd {
-            generation,
-            schema,
-            descriptor,
-            stored,
-            metadata,
-        })
-    }
-
-    /// Selects a filtered page asynchronously, projecting referenced Arrow columns from captured
-    /// live or stored records in bounded chunks and evaluating the VM predicate behind the
-    /// data-path semaphore until `LIMIT` matching rows are collected.
-    async fn select_filtered(
-        self,
-        executor: &Executor,
-        source: PageSource,
-    ) -> Result<MaterializedStateCapture, Report<StatePageReadError>> {
-        let PageSelection {
-            runtime,
-            routing,
-            placement,
-            schema,
-            mut query,
-            memory,
-        } = self;
-        let where_filter = query
-            .where_filter
-            .take()
-            .ok_or_else(|| Report::new(StatePageReadError::Filter))?;
-        let PageSource {
-            generation,
-            views,
-            stored,
-            sources,
-        } = source;
-        let SelectionMemory {
-            selected: mut metadata,
-            descriptor,
-        } = memory;
-        let need = SelectionNeed::of(generation.records().len(), query.bounds.rows)?;
-        metadata
-            .grow_to(need.selected)
-            .change_context(StatePageReadError::Admission)?;
-        let (descriptor, reply) = match descriptor {
-            Some(descriptor) => {
-                let (container, descriptor) = descriptor
-                    .split(0)
-                    .change_context(StatePageReadError::Admission)?;
-                let plan = ResidentEncodingPlan::new(runtime.inspection_executor(), &schema)
-                    .change_context(StatePageReadError::Admission)?;
-                let reply = ReplySetAside { plan, container };
-                (Some(descriptor), Some(reply))
-            }
-            None => (None, None),
-        };
-        let mut walk = PageWalk::new(
-            query,
-            &placement,
-            sources,
-            generation.records().len(),
-            matches!(stored, StoredSource::Live),
-            reply,
-        );
-        if walk.max_rows == 0 {
-            walk.full = true;
-        }
-        let records = generation.records();
-        let mut chunk: Vec<(usize, u64, u64)> = Vec::with_capacity(STATE_TABLE_FILTER_CHUNK_ROWS);
-        let mut visited = 0_usize;
-        for (record_pos, record) in records.iter().enumerate() {
-            visited += 1;
-            if visited >= STATE_TABLE_FILTER_CHUNK_ROWS {
-                visited = 0;
-                nervix_primitives::task::consume_budget().await;
-            }
-            if !runtime.materialized_stream_key_is_visible(
-                Some(&routing),
-                &placement,
-                &record.branch,
-            ) {
-                continue;
-            }
-            let branch = record.branch.as_ref().map(|branch| branch.fingerprint());
-            if !walk.selects(branch) {
-                continue;
-            }
-            if let Some(resident) = &mut walk.resident {
-                resident.add_private(record.private_state_bytes());
-                let batch = record.row.batch();
-                if walk
-                    .batches
-                    .insert(nervix_primitives::sync::Arc::as_ptr(batch).addr())
-                {
-                    resident.include_input(batch);
-                }
-            }
-            walk.fingerprint_record(record, branch);
-            let bytes =
-                batch_payload_bytes(&record.row.batch().batch().slice(record.row.row_index(), 1));
-            let index = walk.count(branch, bytes)?;
-            if index < walk.start {
-                walk.previous_branch = branch;
-                continue;
-            }
-            if index == walk.start
-                && walk
-                    .after
-                    .is_some_and(|(expected, _)| expected != walk.previous_branch)
-            {
-                return Err(Report::new(StatePageReadError::Position));
-            }
-            if !walk.full {
-                chunk.push((record_pos, bytes, index));
-                if chunk.len() >= STATE_TABLE_FILTER_CHUNK_ROWS {
-                    evaluate_materialized_chunk(
-                        executor,
-                        &where_filter,
-                        records,
-                        &chunk,
-                        &mut walk,
-                    )
-                    .await?;
-                    chunk.clear();
-                }
-            }
-        }
-        if !chunk.is_empty() && !walk.full {
-            evaluate_materialized_chunk(executor, &where_filter, records, &chunk, &mut walk)
-                .await?;
-            chunk.clear();
-        }
-        if !walk.full {
-            walk.next = walk.counts.rows;
-        }
-        drop(views);
-        walk.finish(PageEnd {
-            generation,
-            schema,
-            descriptor,
-            stored,
-            metadata,
-        })
-    }
-}
-
-async fn evaluate_materialized_chunk(
+/// Runs one walk over a unit's records as a job of its own, which holds nothing but its place.
+async fn run_count<T: Send + 'static>(
     executor: &Executor,
-    where_filter: &MaterializedStateTableFilter,
-    records: &[MaterializedGenerationRecord],
-    chunk: &[(usize, u64, u64)],
-    walk: &mut PageWalk,
-) -> Result<(), Report<StatePageReadError>> {
-    let branch_columns = where_filter
-        .filter
-        .project_mixed_branch_columns(
-            chunk
-                .iter()
-                .map(|&(pos, _, _)| records[pos].branch.as_ref()),
-            chunk.len(),
-        )
-        .map_err(map_filter_error)?;
-    let rows: Vec<&super::RuntimeRow> =
-        chunk.iter().map(|&(pos, _, _)| &records[pos].row).collect();
-    let state_columns = where_filter
-        .filter
-        .project_materialized_rows(where_filter.payload_columns, &rows)
-        .map_err(map_filter_error)?;
-    let matched = where_filter
-        .filter
-        .evaluate_chunk(
-            executor,
-            where_filter.partition,
-            ChunkColumns {
-                branch: branch_columns,
-                state: state_columns,
-                key: Vec::new(),
-            },
-            chunk.len(),
-            where_filter.now,
+    walk: impl FnOnce(&Cancellation) -> CountResult<T> + Send + 'static,
+) -> CountResult<T> {
+    let job = executor
+        .reserve(MemoryClass::Bulk, 1)
+        .await
+        .change_context(StateCountError::Admission)?;
+    executor
+        .run(
+            CpuForm::Behind(CpuSemaphore::Control),
+            job,
+            move |_job, cancellation| walk(cancellation),
         )
         .await
-        .map_err(map_filter_error)?;
-    for idx in matched {
-        let (pos, bytes, examined_index) = chunk[idx];
-        let record = &records[pos];
-        let branch = record.branch.as_ref().map(|branch| branch.fingerprint());
-        walk.offer_filtered(record, branch, bytes, examined_index)?;
-        if walk.full {
-            break;
-        }
-    }
-    Ok(())
+        .change_context(StateCountError::Admission)?
 }
 
-fn map_filter_error(error: Report<StateTableFilterError>) -> Report<StatePageReadError> {
-    let context = match error.current_context() {
-        StateTableFilterError::Admission => StatePageReadError::Admission,
-        _ => StatePageReadError::Filter,
-    };
-    error.change_context(context)
+/// Where a unit's records stand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Holding {
+    /// In a state installed on this node, which keeps them in memory.
+    Installed,
+    /// In the copy this node last stored.
+    Stored,
 }
 
-/// What a finished walk turns into its page beside what it selected.
-struct PageEnd {
-    generation: MaterializedGeneration,
-    schema: nervix_primitives::sync::StdArc<arrow_schema::Schema>,
-    descriptor: Option<Reservation>,
-    stored: StoredSource,
-    metadata: Reservation,
-}
+/// What a walk over one unit's records takes from them.
+trait RecordVisitor: Send + 'static {
+    /// Learns, before the records of one state are shown, the most that state holds.
+    fn expect(&mut self, records: usize) -> CountResult<()>;
 
-/// One page's walk over its unit's records in canonical order: what it counts, fingerprints and
-/// selects.
-struct PageWalk {
-    selection: StateInspectionBranchSelection,
-    after: Option<(Option<BranchKeyFingerprint>, u64)>,
-    max_rows: usize,
-    max_bytes: u64,
-    /// The offset the page starts at.
-    start: u64,
-    fingerprint: nervix_crypto::digest::Sha256,
-    counts: StateInspectionCounts,
-    resident: Option<super::state_memory::StateMemoryMeasure>,
-    batches: ahash::HashSet<usize>,
-    selected: Vec<MaterializedGenerationRecord>,
-    examined_offsets: Vec<u64>,
-    selected_bytes: u64,
-    previous_branch: Option<BranchKeyFingerprint>,
-    /// The offset after the last selected record.
-    next: u64,
-    /// Whether the page took its last record.
-    full: bool,
-    /// What a page another node reads set aside for its container so far.
-    reply: Option<ReplySetAside>,
-}
-
-impl PageWalk {
-    fn new(
-        query: MaterializedPageQuery,
-        placement: &super::RuntimeStatePlacement,
-        sources: [u8; 32],
-        records: usize,
-        live: bool,
-        reply: Option<ReplySetAside>,
-    ) -> Self {
-        let MaterializedPageQuery {
-            selection,
-            after,
-            bounds,
-            ..
-        } = query;
-        let mut fingerprint = nervix_crypto::digest::Sha256::new();
-        fingerprint.update(b"nervix/state-inspection/materialized-metadata");
-        fingerprint.update(&sources);
-        if let super::RuntimeState::MaterializedRelay { schema } = &placement.state {
-            fingerprint.update(schema.as_digest());
-        }
-        let start = match after {
-            Some((_, offset)) => offset,
-            None => 0,
-        };
-        Self {
-            selection,
-            after,
-            max_rows: bounds.rows,
-            max_bytes: bounds.bytes,
-            start,
-            fingerprint,
-            counts: StateInspectionCounts::default(),
-            resident: live.then(super::state_memory::StateMemoryMeasure::default),
-            batches: ahash::HashSet::default(),
-            selected: Vec::with_capacity(bounds.rows.min(records)),
-            examined_offsets: Vec::new(),
-            selected_bytes: 0,
-            previous_branch: None,
-            next: start,
-            full: false,
-            reply,
-        }
-    }
-
-    /// Visits one record of the unit that this unit's placement sees, in canonical order.
+    /// Takes one record that the unit's placement sees.
     fn visit(
         &mut self,
-        record: &MaterializedGenerationRecord,
-    ) -> Result<(), Report<StatePageReadError>> {
-        let branch = record.branch.as_ref().map(|branch| branch.fingerprint());
-        if !self.selects(branch) {
-            return Ok(());
-        }
-        if let Some(resident) = &mut self.resident {
-            resident.add_private(record.private_state_bytes());
-            let batch = record.row.batch();
-            if self
-                .batches
-                .insert(nervix_primitives::sync::Arc::as_ptr(batch).addr())
-            {
-                resident.include_input(batch);
-            }
-        }
-        self.fingerprint_record(record, branch);
-        let bytes =
-            batch_payload_bytes(&record.row.batch().batch().slice(record.row.row_index(), 1));
-        let index = self.count(branch, bytes)?;
-        if index < self.start {
-            self.previous_branch = branch;
-            return Ok(());
-        }
-        if index == self.start
-            && self
-                .after
-                .is_some_and(|(expected, _)| expected != self.previous_branch)
-        {
-            return Err(Report::new(StatePageReadError::Position));
-        }
-        self.offer(record, branch, bytes)
+        branch: &Option<BranchKey>,
+        row: &RuntimeRow,
+        holding: Holding,
+    ) -> CountResult<()>;
+}
+
+/// The records of one unit that its placement sees.
+struct VisibleRecords {
+    runtime: Runtime,
+    routing: StdArc<DomainRoutingSnapshot>,
+    placement: RuntimeStatePlacement,
+}
+
+impl VisibleRecords {
+    /// Shows `visitor` the records of every state installed for `unit` and tells whether there is
+    /// one.
+    fn visit_installed(
+        &self,
+        relay: &RelayName,
+        unit: Unit,
+        visitor: &mut impl RecordVisitor,
+        cancellation: &Cancellation,
+    ) -> CountResult<bool> {
+        let reads = self
+            .routing
+            .materialized_stream_reads
+            .get(relay)
+            .ok_or_else(|| Report::new(StateCountError::NotReady))?;
+        let mut installed = false;
+        reads.visit_unit_states(unit, |_branch, state| {
+            installed = true;
+            state.with_rows(|most, rows| {
+                visitor.expect(most)?;
+                for (branch, row) in rows {
+                    self.visit(branch, &row, Holding::Installed, visitor, cancellation)?;
+                }
+                Ok::<_, Report<StateCountError>>(())
+            })
+        })?;
+        Ok(installed)
     }
 
-    /// Whether the read's branch selection covers a record of `branch`.
-    fn selects(&self, branch: Option<BranchKeyFingerprint>) -> bool {
-        match self.selection {
-            StateInspectionBranchSelection::All => true,
-            StateInspectionBranchSelection::Unparametrized => branch.is_none(),
-            StateInspectionBranchSelection::Branch(wanted) => branch == Some(wanted),
-        }
-    }
-
-    /// Folds `record`'s branch and watermarks into the page's fingerprint.
-    fn fingerprint_record(
-        &mut self,
-        record: &MaterializedGenerationRecord,
-        branch: Option<BranchKeyFingerprint>,
-    ) {
-        match branch {
-            Some(branch) => {
-                self.fingerprint.update(&[1]);
-                self.fingerprint.update(branch.fingerprint());
-            }
-            None => self.fingerprint.update(&[0]),
-        }
-        let metadata = record.row.metadata();
-        self.fingerprint.update(
-            &metadata
-                .ingested_at_low_watermark()
-                .unix_nanos()
-                .to_be_bytes(),
+    fn visit(
+        &self,
+        branch: &Option<BranchKey>,
+        row: &RuntimeRow,
+        holding: Holding,
+        visitor: &mut impl RecordVisitor,
+        cancellation: &Cancellation,
+    ) -> CountResult<()> {
+        cancellation
+            .check()
+            .change_context(StateCountError::Admission)?;
+        let visible = self.runtime.materialized_stream_key_is_visible(
+            Some(&self.routing),
+            &self.placement,
+            branch,
         );
-        self.fingerprint.update(
-            &metadata
-                .ingested_at_high_watermark()
-                .unix_nanos()
-                .to_be_bytes(),
-        );
-    }
-
-    /// Counts a record of `branch` taking `bytes`, and its index among the counted records.
-    fn count(
-        &mut self,
-        branch: Option<BranchKeyFingerprint>,
-        bytes: u64,
-    ) -> Result<u64, Report<StatePageReadError>> {
-        let index = self.counts.rows;
-        self.counts.rows = self
-            .counts
-            .rows
-            .checked_add(1)
-            .ok_or_else(|| Report::new(StatePageReadError::Admission))?;
-        self.counts.branches += u64::from(branch.is_some());
-        self.counts.bytes = self
-            .counts
-            .bytes
-            .checked_add(bytes)
-            .ok_or_else(|| Report::new(StatePageReadError::RowTooLarge))?;
-        Ok(index)
-    }
-
-    /// Returns `record` in the page when the page has room for it: within its row and byte bounds
-    /// and, for a page another node reads, with its share of the reply set aside.
-    fn offer(
-        &mut self,
-        record: &MaterializedGenerationRecord,
-        branch: Option<BranchKeyFingerprint>,
-        bytes: u64,
-    ) -> Result<(), Report<StatePageReadError>> {
-        if self.full || self.selected.len() == self.max_rows {
-            self.full = true;
-            return Ok(());
-        }
-        let Some(total) = self.selected_bytes.checked_add(bytes) else {
-            return Err(Report::new(StatePageReadError::RowTooLarge));
-        };
-        if total > self.max_bytes {
-            self.full = true;
-            return Ok(());
-        }
-        if let Some(reply) = &mut self.reply
-            && !reply.admit(record, self.selected.is_empty())?
-        {
-            // The share has no room for the row's part of the reply now: the page ends before it.
-            self.full = true;
-            return Ok(());
-        }
-        self.selected.push(record.clone());
-        self.selected_bytes = total;
-        self.previous_branch = branch;
-        self.next += 1;
-        Ok(())
-    }
-
-    /// Offers a matched record from a filtered walk at its exact zero-based `examined_index`.
-    fn offer_filtered(
-        &mut self,
-        record: &MaterializedGenerationRecord,
-        branch: Option<BranchKeyFingerprint>,
-        bytes: u64,
-        examined_index: u64,
-    ) -> Result<(), Report<StatePageReadError>> {
-        if self.full || self.selected.len() == self.max_rows {
-            self.full = true;
-            return Ok(());
-        }
-        let Some(total) = self.selected_bytes.checked_add(bytes) else {
-            return Err(Report::new(StatePageReadError::RowTooLarge));
-        };
-        if total > self.max_bytes {
-            self.full = true;
-            return Ok(());
-        }
-        if let Some(reply) = &mut self.reply
-            && !reply.admit(record, self.selected.is_empty())?
-        {
-            self.full = true;
-            return Ok(());
-        }
-        self.selected.push(record.clone());
-        self.examined_offsets.push(examined_index);
-        self.selected_bytes = total;
-        self.previous_branch = branch;
-        self.next = examined_index
-            .checked_add(1)
-            .ok_or_else(|| Report::new(StatePageReadError::Admission))?;
-        if self.selected.len() == self.max_rows {
-            self.full = true;
+        if visible {
+            visitor.visit(branch, row, holding)?;
         }
         Ok(())
-    }
-
-    /// The page the walk selected, once its position checks out.
-    fn finish(self, end: PageEnd) -> Result<MaterializedStateCapture, Report<StatePageReadError>> {
-        let PageWalk {
-            after,
-            start,
-            fingerprint,
-            mut counts,
-            resident,
-            selected,
-            examined_offsets,
-            previous_branch,
-            next,
-            reply,
-            ..
-        } = self;
-        let PageEnd {
-            generation,
-            schema,
-            descriptor,
-            stored,
-            metadata,
-        } = end;
-        if start > counts.rows
-            || (start == counts.rows
-                && after.is_some_and(|(expected, _)| expected != previous_branch))
-        {
-            return Err(Report::new(StatePageReadError::Position));
-        }
-        let selected = MaterializedGeneration::new(
-            generation.revision(),
-            generation.fence(),
-            generation.branch_generation(),
-            schema,
-            selected,
-        );
-        let reply = match (descriptor, reply) {
-            (Some(descriptor), Some(reply)) => Some(MaterializedReplyMemory {
-                descriptor,
-                container: reply.container,
-            }),
-            _ => None,
-        };
-        let (stage, stored) = match stored {
-            StoredSource::Live => (StateInspectionStage::Live, None),
-            StoredSource::Stored(stored) => (StateInspectionStage::Stored, stored),
-        };
-        counts.resident_memory = Some(match resident {
-            Some(memory) => memory.report(),
-            None => Default::default(),
-        });
-        Ok(MaterializedStateCapture {
-            page: MaterializedInspectionPage {
-                fingerprint: fingerprint.finish(),
-                counts,
-                generation: selected,
-                offset: next,
-                last_branch: previous_branch,
-                more: next < counts.rows,
-                examined_offsets,
-                stage,
-                reply,
-                _metadata: metadata,
-                _stored: stored,
-            },
-            partition_moves: None,
-        })
     }
 }
 
-/// Room for `additional` more of `values` in the memory `charge` admitted for them. The census
-/// admitted every counted view, so this grows only for records added since, geometrically, as a
-/// required charge: a share without room for it runs the capture again within a larger one.
-fn reserve_views<T>(
-    values: &mut Vec<T>,
-    additional: usize,
-    charge: &mut Reservation,
-) -> Result<(), Report<StatePageReadError>> {
-    let length = values
-        .len()
-        .checked_add(additional)
-        .ok_or_else(|| Report::new(StatePageReadError::Admission))?;
-    if length <= values.capacity() {
-        return Ok(());
+/// The complete counts of one unit, as its records are shown to it.
+struct RecordCount {
+    count: StateCount,
+    /// The batches measured so far. The rows of one batch share its columns, which count once.
+    batches: ahash::HashSet<usize>,
+    choice: Option<CopyChoice>,
+}
+
+impl RecordCount {
+    fn new(filter: Option<MaterializedPartitionFilter>) -> Self {
+        Self {
+            count: StateCount::default(),
+            batches: ahash::HashSet::default(),
+            choice: filter.map(|filter| CopyChoice { filter, shown: 0 }),
+        }
     }
-    let capacity = length
-        .checked_next_power_of_two()
-        .ok_or_else(|| Report::new(StatePageReadError::Admission))?;
-    let bytes = capacity
-        .checked_mul(std::mem::size_of::<T>())
-        .ok_or_else(|| Report::new(StatePageReadError::Admission))?;
-    let bytes = u64::try_from(bytes).map_err(|_| Report::new(StatePageReadError::Admission))?;
-    charge
-        .grow_to(bytes.max(1))
-        .change_context(StatePageReadError::Admission)?;
-    values.reserve_exact(capacity - values.len());
-    Ok(())
+
+    fn finish(self) -> CountResult<StateInspectionCounts> {
+        if let Some(choice) = &self.choice
+            && !choice.saw_every_key()
+        {
+            return Err(Report::new(StateCountError::KeysChanged));
+        }
+        Ok(self.count.finish())
+    }
+}
+
+impl RecordVisitor for RecordCount {
+    fn expect(&mut self, _records: usize) -> CountResult<()> {
+        Ok(())
+    }
+
+    fn visit(
+        &mut self,
+        branch: &Option<BranchKey>,
+        row: &RuntimeRow,
+        holding: Holding,
+    ) -> CountResult<()> {
+        if let Some(choice) = &mut self.choice
+            && let Some(key) = branch
+            && !choice.counts(key)?
+        {
+            return Ok(());
+        }
+        if holding == Holding::Installed {
+            let memory = &mut self.count.memory;
+            memory.add_private(super::materialized_state::materialized_identity_bytes(
+                branch,
+            ));
+            memory.add_private(super::state_memory::slots::<RuntimeRow>(1));
+            let batch = row.batch();
+            if self.batches.insert(Arc::as_ptr(batch).addr()) {
+                memory.include_input(batch);
+            }
+        }
+        self.count.add_branch(branch);
+        self.count.add_rows(1, held_row_bytes(row));
+        Ok(())
+    }
+}
+
+/// Which copies of its keys a unit counts while the relay's partitions move.
+struct CopyChoice {
+    filter: MaterializedPartitionFilter,
+    /// How many keys the unit has shown so far.
+    shown: usize,
+}
+
+impl CopyChoice {
+    /// Whether this unit's copy of `key` is the one to count. A key the unit did not name when its
+    /// reader chose between the copies ends the count: another unit may hold a newer copy of it.
+    fn counts(&mut self, key: &BranchKey) -> CountResult<bool> {
+        let fingerprint = key.fingerprint();
+        if !self
+            .filter
+            .catalog
+            .names(&fingerprint, key.inherited_origin())
+        {
+            return Err(Report::new(StateCountError::KeysChanged));
+        }
+        self.shown = self
+            .shown
+            .checked_add(1)
+            .assured("a unit's records lie in this node's address space");
+        Ok(!self.filter.excluded.contains(&fingerprint))
+    }
+
+    /// Whether the unit still holds every key it named.
+    fn saw_every_key(&self) -> bool {
+        self.shown == self.filter.catalog.len()
+    }
+}
+
+/// The catalog of one unit's keys, as its records are shown to it.
+struct KeyListing {
+    form: KeyCatalogForm,
+    catalog: StateInspectionKeyCatalog,
+    /// The most keys the states shown so far hold, which the charge has room for.
+    expected: usize,
+    max_bytes: u64,
+    charge: Reservation,
+}
+
+impl RecordVisitor for KeyListing {
+    fn expect(&mut self, records: usize) -> CountResult<()> {
+        let too_large = || Report::new(StateCountError::KeysTooLarge);
+        self.expected = self.expected.checked_add(records).ok_or_else(too_large)?;
+        let bytes = self.form.bytes(self.expected).ok_or_else(too_large)?;
+        if bytes > self.max_bytes {
+            return Err(too_large());
+        }
+        self.charge
+            .grow_to(bytes.max(1))
+            .change_context(StateCountError::Admission)
+    }
+
+    fn visit(
+        &mut self,
+        branch: &Option<BranchKey>,
+        _row: &RuntimeRow,
+        _holding: Holding,
+    ) -> CountResult<()> {
+        let Some(key) = branch else {
+            return Ok(());
+        };
+        let origin = key.inherited_origin();
+        if origin.is_some() && self.form == KeyCatalogForm::Direct {
+            // The relay's partitions became those of an external system after the listing chose its
+            // form, and the catalog's charge covers no origins.
+            return Err(Report::new(StateCountError::KeysChanged));
+        }
+        self.catalog.insert(key.fingerprint(), origin);
+        Ok(())
+    }
+}
+
+/// Which of its two representations a relay's key catalog takes
+/// ([`StateInspectionKeyCatalog`]). A key carries the origin it was admitted under when an external
+/// system decided its partition, and none when its own values did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum KeyCatalogForm {
+    /// The ordered set of the fingerprints of keys without an origin.
+    Direct,
+    /// The boxed ordered map of the keys' fingerprints to the origins of those that have one.
+    Inherited,
+}
+
+impl KeyCatalogForm {
+    /// The form the catalog of a relay with `parametrization` takes while the parametrizers of its
+    /// domain are in `epochs`. When a change of the partitions also changes who decides them, a
+    /// unit holds keys of both kinds until all of them have moved.
+    fn of(
+        parametrization: Option<&ResolvedParametrization>,
+        epochs: &BTreeMap<ParametrizerName, ParametrizerPartitionEpoch>,
+    ) -> Self {
+        let partitioning = StatePartitioning::of(parametrization, epochs);
+        if let StatePartitioning::Partitions { count, .. } = partitioning
+            && count.is_inherited()
+        {
+            return Self::Inherited;
+        }
+        if let Some(parametrization) = parametrization
+            && let Some(parametrizer) = parametrization.parametrizer()
+            && let Some(epoch) = epochs.get(parametrizer)
+            && let Some(transition) = &epoch.transition
+            && transition.previous.is_inherited()
+        {
+            return Self::Inherited;
+        }
+        Self::Direct
+    }
+
+    /// An empty catalog of this form. It keeps the form, whichever keys it takes.
+    fn catalog(self) -> StateInspectionKeyCatalog {
+        match self {
+            Self::Direct => StateInspectionKeyCatalog::default(),
+            Self::Inherited => StateInspectionKeyCatalog::Inherited(Box::default()),
+        }
+    }
+
+    /// The most a catalog of this form holds for `keys` keys, by its representation, or nothing
+    /// when that does not fit a `u64`.
+    pub(in crate::runtime) fn bytes(self, keys: usize) -> Option<u64> {
+        type Origin = Option<nervix_models::InheritedPartitionOrigin>;
+        match self {
+            Self::Direct => {
+                crate::std_collection_memory::btree_map_bytes::<BranchKeyFingerprint, ()>(keys)
+            }
+            Self::Inherited => {
+                let map = crate::std_collection_memory::btree_map_bytes::<
+                    BranchKeyFingerprint,
+                    Origin,
+                >(keys)?;
+                let boxed = u64::try_from(std::mem::size_of::<
+                    std::collections::BTreeMap<BranchKeyFingerprint, Origin>,
+                >())
+                .ok()?;
+                map.checked_add(boxed)
+            }
+        }
+    }
 }

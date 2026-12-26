@@ -817,15 +817,11 @@ fn exercise_backup_section(run: ScenarioRun, sections: SectionSet) -> Result<(),
                     // A live owner that does not answer holds the fetch until the backup's own
                     // ceiling, which bounds every fetch of the backup.
                     let started = turmoil::elapsed();
-                    let stalled_fetch = client
-                        .request_stream_by(
-                            &peer,
-                            stalled,
-                            nervix_interconnect::ExchangeDeadline::OperationCeiling(
-                                nervix_primitives::time::Instant::now() + INVENTORY_CEILING,
-                            ),
-                        )
-                        .await;
+                    let stalled_fetch = nervix_primitives::time::timeout(
+                        INVENTORY_CEILING,
+                        client.request_stream(&peer, stalled),
+                    )
+                    .await;
                     assert!(
                         stalled_fetch.is_err(),
                         "a stalled fetch must fail at the backup's ceiling"
@@ -833,17 +829,13 @@ fn exercise_backup_section(run: ScenarioRun, sections: SectionSet) -> Result<(),
                     assert!(turmoil::elapsed() >= started + INVENTORY_CEILING);
                     trace.record("client", "stalled fetch reached the backup's ceiling");
                     turmoil::partition("client", "server");
+                    let partitioned_fetch = nervix_primitives::time::timeout(
+                        INVENTORY_CEILING,
+                        client.request_stream(&peer, fetch(sections, coordination.clone())),
+                    )
+                    .await;
                     assert!(
-                        client
-                            .request_stream_by(
-                                &peer,
-                                fetch(sections, coordination.clone()),
-                                nervix_interconnect::ExchangeDeadline::OperationCeiling(
-                                    nervix_primitives::time::Instant::now() + INVENTORY_CEILING,
-                                ),
-                            )
-                            .await
-                            .is_err(),
+                        !matches!(partitioned_fetch, Ok(Ok(_))),
                         "a partitioned fetch fails by liveness or the backup's ceiling"
                     );
                     trace.record("client", "partitioned fetch failed");

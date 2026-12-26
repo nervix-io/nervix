@@ -27,7 +27,7 @@ use nervix_models::{CoordinationIdentity, EntityGateTargets, NodeUnitRef};
 use nervix_primitives::task::JoinHandle;
 
 use super::super::{
-    tests::{at, subject, tenant},
+    tests::{at, ordered, subject, tenant},
     *,
 };
 use crate::runtime::decode_branch_lru_snapshot;
@@ -86,11 +86,7 @@ impl MovingPartition {
             source: Runtime::default(),
             destination: Runtime::default(),
         };
-        Self::install(
-            &nodes.source,
-            "node-1",
-            Some(Self::owner(BranchRegistry::new())),
-        );
+        Self::install(&nodes.source, "node-1", Some(Self::owner()));
         nodes
     }
 
@@ -106,15 +102,13 @@ impl MovingPartition {
         EntityGateTargets::Units(vec![NodeUnitRef::new(Self::entity(), subject().unit)])
     }
 
-    fn owner(
-        registry: BranchRegistry<BranchKey, nervix_models::BranchWasmStates>,
-    ) -> ParametrizerPartition {
+    fn owner() -> ParametrizerPartition {
         ParametrizerPartition::new(
             subject(),
             NonZeroUsize::new(1024).expect("the check states a positive limit"),
             std::time::Duration::from_secs(60),
             Vec::new(),
-            registry,
+            tenant_order(),
             nervix_models::CheckpointLineage::new(1).into(),
         )
     }
@@ -128,6 +122,7 @@ impl MovingPartition {
                 owner,
                 node(scheduled),
                 RelayPartitioning::Whole,
+                tenant_order(),
                 runtime.next_branch_place_request(),
                 freeze,
                 None,
@@ -152,7 +147,7 @@ impl MovingPartition {
             .partition_owner_for_request(&service)
             .await
             .map_err(|failure| Report::new(BranchOwnershipError::Refused(failure)))?;
-        Ok(owner.place(key.clone(), at(2)).incarnation)
+        Ok(owner.place(ordered(key), at(2)).incarnation)
     }
 
     /// Asks for a branch of `key` until an owner gives one, as an entry point on `node-1` does, and
@@ -220,10 +215,11 @@ impl MovingPartition {
 
     /// Installs the committed schedule on both nodes. `node-2` builds its owner from the copy.
     fn commit(&self, copied: &PersistedRuntimeStateEntry) {
-        let mut next = Self::owner(BranchRegistry::new());
+        let mut next = Self::owner();
         for entry in decode_branch_lru_snapshot(&copied.payload).expect("the copy decodes") {
+            let key = entry.key.expect("a partition's branches have keys");
             next.restore_entry(
-                entry.key.expect("a partition's branches have keys"),
+                ordered(&key),
                 entry.last_ingestion,
                 entry.incarnation,
                 entry.wasm,

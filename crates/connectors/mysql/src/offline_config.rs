@@ -15,17 +15,20 @@
 )]
 
 use error_stack::{Report, ResultExt as _};
-use nervix_connector::{OfflineClientConfigError, client_config_value};
-use nervix_models::{ClientConfigEntry, ClientPooling, ConnectorKind};
+use nervix_connector::{ClientConfigReader, ClientConfigReaderExt as _, OfflineClientConfigError};
+use nervix_connector_mysql_declarations::{ADDR, MySqlDeclarations};
+use nervix_models::{ClientConfigEntry, ClientPooling};
 use url::Url;
 
 /// Parse the current address without opening a connection or resolving its host.
 pub fn validate_client_configuration(
     config: &[ClientConfigEntry],
 ) -> error_stack::Result<(), OfflineClientConfigError> {
-    let address = client_config_value(config, "addr", ConnectorKind::MySql)
-        .change_context(OfflineClientConfigError::key("addr"))?;
-    let url = Url::parse(&address).change_context(OfflineClientConfigError::key("addr"))?;
+    let reader = ClientConfigReader::for_connector::<MySqlDeclarations>(config);
+    let address = reader
+        .required_config(&ADDR)
+        .change_context(OfflineClientConfigError::key(ADDR.name))?;
+    let url = Url::parse(address).change_context(OfflineClientConfigError::key(ADDR.name))?;
     for (key, _) in url.query_pairs() {
         if ClientPooling::Pooled.reserves_config_key(&key) {
             return Err(Report::new(OfflineClientConfigError::PoolSizing {
@@ -33,7 +36,8 @@ pub fn validate_client_configuration(
             }));
         }
     }
-    mysql_async::Opts::from_url(&address).change_context(OfflineClientConfigError::key("addr"))?;
+    mysql_async::Opts::from_url(address)
+        .change_context(OfflineClientConfigError::key(ADDR.name))?;
     Ok(())
 }
 

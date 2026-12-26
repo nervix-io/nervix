@@ -66,7 +66,7 @@ impl FollowedDecisions {
         let Self { previous, view } = self;
         let node = &template.owner.node;
         let mut followed = Followed::default();
-        for change in previous.branches.diff(&view.branches) {
+        for change in previous.held.diff(&view.held) {
             nervix_primitives::task::consume_budget().await;
             let (key, entry) = match change {
                 DiffItem::Add(key, entry) => (key.key(), entry),

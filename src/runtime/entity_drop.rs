@@ -138,6 +138,8 @@ pub(crate) struct AppliedRuntimeRevisions {
     /// Each domain that still runs something the latest revision drops, so as to answer a hostname
     /// until its next owner does, with the newest revision this run applied to it in full.
     holding: BTreeMap<DomainName, Option<u64>>,
+    /// The revision of the last application that failed in this run.
+    failed: Option<u64>,
     /// How many applications ended in this run. One that failed counts as well: it can have
     /// installed part of its revision, so whoever holds what the node ran before resolves it
     /// again.
@@ -158,6 +160,14 @@ impl AppliedRuntimeRevisions {
         }
     }
 
+    /// Whether this run may still be bringing `domain` what `revision` gives it: no application of
+    /// that revision or of a later one has ended yet, neither with all of it in place nor in a
+    /// failure. A revision that failed is applied again, and nothing says when that succeeds.
+    pub(super) fn may_still_bring(&self, domain: &DomainName, revision: u64) -> bool {
+        let awaited = Some(revision);
+        self.latest_of(domain) < awaited && self.failed < awaited
+    }
+
     /// How many applications ended in this run, failed ones included.
     pub(super) fn applications(&self) -> u64 {
         self.applications
@@ -175,6 +185,12 @@ impl AppliedRuntimeRevisions {
             self.first = Some(revision);
         }
         self.latest = Some(revision);
+        self.end_application();
+    }
+
+    /// Records that an application of `revision` failed.
+    fn fail(&mut self, revision: u64) {
+        self.failed = Some(revision);
         self.end_application();
     }
 
@@ -199,12 +215,13 @@ impl Runtime {
             .send_modify(|applied| applied.apply(revision, holding));
     }
 
-    /// Records that an application ended without applying its revision to every domain. What it
-    /// installed before it failed runs, so every wait registered with what ran before looks again.
-    pub(in crate::runtime) fn record_failed_runtime_application(&self) {
+    /// Records that an application of `revision` ended without applying it to every domain. What it
+    /// installed before it failed runs, so every wait registered with what ran before looks again,
+    /// and a wait for something the revision brings learns that nothing says when it comes.
+    pub(crate) fn record_failed_runtime_application(&self, revision: u64) {
         self.inner
             .applied_runtime_revisions
-            .send_modify(AppliedRuntimeRevisions::end_application);
+            .send_modify(|applied| applied.fail(revision));
     }
 
     /// Records that this run of the node has nothing to change for `revision`, because it runs no
@@ -998,6 +1015,7 @@ mod tests {
                 first: Some(7),
                 latest: Some(9),
                 holding: BTreeMap::new(),
+                failed: None,
                 applications: 2,
             }
         );
@@ -1007,16 +1025,45 @@ mod tests {
     fn a_failed_application_counts_and_applies_no_revision() {
         let mut applied = AppliedRuntimeRevisions::default();
         applied.apply(7, []);
-        applied.end_application();
+        applied.fail(8);
         assert_eq!(
             applied,
             AppliedRuntimeRevisions {
                 first: Some(7),
                 latest: Some(7),
                 holding: BTreeMap::new(),
+                failed: Some(8),
                 applications: 2,
             }
         );
+    }
+
+    /// A node may bring a domain what a revision gives it until an application of that revision or
+    /// of a later one has ended. A domain that has yet to drop something is still on its way there.
+    #[test]
+    fn a_revision_may_still_come_until_an_application_of_it_ended() {
+        let holding = DomainName::parse("orders").assured("the test domain name is valid");
+        let other = DomainName::parse("billing").assured("the test domain name is valid");
+        let mut applied = AppliedRuntimeRevisions::default();
+        assert!(
+            applied.may_still_bring(&other, 1),
+            "a node that has just started has applied nothing"
+        );
+
+        applied.apply(7, [&holding]);
+        assert!(!applied.may_still_bring(&other, 7));
+        assert!(applied.may_still_bring(&other, 8));
+        assert!(applied.may_still_bring(&holding, 7));
+
+        applied.fail(8);
+        for domain in [&holding, &other] {
+            assert!(!applied.may_still_bring(domain, 7));
+            assert!(!applied.may_still_bring(domain, 8));
+            assert!(
+                applied.may_still_bring(domain, 9),
+                "the next revision has yet to be applied"
+            );
+        }
     }
 
     /// A domain that goes on running what a revision drops has applied that revision only once it

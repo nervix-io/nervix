@@ -53,7 +53,7 @@ pub struct RuntimeArgs {
     pub inspection_max_rows: Option<NonZeroUsize>,
     #[arg(value_name = super::value_kind::COUNT, long = StateInspectionMaxSections::NAME, env = "NERVIX_STATE_INSPECTION_MAX_SECTIONS", help = super::settings::capability_help::<StateInspectionMaxSections>("Maximum named Row sections in one state inspection reply", StateInspectionMaxSections::default_value(&())))]
     pub inspection_max_sections: Option<NonZeroUsize>,
-    #[arg(value_name = super::value_kind::DURATION, long = StateInspectionReadTimeout::NAME, env = "NERVIX_STATE_INSPECTION_READ_TIMEOUT", help = super::settings::capability_help::<StateInspectionReadTimeout>("Elapsed deadline of one complete state inspection read", HumanDuration(StateInspectionReadTimeout::default_value(&()))))]
+    #[arg(value_name = super::value_kind::DURATION, long = StateInspectionReadTimeout::NAME, env = "NERVIX_STATE_INSPECTION_READ_TIMEOUT", help = super::settings::capability_help::<StateInspectionReadTimeout>("Longest time one reply of a state inspection read may take; a table read ends at it with the rows it found and a continuation", HumanDuration(StateInspectionReadTimeout::default_value(&()))))]
     pub inspection_read_timeout: Option<HumanDuration>,
     #[command(flatten)]
     pub data_plane: super::data_plane::DataPlaneArgs,

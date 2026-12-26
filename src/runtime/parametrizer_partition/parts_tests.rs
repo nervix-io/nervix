@@ -254,6 +254,7 @@ async fn a_replaced_service_hands_its_parts_to_the_next() {
         None,
         named("node-2"),
         RelayPartitioning::Whole,
+        tenant_order(),
         2,
         replaced.freeze.clone(),
         Some(&*replaced),

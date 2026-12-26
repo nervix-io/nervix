@@ -112,6 +112,11 @@ impl ConfirmingIngestor {
     }
 }
 
+impl nervix_connector::ConnectorDeclarations for ConfirmingIngestor {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        nervix_models::defined_names(Self::KIND.connector());
+}
+
 #[async_trait]
 impl IngestorConnector for ConfirmingIngestor {
     const KIND: nervix_models::IngestorEntityKind =

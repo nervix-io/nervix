@@ -233,7 +233,8 @@ For page results, `counts()` cover the selected cut, units carry their own count
 replicas, captured origin, `InspectionUnitKind` and `index()`, `InspectionStage` distinguishes live
 and stored state, and sections expose schemas, omitted rows and positional watermark columns.
 Resume an opaque `continuation()` with `AFTER` and the same table and `WHERE` condition (or
-selector for WASM); `STALE_CONTINUATION` requires a new read.
+selector for WASM), and go on until it is `null`: a reply can hold few rows, or none, and still
+carry one. A change of the state does not end a read; `STALE_CONTINUATION` requires a new one.
 
 Each `InspectionFrame` retains one verified Row frame and schema. Inspection, table, unit, section, frame and schema handles close independently. A frame's read-only `ByteBuffer` and derived slices keep their native lease after every parent handle closes, including the frame itself.
 These are exact session Row/Cell bytes, including types, nulls and redaction; they are not Arrow IPC.
@@ -399,7 +400,7 @@ a runtime failure that is not a classified error of a graph node. Select errors 
 
 The suite creates a junction whose division always fails. Its route writes no error arm, so each
 failure is published as a runtime notice to every session on every node, and also negatively
-acknowledges the failed row, so the producer's submission fails processing as `REJECTED`:
+acknowledges the failed row. The submission's result records that row as `REJECTED`.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/NoticeTests.java:logged_error}}
@@ -460,10 +461,12 @@ produced by other Arrow tooling.
 {{#include ../../tests/client_conformance/java/suite/cluster/ClusterTests.java:submit}}
 ```
 
-`rejoin` waits for the retained result and returns credit. Branch on `SubmissionInfo.result()`:
-`COMPLETED`, `NOT_ADMITTED` with its refusal and optional defect, `PROCESSING_FAILED` with its failure,
-or `OUTCOME_UNKNOWN` with its uncertainty. A failure or unknown outcome can already have effects.
-Java represents causes absent from that outcome class as `null`.
+`rejoin` waits for the retained result and returns credit. `SubmissionInfo.result()` gives
+`COMPLETED`, `NOT_ADMITTED` with its refusal and optional defect, `ROW_OUTCOMES` with typed row
+results, or `OUTCOME_UNKNOWN` with its uncertainty. For `ROW_OUTCOMES`, `rowCount()` gives the
+submitted count and `incomplete()` gives the indexed rows that failed or were interrupted. Indices
+start at zero. Rows absent from that list completed. A failure or unknown outcome can already have
+effects. Java represents causes absent from an outcome class as `null`.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/ClusterTests.java:rejoin}}

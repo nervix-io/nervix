@@ -565,10 +565,12 @@ The Protocol](./client-session-protocol.md#transactions-over-the-protocol).
 
 A materialized relay inspection returns the typed `CommandOutcome.state` envelope beside its text
 or JSON message, as every `SHOW ... STATE` statement and `DESCRIBE LICENSE` do. Clients read
-verified Row frames using their section schemas; sensitive cells use the subscription redaction
-policy. Bounded pages carry complete counts and an opaque continuation. A changed generation,
-source lifetime, committed control revision or captured row set refuses a resume as stale. See
+verified Row frames under the columns the reply declares; sensitive cells use the subscription
+redaction policy. A reply is bounded. One that has not come to the end of its read carries an opaque
+continuation, also when it holds few rows or none, so a client goes on until a reply carries none.
+The state may change between two replies. See
 [Inspect Materialized State](./relay.md#inspect-materialized-state) for clause order,
+[Continuations](./state-inspection.md#continuations) for what ends one,
 [State Inspection](./state-inspection.md) for how a read is answered and
 [the protocol](./client-session-protocol.md#state-inspection-envelope) for wire ownership and reply
 bounds. A WASM processor state read returns the same envelope with typed guest-state facts per

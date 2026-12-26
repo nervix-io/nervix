@@ -13,7 +13,8 @@ use nervix_connector::{
 };
 use nervix_connector_fake::{FakeEmitterHost, FakePooledClientWaits};
 use nervix_models::{
-    ConnectorEvent, ExternalErrorCode, MessageErrorOperation, RejectedErrorClass, Timestamp,
+    ConnectorEvent, EmitterEntityCapabilities, ExternalErrorCode, MessageErrorOperation,
+    RejectedErrorClass, Timestamp,
 };
 use nervix_test_environment::counting_redis::CountingRedis;
 
@@ -57,7 +58,9 @@ async fn successful_publish_counts_only_zero_receivers_and_keeps_every_record_de
     let fixture = Fixture::start().await;
     for (response, expected) in [(b":0\r\n".as_slice(), 2), (b":1\r\n".as_slice(), 0)] {
         let redis = CountingRedis::start_with_publish_response(response).await;
-        let host = FakeEmitterHost::declaring(RedisPubSubEmitter::KIND.capabilities().events);
+        let host = FakeEmitterHost::declaring(
+            EmitterEntityCapabilities::of(RedisPubSubEmitter::KIND).events,
+        );
         let mut emitter =
             RedisPubSubEmitter::open(config(), host.leasing(lease(&fixture, &redis).await))
                 .await
@@ -88,7 +91,8 @@ async fn a_transient_publish_failure_keeps_earlier_deliveries_and_leaves_later_r
     let fixture = Fixture::start().await;
     let redis =
         CountingRedis::start_with_publish_sequence(&[b":1\r\n", b"-ERR unavailable\r\n"]).await;
-    let host = FakeEmitterHost::declaring(RedisPubSubEmitter::KIND.capabilities().events);
+    let host =
+        FakeEmitterHost::declaring(EmitterEntityCapabilities::of(RedisPubSubEmitter::KIND).events);
     let mut emitter =
         RedisPubSubEmitter::open(config(), host.leasing(lease(&fixture, &redis).await))
             .await
@@ -122,7 +126,8 @@ async fn a_size_refusal_keeps_earlier_deliveries_and_rejects_only_the_oversized_
         b"-ERR Protocol error: invalid bulk length\r\n",
     ])
     .await;
-    let host = FakeEmitterHost::declaring(RedisPubSubEmitter::KIND.capabilities().events);
+    let host =
+        FakeEmitterHost::declaring(EmitterEntityCapabilities::of(RedisPubSubEmitter::KIND).events);
     let mut emitter =
         RedisPubSubEmitter::open(config(), host.leasing(lease(&fixture, &redis).await))
             .await
@@ -156,7 +161,8 @@ async fn a_publish_permission_refusal_keeps_its_typed_cause_and_external_code() 
     let fixture = Fixture::start().await;
     let redis =
         CountingRedis::start_with_publish_response(b"-NOPERM publish is forbidden\r\n").await;
-    let host = FakeEmitterHost::declaring(RedisPubSubEmitter::KIND.capabilities().events);
+    let host =
+        FakeEmitterHost::declaring(EmitterEntityCapabilities::of(RedisPubSubEmitter::KIND).events);
     let mut emitter =
         RedisPubSubEmitter::open(config(), host.leasing(lease(&fixture, &redis).await))
             .await

@@ -50,7 +50,7 @@ use super::{
     super::{
         confirmation::TableAnswer,
         prior_claims::PriorClaim,
-        tests::{at, tenant},
+        tests::{at, ordered, tenant},
     },
     tests::{Stored, Table, complete_table, node, owner_from, owning, served_table, service},
     *,
@@ -214,7 +214,9 @@ impl Way {
         name: &str,
         accepted_at: i64,
     ) {
-        let change = owner.place(tenant(name), at(accepted_at)).publication;
+        let change = owner
+            .place(ordered(&tenant(name)), at(accepted_at))
+            .publication;
         let left = self.nodes.first_to_leave();
         nervix_primitives::select! {
             biased;
@@ -228,7 +230,9 @@ impl Way {
     /// The owner places the branch of `name` for a request that waits for its answer. Once the news
     /// of it has left, every page that is still on its way arrives.
     async fn place(&self, owner: &mut ParametrizerPartition, name: &str, accepted_at: i64) {
-        let change = owner.place(tenant(name), at(accepted_at)).publication;
+        let change = owner
+            .place(ordered(&tenant(name)), at(accepted_at))
+            .publication;
         let left = self.nodes.first_to_leave();
         let arrive = async {
             left.await.assured("every round has news to tell");
@@ -248,7 +252,9 @@ impl Way {
     async fn place_beside_others(&self, name: &str, accepted_at: i64) {
         let mut guard = self.nodes.home.owner.lock().await;
         let owner = guard.as_mut().assured(OWNER_STAYS);
-        let change = owner.place(tenant(name), at(accepted_at)).publication;
+        let change = owner
+            .place(ordered(&tenant(name)), at(accepted_at))
+            .publication;
         self.nodes
             .home
             .publish_table(owner, change.as_ref(), self)
@@ -349,7 +355,9 @@ fn rounds_around_the_first_graphs_of_a_follower() {
             async move { nodes.run_first_graphs().await }
         });
         for (name, accepted_at) in [("acme", 1), ("beta", 2)] {
-            let change = owner.place(tenant(name), at(accepted_at)).publication;
+            let change = owner
+                .place(ordered(&tenant(name)), at(accepted_at))
+                .publication;
             nodes
                 .home
                 .publish_table(&mut owner, change.as_ref(), &way)

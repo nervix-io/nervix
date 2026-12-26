@@ -27,8 +27,11 @@ def publish_records(producer, records, *, build, cancel, emit, before_record, in
         result = enum_name(outcome.result)
         event = {"kind": "outcome", "sequence": row["sequence"], "submission": submission,
                  "result": result}
-        if result == "processing_failed":
-            event.update(failure=enum_name(outcome.failure), message=outcome.message)
+        if result == "row_outcomes":
+            event.update(row_count=outcome.row_count, incomplete=[
+                {"row": entry.row, "result": enum_name(entry.result), "message": entry.message}
+                for entry in outcome.incomplete
+            ])
         elif result == "not_admitted":
             event.update(refusal=enum_name(outcome.refusal), message=outcome.message)
         emit(event)

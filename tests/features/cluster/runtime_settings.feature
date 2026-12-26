@@ -5,7 +5,7 @@ Feature: Declared data-plane runtime settings
   validated group, while local capacities are resolved before the node starts.
 
   @deloxide_stress
-  Scenario Outline: Relay and replica cadences keep their defaults beside a changed delivery deadline on <cluster_size> nodes
+  Scenario Outline: Runtime cadences keep their defaults beside a changed delivery deadline on <cluster_size> nodes
     Given a <cluster_size> node nervix cluster is started
     When these Plexus statements are executed on the leader node
       """
@@ -14,7 +14,7 @@ Feature: Declared data-plane runtime settings
       """
     Then the last command output contains
       """
-      runtime-branch-expiration-scan=30s runtime-relay-memory-recheck=10ms runtime-state-publication-interval=1s
+      runtime-branch-expiration-scan=30s runtime-state-publication-interval=1s
       """
 
     Examples:
@@ -23,9 +23,8 @@ Feature: Declared data-plane runtime settings
       | 3            |
 
   @deloxide_stress
-  Scenario Outline: A node publishes its relay and replica cadence overrides on <cluster_size> nodes
-    Given node-<cluster_size> starts with runtime-relay-memory-recheck = 14ms
-    And node-<cluster_size> starts with runtime-state-publication-interval = 2s
+  Scenario Outline: A node publishes its replica cadence override on <cluster_size> nodes
+    Given node-<cluster_size> starts with runtime-state-publication-interval = 2s
     And a <cluster_size> node nervix cluster is started
     When these Plexus statements are executed on the leader node
       """
@@ -33,7 +32,7 @@ Feature: Declared data-plane runtime settings
       """
     Then the last command output contains
       """
-      runtime-relay-memory-recheck=14ms runtime-state-publication-interval=2s
+      runtime-branch-expiration-scan=30s runtime-state-publication-interval=2s
       """
 
     Examples:

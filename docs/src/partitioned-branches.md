@@ -603,6 +603,11 @@ Keys then move one at a time, when they are needed:
   when the domain runs again.
 - A materialized relay's unit claims every row its catalog names as soon as it starts, since a row
   is read far more often than it is written.
+- A generator unit pauses behind the gate of the materialized relay it samples during the count
+  change — after every writer of that relay has drained — and flushes what its routes buffered
+  before the swap. While a transition remains open, whenever a key leaves its former partition, that
+  partition's generator unit flushes any rows it had already buffered for the key before removing
+  the key's route buffers.
 - A record that `REQUIRED WAIT` held in the old partition when its key moved is refused, and its
   source sends it again to the new partition.
 - A key that never reappears expires by its TTL, and its state leaves the unit that holds it. An
@@ -683,10 +688,9 @@ gives the protocol and its bounds.
 - `SHOW CLUSTER STATUS` prints each unit with its owner and replicas. `DESCRIBE RELAY` lists a
   partitioned relay's partitions, and `DESCRIBE RELAY … WHERE` names a key's partition and its
   owner. `DESCRIBE INGESTOR` and `DESCRIBE EMITTER` list their instances.
-- A state read of a materialized relay, deduplicator, window processor or inferencer returns each
-  branch once, from the one partition that serves it, while keys move too, and answers
-  `not_ready` briefly for a branch whose hand-over is in progress. See
-  [Partition transitions](state-inspection.md#partition-transitions).
+- A read of a state table goes through the partitions by number and returns each branch once, from
+  the one partition that serves it, while keys move too. See [Partition
+  transitions](state-inspection.md#partition-transitions).
 - Graph metrics carry a `partition` label and an `instance` label, bounded by the declared or
   observed counts. Branch keys are never labels. Each node reports
   `nervix_parametrizer_partition_epoch`, `nervix_parametrizer_partition_keys_pending` and

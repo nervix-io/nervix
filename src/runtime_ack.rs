@@ -16,7 +16,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use std::time::Duration;
+use std::{num::NonZeroU32, time::Duration};
 
 use meticulous::OptionExt as _;
 use nervix_primitives::sync::{
@@ -30,8 +30,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::runtime_drain_count::DrainCount;
 
+mod client_batch;
 pub(crate) mod older_roots;
 
+use client_batch::ClientRowAck;
+pub(crate) use client_batch::{ClientBatchAcks, UnresolvedClientRow};
 use older_roots::{JoinedRoots, OlderRootsWaits};
 
 const ACK_SHARES_FIT_IN_MEMORY: &str =
@@ -122,7 +125,27 @@ pub struct AckHandle(Arc<AckState>);
 
 #[derive(Debug, Clone, Default)]
 pub struct AckSet {
-    handles: Vec<AckHandle>,
+    storage: AckSetStorage,
+}
+
+#[derive(Debug, Clone)]
+enum AckSetStorage {
+    Root(AckHandle),
+    Roots(Vec<AckHandle>),
+    ClientRow(ClientRowAck),
+    Mixed(Box<MixedAcks>),
+}
+
+impl Default for AckSetStorage {
+    fn default() -> Self {
+        Self::Roots(Vec::new())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MixedAcks {
+    roots: Vec<AckHandle>,
+    rows: Vec<ClientRowAck>,
 }
 
 #[derive(Debug, Default)]
@@ -191,7 +214,7 @@ pub(crate) struct AckConfirmationReading {
 /// the shares active again, so a holder unparks a share before it acknowledges it.
 #[derive(Debug)]
 pub(crate) struct AckParkGuard {
-    handles: Vec<AckHandle>,
+    parked: AckSet,
 }
 
 /// The wait of one message on `REQUIRED WAIT`, for a state that only another record brings.
@@ -257,8 +280,8 @@ struct AckHandoffTracking(AtomicUsize);
 
 #[derive(Debug)]
 struct AckState {
-    /// Zero is terminal. Attaching a share reserves it here before publishing it as active below.
-    /// An attachment that finds zero reserves nothing, yet still returns a handle to this root.
+    /// Zero records success. `REJECTED_ROOT` records a negative acknowledgement. Attaching a
+    /// share reserves it here before publishing it as active below.
     pending: AtomicUsize,
     /// The pending shares that are not parked. Completing the root closes this tracking, so a
     /// racing unpark or attachment cannot reactivate it.
@@ -743,6 +766,19 @@ impl AckCompletion {
 }
 
 impl AckHandle {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "the root share count reserves its maximum value for terminal rejection"
+        )
+    )]
+    const REJECTED_ROOT: usize = usize::MAX;
+
+    fn pending(word: usize) -> bool {
+        word != 0 && word != Self::REJECTED_ROOT
+    }
+
     pub fn root() -> (Self, AckCompletion) {
         Self::new_root(RootCounts::Untracked, TrackerRelease::AtResolution)
     }
@@ -798,11 +834,12 @@ impl AckHandle {
     fn reserve_pending_shares(&self, shares: usize) -> bool {
         let mut current = self.0.pending.load(Ordering::Acquire);
         loop {
-            if current == 0 {
+            if !Self::pending(current) {
                 return false;
             }
             let next = current
                 .checked_add(shares)
+                .filter(|count| *count != Self::REJECTED_ROOT)
                 .assured(ACK_SHARES_FIT_IN_MEMORY);
             match self.0.pending.compare_exchange_weak(
                 current,
@@ -819,7 +856,7 @@ impl AckHandle {
     fn resolve_pending_share(&self) -> AckShareResolution {
         let mut current = self.0.pending.load(Ordering::Acquire);
         loop {
-            if current == 0 {
+            if !Self::pending(current) {
                 return AckShareResolution::AlreadyComplete;
             }
             let next = current
@@ -839,7 +876,12 @@ impl AckHandle {
     }
 
     fn claim_completion(&self) -> bool {
-        self.0.pending.swap(0, Ordering::AcqRel) != 0
+        self.0
+            .pending
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
+                Self::pending(pending).then_some(Self::REJECTED_ROOT)
+            })
+            .is_ok()
     }
 
     /// Publishes `shares` the caller reserved a tracker count for, releasing that reservation
@@ -975,7 +1017,7 @@ impl AckHandle {
 
     /// Whether every share of this root has resolved, which is terminal.
     fn is_resolved(&self) -> bool {
-        self.0.pending.load(Ordering::Acquire) == 0
+        !Self::pending(self.0.pending.load(Ordering::Acquire))
     }
 
     pub fn ack_alive(&self) {
@@ -988,7 +1030,7 @@ impl AckHandle {
     fn publish_progress(&self) {
         let sequence = self.0.alive_counter.fetch_add(1, Ordering::AcqRel) + 1;
         let parked = self.0.counts.is_tracked()
-            && self.0.pending.load(Ordering::Acquire) != 0
+            && !self.is_resolved()
             && matches!(
                 self.0.handoff.state(),
                 AckHandoffState::Tracking { active_shares: 0 }
@@ -1052,7 +1094,7 @@ impl Drop for AckConfirmation {
 
 impl Drop for AckState {
     fn drop(&mut self) {
-        if self.pending.load(Ordering::Acquire) != 0 && self.counts.is_tracked() {
+        if AckHandle::pending(self.pending.load(Ordering::Acquire)) && self.counts.is_tracked() {
             let handoff = self.handoff.state();
             self.counts.finish();
             if handoff.holds_active_shares() {
@@ -1085,22 +1127,55 @@ impl AckParkGuard {
         )
     )]
     pub(crate) fn new<'a>(sets: impl IntoIterator<Item = &'a AckSet>) -> Self {
-        let mut handles = Vec::new();
+        let mut roots = Vec::new();
+        let mut parked_rows = Vec::new();
         for set in sets {
-            for handle in &set.handles {
+            let (handles, rows) = set.parts();
+            for handle in handles {
                 if handle.park_share() {
-                    handles.push(handle.clone());
+                    roots.push(handle.clone());
+                }
+            }
+            for row in rows {
+                if row.park() {
+                    parked_rows.push(row.clone());
                 }
             }
         }
-        Self { handles }
+        Self {
+            parked: AckSet::from_parts(roots, parked_rows),
+        }
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the required wait counts the same parked shares at entry and at drop"
+        )
+    )]
+    fn for_each_parked_domain(&self, mut visit: impl FnMut(&AckRootTracker)) {
+        let (roots, rows) = self.parked.parts();
+        for root in roots {
+            if let Some(domain) = root.0.counts.domain() {
+                visit(domain);
+            }
+        }
+        for row in rows {
+            if let Some(domain) = row.domain() {
+                visit(domain);
+            }
+        }
     }
 }
 
 impl Drop for AckParkGuard {
     fn drop(&mut self) {
-        for handle in &self.handles {
+        let (handles, rows) = self.parked.parts();
+        for handle in handles {
             handle.unpark_share();
+        }
+        for row in rows {
+            row.unpark();
         }
     }
 }
@@ -1115,11 +1190,7 @@ impl AckRequiredWait {
     )]
     pub(crate) fn new<'a>(sets: impl IntoIterator<Item = &'a AckSet>) -> Self {
         let parked = AckParkGuard::new(sets);
-        for handle in &parked.handles {
-            if let Some(domain) = handle.0.counts.domain() {
-                domain.count_parked_share();
-            }
-        }
+        parked.for_each_parked_domain(AckRootTracker::count_parked_share);
         Self { parked }
     }
 }
@@ -1127,11 +1198,8 @@ impl AckRequiredWait {
 impl Drop for AckRequiredWait {
     /// The guard makes the shares active again right after this.
     fn drop(&mut self) {
-        for handle in &self.parked.handles {
-            if let Some(domain) = handle.0.counts.domain() {
-                domain.uncount_parked_share();
-            }
-        }
+        self.parked
+            .for_each_parked_domain(AckRootTracker::uncount_parked_share);
     }
 }
 
@@ -1144,7 +1212,7 @@ impl AckSet {
         let (handle, completion) = AckHandle::root();
         (
             Self {
-                handles: vec![handle],
+                storage: AckSetStorage::Root(handle),
             },
             completion,
         )
@@ -1154,7 +1222,7 @@ impl AckSet {
         let (handle, completion) = AckHandle::tracked_root(tracker);
         (
             Self {
-                handles: vec![handle],
+                storage: AckSetStorage::Root(handle),
             },
             completion,
         )
@@ -1176,7 +1244,7 @@ impl AckSet {
         let (handle, completion) = AckHandle::tracked_on(counts, TrackerRelease::AtResolution);
         (
             Self {
-                handles: vec![handle],
+                storage: AckSetStorage::Root(handle),
             },
             completion,
         )
@@ -1192,20 +1260,26 @@ impl AckSet {
         let (handle, completion) = AckHandle::tracked_on(counts, TrackerRelease::AfterConfirmation);
         (
             Self {
-                handles: vec![handle],
+                storage: AckSetStorage::Root(handle),
             },
             completion,
         )
     }
 
     pub fn is_empty(&self) -> bool {
-        self.handles.is_empty()
+        matches!(&self.storage, AckSetStorage::Roots(roots) if roots.is_empty())
     }
 
     pub fn attached(&self) -> Self {
-        Self {
-            handles: self.handles.iter().map(AckHandle::clone_attached).collect(),
-        }
+        self.attached_for_receivers(1)
+    }
+
+    /// Gives each row of an admitted client batch its own shares under the one tracked root.
+    pub(crate) fn attach_client_batch(&self, rows: NonZeroU32) -> ClientBatchAcks {
+        let ([root], []) = self.parts() else {
+            unreachable!("a client batch was admitted under exactly one tracked root");
+        };
+        ClientBatchAcks::attach(root, rows)
     }
 
     /// Splits this set into `shares` sets that each resolve one share of its acknowledgement, and
@@ -1235,13 +1309,27 @@ impl AckSet {
     /// One shared attached clone delivered to `receivers` consumers, each of
     /// which resolves its own share exactly once.
     pub fn attached_for_receivers(&self, receivers: usize) -> Self {
-        Self {
-            handles: self
-                .handles
+        match &self.storage {
+            AckSetStorage::Root(root) => {
+                return Self {
+                    storage: AckSetStorage::Root(root.clone_attached_for_receivers(receivers)),
+                };
+            }
+            AckSetStorage::ClientRow(row) => {
+                return Self {
+                    storage: AckSetStorage::ClientRow(row.attach(receivers)),
+                };
+            }
+            _ => {}
+        }
+        let (handles, rows) = self.parts();
+        Self::from_parts(
+            handles
                 .iter()
                 .map(|handle| handle.clone_attached_for_receivers(receivers))
                 .collect(),
-        }
+            rows.iter().map(|row| row.attach(receivers)).collect(),
+        )
     }
 
     #[cfg(test)]
@@ -1258,22 +1346,45 @@ impl AckSet {
     where
         I: IntoIterator<Item = Self>,
     {
-        let handles = sets
-            .into_iter()
-            .flat_map(|set| set.handles)
-            .collect::<Vec<_>>();
-        Self { handles }
+        let mut rows = Vec::new();
+        let mut roots = Vec::new();
+        for set in sets {
+            match set.storage {
+                AckSetStorage::Root(root) => roots.push(root),
+                AckSetStorage::Roots(further) => roots.extend(further),
+                AckSetStorage::ClientRow(row) => {
+                    rows.push(row);
+                }
+                AckSetStorage::Mixed(mixed) => {
+                    let MixedAcks {
+                        roots: further_roots,
+                        rows: further_rows,
+                    } = *mixed;
+                    rows.extend(further_rows);
+                    roots.extend(further_roots);
+                }
+            }
+        }
+        Self::from_parts(roots, rows)
     }
 
     pub fn ack_success(&self) {
-        for handle in &self.handles {
+        let (handles, rows) = self.parts();
+        for handle in handles {
             handle.ack_success();
+        }
+        for row in rows {
+            row.ack_success();
         }
     }
 
     pub fn ack_alive(&self) {
-        for handle in &self.handles {
+        let (handles, rows) = self.parts();
+        for handle in handles {
             handle.ack_alive();
+        }
+        for row in rows {
+            row.ack_alive();
         }
     }
 
@@ -1283,10 +1394,35 @@ impl AckSet {
                                    retained acknowledgement handles")
     )]
     pub fn no_ack(&self, reason: impl Into<String>) {
-        let reason = reason.into();
-        for handle in &self.handles {
-            handle.no_ack(reason.clone());
+        let (handles, rows) = self.parts();
+        if !handles.is_empty() {
+            let reason = reason.into();
+            for handle in handles {
+                handle.no_ack(reason.clone());
+            }
         }
+        for row in rows {
+            row.no_ack();
+        }
+    }
+
+    fn parts(&self) -> (&[AckHandle], &[ClientRowAck]) {
+        match &self.storage {
+            AckSetStorage::Root(root) => (std::slice::from_ref(root), &[]),
+            AckSetStorage::Roots(handles) => (handles, &[]),
+            AckSetStorage::ClientRow(row) => (&[], std::slice::from_ref(row)),
+            AckSetStorage::Mixed(mixed) => (&mixed.roots, &mixed.rows),
+        }
+    }
+
+    fn from_parts(mut roots: Vec<AckHandle>, mut rows: Vec<ClientRowAck>) -> Self {
+        let storage = match (roots.len(), rows.len()) {
+            (1, 0) => AckSetStorage::Root(roots.pop().assured("one root was collected")),
+            (_, 0) => AckSetStorage::Roots(roots),
+            (0, 1) => AckSetStorage::ClientRow(rows.pop().assured("one row was collected")),
+            _ => AckSetStorage::Mixed(Box::new(MixedAcks { roots, rows })),
+        };
+        Self { storage }
     }
 }
 
@@ -1755,7 +1891,8 @@ mod shuttle_tests {
         fn tracked(counts: RootCounts) -> (AckSet, Self) {
             let (root, completion) = AckSet::tracked_roots(counts);
             let observer = root
-                .handles
+                .parts()
+                .0
                 .first()
                 .assured("a root set holds the handle of the root it creates")
                 .clone();
@@ -1797,13 +1934,18 @@ mod shuttle_tests {
         fn assert_quiescent(&mut self, parked_shares: usize) {
             let pending = self.pending_shares();
             let handoff = self.handoff_state();
-            if pending == 0 {
+            if !AckHandle::pending(pending) {
                 assert_eq!(
                     handoff,
                     AckHandoffState::Complete,
                     "a resolved root must have closed handoff tracking"
                 );
                 self.observe_single_outcome();
+                assert_eq!(
+                    matches!(self.outcome(), Some(AckOutcome::NoAck(_))),
+                    pending == AckHandle::REJECTED_ROOT,
+                    "the delivered outcome must agree with the terminal root state"
+                );
                 return;
             }
 

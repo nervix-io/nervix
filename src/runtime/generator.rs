@@ -616,6 +616,39 @@ impl Runtime {
             .clone()
     }
 
+    async fn flush_generator_branch_route_buffers(
+        &self,
+        domain: &DomainName,
+        generator: &GeneratorName,
+        routes: &[(GeneratorTaskRouteSpec, RuntimeFlushPolicy)],
+        task_events: &RuntimeEvents,
+        parts: &GeneratorParts,
+        branch: &parts::GeneratorBranch,
+    ) {
+        for (route_index, (route, _)) in routes.iter().enumerate() {
+            nervix_primitives::task::consume_budget().await;
+            let pending = branch
+                .with_state(parts, |state| state.route(route_index).take_pending())
+                .unwrap_or_default();
+            if pending.is_empty() {
+                continue;
+            }
+            flush_generator_rows(
+                GeneratorFlushContext {
+                    runtime: self,
+                    domain,
+                    generator,
+                    output_relay: &route.relay,
+                    output_schema: &route.output_schema,
+                    output_services: &route.output_services,
+                    task_events,
+                },
+                pending,
+            )
+            .await;
+        }
+    }
+
     async fn flush_generator_route_buffers(
         &self,
         domain: &DomainName,
@@ -933,6 +966,20 @@ impl Runtime {
                             nervix_primitives::task::consume_budget().await;
                             let sampled = branch.with_state(&parts, |state| state.source.take());
                             let Some(source_record) = sampled.flatten() else {
+                                // Flush buffered rows of branches that are no longer in this
+                                // unit's partition before ending their part, so a key moving to
+                                // another partition does not lose rows waiting for their route
+                                // flush deadline.
+                                runtime
+                                    .flush_generator_branch_route_buffers(
+                                        &task_domain,
+                                        &task_generator,
+                                        &routes,
+                                        &task_events,
+                                        &parts,
+                                        &branch,
+                                    )
+                                    .await;
                                 parts.end_moved(&branch);
                                 continue;
                             };
@@ -1752,5 +1799,232 @@ mod tests {
             "failed to start generator 'synth_notifications' in domain 'edge': source relay \
              'notifications' has no dispatch gate on this node"
         );
+    }
+
+    #[nervix_primitives::test]
+    async fn departing_branch_buffers_flush_before_they_are_removed() {
+        let runtime = Runtime::default();
+        let domain = domain("generator_departing_flush");
+        install_unpaced_test_domain(&runtime, &domain);
+        let generator = named("sampler");
+        let relay = named("samples");
+        let tracker = runtime.domain_ack_root_tracker(&domain);
+        let services = Arc::new(RelayBoundaryServices::new(
+            RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(4)),
+            0,
+            0,
+            Vec::new(),
+            None,
+            RelayPartitioning::Whole,
+            tracker.clone(),
+        ));
+        let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
+        let owner = runtime
+            .spawn_relay_owner_task(&domain, &relay, Unit::SINGLE, services.clone(), None)
+            .expect("the fixture relay owns one unit");
+        let schema = test_schema(&[("value", ParseAsType::I64)]);
+        let output = ProcessorOutput {
+            relay: relay.clone(),
+            construction: construction("SET value = relay_state.events.value"),
+            flush_policy: Some(FlushPolicy::Each {
+                interval: "60s".to_string(),
+                max_batch_size: "1MiB".to_string(),
+            }),
+            error_arms: ErrorArms::NONE,
+            parametrization: None,
+        };
+        let route_plan = planned_route(output, schema.clone());
+        let program = compile_generator_set_program(
+            &generator,
+            &named("events"),
+            &route_plan,
+            GeneratorSetProgramSchemas {
+                output: RuntimeVmSchema {
+                    schema: schema.arrow_schema(),
+                    sensitivity: VmSchemaSensitivity::default(),
+                },
+                source: RuntimeVmSchema {
+                    schema: schema.arrow_schema(),
+                    sensitivity: VmSchemaSensitivity::default(),
+                },
+                branch: None,
+            },
+            None,
+            nervix_vm::VmSettings::default(),
+        )
+        .expect("generator set program must compile");
+        let routes = vec![(
+            GeneratorTaskRouteSpec::new(&route_plan, program, services.clone()),
+            RuntimeFlushPolicy::Each {
+                interval: Duration::from_secs(60),
+                max_batch_size: 1024 * 1024,
+            },
+        )];
+        let clock = test_domain_clock(&domain);
+        let snapshot = clock
+            .snapshot()
+            .assured("the fixture installs a running unpaced clock");
+        let held = GeneratorHeldOutput::of(runtime.executor());
+        let alpha = string_branch_key("tenant", "alpha");
+        let beta = string_branch_key("tenant", "beta");
+
+        let parametrizer = named::<ParametrizerName>("by_tenant");
+        let alpha_key = alpha.clone().assured("tenant branch key");
+        let beta_key = beta.clone().assured("tenant branch key");
+        let partition = runtime.install_test_branch_partition(
+            &domain,
+            &parametrizer,
+            Unit::partition(0),
+            named("node-1"),
+            [(alpha_key.clone(), 1), (beta_key.clone(), 2)],
+        );
+        let mut parts = GeneratorParts::new(
+            &runtime,
+            &domain,
+            &generator,
+            Unit::partition(0),
+            Some(&parametrizer),
+            routes.len(),
+        );
+        parts.follow().await;
+        for branch in parts.branches().iter() {
+            if branch.key == alpha {
+                branch
+                    .with_state(&parts, |state| {
+                        for value in [10_i64, 20_i64] {
+                            let (acks, _completion) = AckSet::tracked_root(tracker.clone());
+                            let should_flush = state
+                                .route(0)
+                                .enqueue(
+                                    RelayMessage {
+                                        key: alpha.clone(),
+                                        record: test_runtime_row([(
+                                            "value".to_string(),
+                                            RuntimeValue::I64(value),
+                                        )]),
+                                        acks,
+                                    },
+                                    routes[0].1,
+                                    &clock,
+                                    &snapshot,
+                                    &held,
+                                )
+                                .assured("enqueueing a buffered row succeeds");
+                            assert!(!should_flush);
+                        }
+                    })
+                    .assured("alpha has a generator part");
+            } else if branch.key == beta {
+                branch
+                    .with_state(&parts, |state| {
+                        let (beta_acks, _beta_completion) = AckSet::tracked_root(tracker.clone());
+                        let should_flush = state
+                            .route(0)
+                            .enqueue(
+                                RelayMessage {
+                                    key: beta.clone(),
+                                    record: test_runtime_row([(
+                                        "value".to_string(),
+                                        RuntimeValue::I64(30),
+                                    )]),
+                                    acks: beta_acks,
+                                },
+                                routes[0].1,
+                                &clock,
+                                &snapshot,
+                                &held,
+                            )
+                            .assured("enqueueing a buffered row succeeds");
+                        assert!(!should_flush);
+                        state.offer_source(test_runtime_row([(
+                            "value".to_string(),
+                            RuntimeValue::I64(30),
+                        )]));
+                    })
+                    .assured("beta has a generator part");
+            }
+        }
+        // Remove alpha from this partition's view while it still moves to another partition:
+        // follow() keeps alpha's part without a decision until its buffered rows flush.
+        partition.publish(
+            2,
+            [(
+                alpha_key.clone(),
+                1,
+                nervix_interconnect::BranchDecisionKind::Remove,
+            )],
+        );
+        parts.follow().await;
+
+        let branches = parts.branches();
+        for branch in branches.iter() {
+            let sampled = branch.with_state(&parts, |state| state.source.take());
+            if sampled.flatten().is_none() {
+                runtime
+                    .flush_generator_branch_route_buffers(
+                        &domain,
+                        &generator,
+                        &routes,
+                        &runtime.inner.events,
+                        &parts,
+                        &branch,
+                    )
+                    .await;
+                parts.end_moved(&branch);
+            }
+        }
+        parts.follow().await;
+
+        let remaining = parts.branches();
+        let mut remaining_keys = Vec::new();
+        let mut beta_pending = None;
+        for branch in remaining.iter() {
+            remaining_keys.push(branch.key.clone());
+            if branch.key == beta {
+                beta_pending = branch.with_state(&parts, |state| state.route(0).pending.len());
+            }
+        }
+        assert!(
+            !remaining_keys.contains(&alpha),
+            "the departed branch is removed after flushing"
+        );
+        assert_eq!(
+            beta_pending,
+            Some(1),
+            "the still-active branch keeps its buffered row until its own flush deadline"
+        );
+
+        let budget = Duration::from_secs(5);
+        let delivered = nervix_primitives::time::timeout(budget, consumer.recv())
+            .await
+            .expect("the departed branch's buffered rows are delivered")
+            .expect("the attached consumer stays open");
+        assert_eq!(delivered.key, alpha);
+        assert_eq!(delivered.batch.batch().num_rows(), 2);
+        assert_eq!(
+            delivered.batch.value(0, "value").expect("row 0 value"),
+            Some(RuntimeValue::I64(10))
+        );
+        assert_eq!(
+            delivered.batch.value(1, "value").expect("row 1 value"),
+            Some(RuntimeValue::I64(20))
+        );
+        for ack in delivered.acks.iter() {
+            ack.ack_success();
+        }
+        drop(delivered);
+        assert!(
+            nervix_primitives::time::timeout(Duration::from_millis(100), consumer.recv())
+                .await
+                .is_err(),
+            "the active branch's buffered row was not flushed early"
+        );
+
+        owner
+            .stop(TaskStopWait::Finish {
+                report_after: budget,
+            })
+            .await
+            .expect("the relay owner should stop");
     }
 }

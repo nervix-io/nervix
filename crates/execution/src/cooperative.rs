@@ -48,10 +48,12 @@ pub async fn yield_unit() {
 }
 
 /// Counts the items of a cooperative loop and ends a unit after every [`COOPERATIVE_UNIT_ITEMS`] of
-/// them, for a loop whose items are visited one at a time, possibly across nested loops.
+/// them, for a loop whose items are visited one at a time, possibly across nested loops. A loop that
+/// goes through the bytes of its items also ends a unit after [`COOPERATIVE_UNIT_BYTES`] of those.
 #[derive(Debug, Default)]
 pub struct CooperativeUnits {
     items: usize,
+    bytes: u64,
 }
 
 impl CooperativeUnits {
@@ -61,10 +63,24 @@ impl CooperativeUnits {
 
     /// Count one item, and yield once the unit holds [`COOPERATIVE_UNIT_ITEMS`] of them.
     pub async fn item(&mut self) {
+        self.item_of_bytes(0).await;
+    }
+
+    /// Count one item and the `bytes` of it that the loop went through, and yield once the unit
+    /// holds [`COOPERATIVE_UNIT_ITEMS`] items or [`COOPERATIVE_UNIT_BYTES`]. Tells whether the unit
+    /// ended with the item, for a loop that looks at something once in every unit, such as the
+    /// clock.
+    pub async fn item_of_bytes(&mut self, bytes: u64) -> bool {
         self.items = self.items.checked_add(1).unwrap_or(COOPERATIVE_UNIT_ITEMS);
-        if self.items >= COOPERATIVE_UNIT_ITEMS {
-            self.items = 0;
+        self.bytes = self
+            .bytes
+            .checked_add(bytes)
+            .unwrap_or(COOPERATIVE_UNIT_BYTES);
+        let ended = self.items >= COOPERATIVE_UNIT_ITEMS || self.bytes >= COOPERATIVE_UNIT_BYTES;
+        if ended {
+            *self = Self::default();
             yield_unit().await;
         }
+        ended
     }
 }

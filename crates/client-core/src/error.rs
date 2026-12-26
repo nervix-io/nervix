@@ -427,6 +427,7 @@ impl ClientError {
             | ReplyBody::OpenIngestor(_)
             | ReplyBody::ProducerCredit(_)
             | ReplyBody::Submission(_)
+            | ReplyBody::SubmissionRowsPart(_)
             | ReplyBody::CloseIngestor(_)
             | ReplyBody::OpenEmitter(_)
             | ReplyBody::ReadEmitterBatch(_)

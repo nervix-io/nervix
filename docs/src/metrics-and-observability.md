@@ -129,10 +129,14 @@ CREATE PROMETHEUS ENDPOINT order_metrics ON telemetry PATH '/metrics';
 
 Every live node that runs the domain serves the address. `GET` succeeds with `200` and the
 Prometheus text media type `text/plain; version=0.0.4; charset=utf-8`. An endpoint with no
-registered measurements serves an empty body. The node's own `nervix_*` metrics are served by
-its observability listener at `/metrics`. A VHOST configured for TLS uses the HTTPS listener.
-Other methods receive `405`. A withdrawn route returns `404` once the node has installed its
-route table.
+registered measurements serves an empty body. `PROMETHEUS EXPOSITION EMITTER`s publish `COUNTER`
+and `GAUGE` families onto the endpoint on the node that owns the emitter; other live nodes serve
+an empty exposition for that emitter. Every exposed series carries Nervix's `domain` and `emitter`
+labels alongside any user-declared `LABELS`, and two emitters in one domain may share a metric
+family name when their kind, `HELP`, and label names agree. The node's own `nervix_*` metrics are
+served by its observability listener at `/metrics`. A VHOST configured for TLS uses the HTTPS
+listener. Other methods receive `405`. A withdrawn route returns `404` once the node has installed
+its route table.
 
 ## Raw Metrics
 
@@ -396,9 +400,11 @@ ingestor declares, however many producers are attached.
 `nervix_client_ingestor_submissions_total` is a counter with two more labels drawn from fixed sets.
 `outcome` is `not_admitted`, `completed`, `processing_failed`, or `outcome_unknown`. `cause` is the
 refusal of a batch that was not admitted (`invalid_batch`, `suspended`, `busy`, `draining`,
-`producer_ended`, `credit_exceeded`), the failure of one that failed (`ack_timeout`, `rejected`),
-the uncertainty of one whose outcome is unknown (`interrupted`, `owner_lost`), or `none` for a
-completed batch. No label carries a payload value, a producer, or an attachment identity. A batch
+`producer_ended`, `credit_exceeded`), the first definitive row failure in submission order
+(`ack_timeout`, `rejected`), the uncertainty of a batch with interrupted rows or a lost owner
+(`interrupted`, `owner_lost`), or `none` for a completed batch. The counter counts submissions.
+The client receives each noncompleted row through its submission outcome. No label carries a
+payload value, a producer, or an attachment identity. A batch
 the serving session refused before it reached the node that executes the ingestor, such as one
 beyond its producer's credit, is answered by the session and not counted here. So is every batch the
 node that forwards a producer answers itself once it lost the node that executes the ingestor: a
@@ -471,8 +477,8 @@ or `bulk` — and the execution class on admission series — `management`, `com
 `semaphore` names a CPU semaphore: `data_path`, `password` or `control`. Execution byte-limit
 series use `operation` values `relay_encoded`, `relay_decoded`, `relay_scratch` and `bulk_chunk`.
 On transport series, `operation` is the reserved request subquota: `shared`, `append`, `resource`, `snapshot`,
-`discovery`, `liveness`, `progress`, `admission`, `cancellation`, `terminal`, `state_claim`,
-`branch_claim`, `branch_publication` or `branch_table`.
+`discovery`, `liveness`, `progress`, `admission`, `cancellation`, `acknowledgements`,
+`state_claim`, `branch_claim`, `branch_publication` or `branch_table`.
 
 Transport pools:
 

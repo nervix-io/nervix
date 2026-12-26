@@ -51,7 +51,7 @@ func hostRequestStateReset() int32
 var fixedBuffer [maxGuestBufferBytes]byte
 var buffer []byte
 var initMetadata []byte
-var outputRelays []string
+var outputRoutes []routedOutput
 var initialized bool
 
 // processedRows counts the rows this branch has accepted. It is the guest's durable computation
@@ -165,12 +165,12 @@ func nervixInit(ptr int32, size int32) int32 {
 	if code != success {
 		return code
 	}
-	relays, code := outputRelaysFromInitMetadata(data)
+	routes, code := decodeBranchInitRoutes(data)
 	if code != success {
 		return code
 	}
 	initMetadata = append(initMetadata[:0], data...)
-	outputRelays = append(outputRelays[:0], relays...)
+	outputRoutes = routes
 	initialized = true
 	return success
 }
@@ -210,13 +210,11 @@ func nervixProcessBatch(ptr int32, size int32) int32 {
 		return success
 	}
 	if hasFirstValue && firstValue == -100 {
-		errorOutput, code := messageErrorOutput(input, "guest message error for value -100")
-		if code != success {
-			return code
+		if len(outputRoutes) == 0 {
+			return errNotInitialized
 		}
-		if len(outputRelays) > 0 {
-			errorOutput.OutputRelay = outputRelays[0]
-		}
+		errorOutput := outputRoutes[0]
+		errorOutput.Acks = messageErrorSidecar(input, "guest message error for value -100")
 		encoded, code := encodeEnvelope(envelope{
 			Kind:                   "output",
 			GeneratedArrowIPCBatch: make([]byte, 0),
@@ -332,7 +330,7 @@ func nervixLoadState(ptr int32, size int32) int32 {
 //export nervix_reset_state
 func nervixResetState() int32 {
 	initMetadata = initMetadata[:0]
-	outputRelays = outputRelays[:0]
+	outputRoutes = nil
 	initialized = false
 	processedRows = 0
 	processedBatches = 0
@@ -377,13 +375,13 @@ func flushPending() int32 {
 	if code != success {
 		return code
 	}
-	if len(outputRelays) == 0 {
+	if len(outputRoutes) == 0 {
 		return errNotInitialized
 	}
-	outputs := make([]routedOutput, 0, len(outputRelays))
-	for i := 0; i < len(outputRelays); i++ {
-		output := filtered
-		output.OutputRelay = outputRelays[i]
+	outputs := make([]routedOutput, 0, len(outputRoutes))
+	for i, route := range outputRoutes {
+		output := route
+		output.Acks = filtered
 		if i > 0 {
 			output.Acks.Acked = make([]ackTokenSet, 0)
 			output.Acks.Nacked = make([]nackSet, 0)
@@ -466,10 +464,6 @@ func readBufferRange(ptr int32, size int32) ([]byte, int32) {
 	return buffer[start:end], success
 }
 
-func outputRelaysFromInitMetadata(data []byte) ([]string, int32) {
-	return decodeBranchInitOutputRelays(data)
-}
-
 // loadStateBytes restores the processed row count from a snapshot of this instance's branch
 // configuration. The instance keeps the configuration nervix_init gave it; a snapshot taken under
 // another one is rejected rather than restored into it.
@@ -504,13 +498,13 @@ func arrowIPCRowCount(data []byte) (uint64, int32) {
 	return stream.RowCount(), success
 }
 
-func filterEnvelopeByGlobalRow(input envelope, startRow uint64) (routedOutput, int32) {
+func filterEnvelopeByGlobalRow(input envelope, startRow uint64) (ackSidecar, int32) {
 	if input.Kind != "input" {
-		return routedOutput{}, errEnvelope
+		return ackSidecar{}, errEnvelope
 	}
 	stream, ok := tinyipc.ParseStream(input.ArrowIPCBatch)
 	if !ok {
-		return routedOutput{}, errArrowIPC
+		return ackSidecar{}, errArrowIPC
 	}
 	outputAcks := ackSidecar{
 		Rows:          make([]outputRow, 0, len(input.Acks.Rows)),
@@ -524,7 +518,7 @@ func filterEnvelopeByGlobalRow(input envelope, startRow uint64) (routedOutput, i
 		inputBatch := stream.Batches[batchIndex]
 		for row := 0; row < len(inputBatch.Rows); row++ {
 			if inputRow >= len(input.Acks.Rows) {
-				return routedOutput{}, errEnvelope
+				return ackSidecar{}, errEnvelope
 			}
 			nextRow++
 			if nextRow%2 == 0 && inputBatch.Rows[row].Valid {
@@ -537,10 +531,7 @@ func filterEnvelopeByGlobalRow(input envelope, startRow uint64) (routedOutput, i
 			inputRow++
 		}
 	}
-	return routedOutput{
-		Columns: []outputColumn{{Kind: "input", ColumnIndex: 0}},
-		Acks:    outputAcks,
-	}, success
+	return outputAcks, success
 }
 
 func firstInt32Value(data []byte) (int32, bool, int32) {
@@ -552,18 +543,15 @@ func firstInt32Value(data []byte) (int32, bool, int32) {
 	return value, found, success
 }
 
-func messageErrorOutput(input envelope, reason string) (routedOutput, int32) {
+func messageErrorSidecar(input envelope, reason string) ackSidecar {
 	tokens := []uint64(nil)
 	if len(input.Acks.Rows) > 0 {
 		tokens = append(tokens, input.Acks.Rows[0].Tokens...)
 	}
-	return routedOutput{
-		Columns: []outputColumn{{Kind: "input", ColumnIndex: 0}},
-		Acks: ackSidecar{
-			Rows:          make([]outputRow, 0),
-			Acked:         append([]ackTokenSet(nil), input.Acks.Acked...),
-			Nacked:        append([]nackSet(nil), input.Acks.Nacked...),
-			MessageErrors: []messageErrorSet{{Tokens: tokens, Reason: reason}},
-		},
-	}, success
+	return ackSidecar{
+		Rows:          make([]outputRow, 0),
+		Acked:         append([]ackTokenSet(nil), input.Acks.Acked...),
+		Nacked:        append([]nackSet(nil), input.Acks.Nacked...),
+		MessageErrors: []messageErrorSet{{Tokens: tokens, Reason: reason}},
+	}
 }

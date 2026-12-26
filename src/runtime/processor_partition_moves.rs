@@ -969,10 +969,6 @@ impl ProcessorPartitionMoves {
                 offer,
             } => {
                 // The key's input stays parked until the task has built and installed its branch.
-                // The branch's state is visible to a state read from the build on, so the move is
-                // stamped first.
-                self.holdings.receiving_one();
-                self.publish();
                 return ClaimProgressOutcome {
                     released,
                     install: Some(ClaimedBranchInstall {
@@ -1044,10 +1040,7 @@ impl ProcessorPartitionMoves {
             && let ProcessorBranchSlot::Released(retained) = slot.as_ref()
         {
             // The retained branch resumes before the key's location settles: the task builds it and
-            // settles the location once it is installed. Its state is visible to a state read from
-            // the build on, so the move is stamped first.
-            self.holdings.receiving_one();
-            self.publish();
+            // settles the location once it is installed.
             return ClaimProgressOutcome {
                 released,
                 install: Some(ClaimedBranchInstall {
@@ -1412,14 +1405,6 @@ impl ProcessorPartitionMoves {
                     .means_shutdown("processor unit awaiting a claimed branch's build");
             });
         nervix_primitives::task::spawn(build);
-    }
-
-    /// Publishes that this unit released `key` to its claimant, before the claimant hears of it, so
-    /// a state read of this unit no longer answers for the key once the claimant may.
-    pub(super) fn released(&mut self, key: &Option<BranchKey>) {
-        if self.holdings.released_one(key) {
-            self.publish();
-        }
     }
 
     /// Keeps `progress`, which brings a claimed key's branch, until the unit that `freeze` watches is
@@ -1843,8 +1828,7 @@ async fn release_step(
 }
 
 /// Applies a release that ended: the key's slot is released, its expiry counted from when the
-/// release was asked, or, when the release failed, the key's branch is put back where it was. The
-/// unit's holdings publish the release before the claimant is answered.
+/// release was asked, or, when the release failed, the key's branch is put back where it was.
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -1852,11 +1836,7 @@ async fn release_step(
         reason = "a holder releases each key it holds outside its partition once per claim"
     )
 )]
-pub(super) fn finish_release(
-    parts: &mut ProcessorParts,
-    moves: Option<&mut ProcessorPartitionMoves>,
-    released: Released,
-) {
+pub(super) fn finish_release(parts: &mut ProcessorParts, released: Released) {
     let Released {
         branch,
         asked_at,
@@ -1873,9 +1853,6 @@ pub(super) fn finish_release(
             // The release is the slot's last activity. It does not start a TTL: the slot stays until
             // it is forgotten or no partition's table names the branch any more.
             parts.touch(&branch.key, asked_at);
-            if let Some(moves) = moves {
-                moves.released(&branch.key);
-            }
             Ok(outcome)
         }
         Err(failure) => {

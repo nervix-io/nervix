@@ -2,12 +2,15 @@
 
 This ledger is the acceptance record for
 [Stateful Inference 09](https://app.clickup.com/t/86bcyakvx) under the
-[stateful ONNX inference epic](https://app.clickup.com/t/86bcyaenx). It names the executable
-evidence for every guarantee [Inferencer State And
+[stateful ONNX inference epic](https://app.clickup.com/t/86bcyaenx), reconciled for named carried
+state (`STATE SCHEMA`, `INITIALIZE` and `SAVE`) by
+[Processor Keys 06](https://app.clickup.com/t/1k5v1m77hx6) under
+[EPIC: Schemaful processor keys and inferencer state](https://app.clickup.com/t/1k5v1m77hgt). It
+names the executable evidence for every guarantee [Inferencer State And
 Recovery](../docs/src/inferencer-state.md#guarantees-and-limits) advertises and the limits of the
-durability contract. Stateful Inference 09 retains the qualification results: the tested
-revisions, the commands, the selection and completion counts, the packaged image digests, the
-sanitizer seeds and the benchmark measurements.
+durability contract. Stateful Inference 09 and Processor Keys 06 retain the qualification results:
+the tested revisions, the commands, the selection and completion counts, the packaged image digests,
+the sanitizer seeds and the benchmark measurements.
 
 Run the public selection with:
 
@@ -29,14 +32,13 @@ just test-bolero inferencer
 just bench-inferencer-state-cluster
 ```
 
-The qualification ran on product source `5d985344268516f20a81194b041d836404370746`. Four later
-changes touch inferencer files and carry their own evidence: the graceful domain stop
-(`538e650f7`), which changed the benchmark helper; the configured backup staging buffer
-(`12f68a6ce`), which changed how inferencer capture and restore reserve their staging memory;
-the change that installs a batch's carried state only once the outputs of its jobs are joined,
-whose owner test the guarantee row it extends names; and the change that lets every replica fetch
-the generation it was offered, whose guarantee row names its scenario, owner tests and Shuttle
-checks.
+The original Stateful Inference 09 qualification ran on product source
+`5d985344268516f20a81194b041d836404370746`, followed by the graceful domain stop (`538e650f7`),
+configured backup staging buffer (`12f68a6ce`), joined-job state installation, named carried state
+([Processor Keys 04](https://app.clickup.com/t/1k5v1m77j1m), PR #1953, `7e0066ac69`), replica
+offered-copy catch-up (`5cb09d363c`, PR #2092), and key-ordered state reads (`47baf49208`, PR
+#2081). Combined single-revision requalification for the approved `STATE SCHEMA` / `INITIALIZE` /
+`SAVE` surface ran on `47baf49208` under [Processor Keys 06](https://app.clickup.com/t/1k5v1m77hx6).
 
 ## Guarantees and evidence
 
@@ -53,7 +55,7 @@ they also prove branch isolation.
 | A replica can fetch the generation it was offered however far the branch goes on meanwhile, so every replica of a busy inferencer takes a copy of each branch in every publication interval, and the owner's store keeps at most one replaced generation of a branch for each replica. | `inferencer_state_replicas.feature`; the owner tests in `src/runtime/inferencer_state_tests.rs` and `the_first_replica_fetches_the_copy_it_was_told_of_after_the_second_one_asked` in `src/runtime/state_replication/inferencer_handoff_tests.rs`; the Shuttle checks `shuttle_replicas_fetch_the_copy_they_were_told_of_while_the_branch_goes_on` and `shuttle_an_ownership_move_and_a_node_that_leaves_take_no_described_copy_away` in `crates/model-harness/shuttle-inventory.toml`. |
 | A backup holds each branch's published record at its cut, a restore installs them on the owner and replicas with every bit intact, and `WITHOUT STATE` starts fresh. Acknowledgements follow dispatch through a handoff, a promotion and an acknowledging emitter. | `inferencer_backup.feature` and `inferencer_state_acknowledgement.feature`; the Shuttle check `shuttle_a_forced_inferencer_publication_holds_every_row_acknowledged_before_the_cut`; the Bolero targets `backup-inferencer-values` and `backup-inferencer-malformed`. |
 | A change to the pinned model starts every branch fresh, and the replica takes what the new model carries; an upload, an unchanged version and a refused replacement keep the existing record. | `inferencer_state_rebinding.feature`; the owner test `a_new_state_is_fetched_although_its_revisions_start_over`. |
-| Operators read the pinned model and state progress from any node with values protected; the typed state read returns each branch's named fields at their declared types and pages, honours redaction and branch selection, and works in every client binding. | `inferencer_describe.feature` and `inferencer_state_inspection.feature`; the Bolero targets `inferencer-describe-envelope`, `client-published-processor-sections` and `interconnect-processor-state-inspection`; client conformance through `crates/client-wire/conformance/server_command_inferencer_state.nxsm` and `server_command_inferencer_state_redacted.nxsm`. |
+| Operators read the pinned model and state progress from any node with values protected; the typed state read returns each branch's named fields at their declared types and pages, honours redaction and branch selection, and works in every client binding. | `inferencer_describe.feature` and `inferencer_state_inspection.feature`; the Bolero targets `inferencer-describe-envelope`, `client-published-processor-sections`, `interconnect-state-table-page` and `interconnect-state-counts`; client conformance through `crates/client-wire/conformance/server_command_inferencer_state.nxsm` and `server_command_inferencer_state_redacted.nxsm`. |
 | Publication and tracked locks keep their existing owners: immutable publication uses the primitive publication boundary, and inference adds no cross-location ordering claim of its own. | The workspace Loom models and their qualification over the existing primitives; the packaged smoke suite on the Deloxide diagnostic image for live processes; the inferencer lifecycle, inspection, description and backup workloads declared in `tests/deloxide-inventory.toml`. |
 
 ## Limits

@@ -68,7 +68,7 @@ impl GeneratorBranches {
             decided: true,
         });
         let branches = view.into_iter().flat_map(|view| {
-            view.branches.iter().map(|(key, entry)| GeneratorBranch {
+            view.held.iter().map(|(key, entry)| GeneratorBranch {
                 key: Some(key.key().clone()),
                 parts: entry.parts().clone(),
                 decided: entry.decision().is_some(),
@@ -91,7 +91,7 @@ impl GeneratorParts {
             Some(parametrizer) => HeldGeneratorParts::Parametrized {
                 parametrizer: parametrizer.clone(),
                 partition: FollowedPartition::new(runtime, domain, parametrizer, unit),
-                followed: StdArc::new(BranchTableView::default()),
+                followed: StdArc::new(BranchTableView::unfollowed()),
             },
             None => HeldGeneratorParts::Unparametrized(BranchParts::new(0, None)),
         };
@@ -143,7 +143,7 @@ impl GeneratorParts {
             return;
         }
         let previous = std::mem::replace(followed, view.clone());
-        for change in previous.branches.diff(&view.branches) {
+        for change in previous.held.diff(&view.held) {
             nervix_primitives::task::consume_budget().await;
             let (key, entry) = match change {
                 DiffItem::Add(key, entry)
@@ -278,7 +278,7 @@ impl Drop for GeneratorParts {
         let Some(view) = partition.view() else {
             return;
         };
-        for (key, entry) in view.branches.iter() {
+        for (key, entry) in view.held.iter() {
             end_parts(&self.node, entry.parts());
             if entry.decision().is_none() {
                 partition.release_removed(key.key());

@@ -20,7 +20,8 @@ use nervix_models::{
     DynamicModelUpdate, EntityGateTargets, FlushPolicy, ModelKind, ModelName, NodeRef, NodeUnitRef,
     OwnershipStateComponent, OwnershipStateRecoveryOutcome, OwnershipTransition, ParametrizerName,
     ParametrizerPartitionEpoch, PlacedNode, ResolvedParametrization, ScheduledDomain,
-    ScheduledNode, SchemaFingerprint, StatePurge, Unit, WasmStateGenerations, WasmStateReset,
+    ScheduledNode, ScheduledUnit, SchemaFingerprint, StatePurge, Unit, WasmStateGenerations,
+    WasmStateReset,
 };
 use nervix_primitives::sync::Arc;
 use thiserror::Error;
@@ -29,7 +30,7 @@ use thiserror::Error;
 use super::ActiveGraph;
 use super::{
     DomainActivationPlan, EntrypointPlans, ErrorArmsSpecs, HostnameTransfers, OwnedModels,
-    ResourceExecutionPlans, ScheduleDelta, ServedHostnames, SwapStopOrder,
+    ResourceExecutionPlans, ScheduleDelta, ServedHostnames, StateLeftBehind, SwapStopOrder,
     entity_pause_relays_for_schedule,
     hostname_transfer::HostnameTransferQuestion,
     ownership_fingerprint::{UnitOwnership, owns_units_together},
@@ -70,6 +71,18 @@ pub(crate) struct ExecutionUnit {
     pub(crate) wasm_state_reset: Option<nervix_models::WasmStateReset>,
 }
 
+impl From<&ScheduledUnit> for ExecutionUnit {
+    fn from(committed: &ScheduledUnit) -> Self {
+        Self {
+            primary_node: committed.primary_node.clone(),
+            assigned_nodes: committed.assigned_nodes.clone(),
+            ownership_transition: committed.ownership_transition.clone(),
+            wasm_state_generations: committed.wasm_state_generations.clone(),
+            wasm_state_reset: committed.wasm_state_reset.clone(),
+        }
+    }
+}
+
 impl ExecutionUnit {
     pub(crate) fn execution_node(&self) -> Option<&ClusterNodeName> {
         self.primary_node
@@ -85,6 +98,14 @@ impl ExecutionUnit {
             .iter()
             .filter(|node| Some(*node) != self.primary_node.as_ref())
             .collect()
+    }
+
+    /// Whether the unit is where `committed` has it, and came there by the same move. Every move has
+    /// an identity of its own, so a unit that left a node and came back is not taken for one that
+    /// stayed.
+    pub(crate) fn is_placed_as(&self, committed: &ScheduledUnit) -> bool {
+        self.execution_node() == committed.execution_node()
+            && self.ownership_transition == committed.ownership_transition
     }
 
     fn is_assigned_to(&self, node: &ClusterNodeName) -> bool {
@@ -207,18 +228,7 @@ impl ExecutionNode {
             units: placement
                 .units
                 .iter()
-                .map(|(unit, placed)| {
-                    (
-                        *unit,
-                        ExecutionUnit {
-                            primary_node: placed.primary_node.clone(),
-                            assigned_nodes: placed.assigned_nodes.clone(),
-                            ownership_transition: placed.ownership_transition.clone(),
-                            wasm_state_generations: placed.wasm_state_generations.clone(),
-                            wasm_state_reset: placed.wasm_state_reset.clone(),
-                        },
-                    )
-                })
+                .map(|(unit, placed)| (*unit, ExecutionUnit::from(placed)))
                 .collect(),
             materialized_relay,
             parametrizer,
@@ -895,7 +905,7 @@ impl InstalledSchedule {
 pub(crate) enum ExecutionDelta {
     Unchanged,
     Dynamic(Vec<DynamicExecutionUpdate>),
-    EntitySwap(EntitySwapExecution),
+    EntitySwap(Box<EntitySwapExecution>),
     Rebuild,
 }
 
@@ -907,8 +917,12 @@ pub(crate) struct EntitySwapExecution {
     pub(crate) gate_relays: Vec<nervix_models::RelayName>,
     /// Input routes whose preceding delivery generation must end before the local swap fence.
     pub(crate) forced_recovery_relays: Vec<nervix_models::RelayName>,
-    /// The order in which the swap stops the parts it replaces, upstream first.
+    /// The order in which the swap holds relays and stops the parts it replaces, upstream first.
     pub(crate) stop_order: SwapStopOrder,
+    /// What the units that the change takes from a node which still runs them have to know there:
+    /// whose confirmation of a row would be lost with their state, and whose due results another
+    /// node sends.
+    pub(crate) state_left_behind: StateLeftBehind,
 }
 
 pub(crate) enum DynamicExecutionUpdate {
@@ -1035,7 +1049,13 @@ impl ExecutionDelta {
                     }
                     None => SwapStopOrder::default(),
                 };
-                Self::EntitySwap(EntitySwapExecution {
+                let state_left_behind = match (existing, desired) {
+                    (Some(existing), Some(desired)) => {
+                        StateLeftBehind::between(existing, desired, &reassignments)
+                    }
+                    _ => StateLeftBehind::default(),
+                };
+                Self::EntitySwap(Box::new(EntitySwapExecution {
                     entities,
                     reassignments,
                     dynamic_updates: dynamic_updates.into_iter().map(Into::into).collect(),
@@ -1043,7 +1063,8 @@ impl ExecutionDelta {
                     gate_relays,
                     forced_recovery_relays,
                     stop_order,
-                })
+                    state_left_behind,
+                }))
             }
             ScheduleDelta::Rebuild => Self::Rebuild,
         }

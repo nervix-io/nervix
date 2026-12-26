@@ -125,7 +125,11 @@ fn bolero_broker_answers_keep_the_outcome_their_entity_declares() {
                 ConnectorOutcome::Transient
             };
             assert_eq!(
-                refusal.outcome(PulsarTopicIngestor::KIND.external_outcomes()),
+                refusal.outcome(
+                    nervix_models::IngestorEntityCapabilities::external_outcomes_of(
+                        PulsarTopicIngestor::KIND,
+                    ),
+                ),
                 expected,
                 "{kind:?} {reason:?}"
             );

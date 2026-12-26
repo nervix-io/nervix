@@ -10,9 +10,9 @@ use std::num::{NonZeroU16, NonZeroUsize};
 use nervix_arbitrary::{Arbitrary, Domain};
 use nervix_connector::ParsedRetryPolicy;
 use nervix_models::{
-    ClientConfig, ClientConfigBlock, ClientConfigEntry, CreateClientRabbitMq, IngestQuiesceMode,
-    IngestorEntity, IngestorInstances, RABBITMQ_NO_ACK_BUFFER_MESSAGES, RabbitMqIngestMode,
-    RabbitMqIngestor, RabbitMqQueueIngestor, RateLimits, RetryPolicy,
+    ClientConfig, ClientConfigBlock, ClientConfigEntry, ConnectorKind, CreateClientRabbitMq,
+    IngestQuiesceMode, IngestorEntity, IngestorInstances, RabbitMqIngestMode, RabbitMqIngestor,
+    RabbitMqQueueIngestor, RateLimits, RetryPolicy,
 };
 
 use super::*;
@@ -31,10 +31,16 @@ fn bolero_rabbitmq_ingestor_plan() {
         let window = generator.entropy().boundary_biased(1..=u64::from(u32::MAX));
         let window = usize::try_from(window).assured("a 32-bit count fits a 64-bit usize");
         let window = NonZeroUsize::new(window).assured("the chosen window is positive");
+        let no_ack_buffer_key = nervix_models::defined_names(ConnectorKind::RabbitMq)
+            .client_schema(ConnectorKind::RabbitMq)
+            .assured("RabbitMQ declares a client schema")
+            .key("no_ack_buffer_messages")
+            .assured("RabbitMQ declares 'no_ack_buffer_messages'")
+            .name;
         // The window a NO ACK consumer buffers is an ingestor setting of its client.
         let config = ClientConfig {
             ingestor: Some(vec![ClientConfigEntry {
-                key: RABBITMQ_NO_ACK_BUFFER_MESSAGES.to_string(),
+                key: no_ack_buffer_key.to_string(),
                 value: window.to_string(),
             }]),
             ..ClientConfig::default()

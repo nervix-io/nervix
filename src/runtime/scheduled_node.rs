@@ -55,6 +55,7 @@ pub(super) struct EmitterTaskBuildDeps<'a> {
     pub(super) domain: &'a DomainName,
     pub(super) shutdown_tx: &'a watch::Sender<bool>,
     pub(super) codecs: &'a HashMap<CodecName, Arc<CompiledCodec>>,
+    pub(super) endpoint_routes: &'a HashMap<EndpointName, EndpointRoute>,
     pub(super) deps: EmitterTaskDeps,
 }
 
@@ -134,14 +135,17 @@ pub(super) struct ScheduledNodeTask {
     pub(super) commands: mpsc::Sender<ProcessorNodeCommand>,
     /// The unit's reads, answered beside its lifecycle commands and its data work.
     pub(super) reads: mpsc::Sender<ProcessorUnitRead>,
+    /// Whether the unit runs every branch it restores. The channel closes as the task ends.
+    pub(super) restore: watch::Receiver<UnitRestore>,
     /// Where the statements that change the unit's state take turns.
     pub(super) change_turn: ChangeTurn,
     /// Where the claimants of the unit's keys take turns for a place among its commands.
     pub(super) claim_turn: ClaimStepTurn,
     /// What becomes of the unit, for its branches to read.
     pub(super) course: watch::Sender<UnitCourse>,
-    /// Cancelled once a handover or the drop of the processor tells the unit to end.
-    pub(super) told_to_end: CancellationToken,
+    /// What the unit knows of its own end and of its state, which it reads where it cannot take a
+    /// command.
+    pub(super) tenure: watch::Sender<UnitTenure>,
     pub(super) task: JoinHandle<()>,
 }
 
@@ -157,7 +161,7 @@ impl ScheduledNodeTask {
     /// next owner this node can install only once the unit has ended. A stop needs no such signal,
     /// because the domain's shutdown reaches the wait of that input itself.
     fn tell_to_end(&self) {
-        self.told_to_end.cancel();
+        UnitTenure::leave(&self.tenure);
     }
 
     /// The course the unit is on.
@@ -209,6 +213,9 @@ impl ScheduledNodeTask {
     /// ends. A handover is waited for however many branches it takes, because a limit belongs to
     /// one operation, never to a batch of them. Only a task that can no longer answer fails it,
     /// and it is aborted then.
+    ///
+    /// The unit takes the command only after the batch in its hands, whose partition may be
+    /// changing hands together with the unit. So the unit first learns that it leaves.
     pub(super) async fn handoff(
         mut self,
     ) -> error_stack::Result<Vec<ProcessorBranchHandoff>, ScheduledNodeHandoffError> {
@@ -301,6 +308,7 @@ mod tests {
     async fn a_drop_puts_its_unit_on_its_course_before_it_commands_the_unit() {
         let (commands, mut commanded) = mpsc::channel(1);
         let (reads, _unread) = mpsc::channel(1);
+        let (_restoring, restore) = watch::channel(UnitRestore::Finished);
         let (course, observed) = watch::channel(UnitCourse::RunsOn);
         let task = nervix_primitives::task::spawn(async move {
             let Some(ProcessorNodeCommand::Discard { response }) = commanded.recv().await else {
@@ -314,10 +322,11 @@ mod tests {
         let unit = ScheduledNodeTask {
             commands,
             reads,
+            restore,
             change_turn: ChangeTurn::default(),
             claim_turn: ClaimStepTurn::default(),
             course,
-            told_to_end: CancellationToken::new(),
+            tenure: watch::channel(UnitTenure::Stays).0,
             task,
         };
         let released = unit

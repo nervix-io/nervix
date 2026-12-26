@@ -216,6 +216,17 @@ message in memory, keeps its acknowledgement open, and applies backpressure. Whe
 resolution restarts at the first declaration. Whole-branch eviction drops both state and suspended
 work.
 
+A normal processor runs each branch independently, so a `REQUIRED WAIT` in one branch does not
+hold up another branch. An emitter or a reingestor combines all branches from its relays in one
+arrival order: while its domain runs, a batch parked on `REQUIRED WAIT` stops further relay reads
+so later batches stay behind it in that exact order, while the task keeps answering force-flushes,
+keepalives, drops and retries. Once its domain [stops](domains-and-time.md#stopping-a-domain) on
+every node (or its node saves with no other node running the domain), the emitter or reingestor
+drains queued relay batches into that same ordered `REQUIRED WAIT` queue so the stop can rest and
+list every retained batch as cut. If state arrives before teardown, waiting batches resume strictly
+in arrival order; if the stop is called off, backpressure returns and nothing is lost, repeated or
+reordered.
+
 A retained message is released when the row it waits for arrives, whether the relay's unit runs on
 the processor's node or on another, with no polling interval. Its node learns of a row on another
 node from that node, which it asks once for all the units its retained messages wait on there.
@@ -377,25 +388,66 @@ SHOW DEDUPLICATOR unique_notifications STATE keys
   WHERE branch.tenant = 'alpha' LIMIT 100 FORMAT JSON;
 ```
 
-`SHOW DEDUPLICATOR <name> STATE keys` reads one immutable publication per selected branch through
+`SHOW DEDUPLICATOR <name> STATE keys` reads the publication each selected branch made last through
 the [shared state-table envelope](state-inspection.md#the-envelope). Its `keys` table contains
 `partition` and `branch.<field>` (when parametrized), followed by the declared key fields in schema
 order with their exact types. Sensitive values are redacted in returned cells while still usable in
 `WHERE`. The last column is the time the key was first seen. It uses `seen_at` when available, then
 the first free name among `seen_at_1`, `seen_at_2` and so on. Keys are listed oldest first within
-each branch. Expired keys are excluded using one domain-clock reading, including when no new input
-has caused the branch task to prune them.
+each branch. Keys first seen at the same time, as those of one batch are, follow one another in a
+fixed order that says nothing about their values. Expired keys are excluded by the domain's clock,
+including when no new input has caused the branch task to prune them.
 
-The ordered `WHERE`, `LIMIT ... AFTER` and `FORMAT` clauses, owner routing and typed refusals are
-shared with materialized-state inspection. A page also ends before a key whose columns the owner's
-bulk memory cannot hold, as a [window page](#inspect-retained-window-state) does. A continuation is
-refused as `stale_continuation` when its publication or visible expiry prefix changes. Reading state does not refresh a key's expiry.
-During a [partition transition](relay.md#changing-the-partition-count), each branch is read from its holder
-until installation and from its claimant afterwards. Retained transfer copies add no duplicate
-rows or counts; a branch-catalog change racing the read produces `not_ready`.
-`DESCRIBE DEDUPLICATOR` reports `branches:`, `keys:` and `state bytes:` for each execution unit;
-bytes include key values and their `seen_at` timestamps. Partitioned units prefix these lines with
-the partition. An unavailable owner reports its typed refusal in place of the count.
+The ordered `WHERE`, `LIMIT ... AFTER` and `FORMAT` clauses, the order of the branches,
+continuations, owner routing and typed refusals are shared with [materialized-state
+inspection](relay.md#inspect-materialized-state). A continuation goes on behind the last key the
+read looked at, whatever the deduplicator has remembered or forgotten since. Reading state does not
+refresh a key's expiry. While a node restores the branches it kept, a read of them is refused as
+`not_ready`, so no remembered key is reported as missing. During a [partition
+transition](relay.md#changing-the-partition-count), each branch is read from its holder until
+installation and from its claimant afterwards. Retained transfer copies add no duplicate rows or
+counts. `DESCRIBE DEDUPLICATOR` reports `branches:`, `keys:` and `state bytes:` for each execution
+unit; bytes include key values and their `seen_at` timestamps. Partitioned units prefix these lines
+with the partition. An unavailable owner reports its typed refusal in place of the count.
+
+#### End-to-End Example: Collisions, Sensitivity, Nested Lists, And Recovery
+
+This example combines a colliding field name (`seen_at`), a `SENSITIVE` key field, an `OPTIONAL`
+nested list key (`VEC<ARRAY<I64, 2>>`), branch isolation and recovery:
+
+```plexus
+CREATE SCHEMA payment_key (
+  seen_at I16,
+  account_ref STRING SENSITIVE,
+  trail VEC<ARRAY<I64, 2>> OPTIONAL
+);
+
+CREATE DEDUPLICATOR unique_payments
+  FROM incoming_payments
+  DEDUPLICATE ON SCHEMA payment_key
+    INHERIT account_ref, trail
+    SET seen_at = CAST::<I16>(input.code)
+  MAX TIME 1h
+  PARAMETRIZED BY by_tenant
+  TO first_payments
+    INHERIT ALL
+    FLUSH IMMEDIATE;
+```
+
+- **Branch scope and null/list equality.** Two records with the same key in different `by_tenant`
+  branches both pass. Inside one branch, two missing optional `trail` values compare equal (the
+  second is dropped as a repeat), while a missing `trail` (`NULL`) and a present empty list (`[]`),
+  or `[[1, 2], [3, 4]]` versus `[[2, 1], [3, 4]]`, are distinct keys.
+- **Inspection, field-name collision and sensitivity.** Running
+  `SHOW DEDUPLICATOR unique_payments STATE keys WHERE branch.tenant = 'east' LIMIT 100 FORMAT JSON;`
+  returns `state.seen_at` (`I16`), `state.account_ref` (redacted in returned cells, still readable
+  in `WHERE`), `state.trail` (`VEC<ARRAY<I64, 2>>`), and the first-seen timestamp column renamed to
+  `state.seen_at_1` because the key schema already defines `seen_at`.
+- **Recovery.** Each branch's remembered keys and original first-seen times survive a restart,
+  planned handoff, replica promotion and backup/restore, so a repeat sent after recovery stays
+  suppressed until `MAX TIME` passes from its original sighting. Renaming a field in `payment_key`
+  clears every branch's keyspace through the schema-change pause even if it still reads the same
+  source field; editing only labels on `payment_key` keeps the keys intact.
 
 ### Delete Remembered Keys
 
@@ -588,28 +640,27 @@ Inspection](state-inspection.md#the-envelope) describes. No other table has `ord
 and a `WHERE` that reads one on another table is refused as `unknown_column`.
 
 Each branch task answers the read at once with what it held at the end of its last batch, also while
-a batch of it waits for a worker or for memory, and the read copies a bounded selection of those
-rows, so an inspection never sees a partial batch, never waits for one, and never changes what the
-reorderer releases or in which order. The read counts every held row and its logical Arrow bytes,
-the bytes the route charges against `MAX BATCH SIZE`. A continuation names every read branch's
-lifetime and the events it handled, so a page resumed after any branch took another batch, released
-rows or ended is refused as `stale_continuation`. A branch whose stop waits for its batch in hand
-still answers the read; one that ended, or that runs the input still queued after its stop, refuses
-it as `owner_unavailable`. A unit that has not yet installed every branch its node held, while it
-restores them after its task starts or takes the unit over, refuses the read as `not_ready` instead
-of reporting the branches it has not restored as empty. The owner's bulk charge covers the selected
-column buffers, the views and indices used to gather them, and the runs that identify their
-branches. A page read through another node also sets each row's body aside. A page ends before a row
-the bulk memory left cannot hold, with complete counts and a continuation, as a [window
-page](#inspect-retained-window-state) does. A page always returns its first row: when the owner's
-bulk memory cannot hold even that row now, the read waits for room for it rather than being refused.
+a batch of it waits for a worker or for memory. The read asks the branches one after another, in the
+order of their keys. So an inspection never sees a partial batch, never waits for one, and never
+changes what the reorderer releases or in which order. A branch whose stop waits for its batch in
+hand still answers. One that has ended adds no rows, and a reorderer that is being stopped refuses
+the read as `owner_unavailable`. A unit that has not yet installed every branch its node held, while
+it restores them after its task starts or takes the unit over, refuses the read as `not_ready`
+instead of reporting the branches it has not restored as empty.
+
+A continuation names the last row the read looked at by its route and its arrival number, which a
+row keeps for as long as it is held. The next reply goes on behind that row, whatever its branch has
+taken in or released since. The rows a reply returns are copied within the owner's bulk memory, and
+one that finds no room now is read next, as [Bounds And
+Memory](state-inspection.md#bounds-and-memory) describes for every table.
 
 `DESCRIBE REORDERER` names the key in one line, `order by: SCHEMA event_order INHERIT occurred_at SET
 sequence = input.source_sequence`, the schema and construction as `SHOW CREATE REORDERER` writes
 them.
 
 `DESCRIBE REORDERER` reports, for each execution unit, the branches the reorderer runs and
-the rows and bytes they hold, after its placement lines:
+the rows and bytes they hold, after its placement lines. The bytes are the logical Arrow bytes each
+route charges against `MAX BATCH SIZE`:
 
 ```text
 branches: 2
@@ -633,6 +684,49 @@ state bytes: unavailable (owner_unavailable)
 `DESCRIBE REORDERER` also reports `persistent state: true` and `replicated state: true`: the node
 saves the rows a reorderer holds, and its replicas keep a copy of them, as [Held Rows When A Node Is
 Lost](#held-rows-when-a-node-is-lost) describes.
+
+#### End-to-End Example: Schema Precedence, Collisions, Nested Lists, And Recovery
+
+This example declares `priority` before `sequence` and a nested list `trail` plus a `SENSITIVE`
+tie-breaker in the key schema, while `SET` writes `sequence` before `priority`:
+
+```plexus
+CREATE SCHEMA delivery_order (
+  priority I64 OPTIONAL,
+  sequence I64,
+  trail VEC<ARRAY<U32, 2>> OPTIONAL,
+  secret STRING SENSITIVE
+);
+
+CREATE REORDERER held_deliveries
+  FROM incoming_deliveries
+  BY SCHEMA delivery_order
+    INHERIT priority, trail, secret
+    SET sequence = input.sequence / input.step,
+        priority = -output.priority
+  MAX TIME 10m
+  PARAMETRIZED BY by_tenant
+  TO ordered_deliveries
+    INHERIT ALL
+    FLUSH EACH 1h MAX BATCH SIZE 1MiB;
+```
+
+- **Schema-declaration ordering precedence.** Even though `SET` computes `sequence` before
+  overwriting `priority`, held rows sort by `priority` first, then `sequence`, then `trail`, then
+  `secret`, following `delivery_order`'s field order. A null `priority` orders before every present
+  priority, a null `trail` orders before an empty `[]`, and a shorter prefix list orders before a
+  longer list with the same prefix. Equal keys release in arrival order across batches within each
+  `by_tenant` branch.
+- **Inspection, collision disambiguation and sensitivity.** Running
+  `SHOW REORDERER held_deliveries STATE pending WHERE branch.tenant = 'east' AND ordering_key.sequence > 0 FORMAT JSON;`
+  lists held rows in arrival order within each branch and route. The original input value appears
+  under `state.priority` while the negated ordering key appears under `ordering_key.priority`, so
+  shared names never collide. `ordering_key.secret` is redacted in returned cells while still usable
+  in `WHERE`.
+- **Recovery and alteration.** Replicas keep copies of the held rows and their keys so an owner
+  loss or restart preserves them. Replacing the ordering key with `ALTER REORDERER ... SET BY
+  SCHEMA` gates input, releases held rows under their admitting key, and then applies the new key to
+  later rows.
 
 ### Held Rows When A Node Is Lost
 
@@ -807,6 +901,13 @@ is counted twice. While the branch itself continues, a crash loses at most the r
 the window's newest copy, which is the contract [Inferencer State And
 Recovery](inferencer-state.md#replay-skips-and-duplicates) states for carried tensors.
 
+A node that was only out of reach still runs the window when it learns that another node took it
+over. From then on it confirms no further row. Each one is refused, so its source sends it again,
+and the new owner counts it. In front of a `DETACHED` window the input relay on the same node does
+this, because it answers for the window's rows. Where the new owner went on from a copy of the
+window, it also sends the result once the window's time runs out, and the former owner sends none
+any more.
+
 A window continues only in a branch that still exists. Its parametrizer's partition keeps the list
 of branches, and that list reaches a replica apart from the copies of their windows. When the node
 that ran the partition is lost, the newest list that survives decides, and it can be older than the
@@ -849,15 +950,14 @@ SHOW WINDOW PROCESSOR latency_windows STATE rows
   WHERE state.latency > 1000 LIMIT 100 FORMAT JSON;
 ```
 
-`SHOW WINDOW PROCESSOR <name> STATE <table>` reads one published generation per selected branch and
-returns one flat table (`rows`, `header`, or `accumulators`). The `rows` table contains the retained
-input fields, followed by `sequence`, `received_at`, and `argument_0` onwards: the saved argument
-columns in flattened aggregate-demand order. Input fields and argument expressions retain their
-declared sensitivity and are redacted before encoding. Rows are listed by branch and then sequence.
-Sealed publications use bounded native decoding under bulk admission; a read never changes, emits or
-steps the live window.
+`SHOW WINDOW PROCESSOR <name> STATE <table>` reads the generation each selected branch published
+last and returns one flat table (`rows`, `header`, or `accumulators`). The `rows` table contains the
+retained input fields, followed by `sequence`, `received_at`, and `argument_0` onwards: the saved
+argument columns in flattened aggregate-demand order. Input fields and argument expressions retain
+their declared sensitivity and are redacted before encoding. Rows are listed by branch and then
+sequence. A read never changes, emits or steps the live window.
 
-Two additional tables describe each selected branch, including an empty published window:
+Two additional tables describe the window each selected branch has published, also an empty one:
 
 - `header`: `publication_revision`, `rows`, nullable `first_sequence`, `next_sequence`, nullable
   `incarnation`, nullable `due_at`, and `state_bytes`. The due deadline is the earlier of the oldest
@@ -868,22 +968,18 @@ Two additional tables describe each selected branch, including an empty publishe
   name; and `count`, the number of contributing retained argument rows, including pending delayed
   histogram removals. Sketch contents and internal values are never exposed.
 
-`LIMIT`, continuation offsets and complete row counts count only retained input rows. Headers and
-accumulator facts do not advance the row position; they do consume the reply's byte bound and are
-repeated on each page. Metadata that cannot fit is refused as `reply_too_large`. The owner charges
-for each selected branch's metadata first. It then charges for the selected input and argument
-columns, the views and indices that gather them, and the runs that identify their branches. A page
-read through another node also sets aside memory for the Arrow bodies that carry those columns.
-A page ends before a row the bulk memory left cannot hold, with complete counts and a continuation,
-and it always returns its first row: when the owner's bulk memory cannot hold even that row now,
-the read waits for room for it rather than being refused. Read through
-another node, a single row whose encoded columns exceed the owner's snapshot section bound, 8 MiB,
-refuses the page as `reply_too_large`. Every section uses the same captured publication, and a changed publication
-or branch lifetime invalidates its continuation. Branch selectors, formats and owner routing use the
-[shared inspection contract](state-inspection.md).
-During a [partition transition](relay.md#changing-the-partition-count), the selected partition contributes the branch's
-rows, header, accumulator facts and byte charge once, including while its holder retains the
-transfer checkpoint. A branch-catalog change racing the read produces `not_ready`.
+`LIMIT` counts the rows of the table the statement names: retained input rows, one header for each
+branch, or one row for each accumulator of a branch. A continuation names a retained row by its
+`sequence` and an accumulator by its `structure`. The next reply goes on behind it, whatever the
+window has taken in or evicted since. Each table is read by a statement of its own, so two of them
+can show the same window at different moments. A row that finds no room in the owner's bulk memory
+now is read next, as [Bounds And Memory](state-inspection.md#bounds-and-memory) describes for every
+table. Read through another node, a single row whose encoded columns exceed the owner's snapshot
+section bound, 8 MiB, is refused as `reply_too_large`. Conditions, formats, owner routing and
+refusals follow the [shared inspection contract](state-inspection.md). While a node restores the
+branches it kept, a read of them is refused as `not_ready`. During a [partition
+transition](relay.md#changing-the-partition-count), each branch is read once, from the partition
+that counts for it, also while its holder retains the transfer checkpoint.
 `DESCRIBE WINDOW PROCESSOR` reports each unit's `branches:`, `rows:` and `state bytes:` without
 returning retained rows; the byte count is the sum of the same per-branch charges in the headers.
 
@@ -1261,19 +1357,70 @@ above 10. A field declared `SENSITIVE` is a redacted cell, and when any input or
 sensitive every field's cell is redacted; lifecycle metadata remains visible. A condition can still
 read a redacted field. There is no implicit leakage exception.
 
-Complete row counts, `LIMIT` and continuation offsets count the table's rows, one per branch. The
-owner charges for the field values or branch headers that the page builds. It reuses one
-publication charge as it copies the record of one branch at a time, and a filtered read also charges
-each record it keeps until it builds the page. A page read through another node also sets
-aside the Arrow bodies that carry its rows. A page therefore ends before a row
-the bulk memory left cannot hold, with complete counts and a continuation, and it always returns its
-first row: when the owner's bulk memory cannot hold even that row now, the read waits for room for
-it rather than being refused. A continuation names the complete selected
-publication cut, owner incarnations, committed revision and selector. A changed record, branch
-membership, ownership or configuration make it stale. Start a new read after
-`stale_continuation`; do not combine rows from different cuts. During repartitioning, the
-installed claimant or its holder supplies each key exactly once. Reads leave inference,
-publication cadence, branch activity, checkpoints and acknowledgements unchanged.
+`LIMIT` counts the table's rows, one for each branch, and a continuation names the last branch the
+read looked at. The next reply goes on behind that branch, whatever the inferencer has carried
+since. A record that finds no room in the owner's bulk memory now is read next, as [Bounds And
+Memory](state-inspection.md#bounds-and-memory) describes for every table. While a node restores the
+branches it kept, a read of them is refused as `not_ready`. During repartitioning, the installed
+claimant or its holder supplies each key exactly once. `SHOW INFERENCER <name> STATE` leaves inference, publication cadence,
+branch activity, checkpoints and acknowledgements unchanged.
+
+#### End-to-End Example: Multi-Field State, Inspection, Handoff, And Backup
+
+This example carries two named fields — one initialized with `ZEROS` and one with a braced constant
+record marked `SENSITIVE` — and traces the same declaration from model ports through inspection and
+recovery:
+
+```plexus
+CREATE SCHEMA detector_state (
+  running_sum ARRAY<F32, 2>,
+  bias ARRAY<F32, 2> SENSITIVE
+);
+
+CREATE INFERENCER drift_detector
+  FROM features
+  USING RESOURCE scoring VERSION 1
+  FILE 'models/drift.onnx'
+  WORKING MEMORY RELEASED
+  INPUTS {
+    'features' DENSE TENSOR<F32>[2] = input.features,
+    'sum_in' DENSE TENSOR<F32>[2] = state.running_sum,
+    'bias_in' DENSE TENSOR<F32>[2] = state.bias
+  }
+  STATE SCHEMA detector_state
+    INITIALIZE {
+      running_sum = ZEROS,
+      bias = [CAST::<F32>(1), CAST::<F32>(10)]
+    }
+    SAVE {
+      running_sum = 'sum_out' DENSE TENSOR<F32>[2],
+      bias = 'bias_out' DENSE TENSOR<F32>[2]
+    }
+  OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
+  PARAMETRIZED BY by_tenant
+  TO scores
+    SET score = score
+    FLUSH IMMEDIATE;
+```
+
+- **Port bindings and accepted-call atomicity.** `INPUTS` passes `state.running_sum` and
+  `state.bias` whole to `'sum_in'` and `'bias_in'`; `SAVE` binds `'sum_out'` and `'bias_out'`
+  directly (neither saved port appears in `OUTPUT SCHEMA`). Each fresh `by_tenant` branch starts
+  from `running_sum = [0.0, 0.0]` and `bias = [1.0, 10.0]`. A message advances both fields together
+  only if the model call succeeds and its batch outputs join cleanly; a refused or filtered row
+  leaves both fields unchanged.
+- **Typed inspection and redaction.** `DESCRIBE INFERENCER drift_detector;` reports the schema
+  `detector_state`, each field's `INITIALIZE` value and reading/saving ports, and per-unit
+  publication, persistence and replica revisions. `SHOW INFERENCER drift_detector STATE header;`
+  shows per-branch revision and replication stage (`PUBLISHED`, `PERSISTED`, `REPLICA_CONFIRMED`).
+  `SHOW INFERENCER drift_detector STATE state WHERE branch.tenant = 'acme' FORMAT JSON;` returns
+  typed `state.running_sum` values and redacts `state.bias` (because `bias` is `SENSITIVE`).
+- **Snapshot, handoff, backup and fresh start.** Periodic snapshots and graceful `STOP` persist
+  each branch's published generation under its schema and model fingerprint; a planned `RELOCATE`
+  or drain carries the frozen publication so every admitted input survives; `BACKUP` archives exact
+  `F32` bits and `RESTORE ... RESUME` (or a later `START`) installs them on owners and replicas. A
+  `TTL` eviction, `REBIND RESOURCE` to another version, or `ALTER SCHEMA detector_state` starts
+  branches fresh from `INITIALIZE`.
 
 ## WASM processor
 
@@ -1360,10 +1507,11 @@ revision, which is its newest save in the owner's memory, its persisted revision
 replicated revision of each assigned replica and whether its latest save failed, and its recovery's
 refused generation, rejection, request and outcome. A revision that does not exist yet, such as that
 of a replica that has not reported to the current owner, is shown as absent. `LIMIT` bounds the
-entries of one reply, and a reply that stops early carries a continuation that `AFTER` resumes under
-the same committed schedule. `FORMAT JSONL` writes each typed record on its own line, with complete
-counts in the last record. The command's deadline ends the read and leaves any complete records
-already written available for use.
+entries of one reply. A reply that stops early carries a continuation, and `AFTER` goes on behind
+the last entry it holds. Saves, copies, resets and recoveries in between do not end a continuation;
+another module, input schema or partition count does. `FORMAT JSONL` writes each typed record on its
+own line, with complete counts in the last record. The command's deadline ends the read and leaves
+any complete records already written available for use.
 
 Each entry of a branch that runs also carries the guest's own description of its state: the owner
 restores the branch's newest save on a scratch instance, asks the guest's
@@ -1512,18 +1660,70 @@ record field and a key field that share a name stay apart in their scopes, as `s
 SHOW CORRELATOR correlate_orders STATE right
   WHERE correlation_key.order_id = 'abc' FORMAT JSON;
 ```
- Each branch lists its pending records on the
-requested side in arrival order. The clauses, envelope, redaction, continuation and refusals are
-those of [`SHOW REORDERER ... STATE`](#inspect-held-rows). A pending record keeps the batch it arrived in
-alive, so the byte count is the logical Arrow bytes of the batches the held records belong to, each
-batch counted once however many of its records are pending.
+
+Each branch lists its pending records on the requested side in arrival order. The clauses, envelope,
+redaction, continuation and refusals are those of
+[`SHOW REORDERER ... STATE`](#inspect-held-rows).
 
 `DESCRIBE CORRELATOR` reports the same `branches:`, `rows:` and `state bytes:` lines as
-`DESCRIBE REORDERER`, counting the records of both sides. It also reports `persistent state: false`
-and `replicated state: false`: the records a correlator holds live only in its running branch tasks.
-No snapshot saves them and no replica copies them, so they are lost with their owner node, and a
-node's shutdown cuts them, as [Saving What The Node
+`DESCRIBE REORDERER`, counting the records of both sides. A pending record keeps the batch it
+arrived in alive, so the bytes are the logical Arrow bytes of the batches the held records belong
+to, each batch counted once however many of its records are pending. It also reports
+`persistent state: false` and `replicated state: false`: the records a correlator holds live only in
+its running branch tasks. No snapshot saves them and no replica copies them, so they are lost with
+their owner node, and a node's shutdown cuts them, as [Saving What The Node
 Holds](shutdown.md#saving-what-the-node-holds) describes.
+
+#### End-to-End Example: Nullable, Sensitive, And Nested Keys With Scoped Inspection
+
+This example matches orders and payments on a named schema that includes an `OPTIONAL` tag, a
+`SENSITIVE` account reference, and a nested list `route_hops`:
+
+```plexus
+CREATE SCHEMA match_key (
+  tenant STRING,
+  order_id STRING,
+  coupon STRING OPTIONAL,
+  account_ref STRING SENSITIVE,
+  route_hops VEC<ARRAY<U32, 2>> OPTIONAL
+);
+
+CREATE CORRELATOR match_orders
+  LEFT FROM orders
+  RIGHT FROM payments
+  ATTACHED
+  CORRELATE BY SCHEMA match_key
+    LEFT INHERIT tenant, coupon, account_ref, route_hops
+      SET order_id = lower(left.order_id)
+    RIGHT INHERIT tenant, coupon, account_ref, route_hops
+      SET order_id = lower(right.order_ref)
+  MATCH EARLIEST
+  MAX TIME 5m
+  ON CORRELATION TIMEOUT DROP, DROP
+  PARAMETRIZED BY by_region
+  TO paid_orders
+    SET tenant = left.tenant,
+        order_id = left.order_id,
+        amount = right.amount
+    FLUSH IMMEDIATE;
+```
+
+- **Independent construction, null equality and nested lists.** Each side builds `match_key` from
+  its own record only (`left.` on the left, `right.` on the right). Inside one `by_region` branch,
+  two records whose optional `coupon` is absent (`NULL`) and whose other fields match pair as equal;
+  a record with a missing `coupon` does not pair with one carrying `'SAVE10'`. Nested `route_hops`
+  must match recursively in length and element order, and a missing `route_hops` (`NULL`) differs
+  from an empty list (`[]`).
+- **Inspection, collision disambiguation and sensitivity.** Running
+  `SHOW CORRELATOR match_orders STATE left WHERE branch.region = 'eu' AND correlation_key.order_id = 'abc' FORMAT JSON;`
+  returns the waiting left record's fields under `state.` (`state.order_id` keeps the original
+  `'AbC'`) beside the evaluated key under `correlation_key.` (`correlation_key.order_id` holds
+  `'abc'`). `correlation_key.account_ref` is redacted in returned cells while still readable in
+  `WHERE`.
+- **Branch scope and recovery.** Correlation occurs strictly inside each `by_region` branch. On
+  this revision, waiting correlator records live only in running branch tasks (`persistent state:
+  false`, `replicated state: false`), so an owner loss or stopped domain clears unmatched records
+  while matched pairs already emitted keep their normal downstream delivery guarantees.
 
 ## Reingestor
 

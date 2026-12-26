@@ -36,8 +36,8 @@ use super::{
 };
 use crate::{
     AckWindow, AcknowledgementConfirmation, AlterIngestorError, AlterIngestorOperation,
-    CanonicalPlexusError, ClientName, CreateIngestor, DeclaredDelivery, DeclaredQuiesce,
-    EmitterBatchLegality, EmitterBodyForm, EmitterDeclaration, EmitterEntityBody,
+    CanonicalPlexusError, ClientIngestorEntity, ClientName, CreateIngestor, DeclaredDelivery,
+    DeclaredQuiesce, EmitterBatchLegality, EmitterBodyForm, EmitterDeclaration, EmitterEntityBody,
     EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind, IngestDeliveryKind,
     IngestQuiesceMode, IngestorAlteration, IngestorDeclaration, IngestorDrive,
     IngestorEntityCapabilities, IngestorEntityModel, IngestorExecution, IngestorHostPolicy,
@@ -308,7 +308,6 @@ impl EmitterDeclaration for ClientConsumerEmitter {
         locator: None,
         options: &[],
         envelope: &[],
-        properties: &[],
         external_code: None,
         bounds: CONSUMER_BOUNDS,
     };

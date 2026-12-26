@@ -263,7 +263,8 @@ For page results, `counts` cover the selected cut, units carry their own counts,
 replicas, captured origin, `InspectionUnitKind` and `index`, `InspectionStage` distinguishes live
 and stored state, and sections expose schemas, omitted rows and positional watermark columns.
 Resume an opaque `continuation` with `AFTER` and the same table and `WHERE` condition (or selector
-for WASM); `STALE_CONTINUATION` requires a new read.
+for WASM), and go on until it is `None`: a reply can hold few rows, or none, and still carry one. A
+change of the state does not end a read; `STALE_CONTINUATION` requires a new one.
 
 Each `InspectionFrame` retains one verified Row frame and schema. Its `frame` memoryview and `memoryview(frame)` are read-only. They and their derived slices keep the native frame alive after parent objects are collected.
 These are exact session Row/Cell bytes, including types, nulls and redaction; they are not Arrow IPC.
@@ -571,9 +572,11 @@ A program that writes canonical Arrow IPC itself submits the bytes; the server c
 {{#include ../../tests/client_conformance/python/suite/cluster/test_producers.py:submit_ipc}}
 ```
 
-Every outcome has a `result`, and the cause its class carries: why a batch was `NOT_ADMITTED`, and
-the defect of an invalid one; why an admitted batch's processing failed; and why no outcome could be
-established. Reading a cause the class does not carry raises `TypeMismatchError` (N-4).
+Every outcome has a `result`. `NOT_ADMITTED` gives its refusal and the defect of an invalid batch.
+`ROW_OUTCOMES` gives the `row_count` and `incomplete` rows, each with a zero-based index, typed
+result and message. Rows absent from the list completed. `OUTCOME_UNKNOWN` gives the uncertainty
+for the whole batch. Reading a batch-wide cause the class does not carry raises
+`TypeMismatchError` (N-4).
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_producers.py:outcome_classes}}

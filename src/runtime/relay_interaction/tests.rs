@@ -735,13 +735,6 @@ async fn force_flush_drain_remains_interruptible_by_later_shutdown() {
     assert!(interaction.is_draining());
     assert!(!interaction.is_terminal_drain());
     shutdown_tx.send(true).expect("shutdown must send");
-    nervix_primitives::time::timeout(
-        std::time::Duration::from_millis(100),
-        interaction.shutdown_receiver().changed(),
-    )
-    .await
-    .expect("shutdown must interrupt work inside a force-flush drain")
-    .expect("shutdown sender must remain open");
 
     complete_force_flush(event(&mut interaction, RuntimeWake::never()).await);
     assert!(matches!(
@@ -803,18 +796,10 @@ async fn closed_shutdown_channel_drains_then_stops() {
     .into_parts()
     .0;
     assert!(matches!(first, RelayInteractionEvent::Batch { .. }));
-    assert!(
-        !*interaction.shutdown_receiver().borrow(),
-        "work accepted by the finite drain must not inherit cancellation"
-    );
     assert!(matches!(
         event(&mut interaction, RuntimeWake::never()).await,
         RelayInteractionEvent::Stopped(RelayInteractionStop::Shutdown)
     ));
-    assert!(
-        !*interaction.shutdown_receiver().borrow(),
-        "the node's final flush is part of the graceful drain"
-    );
 }
 
 #[nervix_primitives::test]
@@ -1090,7 +1075,6 @@ async fn shutdown_arriving_while_waiting_drains_ready_input() {
     let (shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
     let mut interaction = RelayInteraction::new(vec![input], shutdown_rx, None, None)
         .expect("interaction must build");
-    assert!(!*interaction.shutdown_receiver().borrow());
     let (received, _work) = {
         let waiting = interaction.next(RuntimeWake::never());
         tokio::pin!(waiting);

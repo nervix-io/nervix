@@ -15,7 +15,6 @@
 )]
 
 use nervix_interconnect::{PartitionClaimOutcome, PartitionReleaseTime};
-use nervix_models::StateInspectionBranchSelection as Selection;
 
 use super::*;
 use crate::runtime::{
@@ -42,7 +41,7 @@ async fn until_inspected(processor: &RunningProcessor, branches: &[Option<Branch
     timeout(WAIT, async {
         loop {
             let inspected = processor
-                .inspected_branches(Selection::All)
+                .inspected_branches()
                 .await
                 .expect("the processor names its branches");
             if inspected == branches {
@@ -122,7 +121,7 @@ async fn a_checkpoint_waiting_for_a_busy_branch_leaves_its_unit_answering_reads(
     .expect("the processor takes its command");
     assert_eq!(
         processor
-            .inspected_branches(Selection::All)
+            .inspected_branches()
             .await
             .expect("a unit whose checkpoint waits for a branch still names its branches"),
         vec![alpha.clone()],
@@ -283,7 +282,7 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
     );
     assert_eq!(
         processor
-            .inspected_branches(Selection::All)
+            .inspected_branches()
             .await
             .expect("the processor names its branches"),
         vec![beta.clone()],

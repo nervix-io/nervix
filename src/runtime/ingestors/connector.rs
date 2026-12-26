@@ -157,13 +157,13 @@ impl IngestorSpec {
     /// The metadata fields this ingestor's messages expose to its programs, which the entity its
     /// ingestor reads declares.
     pub(in crate::runtime) fn metadata_declaration(&self) -> IngestorMetadataDeclaration {
-        self.declared_input.entity_kind().capabilities().metadata
+        nervix_models::IngestorEntityCapabilities::of(self.declared_input.entity_kind()).metadata
     }
 
     pub(in crate::runtime) fn payload_declaration(
         &self,
     ) -> nervix_models::IngestorPayloadDeclaration {
-        self.declared_input.entity_kind().capabilities().payload
+        nervix_models::IngestorEntityCapabilities::of(self.declared_input.entity_kind()).payload
     }
 
     /// The capabilities this ingestor's connector runs with, derived from the ingestor vocabulary.
@@ -178,9 +178,7 @@ impl IngestorSpec {
                 .supports_quiesce(self.declared_input.quiesce_mode()),
             instances,
             acknowledgement,
-            self.declared_input
-                .entity_kind()
-                .capabilities()
+            nervix_models::IngestorEntityCapabilities::of(self.declared_input.entity_kind())
                 .position_class,
         )
     }

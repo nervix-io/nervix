@@ -1094,7 +1094,7 @@ Feature: Ingestor rate limits
       | us     | o-6      | 6      |
       | us     | o-7      | 7      |
       | us     | o-8      | 8      |
-    Then batch "second" fails processing because "rejected"
+    Then batch "second" reports only rows "1, 2, 3, 4" rejected
     And producer "orders" eventually reports admission "open"
     And within "30s" the relay subscription receives exactly one payload for each fragment set
       """
@@ -1137,7 +1137,7 @@ Feature: Ingestor rate limits
       | eu     | o-1      | 1      |
       | eu     | o-2      | 2      |
       | eu     | o-3      | 3      |
-    Then batch "oversized" fails processing because "rejected"
+    Then batch "oversized" reports only rows "1, 2, 3" rejected
     # The refused batch spent nothing, so the full allowance admits the next one at once.
     When producer "orders" submits batch "fitting" with rows
       | region | order_id | amount |

@@ -13,7 +13,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::ClientConfigEntry;
 
 use super::{
-    super::tests::{TlsFixture, entry},
+    super::tests::{TlsFixture, entry, tls_reader},
     *,
 };
 
@@ -26,7 +26,13 @@ async fn open(
     reading: HostTrustReading,
     executor: &Executor,
 ) -> Result<ReplacementCaTls, Report<TlsClientConfigError>> {
-    ReplacementCaTls::open(entries, reading, &OutwardTlsPolicy::default(), executor).await
+    ReplacementCaTls::open(
+        tls_reader(entries),
+        reading,
+        &OutwardTlsPolicy::default(),
+        executor,
+    )
+    .await
 }
 
 async fn connection(client: &ReplacementCaTls) -> StdArc<RustlsClientConfig> {

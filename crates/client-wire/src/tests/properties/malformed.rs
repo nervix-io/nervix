@@ -89,6 +89,7 @@ const CURRENT_FRAMES: &[&[u8]] = &[
     include_bytes!("../../../conformance/server_command_failed.nxsm"),
     include_bytes!("../../../conformance/server_command_wasm_state_unit.nxsm"),
     include_bytes!("../../../conformance/server_command_wasm_state_described_branch.nxsm"),
+    include_bytes!("../../../conformance/server_submission_rows.nxsm"),
     include_bytes!("../../../conformance/server_rows.nxsm"),
     include_bytes!("../../../conformance/server_domain_clock_attached.nxsm"),
     include_bytes!("../../../conformance/backup_download_chunk.nxbd"),

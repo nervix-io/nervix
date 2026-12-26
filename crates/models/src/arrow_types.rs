@@ -340,7 +340,7 @@ mod tests {
     }
 
     fn declared_metadata(kind: crate::IngestorEntityKind) -> IngestorMetadataDeclaration {
-        kind.capabilities().metadata
+        crate::IngestorEntityCapabilities::of(kind).metadata
     }
 
     #[test]

@@ -130,7 +130,9 @@ impl MetadataCase {
         let retained = RetainedIngestMetadata::capture(row.fields);
         assert_eq!(retained.values(), self.values);
         assert_eq!(RetainedIngestMetadata::capture(&retained), retained);
-        let fields = SqsQueueIngestor::KIND.capabilities().metadata.fields();
+        let fields = nervix_models::IngestorEntityCapabilities::of(SqsQueueIngestor::KIND)
+            .metadata
+            .fields();
         assert_eq!(retained.values().len(), fields.len());
         for (value, field) in retained.values().iter().zip(fields) {
             if let Some(ty) = value.ty() {

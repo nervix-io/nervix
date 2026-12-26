@@ -8,7 +8,8 @@ Feature: A change stops the parts it replaces without cutting what they hold
   stopped the part, so the node keeps applying the change again on its own and putting the part
   back, with no drain before any of those swaps, and rows of two branches rest in the part's
   one-hour flush meanwhile. Once the fault clears, a retry replaces the part. The subscription reads
-  the part's own output relay, so it sees every row the part delivered and any it repeated.
+  the part's own output relay or, behind a processor, what the reader of that relay passes on, so it
+  sees every row the part delivered and any it repeated.
 
   @graceful_swap_stops_ingestor
   Scenario Outline: A retried change that replaces a parametrized ingestor route with its reader delivers what the route held
@@ -380,3 +381,249 @@ Feature: A change stops the parts it replaces without cutting what they hold
       | cluster_size |
       | 1            |
       | 3            |
+
+  @graceful_swap_stops_processor
+  Scenario Outline: A retried change that replaces junction <first> and its reader <second> delivers what <first> held, on <cluster_size> nodes
+    Given a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA swap_event ( event_id STRING, tenant STRING, content STRING );
+      CREATE WIRE JSON SCHEMA swap_event_wire MODE STRICT (
+        event_id string,
+        tenant string,
+        content string
+      );
+      CREATE WIRE JSON CODEC swap_event_codec FROM WIRE SCHEMA swap_event_wire TO SCHEMA swap_event;
+      CREATE SCHEMA swap_tenant ( tenant STRING );
+      CREATE PARAMETRIZER by_swap_tenant SCHEMA swap_tenant TTL 1h MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY swap_incoming SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
+      CREATE RELAY swap_between SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
+      CREATE RELAY swap_delivered SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
+      CREATE VHOST edge http-{{test_id}}-swap-stops.example.com;
+      CREATE HTTP ENDPOINT swap_ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR swap_in
+        FROM swap_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING swap_event_codec
+        TO swap_incoming
+          INHERIT ALL
+          PARAMETRIZED BY by_swap_tenant
+          SET tenant = message.tenant
+          FLUSH IMMEDIATE;
+      CREATE JUNCTION <first> FROM swap_incoming
+        PARAMETRIZED BY by_swap_tenant
+        TO swap_between INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
+      CREATE JUNCTION <second> FROM swap_between
+        PARAMETRIZED BY by_swap_tenant
+        TO swap_delivered INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the last cluster status owner for scheduled "junction" "<second>" is saved as placeholder "swap_owner"
+    # One node's swap replaces both junctions, so both run there with every relay between them.
+    When these Plexus commands are executed on the leader node
+      """
+      RELOCATE JUNCTION <first>, RELAY swap_incoming, RELAY swap_between, RELAY swap_delivered ONTO NODE {{swap_owner}} IGNORE PREFERENCES;
+      CREATE SUBSCRIPTION swap_observed TO swap_delivered;
+      """
+    Given every entity swap in domain "{{domain}}" on node "{{swap_owner}}" fails while replacing junction "<second>"
+    When these Plexus commands begin executing in the background
+      """
+      BEGIN;
+      ALTER JUNCTION <first>
+        SET DETACHED,
+        REPLACE ROUTE TO swap_between INHERIT ALL FLUSH IMMEDIATE;
+      ALTER JUNCTION <second> SET DETACHED;
+      COMMIT;
+      """
+    Then the background Plexus execution fails with "injected entity-level schedule apply failure"
+    # The change is committed, so the node goes on applying it. Its next try waits here while rows
+    # arrive at the junction the last failed try put back, and rest in its one-hour flush.
+    When runtime installation on node "{{swap_owner}}" is paused
+    Then node "{{swap_owner}}" reaches its runtime installation pause
+    When http payload is accepted within "30s" by node "{{swap_owner}}" with host "http-{{test_id}}-swap-stops.example.com" path "/events"
+      """
+      {"event_id":"p-1","tenant":"acme","content":"c-p-1"}
+      """
+    And http payload is accepted within "30s" by node "{{swap_owner}}" with host "http-{{test_id}}-swap-stops.example.com" path "/events"
+      """
+      {"event_id":"p-2","tenant":"beta","content":"c-p-2"}
+      """
+    And http payload is accepted within "30s" by node "{{swap_owner}}" with host "http-{{test_id}}-swap-stops.example.com" path "/events"
+      """
+      {"event_id":"p-3","tenant":"acme","content":"c-p-3"}
+      """
+    And http payload is accepted within "30s" by node "{{swap_owner}}" with host "http-{{test_id}}-swap-stops.example.com" path "/events"
+      """
+      {"event_id":"p-4","tenant":"beta","content":"c-p-4"}
+      """
+    # The endpoint answers a post before its row reaches the junction, so the next try starts only
+    # once the junction holds every row.
+    Then node "{{swap_owner}}" observability metric "nervix_messages_total" with labels eventually equals 4
+      """
+      target_kind="JUNCTION"
+      target="<first>"
+      direction="received"
+      relay="swap_incoming"
+      """
+    When entity swaps in domain "{{domain}}" on node "{{swap_owner}}" stop failing
+    And runtime installation on node "{{swap_owner}}" is released
+    Then within "60s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"acme"} | "event_id":"p-1"
+      key={"tenant":"beta"} | "event_id":"p-2"
+      key={"tenant":"acme"} | "event_id":"p-3"
+      key={"tenant":"beta"} | "event_id":"p-4"
+      """
+    # The replacement passes a row on at once, so the change is in place and the domain goes on.
+    When http payload is accepted within "30s" by node "{{swap_owner}}" with host "http-{{test_id}}-swap-stops.example.com" path "/events"
+      """
+      {"event_id":"p-5","tenant":"acme","content":"c-p-5"}
+      """
+    Then within "60s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"acme"} | "event_id":"p-5"
+      """
+    And the relay subscription does not receive a payload within "2s"
+    And within "60s" these Plexus commands complete on the leader node
+      """
+      STOP;
+      """
+
+    Examples:
+      | cluster_size | first   | second  |
+      | 1            | a_first | z_later |
+      | 1            | z_first | a_later |
+      | 3            | a_first | z_later |
+      | 3            | z_first | a_later |
+
+  @graceful_swap_stops_deduplicator
+  Scenario Outline: A retried change that replaces deduplicator <first> and its reader <second> delivers what <first> held and keeps its keys, on <cluster_size> nodes
+    Given a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA swap_event ( event_id STRING, tenant STRING, content STRING );
+      CREATE WIRE JSON SCHEMA swap_event_wire MODE STRICT (
+        event_id string,
+        tenant string,
+        content string
+      );
+      CREATE WIRE JSON CODEC swap_event_codec FROM WIRE SCHEMA swap_event_wire TO SCHEMA swap_event;
+      CREATE SCHEMA swap_tenant ( tenant STRING );
+      CREATE PARAMETRIZER by_swap_tenant SCHEMA swap_tenant TTL 1h MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY swap_incoming SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
+      CREATE RELAY swap_between SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
+      CREATE RELAY swap_delivered SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
+      CREATE VHOST edge http-{{test_id}}-swap-stops.example.com;
+      CREATE HTTP ENDPOINT swap_ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR swap_in
+        FROM swap_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING swap_event_codec
+        TO swap_incoming
+          INHERIT ALL
+          PARAMETRIZED BY by_swap_tenant
+          SET tenant = message.tenant
+          FLUSH IMMEDIATE;
+      CREATE SCHEMA swap_dedup_key ( event_id STRING );
+      CREATE DEDUPLICATOR <first> FROM swap_incoming
+        DEDUPLICATE ON SCHEMA swap_dedup_key INHERIT event_id
+        MAX TIME 10m
+        PARAMETRIZED BY by_swap_tenant
+        TO swap_between INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
+      CREATE JUNCTION <second> FROM swap_between
+        PARAMETRIZED BY by_swap_tenant
+        TO swap_delivered INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the last cluster status owner for scheduled "junction" "<second>" is saved as placeholder "swap_owner"
+    When these Plexus commands are executed on the leader node
+      """
+      RELOCATE DEDUPLICATOR <first>, RELAY swap_incoming, RELAY swap_between, RELAY swap_delivered ONTO NODE {{swap_owner}} IGNORE PREFERENCES;
+      CREATE SUBSCRIPTION swap_observed TO swap_delivered;
+      """
+    Given every entity swap in domain "{{domain}}" on node "{{swap_owner}}" fails while replacing junction "<second>"
+    When these Plexus commands begin executing in the background
+      """
+      BEGIN;
+      ALTER DEDUPLICATOR <first>
+        SET DETACHED,
+        REPLACE ROUTE TO swap_between INHERIT ALL FLUSH IMMEDIATE;
+      ALTER JUNCTION <second> SET DETACHED;
+      COMMIT;
+      """
+    Then the background Plexus execution fails with "injected entity-level schedule apply failure"
+    When runtime installation on node "{{swap_owner}}" is paused
+    Then node "{{swap_owner}}" reaches its runtime installation pause
+    # Two branches use the same key. The repeat in the first branch is dropped.
+    When http payload is accepted within "30s" by node "{{swap_owner}}" with host "http-{{test_id}}-swap-stops.example.com" path "/events"
+      """
+      {"event_id":"d-1","tenant":"acme","content":"held"}
+      """
+    And http payload is accepted within "30s" by node "{{swap_owner}}" with host "http-{{test_id}}-swap-stops.example.com" path "/events"
+      """
+      {"event_id":"d-1","tenant":"beta","content":"held"}
+      """
+    And http payload is accepted within "30s" by node "{{swap_owner}}" with host "http-{{test_id}}-swap-stops.example.com" path "/events"
+      """
+      {"event_id":"d-1","tenant":"acme","content":"repeated before"}
+      """
+    And http payload is accepted within "30s" by node "{{swap_owner}}" with host "http-{{test_id}}-swap-stops.example.com" path "/events"
+      """
+      {"event_id":"d-2","tenant":"beta","content":"held"}
+      """
+    Then node "{{swap_owner}}" observability metric "nervix_messages_total" with labels eventually equals 4
+      """
+      target_kind="DEDUPLICATOR"
+      target="<first>"
+      direction="received"
+      relay="swap_incoming"
+      """
+    When entity swaps in domain "{{domain}}" on node "{{swap_owner}}" stop failing
+    And runtime installation on node "{{swap_owner}}" is released
+    Then within "60s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"acme"} | "content":"held" | "event_id":"d-1"
+      key={"tenant":"beta"} | "content":"held" | "event_id":"d-1"
+      key={"tenant":"beta"} | "content":"held" | "event_id":"d-2"
+      """
+    # The replacement remembers the keys of the rows its predecessor handed on, in each branch, and
+    # passes a new key on at once.
+    When http payload is accepted within "30s" by node "{{swap_owner}}" with host "http-{{test_id}}-swap-stops.example.com" path "/events"
+      """
+      {"event_id":"d-1","tenant":"beta","content":"repeated after"}
+      """
+    And http payload is accepted within "30s" by node "{{swap_owner}}" with host "http-{{test_id}}-swap-stops.example.com" path "/events"
+      """
+      {"event_id":"d-2","tenant":"acme","content":"new after"}
+      """
+    And http payload is accepted within "30s" by node "{{swap_owner}}" with host "http-{{test_id}}-swap-stops.example.com" path "/events"
+      """
+      {"event_id":"d-1","tenant":"acme","content":"repeated after"}
+      """
+    And http payload is accepted within "30s" by node "{{swap_owner}}" with host "http-{{test_id}}-swap-stops.example.com" path "/events"
+      """
+      {"event_id":"d-3","tenant":"beta","content":"new after"}
+      """
+    Then within "60s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"acme"} | "content":"new after" | "event_id":"d-2"
+      key={"tenant":"beta"} | "content":"new after" | "event_id":"d-3"
+      """
+    And the relay subscription does not receive a payload within "2s"
+
+    Examples:
+      | cluster_size | first   | second  |
+      | 1            | a_first | z_later |
+      | 1            | z_first | a_later |
+      | 3            | a_first | z_later |
+      | 3            | z_first | a_later |

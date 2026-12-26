@@ -43,6 +43,9 @@ fn assert_type(model: &ParseAsType, actual: &protocol::ProcessorType) {
             assert_eq!(len.get(), *actual);
             assert_type(element, decoded);
         }
+        (ParseAsType::Decimal(decimal), P::Decimal(digits)) => {
+            assert_eq!(decimal.digits(), *digits)
+        }
         (ParseAsType::Vec { element }, P::Vec { element: decoded }) => {
             assert_type(element, decoded)
         }
@@ -58,21 +61,8 @@ fn bolero_host_schema_preserves_the_complete_abi_projection() {
         .for_each(|bytes| {
             let mut arbitrary = Arbitrary::new(bytes, Domain::Vocabulary);
             let schema = arbitrary.create_schema();
-            let holds_decimal = schema.fields.iter().any(|field| field.ty.holds_decimal());
-            let host = match WasmProcessorSchema::try_from(&schema) {
-                Ok(host) => {
-                    assert!(!holds_decimal, "a DECIMAL has no guest protocol type");
-                    host
-                }
-                Err(refusal) => {
-                    assert!(holds_decimal, "only a DECIMAL is refused: {refusal}");
-                    assert_eq!(refusal, WasmTypeRefusal::Decimal);
-                    return;
-                }
-            };
-            let Ok(output) = WasmProcessorSchema::try_from(&arbitrary.create_schema()) else {
-                return;
-            };
+            let host = WasmProcessorSchema::from(&schema);
+            let output = WasmProcessorSchema::from(&arbitrary.create_schema());
             let mut values = WasmValues::new(bytes);
             let host_init = WasmBranchInit {
                 domain_name: arbitrary.name_text(),
@@ -97,7 +87,7 @@ fn bolero_host_schema_preserves_the_complete_abi_projection() {
             for field in &mut promoted.fields {
                 field.sensitive = true;
             }
-            assert_eq!(WasmProcessorSchema::try_from(&promoted), Ok(host.clone()));
+            assert_eq!(WasmProcessorSchema::from(&promoted), host);
             // A schema a guest sends back, as a state description section does, is the host schema
             // it was projected from, and every declared type names the exact Nervix type again.
             assert_eq!(
@@ -135,6 +125,7 @@ fn declares_an_empty_array(ty: &WasmProcessorType) -> bool {
         | WasmProcessorType::Bytes
         | WasmProcessorType::Datetime
         | WasmProcessorType::Duration
+        | WasmProcessorType::Decimal(_)
         | WasmProcessorType::F32
         | WasmProcessorType::F64 => false,
     }
@@ -159,9 +150,7 @@ fn bolero_host_state_descriptions_preserve_sections_and_refuse_empty_arrays() {
                     match ParseAsType::try_from(&field.ty) {
                         Ok(parsed) => {
                             assert!(!declares_an_empty_array(&field.ty));
-                            // No guest type names a DECIMAL, so every type a guest declares
-                            // projects back to itself.
-                            assert_eq!(WasmProcessorType::try_from(&parsed), Ok(field.ty.clone()));
+                            assert_eq!(WasmProcessorType::from(&parsed), field.ty);
                         }
                         Err(refusal) => {
                             assert!(matches!(

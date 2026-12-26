@@ -22,9 +22,9 @@
 use meticulous::OptionExt as _;
 use nervix_models::{
     AlterEmitter, AlterEmitterError, AlterEmitterOperation, CreateEmitter, DeclaredPublishing,
-    EmitterBodyForm, EmitterEntityKind, EmitterInstances, EmitterPublishingModeKind,
-    EmitterReferenceKind, EnvelopeClauseKind, EnvelopeDeclarationError, Model, OptionDeclaration,
-    OptionForm, OptionPresence, Statement,
+    EmitterBodyForm, EmitterEntityCapabilities, EmitterEntityKind, EmitterInstances,
+    EmitterPublishingModeKind, EmitterReferenceKind, EnvelopeClauseKind, EnvelopeDeclarationError,
+    Model, OptionDeclaration, OptionForm, OptionPresence, Statement, defined_names,
 };
 use strum::IntoEnumIterator as _;
 
@@ -111,7 +111,7 @@ fn assert_alter_refused(kind: EmitterEntityKind, operations: &str) {
 #[test]
 fn set_writes_the_declared_locator_as_a_statement_writes_it() {
     for kind in EmitterEntityKind::all() {
-        let Some(locator) = kind.capabilities().locator else {
+        let Some(locator) = EmitterEntityCapabilities::of(kind).locator else {
             continue;
         };
         let created = Generated::of(kind);
@@ -130,13 +130,11 @@ fn mode_beside(
     kind: EmitterEntityKind,
     option: &OptionDeclaration,
     example: &str,
-) -> &'static DeclaredPublishing {
-    let modes = kind.capabilities().publishing_modes;
-    let Some(first) = modes.first() else {
-        panic!("{kind} declares no publishing mode");
-    };
+) -> Option<&'static DeclaredPublishing> {
+    let modes = EmitterEntityCapabilities::of(kind).publishing_modes;
+    let first = modes.first()?;
     let OptionForm::Choice(choices) = option.form else {
-        return first;
+        return Some(first);
     };
     let Some(choice) = choices.iter().find(|choice| choice.example == example) else {
         panic!("{example} is not a choice {} declares", option.keywords);
@@ -147,8 +145,8 @@ fn mode_beside(
             .iter()
             .find(|requirement| requirement.option == option.keywords);
         match requirement {
-            None => return mode,
-            Some(requirement) if requirement.accepts(choice.name) => return mode,
+            None => return Some(mode),
+            Some(requirement) if requirement.accepts(choice.name) => return Some(mode),
             Some(_) => {}
         }
     }
@@ -158,12 +156,12 @@ fn mode_beside(
 #[test]
 fn set_writes_each_declared_option_as_a_statement_writes_it() {
     for kind in EmitterEntityKind::all() {
-        for option in kind.capabilities().options {
+        for option in EmitterEntityCapabilities::of(kind).options {
             for example in option.examples() {
                 let mode = mode_beside(kind, option, example);
                 let created = Generated {
-                    mode: mode.kind.example(),
-                    requires: mode.requires,
+                    mode: mode.map(|mode| mode.kind.example()),
+                    requires: mode.map_or(&[], |mode| mode.requires),
                     ..Generated::of(kind)
                 };
                 let written = Generated {
@@ -171,8 +169,8 @@ fn set_writes_each_declared_option_as_a_statement_writes_it() {
                         keywords: option.keywords,
                         example,
                     }),
-                    mode: mode.kind.example(),
-                    requires: mode.requires,
+                    mode: mode.map(|mode| mode.kind.example()),
+                    requires: mode.map_or(&[], |mode| mode.requires),
                     ..Generated::of(kind)
                 };
                 let operations = format!("SET {example}");
@@ -191,7 +189,7 @@ fn set_writes_each_declared_option_as_a_statement_writes_it() {
 #[test]
 fn drop_removes_each_optional_option_and_refuses_one_never_written() {
     for kind in EmitterEntityKind::all() {
-        for option in kind.capabilities().options {
+        for option in EmitterEntityCapabilities::of(kind).options {
             if let OptionPresence::Required = option.presence {
                 assert_alter_refused(kind, &format!("DROP {}", option.keywords));
                 continue;
@@ -227,7 +225,7 @@ fn drop_removes_each_optional_option_and_refuses_one_never_written() {
 #[test]
 fn set_mode_writes_each_declared_publishing_mode() {
     for kind in EmitterEntityKind::all() {
-        let declared = kind.capabilities();
+        let declared = EmitterEntityCapabilities::of(kind);
         for mode in declared.publishing_modes {
             let mut operations = Vec::new();
             for requirement in mode.requires {
@@ -247,7 +245,7 @@ fn set_mode_writes_each_declared_publishing_mode() {
             operations.push(format!("SET MODE {}", mode.kind.example()));
             let operations = operations.join(", ");
             let written = Generated {
-                mode: mode.kind.example(),
+                mode: Some(mode.kind.example()),
                 requires: mode.requires,
                 ..Generated::of(kind)
             };
@@ -264,7 +262,7 @@ fn set_mode_writes_each_declared_publishing_mode() {
 #[test]
 fn set_mode_refuses_a_publishing_mode_the_entity_does_not_declare() {
     for kind in EmitterEntityKind::all() {
-        let declared = kind.capabilities();
+        let declared = EmitterEntityCapabilities::of(kind);
         let mut declared_spellings = Vec::new();
         for mode in declared.publishing_modes {
             declared_spellings.push(mode.kind.example());
@@ -282,8 +280,18 @@ fn set_mode_refuses_a_publishing_mode_the_entity_does_not_declare() {
 #[test]
 fn completion_after_set_mode_offers_exactly_the_declared_publishing_modes() {
     for kind in EmitterEntityKind::all() {
+        let modes = EmitterEntityCapabilities::of(kind).publishing_modes;
+        if modes.is_empty() {
+            let prefix = format!("ALTER {} EMITTER generated SET ", kind.phrase());
+            let suggestions = crate::statement::suggest_statement(&prefix, prefix.len());
+            assert!(
+                !suggestions.contains(&"MODE".to_owned()),
+                "{kind} declares no publishing mode, so SET must not offer MODE: {suggestions:?}"
+            );
+            continue;
+        }
         let mut spellings = Vec::new();
-        for mode in kind.capabilities().publishing_modes {
+        for mode in modes {
             spellings.push(mode.kind.example());
         }
         let prefix = format!("ALTER {} EMITTER generated SET MODE ", kind.phrase());
@@ -295,7 +303,7 @@ fn completion_after_set_mode_offers_exactly_the_declared_publishing_modes() {
 #[test]
 fn set_and_drop_write_each_declared_envelope_clause_and_refuse_the_others() {
     for kind in EmitterEntityKind::all() {
-        let declared = kind.capabilities();
+        let declared = EmitterEntityCapabilities::of(kind);
         for clause in EnvelopeClauseKind::iter() {
             let set = format!("SET {}", clause.example());
             let drop = format!("DROP {}", clause.keywords());
@@ -331,8 +339,7 @@ fn set_and_drop_write_each_declared_envelope_clause_and_refuse_the_others() {
 #[test]
 fn set_and_drop_write_the_declared_properties_and_refuse_them_elsewhere() {
     for kind in EmitterEntityKind::all() {
-        let declared = kind.capabilities();
-        let Some(property) = declared.properties.first() else {
+        let Some(property) = defined_names(kind.connector()).properties_for(kind).first() else {
             assert_alter_refused(kind, "SET PROPERTIES {'content_type' = 'application/json'}");
             assert_alter_refused(kind, "DROP PROPERTIES");
             continue;
@@ -363,7 +370,10 @@ fn set_and_drop_write_the_declared_properties_and_refuse_them_elsewhere() {
 #[test]
 fn set_client_replaces_the_declared_client_reference_and_is_refused_without_one() {
     for kind in EmitterEntityKind::all() {
-        if let EmitterReferenceKind::Schema = kind.capabilities().reference {
+        if matches!(
+            EmitterEntityCapabilities::of(kind).reference,
+            EmitterReferenceKind::Schema | EmitterReferenceKind::Endpoint(_)
+        ) {
             assert_alter_refused(kind, "SET CLIENT other_client");
             continue;
         }
@@ -396,7 +406,7 @@ fn construction_changes_where_the_body_form_lets_the_emitter_construct() {
             "ADD SET name = 'altered'",
             "ADD INVOKE write_header('X-Audit', 'altered')",
         ];
-        if kind.capabilities().body == EmitterBodyForm::Values {
+        if EmitterEntityCapabilities::of(kind).body == EmitterBodyForm::Values {
             for operations in constructing {
                 assert_alter_refused(kind, operations);
             }
@@ -432,7 +442,7 @@ fn add_on_error_appends_to_the_emitters_own_error_arms() {
 fn set_instances_is_accepted_exactly_where_the_entity_declares_several_instances() {
     for kind in EmitterEntityKind::all() {
         let created = Generated::of(kind);
-        let refusal = kind.capabilities().instancing.refusal(kind);
+        let refusal = EmitterEntityCapabilities::of(kind).instancing.refusal(kind);
         let prefix = format!("ALTER {} EMITTER generated SET ", kind.phrase());
         let offered = crate::statement::suggest_statement(&prefix, prefix.len())
             .contains(&"INSTANCES".to_owned());

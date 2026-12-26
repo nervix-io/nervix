@@ -62,7 +62,7 @@ impl HeldProcessorParts {
     fn following(partition: FollowedPartition) -> Self {
         Self::Parametrized {
             partition,
-            followed: StdArc::new(BranchTableView::default()),
+            followed: StdArc::new(BranchTableView::unfollowed()),
         }
     }
 }
@@ -384,7 +384,7 @@ impl ProcessorBranchesRead {
         };
         let branches = view
             .into_iter()
-            .flat_map(|view| view.branches.values().map(|entry| entry.parts().clone()));
+            .flat_map(|view| view.held.values().map(|entry| entry.parts().clone()));
         single.into_iter().chain(branches).filter_map(|parts| {
             let parts = parts.holding(node)?;
             parts.with_part(node, |part| {
@@ -402,6 +402,26 @@ impl ProcessorBranchesRead {
 
 #[cfg(test)]
 impl ProcessorParts {
+    /// The parts of `owner` over `parametrizer`'s partition on this test node.
+    pub(super) fn over_named_partition(
+        runtime: &Runtime,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        owner: &NodeUnitRef,
+    ) -> Self {
+        Self {
+            node: owner.node.clone(),
+            held: HeldProcessorParts::following(FollowedPartition::new(
+                runtime,
+                domain,
+                parametrizer,
+                owner.unit,
+            )),
+            version: 0,
+            appearances: 0,
+        }
+    }
+
     /// The parts of `owner` over a partition of this test node that no owner has published a table
     /// for, so a test installs each branch it needs itself.
     pub(super) fn over_test_partition(
@@ -417,17 +437,7 @@ impl ProcessorParts {
             owner.unit,
             node,
         );
-        Self {
-            node: owner.node.clone(),
-            held: HeldProcessorParts::following(FollowedPartition::new(
-                runtime,
-                domain,
-                &parametrizer,
-                owner.unit,
-            )),
-            version: 0,
-            appearances: 0,
-        }
+        Self::over_named_partition(runtime, domain, &parametrizer, owner)
     }
 
     /// The slot of every branch the unit holds.

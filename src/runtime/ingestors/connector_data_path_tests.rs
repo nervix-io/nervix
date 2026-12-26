@@ -37,18 +37,18 @@ use crate::runtime::ingestors::{
 /// The intake of an ingestor whose input passes through its quiesce control, which flushes the
 /// ingest group after each payload, as a WebSocket connection declares.
 pub(super) const WAITING_INTAKE: IngestorIntakePolicy = IngestorIntakePolicy::declared(
-    nervix_models::IngestorEntityKind::Websockets(
+    nervix_models::IngestorEntityCapabilities::of(nervix_models::IngestorEntityKind::Websockets(
         nervix_models::WebsocketsIngestorEntity::Connection,
-    )
-    .capabilities(),
+    )),
     IngestorAckPolicy::None,
 );
 
 /// The intake a paced ingestor's host has: its loop, not each intake, flushes the ingest group, and
 /// each payload it replays is a group of its own.
 pub(super) const PACED_INTAKE: IngestorIntakePolicy = IngestorIntakePolicy::declared(
-    nervix_models::IngestorEntityKind::Prometheus(nervix_models::PrometheusIngestorEntity::Query)
-        .capabilities(),
+    nervix_models::IngestorEntityCapabilities::of(nervix_models::IngestorEntityKind::Prometheus(
+        nervix_models::PrometheusIngestorEntity::Query,
+    )),
     IngestorAckPolicy::None,
 );
 
@@ -56,8 +56,9 @@ pub(super) const PACED_INTAKE: IngestorIntakePolicy = IngestorIntakePolicy::decl
 /// passes through its quiesce control, and its rows wait in the open ingest group until the group is
 /// full or its idle close is due.
 pub(super) const GROUPED_INTAKE: IngestorIntakePolicy = IngestorIntakePolicy::declared(
-    nervix_models::IngestorEntityKind::Nats(nervix_models::NatsIngestorEntity::Subject)
-        .capabilities(),
+    nervix_models::IngestorEntityCapabilities::of(nervix_models::IngestorEntityKind::Nats(
+        nervix_models::NatsIngestorEntity::Subject,
+    )),
     IngestorAckPolicy::None,
 );
 

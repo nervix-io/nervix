@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures_util::FutureExt as _;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::MemoryClass;
+use nervix_execution::{Executor, MemoryClass};
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, RemoteAckRegistration,
 };
@@ -67,6 +67,8 @@ impl RecordWitness {
 
 pub(super) struct CorrelationCase {
     owners: RemoteDispatchRegistry,
+    /// The executor whose relay class the case's records are charged to.
+    executor: Executor,
     model: CorrelationModel,
     /// Which receiver runs the case ended, which the registry and the model both read.
     membership: TestMembership,
@@ -86,11 +88,13 @@ impl CorrelationCase {
             Some(byte) => 1 + usize::from(byte % 4),
             None => 1,
         };
-        let owners = RemoteDispatchRegistry::with_capacity(capacity);
-        let snapshot = owners.executor.snapshot().relay_memory;
+        let owners = RemoteDispatchRegistry::new(capacity);
+        let executor = Executor::default();
+        let snapshot = executor.snapshot().relay_memory;
         assert_eq!(snapshot.reserved_bytes, 0);
         let mut case = Self {
             owners,
+            executor,
             model: CorrelationModel::new(capacity),
             membership: TestMembership::default(),
             records: Vec::new(),
@@ -156,10 +160,11 @@ impl CorrelationCase {
                 .pop()
                 .assured("single registration prepared exactly one row");
             self.owners
-                .register_ack(receiver, root)
+                .register_ack(&self.executor, receiver, root)
                 .map(|id| vec![Some(id)])
         } else {
-            self.owners.register_acks(receiver, rows.acks)
+            self.owners
+                .register_acks(&self.executor, receiver, rows.acks)
         };
         match (expected, actual) {
             (Some(expected), Ok(actual)) => {
@@ -244,7 +249,6 @@ impl CorrelationCase {
             .checked_sub(reserved)
             .assured("bounded deliveries fit in the relay budget");
         let reservation = self
-            .owners
             .executor
             .try_reserve(MemoryClass::Relay, available)
             .assured("this case is the executor's sole relay-memory owner");
@@ -252,14 +256,14 @@ impl CorrelationCase {
         self.model.refuse(&rows.records);
         let error = self
             .owners
-            .register_acks(Self::node(parameter), rows.acks)
+            .register_acks(&self.executor, Self::node(parameter), rows.acks)
             .expect_err("record storage cannot fit while the full relay budget is held");
         assert_eq!(
             *error.current_context(),
             RemoteDispatchError::CorrelationMemory
         );
         assert_eq!(
-            self.owners.executor.snapshot().relay_memory.reserved_bytes,
+            self.executor.snapshot().relay_memory.reserved_bytes,
             self.memory_capacity
         );
         drop(reservation);
@@ -373,7 +377,7 @@ impl CorrelationCase {
         assert_eq!(self.owners.admissions.len(), self.model.free[1].len());
         assert_eq!(self.owners.deliveries.is_closed(), self.model.closed);
         assert_eq!(self.owners.admissions.is_closed(), self.model.closed);
-        let memory = self.owners.executor.snapshot().relay_memory;
+        let memory = self.executor.snapshot().relay_memory;
         assert_eq!(
             memory.reserved_bytes,
             self.model
@@ -449,10 +453,7 @@ impl CorrelationCase {
                 );
             }
         }
-        assert_eq!(
-            self.owners.executor.snapshot().relay_memory.reserved_bytes,
-            0
-        );
+        assert_eq!(self.executor.snapshot().relay_memory.reserved_bytes, 0);
         self.shutdown();
         self.assert_matches();
         self.shutdown();
