@@ -856,6 +856,21 @@ async fn when_output_batch_acknowledged(world: &mut ScenarioWorld, batch: String
     );
 }
 
+#[then(expr = "consumer {string} receives no further output for {string}")]
+async fn then_consumer_receives_no_further_output(
+    world: &mut ScenarioWorld,
+    consumer: String,
+    duration: String,
+) {
+    let wait = parse_duration_text(&duration).expect("valid duration");
+    let client = world.consumers.native(&consumer);
+    let unexpected = nervix_primitives::time::timeout(wait, client.next_batch()).await;
+    assert!(
+        unexpected.is_err(),
+        "consumer '{consumer}' received an unexpected extra batch within {wait:?}"
+    );
+}
+
 #[when(expr = "output batch {string} is retried")]
 async fn when_output_batch_retried(world: &mut ScenarioWorld, batch: String) {
     assert_eq!(

@@ -246,6 +246,12 @@ const SCENARIO_REQUEST_CAPACITY: usize = 1;
 )]
 const LEADERSHIP_TRANSFER_CAPACITY: usize = 1;
 
+#[derive(Debug)]
+struct RemoteRelayDispatchPause {
+    pause: Arc<TestPause>,
+    one_shot: bool,
+}
+
 /// A consensus storage failure a scenario armed for a node before that node started.
 ///
 /// Storage belongs to the node, so the failure can only be armed once the node builds it. Keeping
@@ -468,7 +474,7 @@ struct FaultInjectionState {
         DashMap<RemoteRelayAdmissionPauseKey, Arc<TestPause>, RandomState>,
     /// A receiver pauses after it admitted a remote relay batch and returned the admission to the
     /// batch's owner, before it hands the batch to its local runtime consumers.
-    remote_relay_dispatch_pauses: DashMap<String, Arc<TestPause>, RandomState>,
+    remote_relay_dispatch_pauses: DashMap<String, RemoteRelayDispatchPause, RandomState>,
     relay_before_grant_pauses:
         DashMap<String, Arc<relay_slicing::RelayCapabilityProbe>, RandomState>,
     /// One exact sender and domain whose next relay body stream is reset after its grant.
@@ -1760,7 +1766,20 @@ impl FaultInjection {
     pub fn pause_remote_relay_dispatch(&self, domain: impl Into<String>) {
         self.inner.remote_relay_dispatch_pauses.insert(
             domain.into().to_ascii_lowercase(),
-            Arc::new(TestPause::default()),
+            RemoteRelayDispatchPause {
+                pause: Arc::new(TestPause::default()),
+                one_shot: false,
+            },
+        );
+    }
+
+    pub fn pause_next_remote_relay_dispatch(&self, domain: impl Into<String>) {
+        self.inner.remote_relay_dispatch_pauses.insert(
+            domain.into().to_ascii_lowercase(),
+            RemoteRelayDispatchPause {
+                pause: Arc::new(TestPause::default()),
+                one_shot: true,
+            },
         );
     }
 
@@ -2560,16 +2579,23 @@ impl FaultInjection {
             bound = "one keyed read and removal; guards end before the test-controlled wait"
         )
     )]
-    pub(crate) async fn pause_remote_relay_dispatch_if_armed(&self, domain: &DomainName) {
+    pub(crate) async fn pause_remote_relay_dispatch_if_armed(
+        &self,
+        domain: &DomainName,
+        routed: bool,
+    ) {
         let key = domain.as_str().to_ascii_lowercase();
-        let Some(pause) = self
+        let Some((pause, one_shot)) = self
             .inner
             .remote_relay_dispatch_pauses
             .get(&key)
-            .map(|pause| pause.value().clone())
+            .map(|entry| (entry.pause.clone(), entry.one_shot))
         else {
             return;
         };
+        if one_shot && (!routed || pause.claimed.swap(true, Ordering::AcqRel)) {
+            return;
+        }
         pause.reach();
         pause.wait_until_released().await;
         self.inner.remote_relay_dispatch_pauses.remove(&key);
@@ -2829,10 +2855,10 @@ impl FaultInjection {
     }
 
     fn remote_relay_dispatch_pause(&self, key: &str) -> Arc<TestPause> {
-        let Some(pause) = self.inner.remote_relay_dispatch_pauses.get(key) else {
+        let Some(entry) = self.inner.remote_relay_dispatch_pauses.get(key) else {
             panic!("remote relay dispatch pause for domain '{key}' is not armed");
         };
-        pause.value().clone()
+        entry.pause.clone()
     }
 
     fn owner_relay_fanout_pause(&self, key: &str) -> Arc<TestPause> {
