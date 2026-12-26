@@ -5233,7 +5233,8 @@ of rows move on the packaged image. The waits are asynchronous, so Deloxide does
 State](./state-inspection.md#changing-state)). It reaches them through the commands those tasks
 already take, and it holds nothing while it waits. The task of the statement's run on the owner works
 in pages of at most 1,024 branches, which it takes from the published branch table of the unit's
-partition in fingerprint order. A node that has just installed the partition has no table until the
+partition in key order, narrowed to the key range the statement's condition selects and starting
+behind the key position the previous page reached. A node that has just installed the partition has no table until the
 partition's owner tells it something. While the partition is quiet, that can take until the owner
 next looks after its followers, so a page asks the owner for the table while it also waits for one
 to be published. After a failure it asks again once `OWNERSHIP_HANDOFF_POLL_INTERVAL` has passed.

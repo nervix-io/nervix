@@ -663,6 +663,7 @@ async fn seek(
         holder: HOLDER,
         start: holder_start(1),
         keys: vec![VisitedKey {
+            position: nervix_models::BranchKeyPosition::new(Vec::new()),
             fingerprint: key.fingerprint(),
             visit: KeyVisit::Left,
         }],

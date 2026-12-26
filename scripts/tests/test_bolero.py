@@ -156,6 +156,7 @@ class InventoryTests(unittest.TestCase):
             "client-jvm-state-change",
             "interconnect-state-change",
             "interconnect-state-change-malformed",
+            "state-change-pages",
             "state-change-rounds",
             "client-wire-cluster-status",
             "client-host-command-reports",

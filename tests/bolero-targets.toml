@@ -8247,10 +8247,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/state_change/__fuzz__/state_change__wire_properties__bolero_state_change_messages_round_trip/corpus"
-domain_version = 2
+domain_version = 3
 features = []
 id = "interconnect-state-change"
-invariant = "Every message about a state change run retains its complete value through its declared class's production wire codec: the start with the run's identity, the unit, the change with an update's ordered assignments, its condition, revision, definition and partition epoch, and the branches to visit with each holder's start and visited keys, both answers to it, the stop and the release, the question for the run's end, and an end of every kind with its counts and failed branches."
+invariant = "Every message about a state change run retains its complete value through its declared class's production wire codec: the start with the run's identity, the unit, the change with an update's ordered assignments, its condition, revision, definition and partition epoch, and the branches to visit with each holder's start and visited keys (position, fingerprint, and outcome), both answers to it, the stop and the release, the question for the run's end, and an end of every kind with its counts, key position cursor and failed branches."
 manifest = "Cargo.toml"
 max_input_bytes = 2048
 package = "nervix-interconnect"
@@ -8262,7 +8262,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/state_change/__fuzz__/state_change__wire_properties__bolero_state_change_messages_refuse_damage_or_round_trip/corpus"
-domain_version = 2
+domain_version = 3
 features = []
 id = "interconnect-state-change-malformed"
 invariant = "Truncated, bit-flipped, overwritten and arbitrary bytes of every message about a state change run either fail with a typed decode report or re-encode and decode with complete equality; management and bulk reservations are released."
@@ -8276,11 +8276,26 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
-corpus = "src/application/state_change/__fuzz__/application__state_change__rounds__tests__bolero_every_key_has_its_turn_where_it_is_held_and_then_in_its_own_unit/corpus"
+corpus = "src/runtime/state_change/__fuzz__/runtime__state_change__page__tests__bolero_properties__bolero_pages_cover_every_selected_branch_in_key_order_while_keys_move/corpus"
 domain_version = 1
 features = []
+id = "state-change-pages"
+invariant = "Across a partition transition while keys move from a former partition's table to their own unit's table between pages, and across misplaced holdings, the pages of a change cover every branch selected by a seek range exactly once in key order with strictly advancing key-position cursors."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/state_change/page_tests.rs"
+test = "runtime::state_change::page::tests::bolero_properties::bolero_pages_cover_every_selected_branch_in_key_order_while_keys_move"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/application/state_change/__fuzz__/application__state_change__rounds__tests__bolero_every_key_has_its_turn_where_it_is_held_and_then_in_its_own_unit/corpus"
+domain_version = 2
+features = []
 id = "state-change-rounds"
-invariant = "While keys move between two partition counts, every key has its turn in each unit that holds it outside its partition before it has its turn in its own unit; that unit is told exactly once of everything that was done with the key before; no step carries more visits than its bound except those of one key; and the statement comes to an end with no unit left undone."
+invariant = "While keys move between two partition counts, every key has its turn in each unit that holds it outside its partition before it has its turn in its own unit; that unit is told exactly once of everything that was done with the key before; no step carries more visits or visit bytes than its bounds except those of one key; and the statement comes to an end with no unit left undone."
 manifest = "Cargo.toml"
 max_input_bytes = 192
 package = "nervix-server"
