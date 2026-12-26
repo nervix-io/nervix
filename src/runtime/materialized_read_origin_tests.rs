@@ -288,3 +288,98 @@ async fn a_read_that_names_no_partition_does_not_choose_between_two_branches() {
         "{refused:#}"
     );
 }
+
+/// Across two topic growths (three partitions), partition 1 still holds the former row for
+/// partition 5 while partition 13 began a fresh branch and wrote a newer-epoch row. Partition 5
+/// reads partition 1's held row rather than partition 13's fresh row, and partition 13 reads
+/// nothing until it writes its own row rather than observing partition 5's row.
+#[nervix_primitives::test]
+async fn a_third_partitions_fresh_row_is_never_read_by_the_second_partition_or_vice_versa() {
+    let epoch_2 = FORMER.next();
+    let epoch_3 = epoch_2.next();
+    let begun_anew = nervix_branches::EpochLifetimes::of(epoch_3).first();
+    let relay = GrownRelay::holding(&[
+        HeldRow {
+            partition: 1,
+            epoch: FORMER,
+            value: 10,
+        },
+        HeldRow {
+            partition: 7,
+            epoch: epoch_3,
+            value: 30,
+        },
+    ])
+    .await;
+    let parametrizer = named::<ParametrizerName>("test_branch");
+    let owner = named::<ClusterNodeName>("node-1");
+    let p1 = relay.runtime.install_test_branch_partition_of_epoch(
+        &relay.domain,
+        &parametrizer,
+        Unit::partition(1),
+        epoch_3,
+        owner.clone(),
+    );
+    p1.replace(1, []);
+    let p5 = relay.runtime.install_test_branch_partition_of_epoch(
+        &relay.domain,
+        &parametrizer,
+        Unit::partition(5),
+        epoch_3,
+        owner.clone(),
+    );
+    p5.replace(1, [(inherited_tenant_key("acme", 5, epoch_3), 4)]);
+    let p7 = relay.runtime.install_test_branch_partition_of_epoch(
+        &relay.domain,
+        &parametrizer,
+        Unit::partition(7),
+        epoch_3,
+        owner,
+    );
+    p7.replace(1, [(inherited_tenant_key("acme", 7, epoch_3), begun_anew)]);
+
+    assert_eq!(
+        relay.read_from(5, epoch_3).await,
+        Some(RuntimeValue::I64(10)),
+        "partition 5 must read its held row from partition 1 rather than partition 7's fresh row"
+    );
+    assert_eq!(
+        relay.read_from(7, epoch_3).await,
+        Some(RuntimeValue::I64(30)),
+        "partition 7 reads its own fresh row"
+    );
+
+    // Before partition 7 writes its own row, its fresh branch must not observe partition 5's row.
+    let before_third_write = GrownRelay::holding(&[HeldRow {
+        partition: 1,
+        epoch: FORMER,
+        value: 10,
+    }])
+    .await;
+    let owner = named::<ClusterNodeName>("node-1");
+    let p5 = before_third_write
+        .runtime
+        .install_test_branch_partition_of_epoch(
+            &before_third_write.domain,
+            &parametrizer,
+            Unit::partition(5),
+            epoch_3,
+            owner.clone(),
+        );
+    p5.replace(1, [(inherited_tenant_key("acme", 5, epoch_3), 4)]);
+    let p7 = before_third_write
+        .runtime
+        .install_test_branch_partition_of_epoch(
+            &before_third_write.domain,
+            &parametrizer,
+            Unit::partition(7),
+            epoch_3,
+            owner,
+        );
+    p7.replace(1, [(inherited_tenant_key("acme", 7, epoch_3), begun_anew)]);
+    assert_eq!(
+        before_third_write.read_from(7, epoch_3).await,
+        None,
+        "a fresh branch in partition 7 must not observe partition 5's row held in partition 1"
+    );
+}

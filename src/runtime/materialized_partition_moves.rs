@@ -89,6 +89,8 @@ impl RelayInteractionCommand for RelayStateCommand {}
 pub(super) struct RowHolderRequest {
     /// The epoch the claimant claims in; a holder in another epoch is not ready for it.
     pub(super) epoch: PartitionEpochNumber,
+    /// The partition unit asking for the rows.
+    pub(super) claimant: Unit,
     pub(super) step: RowHolderStep,
 }
 
@@ -1033,15 +1035,18 @@ impl MaterializedPartitionMoves {
             request.reject(RemoteOperationFailure::not_ready(self.operation()));
             return;
         }
+        let claimant = request.claimant;
         match request.step {
             RowHolderStep::CaptureRelease { key, reply } => {
-                let capture = self.releases(runtime, state, &key).map(|released| {
-                    if released {
-                        self.capture_release(state.read(), &key)
-                    } else {
-                        None
-                    }
-                });
+                let capture = self
+                    .releases(runtime, state, claimant, &key)
+                    .map(|released| {
+                        if released {
+                            self.capture_release(state.read(), &key)
+                        } else {
+                            None
+                        }
+                    });
                 reply.answer(capture);
             }
             RowHolderStep::ConfirmRelease {
@@ -1049,20 +1054,22 @@ impl MaterializedPartitionMoves {
                 capture,
                 reply,
             } => {
-                let confirmation = self.releases(runtime, state, &key).map(|released| {
-                    if released {
-                        self.confirm_release(state.read(), &key, capture)
-                    } else {
-                        ReleaseConfirmation::NotHeld
-                    }
-                });
+                let confirmation = self
+                    .releases(runtime, state, claimant, &key)
+                    .map(|released| {
+                        if released {
+                            self.confirm_release(state.read(), &key, capture)
+                        } else {
+                            ReleaseConfirmation::NotHeld
+                        }
+                    });
                 if let Ok(ReleaseConfirmation::Released(_)) = &confirmation {
                     state.note_move(&key, RecordMove::Released);
                 }
                 reply.answer(confirmation);
             }
             RowHolderStep::Forget { keys, reply } => {
-                reply.answer(self.forget_rows(runtime, state, keys).await);
+                reply.answer(self.forget_rows(runtime, state, claimant, keys).await);
             }
         }
     }
@@ -1087,31 +1094,33 @@ impl MaterializedPartitionMoves {
         ))
     }
 
-    /// Whether the unit gives the row of `key` to a claimant. A row that its own partition goes on
-    /// with stays, and the claimant hears what it would have heard had it looked later: no row is
-    /// held for it here.
+    /// Whether the unit gives the row of `key` to `claimant`. A row that this unit's own partition
+    /// or another partition besides `claimant` goes on with stays, and `claimant` hears what it
+    /// would have heard had it looked later: no row is held for it here.
     fn releases(
         &mut self,
         runtime: &Runtime,
         state: &mut MaterializedRelayStateOriginator,
+        claimant: Unit,
         key: &Option<BranchKey>,
     ) -> Result<bool, RemoteOperationFailure> {
         self.require_moving(key)?;
-        Ok(!self.keeps(runtime, state, key, PartitionClaimStep::Release)?)
+        Ok(!self.keeps(runtime, state, claimant, key, PartitionClaimStep::Release)?)
     }
 
-    /// Whether the row of `key` stays here although a claimant asks for `step`.
+    /// Whether the row of `key` stays here although `claimant` asks for `step`.
     fn keeps(
         &mut self,
         runtime: &Runtime,
         state: &mut MaterializedRelayStateOriginator,
+        claimant: Unit,
         key: &Option<BranchKey>,
         step: PartitionClaimStep,
     ) -> Result<bool, RemoteOperationFailure> {
         let Some(key) = key else {
             return Ok(false);
         };
-        match self.keeps_row(runtime, state, key, step) {
+        match self.keeps_row(runtime, state, claimant, key, step) {
             Ok(keeps) => Ok(keeps),
             Err(error) => {
                 // Another assignment has the rows by now, and its unit answers the claimant.
@@ -1140,12 +1149,13 @@ impl MaterializedPartitionMoves {
         &mut self,
         runtime: &Runtime,
         state: &mut MaterializedRelayStateOriginator,
+        claimant: Unit,
         keys: Vec<PartitionCatalogKey>,
     ) -> Result<StoredRevision, RemoteOperationFailure> {
         let Some(work) = self.forgets.begin() else {
             return Err(RemoteOperationFailure::not_ready(self.operation()));
         };
-        let deleted = self.delete_rows(runtime, state, keys).await;
+        let deleted = self.delete_rows(runtime, state, claimant, keys).await;
         drop(work);
         let revision = state.read().current_lsm();
         self.holdings
@@ -1157,12 +1167,13 @@ impl MaterializedPartitionMoves {
     }
 
     /// Deletes the row of every key of `keys`, up to the first key no claimant may name. A row that
-    /// the unit's own partition goes on with is another one than the claimant took over, so it
-    /// stays.
+    /// this unit's own partition or another partition besides `claimant` goes on with is not
+    /// `claimant`'s to discard, so it stays.
     async fn delete_rows(
         &mut self,
         runtime: &Runtime,
         state: &mut MaterializedRelayStateOriginator,
+        claimant: Unit,
         keys: Vec<PartitionCatalogKey>,
     ) -> Result<(), RemoteOperationFailure> {
         for named in keys {
@@ -1171,7 +1182,7 @@ impl MaterializedPartitionMoves {
                 RemoteOperationFailure::failed(self.operation(), format!("{error:#}"))
             })?;
             self.require_moving(&key)?;
-            if self.keeps(runtime, state, &key, PartitionClaimStep::Forget)? {
+            if self.keeps(runtime, state, claimant, &key, PartitionClaimStep::Forget)? {
                 continue;
             }
             state.forget_key(&key).map_err(|error| {
@@ -1270,6 +1281,7 @@ impl Runtime {
         let captured = ask_holder(commands, subject, |reply| {
             RelayStateCommand::PartitionKey(RowHolderRequest {
                 epoch: subject.epoch,
+                claimant: subject.claimant,
                 step: RowHolderStep::CaptureRelease {
                     key: key.clone(),
                     reply,
@@ -1302,6 +1314,7 @@ impl Runtime {
             let confirmation = ask_holder(commands, subject, |reply| {
                 RelayStateCommand::PartitionKey(RowHolderRequest {
                     epoch: subject.epoch,
+                    claimant: subject.claimant,
                     step: RowHolderStep::ConfirmRelease {
                         key: key.clone(),
                         capture,
@@ -1706,6 +1719,7 @@ mod tests {
                 ask_holder(&commands, &subject, |reply| {
                     RelayStateCommand::PartitionKey(RowHolderRequest {
                         epoch,
+                        claimant: subject.claimant,
                         step: RowHolderStep::Forget { keys: named, reply },
                     })
                 }),

@@ -31,8 +31,11 @@ use nervix_recovery::NoReceiver as _;
 use super::{
     super::{
         BranchKey, MaterializedRelayStateOriginator, MaterializedRelayStateRead, Runtime,
-        StateAuthorityError,
-        parametrizer_partition::{PartitionClaimStep, copy_home::HeldCopy},
+        StateAuthorityError, Unit,
+        parametrizer_partition::{
+            PartitionClaimStep,
+            copy_home::{HeldCopy, HeldCopyDisposition},
+        },
         partition_key_handover::{DemandedKey, KeyHandover},
     },
     MaterializedPartitionMoves, RelayStateCommand, RowClaimProgress, UnofferedClaim,
@@ -118,37 +121,50 @@ impl MaterializedPartitionMoves {
         self.saved(runtime, state.read()).await;
     }
 
-    /// Whether the row this unit has for `key` stays here although a claimant asks for `step`,
-    /// because the unit's own partition goes on with the row's branch.
+    /// Whether the row this unit has for `key` stays here although `claimant` asks for `step`,
+    /// because this unit's own partition or another partition besides `claimant` goes on with the
+    /// row's branch.
     ///
-    /// The unit then has the row for good, without waiting for a record of the key to show it: under
-    /// the origin that the key has in the partition's table, by which readers tell it from the row
-    /// of another partition. While the unit looks the key up itself, that lookup settles it.
+    /// When this unit's own partition goes on with the branch, the unit has the row for good,
+    /// without waiting for a record of the key to show it: under the origin that the key has in the
+    /// partition's table, by which readers tell it from the row of another partition. When another
+    /// partition besides `claimant` goes on with the branch, the row stays listed as misplaced so
+    /// that partition can still locate and claim it. While the unit looks the key up itself, that
+    /// lookup settles it.
     pub(super) fn keeps_row(
         &mut self,
         runtime: &Runtime,
         state: &mut MaterializedRelayStateOriginator,
+        claimant: Unit,
         key: &BranchKey,
         step: PartitionClaimStep,
     ) -> Result<bool, Report<StateAuthorityError>> {
         let Some(copy) = self.held_copy(state.read(), key) else {
             return Ok(false);
         };
-        if !self
-            .holdings
-            .keeps(runtime, &self.domain, &self.transition, key, copy, step)
-        {
+        let disposition = self.holdings.keeps(
+            runtime,
+            &self.domain,
+            &self.transition,
+            claimant,
+            key,
+            copy,
+            step,
+        );
+        if !disposition.is_kept() {
             return Ok(false);
         }
-        let branch = Some(key.clone());
-        let own = self.transition.unit;
-        if self.holdings.needs_confirmation(&branch)
-            && !self.claimant.is_moving(key)
-            && let Some(in_use) = runtime.key_in_use(&self.domain, &self.transition, own, key)
-        {
-            state.rebind_key(&Some(in_use.key))?;
-            self.holdings.confirmed_here(&branch);
-            self.publish();
+        if disposition == HeldCopyDisposition::KeptHere {
+            let branch = Some(key.clone());
+            let own = self.transition.unit;
+            if self.holdings.needs_confirmation(&branch)
+                && !self.claimant.is_moving(key)
+                && let Some(in_use) = runtime.key_in_use(&self.domain, &self.transition, own, key)
+            {
+                state.rebind_key(&Some(in_use.key))?;
+                self.holdings.confirmed_here(&branch);
+                self.publish();
+            }
         }
         Ok(true)
     }

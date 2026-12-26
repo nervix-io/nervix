@@ -21,7 +21,10 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use nervix_interconnect::{BranchDecisionKind, ReleasedBranch, ReleasedKey};
+use nervix_interconnect::{
+    BranchDecisionKind, PartitionCatalogKey, PartitionClaimSubject, PartitionTransitionAnswer,
+    PartitionTransitionRequest, ReleasedBranch, ReleasedKey,
+};
 
 use super::*;
 use crate::runtime::{
@@ -504,5 +507,192 @@ async fn a_claimant_whose_partition_began_the_key_anew_takes_no_branch_of_the_fo
             .await
             .is_err(),
         "nobody asks the former partition's unit to forget its branch"
+    );
+}
+
+/// Across two topic growths a third partition can begin a fresh branch while the first partition
+/// still holds the branch that the second partition took over. Neither a release nor a forget from
+/// the third partition may take or delete that branch, and the first partition keeps listing it so
+/// the second partition can still claim it.
+#[nervix_primitives::test]
+async fn a_third_partition_cannot_take_or_forget_a_branch_that_belongs_to_the_second_partition() {
+    const THIRD: Unit = Unit::partition(7);
+    let former = FormerUnit::start().await;
+    let epoch = former.unit.transition.epoch;
+    let begun_anew = nervix_branches::EpochLifetimes::of(epoch).first();
+    let third_key = inherited_tenant_key("beta", 7, epoch);
+    former
+        .unit
+        .install_partition(THIRD, [(third_key, begun_anew)]);
+
+    let holder_ref = NodeUnitRef::new(former.unit.fixture.template.owner.node.clone(), HOLDER);
+    let dummy_task = nervix_primitives::task::spawn(async {});
+    former
+        .unit
+        .runtime
+        .inner
+        .executions
+        .get_mut(&former.unit.domain)
+        .expect("the unit's domain runs")
+        .node_tasks
+        .insert(
+            holder_ref,
+            scheduled_unit_without_reads(former.processor.commands.clone(), dummy_task),
+        );
+
+    let third_subject = PartitionClaimSubject {
+        domain: former.unit.domain.clone(),
+        entity: former.unit.fixture.template.owner.node.clone(),
+        epoch,
+        holder: HOLDER,
+        claimant: THIRD,
+    };
+
+    let release_answer = former
+        .unit
+        .runtime
+        .answer_partition_transition(PartitionTransitionRequest::Release {
+            subject: third_subject.clone(),
+            key: BranchKey::to_remote_key(&Some(former.beta.clone())),
+            time: PartitionReleaseTime::WorkFinished,
+        })
+        .await
+        .expect("the holder answers the third partition's release");
+    assert_eq!(
+        release_answer,
+        PartitionTransitionAnswer::Claim(PartitionClaimOutcome::NotHeld),
+        "the branch belongs to the second partition, not the third"
+    );
+
+    let forget_answer = former
+        .unit
+        .runtime
+        .answer_partition_transition(PartitionTransitionRequest::Forget {
+            subject: third_subject.clone(),
+            keys: vec![PartitionCatalogKey::from(&former.beta)],
+        })
+        .await
+        .expect("the holder answers the third partition's forget");
+    assert_eq!(forget_answer, PartitionTransitionAnswer::Forgotten);
+
+    let located = former
+        .unit
+        .runtime
+        .answer_partition_transition(PartitionTransitionRequest::Locate {
+            subject: PartitionClaimSubject {
+                claimant: CLAIMANT,
+                ..third_subject
+            },
+            fingerprint: former.beta.fingerprint(),
+        })
+        .await
+        .expect("the holder still answers locates");
+    assert!(
+        matches!(located, PartitionTransitionAnswer::Located(Some(_))),
+        "the holder must keep the branch listed in its holdings for the second partition, found \
+         {located:?}"
+    );
+
+    former.claim_moved_branch().await;
+    former.processor.stop().await;
+}
+
+/// Even when the first partition's local tables lagged and it released the branch to a third
+/// partition, the third partition's `copy_stays_with` check sees that the second partition's table
+/// goes on with the branch, refuses to install it, starts its own fresh branch, and never asks the
+/// first partition to forget it.
+#[nervix_primitives::test]
+async fn a_third_partition_takes_no_branch_belonging_to_the_second_when_the_holder_lags() {
+    const SECOND: Unit = Unit::partition(5);
+    const THIRD: Unit = Unit::partition(7);
+    let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    unit.transition.unit = THIRD;
+    unit.fixture.template.owner.unit = THIRD;
+    unit.follow_grown_topic().await;
+    let epoch = unit.transition.epoch;
+    let begun_anew = nervix_branches::EpochLifetimes::of(epoch).first();
+    let beta_third = inherited_tenant_key("beta", 7, epoch);
+    let beta_second = inherited_tenant_key("beta", 5, epoch);
+    for partition in RepartitionedUnit::partitions() {
+        let named_here = if partition == THIRD {
+            Some((beta_third.clone(), begun_anew))
+        } else if partition == SECOND {
+            Some((beta_second.clone(), MOVED))
+        } else {
+            None
+        };
+        unit.install_partition(partition, named_here);
+    }
+
+    let (commands, mut asked) = mpsc::channel(4);
+    let holder = NodeUnitRef::new(unit.fixture.template.owner.node.clone(), HOLDER);
+    let task = nervix_primitives::task::spawn(async {});
+    unit.runtime
+        .inner
+        .executions
+        .get_mut(&unit.domain)
+        .expect("the unit's domain runs")
+        .node_tasks
+        .insert(holder, scheduled_unit_without_reads(commands, task));
+
+    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    assert!(
+        claims.admit(&beta_third, 20).is_none(),
+        "the record waits until the unit knows where its key lies"
+    );
+    let located = claims.progress(ClaimProgress::Located {
+        key: beta_third.clone(),
+        result: Ok(Some(HOLDER)),
+        offer: None,
+    });
+    assert!(located.released.is_empty() && located.install.is_none());
+    let request = timeout(WAIT, asked.recv())
+        .await
+        .expect("the claimant asks the holder");
+    let Some(ProcessorNodeCommand::PartitionKey(HolderKeyRequest {
+        step: HolderStep::Release { reply, .. },
+        ..
+    })) = request
+    else {
+        panic!("a claim begins with a release");
+    };
+    reply.answer(Ok(PartitionClaimOutcome::Released {
+        key: ReleasedKey::Branch(ReleasedBranch {
+            incarnation: MOVED,
+            last_activity: Timestamp::from_unix_nanos(1_000),
+            checkpoints: Vec::new(),
+        }),
+        start: holder_start(1),
+    }));
+
+    let claimed = timeout(WAIT, async {
+        loop {
+            let Some(ProcessorNodeCommand::PartitionClaim(progress)) = claims.reports.recv().await
+            else {
+                panic!("the unit's claim tasks report their progress");
+            };
+            if matches!(progress, ClaimProgress::Claimed { .. }) {
+                return progress;
+            }
+        }
+    })
+    .await
+    .expect("the claim ends once its holder answered");
+    let outcome = claims.progress(claimed);
+    assert!(
+        outcome.install.is_none(),
+        "the branch of the second partition must stay with the holder"
+    );
+    assert_eq!(
+        latencies_of(&outcome.released),
+        vec![20],
+        "the record goes on to the third partition's fresh branch"
+    );
+    drop(claims);
+    assert!(
+        timeout(Duration::from_millis(100), asked.recv())
+            .await
+            .is_err(),
+        "nobody asks the first partition to forget the second partition's branch"
     );
 }

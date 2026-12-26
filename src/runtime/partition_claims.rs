@@ -1257,23 +1257,20 @@ impl Runtime {
             holder,
             ..
         } = subject;
-        let unread = match self
+        let (unit, unread) = match self
             .copy_stays_with(domain, transition, *holder, key, copy)
             .await
         {
             Ok(stays) => return Ok(stays),
-            Err(error) => error,
+            Err(failed) => failed,
         };
         let entity = entity.clone();
-        let failure = if self.table_is_lost(domain, transition, *holder) {
+        let failure = if self.table_is_lost(domain, transition, unit) {
             // Nobody can say any more which partition goes on with the copy's branch, so the copy
             // stays where it is.
             PartitionClaimError::OwnerLost { entity }
         } else {
-            PartitionClaimError::HolderTable {
-                entity,
-                unit: *holder,
-            }
+            PartitionClaimError::HolderTable { entity, unit }
         };
         Err(unread.change_context(failure))
     }
@@ -1500,25 +1497,34 @@ impl Runtime {
         // A lookup that kept its own meanwhile could hold up the very save it waits for.
         drop(memory);
         // The newer admitted origin has already installed this state. Lower-epoch retained copies
-        // cannot be authoritative again; dropping them leaves that complete winner in place.
-        for copy in copies {
-            nervix_primitives::task::consume_budget().await;
-            if copy.unit == winner.unit {
-                continue;
+        // cannot be authoritative again unless another partition still goes on with a branch from
+        // before the change (for example across two rapid topic growths); dropping them only when
+        // no other partition may hold a former branch leaves that complete winner in place.
+        let skip_lower_epoch_forgets = copies.len() > 1
+            && entity.kind != ModelKind::Parametrizer
+            && self
+                .another_partition_may_hold_former_branch(domain, transition, key)
+                .await;
+        if !skip_lower_epoch_forgets {
+            for copy in copies {
+                nervix_primitives::task::consume_budget().await;
+                if copy.unit == winner.unit {
+                    continue;
+                }
+                let subject = PartitionClaimSubject {
+                    domain: domain.clone(),
+                    entity: entity.clone(),
+                    epoch: transition.epoch,
+                    holder: copy.unit,
+                    claimant: transition.unit,
+                };
+                self.request_partition_forget(
+                    &subject,
+                    &ForgetPage::of(key, copy.unit),
+                    ForgetAwaitedBy::Claim,
+                )
+                .await?;
             }
-            let subject = PartitionClaimSubject {
-                domain: domain.clone(),
-                entity: entity.clone(),
-                epoch: transition.epoch,
-                holder: copy.unit,
-                claimant: transition.unit,
-            };
-            self.request_partition_forget(
-                &subject,
-                &ForgetPage::of(key, copy.unit),
-                ForgetAwaitedBy::Claim,
-            )
-            .await?;
         }
         Ok(Some(winner.unit))
     }
