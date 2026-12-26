@@ -102,6 +102,7 @@ impl Runtime {
                         }
                     } else if owner.has_successor {
                         owner.has_successor = false;
+                        owner.successor = None;
                         unrested = true;
                     }
                     true

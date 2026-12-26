@@ -120,6 +120,14 @@ impl Runtime {
 
     /// Prepends non-abandoned carried route items ahead of any already queued for `key` (for
     /// batches that had already been handed to branch execution before an in-place swap).
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "carries waiting ingestor or reingestor batches once across a local in-place \
+                      swap"
+        )
+    )]
     pub(in crate::runtime) fn prepend_carried_route_items(
         &self,
         key: CarriedRouteKey,
@@ -143,11 +151,10 @@ impl Runtime {
         &self,
         key: &CarriedRouteKey,
     ) -> std::collections::VecDeque<CarriedRouteItem> {
-        self.inner
-            .carried_route_items
-            .remove(key)
-            .map(|(_, items)| items)
-            .unwrap_or_default()
+        match self.inner.carried_route_items.remove(key) {
+            Some((_, items)) => items,
+            None => std::collections::VecDeque::new(),
+        }
     }
 
     /// Refuses and removes any carried route items belonging to `domain`.
@@ -1716,13 +1723,18 @@ impl BranchExecutionRuntime {
                                 lanes.release(item.admission);
                                 carried.push_back(CarriedRouteItem::Prepared(item.batch));
                             }
-                            runtime_handle.prepend_carried_route_items(
-                                CarriedRouteKey {
-                                    domain: domain.clone(),
-                                    owner: template.owner.clone(),
-                                    root_relay: template.root_relay.clone(),
-                                },
-                                carried,
+                            nervix_primitives::expect_lint!(
+                                nervix::lifecycle_call,
+                                "RouteBranch::Carry runs once as the branch lane stops for a \
+                                 local in-place swap",
+                                runtime_handle.prepend_carried_route_items(
+                                    CarriedRouteKey {
+                                        domain: domain.clone(),
+                                        owner: template.owner.clone(),
+                                        root_relay: template.root_relay.clone(),
+                                    },
+                                    carried,
+                                )
                             );
                             return;
                         }

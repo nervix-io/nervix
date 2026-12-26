@@ -126,10 +126,14 @@ pub(super) struct ParametrizerPartition {
     /// A changed share, a restored registry or a branch that could not leave yet needs one capacity
     /// pass before its next publication.
     pub(super) limit_needs_trim: bool,
-    /// Whether this node has built a later epoch's owner for this partition or set this service
-    /// aside as superseded. Once set, this former owner rests so no late-switching node can place
-    /// a branch, report activity, or trigger eviction against it while its successor decides.
+    /// Whether this node has built a later epoch's owner for this partition. Once set, this former
+    /// owner rests for new placements, skips TTL expiry, branch-limit eviction, and registry
+    /// persistence, and forwards activity reports for known branches to its local `successor`.
     pub(super) has_successor: bool,
+    /// Retained handle to the later epoch's partition service on this node while `has_successor`
+    /// is set, used to mirror activity reports from late-switching nodes into the successor before
+    /// answering. Cleared on rollback.
+    pub(super) successor: Option<Arc<ParametrizerPartitionService>>,
     /// Whether this owner replaced an earlier epoch's owner and still waits for cluster activation
     /// to retire the prior epoch. Branch TTL expiry waits until activation so activity waiting at
     /// a late-switching node is not expired before it arrives.
@@ -294,6 +298,7 @@ impl ParametrizerPartition {
             last_save: RegistrySave::Stored,
             limit_needs_trim: false,
             has_successor: false,
+            successor: None,
             awaiting_activation: false,
             activation_floor: None,
             transition: None,
@@ -1951,11 +1956,13 @@ impl Runtime {
                     && owner.awaiting_activation
                 {
                     owner.awaiting_activation = false;
-                    owner.activation_floor = self
-                        .bind_domain_clock(&owner.subject.domain)
-                        .ok()
-                        .and_then(|clock| clock.snapshot().ok())
-                        .map(|snapshot| snapshot.now());
+                    owner.activation_floor = match self.bind_domain_clock(&owner.subject.domain) {
+                        Ok(clock) => match clock.snapshot() {
+                            Ok(snapshot) => Some(snapshot.now()),
+                            Err(_) => None,
+                        },
+                        Err(_) => None,
+                    };
                 }
             }
         }

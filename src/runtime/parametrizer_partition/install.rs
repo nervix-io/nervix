@@ -228,7 +228,7 @@ impl Runtime {
             reason = "a committed schedule moves stale partition services once per installation"
         )
     )]
-    pub(super) async fn move_stale_partition_services(
+    pub(super) fn move_stale_partition_services(
         &self,
         domain: &DomainName,
         expected: &[DomainNodeUnitRef],
@@ -243,8 +243,7 @@ impl Runtime {
             .map(|service| service.key().clone())
             .collect::<Vec<_>>();
         for key in stale {
-            nervix_primitives::task::consume_budget().await;
-            self.set_partition_service_aside(&key).await;
+            self.set_partition_service_aside(&key);
         }
     }
 
@@ -423,19 +422,18 @@ impl Runtime {
             _claiming = Some(existing.claims.lock().await);
             let mut current = existing.owner.lock().await;
             if replaces_epoch {
-                if let Some(current) = current.as_mut() {
-                    if existing.scheduled_owner == partition.owner {
-                        // A new epoch can be prepared before the old owner's next checkpoint. Carry
-                        // its current lifetime and origin metadata into the new owner on this node,
-                        // including the LRU order.
-                        retained = Some((
-                            current.registry.snapshot_entries(),
-                            current.registry.version(),
-                        ));
-                    }
-                    // Rest the former owner in the same critical section as snapshotting its
-                    // registry so no late-switching node can place, report activity, or trigger
-                    // eviction after the successor's snapshot is taken.
+                if let Some(current) = current.as_mut()
+                    && existing.scheduled_owner == partition.owner
+                {
+                    // A new epoch can be prepared before the old owner's next checkpoint. Carry
+                    // its current lifetime and origin metadata into the new owner on this node,
+                    // including the LRU order, and rest the former owner in the same critical
+                    // section so no late-switching node can place a new branch or trigger eviction
+                    // after the successor's snapshot is taken.
+                    retained = Some((
+                        current.registry.snapshot_entries(),
+                        current.registry.version(),
+                    ));
                     current.has_successor = true;
                     rested_existing = true;
                 }
@@ -472,6 +470,7 @@ impl Runtime {
                     if rested_existing && let Some(existing) = &existing {
                         if let Some(current) = existing.owner.lock().await.as_mut() {
                             current.has_successor = false;
+                            current.successor = None;
                         }
                         self.inner
                             .handoff_releases
@@ -504,6 +503,12 @@ impl Runtime {
             self.next_branch_place_request(),
             OwnershipHandoffFreezeState::of_unit(self, service_key),
         );
+        if rested_existing
+            && let Some(existing) = &existing
+            && let Some(current) = existing.owner.lock().await.as_mut()
+        {
+            current.successor = Some(service.clone());
+        }
         self.install_partition_service(&service);
         if runs_here {
             self.start_parametrizer_partition_maintenance(&service);
@@ -561,7 +566,7 @@ impl Runtime {
             }
             expected.push(key);
         }
-        self.move_stale_partition_services(domain, &expected).await;
+        self.move_stale_partition_services(domain, &expected);
         Ok(())
     }
 

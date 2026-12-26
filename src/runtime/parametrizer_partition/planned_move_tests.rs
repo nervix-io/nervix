@@ -2916,12 +2916,16 @@ async fn a_partition_evicts_no_branch_once_its_registry_was_copied_for_a_move() 
     );
 }
 
-/// Once a node builds the next epoch's owner for a partition, the former epoch's owner rests:
-/// late-switching nodes asking to place a new key or report activity on a known one are refused
-/// as resting, and the former owner's registry stays untouched.
+/// Once a node builds the next epoch's owner for a partition, the former epoch's owner rests for
+/// new placements (refusing late-switching nodes with `MovingUnit` so they carry the batch across
+/// their swap) and forwards activity reports for already-known branches into its local successor
+/// before answering.
 #[nervix_primitives::test]
-async fn a_former_owner_refuses_place_and_report_once_its_successor_is_built() {
-    let warm = tenant("warm");
+async fn a_former_owner_refuses_place_and_forwards_report_once_its_successor_is_built() {
+    let warm = (0_u32..)
+        .map(|i| tenant(&format!("stay-warm-{i}")))
+        .find(|key| Partitions::Two.unit_of(key) == Partitions::FourGrownFromTwo.unit_of(key))
+        .expect("a key stays in its partition across 2 -> 4");
     let unit = Partitions::Two.unit_of(&warm);
     let planned = PlannedMove::of(Declaration::of(Partitions::Two), unit).await;
     let node_1 = named::<ClusterNodeName>("node-1");
@@ -2940,6 +2944,7 @@ async fn a_former_owner_refuses_place_and_report_once_its_successor_is_built() {
     planned
         .install(Declaration::of(Partitions::FourGrownFromTwo).schedule(None))
         .await;
+    let new_service = planned.partition(unit).service;
 
     let acme = tenant("acme");
     let place_failure = planned
@@ -2966,38 +2971,47 @@ async fn a_former_owner_refuses_place_and_report_once_its_successor_is_built() {
         ),
         "expected resting MovingUnit refusal on place, got {place_failure:?}"
     );
+    assert_eq!(
+        Registry::of(&TestBranchPartition {
+            service: old_service.clone(),
+        })
+        .await,
+        before,
+        "refused place must not mutate former owner registry"
+    );
 
-    let report_failure = planned
+    let report_answer = planned
         .runtime
         .answer_branch_ownership(
             &node_1,
             BranchOwnershipRequest::Report {
                 subject: subject_epoch_1,
-                key: BranchKey::to_remote_key(&Some(warm)),
+                key: BranchKey::to_remote_key(&Some(warm.clone())),
                 incarnation,
                 source: BranchActivitySource::EntrypointInput,
                 accepted_at: at(3),
             },
         )
         .await
-        .expect_err("former owner with successor must refuse activity report");
-    assert!(
-        matches!(
-            report_failure,
-            RemoteOperationFailure::NotReady {
-                subject: RemoteOperationSubject::MovingUnit { .. }
-            }
-        ),
-        "expected resting MovingUnit refusal on report, got {report_failure:?}"
-    );
+        .expect("former owner with local successor must forward known-branch activity report");
+    assert_eq!(report_answer, BranchOwnershipAnswer::Reported);
 
+    let successor_activity = new_service
+        .owner
+        .lock()
+        .await
+        .as_ref()
+        .expect("epoch 2 owner exists")
+        .registry
+        .snapshot_entries()
+        .into_iter()
+        .find(|entry| entry.key == warm)
+        .expect("successor holds warm")
+        .last_ingestion;
     assert_eq!(
-        Registry::of(&TestBranchPartition {
-            service: old_service,
-        })
-        .await,
-        before,
-        "former owner registry must remain unchanged once its successor is built"
+        successor_activity,
+        at(3),
+        "forwarded activity report must update the successor owner's last_ingestion"
     );
 }
 

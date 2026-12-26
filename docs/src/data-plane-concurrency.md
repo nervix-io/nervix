@@ -3318,10 +3318,13 @@ each server installs the committed revision independently. As soon as a node bui
 next-epoch owner (`install_scheduled_partition`), it snapshots the former owner's registry and sets
 `has_successor = true` under the same owner lock. From that moment:
 
-- **The former epoch's owner rests** (`partition_owner_readiness` returns `OwnerReadiness::Rests`),
-  refusing `place`, `report`, and partition claims with the same resting refusal as a planned move,
-  skipping TTL expiry and branch-limit eviction, and suppressing registry persistence
-  (`RegistrySave::Superseded`).
+- **The former epoch's owner rests for placements and eviction** (`partition_owner_readiness`
+  returns `OwnerReadiness::Rests`), refusing `place` and partition claims with the same resting
+  refusal as a planned move, skipping TTL expiry and branch-limit eviction, and suppressing registry
+  persistence (`RegistrySave::Superseded`). For activity reports (`Report`) on branches that already
+  existed before the snapshot, it validates the branch, drops its lock, and forwards the activity
+  update to its retained local `successor` before answering (while a planned-move freeze continues
+  to rest reports as well).
 - **A late-switching server's local in-place swap carries waiting batches** (`RouteStop::ReplaceInPlace`).
   Stopping an ingestor or reingestor unit that remains scheduled locally wakes any open
   `OwnerQuestion` on a resting owner, flushes already-admitted route buffers, and queues waiting
