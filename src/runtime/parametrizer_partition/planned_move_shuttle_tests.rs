@@ -383,6 +383,7 @@ impl SwitchingPartition {
         owner: Option<ParametrizerPartition>,
     ) {
         let freeze = OwnershipHandoffFreezeState::of_unit(runtime, partition_key(subject));
+        let changes = runtime.parametrizer_branch_changes(&subject.domain, &subject.parametrizer);
         runtime.install_partition_service(&ParametrizerPartitionService::new(
             subject.clone(),
             owner,
@@ -391,6 +392,7 @@ impl SwitchingPartition {
             tenant_order(),
             runtime.next_branch_place_request(),
             freeze,
+            changes,
         ));
     }
 
