@@ -19513,6 +19513,14 @@ async fn given_remote_relay_dispatch_pause(world: &mut ScenarioWorld, domain: St
     world.fault_injection.pause_remote_relay_dispatch(domain);
 }
 
+#[given(expr = "the next admitted remote relay dispatch for domain {string} is paused")]
+async fn given_next_remote_relay_dispatch_pause(world: &mut ScenarioWorld, domain: String) {
+    let domain = expand_placeholders(world, &domain);
+    world
+        .fault_injection
+        .pause_next_remote_relay_dispatch(domain);
+}
+
 #[then(expr = "the admitted remote relay dispatch pause for domain {string} is reached")]
 async fn then_remote_relay_dispatch_pause_is_reached(world: &mut ScenarioWorld, domain: String) {
     let domain = expand_placeholders(world, &domain);
