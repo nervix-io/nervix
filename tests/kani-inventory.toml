@@ -7,6 +7,18 @@ target = "x86_64-unknown-linux-gnu"
 version = 1
 
 [[proof]]
+assumptions = "the admitted batch has one terminal decision for each original row"
+bound = "every three-row sequence of completed, rejected, timed out or interrupted results, over the decision before diagnostic storage and wire encoding"
+harness = "client_producer::kani_proofs::the_submission_outcome_keeps_each_noncompleted_row_once"
+id = "producer-submission-row-outcomes"
+invariant = "every noncompleted row appears once at its original index with the recorded cause, and a wholly completed batch has the compact outcome"
+package = "nervix-models"
+solver = "cadical"
+source = "crates/models/src/client_producer.rs"
+timeout_seconds = 90
+witnesses = 4
+
+[[proof]]
 assumptions = "the declared total and resolved partition count are positive by type"
 bound = "every NonZeroU64 total and every NonZeroU16 count in both resolved layouts"
 harness = "parametrizer_partitions::kani_proofs::resolved_layout_reports_its_effective_limit"

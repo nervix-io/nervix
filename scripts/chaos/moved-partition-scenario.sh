@@ -288,7 +288,7 @@ moved_partition_judge() {
     local source keep
     local strict_sources=()
     for source in "${moved_partition_sources[@]}"; do
-        jq -sc -f "${script_dir}/moved-partition-expected.jq" "${case_dir}/accepted-${source}.ndjson" \
+        jq -sc -f "${script_dir}/first-payments.jq" "${case_dir}/accepted-${source}.ndjson" \
             >"${case_dir}/first-${source}.ndjson"
         # The strict verdict takes no underscore in the name of a source.
         strict_sources+=(--source "${source//_/-}=${case_dir}/first-${source}.ndjson")
@@ -297,7 +297,7 @@ moved_partition_judge() {
         jq -nc --arg keep "${keep}" --slurpfile delivered "${case_dir}/delivered.ndjson" \
             --slurpfile accepted <(cat "${case_dir}"/accepted-*.ndjson) \
             --slurpfile first <(cat "${case_dir}"/first-*.ndjson) \
-            -f "${script_dir}/moved-partition-repeats.jq" >"${case_dir}/delivered-${keep}.ndjson" \
+            -f "${script_dir}/repeated-payments.jq" >"${case_dir}/delivered-${keep}.ndjson" \
             || moved_partition_fail observation 'the repeated payments could not be told from the first ones'
     done
     local status=0

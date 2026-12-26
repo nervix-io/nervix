@@ -160,12 +160,10 @@ impl SavedSide {
         &self,
         executor: &Executor,
     ) -> Result<ChargedBytes, Report<CorrelatorSnapshotError>> {
-        let container = self
-            .rows
+        self.rows
             .encode_resident_container(executor)
             .await
-            .change_context(CorrelatorSnapshotError::Encode { part: self.part })?;
-        Ok(container.bytes)
+            .change_context(CorrelatorSnapshotError::Encode { part: self.part })
     }
 
     fn header(&self, bytes: u64) -> SideHeader {

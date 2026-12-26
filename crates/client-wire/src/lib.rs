@@ -69,6 +69,7 @@ mod session_opened;
 mod state_change;
 mod state_inspection;
 mod state_rows;
+mod submission_rows;
 mod subscription;
 mod transaction;
 mod transfer;
@@ -148,6 +149,7 @@ pub use row::{
 };
 pub use server::{Reply, ReplyBody, ReplyBodyKind, ReplyDelivery, ServerEvent, ServerMessage};
 pub use session_opened::{SessionOpened, SessionOpeningError, SessionPacing};
+pub use submission_rows::{SubmissionRowsAssembly, SubmissionRowsPart, SubmissionRowsParts};
 pub use subscription::{
     RowsSkippedCause, SubscriptionDeliveryLost, SubscriptionEndReason, SubscriptionEnded,
     SubscriptionHandle, SubscriptionRows, SubscriptionRowsEncoder, SubscriptionRowsSkipped,

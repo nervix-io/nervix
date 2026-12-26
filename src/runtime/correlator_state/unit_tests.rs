@@ -20,7 +20,7 @@ use nervix_branches::BranchSnapshotEntry;
 use nervix_execution::Executor;
 use nervix_models::{
     AckMode, CommandExecutionReference, CorrelatorSide, DomainName, ModelKind, ModelName,
-    StateInspectionBranchSelection, StopEnding, StopRequestId, Timestamp, Unit,
+    StopEnding, StopRequestId, Timestamp, Unit,
 };
 use nervix_primitives::{
     sync::{Arc, CancellationToken, mpsc, oneshot, watch},
@@ -39,11 +39,10 @@ use crate::{
         ProcessorNodeCommand, ProcessorRuntimeContext, ProcessorUnitRead, RelayBoundaryFanout,
         RelayBoundaryServices, RelayBroadcast, RelayOwnerTask, RelayPartitioning, RelayRecordBatch,
         RelayRuntimeFanIn, Runtime, RuntimeEnvironment, RuntimeSettings, RuntimeStateKind,
-        RuntimeStatePlacement, RuntimeStateStore, TaskStopWait, branch_lru_placement,
+        RuntimeStatePlacement, RuntimeStateStore, TaskStopWait, UnitRestore, branch_lru_placement,
         encode_branch_lru_snapshot,
         parametrizer_partition::TestBranchPartition,
         processor_branch_task::{ProcessorNodeChannels, run_processor_node_runtime},
-        processor_state_inspection::{BranchStateRead, HeldRowsKind, read_branch_state},
         test_fixtures::{
             batch_value, domain, end_test_domain_stop, install_test_domain_execution,
             install_unpaced_test_domain, named, nonzero_capacity, publish_state_identity,
@@ -68,22 +67,23 @@ struct LeftBranch {
     order: &'static str,
 }
 
-/// A branch of the running unit, as an inspection shows it: its key, its lifetime, and the orders
-/// that wait in it.
+/// A branch of the running unit, as an inspection shows it: its key and the orders that wait in it.
 #[derive(Debug, PartialEq, Eq)]
 struct RunningBranch {
     key: Option<BranchKey>,
-    incarnation: u64,
     orders: Vec<String>,
 }
 
 impl RunningBranch {
-    fn of(tenant: &str, incarnation: u64, orders: &[&str]) -> Self {
+    fn of(tenant: &str, orders: &[&str]) -> Self {
         Self {
             key: string_branch_key("tenant", tenant),
-            incarnation,
             orders: orders.iter().map(|order| (*order).to_owned()).collect(),
         }
+    }
+
+    fn key_text(&self) -> Option<&str> {
+        self.key.as_ref().map(BranchKey::as_str)
     }
 }
 
@@ -266,6 +266,7 @@ impl TakingOver {
         let (shutdown, shutdown_rx) = watch::channel(false);
         let (commands, command_rx) = mpsc::channel(1);
         let (reads, read_rx) = mpsc::channel(1);
+        let (restore, _restored) = watch::channel(UnitRestore::Pending);
         let orders = RelayRuntimeFanIn::new(self.input.new_receiver());
         let task = nervix_primitives::task::spawn(run_processor_node_runtime(
             ProcessorRuntimeContext::new(self.runtime.clone(), self.domain.clone()),
@@ -276,6 +277,7 @@ impl TakingOver {
                 commands: command_rx,
                 reads: read_rx,
                 claim_reports: None,
+                restore,
                 told_to_end: CancellationToken::new(),
             },
             Vec::new(),
@@ -342,19 +344,16 @@ impl TakingOver {
 }
 
 impl RunningUnit {
-    /// The branches the unit runs now, in the order of their lifetimes. Nothing while the unit is
+    /// The branches the unit runs now, in the order of their keys. Nothing while the unit is
     /// still bringing them back, or while one of them is just ending.
     async fn branches(&self) -> Option<Vec<RunningBranch>> {
         let (response, answer) = oneshot::channel();
         self.reads
-            .send(ProcessorUnitRead::SelectStateBranches {
-                selection: StateInspectionBranchSelection::All,
-                response,
-            })
+            .send(ProcessorUnitRead::ListStateBranches { response })
             .await
             .assured("a running unit takes reads");
-        let selected = match answer.await.assured("a running unit answers its reads") {
-            Ok(selected) => selected,
+        let listed = match answer.await.assured("a running unit answers its reads") {
+            Ok(listed) => listed,
             Err(refused) => {
                 assert!(
                     matches!(refused.current_context(), BranchStateReadError::Unrestored),
@@ -363,15 +362,10 @@ impl RunningUnit {
                 return None;
             }
         };
-        let everything = BranchStateRead {
-            skip: 0,
-            max_rows: usize::MAX,
-            max_bytes: u64::MAX,
-        };
-        let mut running = Vec::with_capacity(selected.branches.len());
-        for branch in &selected.branches {
-            let copy = match read_branch_state(branch.task(), everything).await {
-                Ok(copy) => copy,
+        let mut running = Vec::with_capacity(listed.len());
+        for branch in &listed {
+            let held = match branch.inspected().await {
+                Ok(held) => held,
                 Err(refused) => {
                     assert!(
                         matches!(refused.current_context(), BranchStateReadError::Ended),
@@ -380,27 +374,26 @@ impl RunningUnit {
                     return None;
                 }
             };
-            let HeldRowsKind::Correlator { rows, .. } = copy.held.kind else {
-                panic!("a branch of a correlator holds waiting records");
-            };
+            let rows = held
+                .waiting_records()
+                .assured("a branch of a correlator holds waiting records");
             let mut orders = Vec::with_capacity(rows.len());
             for waiting in &rows {
-                let Some(RuntimeValue::String(order)) = row_value(&waiting.row, "order_id") else {
+                let Some(RuntimeValue::String(order)) = row_value(waiting, "order_id") else {
                     panic!("a waiting order carries its order number");
                 };
                 orders.push(order);
             }
             running.push(RunningBranch {
                 key: branch.key.clone(),
-                incarnation: copy.incarnation,
                 orders,
             });
         }
-        running.sort_unstable_by_key(|branch| branch.incarnation);
+        running.sort_unstable_by(|one, other| one.key_text().cmp(&other.key_text()));
         Some(running)
     }
 
-    /// Waits until the unit runs exactly the branches `expected`, in the order of their lifetimes.
+    /// Waits until the unit runs exactly the branches `expected`, in the order of their keys.
     async fn until_it_runs(&self, expected: &[RunningBranch]) {
         let mut seen = None;
         let reached = timeout(WAIT, async {
@@ -455,8 +448,8 @@ async fn overdue_orders_leave_a_unit_that_takes_over_only_once_a_list_names_thei
     let unit = server.start();
 
     let restored = [
-        RunningBranch::of("acme", 3, &["A-1"]),
-        RunningBranch::of("beta", 4, &["B-1"]),
+        RunningBranch::of("acme", &["A-1"]),
+        RunningBranch::of("beta", &["B-1"]),
     ];
     unit.until_it_runs(&restored).await;
     server.releases_nothing().await;
@@ -466,8 +459,7 @@ async fn overdue_orders_leave_a_unit_that_takes_over_only_once_a_list_names_thei
     let listed = acme.clone().assured("acme is a tenant");
     partition.replace(3, [(listed, 3)]);
     assert_eq!(server.next_unpaid().await, (acme, "A-1".to_owned()));
-    unit.until_it_runs(&[RunningBranch::of("acme", 3, &[])])
-        .await;
+    unit.until_it_runs(&[RunningBranch::of("acme", &[])]).await;
     server.until_it_saved_nothing("beta").await;
     server.releases_nothing().await;
 
@@ -498,14 +490,13 @@ async fn a_unit_that_stopped_in_order_leaves_no_order_for_the_next_one() {
     partition.replace(1, [(acme, 3)]);
 
     let unit = server.start();
-    unit.until_it_runs(&[RunningBranch::of("acme", 3, &["A-1"])])
+    unit.until_it_runs(&[RunningBranch::of("acme", &["A-1"])])
         .await;
     unit.stop().await;
     assert!(server.saved_nothing("acme"));
 
     let next = server.start();
-    next.until_it_runs(&[RunningBranch::of("acme", 3, &[])])
-        .await;
+    next.until_it_runs(&[RunningBranch::of("acme", &[])]).await;
     next.stop().await;
     server.releases_nothing().await;
     server.stop().await;
@@ -538,7 +529,7 @@ async fn only_an_enforced_stop_leaves_the_orders_of_the_last_copy() {
         let acme = string_branch_key("tenant", "acme").assured("acme is a tenant");
         partition.replace(1, [(acme, 3)]);
         let unit = server.start();
-        unit.until_it_runs(&[RunningBranch::of("acme", 3, &["A-1"])])
+        unit.until_it_runs(&[RunningBranch::of("acme", &["A-1"])])
             .await;
 
         let case = format!("{ending:?}");
@@ -552,8 +543,7 @@ async fn only_an_enforced_stop_leaves_the_orders_of_the_last_copy() {
             .runtime
             .sync_domains(&BTreeMap::from([(server.domain.clone(), started)]));
         let next = server.start();
-        next.until_it_runs(&[RunningBranch::of("acme", 3, left)])
-            .await;
+        next.until_it_runs(&[RunningBranch::of("acme", left)]).await;
         next.stop().await;
         server.stop().await;
     }

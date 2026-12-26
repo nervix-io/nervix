@@ -70,6 +70,7 @@ module RubySuite
         },
         NX::StateChangeOperation => {
           NX::StateChangeOperation::DELETE => 1,
+          NX::StateChangeOperation::UPDATE => 2,
         },
         NX::PartitionChangeOutcome => {
           NX::PartitionChangeOutcome::APPLIED => 1,
@@ -86,6 +87,7 @@ module RubySuite
           NX::StateChangeFailure::ROWS_TOO_LARGE => 2,
           NX::StateChangeFailure::INTERRUPTED => 3,
           NX::StateChangeFailure::REFUSED => 4,
+          NX::StateChangeFailure::ASSIGNMENT_FAILED => 5,
         },
         NX::FailureKind => {
           NX::FailureKind::INVALID_ARGUMENT => 1,
@@ -254,7 +256,7 @@ module RubySuite
         NX::SubmissionResult => {
           NX::SubmissionResult::NOT_ADMITTED => 1,
           NX::SubmissionResult::COMPLETED => 2,
-          NX::SubmissionResult::PROCESSING_FAILED => 3,
+          NX::SubmissionResult::ROW_OUTCOMES => 3,
           NX::SubmissionResult::OUTCOME_UNKNOWN => 4,
         },
         NX::SubmissionRefusal => {
@@ -275,12 +277,12 @@ module RubySuite
           NX::BatchDefect::TOO_LARGE => 7,
           NX::BatchDefect::INVALID_DATA => 8,
         },
-        NX::ProcessingFailure => {
-          NX::ProcessingFailure::ACK_TIMED_OUT => 1,
-          NX::ProcessingFailure::REJECTED => 2,
+        NX::SubmissionRowResult => {
+          NX::SubmissionRowResult::ACK_TIMED_OUT => 1,
+          NX::SubmissionRowResult::REJECTED => 2,
+          NX::SubmissionRowResult::INTERRUPTED => 3,
         },
         NX::Uncertainty => {
-          NX::Uncertainty::INTERRUPTED => 1,
           NX::Uncertainty::OWNER_LOST => 2,
           NX::Uncertainty::SESSION_LOST => 3,
         },

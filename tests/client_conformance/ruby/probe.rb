@@ -856,7 +856,9 @@ module Probe
         text = "not_admitted #{Probe.lower(NX::SubmissionRefusal, result.refusal)}"
         text += " #{Probe.lower(NX::BatchDefect, result.defect)}" if result.refusal == NX::SubmissionRefusal::INVALID_BATCH
         text
-      when NX::SubmissionResult::PROCESSING_FAILED then "processing_failed #{Probe.lower(NX::ProcessingFailure, result.failure)}"
+      when NX::SubmissionResult::ROW_OUTCOMES
+        entries = result.incomplete.map { |entry| "#{entry.row}:#{Probe.lower(NX::SubmissionRowResult, entry.result)}" }
+        "row_outcomes rows=#{result.row_count} #{entries.join(' ')}"
       else "outcome_unknown #{Probe.lower(NX::Uncertainty, result.uncertainty)}"
       end
     end
@@ -966,12 +968,21 @@ module Probe
       retained_batch.release
       Probe.report("OUTCOME #{outcome(producer, first)}")
 
-      # An application rejection finishes the batch through the emitter's error arms.
-      second = submit(producer, Batch.build(input_schema, [Probe.plain_row(10, 'beta')]))
+      # Settle each branch separately and check the result of their shared submission.
+      second = submit(producer, Batch.build(input_schema, [Probe.plain_row(11, 'acme'), Probe.plain_row(10, 'beta')]))
       Probe.report('SUBMITTED second')
-      rejected = next_delivery(consumer)
-      Probe.report("REJECT #{rejected.reject('application refused')}")
-      rejected.release
+      accepted = rejected = nil
+      2.times do
+        delivery = next_delivery(consumer)
+        case delivery.batch.ids(output)
+        when [11] then accepted = delivery.settle(:delivery_ack)
+        when [10] then rejected = delivery.reject('application refused')
+        end
+        delivery.release
+      end
+      expect(accepted && rejected, 'each branch has one delivery')
+      Probe.report("ACK #{accepted}")
+      Probe.report("REJECT #{rejected}")
       Probe.report("OUTCOME #{outcome(producer, second)}")
 
       # Two outstanding batches use up the producer's credit, so a third waits for an outcome.

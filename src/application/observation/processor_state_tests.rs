@@ -1,11 +1,11 @@
-//! The typed refusal a reorderer or correlator inspection reports when a unit's owner could not
-//! read its page.
+//! The columns a processor's state tables declare, and the typed refusal an inspection reports when
+//! a unit's owner could not read its page or count its rows.
 //!
 //! Layer: test harness.
-//! - **Owns.** The coordinator's projection of every owner page failure to its documented typed
-//!   refusal and that refusal's public spelling, as `SHOW ... STATE` reports it and `DESCRIBE`
-//!   prints it in place of a count.
-//! - **Depends on.** The data plane's owner page failures and the inspection vocabulary.
+//! - **Owns.** The names, types and order of the columns a keyed and an ordered table declare, the
+//!   projection of every failure of an owner to its documented typed refusal, and that refusal's
+//!   public spelling, as `SHOW ... STATE` reports it and `DESCRIBE` prints it in place of a count.
+//! - **Depends on.** The data plane's read failures and the inspection vocabulary.
 //! - **Must not know.** Branch tasks, sessions, the interconnect or Row frames.
 
 #![cfg_attr(
@@ -13,9 +13,16 @@
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 
-use nervix_models::StateTableColumnScope;
+use nervix_models::{StateTableColumn, StateTableColumnScope};
 
-use super::*;
+use super::{super::state_table_plan::state_table_columns, *};
+use crate::runtime::state_table_filter::StateTableKey;
+
+/// The columns the table of `layout` shows when its processor is unparametrized.
+fn unparametrized_columns(layout: &SectionLayout) -> Vec<StateTableColumn> {
+    let key = StateTableKey::of_section(layout.section, &layout.key);
+    state_table_columns(false, &[], &layout.complete_fields, key)
+}
 
 #[test]
 fn bolero_named_key_inspection_preserves_declared_fields_and_timestamp() {
@@ -114,7 +121,7 @@ fn first_free_name(taken: &[String], base: &str) -> String {
 /// the route and the two timing columns under the first names no field of the row holds; its
 /// `ordering_key` columns follow, every field of the key schema under its exact declared name,
 /// nested type, optionality and sensitivity, in schema order. Every column displays under a name of
-/// its own, and an owner's key of another shape than the declared one is refused.
+/// its own.
 #[test]
 fn bolero_ordering_key_inspection_keeps_the_row_its_key_and_timing_apart() {
     const NAMES: [&str; 6] = [
@@ -167,8 +174,7 @@ fn bolero_ordering_key_inspection_keeps_the_row_its_key_and_timing_apart() {
             }
             assert_eq!(layout.complete_fields, state);
 
-            let columns =
-                state_table_columns(false, &[], &layout.complete_fields, layout.table_key());
+            let columns = unparametrized_columns(&layout);
             assert_eq!(columns.len(), state.len() + key.len());
             let (state_columns, key_columns) = columns.split_at(state.len());
             for (column, field) in state_columns.iter().zip(&state) {
@@ -187,26 +193,6 @@ fn bolero_ordering_key_inspection_keeps_the_row_its_key_and_timing_apart() {
                     column.display_name()
                 );
             }
-
-            let mut key_types = Vec::with_capacity(key.len());
-            for field in &key {
-                key_types.push((field.ty.clone(), field.optional));
-            }
-            let mut page = state.clone();
-            page.extend(key.iter().cloned());
-            assert_eq!(layout.keyed_fields(&key_types), Ok(page));
-            let mut flipped = key_types.clone();
-            flipped[0].1 = !flipped[0].1;
-            assert_eq!(
-                layout.keyed_fields(&flipped),
-                Err(StateInspectionRejection::NotReady)
-            );
-            let mut shorter = key_types.clone();
-            shorter.pop();
-            assert_eq!(
-                layout.keyed_fields(&shorter),
-                Err(StateInspectionRejection::NotReady)
-            );
         });
 }
 
@@ -246,7 +232,7 @@ fn correlator_sides_keep_the_record_its_key_and_timing_apart() {
         state.push(field("timeout_at", ParseAsType::Datetime, false));
         assert_eq!(layout.complete_fields, state);
 
-        let columns = state_table_columns(false, &[], &layout.complete_fields, layout.table_key());
+        let columns = unparametrized_columns(&layout);
         let display: Vec<String> = columns.iter().map(|column| column.display_name()).collect();
         assert_eq!(
             display,
@@ -262,25 +248,13 @@ fn correlator_sides_keep_the_record_its_key_and_timing_apart() {
         for column in &columns[state.len()..] {
             assert_eq!(column.scope, StateTableColumnScope::CorrelationKey);
         }
-
-        let key_types: Vec<(ParseAsType, bool)> = key
-            .iter()
-            .map(|field| (field.ty.clone(), field.optional))
-            .collect();
-        let mut page = state.clone();
-        page.extend(key.iter().cloned());
-        assert_eq!(layout.keyed_fields(&key_types), Ok(page));
-        assert_eq!(
-            layout.keyed_fields(&key_types[..1]),
-            Err(StateInspectionRejection::NotReady)
-        );
     }
 }
 
 /// A processor whose unit task has not restored its branches yet refuses the read as `not_ready`,
-/// never as an empty state, while an owner that no longer runs the unit, or a branch task that
-/// could not answer, refuses it as `owner_unavailable`. A window its owner could never hold is
-/// `reply_too_large`.
+/// never as an empty state, and so does a node that has not applied the graph the read was planned
+/// under. An owner that no longer runs the unit, or a branch task that could not answer, refuses it
+/// as `owner_unavailable`. A window its owner could never hold is `reply_too_large`.
 #[test]
 fn an_owner_still_restoring_its_branches_refuses_the_read_as_not_ready() {
     let restoring = StateInspectionRejection::from(&ProcessorStatePageError::Unrestored);
@@ -305,11 +279,31 @@ fn an_owner_still_restoring_its_branches_refuses_the_read_as_not_ready() {
             StateInspectionRejection::StaleContinuation,
         ),
         (
+            ProcessorStatePageError::NoSuchTable,
+            StateInspectionRejection::UnknownTable,
+        ),
+        (
+            ProcessorStatePageError::Unlisted,
+            StateInspectionRejection::NotReady,
+        ),
+        (
+            ProcessorStatePageError::Unapplied,
+            StateInspectionRejection::NotReady,
+        ),
+        (
+            ProcessorStatePageError::Stored,
+            StateInspectionRejection::NotReady,
+        ),
+        (
             ProcessorStatePageError::Admission,
             StateInspectionRejection::NotReady,
         ),
         (
             ProcessorStatePageError::Columns,
+            StateInspectionRejection::NotReady,
+        ),
+        (
+            ProcessorStatePageError::Filter,
             StateInspectionRejection::NotReady,
         ),
         (
@@ -320,7 +314,7 @@ fn an_owner_still_restoring_its_branches_refuses_the_read_as_not_ready() {
         assert_eq!(
             StateInspectionRejection::from(&error),
             refusal,
-            "an owner page failure {error:?} reaches the inspection as its documented refusal"
+            "an owner's failure {error:?} reaches the inspection as its documented refusal"
         );
     }
 }

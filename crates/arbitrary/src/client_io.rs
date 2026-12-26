@@ -10,8 +10,9 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     ClientAttachmentId, ClientBatchRows, ClientConsumerLimits, ClientConsumerSessionBytes,
     ClientEndpointContract, ClientProducerDescription, ClientProducerGrant, ClientProducerLimits,
-    ClientProducerPolicy, ClientProducerSessionBytes, ClientSubmissionOutcome,
-    ClientSubmissionRefusal, MAX_CLIENT_CONSUMER_BATCHES, MAX_CLIENT_PRODUCER_BATCHES,
+    ClientProducerPolicy, ClientProducerSessionBytes, ClientRowOutcome, ClientRowResult,
+    ClientSubmissionOutcome, ClientSubmissionRefusal, ClientSubmissionRows,
+    MAX_CLIENT_CONSUMER_BATCHES, MAX_CLIENT_PRODUCER_BATCHES,
 };
 use strum::IntoEnumIterator;
 
@@ -145,8 +146,35 @@ impl Arbitrary<'_> {
         match self.entropy.byte() % 4 {
             0 => ClientSubmissionOutcome::Completed,
             1 => ClientSubmissionOutcome::NotAdmitted(self.client_submission_refusal()),
-            2 => ClientSubmissionOutcome::ProcessingFailed(self.variant()),
+            2 => ClientSubmissionOutcome::Rows(Box::new(self.client_submission_rows())),
             _ => ClientSubmissionOutcome::OutcomeUnknown(self.variant()),
+        }
+    }
+
+    pub fn client_submission_rows(&mut self) -> ClientSubmissionRows {
+        let count = u32::from(self.entropy.byte()) % 16 + 1;
+        let row_count = NonZeroU32::new(count).assured("a batch with row results has rows");
+        let incomplete = (0..count)
+            .filter_map(|row| {
+                let result = match self.entropy.byte() % 4 {
+                    0 => return None,
+                    1 => ClientRowResult::Interrupted,
+                    _ => ClientRowResult::failed(self.variant()),
+                };
+                Some(ClientRowOutcome { row, result })
+            })
+            .collect::<Vec<_>>();
+        let incomplete = if incomplete.is_empty() {
+            vec![ClientRowOutcome {
+                row: 0,
+                result: ClientRowResult::Interrupted,
+            }]
+        } else {
+            incomplete
+        };
+        ClientSubmissionRows {
+            row_count,
+            incomplete,
         }
     }
 }

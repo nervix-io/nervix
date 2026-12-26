@@ -3,7 +3,7 @@
 use futures_util::FutureExt as _;
 
 use super::*;
-use crate::runtime::{string_branch_key, test_fixtures::CountingGuest};
+use crate::runtime::{string_branch_key, test_fixtures::counting_guest::CountingGuest};
 
 /// One guest's save as the archive takes it from a cut.
 struct ArchivedSave {

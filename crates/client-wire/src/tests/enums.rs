@@ -27,8 +27,8 @@ use crate::{
     },
     operation::ALL_WAITING_OPERATION_KINDS,
     producer::{
-        ALL_OUTCOME_UNCERTAINTIES, ALL_PROCESSING_FAILURES, ALL_PRODUCER_ADMISSIONS,
-        ALL_PRODUCER_CREDIT_REFUSALS, ALL_PRODUCER_END_REASONS, ALL_PRODUCER_REFUSALS,
+        ALL_OUTCOME_UNCERTAINTIES, ALL_PRODUCER_ADMISSIONS, ALL_PRODUCER_CREDIT_REFUSALS,
+        ALL_PRODUCER_END_REASONS, ALL_PRODUCER_REFUSALS,
     },
     refused_open::{ALL_REFUSAL_RECOVERIES, ALL_REFUSED_OPEN_KINDS},
     reply::{
@@ -204,10 +204,6 @@ fn every_enum_maps_exactly_to_its_schema_enum() {
     assert_exact_mapping(
         ALL_EMITTER_CLOSE_DISPOSITIONS,
         wire::EmitterCloseDisposition::ENUM_VALUES,
-    );
-    assert_exact_mapping(
-        ALL_PROCESSING_FAILURES,
-        wire::ProcessingFailure::ENUM_VALUES,
     );
     assert_exact_mapping(
         ALL_OUTCOME_UNCERTAINTIES,
@@ -395,10 +391,6 @@ fn every_undeclared_enum_byte_is_refused() {
     assert_undeclared_refused::<crate::RefusedOpenKind, _>(
         wire::RefusedOpenKind::ENUM_MAX,
         wire::RefusedOpenKind,
-    );
-    assert_undeclared_refused::<nervix_models::ClientProcessingFailure, _>(
-        wire::ProcessingFailure::ENUM_MAX,
-        wire::ProcessingFailure,
     );
     assert_undeclared_refused::<nervix_models::ClientOutcomeUncertainty, _>(
         wire::OutcomeUncertainty::ENUM_MAX,

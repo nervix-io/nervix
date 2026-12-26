@@ -17,6 +17,7 @@
 pub mod backup;
 #[cfg(test)]
 mod canonical_round_trip_tests;
+mod change_state;
 pub mod client;
 #[cfg(feature = "client")]
 pub mod client_statement;
@@ -28,7 +29,6 @@ pub mod continuation_secret;
 pub mod correlator;
 pub mod create_resource;
 pub mod deduplicator;
-mod delete_state;
 pub mod describe_client;
 pub mod describe_cluster;
 pub mod describe_correlator;

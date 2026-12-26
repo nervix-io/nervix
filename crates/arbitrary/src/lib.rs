@@ -48,6 +48,7 @@ mod remote;
 mod route;
 mod schema;
 mod state_change;
+mod state_table;
 mod statement;
 mod stored;
 mod text;
@@ -470,7 +471,7 @@ mod tests {
         match outcome {
             nervix_models::ClientSubmissionOutcome::NotAdmitted(_) => 0,
             nervix_models::ClientSubmissionOutcome::Completed => 1,
-            nervix_models::ClientSubmissionOutcome::ProcessingFailed(_) => 2,
+            nervix_models::ClientSubmissionOutcome::Rows(_) => 2,
             nervix_models::ClientSubmissionOutcome::OutcomeUnknown(_) => 3,
         }
     }

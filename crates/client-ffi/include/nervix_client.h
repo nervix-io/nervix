@@ -36,9 +36,9 @@
  *   already admitted: a cancelled durable command keeps its execution reference, and executing
  *   the same `nx_execution` again recovers its outcome; a cancelled submission wait leaves the
  *   batch with its producer; a cancelled read leaves the read with its consumer; a cancelled
- *   settlement may still have settled its delivery. A DELETE ... STATE is no durable command: it
- *   goes on after a cancelled wait until it is done, its CANCEL AFTER passes or its session ends,
- *   and executing it again deletes again.
+ *   settlement may still have settled its delivery. A DELETE ... STATE or UPDATE ... STATE is no
+ *   durable command: it goes on after a cancelled wait until it is done, its CANCEL AFTER passes or
+ *   its session ends, and executing it again changes the matching rows again.
  *
  * Bulk data
  *   Row events keep the verified frame they were decoded from. `nx_event_frame` borrows those
@@ -496,11 +496,10 @@ typedef enum nx_admission {
 typedef enum nx_submission_result {
     /* No row of the batch entered the graph. */
     NX_SUBMISSION_NOT_ADMITTED = 1,
-    /* The batch's source acknowledgement resolved successfully under the graph's policies. */
+    /* Every row completed under the graph's acknowledgement rules. */
     NX_SUBMISSION_COMPLETED = 2,
-    /* The batch was admitted and its acknowledgement failed; some of its effects may have
-       happened. */
-    NX_SUBMISSION_PROCESSING_FAILED = 3,
+    /* The batch was admitted and at least one row failed or was interrupted. */
+    NX_SUBMISSION_ROW_OUTCOMES = 3,
     /* The batch may have been admitted and processed; replaying it may duplicate its effects. */
     NX_SUBMISSION_OUTCOME_UNKNOWN = 4
 } nx_submission_result;
@@ -535,19 +534,18 @@ typedef enum nx_batch_defect {
     NX_DEFECT_INVALID_DATA = 8
 } nx_batch_defect;
 
-/* Why an admitted batch's acknowledgement failed. */
-typedef enum nx_processing_failure {
+/* What happened to an admitted row that did not complete. */
+typedef enum nx_submission_row_result {
     /* No progress within the ingestor's ACK TIMEOUT; the admitted work may still complete. */
-    NX_FAILURE_ACK_TIMED_OUT = 1,
-    /* A route, a policy, a downstream node or a consumer's rejection failed the batch. */
-    NX_FAILURE_REJECTED = 2
-} nx_processing_failure;
+    NX_SUBMISSION_ROW_ACK_TIMED_OUT = 1,
+    /* A route, a policy, a downstream node or a consumer's rejection failed the row. */
+    NX_SUBMISSION_ROW_REJECTED = 2,
+    /* The execution or producer ended before this row's acknowledgement was established. */
+    NX_SUBMISSION_ROW_INTERRUPTED = 3
+} nx_submission_row_result;
 
 /* Why no outcome could be established for a batch. */
 typedef enum nx_submission_uncertainty {
-    /* The ingestor's execution stopped, or the producer's attachment ended, while the batch was
-       unresolved. */
-    NX_UNCERTAINTY_INTERRUPTED = 1,
     /* The node executing the ingestor, or the connection to it, was lost. */
     NX_UNCERTAINTY_OWNER_LOST = 2,
     /* The session that carried the batch ended before its outcome arrived. */
@@ -630,7 +628,9 @@ typedef enum nx_stop_cut_reason {
 /* What a statement does with the rows it selects in a state table. */
 typedef enum nx_state_change_operation {
     /* DELETE: the rows go. */
-    NX_STATE_CHANGE_DELETE = 1
+    NX_STATE_CHANGE_DELETE = 1,
+    /* UPDATE: the rows stay, with the values the statement sets. */
+    NX_STATE_CHANGE_UPDATE = 2
 } nx_state_change_operation;
 
 /* How a statement's change of one partition ended. */
@@ -667,7 +667,10 @@ typedef enum nx_state_change_failure {
      * known. */
     NX_STATE_CHANGE_FAILURE_INTERRUPTED = 3,
     /* The node that runs the partition refused the change. */
-    NX_STATE_CHANGE_FAILURE_REFUSED = 4
+    NX_STATE_CHANGE_FAILURE_REFUSED = 4,
+    /* A value of the SET list could not be computed for the branch's row, so the row stays as it
+     * was. */
+    NX_STATE_CHANGE_FAILURE_ASSIGNMENT_FAILED = 5
 } nx_state_change_failure;
 
 /* ---- Errors ------------------------------------------------------------------------------- */
@@ -749,8 +752,9 @@ void nx_execution_free(nx_execution *execution);
    A repeated CREATE, DELETE or ATTACH may be refused after the first succeeded; for example a
    repeated DELETE fails when the subscription is already absent. None recovers the earlier
    outcome under the execution reference. Inspect the session or its events to establish current
-   state. DELETE ... STATE has no durable outcome either: running it again deletes the rows that
-   match then, and a SHOW with the same condition lists the rows that are left. */
+   state. DELETE ... STATE and UPDATE ... STATE have no durable outcome either: running one again
+   changes the rows that match then, and a SHOW with the same condition lists the rows that match
+   now. */
 nx_error *nx_session_execute(nx_session *session, const nx_execution *execution,
                              const nx_cancel *cancel, nx_outcome **out);
 
@@ -900,9 +904,9 @@ void nx_stop_report_free(nx_stop_report *report);
 
 /* ---- State change reports ----------------------------------------------------------------- */
 
-/* Retain what a statement that changes a state table changed, independently of outcome. A DELETE of
-   state rows that began reports it, also when it was cancelled or failed on part of the table.
-   Every other outcome fails with NX_ERROR_INVALID_ARGUMENT. Free with
+/* Retain what a statement that changes a state table changed, independently of outcome. A DELETE or
+   UPDATE of state rows that began reports it, also when it was cancelled or failed on part of the
+   table. Every other outcome fails with NX_ERROR_INVALID_ARGUMENT. Free with
    nx_state_change_report_free. */
 nx_error *nx_outcome_state_change(const nx_outcome *outcome, nx_state_change_report **out);
 /* The changed graph node: its kind as Plexus names it, such as DEDUPLICATOR, and its name. The bytes
@@ -1403,14 +1407,21 @@ nx_submission_result nx_submission_outcome_result(const nx_submission_outcome *o
 void nx_submission_outcome_message(const nx_submission_outcome *outcome, const uint8_t **message,
                                    size_t *message_len);
 /* The typed cause of an outcome. Each fails with NX_ERROR_TYPE for an outcome that does not carry
-   it: a refusal for NOT_ADMITTED, a defect for NX_REFUSAL_INVALID_BATCH, a failure for
-   PROCESSING_FAILED and an uncertainty for OUTCOME_UNKNOWN. */
+   it: a refusal for NOT_ADMITTED, a defect for NX_REFUSAL_INVALID_BATCH and an uncertainty for
+   OUTCOME_UNKNOWN. */
 nx_error *nx_submission_outcome_refusal(const nx_submission_outcome *outcome,
                                         nx_submission_refusal *refusal);
 nx_error *nx_submission_outcome_defect(const nx_submission_outcome *outcome,
                                        nx_batch_defect *defect);
-nx_error *nx_submission_outcome_failure(const nx_submission_outcome *outcome,
-                                        nx_processing_failure *failure);
+/* Row counts are present for ROW_OUTCOMES. Other outcomes return zero. Entries are ordered by
+   original row index, starting at zero. Every unlisted row of a ROW_OUTCOMES batch completed. */
+uint32_t nx_submission_outcome_row_count(const nx_submission_outcome *outcome);
+size_t nx_submission_outcome_incomplete_count(const nx_submission_outcome *outcome);
+/* Reads one entry by its position in the incomplete list. The diagnostic bytes are borrowed from
+   the outcome. A position outside the list fails with NX_ERROR_TYPE. */
+nx_error *nx_submission_outcome_row(const nx_submission_outcome *outcome, size_t position,
+                                    uint32_t *row, nx_submission_row_result *result,
+                                    const uint8_t **message, size_t *message_len);
 nx_error *nx_submission_outcome_uncertainty(const nx_submission_outcome *outcome,
                                             nx_submission_uncertainty *uncertainty);
 void nx_submission_outcome_free(nx_submission_outcome *outcome);

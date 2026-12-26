@@ -7,14 +7,15 @@ set -euo pipefail
 # milestone, failover and recovery also hold the DESCRIBE placement (placement.json) and the live
 # incarnations DESCRIBE CLUSTER named (cluster.json) at that time.
 #
-# Every page must agree with itself and name, for each execution unit, the owner DESCRIBE names, as
-# the node that served it in that node's live incarnation, with the owner outside its replicas.
-# Running processor state reads as live; a materialized relay reads live or stored. A read of the
-# outage is refused as owner_unavailable, not_ready or deadline, or is answered by a live owner,
-# never by the killed one. After the fault, a relay profile, a deduplicator key, a guest checkpoint
+# Every answer must agree with itself. A state table carries its rows alone; a WASM page also names,
+# for each execution unit, the owner DESCRIBE names, as the node that served it in that node's live
+# incarnation, with the owner outside its replicas, and reads as live. A read of the outage is
+# refused as owner_unavailable, not_ready or deadline, or is answered by a live owner, never by the
+# killed one. After the fault, a relay profile, a deduplicator key, a guest checkpoint
 # and the rows the reorderer held at the milestone are still reported, the reorderer and the
 # correlator hold nothing their input never carried, the rows produced after recovery are held, and
-# the milestone's continuation is refused as stale.
+# the milestone's continuation goes on after the last key its page returned: it leaves out none of
+# the milestone's other keys and returns none of the page's keys again.
 #
 # Exit status: 0 when the evidence passes, 1 when it fails a check (the result lists every failure),
 # 2 when the evidence is incomplete or unreadable.
@@ -190,7 +191,21 @@ jq -n \
                       and .fields.branch_name == $branch
                       and (.fields.profile_version | type) == "number" and .fields.profile_version >= $version)
               then empty else "the \($label) holds no profile of version \($version) or later for \($branch)" end ];
-    def dedup_keys: [.rows[] | select(.section == "keys") | {branch, key: .fields.dedup_key}] | unique;
+    def listed_keys: [.rows[] | select(.section == "keys") | {branch, key: .fields.dedup_key}];
+    def dedup_keys: listed_keys | unique;
+    # The read of the milestone`s continuation after recovery, beside the milestone`s complete read
+    # and the first page the continuation came with.
+    def resumed_failures($milestone; $first_page):
+        read_label as $label
+        | listed_keys as $listed
+        | (($milestone | dedup_keys) - ($first_page | dedup_keys) - $listed) as $left_out
+        | ($first_page | dedup_keys | map(select(. as $key | $listed | index([$key]) != null))) as $again
+        | (($listed | length) - ($listed | unique | length)) as $twice
+        | [ (if ($left_out | length) > 0
+             then "the \($label) left out \($left_out | length) keys of the milestone, such as \($left_out[0].branch)/\($left_out[0].key)" else empty end),
+            (if ($again | length) > 0
+             then "the \($label) returned \($again | length) keys of the first page again, such as \($again[0].branch)/\($again[0].key)" else empty end),
+            (if $twice > 0 then "the \($label) returned \($twice) keys twice" else empty end) ];
     def durable_key_failures($milestone):
         read_label as $label
         | ((($milestone | dedup_keys) - dedup_keys)) as $lost
@@ -216,14 +231,18 @@ jq -n \
 
     # What a page must report of the graph`s state. At the milestone the state is known exactly; after
     # the fault, what the milestone made durable must remain and the held rows must come from the input.
-    # The one state replica follows what the reorderer holds, so the server that took it over still
-    # holds every row of the milestone. A planned move after that cuts them, so they are required
-    # after recovery only while the owners stay as the failover left them. Nothing copies the
-    # correlator`s records.
-    def content_failures($context; $milestone_reads; $stage):
+    # The one state replica follows what the reorderer and the correlator hold, so the server that
+    # took either over still holds every row of the milestone. A planned move after that cuts them, so
+    # they are required after recovery only while the owners stay as the failover left them.
+    def held_batch_failures($family; $section; $context; $stage):
         ($context.batches.held) as $held
-        | ($context.batches.held + $context.batches.recovered) as $carried
-        | if (is_answered | not) then []
+        | ($held + $context.batches.recovered) as $carried
+        | if $stage != "recovered" then held_failures($section; $held; $held)
+          elif placed_owners($failover_placement[0]; $family) == placed_owners($recovered_placement[0]; $family)
+          then held_failures($section; $carried; $carried)
+          else held_failures($section; $context.batches.recovered; $carried) end;
+    def content_failures($context; $milestone_reads; $stage):
+        if (is_answered | not) then []
           elif .family == "relay" then profile_failures($context.profile_milestone)
           elif .family == "deduplicator" then
               if $stage == "milestone" then branch_failures("keys"; "remembered key")
@@ -231,14 +250,9 @@ jq -n \
           elif .family == "window" then
               if $stage == "milestone" then branch_failures("rows"; "retained row") else [] end
           elif .family == "reorderer" then
-              if $stage != "recovered" then held_failures("pending"; $held; $held)
-              elif placed_owners($failover_placement[0]; "reorderer") == placed_owners($recovered_placement[0]; "reorderer")
-              then held_failures("pending"; $carried; $carried)
-              else held_failures("pending"; $context.batches.recovered; $carried) end
+              held_batch_failures("reorderer"; "pending"; $context; $stage)
           elif .family == "correlator" then
-              (if $stage == "milestone" then held_failures("left"; $held; $held)
-               elif $stage == "failover" then held_failures("left"; []; $held)
-               else held_failures("left"; $context.batches.recovered; $carried) end)
+              held_batch_failures("correlator"; "left"; $context; $stage)
               + (if any(.rows[]; .section == "right") then ["the \(read_label) holds a right side that was never sent"] else [] end)
           elif .family == "wasm" then guest_failures
           elif .family == "inferencer" then
@@ -253,7 +267,7 @@ jq -n \
     | (reduce families[] as $family ({}; .[$family] = (reads_of($milestone_observations; $family; "milestone") | first)))
         as $milestone_reads
     | (reads_of($milestone_observations; "deduplicator"; "continuation") | first) as $first_page
-    | (reads_of($recovered[0]; "deduplicator"; "stale") | first) as $stale
+    | (reads_of($recovered[0]; "deduplicator"; "resumed") | first) as $resumed
     | [ (families[] as $family
           | (reads_of($milestone_observations; $family; "milestone") | length) as $count
           | if $count != 1 then "\($count) milestone reads of \($family)" else empty end),
@@ -316,10 +330,10 @@ jq -n \
                    + content_failures($context; $milestone_reads; "recovered")
                 else [] end)
            | .[]),
-          (if $stale == null then "the milestone continuation was not resumed after recovery"
-           elif $stale.status != "rejected" or $stale.rejection != "stale_continuation"
-           then "the milestone continuation resumed after recovery was \($stale | outcome_text), not refused as stale_continuation"
-           else empty end) ]
+          (if $resumed == null then "the milestone continuation was not resumed after recovery"
+           else $resumed
+             | (page_failures + (if is_answered then resumed_failures($milestone_reads.deduplicator; $first_page) else [] end))
+             | .[] end) ]
         as $failures
         | {verdict: (if ($failures | length) == 0 then "pass" else "fail" end),
            state_owner: $context.state_owner,
@@ -340,7 +354,7 @@ jq -n \
                .[$family] = (reads_of($outage[0]; $family; "outage")[0] | {status, rejection}))),
            failover_refusals: (reduce families[] as $family ({};
                .[$family] = [reads_of($failover[0]; $family; "failover")[:-1][] | .rejection // .status])),
-           stale_continuation: ($stale | {status, rejection}),
+           resumed_continuation: ($resumed | {status, rejection, keys: (.rows_count // null)}),
            failures: $failures}
       end
     ' >"${result}" || unusable "the verdict could not be computed from the evidence"

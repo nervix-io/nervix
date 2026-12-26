@@ -113,11 +113,16 @@ impl RetryEnd {
     ///
     /// A later send can avoid a failed or closed connection, a full pool or queue, and a refusal
     /// by a peer that has not registered the request's handler yet or is stopping, whether it
-    /// refused a request or a stream opening. Every other
-    /// failure ends the retries: this node stopping, the member leaving or its run ending, the
-    /// caller's deadline, and a failure every later send meets the same way, such as a request or
-    /// an answer that cannot be encoded or decoded. An envelope's send reports its transport's
-    /// failure with no request around it, and that failure means what it means for a request.
+    /// refused a request or a stream opening. A one-way stream only reads, so the loss of its
+    /// connection is avoided too, whether the stream was opening or part of it had arrived. The
+    /// opening of a duplex stream can have an effect at the peer, which may have taken it before
+    /// the connection was lost, so that loss ends its retries and its caller decides.
+    ///
+    /// Every other failure ends the retries: this node stopping, the member leaving or its run
+    /// ending, the caller's deadline, and a failure every later send meets the same way, such as a
+    /// request or an answer that cannot be encoded or decoded, or a stream that breaks its declared
+    /// length. An envelope's send reports its transport's failure with no request around it, and
+    /// that failure means what it means for a request.
     pub fn after<C>(error: &Report<C>) -> Option<Self> {
         let Some(request) = error.downcast_ref::<RequestError>() else {
             let Some(transport) = error.downcast_ref::<TransportError>() else {
@@ -130,7 +135,8 @@ impl RetryEnd {
                 Some(transport) if transport.is_transient() => None,
                 Some(_) | None => Some(Self::Unavoidable),
             },
-            RequestError::ConnectionCapacityExhausted { .. } => None,
+            RequestError::ConnectionCapacityExhausted { .. }
+            | RequestError::StreamConnectionLost { .. } => None,
             RequestError::RemoteRejected { failure, .. } => {
                 if failure.later_send_may_avoid() {
                     None
@@ -246,8 +252,8 @@ impl LinkState {
     /// at once when one exists now, or with `false` once the transport stopped publishing the
     /// link. A class the transport dials only for a request starts dialing.
     pub async fn usable(&mut self, class: PoolClass) -> bool {
-        self.transport.inner.ensure_link_slots(&self.node, class);
-        until_usable(&mut self.subscription, class).await
+        let dial = || self.transport.inner.ensure_link_slots(&self.node, class);
+        until_usable(&mut self.subscription, class, dial).await
     }
 }
 
@@ -274,16 +280,19 @@ impl PeerRunChanges {
 
 /// Resolves once the link `subscription` follows can carry a new request of `class`, at once when
 /// it can now, or with `false` once its publication ended. The subscription marks every link it
-/// reads seen, so a change between a read and the wait that follows it ends that wait.
+/// reads seen, so a change between a read and the wait that follows it ends that wait. `dial`
+/// starts dialing the member's connections of `class`, as [`wait_to_send_again`] describes.
 pub(crate) async fn until_usable(
     subscription: &mut watch::Receiver<MemberLink>,
     class: PoolClass,
+    dial: impl Fn(),
 ) -> bool {
     loop {
         nervix_primitives::task::consume_budget().await;
         if subscription.borrow_and_update().is_usable(class) {
             return true;
         }
+        dial();
         if subscription.changed().await.is_err() {
             return false;
         }
@@ -297,7 +306,8 @@ pub(crate) async fn until_usable(
 ///
 /// - at once, when a connection to the member that can carry it was established after it was
 ///   sent, and the pauses start again from the first delay;
-/// - once such a connection exists, while none does, with no timer armed;
+/// - once such a connection exists, while none does, with no timer armed; the retries dial it
+///   themselves where the transport opens connections of the request's class only for a request;
 /// - otherwise after the next pause of the back-off every retry towards another node waits.
 ///
 /// An answer ends the retries, whatever it says. The member leaving, for a request that requires
@@ -353,9 +363,10 @@ impl Transport {
     }
 
     /// The retries of a stream request of kind `M` to `node`, sent until `node` answers it with
-    /// its whole stream: a stream that fails on the way, or an opening the peer refused because it
-    /// has not registered the stream's handler yet, is requested again as a failed request is sent
-    /// again.
+    /// its whole stream. A stream whose connection is lost, while it opens or midway, or an opening
+    /// the peer refused because it has not registered the stream's handler yet, is requested again
+    /// as a failed request is sent again. Each attempt reads the stream from its start, so what an
+    /// earlier one had read is dropped with it.
     pub fn retry_stream<'a, M: InterconnectStreamRequest>(
         &'a self,
         node: &'a ClusterNodeName,
@@ -373,7 +384,8 @@ impl Transport {
 
     /// The retries of opening a duplex stream of kind `M` to `node`, opened until `node` takes
     /// it: an opening the peer refused because it has not registered the stream's handler yet,
-    /// as a peer that is starting has not, is opened again as a failed request is sent again.
+    /// as a peer that is starting has not, is opened again as a failed request is sent again. A
+    /// connection lost under the opening ends them, because the peer may have taken the opening.
     pub fn retry_duplex<'a, M: InterconnectDuplexRequest>(
         &'a self,
         node: &'a ClusterNodeName,
@@ -451,6 +463,11 @@ impl<'a> PeerRetry<'a> {
     {
         let subscription = &mut link.subscription;
         let options = self.transport.inner.options();
+        let dial = || {
+            self.transport
+                .inner
+                .ensure_link_slots(self.node, self.class);
+        };
         let mut backoff = RetryBackoff::new(options);
         loop {
             nervix_primitives::task::consume_budget().await;
@@ -472,6 +489,7 @@ impl<'a> PeerRetry<'a> {
                 subscription,
                 &sent,
                 self.class,
+                dial,
                 &mut backoff,
                 options,
                 self.ended(),
@@ -615,6 +633,8 @@ impl EnvelopeSends<'_> {
                 subscription,
                 &sent,
                 self.class,
+                // An envelope travels in a class the transport connects ahead of any request.
+                || {},
                 &mut backoff,
                 self.options,
                 ended.as_mut(),
@@ -649,10 +669,16 @@ enum Woken {
 /// when a connection of `class` was established since, once one is while none can carry the
 /// request, and otherwise after the next pause of `backoff` while the link stays. `ended` resolves
 /// with what ends the retries; when it comes first, the wait comes to [`NextSend::Ended`] with it.
+///
+/// `dial` starts dialing the member's connections of `class`, and does nothing where they are
+/// dialed already. The wait calls it for every link it reads that cannot carry the request: the
+/// transport opens some classes only for a request, and a target that replaced the one the request
+/// was sent to, before the wait or during it, has not been asked for one yet.
 pub(crate) async fn wait_to_send_again(
     subscription: &mut watch::Receiver<MemberLink>,
     sent: &MemberLink,
     class: PoolClass,
+    dial: impl Fn(),
     backoff: &mut RetryBackoff,
     options: &TransportOptions,
     ended: impl Future<Output = RetryEnd>,
@@ -665,6 +691,7 @@ pub(crate) async fn wait_to_send_again(
         if !current.is_usable(class) {
             // No connection can carry the request: it waits for one with no timer armed.
             due = None;
+            dial();
         } else if current.established_since(sent, class) {
             // A connection came after the request was sent: it goes at once, and the pauses
             // start again from the first delay.

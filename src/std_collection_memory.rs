@@ -121,18 +121,6 @@ pub(crate) fn btree_map_bytes<K, V>(len: usize) -> Option<u64> {
     u64::try_from(bytes).ok()
 }
 
-/// What each entry of std's ordered map of `K` and `V` adds at most beyond the map's first leaf, or
-/// nothing when that does not fit a `u64`: every node but the root holds at least five entries,
-/// so each entry adds at most a fifth of a node with the child pointers of an internal one. The map
-/// of `len` entries then allocates at most its first leaf and `len - 1` of these.
-pub(crate) fn btree_entry_share<K, V>() -> Option<u64> {
-    let leaf = btree_leaf_bytes::<K, V>()?;
-    let edges = BTREE_NODE_EDGES.checked_mul(size_of::<usize>())?;
-    let node = u64::try_from(leaf.checked_add(edges)?).ok()?;
-    let entries = u64::try_from(BTREE_MIN_NODE_ENTRIES).ok()?;
-    Some(node.div_ceil(entries))
-}
-
 /// What one leaf node of `K` and `V` entries occupies: its header and eleven of each, rounded up
 /// to the node's alignment. Every field's size is a multiple of its own alignment, so laid out from
 /// the most aligned down the fields leave no gap but the one at the end.

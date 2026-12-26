@@ -15,8 +15,8 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BranchKeyFingerprint, ClusterNodeIdentity, DomainNodeRef, FieldName, ModelKind, SchemaField,
-    StateTable, Unit,
+    BranchKeyFingerprint, ClusterNodeIdentity, DomainNodeRef, FieldName, ModelKind, NodeRef,
+    RelayName, SchemaField, StateTable,
 };
 
 /// The word that names the scope of a reorderer's ordering key fields: a statement reads them as
@@ -525,6 +525,40 @@ impl ProcessorStateSection {
     }
 }
 
+/// The state table one read returns: the records of a materialized relay, or one section of what a
+/// stateful processor keeps.
+#[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub enum StateTableRef {
+    Relay(RelayName),
+    Processor {
+        processor: NodeRef,
+        section: ProcessorStateSection,
+    },
+}
+
+impl StateTableRef {
+    /// The graph node whose state the table shows.
+    pub fn entity(&self) -> NodeRef {
+        match self {
+            Self::Relay(relay) => NodeRef::new(ModelKind::Relay, relay.clone()),
+            Self::Processor { processor, .. } => processor.clone(),
+        }
+    }
+
+    /// Which of the graph node's tables this is.
+    pub fn table(&self) -> StateTable {
+        match self {
+            Self::Relay(_) => StateTable::Record,
+            Self::Processor { section, .. } => StateTable::Section(*section),
+        }
+    }
+
+    /// The name a statement gives the table.
+    pub fn name(&self) -> &'static str {
+        self.table().name()
+    }
+}
+
 fn metadata_field(name: &str, ty: crate::ParseAsType, optional: bool) -> crate::SchemaField {
     use meticulous::ResultExt as _;
     crate::SchemaField {
@@ -565,18 +599,6 @@ impl StateInspectionBranchSelection {
             (Self::Unparametrized, Some(_)) | (Self::Branch(_), None) => false,
         }
     }
-}
-
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
-pub enum StateInspectionPosition {
-    AfterUnit(Unit),
-    Rows {
-        unit: Unit,
-        branch: Option<BranchKeyFingerprint>,
-        offset: u64,
-    },
 }
 
 #[cfg(test)]

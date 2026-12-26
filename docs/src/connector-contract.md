@@ -208,11 +208,12 @@ emitter that stages its writes also answers `staged_commit`, `commit` and `aband
 [Staged commits](#staged-commits) describes. [Ingestor boundary](#ingestor-boundary) and
 [Emitter boundary](#emitter-boundary) define each family's operations.
 
-A stop ends an ingestor with `close`, and an emitter with `finish` and then `close`. Only an emitter
-finishes, because only an emitter's transport client can still hold records that a publish already
-reported delivered. The host lets the instance go only afterwards, and then cancels the token its
-handle's `cancellation` service hands out, so a connector never cuts work a planned stop still
-waits for.
+A terminal stop ends an ingestor with `close`, and an emitter with `finish` and then `close`.
+Only an emitter finishes, because only an emitter's transport client can still hold records that a
+publish already reported delivered. The host lets the instance go only afterwards, and then
+cancels the token its handle's `cancellation` service hands out. When a graph copy gives an
+unchanged live listener to its successor, the connector, its handle and its mounted files keep
+their transport lifetime.
 
 `open(plan, host)` is the one constructor of every entity a connector crate implements. The host
 calls no other function of the crate to build an instance, and an instance takes every service
@@ -2651,6 +2652,12 @@ whose configuration their node renders once for all of them, as
 [MQTT's](#shared-instance-configuration) are, each take a plan of their own that shares the rendered
 entries.
 
+When an unchanged push listener passes from one graph copy to another, the retiring graph copy
+settles its last read, then hands the connector to a reader that only fills the unit's existing
+pause buffer or counts drops. That reader stops and settles its last read before the new graph
+copy takes the connector. A changed subscription follows the normal lifecycle and the old
+transport closes before the next one subscribes.
+
 The broker, paced and request-scoped loops each drain what their unit's quiesce buffer retained once
 the ingestor resumes, oldest first and before they read on. The buffer lasts as long as the node
 runs the unit, so the loop of the next instance drains what the one before it left; see [What a
@@ -4169,12 +4176,13 @@ delivered before it and offers every other still-owned source row to the emitter
 requests retain their separate deadline-bounded final flush and transport finish, and a stopped
 interaction performs its final drain before the loop exits.
 
-While work is deferred the loop takes no further input, except while every node stops the domain:
-then it takes everything its relays hold, so nothing upstream waits for the destination. An emitter
-with a `REQUIRED WAIT` dependency takes no input even then. A teardown that reports what it cuts
-asks the task what it still holds. The task lets the attempt it has on the wire run to its outcome,
-begins no other, and answers before it finishes its client. [A retry while its domain
-stops](./data-plane-concurrency.md#a-retry-while-its-domain-stops) owns both rules and their checks.
+While work is deferred or parked on `REQUIRED WAIT` the loop takes no further input, except while
+every node stops the domain: then it takes everything its relays hold in arrival order, so nothing
+upstream waits for the destination or missing state. A teardown that reports what it cuts asks the
+task what it still holds. The task lets the attempt it has on the wire run to its outcome, begins
+no other, and answers before it finishes its client. [A retry or `REQUIRED WAIT` while its domain
+stops](./data-plane-concurrency.md#a-retry-or-required-wait-while-its-domain-stops) owns both rules
+and their checks.
 
 An ownership handoff closes ingestor admission and boundary dispatch while installed routes and
 emitters finish their admitted work and requested flush. Engagement confirms the closed admission

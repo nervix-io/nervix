@@ -155,6 +155,7 @@ ciborium = { workspace = true }
 ciborium-ll = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }
 clap_complete = { workspace = true }
+equivalent = { workspace = true }
 error-stack = { workspace = true }
 eventsource-stream = { workspace = true }
 faster-hex = { workspace = true }
@@ -376,6 +377,11 @@ required-features = ["benchmarks"]
 [[bench]]
 harness = false
 name = "processor_branches"
+required-features = ["benchmarks"]
+
+[[bench]]
+harness = false
+name = "branch_table"
 required-features = ["benchmarks"]
 
 [[bench]]
@@ -621,6 +627,7 @@ data-encoding = "2.11"
 # The deadlock detector of the `deloxide` diagnostic mode. Qualify release updates through the
 # nervix-primitives adapter and the Deloxide lanes.
 deloxide = { version = "1.1.0", default-features = false }
+equivalent = "1"
 # Product signatures use the Result alias and context contracts of 0.5.
 error-stack = "0.5"
 # The maintained fork strips the full UTF-8 BOM; upstream 0.2.3 slices inside that character.

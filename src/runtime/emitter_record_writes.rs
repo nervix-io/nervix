@@ -590,32 +590,11 @@ impl<Content: PreparedContent> RetainedPayloads<Content, EmitterWork> {
     ) -> EmitterRuntimeResult<RowAnswers> {
         let checked = CheckedAnswers::check(outcome, payloads.record_count(), lost_in_flight)?;
         for record in checked.delivered {
-            let payload = self.take_answered(&payloads, record.index());
-            for member in payload.members {
-                let batch = batches.get_mut(member.batch_index).ok_or_else(|| {
-                    Report::new(EmitterRuntimeError::EncodeBatch).attach_printable(format!(
-                        "emitter confirmation references missing emitter batch {}",
-                        member.batch_index
-                    ))
-                })?;
-                batch.mark_delivered(member.row_index, DeliveredAcknowledgements::Host)?;
-            }
+            self.confirm_written(batches, &payloads, record)?;
         }
         let mut rejected = Vec::new();
-        for RejectedEmitterMember { id, error } in checked.rejected {
-            let payload = self.take_answered(&payloads, id.index());
-            for member in payload.members {
-                let batch = batches.get_mut(member.batch_index).ok_or_else(|| {
-                    Report::new(EmitterRuntimeError::EncodeBatch).attach_printable(format!(
-                        "emitter rejection references missing emitter batch {}",
-                        member.batch_index
-                    ))
-                })?;
-                batch.release_prepared(member.row_index)?;
-                let mut member_error = error.clone();
-                member_error.occurred_at = batch.execution_now();
-                rejected.push(RejectedEmitterRecord::member(member, member_error));
-            }
+        for answer in checked.rejected {
+            self.reject_written(batches, &payloads, answer, &mut rejected)?;
         }
         let lost_in_flight = match checked.lost_in_flight {
             Some(lost) => Some(self.settle_lost_in_flight(batches, &payloads, lost)?),
@@ -627,6 +606,51 @@ impl<Content: PreparedContent> RetainedPayloads<Content, EmitterWork> {
             lost_in_flight,
             unresolved: checked.unresolved,
         })
+    }
+
+    /// Releases a confirmed payload and resolves its rows as soon as its answer reaches the host.
+    pub(super) fn confirm_written(
+        &mut self,
+        batches: &mut [EmitterPublishBatch],
+        payloads: &WrittenPayloads<EmitterWork>,
+        record: EmitterRecordId,
+    ) -> EmitterRuntimeResult<()> {
+        let payload = self.take_answered(payloads, record.index());
+        for member in payload.members {
+            let batch = batches.get_mut(member.batch_index).ok_or_else(|| {
+                Report::new(EmitterRuntimeError::EncodeBatch).attach_printable(format!(
+                    "emitter confirmation references missing emitter batch {}",
+                    member.batch_index
+                ))
+            })?;
+            batch.mark_delivered(member.row_index, DeliveredAcknowledgements::Host)?;
+        }
+        Ok(())
+    }
+
+    /// Releases a rejected payload and returns its rows to the emitter's message error handling.
+    pub(super) fn reject_written(
+        &mut self,
+        batches: &mut [EmitterPublishBatch],
+        payloads: &WrittenPayloads<EmitterWork>,
+        answer: RejectedEmitterMember<EmitterRecordId>,
+        rejected: &mut Vec<RejectedEmitterRecord>,
+    ) -> EmitterRuntimeResult<()> {
+        let RejectedEmitterMember { id, error } = answer;
+        let payload = self.take_answered(payloads, id.index());
+        for member in payload.members {
+            let batch = batches.get_mut(member.batch_index).ok_or_else(|| {
+                Report::new(EmitterRuntimeError::EncodeBatch).attach_printable(format!(
+                    "emitter rejection references missing emitter batch {}",
+                    member.batch_index
+                ))
+            })?;
+            batch.release_prepared(member.row_index)?;
+            let mut member_error = error.clone();
+            member_error.occurred_at = batch.execution_now();
+            rejected.push(RejectedEmitterRecord::member(member, member_error));
+        }
+        Ok(())
     }
 
     /// Keeps or stops retaining the payloads of the records a broken transfer had written, by the

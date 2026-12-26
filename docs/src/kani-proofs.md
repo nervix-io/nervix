@@ -104,6 +104,7 @@ The registered families cover the decisions listed below.
 | Decimal digits | `nervix-decimal` | `decimal-digits-bound` | Full width: every 256-bit unscaled integer under every precision from 1 to 76 and every scale up to it | [Decimals](./schemas-and-codecs.md#decimals) |
 | Float conversions | `nervix-vm` | `conversion-float-whole-` for `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `u64` and `i64`, and `conversion-float-narrowing` | Full width: every `F64` bit pattern, against each integer type's range and against `F32` | [Conversions](./filter-map-functions.md#conversions) |
 | Parametrizer branch shares | `nervix-models` | `branch-shares-limit`, `branch-shares-partition`, `branch-shares-unit`, `branch-shares-groups` | Full width: every positive `u64` total, positive `u16` count for direct and inherited layouts, and `u32` partition index | [The Branch Maximum](./relay.md#the-branch-maximum) |
+| Producer row outcomes | `nervix-models` | `producer-submission-row-outcomes` | Every three-row sequence of completed, rejected, timed-out and interrupted decisions. The four witnesses cover zero, one, two and three noncompleted rows | [Outcomes, Admission, And Ends](./client-session-protocol.md#outcomes-admission-and-ends) |
 | Branch lifetimes of published state | `nervix-branches` | `branch-lifetime-own`, `branch-lifetime-order`, `branch-lifetime-creation` | Full width: every pair of `Option<u64>` incarnations, the branch's and the published state's | [The lifetimes of a branch key](./data-plane-concurrency.md#the-lifetimes-of-a-branch-key) |
 | Keys that move during a state change | `nervix-branches` | `moved-key-claimed`, `moved-key-own`, `moved-key-unknown-origin`, `moved-key-without-state` | Bounded sequences of up to three visits of one key, with every `u32` partition number and every pair of `u64` numbers that orders a unit's starts | [State changes](./data-plane-concurrency.md#state-changes) |
 | Order of installed revisions | `nervix-revision-installation` | `revision-installation-admission`, `revision-installation-switch` | Bounded sequences of up to four passes over full-width `u64` revisions, each completing its revision, leaving hostnames of it waiting or failing, and every asked `u64` revision | [Hostnames That Pass Between Domains](./execution-plans.md#hostnames-that-pass-between-domains) |
@@ -145,10 +146,11 @@ its key. One wrong comparison at equal or neighboring incarnations either destro
 present branch saved or lets a branch read the state of a lifetime that has ended. The proofs compare
 the rule with equality and with comparisons widened to `u128`, for every pair of incarnations, as
 well as for unparametrized work and for state that names none. The moved key rule decides whether a
-`DELETE ... STATE` still has to change a branch whose state went from one unit to another while the
-statement ran, or of which two units each have a state of their own. One wrong comparison of two
-starts changes the state twice, which lets one more copy of a row pass a deduplicator, or passes the
-branch over while the reply counts it as changed. The proofs order two starts by one `u128` made of
+`DELETE ... STATE` or `UPDATE ... STATE` still has to change a branch whose state went from one unit to
+another while the statement ran, or of which two units each have a state of their own. One wrong
+comparison of two starts changes the state twice, which lets one more copy of a row pass a
+deduplicator or adds two to a relay's record for `SET quota = state.quota + 1`, or passes the branch
+over while the reply counts it as changed. The proofs order two starts by one `u128` made of
 both numbers, which shares no comparison with the rule, and count the visits of a key one by one.
 The order of installed revisions decides which
 committed revision a node may install next, whether the hostnames that a pass left with their
