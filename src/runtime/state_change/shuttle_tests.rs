@@ -53,7 +53,7 @@ use super::{
 };
 use crate::{
     runtime::{
-        DomainRoutingSnapshot, ProcessorBranchHandoff, ProcessorCheckpointPurpose,
+        BranchKey, DomainRoutingSnapshot, ProcessorBranchHandoff, ProcessorCheckpointPurpose,
         ProcessorRuntimeContext, RelayBroadcast, RelayPartitioning, RelayRecordBatch,
         RelayRuntimeFanIn, RuntimeEnvironment, RuntimeSettings, RuntimeState,
         RuntimeStatePlacement, TaskStopWait,
@@ -165,7 +165,11 @@ fn rows_where(name: &str, value: i64) -> SelectedRows {
             partition: 0,
             now: Timestamp::from_unix_nanos(1),
         },
-        branch: None,
+        seek: Box::new(crate::runtime::state_table_read::StateTableSeek {
+            fixed: Vec::new(),
+            lower: std::ops::Bound::Unbounded,
+            upper: std::ops::Bound::Unbounded,
+        }),
     }
 }
 
@@ -173,14 +177,14 @@ fn rows_where(name: &str, value: i64) -> SelectedRows {
 async fn change_page(
     unit: &StateChangeUnit,
     rows: &SelectedRows,
-    after: Option<BranchKeyFingerprint>,
+    after: Option<nervix_models::BranchKeyPosition>,
     stop: &CancellationToken,
 ) -> ChangedPage {
     let range = KeyRange {
         after,
         through: None,
     };
-    unit.change_placed_page(rows, range, &Arc::new(RangeVisits::of(&[])), stop)
+    unit.change_placed_page(rows, &range, &Arc::new(RangeVisits::of(&[])), stop)
         .await
 }
 
@@ -616,6 +620,7 @@ impl DeduplicatorNode {
             unit: entity.clone(),
             parametrizer: Some(by_tenant()),
             transition: None,
+            order: Some(BranchKeyOrder::of(&[field("tenant", ParseAsType::String)])),
             owner: StateOwner::Deduplicator {
                 reads: running.task.reads.clone(),
                 restore: running.task.restore.clone(),
@@ -1319,6 +1324,7 @@ impl RelayNode {
             unit: entity.clone(),
             parametrizer: Some(by_tenant()),
             transition: self.transition.clone(),
+            order: Some(BranchKeyOrder::of(&[field("tenant", ParseAsType::String)])),
             owner: StateOwner::Relay {
                 commands: self.task.commands.clone(),
                 fields: 1,

@@ -193,11 +193,9 @@ impl BranchTableView {
         self.branches.get(key).cloned()
     }
 
-    /// `key` as the table lists it, which also knows what external partition an inherited key came
-    /// from.
-    pub(in crate::runtime) fn listed_key(&self, key: &BranchKey) -> Option<&BranchKey> {
-        let (listed, _) = self.branches.get_key_value(key)?;
-        Some(listed)
+    /// The order in which this table keeps its branches.
+    pub(in crate::runtime) fn order(&self) -> &BranchKeyOrder {
+        self.branches.order()
     }
 
     /// The keys of the table's branches, in the order of the table.

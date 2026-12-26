@@ -26,8 +26,8 @@ use nervix_interconnect::{
 };
 use nervix_models::{
     ClusterNodeName, CoordinationIdentity, DomainName, DomainNodeRef, DomainNodeUnitRef,
-    EntityGateTargets, FailedBranchChange, ModelKind, ModelName, RelayName, StateChangeCounts,
-    Timestamp, Unit,
+    EntityGateTargets, FailedBranchChange, FieldName, ModelKind, ModelName, ParseAsType, RelayName,
+    SchemaField, StateChangeCounts, Timestamp, Unit,
 };
 use nervix_primitives::{
     sync::{
@@ -43,7 +43,7 @@ use super::*;
 use crate::{
     application::test_fixtures::TestCertificateAuthority,
     runtime::{
-        BranchTemplate, DeduplicatorKey, DomainRoutingSnapshot, EntityGateLease,
+        BranchKeyOrder, BranchTemplate, DeduplicatorKey, DomainRoutingSnapshot, EntityGateLease,
         EntityGateOperationError, ProcessorBranches, RelayBoundaryFanout, ReorderKeyPart,
         ReplicatedDeduplicatorState, Runtime, RuntimeStateKind, UnitRestore,
         branch_listing::ListConfirmation,
@@ -209,6 +209,12 @@ impl PlayedUnit {
                 unit,
                 parametrizer: template.parametrizer.clone(),
                 transition: None,
+                order: Some(BranchKeyOrder::of(&[SchemaField {
+                    name: FieldName::parse("tenant").assured("valid field name"),
+                    ty: ParseAsType::String,
+                    optional: false,
+                    sensitive: false,
+                }])),
                 owner: StateOwner::Deduplicator {
                     reads: reads.clone(),
                     restore: restore.subscribe(),
@@ -236,10 +242,8 @@ impl PlayedUnit {
 
 /// The two branches of a page, in the order the page has them.
 fn two_branches() -> [BranchKey; 2] {
-    let mut keys = ["acme", "beta"]
-        .map(|tenant| string_branch_key("tenant", tenant).assured("a tenant forms a branch key"));
-    keys.sort_by_key(BranchKey::fingerprint);
-    keys
+    ["acme", "beta"]
+        .map(|tenant| string_branch_key("tenant", tenant).assured("a tenant forms a branch key"))
 }
 
 /// The page of a partition whose table lists `keys`.
@@ -253,7 +257,7 @@ async fn page_of(keys: &[BranchKey]) -> ChangePage {
         after: None,
         through: None,
     };
-    ChangePage::of_tables(&tables, range, None).await
+    ChangePage::of_tables(&tables, &range, None).await
 }
 
 /// What a page counts that forgot the one key of one of its two branches.
@@ -418,7 +422,13 @@ async fn a_branch_whose_task_ended_is_named_and_the_page_is_done_with_it() {
             );
         }
         let (cut, next) = if let TaskEnded::WithItsUnit = ends {
-            let after = Some(second.fingerprint());
+            let order = BranchKeyOrder::of(&[SchemaField {
+                name: FieldName::parse("tenant").assured("valid field name"),
+                ty: ParseAsType::String,
+                optional: false,
+                sensitive: false,
+            }]);
+            let after = Some(order.position(second).assured("test key matches order"));
             (Some(PageCut::UnitEnded), NextPage::UnitEnded { after })
         } else {
             (None, NextPage::Finished)
