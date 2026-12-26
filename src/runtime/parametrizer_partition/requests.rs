@@ -27,10 +27,11 @@ impl Runtime {
         // This node may have prepared a newer epoch than the source still runs.
         // Validate against the requested service's layout, not the node's newest
         // execution, while the old service remains available.
-        let belongs = service
-            .partitioning
-            .unit_of(&Some(key.clone()))
-            .is_ok_and(|unit| unit == subject.unit);
+        let belongs = owner.limit.is_some()
+            && service
+                .partitioning
+                .unit_of(&Some(key.clone()))
+                .is_ok_and(|unit| unit == subject.unit);
         if !belongs {
             return Err(RemoteOperationFailure::rejected(subject_failure(subject)));
         }

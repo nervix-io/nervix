@@ -70,7 +70,7 @@ fn promoted_owner_replaces_a_followers_newer_but_obsolete_table() {
 fn capacity_eviction_and_creation_are_one_partition_table_revision() {
     let mut owner = ParametrizerPartition::new(
         subject(),
-        NonZeroUsize::new(2).expect("positive limit"),
+        Some(NonZeroUsize::new(2).expect("positive limit")),
         std::time::Duration::from_secs(60),
         Vec::new(),
         tenant_order(),
@@ -108,7 +108,7 @@ fn capacity_eviction_and_creation_are_one_partition_table_revision() {
 fn lowering_a_partition_share_removes_its_oldest_branches_without_another_record() {
     let mut owner = ParametrizerPartition::new(
         subject(),
-        NonZeroUsize::new(3).expect("positive limit"),
+        Some(NonZeroUsize::new(3).expect("positive limit")),
         std::time::Duration::from_secs(60),
         Vec::new(),
         tenant_order(),
@@ -131,7 +131,7 @@ fn lowering_a_partition_share_removes_its_oldest_branches_without_another_record
             .publication
             .expect("C is new"),
     ];
-    owner.limit = NonZeroUsize::new(1).expect("positive share");
+    owner.limit = Some(NonZeroUsize::new(1).expect("positive share"));
     owner.limit_needs_trim = true;
     let removed = owner
         .trim_to_limit(None)
@@ -164,7 +164,7 @@ fn lowering_a_partition_share_removes_its_oldest_branches_without_another_record
 fn a_record_at_a_lowered_share_keeps_its_branch_and_removes_older_branches() {
     let mut owner = ParametrizerPartition::new(
         subject(),
-        NonZeroUsize::new(3).expect("positive limit"),
+        Some(NonZeroUsize::new(3).expect("positive limit")),
         std::time::Duration::from_secs(60),
         Vec::new(),
         tenant_order(),
@@ -176,7 +176,7 @@ fn a_record_at_a_lowered_share_keeps_its_branch_and_removes_older_branches() {
     owner.place(ordered(&a), at(1));
     owner.place(ordered(&b), at(2));
     owner.place(ordered(&c), at(3));
-    owner.limit = NonZeroUsize::new(1).expect("positive share");
+    owner.limit = Some(NonZeroUsize::new(1).expect("positive share"));
     owner.limit_needs_trim = true;
     let kept = owner.place(ordered(&a), at(4));
     let changes = kept.publication.expect("the older branches are removed");
@@ -197,7 +197,7 @@ fn a_record_at_a_lowered_share_keeps_its_branch_and_removes_older_branches() {
 fn equal_timestamp_activity_still_moves_a_branch_to_the_back_of_lru() {
     let mut owner = ParametrizerPartition::new(
         subject(),
-        NonZeroUsize::new(2).expect("positive limit"),
+        Some(NonZeroUsize::new(2).expect("positive limit")),
         std::time::Duration::from_secs(60),
         Vec::new(),
         tenant_order(),
@@ -238,7 +238,7 @@ fn an_inherited_key_keeps_its_lifetime_when_its_external_shard_changes() {
     };
     let mut owner = ParametrizerPartition::new(
         subject(),
-        NonZeroUsize::new(2).expect("positive limit"),
+        Some(NonZeroUsize::new(2).expect("positive limit")),
         std::time::Duration::from_secs(60),
         Vec::new(),
         tenant_order(),
@@ -273,7 +273,7 @@ fn an_inherited_key_keeps_its_lifetime_when_its_external_shard_changes() {
 fn a_delayed_older_report_does_not_change_lru_order() {
     let mut owner = ParametrizerPartition::new(
         subject(),
-        NonZeroUsize::new(2).expect("positive limit"),
+        Some(NonZeroUsize::new(2).expect("positive limit")),
         std::time::Duration::from_secs(60),
         Vec::new(),
         tenant_order(),
@@ -293,7 +293,7 @@ fn a_delayed_older_report_does_not_change_lru_order() {
 fn a_claimed_branch_keeps_its_incarnation_and_evicts_only_this_partitions_lru() {
     let mut owner = ParametrizerPartition::new(
         subject(),
-        NonZeroUsize::new(2).expect("positive limit"),
+        Some(NonZeroUsize::new(2).expect("positive limit")),
         std::time::Duration::from_secs(60),
         Vec::new(),
         tenant_order(),
@@ -335,6 +335,7 @@ fn a_moving_key_is_held_while_any_view_of_either_partition_count_holds_it() {
         epoch: subject.epoch,
         current: partitioning(3),
         previous: partitioning(2),
+        holding: BTreeSet::new(),
         unit: Unit::partition(2),
     };
     let holds = |key: &BranchKey| {

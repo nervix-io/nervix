@@ -39,7 +39,6 @@ use crate::runtime::{
     branch_lru_state::BranchLruSnapshotError,
     branch_runtime::persist_branch_lru_snapshot,
     claimed_lifecycle::{ClaimedLifecycleSave, LifecycleSaveEnd},
-    entity_drop::DiscardedWorkCounts,
     partition_claims::{CatalogedKey, ForgetPage, ReadCatalog, UnitPartitionTransition},
     partition_holdings::HolderReply,
     processor_branch_task::ProcessorBranchInput,
@@ -172,6 +171,7 @@ impl RepartitionedUnit {
             previous: RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Direct(
                 FORMER_PARTITIONS,
             )),
+            holding: Default::default(),
             unit,
         };
         fixture.template.owner = NodeUnitRef::new(fixture.template.owner.node.clone(), unit);
@@ -314,7 +314,7 @@ impl RepartitionedUnit {
 
     /// The same for a partition that `owner` decides.
     fn follow_partition_of(&mut self, owner: ClusterNodeName) -> TestBranchPartition {
-        self.route_by_the_new_count();
+        self.route_by(self.current_revision());
         self.fixture.template.parametrizer = Some(self.transition.parametrizer.clone());
         self.runtime.install_test_branch_partition_of_epoch(
             &self.domain,
@@ -327,21 +327,8 @@ impl RepartitionedUnit {
 
     /// The same on the node that decides that partition, which names no branch yet.
     fn decide_partition(&mut self) -> TestBranchPartition {
-        self.route_by_the_new_count();
+        self.route_by(self.current_revision());
         self.decide_own_partition()
-    }
-
-    /// Publishes the revision of the new count.
-    fn route_by_the_new_count(&self) {
-        let mut epoch = ParametrizerPartitionEpoch::changed(
-            None,
-            ResolvedParametrizerPartitions::Direct(FORMER_PARTITIONS),
-            ResolvedParametrizerPartitions::Direct(PARTITIONS),
-        );
-        if self.fixture.template.partition_transition.is_none() {
-            epoch = epoch.retired();
-        }
-        self.route_by(PARTITIONS, Some(epoch));
     }
 
     /// The same as [`Self::decide_partition`] while an activation of the new count starts the unit:
@@ -352,7 +339,7 @@ impl RepartitionedUnit {
         key: &BranchKey,
         incarnation: u64,
     ) -> TestBranchPartition {
-        self.route_by(FORMER_PARTITIONS, None);
+        self.route_by(self.revision_with(FORMER_PARTITIONS, None));
         self.runtime.install_test_branch_partition(
             &self.domain,
             &self.transition.parametrizer,
@@ -375,9 +362,36 @@ impl RepartitionedUnit {
         )
     }
 
-    /// Publishes the revision this node routes by: the unit's parametrizer with `partitions`
-    /// partitions, in `epoch` once its count changed.
-    fn route_by(&self, partitions: NonZeroU16, epoch: Option<ParametrizerPartitionEpoch>) {
+    /// Publishes `revision` as the one this node routes by.
+    fn route_by(&self, revision: Arc<ExecutionRevision>) {
+        install_test_domain_revision(
+            &self.runtime,
+            &self.domain,
+            revision,
+            DomainRoutingSnapshot::default(),
+        );
+    }
+
+    /// The revision of the unit's own count, in the epoch the unit runs in.
+    fn current_revision(&self) -> Arc<ExecutionRevision> {
+        let mut epoch = ParametrizerPartitionEpoch::changed(
+            None,
+            ResolvedParametrizerPartitions::Direct(FORMER_PARTITIONS),
+            ResolvedParametrizerPartitions::Direct(PARTITIONS),
+        );
+        if self.fixture.template.partition_transition.is_none() {
+            epoch = epoch.retired();
+        }
+        self.revision_with(PARTITIONS, Some(epoch))
+    }
+
+    /// The revision that has the unit's parametrizer with `partitions` partitions, in `epoch` once
+    /// its count changed, and the processor's units on this node.
+    fn revision_with(
+        &self,
+        partitions: NonZeroU16,
+        epoch: Option<ParametrizerPartitionEpoch>,
+    ) -> Arc<ExecutionRevision> {
         let parametrizer = self.transition.parametrizer.clone();
         let key_schema = nervix_models::CreateSchema {
             labels: Default::default(),
@@ -430,12 +444,7 @@ impl RepartitionedUnit {
             (0..u32::from(PARTITIONS.get())).map(Unit::partition),
             &node,
         );
-        install_test_domain_revision(
-            &self.runtime,
-            &self.domain,
-            revision,
-            DomainRoutingSnapshot::default(),
-        );
+        revision
     }
 
     /// The branches a unit runs once its restore brought back `lifetimes`, each a key and the
@@ -680,24 +689,6 @@ async fn report(processor: &RunningProcessor, progress: ClaimProgress) {
         .expect("the unit takes the report");
 }
 
-/// Drops the unit, which ends at once and releases every input it holds as done.
-async fn drop_unit(processor: RunningProcessor) {
-    let (response, released) = oneshot::channel::<DiscardedWorkCounts>();
-    processor
-        .commands
-        .send(ProcessorNodeCommand::Discard { response })
-        .await
-        .expect("the processor takes its drop");
-    timeout(WAIT, released)
-        .await
-        .expect("a drop waits for nothing its claims wait for")
-        .expect("the processor keeps its response");
-    timeout(WAIT, processor.task)
-        .await
-        .expect("the processor task stops")
-        .expect("the processor task joins");
-}
-
 /// The claims of a unit whose loop the test runs itself, one step at a time.
 struct DrivenClaims<'unit> {
     unit: &'unit RepartitionedUnit,
@@ -793,7 +784,13 @@ impl<'unit> DrivenClaims<'unit> {
     /// Parks a row of `key`, whose catalog names it, and installs the branch its claim brings.
     /// Nothing of the key runs with the install.
     async fn install(&mut self, key: &BranchKey, incarnation: u64) {
-        let outcome = self.progress(installed_claim(key, incarnation));
+        self.install_reported(key, installed_claim(key, incarnation))
+            .await;
+    }
+
+    /// Installs the branch of `key` that `report` brings, as [`Self::install`] does.
+    async fn install_reported(&mut self, key: &BranchKey, report: ClaimProgress) {
+        let outcome = self.progress(report);
         assert!(outcome.released.is_empty());
         let Some(install) = outcome.install else {
             panic!("a claim that brought its key's state asks for the key's branch");
@@ -2198,7 +2195,7 @@ async fn a_dropped_unit_releases_the_input_of_a_claim_that_waits_for_its_lifecyc
     .await;
     let held = unit.install_while_its_save_waits(&processor, &beta).await;
 
-    drop_unit(processor).await;
+    processor.discard().await;
     assert_eq!(ack_outcome(completion).await, AckOutcome::Ack);
     // A save that still waited would take its place as soon as there is room.
     held.release();
@@ -2216,3 +2213,12 @@ async fn a_dropped_unit_releases_the_input_of_a_claim_that_waits_for_its_lifecyc
 )]
 #[path = "processor_key_offer_tests.rs"]
 mod key_offers;
+
+// These tests run their units on the runtime a node starts with, which a Shuttle build has none of.
+#[cfg(not(feature = "shuttle"))]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_claim_reset_tests.rs"]
+mod claim_resets;

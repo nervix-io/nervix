@@ -6289,6 +6289,12 @@ test-chaos-traded-keys:
 test-chaos-new-keys:
     exec bash scripts/chaos/tests/new-keys-self-test.sh
 
+# Run the reset-moving-keys option checks, its records and what it waits for, how it holds its readings
+# until the reset begins, how its rounds correct that time, which rounds without a reset follow, and its
+# strict verdict without the other external harness checks.
+test-chaos-reset-moving-keys:
+    exec bash scripts/chaos/tests/reset-moving-keys-self-test.sh
+
 # Run the backup-moving-keys option checks, its record generator and expected orders, the placement
 # it relies on, the end of the change it reads and its strict verdict without the other external
 # harness checks.
@@ -6310,6 +6316,11 @@ test-chaos-stopped-requests:
 # external harness checks.
 test-chaos-stopped-confirmations:
     exec bash scripts/chaos/tests/stopped-confirmations-self-test.sh
+
+# Run the stopped-retry option checks, its record generator, its placement and retrying checks, its
+# reading of statements and its verdict without the other external harness checks.
+test-chaos-stopped-retry:
+    exec bash scripts/chaos/tests/stopped-retry-self-test.sh
 
 # Run the iceberg-commit-drop option checks, its record generator, its summaries of the endpoint's
 # answers and the drop's answer, its verdict, its Iceberg catalog client against a stub catalog and

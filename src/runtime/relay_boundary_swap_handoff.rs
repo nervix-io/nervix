@@ -32,7 +32,10 @@ use std::{
 
 use nervix_execution::HeldBytes;
 
-use super::{owner_delivery::OwnerDeliverySource, *};
+use super::{
+    owner_delivery::{OwnerDeliveryRoute, OwnerDeliverySource},
+    *,
+};
 
 /// One unadmitted batch held by the relay's services on this node until the forced-recovery swap
 /// publishes the relay unit's replacement owner.
@@ -979,15 +982,14 @@ impl RelayBoundaryServices {
         batch: &RelayRecordBatch,
     ) -> OwnerDelivery {
         let branch = self.channels.bind_relay(&batch.key, unit);
-        self.deliver_to_owner(
+        let route = OwnerDeliveryRoute {
             domain,
             relay,
             unit,
-            batch,
-            &branch,
-            OwnerDeliverySource::Deferred,
-        )
-        .await
+            branch: &branch,
+            source: OwnerDeliverySource::Deferred,
+        };
+        self.deliver_rounds_to_owner(route, batch).await
     }
 }
 
