@@ -124,7 +124,7 @@ impl Runtime {
                         || (request.round.leader_term == leader_term
                             && request.round.coordination.same_process_as(authority)
                             && source_still_owns
-                            && change.revision.ownership_base(&moved)
+                            && change.revision.forced_recovery_base(&moved)
                                 == request.base_schedule_fingerprint)
                 }
                 None => false,
@@ -155,7 +155,8 @@ impl Runtime {
             let still_preparing = if let Some(node) = revision.nodes.get(&request.entity) {
                 node.units.get(&request.unit).is_some_and(|unit| {
                     unit.primary_node.as_ref() == Some(&request.source)
-                        && revision.ownership_base(&moved) == request.base_schedule_fingerprint
+                        && revision.forced_recovery_base(&moved)
+                            == request.base_schedule_fingerprint
                 })
             } else {
                 false
@@ -265,7 +266,7 @@ impl Runtime {
         // lock across the final base check and persistence so neither step can land after that
         // installation's cleanup.
         let installation = self.inner.schedule_application.lock().await;
-        let valid = self.verify_local_handoff_schedule(
+        let valid = self.verify_local_forced_recovery_schedule(
             &request.domain,
             &unit_ref,
             request.base_schedule_fingerprint,
@@ -556,7 +557,7 @@ impl Runtime {
         // A failure to stage or sync the selection does not prove that the source state is
         // missing. Keep the old owner fenced and let the next scheduling pass try again.
         let installation = self.inner.schedule_application.lock().await;
-        let valid = self.verify_local_handoff_schedule(
+        let valid = self.verify_local_forced_recovery_schedule(
             domain,
             &NodeUnitRef::new(request.entity.clone(), request.unit),
             request.base_schedule_fingerprint,
