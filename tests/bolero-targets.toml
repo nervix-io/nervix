@@ -2697,10 +2697,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/checkpoint-replication/src/__fuzz__/replication__tests__bolero_replica_progress_keeps_the_monotonic_quorum_contract/corpus"
-domain_version = 2
+domain_version = 3
 features = []
 id = "replica-progress"
-invariant = "Every replica's progress is the highest revision it reported, a count of replicas holding a revision never falls, an offered revision keeps exactly one announcer while a replica that takes offers lacks it and was not offered it, each such replica is offered each revision once, a replica that said it is not ready is offered nothing until its newer switch says it is ready, and a replica that says it is ready again is offered the newest revision."
+invariant = "Every replica's progress is the highest revision it reported, a count of replicas holding a revision never falls within one owner history, an offered revision keeps exactly one announcer while a replica that takes offers lacks it and was not offered it, each such replica is offered each revision once, a replica that said it is not ready in the run the member list names is offered nothing until a newer switch says it is ready or the list names another run, a switch counts once and never after a newer one of its run, a replica that takes offers again is offered the newest revision, and what a replica said goes on in a later owner history."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-checkpoint-replication"
