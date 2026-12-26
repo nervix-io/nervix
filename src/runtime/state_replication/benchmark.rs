@@ -157,7 +157,7 @@ impl StateReplicationBenchmark {
         let lifecycle = PersistedRuntimeStateEntry {
             lineage: nervix_models::CheckpointLineage::new(1),
             lsm: 1,
-            payload: encode_branch_lru_snapshot(&entries)
+            payload: encode_branch_lru_snapshot(&entries, None)
                 .assured("the benchmark branch lifecycle encodes"),
         };
         let replicated = runtime.replicated_branch_lifecycle(&branch_lru);
@@ -398,7 +398,7 @@ impl ReplicaCatchUpBenchmark {
         let lifecycle_snapshot = PersistedRuntimeStateEntry {
             lineage: nervix_models::CheckpointLineage::new(1),
             lsm: 1,
-            payload: encode_branch_lru_snapshot(&entries)
+            payload: encode_branch_lru_snapshot(&entries, None)
                 .assured("the benchmark branch lifecycle encodes"),
         };
         owner

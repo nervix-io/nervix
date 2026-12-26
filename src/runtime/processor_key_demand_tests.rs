@@ -22,6 +22,7 @@ use nervix_interconnect::{
     InterconnectRequest, PartitionTransitionAnswer, PartitionTransitionRequest,
     PartitionTransitionResponse, ProcessorClaimRequest, ProcessorForgetRequest, Transport,
 };
+use nervix_models::CheckpointLineage;
 
 use super::*;
 use crate::{
@@ -97,6 +98,17 @@ impl HolderBeside {
             revision,
             DomainRoutingSnapshot::default(),
         );
+        unit.runtime.publish_unit_state_assignment(
+            unit.lifecycle_placement().unit_ref(),
+            unit_state_assignment(
+                Some(CheckpointOwners {
+                    primary: Some(here.clone()),
+                    executors: BTreeSet::from([here]),
+                    replicas: BTreeSet::new(),
+                }),
+                CheckpointLineage::new(0),
+            ),
+        );
         Self {
             forgets,
             _transport: transport,
@@ -126,7 +138,8 @@ impl HolderBeside {
                         PartitionTransitionAnswer::Claim(PartitionClaimOutcome::NotHeld)
                     }
                     PartitionTransitionRequest::Locate { .. }
-                    | PartitionTransitionRequest::CatalogShard { .. } => {
+                    | PartitionTransitionRequest::CatalogShard { .. }
+                    | PartitionTransitionRequest::Takeover { .. } => {
                         panic!("a unit asks which keys another one holds in a request of its own")
                     }
                 };
@@ -156,7 +169,7 @@ impl DrivenClaims<'_> {
     fn find(&mut self, key: &BranchKey, holder: Unit, offer: Option<TakenOffer>) {
         let outcome = self.progress(ClaimProgress::Located {
             key: key.clone(),
-            result: Ok(Some(holder)),
+            result: Ok(Some(LocatedKey::only_in(holder))),
             offer,
         });
         assert!(outcome.released.is_empty() && outcome.install.is_none());
@@ -181,7 +194,7 @@ impl DrivenClaims<'_> {
 
     /// Takes the branch of `key`, whose lookup is under way, over from the holder, up to the point
     /// where the holder is asked to forget it. Returns the rows of the key that waited here.
-    async fn take_over(&mut self, key: &BranchKey) -> Vec<i64> {
+    async fn take_over_demanded(&mut self, key: &BranchKey) -> Vec<i64> {
         self.find(key, HOLDER, None);
         self.install(key, INCARNATION).await;
         self.store_owed();
@@ -388,7 +401,7 @@ async fn the_forget_that_a_holders_records_wait_for_travels_with_the_releases() 
     let mut claims = new.claims();
 
     assert!(claims.admit(&alpha, 10).is_none());
-    assert_eq!(claims.take_over(&alpha).await, vec![10]);
+    assert_eq!(claims.take_over_demanded(&alpha).await, vec![10]);
     assert_eq!(
         claims.forgotten_by(&mut holder, &alpha).await,
         ProcessorForgetRequest::NAME,
@@ -396,7 +409,10 @@ async fn the_forget_that_a_holders_records_wait_for_travels_with_the_releases() 
     );
 
     claims.demand(&new.beta);
-    assert_eq!(claims.take_over(&new.beta).await, Vec::<i64>::new());
+    assert_eq!(
+        claims.take_over_demanded(&new.beta).await,
+        Vec::<i64>::new()
+    );
     assert_eq!(
         claims.forgotten_by(&mut holder, &new.beta).await,
         ProcessorClaimRequest::NAME,
@@ -405,7 +421,7 @@ async fn the_forget_that_a_holders_records_wait_for_travels_with_the_releases() 
 
     assert!(claims.admit(&gamma, 30).is_none());
     claims.demand(&gamma);
-    assert_eq!(claims.take_over(&gamma).await, vec![30]);
+    assert_eq!(claims.take_over_demanded(&gamma).await, vec![30]);
     assert_eq!(
         claims.forgotten_by(&mut holder, &gamma).await,
         ProcessorClaimRequest::NAME,
@@ -420,7 +436,7 @@ async fn the_forget_that_a_holders_records_wait_for_travels_with_the_releases() 
     );
 
     assert!(claims.admit(&delta, 40).is_none());
-    assert_eq!(claims.take_over(&delta).await, vec![40]);
+    assert_eq!(claims.take_over_demanded(&delta).await, vec![40]);
     assert_eq!(
         claims.forgotten_by(&mut holder, &delta).await,
         ProcessorForgetRequest::NAME,
