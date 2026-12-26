@@ -1552,7 +1552,7 @@ ALTER <CONNECTOR> <ENTITY> EMITTER <emitter>
   | DROP ENCODE
   | SET <envelope clause>
   | DROP <envelope clause keywords>
-  | SET PROPERTIES { '<key>' = <expression>, ... }
+  | SET PROPERTIES { <key> = <expression>, ... }
   | DROP PROPERTIES
   | SET INHERIT <inheritance>
   | DROP INHERIT
@@ -1803,7 +1803,7 @@ Emitter expressions use the same typed surface as other runtime nodes:
 Nothing [supplies the result type](filter-map-functions.md#where-the-type-comes-from) of a
 conversion or a JSON read in `VALUES` and envelope expressions, so write it after the name, as in
 `PARSE::<I64>(input.amount_text)`. A number on its own takes the type its envelope property
-declares, as in `'priority' = 5`. In `VALUES` it is an `I64` or an `F64`; write `CAST::<I32>(5)`
+declares, as in `priority = 5`. In `VALUES` it is an `I64` or an `F64`; write `CAST::<I32>(5)`
 for another type.
 
 See [Expression Functions](filter-map-functions.md) for the full function reference.
@@ -1835,15 +1835,16 @@ TO <client> [<locator>] [<entity options>]
   [TIMESTAMP <expression>]
   [DELIVER AFTER <duration>] [DELAY <duration>]
   [REPLY TO <expression>] [MESSAGE ID <expression>] [DEDUPLICATION ID <expression>]
-  [PROPERTIES { '<key>' = <expression>, … }]
+  [PROPERTIES { <key> = <expression>, … }]
 [INHERIT …] [SET …] [WHERE …] [INVOKE …]
 ```
 
 A statement writes each clause at most once, in this order, and only where the emitter's entity
 declares it; completion offers exactly the clauses the entity declares. `PROPERTIES` sets keys of
-the entity's closed property set, each at most once and in any order. A clause or key the entity
-does not declare is refused where it is written, with the entity and the clause or key named, and
-the registry refuses it again in a Model that reaches it another way. The
+the entity's closed property set, written without quotes in lower case (exact declared spelling),
+each at most once and in any order; a quoted name, another letter case, or a clause or key the
+entity does not declare is refused as a syntax error where it is written, and
+the registry refuses an undeclared clause or key again in a Model that reaches it another way. The
 [capability matrix](connector-capabilities.md) lists the clauses and properties each entity
 declares, and each entity's section below says what its transport does with them. `KAFKA TOPIC`
 declares `KEY`, `PARTITION FROM BRANCH` and `TIMESTAMP`, which [Kafka](#kafka) writes as each record's key, destination partition and create time, `PULSAR TOPIC`
@@ -2432,7 +2433,7 @@ CREATE RABBITMQ QUEUE EMITTER <name>
     [PERSISTENT]
     [MANDATORY]
     [TIMESTAMP occurred_at]
-    [PROPERTIES { '<key>' = <expression>, ... }]
+    [PROPERTIES { <key> = <expression>, ... }]
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
   FLUSH IMMEDIATE;
@@ -2478,7 +2479,7 @@ CREATE RABBITMQ EXCHANGE EMITTER <name>
     [PERSISTENT]
     [MANDATORY]
     [TIMESTAMP occurred_at]
-    [PROPERTIES { '<key>' = <expression>, ... }]
+    [PROPERTIES { <key> = <expression>, ... }]
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
   FLUSH IMMEDIATE;
@@ -2584,8 +2585,8 @@ CREATE RABBITMQ QUEUE EMITTER notifications FROM events
   PERSISTENT
   MANDATORY
   TIMESTAMP input.occurred_at
-  PROPERTIES { 'content_type' = 'application/json', 'message_id' = input.id,
-               'priority' = 5 }
+  PROPERTIES { content_type = 'application/json', message_id = input.id,
+               priority = 5 }
   INHERIT ALL
   FLUSH IMMEDIATE;
 ```
@@ -2880,7 +2881,7 @@ CREATE MQTT TOPIC EMITTER <name>
     MODE <mode>
     ENCODE USING <codec>
     [RETAIN]
-    [PROPERTIES { '<key>' = <expression>, ... }]
+    [PROPERTIES { <key> = <expression>, ... }]
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
   FLUSH IMMEDIATE;
@@ -2947,8 +2948,9 @@ so `TOPIC 'devices/+'` is refused when the emitter is created. The client's `add
 by its scheme, host and port alone, as [MQTT ingestion](ingestors.md#mqtt) describes.
 
 Write `RETAIN` after `ENCODE USING <codec>` to ask the broker to retain each publication for later
-subscribers. Optional `PROPERTIES { '<key>' = <expression>, ... }` follows `RETAIN`, or the codec
-when the flag is omitted. Each key may occur once, and every value must have its exact, required,
+subscribers. Optional `PROPERTIES { <key> = <expression>, ... }` follows `RETAIN`, or the codec
+when the flag is omitted. Write each key without quotes in lower case (exact declared spelling);
+each key may occur once, and every value must have its exact, required,
 non-sensitive type (use explicit sensitive-value leakage where intended):
 
 | Property | Exact type | Meaning |

@@ -403,9 +403,11 @@ which runs the single control-plane operation. Its lower-level runtime requests 
 `Prepare` reaches only the scheduled processor owner and creates fresh guest state while retaining
 enough stopped branch state to abort before publication. `ActivateCommittedSchedule` reaches every
 gate participant, the replicas before the owner, and applies the committed schedule there unless the
-node's own runtime applicator was faster. This ordered activation does not join the ordinary
-cluster-wide runtime-revision barrier: an owner that cannot start its fresh guests is the node that
-would keep that barrier incomplete. The background runtime applicator still owns the node's prepared
+node's own runtime applicator was faster. It applies what the receiver's own copy of the cluster state
+holds, so the leader sends it to the owner only once the owner's [application
+progress](#application-progress) shows the committed revision, and not at all when the gate opens
+before that. This ordered activation does not join the ordinary cluster-wide runtime-revision barrier:
+an owner that cannot start its fresh guests is the node that would keep that barrier incomplete. The background runtime applicator still owns the node's prepared
 and ready revision observations. `Abort` is valid only before publication and restores the retained
 branch tasks. Responses carry the complete classified failure chain. A transport success proves only
 that the receiver performed the requested action; the Raft-backed `Publishing` and `Ready` schedule
@@ -892,7 +894,10 @@ that description names no replacement revision, the materialized dependency rema
 follows its declared wait, skip or default policy; a newly published revision is opened in turn,
 for as long as the owner keeps replacing it. Neither the description nor an opening has a deadline
 of its own: each waits for the owner for as long as the owner lives
-([Liveness And Deadlines](#liveness-and-deadlines)).
+([Liveness And Deadlines](#liveness-and-deadlines)). A state checkpoint whose placement its node no
+longer serves, as after a WASM state reset replaced its generation, is refused with the same `412`. The
+claimant of a moved key then asks for the key's release again ([Claims During A WASM
+Reset](data-plane-concurrency.md#claims-during-a-wasm-reset)).
 
 A stream request can name how long it may wait for others at its receiver. The
 `x-nervix-stream-wait-nanos` request header carries what is left of that time, in nanoseconds, when
@@ -3359,6 +3364,17 @@ failed preparation: the coordinator publishes nothing, every replica keeps its c
 next scheduling pass prepares the recovery again. The process-incarnation fence and response
 envelope retain their existing ownership.
 
+A live source that cannot describe its copy, or whose described copy was replaced, makes the next
+attempt ask again: it may hold the only current state. A failed request to the destination or an
+unknown destination incarnation has the same retry outcome. A copy proven damaged by its stream
+length or digest is skipped so another replica can supply an intact copy; if none does, recovery
+records an invalid checkpoint. A source whose membership has dropped is skipped without an answer.
+A rejected earlier preparation round retries rather than reporting a missing checkpoint. A local
+copy replaced after its description also makes the destination select again, rather than treating
+that stale description as an invalid checkpoint. An interrupted transfer is retryable because a
+connection error does not prove its source copy is damaged. If the destination cannot durably
+stage its selection, it also retries instead of reporting the saved state as missing.
+
 WASM handoff and forced-recovery preparation on a passive revision validate and retain the complete
 checkpoint inventory without running guest callbacks or reading the stopped domain clock. The
 guest validates its saved bytes when `START` installs the active revision, so stopped time is not
@@ -3393,6 +3409,30 @@ replicas as soon as it appears, and, at most once every `--runtime-state-publica
 new branches of every other processor whose branches publish state and the branches a parametrizer
 partition creates, storing each lifecycle before it offers it ([Naming a new branch to its
 replicas](./data-plane-concurrency.md#naming-a-new-branch-to-its-replicas)).
+
+Before a forced takeover reads its first copy, its coordinator closes the confirmation gate on the
+destination and on every other assigned replica that is still running. A departed replica cannot
+block recovery when another running replica has the copy. A replica may still hold state even when it
+cannot take new work, so the destination need not be a replica itself. Each gate waits for
+acknowledgements already being sent to finish. The replicas keep storing newly received copies,
+but hold confirmations to the former owner across the entire unit. A rejected publication sends
+the exact discard to every participant; each then confirms its newest durable revision. If a
+publication's answer is uncertain, the coordinator commits a barrier, checks which exact moves
+reached the schedule, and discards only unpublished attempts. An error during preparation keeps
+the holds until that discard or a committed schedule installs. Installation
+fences late acknowledgements to the former owner for that checkpoint history; a later assignment to
+the same node in a new history is unaffected. The holds keep the branch list and the state it names
+consistent with what the former owner believes its replicas have saved.
+Each participant saves its hold before answering the coordinator and restores it before replica
+tasks start after a process restart. A participant checks the original schedule and saves its hold
+under the same local installation lock, so an installation cannot finish between that check and
+the durable write. The destination uses the same lock when it stages its selected copies.
+Discarding the attempt and installing the resulting schedule
+durably remove that hold. After a new leader commits its reconciliation barrier, participants
+inspect both active and saved holds, discard unpublished ones left by former leaders, and reject
+their delayed preparation requests;
+a hold for an exact committed move stays until its schedule installs.
+
 Every catch-up round of a replica synchronizes the
 owner's branch lifecycle before it installs any branch checkpoint, and the replica refuses a
 checkpoint of a branch that lifecycle does not name, as for a branch the owner has evicted.
