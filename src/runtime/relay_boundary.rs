@@ -618,7 +618,7 @@ impl RelayBoundaryFanout {
         unit: &Arc<RelayUnit>,
         key: &Option<BranchKey>,
         incarnation: Option<u64>,
-    ) -> Result<PartUse, RelayRefusal> {
+    ) -> error_stack::Result<PartUse, RelayRefusal> {
         let branches = match &self.0.units {
             RelayUnits::Unparametrized { part, .. } => {
                 return Ok(part.load().begin_use().assured(
@@ -626,10 +626,12 @@ impl RelayBoundaryFanout {
                      one",
                 ));
             }
-            RelayUnits::Parametrized { .. } => unit.branches().ok_or(RelayRefusal::Branch)?,
+            RelayUnits::Parametrized { .. } => unit
+                .branches()
+                .ok_or_else(|| Report::new(RelayRefusal::Branch))?,
         };
         let Some(key) = key else {
-            return Err(RelayRefusal::Branch);
+            return Err(Report::new(RelayRefusal::Branch));
         };
         branches.bind(unit, key, incarnation)
     }
@@ -1138,9 +1140,7 @@ impl RelayBoundaryServices {
             .units
             .get(&unit)
             .assured("the units are those of the partitioning that placed the key");
-        self.fanout
-            .bind_part(unit, key, incarnation)
-            .map_err(Report::new)
+        self.fanout.bind_part(unit, key, incarnation)
     }
 
     /// Installs where the owner of every unit runs. Whoever waits for the owner a unit had, or has a

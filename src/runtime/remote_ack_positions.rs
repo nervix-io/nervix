@@ -147,8 +147,16 @@ impl PositionLane {
 
     /// Gives `position` back, to the delivery that has waited longest for one.
     pub(super) fn take_back(&self, position: usize) {
+        #[cfg_attr(
+            nervix_lint,
+            nervix::constant(
+                fixed,
+                reason = "each returned routing position restores exactly one permit"
+            )
+        )]
+        const ONE_POSITION: usize = 1;
         match self.returned.push(position) {
-            Ok(()) => self.free.add_permits(1),
+            Ok(()) => self.free.add_permits(ONE_POSITION),
             // The seal closes the queue, and nobody takes a position any more.
             Err(PushError::Closed(_)) => {}
             Err(PushError::Full(_)) => {

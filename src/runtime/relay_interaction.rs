@@ -577,6 +577,13 @@ impl RelayInteractionSource {
     /// Leaves the relay as the drop that destroys its reader does, and releases as done every batch
     /// this source collected or that still waits for it in the relay, counting their rows as
     /// `kind`.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a drop ends a reader's relay source once and releases held batches"
+        )
+    )]
     fn release_as_done(
         &mut self,
         kind: DiscardedWorkKind,
@@ -605,6 +612,13 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
     /// Leaves every relay this interaction reads and releases as done every batch it took from
     /// them and has not handed on, as the drop that destroys its owner does, counting their rows
     /// as `kind`.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a drop ends a node's relay interaction once and releases held input"
+        )
+    )]
     pub(super) fn release_held_input_as_done(
         &mut self,
         kind: DiscardedWorkKind,
@@ -681,12 +695,7 @@ impl RelayInteractionInputs {
                 for source in &sources {
                     queues.push((source.relay.clone(), source.receiver.backlog()));
                 }
-                Some(nervix_primitives::expect_lint!(
-                    nervix::lifecycle_call,
-                    "a relay interaction registers the queues of its inputs once, as its task is \
-                     built and before it reads any of them",
-                    NodeQuiesceInputs::register(counters.clone(), queues)
-                ))
+                Some(NodeQuiesceInputs::register(counters.clone(), queues))
             }
             None => None,
         };

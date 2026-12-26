@@ -138,7 +138,7 @@ impl UnitBranches {
         unit: &Arc<RelayUnit>,
         key: &BranchKey,
         incarnation: Option<u64>,
-    ) -> Result<PartUse, RelayRefusal> {
+    ) -> error_stack::Result<PartUse, RelayRefusal> {
         let relay = &self.owner.0.relay;
         loop {
             if unit.relay().is_dropped() {
@@ -147,7 +147,7 @@ impl UnitBranches {
                 )));
             }
             let Some(partition) = self.partition() else {
-                return Err(RelayRefusal::Branch);
+                return Err(Report::new(RelayRefusal::Branch));
             };
             let incarnation = match incarnation {
                 Some(incarnation) => incarnation,
@@ -163,7 +163,7 @@ impl UnitBranches {
                 // one. A batch of the key that came after its last lifetime does.
                 let earlier = match earlier {
                     Some(earlier) if Arc::ptr_eq(earlier.unit(), unit) => Some(earlier),
-                    Some(_) | None => self.after_branches.lock().clone(),
+                    Some(_) | None => self.after_branches_part(),
                 };
                 let branch = PartBranch {
                     key: key.clone(),
@@ -190,11 +190,30 @@ impl UnitBranches {
                 used.part().adopt_capacity();
                 if unit.relay().is_dropped() {
                     partition.release_relay_part(key, relay, used.part());
-                    used.part().end(RelayEnd::Dropped);
+                    nervix_primitives::expect_lint!(
+                        nervix::lifecycle_call,
+                        "a part created after a drop is ended once immediately",
+                        used.part().end(RelayEnd::Dropped)
+                    );
                 }
             }
             return Ok(used);
         }
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the after-branches fallback part is checked synchronously under one short \
+                      lock",
+            key = "one relay unit on this node",
+            bound = "one synchronous clone of the optional fallback part; no guard crosses an \
+                     await"
+        )
+    )]
+    fn after_branches_part(&self) -> Option<RelayPart> {
+        self.after_branches.lock().clone()
     }
 
     /// Uses the part of `unit` for batches whose branch this node knows nothing of any more, and
@@ -202,6 +221,17 @@ impl UnitBranches {
     ///
     /// A capacity change and a drop say so first and then go over the parts. They look for this one
     /// under the same lock, so either they find it or it is made after they said so.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the after-branches fallback part is resolved synchronously under one short \
+                      lock",
+            key = "one relay unit on this node",
+            bound = "one synchronous check or creation of the single fallback part; no guard \
+                     crosses an await"
+        )
+    )]
     fn bind_after_branches(&self, unit: &Arc<RelayUnit>) -> PartUse {
         let mut current = self.after_branches.lock();
         if let Some(part) = &*current
@@ -221,6 +251,17 @@ impl UnitBranches {
     }
 
     /// Forgets `part`, which took batches of branches that were over, with its last use.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the after-branches fallback part is cleared synchronously when its last use \
+                      ends",
+            key = "one relay unit on this node",
+            bound = "one synchronous compare-and-clear of the single fallback part; no guard \
+                     crosses an await"
+        )
+    )]
     pub(super) fn release_after_branches(&self, part: &RelayPart) {
         let mut current = self.after_branches.lock();
         if let Some(kept) = &*current
@@ -233,7 +274,11 @@ impl UnitBranches {
     /// A part of a dropped relay, for a sender or a delivery that comes after the drop. It belongs to
     /// no branch: a relay created again under the same name may have a part there by now.
     fn use_ended_part(part: RelayPart) -> PartUse {
-        part.end(RelayEnd::Dropped);
+        nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "a part created after a drop is ended once immediately",
+            part.end(RelayEnd::Dropped)
+        );
         part.begin_use()
             .assured("a part made here has not been in its branch, so it cannot have left it")
     }

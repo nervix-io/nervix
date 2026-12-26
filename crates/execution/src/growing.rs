@@ -222,7 +222,10 @@ impl Executor {
         loop {
             nervix_primitives::task::consume_budget().await;
             // A sum past what the integer holds is larger than any class, which refuses it.
-            let both = kept.saturating_add(charge);
+            let both = match kept.checked_add(charge) {
+                Some(both) => both,
+                None => u64::MAX,
+            };
             let reserved = match longest_wait {
                 Some(longest) if both > longest => self.try_reserve(memory, both),
                 Some(_) | None => self.reserve(memory, both).await,

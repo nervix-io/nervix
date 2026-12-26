@@ -292,7 +292,7 @@ impl RelayBranchReaders {
         &self,
         key: &Option<BranchKey>,
         incarnation: u64,
-    ) -> Result<PartUse, RelayRefusal> {
+    ) -> error_stack::Result<PartUse, RelayRefusal> {
         let branches = &self.branches;
         branches
             .relay
@@ -301,6 +301,13 @@ impl RelayBranchReaders {
 
     /// The end through which one task reads the branch that `part` belongs to. The task takes over
     /// what waits here for the branch.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a branch's task attaches to its part of each relay it reads once"
+        )
+    )]
     pub(super) fn attach(&self, part: PartUse) -> RelayBranchFanIn {
         let inbox = part
             .part()
@@ -315,6 +322,13 @@ impl RelayBranchReaders {
     /// Hands the task that reads the branch of `part` what waits here for that branch's key, and
     /// says whether a task reads the branch. A batch waits here beside such a task when it came
     /// through an earlier lifetime of the key, or before this node knew the key.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a batch that came through an earlier lifetime of a branch is handed on once"
+        )
+    )]
     pub(super) fn hand_on(&self, part: &PartUse) -> bool {
         part.part()
             .hand_on_to_branch_reader(&self.branches.reader, self.hold.registration())
@@ -356,6 +370,13 @@ impl RelayBranchReaders {
 
     /// Ends the reader as the drop that destroys it does, and gives back what none of its branches
     /// took, for the caller to report and to release as done.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a reader leaves its relay once when a drop destroys it"
+        )
+    )]
     pub(super) fn depart_releasing(&self) -> Vec<RelayRecordBatch> {
         self.hold.depart_releasing()
     }

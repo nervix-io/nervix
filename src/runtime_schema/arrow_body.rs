@@ -306,6 +306,12 @@ impl RelayBodyWriter {
     /// The room the body of `part`, some rows of a larger batch, takes at most. The part's columns
     /// share the buffers of the whole batch, so what they occupy says nothing about the part. Its
     /// own rows hold `payload` bytes, and the writer adds its framing to them.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "Arrow arrays supply their data buffers to size the framing beside values"
+        )
+    )]
     pub(crate) fn estimate_part(
         self,
         part: &RuntimeRecordBatch,

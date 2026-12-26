@@ -852,7 +852,9 @@ impl Runtime {
         drop(place);
         nervix_primitives::select! {
             biased;
-            all_taken = line.take() => drop(all_taken),
+            all_taken = line.take() => {
+                let _ = all_taken.assured("nobody else closes the line made here");
+            }
             () = sender.gone() => {
                 for share in &shares {
                     drop(share.offer());

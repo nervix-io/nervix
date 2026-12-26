@@ -17,7 +17,7 @@
 )]
 
 use error_stack::Report;
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::ClusterNodeName;
 use nervix_primitives::{
     publication::ArcSwap,
@@ -25,11 +25,6 @@ use nervix_primitives::{
 };
 
 use super::{OutboundTargets, PoolClass, TransportError, TransportState};
-
-/// The turns of one peer: as many as the peer has relay streams, so a delivery that has its turn
-/// finds a stream.
-const TURNS_PER_PEER: usize =
-    PoolClass::Relay.connections_per_peer() * PoolClass::Relay.stream_slots_per_connection();
 
 /// One delivery's turn to ask a peer to take its batch, until it is dropped.
 #[must_use]
@@ -46,8 +41,13 @@ pub(super) struct RelayTurns {
 
 impl RelayTurns {
     pub(super) fn new() -> Self {
+        // As many turns as the peer has relay streams, so a delivery that has its turn finds one.
+        let turns_per_peer = PoolClass::Relay
+            .connections_per_peer()
+            .checked_mul(PoolClass::Relay.stream_slots_per_connection())
+            .assured("a peer's relay stream slots fit in usize");
         Self {
-            places: StdArc::new(Semaphore::new(TURNS_PER_PEER)),
+            places: StdArc::new(Semaphore::new(turns_per_peer)),
         }
     }
 }

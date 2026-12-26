@@ -3797,6 +3797,14 @@ impl RuntimeMetrics {
         }
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "resolves and caches one relay or branch's retained metric series once per \
+                      ownership lifetime"
+        )
+    )]
     pub(crate) fn resolve_relay_metrics(
         &self,
         domain: &DomainName,

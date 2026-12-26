@@ -27,15 +27,6 @@
         reason = "every batch of a processor is taken by its branch's own task here"
     )
 )]
-#![cfg_attr(
-    nervix_lint,
-    nervix::context(
-        bounded,
-        key = "one branch of one processor unit",
-        bound = "taking or leaving one offer; no guard crosses an await",
-        reason = "a branch's task leaves the offer through which its unit lets the branch read"
-    )
-)]
 
 use std::{
     future::{Future, poll_fn},
@@ -315,7 +306,7 @@ impl UnitRelays {
                     debug!(
                         relay = relay.relay.as_str(),
                         scope = %BranchScope::from(key),
-                        error = %refusal,
+                        error = %format_args!("{refusal:#}"),
                         "a processor branch has no part of a relay it reads yet"
                     );
                     task.reading.put_back(offer);
@@ -442,6 +433,15 @@ struct OfferedReading {
     let_go: bool,
 }
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        bounded,
+        key = "one branch of one processor unit",
+        bound = "taking or leaving one offer; no guard crosses an await",
+        reason = "a branch's task leaves the offer through which its unit lets the branch read"
+    )
+)]
 impl ReadingOffer {
     fn leave(&self, let_go: bool) -> oneshot::Receiver<BranchReading> {
         let (begin, reading) = oneshot::channel();

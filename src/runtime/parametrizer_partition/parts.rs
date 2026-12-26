@@ -387,13 +387,24 @@ impl BranchParts {
         };
         for relay in relays {
             if let Some(part) = self.relay_part(&relay) {
-                part.follow(standing);
+                nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "a branch changes standing only on a partition table decision, not per batch",
+                    part.follow(standing)
+                );
             }
         }
     }
 
     /// End every relay part of this incarnation as `end` says. They stay here until the container
     /// goes, and each is ended outside its lock, as in [`Self::follow`].
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a domain stop ends each branch's relay parts once"
+        )
+    )]
     pub(super) fn end_relay_parts(&self, end: RelayEnd) {
         let relays = self.0.held.lock().relays();
         for relay in relays {

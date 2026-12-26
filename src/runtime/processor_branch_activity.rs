@@ -25,15 +25,6 @@
         reason = "a processor's branch records every batch it takes"
     )
 )]
-#![cfg_attr(
-    nervix_lint,
-    nervix::context(
-        bounded,
-        key = "one branch of one processor unit",
-        bound = "replacing one key and one instant; no guard crosses an await",
-        reason = "the branch's task records its input while its unit reads the record"
-    )
-)]
 
 use nervix_primitives::sync::{
     atomic::{AtomicU64, Ordering},
@@ -96,6 +87,15 @@ pub(super) struct LatestInput {
 /// The record of the latest input one branch of a processor unit took. The branch's task keeps it
 /// current, and the unit reads it.
 #[derive(Debug)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        bounded,
+        key = "one branch of one processor unit",
+        bound = "replacing one key and one instant; no guard crosses an await",
+        reason = "the branch's task records its input while its unit reads the record"
+    )
+)]
 pub(in crate::runtime) struct BranchActivity {
     latest: blocking::Mutex<LatestInput>,
     /// The revision of the unit's lifecycle, which every branch of the unit advances.

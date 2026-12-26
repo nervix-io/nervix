@@ -1437,7 +1437,11 @@ pub(in crate::runtime) async fn run_processor_unit(
             final_lifecycle.store(&restore_context, &template, Some(&parts))
         );
         match stored {
-            Ok(()) => moves.settle_installed(&runtime_handle, &domain, &parts, &relays),
+            Ok(()) => nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "a unit that ends settles its installed claims once",
+                moves.settle_installed(&runtime_handle, &domain, &parts, &relays)
+            ),
             Err(error) => warn!(
                 domain = domain.as_str(),
                 processor = processor.as_str(),

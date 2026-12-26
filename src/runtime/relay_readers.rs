@@ -907,6 +907,13 @@ impl RelayRuntimeFanIn {
     /// Ends this reader's registration as the drop that destroys the reader does, and gives back
     /// the batches it has not taken, for the caller to report and to release as done. Those of a
     /// relay the same drop destroys are not among them: that relay reports what it held.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a reader leaves its relay once when a drop destroys it"
+        )
+    )]
     pub(super) fn depart_releasing(&mut self) -> Vec<RelayRecordBatch> {
         self.hold.depart_releasing()
     }

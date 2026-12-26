@@ -33,6 +33,14 @@ use super::*;
 use crate::runtime::processor_parts::BranchEntry;
 
 /// What a unit decides with about the batches that wait with it.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        lifecycle,
+        reason = "a unit decides about a batch only while no task reads the batch's branch, which \
+                  ends as the branch begins to read"
+    )
+)]
 pub(super) struct WaitingInput<'a> {
     pub(super) context: &'a ProcessorRuntimeContext,
     pub(super) template: &'a Arc<BranchTemplate>,
@@ -56,6 +64,13 @@ pub(super) enum Attention {
 type NewBranchBuild = error_stack::Result<PreparedProcessorBranch, ProcessorBranchTaskError>;
 
 /// The opening of the branch of `found`, a batch the unit accepted at `accepted_at`.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        lifecycle,
+        reason = "a waiting batch's branch is opened once in its lifetime"
+    )
+)]
 pub(super) struct BranchOpening {
     found: FoundInput,
     accepted_at: Timestamp,

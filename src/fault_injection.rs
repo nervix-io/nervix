@@ -2611,6 +2611,16 @@ impl FaultInjection {
         pause.wait_until_released().await;
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "a scenario-owned relay fanout pause records delivery once at fanout \
+                      completion",
+            key = "one test domain",
+            bound = "one keyed lookup; the guard drops before return"
+        )
+    )]
     pub(crate) fn mark_owner_relay_fanout_complete(&self, domain: &DomainName) {
         let key = domain.as_str().to_ascii_lowercase();
         if let Some(pause) = self.inner.owner_relay_fanout_pauses.get(&key) {

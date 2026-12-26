@@ -973,13 +973,17 @@ impl RelayPart {
         {
             return Some(metrics.handle.clone());
         }
-        let handle = runtime_metrics.resolve_relay_metrics(
-            &owned.domain,
-            &owned.relay,
-            self.0.unit.unit(),
-            owned.node.as_ref(),
-            RELAY_BUFFER_DIRECTION_CONCRETE,
-            Some(branch.fingerprint),
+        let handle = nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "a branch part resolves and caches its metric series once per unit ownership lifetime",
+            runtime_metrics.resolve_relay_metrics(
+                &owned.domain,
+                &owned.relay,
+                self.0.unit.unit(),
+                owned.node.as_ref(),
+                RELAY_BUFFER_DIRECTION_CONCRETE,
+                Some(branch.fingerprint),
+            )
         );
         contents.metrics = Some(PartMetrics {
             owned,
@@ -1335,7 +1339,11 @@ impl RelayPart {
             return;
         };
         match &self.0.branch {
-            Some(branch) => branches.release(&branch.key, self),
+            Some(branch) => nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "a part whose last use ended leaves its branch once",
+                branches.release(&branch.key, self)
+            ),
             None => branches.release_after_branches(self),
         }
     }
