@@ -192,6 +192,8 @@ declare -A scenario_verdict_symptoms=(
         negative-acknowledgements emitter-failures'
     [interrupted-copy]='payments-forgotten copy-abandoned duplicate-records missing-records
         changed-records unexpected-records negative-acknowledgements emitter-failures'
+    [interrupted-takeover]='payments-forgotten takeover-reset duplicate-records missing-records
+        changed-records unexpected-records negative-acknowledgements emitter-failures'
     [traded-keys]='records-stalled change-not-ended misplaced-records window-results
         duplicate-records missing-records changed-records unexpected-records
         negative-acknowledgements emitter-failures'
@@ -271,6 +273,7 @@ image_ref=""
 binding_image_ref=""
 scenario="baseline"
 node_count=3
+nodes_option_set=false
 record_count=24
 artifact_root="target/chaos"
 run_id=""
@@ -399,6 +402,7 @@ while [[ "$#" -gt 0 ]]; do
                 || "${scenario}" == new-keys || "${scenario}" == paused-endpoint \
                 || "${scenario}" == paused-subscriber || "${scenario}" == crowded-relays \
                 || "${scenario}" == interrupted-copy \
+                || "${scenario}" == interrupted-takeover \
                 || "${scenario}" == wasm-replica-loss \
                 || "${scenario}" == wasm-reset-owner-loss ]]; then
                 record_count=180
@@ -453,8 +457,9 @@ while [[ "$#" -gt 0 ]]; do
             shift 2
             ;;
         --nodes)
-            [[ "$#" -ge 2 ]] || setup_error '--nodes requires 1 or 3'
+            [[ "$#" -ge 2 ]] || setup_error '--nodes requires 1, 3 or 4'
             node_count="$2"
+            nodes_option_set=true
             shift 2
             ;;
         --records)
@@ -684,6 +689,7 @@ load_replay_settings() {
     replay_repo_digests="$(jq -r '.resolved_repo_digests' "${manifest}")"
     image_ref="$(jq -r '.requested_image' "${manifest}")"
     node_count=3
+nodes_option_set=false
     record_count="$(jq -r '.fixtures.input.records' "${manifest}")"
     mixed_duration="$(jq -r '.duration_seconds' "${replay_dir}/mixed/plan.json" 2>/dev/null)" || mixed_duration=""
     [[ "${mixed_duration}" =~ ^[0-9]{1,6}$ ]] \
@@ -752,7 +758,7 @@ case "${scenario}" in
     reset-moving-keys) ;;
     crowded-links) ;;
     held-rows | resumed-owner | backup-moving-keys) ;;
-    interrupted-copy) ;;
+    interrupted-copy | interrupted-takeover) ;;
     kept-connections | kept-records | node-file-failure) ;;
     *) setup_error "unknown scenario: ${scenario}" ;;
 esac
@@ -774,8 +780,15 @@ if ((${#expected_failure_symptoms[@]} > 0)); then
             || setup_error "${scenario} names no symptom ${expected_symptom}; it names $(paste -sd ' ' - <<<"${scenario_symptoms}")"
     done
 fi
-[[ "${node_count}" == "1" || "${node_count}" == "3" ]] \
-    || setup_error '--nodes must be 1 or 3'
+if [[ "${scenario}" == interrupted-takeover ]]; then
+    if [[ "${nodes_option_set}" != true ]]; then
+        node_count=4
+    fi
+    [[ "${node_count}" == "4" ]] || setup_error 'interrupted-takeover requires --nodes 4'
+else
+    [[ "${node_count}" == "1" || "${node_count}" == "3" ]] \
+        || setup_error '--nodes must be 1 or 3'
+fi
 if [[ "${connector_metrics}" == true ]]; then
     [[ "${node_count}" == 3 && "${record_count}" =~ ^[0-9]+$ && "${record_count}" -ge 3 ]] \
         || setup_error '--connector-metrics requires three nodes and at least three records'
@@ -853,7 +866,7 @@ case "${scenario}" in
     reset-moving-keys) recovery_scenario=true ;;
     crowded-links) recovery_scenario=true ;;
     held-rows | resumed-owner) recovery_scenario=true ;;
-    interrupted-copy) recovery_scenario=true ;;
+    interrupted-copy | interrupted-takeover) recovery_scenario=true ;;
     kept-connections | kept-records) recovery_scenario=true ;;
 esac
 if [[ "${node_settings_scenario}" == true ]]; then
@@ -894,7 +907,7 @@ case "${scenario}" in
     kept-connections | node-file-failure) uses_pumba=false ;;
 esac
 if [[ "${scenario}" != baseline && "${scenario}" != backup && "${scenario}" != backup-cycles && "${scenario}" != rolling-restart && "${scenario}" != leader-crash && "${scenario}" != cluster-restart && "${scenario}" != stateful && "${scenario}" != endpoints && "${scenario}" != binding-endpoints && "${scenario}" != lifetimes && "${scenario}" != domain-time && "${scenario}" != stopped-intake && "${scenario}" != stopped-rate-limit && "${scenario}" != stopped-poll && "${scenario}" != alteration-handover && "${scenario}" != correlator-comparison && "${scenario}" != returning-branch && "${scenario}" != moved-branch && "${scenario}" != traded-keys && "${scenario}" != reset-moving-keys && "${scenario}" != paused-endpoint && "${scenario}" != stopped-requests && "${scenario}" != iceberg-commit-drop && "${scenario}" != kept-connections \
-    && "${scenario}" != cbor-decimal && "${node_count}" != 3 ]]; then
+    && "${scenario}" != cbor-decimal && "${scenario}" != interrupted-takeover && "${node_count}" != 3 ]]; then
     setup_error "${scenario} requires --nodes 3"
 fi
 # A database-failure run fills a database volume; without --fault it fills the node database's.
@@ -1245,6 +1258,7 @@ export CHAOS_NODE_COUNT="${node_count}"
 if [[ "${scenario}" == pause-resume || "${scenario}" == replaced-owner \
     || "${scenario}" == returned-replica || "${scenario}" == interrupted-copy \
     || "${scenario}" == resumed-owner \
+    || "${scenario}" == interrupted-takeover \
     || "${fault}" == *-pause ]]; then
     export CHAOS_NODE_UNAVAILABILITY_TIMEOUT=15s
     if [[ "${scenario}" != domain-time ]]; then
@@ -1314,7 +1328,7 @@ case "${scenario}" in
         # One record a second keeps the bounded fixture flowing until the client has ended.
         load_interval_ms=1000
         ;;
-    interrupted-copy)
+    interrupted-copy | interrupted-takeover)
         # One record a second keeps the fixture flowing until every payment was sent again.
         load_interval_ms=1000
         ;;
@@ -1405,7 +1419,7 @@ if [[ "${scenario}" == wasm-replica-loss || "${scenario}" == wasm-reset-owner-lo
     export CHAOS_STATE_SNAPSHOT_INTERVAL=1s
     export CHAOS_REPLICA_COUNT=1
 fi
-if [[ "${scenario}" == interrupted-copy ]]; then
+if [[ "${scenario}" == interrupted-copy || "${scenario}" == interrupted-takeover ]]; then
     # One state replica is the node whose copy the run interrupts, and a one-second snapshot interval
     # saves the deduplicator's state before the run takes its node away.
     export CHAOS_STATE_SNAPSHOT_INTERVAL=1s
@@ -1694,8 +1708,11 @@ prepare_mixed_experiment() {
 }
 
 compose_args=(--project-name "${project_name}" --file "${compose_file}" --profile tools)
-if [[ "${node_count}" == "3" ]]; then
+if ((node_count >= 3)); then
     compose_args+=(--profile three-node)
+fi
+if [[ "${node_count}" == "4" ]]; then
+    compose_args+=(--file "${script_dir}/compose.four-node.yaml")
 fi
 if [[ "${scenario}" != "baseline" ]]; then
     compose_args+=(--profile rolling)
@@ -1983,14 +2000,20 @@ prepare_image_evidence() {
     run_bounded 30 docker run --rm --entrypoint /bin/sh "${image_id}" -eu -c \
         'test -x /usr/local/bin/nervix-deadlock-report' \
         || setup_error "diagnostic image '${image_ref}' does not package an executable nervix-deadlock-report"
-    local number
-    for number in 1 2 3; do
+    local number deadlock_nodes=3
+    if ((node_count > deadlock_nodes)); then
+        deadlock_nodes="${node_count}"
+    fi
+    for ((number = 1; number <= deadlock_nodes; number++)); do
         mkdir -p "${artifact_dir}/deadlock/node-${number}"
         # The image's user records the evidence, and the controller reads it back.
         chmod 0777 "${artifact_dir}/deadlock/node-${number}"
     done
     export CHAOS_DEADLOCK_DIR="${artifact_dir}/deadlock"
     compose_args+=(--file "${script_dir}/compose.diagnostic.yaml")
+    if [[ "${node_count}" == "4" ]]; then
+        compose_args+=(--file "${script_dir}/compose.diagnostic.four-node.yaml")
+    fi
     # The dollars in this jq filter are jq variables, not shell expansion.
     # shellcheck disable=SC2016
     update_manifest '.diagnostic = {selection: $selection, evidence: "deadlock",
@@ -2200,7 +2223,7 @@ finish() {
         done < <(docker container ls --quiet --filter "label=io.nervix.chaos.run=${run_id}" \
             --filter label=io.nervix.chaos.role=node 2>/dev/null)
     fi
-    if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == moved-partition || "${scenario}" == moved-rows || "${scenario}" == relocated-chain || "${scenario}" == restarted-replica || "${scenario}" == stopped-confirmations || "${scenario}" == stopped-retry || "${scenario}" == hostname-handover || "${scenario}" == backup-moving-keys || "${scenario}" == kept-records || "${scenario}" == interrupted-copy || "${scenario}" == crowded-sender ]]; then
+    if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == moved-partition || "${scenario}" == moved-rows || "${scenario}" == relocated-chain || "${scenario}" == restarted-replica || "${scenario}" == stopped-confirmations || "${scenario}" == stopped-retry || "${scenario}" == hostname-handover || "${scenario}" == backup-moving-keys || "${scenario}" == kept-records || "${scenario}" == interrupted-copy || "${scenario}" == interrupted-takeover || "${scenario}" == crowded-sender ]]; then
         local heal_prefix=network
         if [[ "${scenario}" == partition-recovery ]]; then
             heal_prefix=partition
@@ -2476,6 +2499,7 @@ finish() {
             || "${scenario}" == credential-renewal || "${scenario}" == crowded-relays \
             || "${scenario}" == many-rows || "${scenario}" == crowded-links \
             || "${scenario}" == interrupted-copy \
+            || "${scenario}" == interrupted-takeover \
             || "${scenario}" == wasm-replica-loss || "${scenario}" == wasm-reset-owner-loss \
             || "${scenario}" == crowded-sender ]]; then
             # A graceful stop, the key failures, an observed handoff, a moved partition, the moved
@@ -2647,7 +2671,7 @@ finish() {
             for case_directory in stale former-owner restart stateful stateful/database-failure repartition endpoints lifetimes domain-time mixed graceful-stop \
                 stopped-intake stopped-rate-limit stopped-poll alteration-handover key-failures correlator-comparison window-result cbor-decimal window-terminal returning-branch moved-branch replaced-owner returned-replica replaced-state observed-handoff moved-partition moved-rows relocated-chain traded-keys new-keys reset-moving-keys backup-moving-keys paused-endpoint stopped-requests stopped-confirmations stopped-retry iceberg-commit-drop paused-subscriber inferencer-errors state-defaults slow-replica wasm-replica-loss wasm-reset-owner-loss crowded-relays crowded-sender capability-roll parameter-return \
                 restarted-replica \
-                many-rows crowded-links interrupted-copy \
+                many-rows crowded-links interrupted-copy interrupted-takeover \
                 parameter-live prerequisite-refusal credential-renewal kept-connections kept-records resumed-owner \
                 resumed-owner/pause \
                 node-file-failure/upload node-file-failure/replica node-file-failure/restore moved-timers; do
@@ -2905,13 +2929,21 @@ select_run_network() {
     export CHAOS_NODE_1_ADDRESS="${prefix}.11"
     export CHAOS_NODE_2_ADDRESS="${prefix}.12"
     export CHAOS_NODE_3_ADDRESS="${prefix}.13"
+    export CHAOS_NODE_4_ADDRESS="${prefix}.14"
     export CHAOS_NAME_SERVER_ADDRESS="${prefix}.10"
     # The dollars in this jq filter are jq variables, not shell expansion.
     # shellcheck disable=SC2016
-    update_manifest '.network = {subnet: $subnet, dynamic_range: $range, node_addresses: {"nervix-1": $one, "nervix-2": $two, "nervix-3": $three}}' \
-        --arg subnet "${CHAOS_SUBNET}" --arg range "${CHAOS_DYNAMIC_RANGE}" \
-        --arg one "${CHAOS_NODE_1_ADDRESS}" --arg two "${CHAOS_NODE_2_ADDRESS}" \
-        --arg three "${CHAOS_NODE_3_ADDRESS}"
+    if [[ "${node_count}" == "4" ]]; then
+        update_manifest '.network = {subnet: $subnet, dynamic_range: $range, node_addresses: {"nervix-1": $one, "nervix-2": $two, "nervix-3": $three, "nervix-4": $four}}' \
+            --arg subnet "${CHAOS_SUBNET}" --arg range "${CHAOS_DYNAMIC_RANGE}" \
+            --arg one "${CHAOS_NODE_1_ADDRESS}" --arg two "${CHAOS_NODE_2_ADDRESS}" \
+            --arg three "${CHAOS_NODE_3_ADDRESS}" --arg four "${CHAOS_NODE_4_ADDRESS}"
+    else
+        update_manifest '.network = {subnet: $subnet, dynamic_range: $range, node_addresses: {"nervix-1": $one, "nervix-2": $two, "nervix-3": $three}}' \
+            --arg subnet "${CHAOS_SUBNET}" --arg range "${CHAOS_DYNAMIC_RANGE}" \
+            --arg one "${CHAOS_NODE_1_ADDRESS}" --arg two "${CHAOS_NODE_2_ADDRESS}" \
+            --arg three "${CHAOS_NODE_3_ADDRESS}"
+    fi
     if [[ "${own_name_server}" == true ]]; then
         # shellcheck disable=SC2016
         update_manifest '.network.name_server_address = $address' \
@@ -2959,8 +2991,11 @@ generate_tls() {
         -out "${tls_dir}/ca.pem" \
         >"${artifact_dir}/diagnostics/openssl-ca.txt" 2>&1
 
-    local number
-    for number in 1 2 3; do
+    local number tls_nodes=3
+    if ((node_count > tls_nodes)); then
+        tls_nodes="${node_count}"
+    fi
+    for ((number = 1; number <= tls_nodes; number++)); do
         issue_interconnect_certificate "${cluster_id}" "node-${number}" "nervix-${number}" \
             "${artifact_dir}/diagnostics/openssl-nodes.txt"
     done
@@ -3122,7 +3157,7 @@ traffic_metrics_ready() {
     assert_metric_total "${artifact_dir}/public/metrics-nervix-1.txt" "${input_end}" \
         'direction="sent"' 'physical_node_id="node-1"' 'relay="chaos_records"' \
         'target="chaos_ingestor"' >/dev/null 2>&1 || return 1
-    if [[ "${node_count}" == "3" ]]; then
+    if ((node_count >= 3)); then
         assert_metric_total "${artifact_dir}/public/metrics-nervix-2.txt" "${input_end}" \
             'direction="received"' 'physical_node_id="node-2"' 'relay="chaos_records"' \
             'target="chaos_records"' 'target_kind="RELAY"' >/dev/null 2>&1 || return 1
@@ -3215,7 +3250,7 @@ fi
 if [[ "${own_name_server}" == true ]]; then
     resolve_tool_image name_server "${CHAOS_NAME_SERVER_IMAGE}"
 fi
-if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == backup-fault || "${scenario}" == restore-fault || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == moved-partition || "${scenario}" == moved-rows || "${scenario}" == relocated-chain || "${scenario}" == restarted-replica || "${scenario}" == stopped-confirmations || "${scenario}" == stopped-retry || "${scenario}" == hostname-handover || "${scenario}" == backup-moving-keys || "${scenario}" == kept-records || "${scenario}" == interrupted-copy || "${scenario}" == crowded-sender ]]; then
+if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == backup-fault || "${scenario}" == restore-fault || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == moved-partition || "${scenario}" == moved-rows || "${scenario}" == relocated-chain || "${scenario}" == restarted-replica || "${scenario}" == stopped-confirmations || "${scenario}" == stopped-retry || "${scenario}" == hostname-handover || "${scenario}" == backup-moving-keys || "${scenario}" == kept-records || "${scenario}" == interrupted-copy || "${scenario}" == interrupted-takeover || "${scenario}" == crowded-sender ]]; then
     resolve_tool_image nettools "${CHAOS_NETTOOLS_IMAGE}"
 fi
 # A recorded tool image is the one its recorded image ID names in a store of the recording kind, or
@@ -3298,7 +3333,7 @@ if [[ "${uses_pumba}" == true ]]; then
     elif [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${fault}" == *-partition \
         || "${scenario}" == mixed-instability || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == moved-partition || "${scenario}" == moved-rows || "${scenario}" == relocated-chain \
         || "${scenario}" == restarted-replica || "${scenario}" == stopped-confirmations || "${scenario}" == stopped-retry || "${scenario}" == hostname-handover || "${scenario}" == kept-records \
-        || "${scenario}" == interrupted-copy || "${scenario}" == crowded-sender ]]; then
+        || "${scenario}" == interrupted-copy || "${scenario}" == interrupted-takeover || "${scenario}" == crowded-sender ]]; then
         pumba_preflight=(netem --duration 1s --target 192.0.2.1 loss --percent 100 impossible-chaos-preflight-target)
     fi
     run_bounded 30 docker run --rm \
@@ -3308,7 +3343,7 @@ if [[ "${uses_pumba}" == true ]]; then
         >"${artifact_dir}/diagnostics/pumba-docker-preflight.txt" 2>&1 \
         || setup_error 'Pumba cannot access the selected Docker daemon'
 fi
-if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == backup-fault || "${scenario}" == restore-fault || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == moved-partition || "${scenario}" == moved-rows || "${scenario}" == relocated-chain || "${scenario}" == restarted-replica || "${scenario}" == stopped-confirmations || "${scenario}" == stopped-retry || "${scenario}" == hostname-handover || "${scenario}" == kept-records || "${scenario}" == interrupted-copy || "${scenario}" == crowded-sender ]]; then
+if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == backup-fault || "${scenario}" == restore-fault || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == moved-partition || "${scenario}" == moved-rows || "${scenario}" == relocated-chain || "${scenario}" == restarted-replica || "${scenario}" == stopped-confirmations || "${scenario}" == stopped-retry || "${scenario}" == hostname-handover || "${scenario}" == kept-records || "${scenario}" == interrupted-copy || "${scenario}" == interrupted-takeover || "${scenario}" == crowded-sender ]]; then
     # Pumba's netem and iptables faults must take effect on this worker's kernel and heal on SIGTERM.
     network_preflight_status=0
     run_bounded 120 "${script_dir}/network-faults.sh" preflight --run-id "${run_id}" \
@@ -3611,6 +3646,8 @@ elif [[ "${scenario}" == moved-rows ]]; then
     scenario_topics=(chaos_rows_input chaos_rows_output)
 elif [[ "${scenario}" == interrupted-copy ]]; then
     scenario_topics=(chaos_interrupted_input chaos_interrupted_output)
+elif [[ "${scenario}" == interrupted-takeover ]]; then
+    scenario_topics=(chaos_takeover_input chaos_takeover_output)
 elif [[ "${scenario}" == traded-keys ]]; then
     scenario_topics=(chaos_traded_ack_input chaos_traded_no_ack_input chaos_traded_readings chaos_traded_pairs)
     # One partition for each partition of the parametrizer's larger count.
@@ -3690,12 +3727,18 @@ compose up --detach nervix-1
 wait_for "nervix-1 readiness and listeners" 120 probe_node nervix-1
 node_names=(node-1)
 node_hosts=(nervix-1)
-if [[ "${node_count}" == "3" ]]; then
+if ((node_count >= 3)); then
     compose up --detach nervix-2 nervix-3
     wait_for "nervix-2 readiness and listeners" 120 probe_node nervix-2
     wait_for "nervix-3 readiness and listeners" 120 probe_node nervix-3
     node_names+=(node-2 node-3)
     node_hosts+=(nervix-2 nervix-3)
+fi
+if [[ "${node_count}" == "4" ]]; then
+    compose up --detach nervix-4
+    wait_for "nervix-4 readiness and listeners" 120 probe_node nervix-4
+    node_names+=(node-4)
+    node_hosts+=(nervix-4)
 fi
 wait_for "public cluster status for ${node_count} node(s)" 120 cluster_status_ready
 phase "committed cluster parameter installation"
@@ -3911,7 +3954,7 @@ if [[ "${scenario}" == domain-time ]]; then
 fi
 
 phase "public placement evidence"
-if [[ "${node_count}" == "3" ]]; then
+if ((node_count >= 3)); then
     if [[ "${scenario}" != ingestor-instances-owner-crash ]]; then
         domain_cli_command \
             'RELOCATE INGESTOR chaos_ingestor ONTO NODE node-1 IGNORE PREFERENCES;' \
@@ -3953,7 +3996,7 @@ jq -n \
     --arg ingestor "${expected_ingestor_owner}" \
     --arg relay "${expected_relay_owner}" \
     --arg emitter "${expected_emitter_owner}" \
-    --argjson crosses_nodes "$([[ "${node_count}" == "3" ]] && printf true || printf false)" \
+    --argjson crosses_nodes "$( ((node_count >= 3)) && printf true || printf false )" \
     '{
       ingestor_owner: $ingestor,
       relay_owner: $relay,
@@ -4179,6 +4222,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=interrupted-copy-scenario.sh
         source "${script_dir}/interrupted-copy-scenario.sh"
         run_interrupted_copy
+    elif [[ "${scenario}" == interrupted-takeover ]]; then
+        # shellcheck source=interrupted-takeover-scenario.sh
+        source "${script_dir}/interrupted-takeover-scenario.sh"
+        run_interrupted_takeover
     elif [[ "${scenario}" == traded-keys ]]; then
         # shellcheck source=traded-keys-scenario.sh
         source "${script_dir}/traded-keys-scenario.sh"
@@ -4438,7 +4485,7 @@ if [[ "${scenario}" == "baseline" ]]; then
     assert_metric_total "${artifact_dir}/public/metrics-nervix-1.txt" "${input_end}" \
         'direction="sent"' 'physical_node_id="node-1"' 'relay="chaos_records"' \
         'target="chaos_ingestor"'
-    if [[ "${node_count}" == "3" ]]; then
+    if ((node_count >= 3)); then
         assert_metric_total "${artifact_dir}/public/metrics-nervix-2.txt" "${input_end}" \
             'direction="received"' 'physical_node_id="node-2"' 'relay="chaos_records"' \
             'target="chaos_records"' 'target_kind="RELAY"'
@@ -4457,8 +4504,8 @@ if [[ "${scenario}" == "baseline" ]]; then
     jq \
         --argjson records "${input_end}" \
         --arg source_metrics "public/metrics-nervix-1.txt" \
-        --arg relay_metrics "public/metrics-nervix-$([[ "${node_count}" == "3" ]] && printf 2 || printf 1).txt" \
-        --arg emitter_metrics "public/metrics-nervix-$([[ "${node_count}" == "3" ]] && printf 3 || printf 1).txt" \
+        --arg relay_metrics "public/metrics-nervix-$( ((node_count >= 3)) && printf 2 || printf 1 ).txt" \
+        --arg emitter_metrics "public/metrics-nervix-$( ((node_count >= 3)) && printf 3 || printf 1 ).txt" \
         '.traffic_records = $records
          | .traffic_evidence = [$source_metrics, $relay_metrics, $emitter_metrics]' \
         "${artifact_dir}/results/remote-path.json" >"${remote_path_tmp}"
@@ -4482,7 +4529,7 @@ if [[ "${scenario}" == "baseline" ]]; then
         --argjson accepted_records "${input_end}" \
         --argjson observed_records "${output_end}" \
         --argjson producer_exit_code "${producer_status}" \
-        --argjson remote_path "$([[ "${node_count}" == "3" ]] && printf true || printf false)" \
+        --argjson remote_path "$( ((node_count >= 3)) && printf true || printf false )" \
         '{
           verdict: "pass",
           run_id: $run_id,
