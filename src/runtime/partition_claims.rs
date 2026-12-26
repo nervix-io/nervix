@@ -63,6 +63,9 @@ mod key_location;
 
 pub(super) use key_location::LocatedKey;
 
+#[cfg(test)]
+#[path = "partition_claims_replaced_state_tests.rs"]
+mod replaced_state_tests;
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "partition_claims_shuttle_tests.rs"]
 mod shuttle_tests;
@@ -441,6 +444,45 @@ impl<I> PartitionClaimant<I> {
     /// holder. The key's first input claims it again.
     pub(super) fn abandon_offered(&mut self, key: &BranchKey) {
         self.claiming.shift_remove(key);
+    }
+
+    /// Takes the input parked for every key `selects` names, for a unit that answers it before the
+    /// keys settle. Each key keeps its place here without input and settles like one that a
+    /// statement asked for. `installed` says whether the claim of a key installed its state here.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the owner's predicates read only its own branch registry and the keys it is \
+                      given, which it holds exclusively"
+        )
+    )]
+    pub(super) fn take_parked(
+        &mut self,
+        selects: impl Fn(&BranchKey) -> bool,
+        installed: impl Fn(&BranchKey) -> bool,
+    ) -> Vec<I> {
+        let mut taken = Vec::new();
+        for (key, waiting) in &mut self.parked {
+            if !selects(key) {
+                continue;
+            }
+            let inputs = std::mem::take(waiting);
+            if installed(key) {
+                let counted = self.installed_inputs.min(inputs.len());
+                self.installed_inputs = self
+                    .installed_inputs
+                    .checked_sub(counted)
+                    .verified("the line above takes no more than the whole count");
+            }
+            taken.extend(inputs);
+        }
+        self.parked_inputs = self
+            .parked_inputs
+            .checked_sub(taken.len())
+            .verified("the parked count includes every input a key parked");
+        // Input of a key that the unit installed and lost again can still count as installed.
+        self.installed_inputs = self.installed_inputs.min(self.parked_inputs);
+        taken
     }
 
     /// Settles every claim whose key `installed` says has its state here while no input of the key
@@ -879,8 +921,10 @@ enum ClaimStepWait {
     /// The return of this owner of a holder, which left the membership, or the domain's next
     /// installed revision, which names the holder's next owner.
     Owner(ClusterNodeName),
-    /// The next state assignment this node publishes, which publishes the identities of states.
-    Assignment,
+    /// The next state assignment this node publishes, which publishes the identities of states, or
+    /// the domain's next installed revision. As a node applies a schedule it does both, in this
+    /// order, and publishes the previous assignments again when it can't apply it.
+    Application,
     /// A change of what one of these holding units publishes about the transition, or the
     /// domain's next installed revision, which can move them.
     Holders(BTreeSet<Unit>),
@@ -963,6 +1007,16 @@ pub(super) enum PartitionClaimError {
     Fetch { unit: Unit, branch: BranchScope },
     #[error("the released state of {branch} could not be installed under this unit")]
     Install { branch: BranchScope },
+    #[error(
+        "unit {unit:?} released {branch} with WASM guest state of a lifetime that this node has \
+         yet to apply"
+    )]
+    UnappliedLifetime { unit: Unit, branch: BranchScope },
+    #[error(
+        "unit {unit:?} released {branch} with WASM guest state of a lifetime that this node knows \
+         to be replaced"
+    )]
+    ReplacedLifetime { unit: Unit, branch: BranchScope },
     #[error("the branch of a released key could not be restored here ({branch})")]
     Restore { branch: BranchScope },
     #[error("the released row of {branch} is not a row of the relay's schema")]
@@ -1364,13 +1418,15 @@ impl Runtime {
     /// Before each attempt the step subscribes to every announcement that ends a cause it may fail
     /// on, so one that comes while the attempt runs takes the step again. A topology that changed
     /// or a unit with no owner waits for the domain's next installed revision; a state identity
-    /// not published yet for the next published state assignment; a holder that cannot answer yet,
-    /// or holders that hold indistinguishable copies, for what those holders publish to change. A
-    /// request or fetch that fails on the way was sent again by the transport already, so one that
-    /// reaches here ended with its owner's run, taken again at once, or with its membership.
-    /// Membership can drop an owner for a moment and list it again while it stays the owner, so
-    /// such a step waits for the owner's return or for a revision that names the unit's next owner.
-    /// Every other failure fails the same way however often it is tried, so the step returns it.
+    /// not published yet, or WASM guest state of a lifetime that only the holder's node applied, for
+    /// this node to go on applying the schedule; a holder that cannot answer yet, one that released
+    /// WASM guest state which was replaced since, or holders that hold indistinguishable copies,
+    /// for what those holders publish to change. A request or fetch that fails on the way was sent
+    /// again by the transport already, so one that reaches here ended with its owner's run, taken
+    /// again at once, or with its membership. Membership can drop an owner for a moment and list it
+    /// again while it stays the owner, so such a step waits for the owner's return or for a revision
+    /// that names the unit's next owner. Every other failure fails the same way however often it is
+    /// tried, so the step returns it.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1442,10 +1498,11 @@ impl Runtime {
                         () = returned => true,
                     }
                 }
-                ClaimStepWait::Assignment => {
+                ClaimStepWait::Application => {
                     nervix_primitives::select! {
                         biased;
                         () = ended.cancelled() => false,
+                        () = revision_changed(&mut revisions) => true,
                         changed = assignments.changed() => {
                             changed.verified("the runtime that announces lives while it runs a unit");
                             true
@@ -1494,7 +1551,16 @@ impl Runtime {
             PartitionClaimError::TopologyChanged { .. }
             | PartitionClaimError::UnitUnowned { .. } => ClaimStepWait::Revision,
             PartitionClaimError::Install { .. } if error.contains::<StateIdentityError>() => {
-                ClaimStepWait::Assignment
+                ClaimStepWait::Application
+            }
+            PartitionClaimError::UnappliedLifetime { .. } => ClaimStepWait::Application,
+            // The released state was replaced, by a WASM state reset for example. Its holder answers
+            // the release again, with what it holds now.
+            PartitionClaimError::ReplacedLifetime { unit, .. } => {
+                ClaimStepWait::Holders(BTreeSet::from([*unit]))
+            }
+            PartitionClaimError::Fetch { unit, .. } if released_state_is_gone(error) => {
+                ClaimStepWait::Holders(BTreeSet::from([*unit]))
             }
             PartitionClaimError::Request { unit, .. } | PartitionClaimError::Fetch { unit, .. } => {
                 match RetryEnd::of(error) {
@@ -1587,6 +1653,18 @@ impl Runtime {
         }
         joined
     }
+}
+
+/// Whether a released checkpoint could not be fetched because its holder's node no longer serves the
+/// placement it was released under.
+fn released_state_is_gone(error: &Report<PartitionClaimError>) -> bool {
+    if let Some(request) = error.downcast_ref::<RequestError>() {
+        return request.is_stream_precondition_change();
+    }
+    matches!(
+        error.downcast_ref::<RemoteOperationFailure>(),
+        Some(RemoteOperationFailure::Unavailable { .. })
+    )
 }
 
 /// Resolves once the domain installs a revision after the subscription was taken or last seen;
@@ -2150,6 +2228,42 @@ mod tests {
             vec![(zeta, VecDeque::from([2]))],
             "the input of a claim that ended unsettled stays parked"
         );
+    }
+
+    /// A unit can take back the input of keys before their claims settle, to refuse it. The claims go
+    /// on: later input of the same keys waits for them as before, and no other key's input moves.
+    #[test]
+    fn input_taken_from_waiting_keys_frees_its_places_and_leaves_their_claims_in_flight() {
+        let mut claimant = PartitionClaimant::new(2);
+        let [beta, xi, zeta] = ["beta", "xi", "zeta"].map(tenant);
+        claimant.catalog_read(BTreeMap::from(
+            [&beta, &xi, &zeta].map(|key| (key.fingerprint(), Unit::partition(1))),
+        ));
+        claimant.admit(beta.clone(), 1);
+        claimant.claim_installed(&beta);
+        claimant.park_installed(beta.clone(), 2);
+        claimant.park_installed(beta.clone(), 3);
+        claimant.admit(zeta.clone(), 4);
+        claimant.admit(xi.clone(), 5);
+        assert!(claimant.is_full());
+
+        assert_eq!(
+            claimant.take_parked(|key| *key != zeta, |key| *key == beta),
+            vec![1, 2, 3, 5]
+        );
+        assert!(
+            !claimant.is_full(),
+            "the input that was taken holds no place"
+        );
+        assert_eq!(claimant.claiming(), 3, "a claim goes on without its input");
+        assert_eq!(claimant.waiting(), 3);
+
+        claimant.park_installed(beta.clone(), 6);
+        assert_eq!(claimant.installed_claim_settled(&beta), VecDeque::from([6]));
+        assert_eq!(claimant.claim_settled(&xi), VecDeque::new());
+        assert_eq!(claimant.claim_settled(&zeta), VecDeque::from([4]));
+        assert!(!claimant.is_full());
+        assert_eq!(claimant.waiting(), 0);
     }
 
     #[test]

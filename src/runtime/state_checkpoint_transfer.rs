@@ -29,8 +29,8 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_checkpoint_replication::taken_over_revision;
 use nervix_execution::{ChargedBytes, Executor, MemoryClass};
 use nervix_interconnect::{
-    FetchStateCheckpoint, StateCheckpointRead, StateSnapshotEnvelope, StreamHandlerError,
-    StreamingResponse,
+    FetchStateCheckpoint, RemoteOperationFailure, RemoteOperationSubject, StateCheckpointRead,
+    StateSnapshotEnvelope, StreamHandlerError, StreamingResponse,
 };
 use nervix_models::ClusterNodeName;
 use nervix_primitives::sync::Arc;
@@ -287,6 +287,12 @@ pub(crate) fn envelope_of(metadata: CheckpointMetadata) -> StateSnapshotEnvelope
     }
 }
 
+/// The refusal of a checkpoint whose placement this node does not serve.
+fn not_assigned(placement: &RuntimeStatePlacement) -> Report<RemoteOperationFailure> {
+    let subject = RemoteOperationSubject::state(&placement.to_remote());
+    Report::new(RemoteOperationFailure::unavailable(subject))
+}
+
 fn metadata_of(descriptor: &StateSnapshotEnvelope) -> CheckpointMetadata {
     CheckpointMetadata {
         lineage: descriptor.lineage,
@@ -339,7 +345,9 @@ impl Runtime {
 
     /// Stream what `request` reads to `node`, the node that sent it. The state handle is selected
     /// at admission. Only the exact revision requested satisfies the stream: no request may
-    /// silently receive a different one.
+    /// silently receive a different one. A placement this node no longer serves, such as one a
+    /// WASM state reset replaced, refuses the stream as a changed precondition, so its requester
+    /// can ask for what replaced it.
     pub(crate) async fn stream_state_checkpoint(
         &self,
         node: &ClusterNodeName,
@@ -347,14 +355,12 @@ impl Runtime {
     ) -> Result<StreamingResponse, Report<StreamHandlerError>> {
         let placement = RuntimeStatePlacement::from_remote(request.placement)
             .map_err(StreamHandlerError::with_cause)?;
-        let admitted = self
-            .resolve_state_replication_request(&placement)
-            .ok_or_else(|| {
-                Report::new(StreamHandlerError::new(format!(
-                    "this node is not assigned {placement}"
-                )))
-            })?
-            .asked_by(node);
+        let Some(admitted) = self.resolve_state_replication_request(&placement) else {
+            return Err(
+                not_assigned(&placement).change_context(StreamHandlerError::PreconditionChanged)
+            );
+        };
+        let admitted = admitted.asked_by(node);
         let source = self
             .owned_checkpoint_source(
                 &self.inner.executor,
@@ -561,20 +567,6 @@ impl Runtime {
         descriptor: &StateSnapshotEnvelope,
         read: StateCheckpointRead,
     ) -> error_stack::Result<ReceivedCopy, StateReplicationError> {
-        self.receive_state_checkpoint_into(target, placement, placement, descriptor, read)
-            .await
-    }
-
-    /// [`Self::receive_state_checkpoint`], storing what `target` holds of `placement` as a copy of
-    /// `into`, this node's placement of the same state, as a key that moved between units is.
-    pub(super) async fn receive_state_checkpoint_into(
-        &self,
-        target: &ClusterNodeName,
-        placement: &RuntimeStatePlacement,
-        into: &RuntimeStatePlacement,
-        descriptor: &StateSnapshotEnvelope,
-        read: StateCheckpointRead,
-    ) -> error_stack::Result<ReceivedCopy, StateReplicationError> {
         let dispatcher = self.inner.remote_dispatcher.load_full().ok_or_else(|| {
             Report::new(StateReplicationError::DispatcherUnavailable {
                 target: target.clone(),
@@ -592,7 +584,7 @@ impl Runtime {
             None
         };
         let into = ReceivedAs {
-            placement: into,
+            placement,
             metadata: metadata_of(descriptor),
         };
         self.receive_checkpoint_from(target, placement, into, descriptor, read, local)
@@ -601,7 +593,8 @@ impl Runtime {
 
     /// Receive the released revision `descriptor` names of a partition key's `placement` from
     /// `holder` into this node's store, as a copy of `into`. A holder on this node that still holds
-    /// the revision copies it from itself; any other holder serves it over the interconnect.
+    /// the revision copies it from itself, and one that no longer serves `placement` refuses it;
+    /// any other holder serves it over the interconnect.
     ///
     /// The copy leaves the holder's history for the one in which this node forms the state of
     /// `into`, under the revision [`taken_over_revision`] gives it.
@@ -621,7 +614,10 @@ impl Runtime {
             None => true,
         };
         let mut source = None;
-        if local && let Some(admitted) = self.resolve_state_replication_request(placement) {
+        if local {
+            let Some(admitted) = self.resolve_state_replication_request(placement) else {
+                return Err(not_assigned(placement).change_context(failure()));
+            };
             source = self
                 .owned_checkpoint_source(
                     &self.inner.executor,
@@ -693,7 +689,6 @@ impl Runtime {
             .await
             .change_context_lazy(filing)
     }
-
     /// Receive the revision `descriptor` names into this node's store as `into` says, from `local`
     /// when this node holds it, and otherwise from `target` over the interconnect.
     async fn receive_checkpoint_from(

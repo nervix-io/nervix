@@ -691,8 +691,11 @@ input resumes. Nothing in this waits for a replica or a disk. An owner lost befo
 leaves the new lifetime empty, and the next owner starts it with a fresh guest, which is the same
 state.
 
-Accepted input drains before the stop boundary, and its buffered output and acknowledgements are
-finalized once. Work still suspended on materialized state is discarded and negatively acknowledged.
+Input that has reached the owner drains before the stop boundary, and its buffered output and
+acknowledgements are finalized once. Input that a relay had accepted by then and hands over later
+waits, and runs once in the fresh lifetime; see [Input During A
+Reset](./wasm-state.md#input-during-a-reset). Work still suspended on materialized state is discarded
+and negatively acknowledged.
 Timeout handles and remaining guest-local capabilities are not copied into the fresh lifetime. A
 pre-publication failure reports an ordinary reset failure with the old lifetime still usable. A
 post-publication failure reports a committed but unusable reset; retrying the same stable request

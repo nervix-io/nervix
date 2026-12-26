@@ -403,9 +403,11 @@ which runs the single control-plane operation. Its lower-level runtime requests 
 `Prepare` reaches only the scheduled processor owner and creates fresh guest state while retaining
 enough stopped branch state to abort before publication. `ActivateCommittedSchedule` reaches every
 gate participant, the replicas before the owner, and applies the committed schedule there unless the
-node's own runtime applicator was faster. This ordered activation does not join the ordinary
-cluster-wide runtime-revision barrier: an owner that cannot start its fresh guests is the node that
-would keep that barrier incomplete. The background runtime applicator still owns the node's prepared
+node's own runtime applicator was faster. It applies what the receiver's own copy of the cluster state
+holds, so the leader sends it to the owner only once the owner's [application
+progress](#application-progress) shows the committed revision, and not at all when the gate opens
+before that. This ordered activation does not join the ordinary cluster-wide runtime-revision barrier:
+an owner that cannot start its fresh guests is the node that would keep that barrier incomplete. The background runtime applicator still owns the node's prepared
 and ready revision observations. `Abort` is valid only before publication and restores the retained
 branch tasks. Responses carry the complete classified failure chain. A transport success proves only
 that the receiver performed the requested action; the Raft-backed `Publishing` and `Ready` schedule
@@ -895,7 +897,10 @@ that description names no replacement revision, the materialized dependency rema
 follows its declared wait, skip or default policy; a newly published revision is opened in turn,
 for as long as the owner keeps replacing it. Neither the description nor an opening has a deadline
 of its own: each waits for the owner for as long as the owner lives
-([Liveness And Deadlines](#liveness-and-deadlines)).
+([Liveness And Deadlines](#liveness-and-deadlines)). A state checkpoint whose placement its node no
+longer serves, as after a WASM state reset replaced its generation, is refused with the same `412`. The
+claimant of a moved key then asks for the key's release again ([Claims During A WASM
+Reset](data-plane-concurrency.md#claims-during-a-wasm-reset)).
 
 A stream request can name how long it may wait for others at its receiver. The
 `x-nervix-stream-wait-nanos` request header carries what is left of that time, in nanoseconds, when

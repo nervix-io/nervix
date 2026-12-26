@@ -95,16 +95,12 @@ impl CapturedInferencer {
             .reserve(MemoryClass::Bulk, working.max(1))
             .await
             .change_context(SnapshotStagingError::Admission)?;
+        let stored_under = opened.revision;
         let (snapshot, charge) = opened
             .view
             .inspect(charge, move |bytes, charge, cancellation| {
-                let snapshot = Snapshot::decode(bytes.to_vec(), limit, cancellation)
+                let snapshot = Snapshot::decode(bytes.to_vec(), stored_under, limit, cancellation)
                     .change_context(SnapshotStagingError::Read)?;
-                // A snapshot states the revision it was published at. A unit that took it over
-                // from another unit can keep it under a greater one.
-                if snapshot.revision > opened.revision {
-                    return Err(Report::new(SnapshotStagingError::Read));
-                }
                 Ok::<_, Report<SnapshotStagingError>>((snapshot, charge))
             })
             .await??;
@@ -115,8 +111,10 @@ impl CapturedInferencer {
             .split(limit)
             .change_context(SnapshotStagingError::Admission)?;
         drop(excess);
+        // The branch goes on from the revision its copy is stored under. The one in the copy can be
+        // earlier, when the branch published it before another partition took the branch over.
         Ok(Some(Self {
-            revision: opened.revision,
+            revision: stored_under,
             source: Source::Stored(branch),
             charge: Some(retained),
         }))

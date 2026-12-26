@@ -38,7 +38,7 @@ Restore](./backup-and-restore.md) owns the archive's statements, sections and li
 | --- | --- | --- |
 | Vocabulary | Inferencer Models and state facts | The state declaration: the state schema's name, the `INITIALIZE` value and the `SAVE` output of every field, and the `INPUTS` bindings that read a field whole; `InferencerModelFingerprint`, the identity of one model binding and its declarations; the typed state summary a description reports; the reset causes a forced recovery records. |
 | Language | Plexus | The `STATE SCHEMA`, `INITIALIZE` and `SAVE` clauses of `CREATE INFERENCER` and its `state.<field>` input bindings, their canonical text and completion, `SHOW CREATE INFERENCER`, `DESCRIBE INFERENCER` and `SHOW INFERENCER ... STATE`, lowered into Models. |
-| Engines and infrastructure | The inferencer snapshot frame (`src/inferencer_state_snapshot.rs`) | The one current frame: its signature, the revision, the branch incarnation, ordered tensor shapes and exact float bits, the conservative footprint every bound is derived from, and typed refusals of a frame it does not recognize. |
+| Engines and infrastructure | The inferencer snapshot frame (`src/inferencer_state_snapshot.rs`) | The one current frame: its signature, the revision it was published at and the revisions it can be stored under, the branch incarnation, ordered tensor shapes and exact float bits, the conservative footprint every bound is derived from, and typed refusals of a frame it does not recognize. |
 | Engines and infrastructure | The runtime state store | Writing a snapshot under its placement, the durability barrier, the latest-snapshot index, keeping a replaced snapshot readable for as long as something holds it, and removing snapshots of a replaced placement. |
 | Engines and infrastructure | The interconnect | The branch-local runtime-state kind tag `6`, its placement envelope, checkpoint descriptions and bulk fetches, unit observation for descriptions and owner pages for state inspection. |
 | Engines and infrastructure | The backup archive | The inferencer state descriptor and the raw `state.bin` section of ordered little-endian `F32` bits. |
@@ -77,7 +77,10 @@ sequence for each branch key. The branch belongs to one partition of its
 When the partition count changes, the partition the new count places a key in claims the key with
 its tensors, as it claims the key's other state, before the key's next record runs; see [Changing
 the partition count](./relay.md#changing-the-partition-count) and [Branch-Owned
-Runtime](./branch-owned-runtime.md).
+Runtime](./branch-owned-runtime.md). A key can come back to a partition that still stores an earlier
+snapshot of it. The snapshot that comes with the key is then stored under a later revision than that
+one, as [Checkpoint replication](./data-plane-concurrency.md#checkpoint-replication) describes, and
+the branch goes on with the tensors it brought.
 
 The committed schedule gives each unit one owner and zero or more replicas. Only the owner runs the
 branch and publishes its tensors. A replica keeps durable copies of the owner's generations. The
@@ -152,11 +155,11 @@ state](./data-plane-concurrency.md#periodically-snapshotted-branch-state).
 A branch that is created reads the newest snapshot of its placement before it admits any work: the
 newest on the node's own storage, which is also where a planned handoff or a forced recovery left
 the copy it transferred. The snapshot is decoded as a charged job behind the node's data-path
-semaphore; its revision must not be greater than the revision it is stored under, and its tensors
-must have exactly the declared shapes. The two revisions differ when the branch's partition took the
-snapshot over from another partition and [stored it under a greater
-one](./data-plane-concurrency.md#checkpoint-replication). The branch then compares the snapshot's
-incarnation with its own:
+semaphore, and its tensors must have exactly the declared shapes. It names the revision it was
+published at. That can be an earlier one than it is stored under, when another partition published
+it and the key moved here since. The branch goes on from the revision the snapshot is stored under,
+which is the one its replicas know. A snapshot that names a later revision than that is refused. The
+branch then compares the snapshot's incarnation with its own:
 
 - the same incarnation: the branch continues from the restored generation;
 - an earlier incarnation: the branch starts from `INITIALIZE`, and the generation is withdrawn by
@@ -207,7 +210,8 @@ never reopens them. A node that did not apply that schedule while the domain ran
 does. See [Checkpoint Identity](./shutdown.md#checkpoint-identity).
 
 Within one placement, the revision orders generations. The owner stamps each publication with the
-next revision of its placement, and a restored branch continues from the revision it restored.
+next revision of its placement, and a restored branch continues from the revision its snapshot is
+stored under.
 For replication and recovery, that local revision is paired with the committed owner history. A
 restarted owner can resume from an older local save without letting a replica's higher number from
 the previous run hide its new tensors. A former owner that rejoins with a high-numbered old tensor
@@ -219,14 +223,15 @@ still decides which node may run the inferencer.
 ### The Frame
 
 A snapshot is the 16-byte signature `INFERENCER STATE` followed by an rkyv archive of the revision
-and, for a branch that has state, its incarnation and one entry per state field, in the state
-schema's field order:
+it was published at and, for a branch that has state, its incarnation and one entry per state field,
+in the state schema's field order:
 the tensor's shape and its values, every `F32` bit preserved, signed zeros and NaN payloads
 included. An evicted branch's snapshot carries no branch. A frame with another signature fails with
 an instruction to recreate the stored state; there is no second frame version and no conversion.
 
-Decoding checks the frame length against its bound before alignment, the archived lengths before
-allocating any owned tensor, and the decoded tensors before installation. Encoding and decoding run
+Decoding checks the frame length against its bound before alignment, the frame's revision against
+the one it is stored under and the archived lengths before allocating any owned tensor, and the
+decoded tensors before installation. Encoding and decoding run
 behind the node's data-path semaphore under a bulk memory charge of twice the snapshot footprint, the two
 representations held at once, and check cancellation between tensors.
 
@@ -448,8 +453,8 @@ Nervix guarantees:
 6. **No state across identities.** A tensor-state lifetime is never reopened under another model
    binding, state declaration, schema or branch incarnation.
 7. **Nothing lost by a planned move or a graceful stop.** A planned handoff carries the state of
-   every input the source admitted, and a graceful stop persists the final generation before it
-   completes.
+   every input the source admitted, a key that moves to another partition takes its state along, and
+   a graceful stop persists the final generation before it completes.
 
 Nervix does not provide, and these limits apply:
 
@@ -481,6 +486,7 @@ nodes with interleaved records of two branches, and through checks over the prod
 | Restart and graceful stop | `inferencer_state.feature` "Stateful inferencer snapshots preserve interleaved branch sums across a cluster restart"; `inferencer_state_lifecycle.feature` "Stateful inference resumes both interleaved branch sums after STOP and START"; `inferencer_state_handoff.feature` "A graceful cluster stop writes the final inference generation of both branches" |
 | No state across identities | `inferencer_state_lifecycle.feature` "Recreating an inferencer starts both branch sums from INITIALIZE", "TTL eviction starts returning inferencer branches from INITIALIZE" and "Capacity eviction cannot restore a previous inferencer lifetime after restart"; `inferencer_state_rebinding.feature` "Rebinding resets both branches while uploads, unchanged versions and refused models preserve them" |
 | Planned handoff | `inferencer_state_handoff.feature` "Relocating a stateful inferencer moves both branch sums exactly", "A drained owner hands both inferencer branch sums to its successor" and "An entity-paused alteration upstream of a stateful inferencer keeps both branch sums"; the Shuttle check `shuttle_inferencer_publication_keeps_captured_tensors_stable_through_handoff_freeze`; the owner tests `a_handoff_carries_an_inferencer_publication_newer_than_its_stored_snapshot` and `a_handoff_without_a_routed_inferencer_state_carries_the_stored_snapshot` |
+| A key that moves to another partition | `parametrizer_repartition.feature` "Growing a running branch continues each moved key's inference state", "A branch that began anew in another partition keeps its inference state when it comes back" and "A backup cut before a moved key's inference state is claimed restores the state in the key's partition under the new count"; the owner tests `a_branch_goes_on_from_a_copy_stored_under_a_later_revision_than_its_own`, `a_copy_stored_under_an_earlier_revision_than_its_own_is_refused` and `a_cut_archives_a_taken_over_branch_at_the_revision_its_unit_stores` |
 | Owner loss and fencing | `inferencer_state_lifecycle.feature` "A promoted inference replica continues both branches from at least their confirmed checkpoints"; `inferencer_state_handoff.feature` "Losing the owner without a replica restarts both branches from INITIALIZE and reports the lost lifecycle" and "A returning former owner is fenced and receives its successor's sums when ownership moves back"; `inferencer_state_rebinding.feature` "The state a rebound model carries survives the loss of its owner"; the owner test `forced_recovery_resets_an_inferencer_branch_without_surviving_tensors_to_initial`, for a branch whose lifecycle survives without its tensors; the [`stateful` chaos scenarios](./cluster-chaos.md#stateful), whose `chaos_running` count after the fault must hold at least each branch's records before the milestone; the [`replaced-state` chaos scenario](./cluster-chaos.md#replaced-state), whose sums after the loss go on from what the rebound model carried |
 | Acknowledgements | `inferencer_state_acknowledgement.feature` "A stateful inferencer acknowledges every record of the batches it admits", "Records a promoted inference replica emits are acknowledged to their source" and "A stateful inferencer's source stays unacknowledged until its emitter's broker takes the results" |
 | Every replica gets the generation it was offered | `inferencer_state_replicas.feature` "Two replicas take a copy of both branches in every publication interval of an inferencer that takes batches all the time, on 3 nodes"; the Shuttle checks `shuttle_replicas_fetch_the_copy_they_were_told_of_while_the_branch_goes_on` and `shuttle_an_ownership_move_and_a_node_that_leaves_take_no_described_copy_away`; the owner tests in `src/runtime/inferencer_state_tests.rs` and `the_first_replica_fetches_the_copy_it_was_told_of_after_the_second_one_asked` |

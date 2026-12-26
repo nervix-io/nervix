@@ -428,17 +428,21 @@ async fn an_offered_copy_of_an_ended_lifetime_is_not_installed() {
     assert_eq!(end_of(offer).await, PartitionKeyOfferEnd::Keep);
 }
 
-/// A WASM state reset gives up the offered claims it finds in flight, and only those.
+/// A WASM state reset gives up the offered claims it finds in flight, and only those: a key that is
+/// offered once the unit let go of the reset is claimed again.
 #[nervix_primitives::test]
 async fn a_reset_gives_up_the_offered_claims_in_flight() {
     let beta = tenant("beta");
     let (unit, _partition) = unit_using(&[&beta]);
     let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
     let offer = claims.offer(&beta);
-    claims.moves.give_up_offered_claims();
+    claims
+        .moves
+        .follow_reset(Some(WasmStateResetScope::AllBranches));
     let answered = claims.answered_claim().await;
     claims.assert_given_up(answered);
     assert_eq!(end_of(offer).await, PartitionKeyOfferEnd::Keep);
+    claims.moves.follow_reset(None);
 
     let after = claims.offer(&beta);
     claims.install_offered().await;
@@ -545,7 +549,7 @@ async fn a_unit_frozen_by_a_planned_move_takes_no_offered_key() {
         PartitionKeyOfferEnd::Keep,
         "the unit took the key up, and its claim failed without a holder"
     );
-    drop_unit(processor).await;
+    processor.discard().await;
 }
 
 /// The unit's task takes no key while its domain is paused, and takes it once the domain runs.
@@ -581,5 +585,5 @@ async fn a_unit_of_a_paused_domain_takes_no_offered_key() {
         PartitionKeyOfferEnd::Keep,
         "the unit took the key up, and its claim failed without a holder"
     );
-    drop_unit(processor).await;
+    processor.discard().await;
 }

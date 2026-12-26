@@ -1841,6 +1841,7 @@ mod tests {
     use crate::runtime::{backup_capture_fence, encode_branch_lru_snapshot};
 
     mod guest_saves;
+    mod stored_inferencers;
 
     impl Runtime {
         /// Takes the instant of a quiesced cut of `domain` and keeps it, so that a test sees what
@@ -1962,7 +1963,12 @@ mod tests {
             super::super::ScheduledStateAssignment {
                 checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
                 identity: super::super::ScheduledStateIdentity {
-                    inferencer_model: None,
+                    inferencer_model: match kind {
+                        ModelKind::Inferencer => Some(
+                            nervix_models::InferencerModelFingerprint::from_digest([5; 32]),
+                        ),
+                        _ => None,
+                    },
                     schema_fingerprint: SchemaFingerprint::from_digest([4; 32]),
                     wasm_state_generations: Some(nervix_models::WasmStateGenerations::first()),
                 },
