@@ -1148,6 +1148,13 @@
           "run": ["resumed-owner"]
         },
         {
+          "id": "lost-relay-owner",
+          "shard": 9,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Loop-Free Graph 11: a step writing into a relay whose owner died stalls failover on an upstream relay hold and loses unacknowledged records",
+          "run": ["lost-relay-owner"]
+        },
+        {
           "id": "moved-relay-order",
           "shard": 13,
           "budget_minutes": 12,

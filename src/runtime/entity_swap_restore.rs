@@ -1402,6 +1402,9 @@ impl Runtime {
             ))
             .await;
         }
+        if let Some(services) = restore.published.relay_services.get(&relay) {
+            RelayBoundaryServices::adopt_deferred_owner_deliveries(services);
+        }
     }
 
     async fn stop_restored_relay_owners(

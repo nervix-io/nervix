@@ -749,10 +749,30 @@ queues the rollback stops:
 - every consumer registration a previous task had is restored, and the state identities and relay
   capacities the swap staged are discarded, so the domain keeps what it last published.
 
-Only the routes to a node that a forced recovery took relays from stay ended once the holds of a
-swap fail. That node is thought to be gone, and a delivery that went on waiting for it would stand
-in the way of the next try too ([Data-Plane
-Concurrency](data-plane-concurrency.md#the-holds-of-a-schedule-swap)).
+When a forced-recovery swap moves a relay unit off a remote owner that is gone, the swap arms
+deferred lost-owner handoff on that relay before stopping any graph node or engaging stage holds
+(`Runtime::begin_lost_owner_handoffs`). Any unadmitted delivery destined for the departed owner —
+whether from a graph node the swap replaces (junction, processor, reingestor, or error arm) or from
+a staying graph node whose upstream relay would otherwise fill up behind it — is handed over to the
+relay's services on this node (`DeferredOwnerDeliveries`) with its acknowledgement share, transit
+admission, and held-memory accounting intact, so the producer unblocks immediately and the swap
+finishes on the first try without stalling for `ENTITY_GATE_DEADLINE` or
+`REMOTE_RELAY_TOTAL_TIMEOUT`.
+
+Once the swap publishes the replacement owner routes and releases its holds, the relay's drainer
+delivers the deferred batches in per-branch FIFO order to the replacement owner (whether local on
+this server or remote on a third server), while post-swap producer batches for the same branch wait
+outside the relay's gates until the earlier deferred batches have been admitted. Each deferred batch
+counts in the relay's transit totals (`RelayTransit`) until admitted by the replacement owner (or
+settled on relay drop or teardown), so `STOP` and domain drains wait for it without the swap's own
+downstream-progress check mistaking it for a stuck relay.
+
+If a forced-recovery swap fails and rolls back after some deliveries were deferred or some stage
+routes were fenced, rollback keeps every deferred batch safely held (never refusing it), parks the
+drainer without any timer on route publication, peer return, drop/retirement, or node stop, and
+reopens fresh routing generations for any fenced units (`RelayBoundaryServices::reopen_fenced_routes`)
+before releasing its holds. The next swap try publishes the replacement owner and drains the held
+rows once ([Data-Plane Concurrency](data-plane-concurrency.md#the-holds-of-a-schedule-swap)).
 
 State that only the previous execution reads, a deduplicator keyspace whose key changed or the
 state of a relay that is no longer materialized, is deleted only once nothing else of the swap can
