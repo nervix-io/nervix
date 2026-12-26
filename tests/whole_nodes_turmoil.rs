@@ -5,6 +5,10 @@
 //! - **Depends on.** The complete server composition, native client, and the Turmoil scenario driver.
 //! - **Must not know.** The internal representation of the stores the restarted node reopens.
 
+// The whole-node simulation spawns whole nodes, so this test target checks the same nested types
+// as the server's library.
+#![recursion_limit = "512"]
+
 #[path = "whole_nodes_turmoil/broken_transfer.rs"]
 mod broken_transfer;
 #[path = "whole_nodes_turmoil/credential_reload.rs"]

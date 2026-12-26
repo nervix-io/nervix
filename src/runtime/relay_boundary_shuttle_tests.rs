@@ -693,7 +693,10 @@ fn holds_through_a_failed_swap(partitions: NonZeroU16, failed: FailedSwap) {
 
         let kept = relay.kept_readers();
         let hold = relay
-            .held_in(Some(unit), RelayHold::EntriesAndArrivals)
+            .held_in(
+                (unit != Unit::SINGLE).then_some(unit),
+                RelayHold::EntriesAndArrivals,
+            )
             .await;
         let read_before = match failed {
             FailedSwap::StoppedTheReader | FailedSwap::WithdrewTheReader => {

@@ -2018,6 +2018,7 @@ pub(super) struct FreezingMove {
 impl FreezingMove {
     /// Freezes `unit` on `runtime`'s node once the unit has no work left. A unit that still has
     /// some stays as it is, and its move would look again once that work ended.
+    #[cfg(any(feature = "testing", feature = "shuttle"))]
     pub(super) fn begin(runtime: &Runtime, unit: &DomainNodeUnitRef) -> Option<Self> {
         Self::begin_closing(runtime, unit, &[])
     }

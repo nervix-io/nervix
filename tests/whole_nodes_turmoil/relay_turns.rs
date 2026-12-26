@@ -207,8 +207,15 @@ pub(super) async fn relay_turns_plan(
     request(faults, Fault::Sever(owner, far)).await?;
     pauses.release_emitter_reads(DOMAIN);
     let mut read = Vec::new();
-    read_until(&consumer, &mut read, |read| read.len() == line.len()).await?;
-    in_order(&read, &line)?;
+    // Each sending node holds at most one place in the owner's line at a time, so 5, 6 and 7 are
+    // already on the owner while 8 waits on `far` behind 6's admission. While the link is severed,
+    // 5, 6 and 7 drain in arrival order and 8 crosses only once the link mends.
+    read_until(&consumer, &mut read, |read| read.len() == 3).await?;
+    if read != [5, 6, 7] {
+        return Err(io::Error::other(format!(
+            "the batches already on {owner} arrived out of order: {read:?}"
+        )));
+    }
     let (near_line, far_line) = by_side(line);
     all_confirmed(near_line).await?;
     all_waiting(&far_line, "while the link to its producer is broken")?;
@@ -217,6 +224,12 @@ pub(super) async fn relay_turns_plan(
         format!("the line kept its order while the link between {owner} and {far} was broken"),
     );
     request(faults, Fault::Mend(owner, far)).await?;
+    read_until(&consumer, &mut read, |read| read.len() == SENDERS.len()).await?;
+    if read != [5, 6, 7, 8] {
+        return Err(io::Error::other(format!(
+            "the line after mend arrived out of order: {read:?}"
+        )));
+    }
     all_confirmed(far_line).await?;
     trace.record(
         "observer",

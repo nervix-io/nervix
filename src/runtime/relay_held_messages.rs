@@ -24,6 +24,18 @@ use nervix_primitives::time::uuid_v7;
 
 use super::*;
 
+/// How a relay handles batches that a dropping reader gives up.
+#[derive(Debug, Clone)]
+enum DepartureCapture {
+    /// The relay is live; a dropping reader reports what it did not take itself.
+    Open,
+    /// A drop is destroying this relay together with its readers; collect what departing readers
+    /// give up so the relay reports every batch once.
+    Capturing(OrdSet<RelayMessageSpan>),
+    /// Destruction already collected and reported everything the relay held.
+    Discarded,
+}
+
 /// A relay's single publication of its currently held message ranges. Each batch the relay stored
 /// has one entry here, shared by the readers on this node that have not taken it and by its
 /// deliveries to other nodes that have not ended. A reader leaves this ownership when it takes the
@@ -33,9 +45,9 @@ pub(super) struct RelayHeldMessages {
     origin: [u8; 16],
     next: AtomicU64,
     live: ArcSwapOption<OrdMap<u64, RelayMessageSpan>>,
-    /// Opened only while destroying this relay's dependent consumers. Its contents are the
-    /// queued copies the consumers returned during that destruction.
-    departures: ArcSwapOption<OrdSet<RelayMessageSpan>>,
+    /// Opened while destroying this relay's dependent consumers, and closed as discarded once
+    /// `discard` has taken every live and departed range.
+    departures: ArcSwap<DepartureCapture>,
     /// The node's line for what relays hold, resolved when the relay was bound. Each batch this
     /// relay holds counts in it for as long as its hold lives.
     held: nervix_execution::HeldLine,
@@ -64,7 +76,7 @@ impl RelayHeldMessages {
             origin: uuid_v7().into_bytes(),
             next: AtomicU64::new(0),
             live: ArcSwapOption::from(Some(StdArc::new(OrdMap::new()))),
-            departures: ArcSwapOption::empty(),
+            departures: ArcSwap::from_pointee(DepartureCapture::Open),
             held: memory.line(nervix_models::HeldMemoryHolder::Relays),
             waiting: memory.line(nervix_models::HeldMemoryHolder::WaitingForRoom),
             pool: crate::runtime_schema::HeldArrowPool::new(memory.clone()),
@@ -137,9 +149,9 @@ impl RelayHeldMessages {
     }
 
     pub(super) fn capture_departures(&self) {
-        self.departures.rcu(|current| match current {
-            Some(current) => Some(current.clone()),
-            None => Some(StdArc::new(OrdSet::new())),
+        self.departures.rcu(|current| match current.as_ref() {
+            DepartureCapture::Open => StdArc::new(DepartureCapture::Capturing(OrdSet::new())),
+            DepartureCapture::Capturing(_) | DepartureCapture::Discarded => current.clone(),
         });
     }
 
@@ -147,13 +159,15 @@ impl RelayHeldMessages {
     /// before returning its live hold, so it appears in at least one of these two readings.
     pub(super) fn discard(&self) -> Vec<RelayMessageSpan> {
         let live = self.live.rcu(|_| None);
-        let departures = self.departures.rcu(|_| None);
+        let departures = self
+            .departures
+            .rcu(|_| StdArc::new(DepartureCapture::Discarded));
         let mut spans = Vec::new();
         if let Some(live) = live {
             spans.extend(live.values().copied());
         }
-        if let Some(departures) = departures {
-            spans.extend(departures.iter().copied());
+        if let DepartureCapture::Capturing(departed) = departures.as_ref() {
+            spans.extend(departed.iter().copied());
         }
         RelayMessageSpan::coalesce(&mut spans);
         spans
@@ -177,13 +191,16 @@ impl RelayMessageHold {
     }
 
     /// Records that a reader the relay's own drop destroys gave the messages up, so the relay
-    /// reports them. Says whether a drop is destroying the relay at all.
+    /// reports them. Says whether a drop is destroying or has already destroyed the relay.
     pub(super) fn record_departure(&self) -> bool {
-        let before = self.owner.departures.rcu(|current| {
-            let departed = current.as_ref()?;
-            Some(StdArc::new(departed.update(self.span)))
+        let before = self.owner.departures.rcu(|current| match current.as_ref() {
+            DepartureCapture::Open => current.clone(),
+            DepartureCapture::Capturing(departed) => {
+                StdArc::new(DepartureCapture::Capturing(departed.update(self.span)))
+            }
+            DepartureCapture::Discarded => current.clone(),
         });
-        before.is_some()
+        !matches!(before.as_ref(), DepartureCapture::Open)
     }
 }
 
