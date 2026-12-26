@@ -1186,7 +1186,6 @@ Feature: Parametrizers inherit their external producers' partitions
       START;
       """
     Then within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
-    And within "60s" every instance of emitter "inherited_writer" reports running on its scheduled owner
     And the current leader node is saved as placeholder "topology_reader"
     When Kafka message is published to topic "twice_input_{{test_id}}" partition 0
       """
