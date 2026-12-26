@@ -89,7 +89,7 @@ Feature: Emitters write envelope clauses only where their entity declares them
       """
       CREATE SQS QUEUE EMITTER generated FROM events TO destination_client QUEUE 'orders'
         SEND SINGLE MODE ACK RETRY POLICY BACKOFF 1s MAX 30s ENCODE USING events_codec
-        PROPERTIES {'content_type' = 'application/json'}
+        PROPERTIES {content_type = 'application/json'}
         FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "found PERSISTENT"
@@ -162,7 +162,7 @@ Feature: Emitters write envelope clauses only where their entity declares them
         NAMESPACE 'Analytics.Events' LOCATION 's3://warehouse/orders' CATALOG catalog
         COMMIT EACH 10s MAX SIZE 64MiB
         MODE ACK RETRY POLICY BACKOFF 1s MAX 30s VALUES {'id' = id, 'name' = name}
-        PROPERTIES {'content_type' = 'application/json'}
+        PROPERTIES {content_type = 'application/json'}
         FLUSH IMMEDIATE;
       """
     Then the last command error contains
@@ -278,6 +278,188 @@ Feature: Emitters write envelope clauses only where their entity declares them
     Then the last command error contains
       """
       expected duration
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @emitter_envelope
+  Scenario Outline: Declared PROPERTIES keys are written unquoted in lower case and refuse quotes or other cases
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (
+        message_id STRING,
+        user_id STRING,
+        priority U8
+      );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (
+        message_id string,
+        user_id string,
+        priority integer
+      );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RABBITMQ CLIENT rmq_broker CONFIG { 'addr' = 'amqp://127.0.0.1:5672' };
+      CREATE MQTT CLIENT mqtt_broker CONFIG { 'addr' = 'mqtt://127.0.0.1:1883' };
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE RABBITMQ QUEUE EMITTER rmq_queue FROM events
+        TO rmq_broker QUEUE 'orders'
+        MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s ON LOST IN FLIGHT RESEND
+        ENCODE USING event_codec
+        PROPERTIES {
+          content_type = 'application/json',
+          message_id = input.message_id,
+          priority = input.priority,
+          type = 'order',
+          user_id = input.user_id
+        }
+        INHERIT ALL FLUSH IMMEDIATE;
+      SHOW CREATE EMITTER rmq_queue;
+      """
+    Then the last command output contains
+      """
+      content_type = 'application/json'
+      """
+    And the last command output contains
+      """
+      message_id = input.message_id
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      DESCRIBE EMITTER rmq_queue;
+      """
+    Then the last command output contains
+      """
+      envelope: PROPERTIES {content_type = 'application/json', message_id = input.message_id, priority = input.priority, type = 'order', user_id = input.user_id}
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER RABBITMQ QUEUE EMITTER rmq_queue
+        SET PROPERTIES { correlation_id = input.message_id, app_id = 'nervix' };
+      DESCRIBE EMITTER rmq_queue;
+      """
+    Then the last command output contains
+      """
+      envelope: PROPERTIES {correlation_id = input.message_id, app_id = 'nervix'}
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE RABBITMQ EXCHANGE EMITTER rmq_exchange FROM events
+        TO rmq_broker EXCHANGE 'orders' ROUTING KEY input.user_id
+        MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 50ms MAX 1s
+        ENCODE USING event_codec
+        PROPERTIES { content_encoding = 'utf-8', reply_to = 'replies', expiration = '60000' }
+        INHERIT ALL FLUSH IMMEDIATE;
+      ALTER RABBITMQ EXCHANGE EMITTER rmq_exchange
+        SET PROPERTIES { content_type = 'text/plain' };
+      DESCRIBE EMITTER rmq_exchange;
+      """
+    Then the last command output contains
+      """
+      envelope: PROPERTIES {content_type = 'text/plain'}
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE MQTT TOPIC EMITTER mqtt_out FROM events
+        TO mqtt_broker TOPIC 'orders/events'
+        QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 50ms MAX 1s
+        ENCODE USING event_codec
+        PROPERTIES {
+          content_type = 'application/json',
+          message_expiry = CAST::< U32 >(600),
+          response_topic = 'replies/orders',
+          correlation_data = hex_decode('00ff')
+        }
+        INHERIT ALL FLUSH IMMEDIATE;
+      SHOW CREATE EMITTER mqtt_out;
+      """
+    Then the last command output contains
+      """
+      response_topic = 'replies/orders'
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER MQTT TOPIC EMITTER mqtt_out
+        SET PROPERTIES { content_type = 'text/plain' };
+      DESCRIBE EMITTER mqtt_out;
+      """
+    Then the last command output contains
+      """
+      envelope: PROPERTIES {content_type = 'text/plain'}
+      """
+    When these Plexus commands fail with "found \"content_type\""
+      """
+      CREATE RABBITMQ QUEUE EMITTER quoted_rmq FROM events
+        TO rmq_broker QUEUE 'orders'
+        MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s ON LOST IN FLIGHT RESEND
+        ENCODE USING event_codec
+        PROPERTIES { 'content_type' = 'application/json' }
+        INHERIT ALL FLUSH IMMEDIATE;
+      """
+    And these Plexus commands fail with "found \"content_type\""
+      """
+      ALTER RABBITMQ QUEUE EMITTER rmq_queue
+        SET PROPERTIES { 'content_type' = 'application/json' };
+      """
+    And these Plexus commands fail with "found \"content_type\""
+      """
+      CREATE MQTT TOPIC EMITTER quoted_mqtt FROM events
+        TO mqtt_broker TOPIC 'orders/events'
+        QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 50ms MAX 1s
+        ENCODE USING event_codec
+        PROPERTIES { 'content_type' = 'application/json' }
+        INHERIT ALL FLUSH IMMEDIATE;
+      """
+    And these Plexus commands fail with "found CONTENT_TYPE"
+      """
+      CREATE RABBITMQ QUEUE EMITTER upper_rmq FROM events
+        TO rmq_broker QUEUE 'orders'
+        MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s ON LOST IN FLIGHT RESEND
+        ENCODE USING event_codec
+        PROPERTIES { CONTENT_TYPE = 'application/json' }
+        INHERIT ALL FLUSH IMMEDIATE;
+      """
+    And these Plexus commands fail with "found Content_Type"
+      """
+      ALTER RABBITMQ EXCHANGE EMITTER rmq_exchange
+        SET PROPERTIES { Content_Type = 'application/json' };
+      """
+    And these Plexus commands fail with "found RESPONSE_TOPIC"
+      """
+      CREATE MQTT TOPIC EMITTER upper_mqtt FROM events
+        TO mqtt_broker TOPIC 'orders/events'
+        QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 50ms MAX 1s
+        ENCODE USING event_codec
+        PROPERTIES { RESPONSE_TOPIC = 'replies/orders' }
+        INHERIT ALL FLUSH IMMEDIATE;
+      """
+    And these Plexus commands fail with "found unknown_key"
+      """
+      CREATE MQTT TOPIC EMITTER unknown_mqtt FROM events
+        TO mqtt_broker TOPIC 'orders/events'
+        QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 50ms MAX 1s
+        ENCODE USING event_codec
+        PROPERTIES { unknown_key = 'value' }
+        INHERIT ALL FLUSH IMMEDIATE;
+      """
+    And these Plexus commands fail with "PROPERTIES sets key 'content_type' more than once"
+      """
+      CREATE RABBITMQ QUEUE EMITTER dup_rmq FROM events
+        TO rmq_broker QUEUE 'orders'
+        MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s ON LOST IN FLIGHT RESEND
+        ENCODE USING event_codec
+        PROPERTIES { content_type = 'application/json', content_type = 'text/plain' }
+        INHERIT ALL FLUSH IMMEDIATE;
+      """
+    Then the last command error contains
+      """
+      PROPERTIES sets key 'content_type' more than once
       """
 
     Examples:
