@@ -53,6 +53,7 @@ fn install_partition(
         tenant_order(),
         1,
         OwnershipHandoffFreezeState::of_unit(runtime, partition_key(&subject)),
+        runtime.parametrizer_branch_changes(&subject.domain, &subject.parametrizer),
     );
     runtime
         .inner

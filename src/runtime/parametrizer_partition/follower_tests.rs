@@ -358,14 +358,16 @@ impl OwnerAndFollower {
     /// moved to. It knows none of the partition's branches then, and nobody tells the owner.
     pub(in crate::runtime) fn follower_begins_anew(&self) {
         let runtime = &self.follower.runtime;
+        let subject = partition();
         runtime.install_partition_service(&ParametrizerPartitionService::new(
-            partition(),
+            subject.clone(),
             None,
             owning(),
             RelayPartitioning::Whole,
             tenant_order(),
             self.follower.service().generation,
-            OwnershipHandoffFreezeState::of_unit(runtime, partition_key(&partition())),
+            OwnershipHandoffFreezeState::of_unit(runtime, partition_key(&subject)),
+            runtime.parametrizer_branch_changes(&subject.domain, &subject.parametrizer),
         ));
         assert!(self.followed().is_empty());
     }
@@ -441,14 +443,16 @@ impl OwnerAndFollower {
         owner.registry.set_version(checkpoint.version);
         owner.table.version = checkpoint.version;
         let runtime = &self.owner.runtime;
+        let subject = partition();
         runtime.install_partition_service(&ParametrizerPartitionService::new(
-            partition(),
+            subject.clone(),
             Some(owner),
             owning(),
             RelayPartitioning::Whole,
             tenant_order(),
             self.owner.service().generation,
-            OwnershipHandoffFreezeState::of_unit(runtime, partition_key(&partition())),
+            OwnershipHandoffFreezeState::of_unit(runtime, partition_key(&subject)),
+            runtime.parametrizer_branch_changes(&subject.domain, &subject.parametrizer),
         ));
     }
 

@@ -116,6 +116,8 @@ impl GrownTopic {
             begin_transition(&runtime, &mut owner, from, to);
             let subject = owner.subject.clone();
             let freeze = OwnershipHandoffFreezeState::of_unit(&runtime, partition_key(&subject));
+            let changes =
+                runtime.parametrizer_branch_changes(&subject.domain, &subject.parametrizer);
             let service = ParametrizerPartitionService::new(
                 subject,
                 Some(owner),
@@ -124,6 +126,7 @@ impl GrownTopic {
                 tenant_order(),
                 runtime.next_branch_place_request(),
                 freeze,
+                changes,
             );
             runtime.install_partition_service(&service);
             service

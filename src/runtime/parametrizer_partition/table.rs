@@ -256,9 +256,44 @@ impl BranchTableView {
     ///
     /// The pages are cut from the order of the keys. So they fit together even when the owner's
     /// node built its table anew between two of them, at the version it had.
+    #[cfg(test)]
     pub(super) fn wire_entries(&self, start: usize, count: usize) -> Vec<BranchTableEntryWire> {
         let mut entries = Vec::new();
         for key in self.keys().skip(start).take(count) {
+            let entry = self
+                .entry(key)
+                .assured("the table finds each branch it lists by the branch's key");
+            entries.push(BranchTableEntryWire {
+                key: BranchKey::to_remote_key(&Some(key.clone())),
+                incarnation: entry.incarnation,
+                draining: entry.draining,
+            });
+        }
+        entries
+    }
+
+    /// At most `max_count` of this table's branches after its first `start` whose estimated wire
+    /// footprint stays within `byte_budget` (always taking at least one entry when `start` is in
+    /// bounds so paging makes progress or surfaces an oversized single entry).
+    pub(super) fn wire_entries_within_budget(
+        &self,
+        start: usize,
+        max_count: usize,
+        byte_budget: u64,
+    ) -> Vec<BranchTableEntryWire> {
+        let base_entry_bytes =
+            u64::try_from(std::mem::size_of::<BranchTableEntryWire>()).unwrap_or(u64::MAX);
+        let mut entries = Vec::new();
+        let mut estimated_bytes = 0_u64;
+        for key in self.keys().skip(start).take(max_count) {
+            let key_bytes = u64::try_from(key.as_str().len()).unwrap_or(u64::MAX);
+            let next_bytes = base_entry_bytes
+                .checked_add(key_bytes)
+                .and_then(|entry_bytes| estimated_bytes.checked_add(entry_bytes));
+            if !entries.is_empty() && next_bytes.is_none_or(|total| total > byte_budget) {
+                break;
+            }
+            estimated_bytes = next_bytes.unwrap_or(u64::MAX);
             let entry = self
                 .entry(key)
                 .assured("the table finds each branch it lists by the branch's key");

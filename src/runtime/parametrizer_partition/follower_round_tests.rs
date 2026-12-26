@@ -332,6 +332,7 @@ pub(super) fn service(owner: Option<ParametrizerPartition>) -> Arc<ParametrizerP
         tenant_order(),
         1,
         Default::default(),
+        Arc::default(),
     )
 }
 
