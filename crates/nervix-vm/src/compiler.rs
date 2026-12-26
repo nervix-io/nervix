@@ -1493,6 +1493,39 @@ impl Compiler {
         Ok(None)
     }
 
+    fn first_constrained_arg_type(
+        &self,
+        args: &[SpannedExpr],
+        skip_numeric: bool,
+        skip_numeric_list: bool,
+    ) -> error_stack::Result<Option<DataType>, CompileError> {
+        for arg in args {
+            let is_null = matches!(arg.inner, Expr::Literal(Literal::Null));
+            let is_free_scalar = skip_numeric && unconstrained_numeric(arg).is_some();
+            let is_free_list = skip_numeric_list && is_unconstrained_numeric_list(arg);
+            if !is_null && !is_free_scalar && !is_free_list {
+                return Ok(Some(self.infer_expr_type_expected(arg, None)?));
+            }
+        }
+        Ok(None)
+    }
+
+    fn list_scalar_arg_expected_types(
+        &self,
+        list_arg: &SpannedExpr,
+        outer_expected: Option<&DataType>,
+    ) -> error_stack::Result<(Option<DataType>, Option<DataType>), CompileError> {
+        let list_type = if !matches!(list_arg.inner, Expr::Literal(Literal::Null))
+            && !is_unconstrained_numeric_list(list_arg)
+        {
+            Some(self.infer_expr_type_expected(list_arg, None)?)
+        } else {
+            outer_expected.cloned()
+        };
+        let scalar_type = list_type.as_ref().and_then(list_leaf_element_type);
+        Ok((list_type, scalar_type))
+    }
+
     fn builtin_arg_expected_types(
         &self,
         function: &FunctionName,
@@ -1509,19 +1542,10 @@ impl Compiler {
             | FunctionName::BitwiseAnd
             | FunctionName::BitwiseOr
             | FunctionName::BitwiseXor => {
-                let mut common = None;
-                for arg in args {
-                    if !matches!(arg.inner, Expr::Literal(Literal::Null))
-                        && unconstrained_numeric(arg).is_none()
-                    {
-                        common = Some(self.infer_expr_type_expected(arg, None)?);
-                        break;
-                    }
-                }
-                let common = common.or_else(|| outer_expected.cloned());
-                for slot in &mut expected {
-                    *slot = common.clone();
-                }
+                let common = self
+                    .first_constrained_arg_type(args, true, false)?
+                    .or_else(|| outer_expected.cloned());
+                expected.fill(common);
             }
             FunctionName::BitwiseNot
             | FunctionName::Abs
@@ -1532,49 +1556,31 @@ impl Compiler {
             | FunctionName::Round
             | FunctionName::RoundHalfEven
             | FunctionName::ShiftLeft
-            | FunctionName::ShiftRight => {
+            | FunctionName::ShiftRight
+            | FunctionName::ListAbs => {
                 if let Some(first) = expected.first_mut() {
                     *first = outer_expected.cloned();
                 }
             }
             FunctionName::Array | FunctionName::Vec => {
-                let mut element = None;
-                for arg in args {
-                    if !matches!(arg.inner, Expr::Literal(Literal::Null))
-                        && unconstrained_numeric(arg).is_none()
-                        && !is_unconstrained_numeric_list(arg)
-                    {
-                        element = Some(self.infer_expr_type_expected(arg, None)?);
-                        break;
-                    }
-                }
-                let element = element.or_else(|| match outer_expected {
-                    Some(DataType::List(field) | DataType::FixedSizeList(field, _)) => {
-                        Some(field.data_type().clone())
-                    }
-                    _ => None,
-                });
-                for slot in &mut expected {
-                    *slot = element.clone();
-                }
+                let element = self
+                    .first_constrained_arg_type(args, true, true)?
+                    .or_else(|| match outer_expected {
+                        Some(DataType::List(field) | DataType::FixedSizeList(field, _)) => {
+                            Some(field.data_type().clone())
+                        }
+                        _ => None,
+                    });
+                expected.fill(element);
             }
             FunctionName::ListAdd
             | FunctionName::ListSub
             | FunctionName::ListMul
             | FunctionName::ListDiv => {
-                let mut common = None;
-                for arg in args {
-                    if !matches!(arg.inner, Expr::Literal(Literal::Null))
-                        && !is_unconstrained_numeric_list(arg)
-                    {
-                        common = Some(self.infer_expr_type_expected(arg, None)?);
-                        break;
-                    }
-                }
-                let common = common.or_else(|| outer_expected.cloned());
-                for slot in &mut expected {
-                    *slot = common.clone();
-                }
+                let common = self
+                    .first_constrained_arg_type(args, false, true)?
+                    .or_else(|| outer_expected.cloned());
+                expected.fill(common);
             }
             FunctionName::ListAddScalar
             | FunctionName::ListSubScalar
@@ -1582,20 +1588,10 @@ impl Compiler {
             | FunctionName::ListDivScalar
                 if args.len() == 2 =>
             {
-                let list_type = if !matches!(args[0].inner, Expr::Literal(Literal::Null))
-                    && !is_unconstrained_numeric_list(&args[0])
-                {
-                    Some(self.infer_expr_type_expected(&args[0], None)?)
-                } else {
-                    outer_expected.cloned()
-                };
-                expected[1] = list_type.as_ref().and_then(list_leaf_element_type);
+                let (list_type, scalar_type) =
+                    self.list_scalar_arg_expected_types(&args[0], outer_expected)?;
                 expected[0] = list_type;
-            }
-            FunctionName::ListAbs => {
-                if let Some(first) = expected.first_mut() {
-                    *first = outer_expected.cloned();
-                }
+                expected[1] = scalar_type;
             }
             FunctionName::Contains if args.len() == 2 => {
                 if unconstrained_numeric(&args[0]).is_none()
