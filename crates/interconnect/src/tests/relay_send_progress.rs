@@ -18,6 +18,19 @@ use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation};
 
 use super::*;
 
+/// Sends `payload` to `node` asking with the question it asks, written into memory of its own.
+async fn send_asking(
+    transport: &Transport,
+    node: &ClusterNodeName,
+    payload: RelayPayload,
+    progress: &RelaySendProgress,
+) -> Result<(), Report<TransportError>> {
+    let question = transport.relay_question_charged(&payload).await?;
+    transport
+        .send_relay(node, payload, &question, progress)
+        .await
+}
+
 fn progress_payload(sender: &ClusterNodeName, sequence: u64) -> RelayPayload {
     RelayPayload {
         ack_timing: nervix_models::RemoteAckTiming::default(),
@@ -52,8 +65,12 @@ async fn an_abandoned_relay_send_that_found_no_connection_started_no_exchange() 
         ..
     } = bound_transports_with_options(TransportOptions::default()).await;
     let progress = RelaySendProgress::default();
-    let mut send =
-        Box::pin(transport_a.send_relay(&node_b, progress_payload(&node_a, 0), &progress));
+    let mut send = Box::pin(send_asking(
+        &transport_a,
+        &node_b,
+        progress_payload(&node_a, 0),
+        &progress,
+    ));
 
     assert!(
         send.as_mut().now_or_never().is_none(),
@@ -76,10 +93,14 @@ async fn a_relay_send_that_reached_its_receiver_records_the_exchange() {
     let mut pair = connected_transports().await;
     let progress = RelaySendProgress::default();
 
-    pair.transport_a
-        .send_relay(&pair.node_b, progress_payload(&pair.node_a, 0), &progress)
-        .await
-        .expect("the connected peer receives the relay body");
+    send_asking(
+        &pair.transport_a,
+        &pair.node_b,
+        progress_payload(&pair.node_a, 0),
+        &progress,
+    )
+    .await
+    .expect("the connected peer receives the relay body");
     let received = timeout(Duration::from_secs(10), pair.incoming_b.recv())
         .await
         .expect("the body arrives within the fixture deadline")
@@ -153,8 +174,7 @@ async fn a_relay_delivery_reaches_a_peer_whose_endpoint_stayed_during_its_absenc
     let payload = progress_payload(&pair.node_a, 0);
     timeout(
         Duration::from_secs(10),
-        pair.transport_a
-            .send_relay(&pair.node_b, payload, &progress),
+        send_asking(&pair.transport_a, &pair.node_b, payload, &progress),
     )
     .await
     .expect("the returning peer accepts a relay send within the fixture deadline")
@@ -204,10 +224,14 @@ fn run_of(transport: &Transport) -> u64 {
 /// Opens the fixture channel: its first batch is admitted and its outcome reaches the sender.
 async fn open_channel(pair: &mut ConnectedTransports) {
     let progress = RelaySendProgress::default();
-    pair.transport_a
-        .send_relay(&pair.node_b, progress_payload(&pair.node_a, 0), &progress)
-        .await
-        .expect("the connected peer receives the opening body");
+    send_asking(
+        &pair.transport_a,
+        &pair.node_b,
+        progress_payload(&pair.node_a, 0),
+        &progress,
+    )
+    .await
+    .expect("the connected peer receives the opening body");
     let received = timeout(Duration::from_secs(10), pair.incoming_b.recv())
         .await
         .expect("the body arrives within the fixture deadline")
@@ -267,7 +291,7 @@ async fn send_into_a_queue_its_application_closes(
     let payload = progress_payload(node_a, 1);
     let delivery = payload.delivery;
     let timing = payload.ack_timing;
-    let sending = transport_a.send_relay(node_b, payload, progress);
+    let sending = send_asking(transport_a, node_b, payload, progress);
     let closing = async {
         timeout(Duration::from_secs(10), async {
             loop {
@@ -312,11 +336,14 @@ async fn a_body_its_receiver_refused_is_undecided_until_the_refusal_is_answered(
         Some(run_of(&pair.transport_b)),
         "the run that took the body may have admitted it"
     );
-    let error = pair
-        .transport_a
-        .send_relay(&pair.node_b, progress_payload(&pair.node_a, 1), &progress)
-        .await
-        .expect_err("a refused delivery stays refused");
+    let error = send_asking(
+        &pair.transport_a,
+        &pair.node_b,
+        progress_payload(&pair.node_a, 1),
+        &progress,
+    )
+    .await
+    .expect_err("a refused delivery stays refused");
     assert!(
         matches!(error.current_context(), TransportError::RelayRejected(_)),
         "{error:?}"
@@ -367,11 +394,14 @@ async fn a_body_whose_run_ended_stays_undecided_with_that_run() {
     let refused = timeout(Duration::from_secs(30), async {
         loop {
             nervix_primitives::task::consume_budget().await;
-            let error = pair
-                .transport_a
-                .send_relay(&pair.node_b, progress_payload(&pair.node_a, 1), &progress)
-                .await
-                .expect_err("the next run never opened the channel");
+            let error = send_asking(
+                &pair.transport_a,
+                &pair.node_b,
+                progress_payload(&pair.node_a, 1),
+                &progress,
+            )
+            .await
+            .expect_err("the next run never opened the channel");
             // The sender's correlation with the ended run answers first.
             if matches!(
                 error.current_context(),
@@ -435,10 +465,14 @@ async fn a_receiver_whose_application_ended_refuses_grants_for_capacity() {
     } = pair;
     drop(incoming_b);
     let progress = RelaySendProgress::default();
-    let error = transport_a
-        .send_relay(&node_b, progress_payload(&node_a, 0), &progress)
-        .await
-        .expect_err("an ended application takes no batch");
+    let error = send_asking(
+        &transport_a,
+        &node_b,
+        progress_payload(&node_a, 0),
+        &progress,
+    )
+    .await
+    .expect_err("an ended application takes no batch");
     assert!(
         matches!(
             error.current_context(),

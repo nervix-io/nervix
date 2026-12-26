@@ -711,7 +711,7 @@ Feature: Client emitters
       | o-7 | 7      |
     And consumer "output" reads output batch "rejected output"
     And output batch "rejected output" is rejected because "application refused"
-    Then batch "rejected input" fails processing because "rejected"
+    Then batch "rejected input" reports only row 1 rejected
     And within "30s" the leader node describes emitter "app_output" with
       """
       retained batches: 0
@@ -747,7 +747,7 @@ Feature: Client emitters
     And client "app" is connected to the leader node
     When client "app" opens producer "input" on ingestor "orders_in" expecting fields "id STRING, amount I64"
     And producer "input" submits batch "oversized input" with one 4096-byte id
-    Then batch "oversized input" fails processing because "rejected"
+    Then batch "oversized input" reports only row 1 rejected
     And within "30s" the leader node describes emitter "app_output" with
       """
       retained batches: 0

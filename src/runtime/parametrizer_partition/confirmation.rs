@@ -8,8 +8,8 @@
 //!
 //! - **Owns.** Which tables on this node an owner has to confirm for one unit, the question to the
 //!   owner, which questions its answer or its complete table covers, what a question that failed
-//!   waits for before the next one, and when whoever lists a partition's branches may go by the
-//!   table this node has.
+//!   waits for before the next one, when whoever lists a partition's branches may go by the
+//!   table this node has, and whether the node is about to give a table up.
 //! - **Depends on.** The partition services and their views, the plan revisions this node installs
 //!   and typed interconnect requests.
 //! - **Must not know.** What a caller ends or keeps, branch keys, or how the owner brings its
@@ -23,8 +23,9 @@
     nervix_lint,
     nervix::context(
         lifecycle,
-        reason = "a unit has its partitions' tables confirmed once for each time it restored \
-                  branches, and one question covers every unit of the node that waits for one"
+        reason = "a unit needs its partitions' tables confirmed once for each time it restored \
+                  branches and for each branch it kept a record of without the owner's word, and \
+                  one question covers every unit of the node that waits for one"
     )
 )]
 
@@ -54,8 +55,9 @@ pub(super) enum TableAnswer {
 pub(super) struct TableConfirmation {
     /// The last question that was asked.
     asked: watch::Sender<u64>,
-    /// The first question whose answer is new enough for every unit that has restored branches
-    /// under this table, or zero while none has.
+    /// The first question whose answer is new enough for every unit that may have a branch this
+    /// table lacks, or zero while none may. Such a unit restored branches, or it is a relay's and
+    /// kept the record of a branch it could not ask the owner about.
     needed: watch::Sender<u64>,
     /// The last question before a read of the owner's complete table that this node made by itself.
     /// The table it holds is no older than that question.
@@ -63,6 +65,8 @@ pub(super) struct TableConfirmation {
     /// The last question the owner itself answered, by its word or with its complete table. By then
     /// it had made up for everything this node had missed.
     confirmed: watch::Sender<u64>,
+    /// Whether this node is about to install the partition anew, and so to give this table up.
+    abandoned: watch::Sender<bool>,
     /// The turn to ask the owner. Whoever waits together shares one question.
     asking: Mutex<()>,
 }
@@ -74,6 +78,7 @@ impl TableConfirmation {
             needed: watch::channel(0).0,
             read: watch::channel(0).0,
             confirmed: watch::channel(0).0,
+            abandoned: watch::channel(false).0,
             asking: Mutex::new(()),
         }
     }
@@ -83,8 +88,8 @@ impl TableConfirmation {
         Self::after(*self.asked.borrow())
     }
 
-    /// The first question that will be asked from now on, for a unit that restored branches and
-    /// needs its answer before it goes by the table.
+    /// The first question that will be asked from now on, for a unit that may have a branch this
+    /// table lacks. Nobody on this node lists branches by the table before the answer.
     fn need_answer(&self) -> u64 {
         let question = self.next_question();
         Self::raise(&self.needed, question);
@@ -92,7 +97,7 @@ impl TableConfirmation {
     }
 
     /// The question that a unit still needs an answer to, while the table may lack a branch the
-    /// unit restored.
+    /// unit has.
     fn unanswered(&self) -> Option<u64> {
         let needed = *self.needed.borrow();
         (!self.is_current(needed)).then_some(needed)
@@ -151,6 +156,30 @@ impl TableConfirmation {
         let mut confirmed = self.confirmed.subscribe();
         confirmed
             .wait_for(|confirmed| *confirmed >= question)
+            .await
+            .verified("this confirmation keeps its sender for as long as it is borrowed");
+    }
+
+    /// This node is about to install the partition anew.
+    pub(super) fn abandon(&self) {
+        self.abandoned.send_replace(true);
+    }
+
+    /// Takes [`Self::abandon`] back, for a partition that stays as it is installed after all.
+    pub(super) fn keep(&self) {
+        self.abandoned.send_replace(false);
+    }
+
+    /// Whether this node is about to install the partition anew.
+    pub(super) fn is_abandoned(&self) -> bool {
+        *self.abandoned.borrow()
+    }
+
+    /// Resolves once this node is about to install the partition anew.
+    pub(super) async fn until_abandoned(&self) {
+        let mut abandoned = self.abandoned.subscribe();
+        abandoned
+            .wait_for(|abandoned| *abandoned)
             .await
             .verified("this confirmation keeps its sender for as long as it is borrowed");
     }
@@ -278,9 +307,10 @@ impl Runtime {
     /// The table by which this node lists the branches of the partition `unit`.
     ///
     /// A node that was out of reach keeps its table and does not know that it missed a change. A
-    /// unit that restores branches there then runs one that the table lacks, and whoever went by
-    /// the table would leave that branch out. So the table is pending until it is as new as such a
-    /// unit needs it, as it is while the owner's has not reached this node.
+    /// unit that restores branches there then runs one that the table lacks, and so does a relay's
+    /// unit that keeps the record of a branch it could not ask the owner about. Whoever went by the
+    /// table would leave that branch out. So the table is pending until it is as new as such a unit
+    /// needs it, as it is while the owner's has not reached this node.
     pub(in crate::runtime) fn settled_branch_table(
         &self,
         domain: &DomainName,

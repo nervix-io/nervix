@@ -49,7 +49,7 @@ fn head_declaring(method: &str, body: HttpBodyMode, fields: &[(&str, &str)]) -> 
                 .assured("the test target is origin-relative"),
             headers,
         },
-        &[],
+        ClientConfigReader::for_connector::<http_decl::HttpDeclarations>(&[]),
         HttpHeaderLimits::default(),
     )
     .assured("the test head declares valid fields")
@@ -966,7 +966,7 @@ async fn an_http2_exchange_ends_its_connection_even_while_its_writes_are_blocked
     let url = Url::parse("https://endpoint.example/events").assured("the test URL is valid");
     let head = SentHead::open(
         post_to("https://endpoint.example", "/events"),
-        &[],
+        ClientConfigReader::for_connector::<http_decl::HttpDeclarations>(&[]),
         HttpHeaderLimits::default(),
     )
     .assured("the test head is valid");

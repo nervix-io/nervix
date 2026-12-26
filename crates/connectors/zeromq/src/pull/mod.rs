@@ -29,10 +29,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
 use nervix_connector::{
-    BrokerIngestorConnector, IngestMessageHeaders, IngestMetadataRow, IngestorBatch,
+    BrokerIngestorConnector, ClientConfigReader, ClientConfigReaderExt as _, ConnectorDeclarations,
+    ConnectorDefinedNames, IngestMessageHeaders, IngestMetadataRow, IngestorBatch,
     IngestorBatchRequest, IngestorConnector, IngestorError, IngestorHost, IngestorMessage,
-    IngestorReadCancellation, IngestorResult, IngestorResume, NoIngestHeaders, client_config_value,
+    IngestorReadCancellation, IngestorResult, IngestorResume, NoIngestHeaders,
 };
+use nervix_connector_zeromq_declarations::{ADDR, ZeroMqDeclarations};
 use nervix_models::{ClientConfigEntry, ConnectorKind};
 use thiserror::Error;
 use zeromq::{PullSocket, Socket, SocketRecv, ZmqError, ZmqMessage};
@@ -96,10 +98,11 @@ impl ZeroMqPullIngestorPlan {
     /// not completed its handshake within the client's `handshake_timeout_ms`, and waits the
     /// node's accept retry delay after an accept fails for a reason of its own.
     async fn pull_socket(&self) -> ZeroMqPullIngestorResult<PullSocket> {
-        let addr = Self::addr_from_config(&self.config)?;
-        let attachment = ZeroMqAttachment::from_config(&self.config)
+        let reader = ClientConfigReader::for_connector::<ZeroMqDeclarations>(&self.config);
+        let addr = Self::addr_from_config(reader)?;
+        let attachment = ZeroMqAttachment::from_config(reader)
             .change_context(ZeroMqPullIngestorError::ClientConfig)?;
-        let message_size = ZeroMqMessageSize::from_config(&self.config)
+        let message_size = ZeroMqMessageSize::from_config(reader)
             .change_context(ZeroMqPullIngestorError::ClientConfig)?;
         let mut socket = PullSocket::with_options(
             attachment.socket_options(message_size, self.accept_retry_delay),
@@ -125,8 +128,10 @@ impl ZeroMqPullIngestorPlan {
         Ok(socket)
     }
 
-    fn addr_from_config(config: &[ClientConfigEntry]) -> ZeroMqPullIngestorResult<String> {
-        client_config_value(config, "addr", ZEROMQ)
+    fn addr_from_config(reader: ClientConfigReader<'_>) -> ZeroMqPullIngestorResult<String> {
+        reader
+            .required_config(&ADDR)
+            .map(str::to_owned)
             .change_context(ZeroMqPullIngestorError::ClientConfig)
     }
 }
@@ -173,6 +178,10 @@ impl nervix_connector::IngestMessageMetadata for ZeroMqPullIngestorMessage {
 pub struct ZeroMqPullIngestor {
     plan: ZeroMqPullIngestorPlan,
     socket: Option<PullSocket>,
+}
+
+impl ConnectorDeclarations for ZeroMqPullIngestor {
+    const DEFINED_NAMES: ConnectorDefinedNames = ZeroMqDeclarations::DEFINED_NAMES;
 }
 
 #[async_trait]
@@ -477,11 +486,17 @@ mod tests {
     fn client_config_extractors_handle_defaults_and_missing_keys() {
         let config = [entry("addr", "tcp://127.0.0.1:5555"), entry("bind", "TRUE")];
         assert_eq!(
-            ZeroMqPullIngestorPlan::addr_from_config(&config).expect("addr"),
+            ZeroMqPullIngestorPlan::addr_from_config(ClientConfigReader::for_connector::<
+                ZeroMqDeclarations,
+            >(&config))
+            .expect("addr"),
             "tcp://127.0.0.1:5555"
         );
 
-        let error = ZeroMqPullIngestorPlan::addr_from_config(&[]).expect_err("missing zeromq addr");
+        let error = ZeroMqPullIngestorPlan::addr_from_config(ClientConfigReader::for_connector::<
+            ZeroMqDeclarations,
+        >(&[]))
+        .expect_err("missing zeromq addr");
         assert!(matches!(
             error.current_context(),
             ZeroMqPullIngestorError::ClientConfig
@@ -743,7 +758,9 @@ mod tests {
     async fn a_pull_ingestor_whose_peers_answer_nothing_fails_transiently_and_verifies_nothing() {
         const BIND_BOUND: Duration = Duration::from_secs(60);
         assert_eq!(
-            <ZeroMqPullIngestor as IngestorConnector>::KIND.external_answers(),
+            nervix_models::IngestorEntityCapabilities::external_answers_of(
+                <ZeroMqPullIngestor as IngestorConnector>::KIND
+            ),
             nervix_models::ExternalAnswers::None
         );
         let Ok(holder) = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await else {

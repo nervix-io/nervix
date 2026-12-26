@@ -130,8 +130,11 @@ impl Fixture {
             backoff: Duration::from_millis(100),
             max_backoff: Duration::from_secs(1),
         };
-        let (refusals, _refused) =
-            NatsRefusals::channel(NatsSubjectEmitter::KIND.external_outcomes());
+        let (refusals, _refused) = NatsRefusals::channel(
+            nervix_models::EmitterEntityCapabilities::external_outcomes_of(
+                NatsSubjectEmitter::KIND,
+            ),
+        );
         let prepared = NatsSubjectEmitter::prepare_client(
             executor,
             client,
@@ -162,8 +165,11 @@ impl Fixture {
         executor: &Executor,
     ) -> Report<NatsSubjectIngestorError> {
         let (lost, _connection_lost) = mpsc::channel(PENDING_LOSS_SIGNALS);
-        let (refusals, _refused) =
-            NatsRefusals::channel(NatsSubjectIngestor::KIND.external_outcomes());
+        let (refusals, _refused) = NatsRefusals::channel(
+            nervix_models::IngestorEntityCapabilities::external_outcomes_of(
+                NatsSubjectIngestor::KIND,
+            ),
+        );
         let (_, connected) = timeout(CHECK_BOUND, async {
             futures_util::join!(
                 self.server.announce(1024 * 1024),

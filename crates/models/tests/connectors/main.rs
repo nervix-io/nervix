@@ -20,23 +20,24 @@ use nervix_models::{
     BatchUnavailability, ClickHouseEmitter, ClickHouseEmitterEntity, ClickHouseTableEmitter,
     ClientConsumerEmitter, ClientEmitterEntity, ClientIngestMode, ClientIngestorEntity, ClientName,
     ConnectorKind, DeclaredIntakeBatch, DeclaredPolls, EmitterBatchLegality, EmitterBatchPolicy,
-    EmitterBodyForm, EmitterClientReference, EmitterEntity, EmitterEntityKind, EmitterReference,
-    EmitterValueMapping, EndpointIngestMode, EndpointType, Expression, FirstPoll, HeaderLayout,
-    HeaderModel, HttpEmitterEntity, HttpEndpointIngestor, HttpIngestor, HttpIngestorEntity,
-    IcebergCatalog, IcebergEmitter, IcebergEmitterEntity, IcebergTableEmitter,
-    IngestAcknowledgement, IngestQuiesceMode, IngestQuiesceOverflow, IngestorDrive, IngestorEntity,
-    IngestorEntityKind, IngestorExecution, IngestorHostPolicy, IngestorMetadataType,
-    IngestorReferenceKind, IntakeFlush, KafkaEmitterEntity, KafkaIngestMode, KafkaIngestorEntity,
-    KafkaOffsetMode, KafkaTopicEmitter, KafkaTopicIngestor, Literal, Model, ModelKind,
-    MongoDbCollectionEmitter, MongoDbConflictAction, MongoDbEmitter, MongoDbEmitterEntity,
-    MqttEmitterEntity, MqttIngestMode, MqttIngestorEntity, MqttQos, MqttSession, MqttTopicIngestor,
-    MySqlConflictAction, MySqlEmitter, MySqlEmitterEntity, MySqlTableEmitter, NatsEmitterEntity,
-    NatsIngestorEntity, NodeResolverUse, OtelEmitter, OtelEmitterEntity, OtelLogsEmitter,
-    OtelMappings, OtelMetric, OtelMetricKind, OtelMetricsEmitter, OtelTracesEmitter,
-    PollIntakeBatch, PostgresConflictAction, PostgresEmitter, PostgresEmitterEntity,
-    PostgresTableEmitter, PrometheusIngestorEntity, PulsarEmitterEntity, PulsarIngestorEntity,
-    PulsarTopicEmitter, QuiescedIntake, RabbitMqEmitterEntity, RabbitMqIngestorEntity,
-    RedisEmitter, RedisEmitterEntity, RedisIngestor, RedisIngestorEntity, RedisPubSubEmitter,
+    EmitterBodyForm, EmitterClientReference, EmitterEntity, EmitterEntityCapabilities,
+    EmitterEntityKind, EmitterReference, EmitterValueMapping, EndpointIngestMode, EndpointType,
+    Expression, FirstPoll, HeaderLayout, HeaderModel, HttpEmitterEntity, HttpEndpointIngestor,
+    HttpIngestor, HttpIngestorEntity, IcebergCatalog, IcebergEmitter, IcebergEmitterEntity,
+    IcebergTableEmitter, IngestAcknowledgement, IngestQuiesceMode, IngestQuiesceOverflow,
+    IngestorDrive, IngestorEntity, IngestorEntityCapabilities, IngestorEntityKind,
+    IngestorExecution, IngestorHostPolicy, IngestorMetadataType, IngestorReferenceKind,
+    IntakeFlush, KafkaEmitterEntity, KafkaIngestMode, KafkaIngestorEntity, KafkaOffsetMode,
+    KafkaTopicEmitter, KafkaTopicIngestor, Literal, Model, ModelKind, MongoDbCollectionEmitter,
+    MongoDbConflictAction, MongoDbEmitter, MongoDbEmitterEntity, MqttEmitterEntity, MqttIngestMode,
+    MqttIngestorEntity, MqttQos, MqttSession, MqttTopicIngestor, MySqlConflictAction, MySqlEmitter,
+    MySqlEmitterEntity, MySqlTableEmitter, NatsEmitterEntity, NatsIngestorEntity, NodeResolverUse,
+    OtelEmitter, OtelEmitterEntity, OtelLogsEmitter, OtelMappings, OtelMetric, OtelMetricKind,
+    OtelMetricsEmitter, OtelTracesEmitter, PollIntakeBatch, PostgresConflictAction,
+    PostgresEmitter, PostgresEmitterEntity, PostgresTableEmitter, PrometheusEmitterEntity,
+    PrometheusIngestorEntity, PulsarEmitterEntity, PulsarIngestorEntity, PulsarTopicEmitter,
+    QuiescedIntake, RabbitMqEmitterEntity, RabbitMqIngestorEntity, RedisEmitter,
+    RedisEmitterEntity, RedisIngestor, RedisIngestorEntity, RedisPubSubEmitter,
     RedisPubSubIngestMode, RedisPubSubIngestor, RetryPolicy, SchemaName, SentryEmitter,
     SentryEmitterEntity, SentryEventEmitter, SqsEmitterEntity, SqsIngestorEntity,
     SyslogEmitterEntity, SyslogIngestorEntity, WebsocketsEndpointIngestor,
@@ -186,6 +187,7 @@ fn the_emitter_kinds_name_every_pair_once_with_its_phrase() {
             "SQS QUEUE",
             "SENTRY EVENT",
             "SYSLOG COLLECTOR",
+            "PROMETHEUS EXPOSITION",
             "OTEL LOGS",
             "OTEL TRACES",
             "OTEL METRICS",
@@ -534,9 +536,13 @@ fn source_declaration(kind: IngestorEntityKind) -> IngestorDeclaration {
 fn every_source_pair_declares_its_headers_metadata_host_policy_and_reference() {
     for kind in IngestorEntityKind::all() {
         let expected = source_declaration(kind);
-        let declared = kind.capabilities();
+        let declared = IngestorEntityCapabilities::of(kind);
         assert_eq!(declared.headers, expected.headers, "{kind:?}");
-        assert_eq!(kind.reads_headers(), expected.headers.is_some(), "{kind:?}");
+        assert_eq!(
+            declared.reads_headers(),
+            expected.headers.is_some(),
+            "{kind:?}"
+        );
         let metadata = declared
             .metadata
             .fields()
@@ -548,7 +554,7 @@ fn every_source_pair_declares_its_headers_metadata_host_policy_and_reference() {
         assert_eq!(declared.quiesced_intake(), expected.quiesced, "{kind:?}");
         assert_eq!(declared.reference, expected.reference, "{kind:?}");
         assert_eq!(
-            kind.client_connector(),
+            declared.reference.client_connector(),
             expected.reference.client_connector(),
             "{kind:?}"
         );
@@ -582,7 +588,7 @@ fn a_transport_source_states_what_its_pair_declares() {
             let source = arbitrary
                 .ingest_source_of(kind)
                 .assured("every modeled pair has a transport Model");
-            let declared = kind.capabilities();
+            let declared = IngestorEntityCapabilities::of(kind);
             assert_eq!(source.kind(), kind);
             assert_eq!(source.connector(), kind.connector());
             assert_eq!(
@@ -762,12 +768,13 @@ fn a_source_references_the_client_or_endpoint_its_body_names() {
 fn endpoints_declare_the_node_settings_that_bound_their_input() {
     use nervix_models::{BufferBound, BufferCapacity, BufferOverflow, WaitBound};
 
-    let http = IngestorEntityKind::Http(HttpIngestorEntity::Endpoint)
-        .capabilities()
-        .bounds;
-    let websocket = IngestorEntityKind::Websockets(WebsocketsIngestorEntity::Endpoint)
-        .capabilities()
-        .bounds;
+    let http =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Http(HttpIngestorEntity::Endpoint))
+            .bounds;
+    let websocket = IngestorEntityCapabilities::of(IngestorEntityKind::Websockets(
+        WebsocketsIngestorEntity::Endpoint,
+    ))
+    .bounds;
 
     let request_head = BufferBound::Bounded {
         capacity: BufferCapacity::NodeSetting("public-listener-http1-max-header-bytes"),
@@ -843,8 +850,7 @@ fn declared_metadata_fields_read_as_optional_schema_fields_in_declared_order() {
             .iter()
             .map(|(name, ty)| ((*name).to_owned(), ty.parse_as_type()))
             .collect::<Vec<_>>();
-        let schema_fields = kind
-            .capabilities()
+        let schema_fields = IngestorEntityCapabilities::of(kind)
             .metadata
             .schema_fields()
             .into_iter()
@@ -960,6 +966,15 @@ fn emitter_declaration(kind: EmitterEntityKind) -> EmitterDeclaration {
         | EmitterEntityKind::ClickHouse(ClickHouseEmitterEntity::Table)
         | EmitterEntityKind::MySql(MySqlEmitterEntity::Table)
         | EmitterEntityKind::MongoDb(MongoDbEmitterEntity::Collection) => request(required),
+        EmitterEntityKind::Prometheus(PrometheusEmitterEntity::Exposition) => EmitterDeclaration {
+            headers: None,
+            body: EmitterBodyForm::Values,
+            batch: EmitterBatchLegality::Unavailable {
+                reason: BatchUnavailability::InMemoryExposition,
+            },
+            requires_batch_transformation: false,
+            modes: &[],
+        },
     }
 }
 
@@ -967,7 +982,7 @@ fn emitter_declaration(kind: EmitterEntityKind) -> EmitterDeclaration {
 fn every_emitter_pair_declares_its_headers_codec_batching_and_publishing_modes() {
     for kind in EmitterEntityKind::all() {
         let expected = emitter_declaration(kind);
-        let declared = kind.capabilities();
+        let declared = EmitterEntityCapabilities::of(kind);
         assert_eq!(declared.headers, expected.headers, "{kind:?}");
         assert_eq!(
             declared.writes_headers(),
@@ -994,9 +1009,7 @@ fn every_emitter_pair_declares_its_headers_codec_batching_and_publishing_modes()
 fn the_sqs_emitter_admits_at_most_the_message_size_sqs_does() {
     let EmitterBatchLegality::Optional {
         maximum: Some(maximum),
-    } = EmitterEntityKind::Sqs(SqsEmitterEntity::Queue)
-        .capabilities()
-        .batch
+    } = EmitterEntityCapabilities::of(EmitterEntityKind::Sqs(SqsEmitterEntity::Queue)).batch
     else {
         panic!("SQS batches optionally, up to the message size it fixes");
     };
@@ -1010,7 +1023,7 @@ fn an_emitter_states_what_its_pair_declares() {
             let bytes = seeded_bytes(seed);
             let mut arbitrary = Arbitrary::new(&bytes, Domain::Vocabulary);
             let entity = arbitrary.emitter_entity_of(kind);
-            let declared = kind.capabilities();
+            let declared = EmitterEntityCapabilities::of(kind);
             assert_eq!(entity.kind(), kind);
             assert_eq!(entity.connector(), kind.connector());
             assert_eq!(entity.transport_label(), kind.phrase());
@@ -1026,7 +1039,7 @@ fn an_emitter_states_what_its_pair_declares() {
                 entity.requires_batch_transformation(),
                 declared.requires_batch_transformation
             );
-            assert!(declared.accepts_publishing_mode_kind(entity.publishing().kind()));
+            assert!(declared.accepts_publishing(entity.publishing()));
             match entity.reference() {
                 EmitterReference::Client(EmitterClientReference { client, connector }) => {
                     assert_eq!(entity.client(), Some(client));
@@ -1037,6 +1050,13 @@ fn an_emitter_states_what_its_pair_declares() {
                     assert!(matches!(
                         declared.reference,
                         nervix_models::EmitterReferenceKind::StorageClient(_)
+                    ));
+                }
+                EmitterReference::Endpoint(_) => {
+                    assert_eq!(entity.client(), None);
+                    assert!(matches!(
+                        declared.reference,
+                        nervix_models::EmitterReferenceKind::Endpoint(_)
                     ));
                 }
                 EmitterReference::Schema(_) => {

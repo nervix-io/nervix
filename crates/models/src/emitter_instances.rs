@@ -102,6 +102,10 @@ pub enum SingleEmitterReason {
     /// identifier takes the first one's session over.
     #[strum(to_string = "publish through one client identifier")]
     OneClientIdentifier,
+    /// One collector registers the emitter's metric family on its owning node's exposition
+    /// registry, so a second instance on the same node would collide on the same labels.
+    #[strum(to_string = "expose one metric family per emitter")]
+    OneExpositionFamily,
 }
 
 /// A statement wrote `INSTANCES` for an emitter entity that runs one instance.

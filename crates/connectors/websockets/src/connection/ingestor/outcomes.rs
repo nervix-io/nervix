@@ -81,7 +81,9 @@ impl ServerAnswer {
         let Some(code) = self.code() else {
             return ConnectorOutcome::Transient;
         };
-        let declared = WebsocketsConnectionIngestor::KIND.external_outcomes();
+        let declared = nervix_models::IngestorEntityCapabilities::external_outcomes_of(
+            WebsocketsConnectionIngestor::KIND,
+        );
         match ExternalOutcomeDeclaration::outcome_of(declared, code) {
             Some(outcome) => outcome,
             None => ConnectorOutcome::Transient,

@@ -66,7 +66,7 @@ impl RuntimeMetrics {
             physical_node,
             kind,
             reads.selector(),
-            kind.capabilities().events,
+            nervix_models::IngestorEntityCapabilities::of(kind).events,
         );
         let interactions = IngestorInteractionMetrics {
             acknowledgements: reads.acknowledgements(),

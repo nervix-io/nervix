@@ -39,7 +39,11 @@ impl EmitterComposition for MqttTopicEmitterPlan {
             config: self.client.config.entries.clone(),
             topic: self.topic.clone(),
             mode: self.publication.connector_mode(),
-            retry_policy: unit.plan.retry_policy,
+            retry_policy: unit
+                .plan
+                .reopen_policy
+                .retry_policy()
+                .assured("MQTT TOPIC emitters declare a MODE retry policy"),
             retry_settings: unit.context.runtime.inner.connector_host.retry,
             default_client_id: MqttDefaultClientId::for_emitter(
                 &unit.context.domain,

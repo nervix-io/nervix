@@ -15,7 +15,8 @@
 )]
 
 use error_stack::Report;
-use nervix_connector::OfflineClientConfigError;
+use nervix_connector::{ClientConfigReader, OfflineClientConfigError};
+use nervix_connector_kafka_declarations::KafkaDeclarations;
 use nervix_models::ClientConfigEntry;
 use rdkafka::{config::ClientConfig, error::KafkaError};
 
@@ -24,9 +25,10 @@ use rdkafka::{config::ClientConfig, error::KafkaError};
 pub fn validate_client_configuration(
     config: &[ClientConfigEntry],
 ) -> error_stack::Result<(), OfflineClientConfigError> {
+    let reader = ClientConfigReader::for_connector::<KafkaDeclarations>(config);
     let mut driver = ClientConfig::new();
-    for entry in config {
-        driver.set(&entry.key, &entry.value);
+    for (key, value) in reader.driver_entries() {
+        driver.set(key, value);
     }
     match driver.create_native_config() {
         Ok(configuration) => {
@@ -74,8 +76,7 @@ mod tests {
             "the Kafka client declares the names librdkafka 2.12.1 reads; read them again from \
              the property table of the linked librdkafka"
         );
-        let schema = ConnectorKind::Kafka
-            .client()
+        let schema = nervix_models::ClientDeclaration::of(ConnectorKind::Kafka)
             .assured("the configured connector has a client declaration")
             .config;
         // A value librdkafka accepts under each accepted name, other than its default.

@@ -13,7 +13,8 @@
 use error_stack::{Report, ResultExt as _};
 use lapin::{BasicProperties, types::ShortString};
 use nervix_connector::{EmitterRecord, PropertyValue};
-use nervix_models::{EmitterEntityKind, PropertyType, RabbitMqEmitterEntity};
+use nervix_connector_rabbitmq_declarations::RabbitMqProperty;
+use nervix_models::PropertyType;
 use thiserror::Error;
 
 use super::{RabbitMqChannel, RabbitMqMessage};
@@ -69,35 +70,54 @@ impl RabbitMqMessage {
             properties = properties.with_timestamp(seconds);
         }
         // The host admits each of the ten declared keys at most once, bounding these lookups.
-        let declared = EmitterEntityKind::RabbitMq(RabbitMqEmitterEntity::Queue).capabilities();
         for property in &record.envelope.properties {
             let name = property.name;
-            let declaration = declared
-                .property(name)
+            let declared = RabbitMqProperty::from_name(name)
                 .ok_or_else(|| Report::new(RabbitMqPropertyError::UnmappedProperty { name }))?;
+            let expected = declared.declaration().ty;
             let actual = property.value.ty();
-            if actual != declaration.ty {
+            if actual != expected {
                 return Err(Report::new(RabbitMqPropertyError::InvalidType {
                     name,
-                    expected: declaration.ty,
+                    expected,
                     actual,
                 }));
             }
-            properties = match &property.value {
-                PropertyValue::U8(value) if name == "priority" => properties.with_priority(*value),
-                PropertyValue::String(value) => {
-                    let value = ShortString::try_new(value).change_context(
-                        RabbitMqPropertyError::StringTooLong {
-                            name,
-                            bytes: value.len(),
-                        },
-                    )?;
-                    string_property(properties, name, value)?
+            properties = match declared {
+                RabbitMqProperty::ContentType => {
+                    properties.with_content_type(short_string(name, &property.value)?)
                 }
-                _ => {
-                    return Err(Report::new(RabbitMqPropertyError::UnmappedProperty {
-                        name,
-                    }));
+                RabbitMqProperty::ContentEncoding => {
+                    properties.with_content_encoding(short_string(name, &property.value)?)
+                }
+                RabbitMqProperty::MessageId => {
+                    properties.with_message_id(short_string(name, &property.value)?)
+                }
+                RabbitMqProperty::CorrelationId => {
+                    properties.with_correlation_id(short_string(name, &property.value)?)
+                }
+                RabbitMqProperty::ReplyTo => {
+                    properties.with_reply_to(short_string(name, &property.value)?)
+                }
+                RabbitMqProperty::Expiration => {
+                    properties.with_expiration(short_string(name, &property.value)?)
+                }
+                RabbitMqProperty::Priority => match &property.value {
+                    PropertyValue::U8(value) => properties.with_priority(*value),
+                    _ => {
+                        return Err(Report::new(RabbitMqPropertyError::UnmappedProperty {
+                            name,
+                        }));
+                    }
+                },
+                RabbitMqProperty::Type => {
+                    properties.with_type(short_string(name, &property.value)?)
+                }
+                RabbitMqProperty::AppId => {
+                    properties.with_app_id(short_string(name, &property.value)?)
+                }
+                RabbitMqProperty::UserId => {
+                    properties.with_user_id(short_string(name, &property.value)?)
                 }
             };
         }
@@ -105,25 +125,17 @@ impl RabbitMqMessage {
     }
 }
 
-fn string_property(
-    properties: BasicProperties,
+fn short_string(
     name: &'static str,
-    value: ShortString,
-) -> error_stack::Result<BasicProperties, RabbitMqPropertyError> {
-    Ok(match name {
-        "content_type" => properties.with_content_type(value),
-        "content_encoding" => properties.with_content_encoding(value),
-        "message_id" => properties.with_message_id(value),
-        "correlation_id" => properties.with_correlation_id(value),
-        "reply_to" => properties.with_reply_to(value),
-        "expiration" => properties.with_expiration(value),
-        "type" => properties.with_type(value),
-        "app_id" => properties.with_app_id(value),
-        "user_id" => properties.with_user_id(value),
-        _ => {
-            return Err(Report::new(RabbitMqPropertyError::UnmappedProperty {
-                name,
-            }));
-        }
+    value: &PropertyValue,
+) -> error_stack::Result<ShortString, RabbitMqPropertyError> {
+    let PropertyValue::String(value) = value else {
+        return Err(Report::new(RabbitMqPropertyError::UnmappedProperty {
+            name,
+        }));
+    };
+    ShortString::try_new(value).change_context(RabbitMqPropertyError::StringTooLong {
+        name,
+        bytes: value.len(),
     })
 }

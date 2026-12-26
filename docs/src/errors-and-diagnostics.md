@@ -768,11 +768,11 @@ mismatch, an AVRO array nested to another depth than the internal `ARRAY` and `V
 on bytes the format carries natively. A rule whose field's innermost elements are not
 of the rule's type is the registry's `InvalidModel` refusal of the codec.
 
-A `DECIMAL`, alone or as a list element, is refused by the boundary that cannot carry it, under an
-error of its own that names the field: `RegistryError::CodecDecimalField` for any codec before its
-wire fields are compared, `WasmDecimalField` for the input and output schemas of a WASM processor,
-and `UdfDecimalArgument` and `UdfDecimalReturn` for a UDF. A store's refusal is its declared
-`RejectedType`, and an expression's is the VM's compile error.
+A codec unable to carry a `DECIMAL` reports `RegistryError::CodecDecimalField` with the field's
+name. A store's refusal is its declared `RejectedType`, and an expression's is the VM's compile
+error. When a WASM guest generates an oversized decimal value, the output route's
+`ON VALIDATION ERROR` arms receive the row and the name of the field. A Roto decimal operation
+that overflows reports a row error with code `overflow`.
 
 Codec compilation, decoding and encoding return `CodecError` reports. The codec context names the
 codec, and the field when one is at fault, and the typed reason stays beneath it: a
@@ -2928,9 +2928,8 @@ operation as fields. The payload is never presented again, whatever the arms do:
 acknowledgement root resolves with the rest of its batch once what the arms send is accepted, and
 `nervix_ingestor_rate_limit_rejected_total` or `nervix_ingestor_rate_limit_program_rejections_total`
 counts a permanent rejection; `nervix_ingestor_rate_limit_throttled_total` counts a throttle.
-A `CLIENT PRODUCER` batch rejected this way is answered `processing_failed` with cause
-`rejected` and the same record as its detail, while the ingestor's own arms run beside that answer
-with a null `error.payload`. A measure that could not run at all, as opposed to failing for one
+A `CLIENT PRODUCER` batch rejected this way records each row as `Rejected` in its outcome. The
+ingestor's own arms receive the rate limit error with a null `error.payload`. A measure that could not run at all, as opposed to failing for one
 payload, ends the intake of its batch as `IngestorIntakeError::RateLimit`, which the host reports as
 an ingestor error before the batch is presented again.
 
@@ -3941,17 +3940,16 @@ another kind, with outputs left untouched, and a non-null output pointer require
 A producer answers with typed values rather than command dispositions. A refused open carries a
 `ClientProducerRefusal`, every submitted batch one `ClientSubmissionOutcome`, and an ended producer
 one `ClientProducerEndReason`; see [Producers](./client-session-protocol.md#producers). The outcome
-classes are the failure classification for a batch, and a client decides from them alone:
-`NotAdmitted` guarantees that no row entered the graph, `ProcessingFailed` reports an admitted batch
-whose acknowledgement failed and may have had effects, and `OutcomeUnknown` reports a batch whose
-effects cannot be established. An invalid batch names one `ClientBatchDefect`; its message and the
-detail of a processing failure are bounded to 1 KiB, never quote a payload value, and are display
-text only. A temporary refusal, `Suspended` or `Busy`, is an ordinary outcome that a producer
+classes tell the application which results it can use. `NotAdmitted` guarantees that no row
+entered the graph. `Rows` names each admitted row that failed or was interrupted. A failed or
+interrupted row can still have effects. `OutcomeUnknown` describes a whole batch whose results
+could not be established. An invalid batch names one `ClientBatchDefect` and carries up to 1 KiB
+of display text. A row failure carries up to 256 bytes of display text. Both forms omit payload
+values. A temporary refusal, `Suspended` or `Busy`, is an ordinary outcome that a producer
 resends on its declared backoff, not a failure. A node with no room or data-path permit free to
 decode a batch holds the batch until they free; it answers `Busy` only while it stops and its executor
-admits no more work. A batch that fails after it was
-dispatched resolves its acknowledgement root negatively, which the producer receives as
-`ProcessingFailed` with `Rejected`.
+admits no more work. A negative acknowledgement after dispatch gives that row the `Rejected`
+result. The notice stream carries the graph node's diagnostic when its error policy publishes one.
 
 A consumer open is either `Opened` or a typed `EmitterOpenRefusal` for the domain, emitter kind,
 schema, execution availability or capacity. A settlement is an ordinary typed outcome:
@@ -4333,7 +4331,7 @@ the point where a value could otherwise enter a diagnostic:
 | A WASM guest's saved state and a checkpoint transfer | The revision, the lengths and the digest; never guest bytes |
 | A backup or a restore | The section path, the entity and the check that failed; never archive contents, password hashes, resource bytes, payload columns or branch field values |
 | Credentials that do not authenticate a call | The refusal alone, in the call's status |
-| A client batch's defect and the detail of a processing failure | Display text bounded to 1 KiB that quotes no payload value |
+| A client batch's defect or a row failure | Display text bounded to 1 KiB for a batch defect and 256 bytes for a row failure, without payload values |
 | A failure another node executed | That node's operator description, as opaque text beside an already typed class and subject |
 | A branch | The fingerprint of its key, as the next section describes |
 
