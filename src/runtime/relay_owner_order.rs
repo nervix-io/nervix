@@ -89,6 +89,15 @@ impl RelayOwnerOrder {
         }
     }
 
+    /// Shows whoever ordered an owner that follows `orders` to hand on that a part of a batch left
+    /// it. The batch leaves with its last part only, and can take longer than one batch may.
+    pub(super) fn part_left(orders: &watch::Receiver<Self>) {
+        match &*orders.borrow() {
+            Self::HandOn(order) => order.batch_left(),
+            Self::Serve | Self::End => {}
+        }
+    }
+
     fn overrides_a_hold(&self) -> bool {
         match self {
             Self::Serve => false,

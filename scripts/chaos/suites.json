@@ -1012,7 +1012,7 @@
           "id": "many-rows",
           "shard": 9,
           "budget_minutes": 12,
-          "note": "the chaos reproduction of Node Memory 38",
+          "note": "the chaos reproduction of Node Memory 38 and 39",
           "run": ["many-rows"]
         },
         {

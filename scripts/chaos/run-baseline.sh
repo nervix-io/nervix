@@ -1275,7 +1275,7 @@ case "${scenario}" in
         load_interval_ms=1000
         ;;
     many-rows)
-        # One record a second keeps the fixture flowing until both bursts have settled.
+        # One record a second keeps the fixture flowing until the bursts have settled.
         load_interval_ms=1000
         ;;
     held-rows)
@@ -3601,7 +3601,8 @@ elif [[ "${scenario}" == kept-records ]]; then
 elif [[ "${scenario}" == crowded-relays ]]; then
     scenario_topics=(chaos_crowded_acked_input chaos_crowded_unacked_input chaos_crowded_output)
 elif [[ "${scenario}" == many-rows ]]; then
-    scenario_topics=(chaos_many_rows_acked_input chaos_many_rows_unacked_input chaos_many_rows_output)
+    scenario_topics=(chaos_many_rows_acked_input chaos_many_rows_unacked_input chaos_many_rows_lists_input
+        chaos_many_rows_output)
 elif [[ "${scenario}" == crowded-sender ]]; then
     scenario_topics=(chaos_sender_acked_input chaos_sender_unacked_input chaos_sender_output)
 elif [[ "${scenario}" == hostname-handover ]]; then

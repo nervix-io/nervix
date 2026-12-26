@@ -284,7 +284,7 @@ reference to one repository digest before shards start. A run builds and install
 | `fixtures/slow-replica.plexus`, `slow-replica-expected.jq` | The [slow-replica](#slow-replica) domain's graph with the rules that place it and its one replica, and the result each accepted record must make. The records are those of `fixtures/generate-stateful.jq` |
 | `fixtures/kept-records.plexus`, `fixtures/generate-kept-records.jq`, `fixtures/mosquitto.conf` | The [kept-records](#kept-records) domain's graph, whose ingestor reads an MQTT topic in a session that persists, its records on two branches in turn, and the configuration of its MQTT broker, which holds whatever a missing subscriber has not taken |
 | `fixtures/crowded-relays.plexus`, `fixtures/generate-crowded-relays.jq` | The [crowded-relays](#crowded-relays) domain's graph and its burst records: sixteen relays that two Kafka sources write to and one emitter reads, and eight records of each source for every relay |
-| `fixtures/many-rows.plexus`, `fixtures/generate-many-rows.jq` | The [many-rows](#many-rows) domain's graph and its burst records: two paths that each lead from a Kafka source over a relay on another node to an emitter, and 260,000 small records for each source, a thousand in one Kafka message |
+| `fixtures/many-rows.plexus`, `fixtures/generate-many-rows.jq` | The [many-rows](#many-rows) domain's graph and its burst records: three paths that each lead from a Kafka source over a relay on another node to an emitter, and 800,000, 260,000 and 16,000 small records for the three sources, a thousand in one Kafka message. The codec of the last source makes a list of 128 numbers of each |
 | `fixtures/crowded-links.plexus` | The [crowded-links](#crowded-links) domain's graph: four paths that each lead from a client ingestor over a relay to a client emitter, and the crowd, six more client ingestors whose relays one client emitter reads |
 | `fixtures/crowded-sender.plexus`, `fixtures/generate-crowded-sender.jq` | The [crowded-sender](#crowded-sender) domain's graph and its burst records: sixteen relays, eight that an acknowledged Kafka source writes to and eight that a source without acknowledgements writes to, one emitter that reads them all, and 600 records of 16,000 characters for every relay, in Kafka messages of 40 records each |
 | `fixtures/hostname-handover.plexus`, `fixtures/generate-hostname-handover.jq` | The graph each [hostname-handover](#hostname-handover) domain installs with its own hostnames, path, node and output topic, and the records of one client, which take turns over its routes and each name the node, the hostname and the path they are posted to |
@@ -629,7 +629,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-kept-connections` | The option rules of [kept-connections](#kept-connections), its record generator, its statements and alterations, its client against a stub endpoint that refuses an upgrade, answers a frame as failed, reads two frames before it answers the first, sends a ping, refuses a post or leaves it without an answer, and closes connections in every way the client tells apart, what it reads from the client's ledger and the node logs, how it limits the pause of its alterations, when a run exercised what it is for, and its verdict on connections that lasted, closed connections, a refused upgrade and post, untrue answers and refusals, frames the endpoint called off, a frame that failed, one without an answer, a lost, repeated and overtaking record, and a refused statement and alteration |
 | `just test-chaos-kept-records` | The option rules of [kept-records](#kept-records), its record generator, its graph against the names the scenario uses, its deployment overlay, its load against a stub publisher, the node it slows and keeps the graph off, how it reads the pauses of an ingestor that runs on one node and the records they kept, when a run exercised what it is for, and its verdict on exact ledgers, lost, repeated and overtaking records, and a refused alteration. Rendering the overlay needs the Compose plugin but no daemon |
 | `just test-chaos-crowded-relays` | The option rules of [crowded-relays](#crowded-relays), its record generator, its graph and where each part runs, its readings of the small server, when the output has settled, and its verdict on an exact delivery, on lost records with failed acknowledgements and on a record delivered twice |
-| `just test-chaos-many-rows` | The option rules of [many-rows](#many-rows), that its baseline load outlasts the wait for the output, its record generator and that a burst is too long to describe but not too large to send, its graph and where each part runs, what it reads about the batches each source handed on, when the output has settled, and its verdict on an exact delivery, on two lost bursts with failed acknowledgements and on a part delivered twice |
+| `just test-chaos-many-rows` | The option rules of [many-rows](#many-rows), that its baseline load outlasts the wait for the output, its record generator and that each burst has more rows than the small server can handle at once, but only the lists too many bytes, its graph, what its emitters write and where each part runs, what it reads about the batches each source handed on, when the output has settled, and its verdict on an exact delivery, on one or two lost bursts, on a list that went to another row, on every burst lost with failed acknowledgements and on a part delivered twice |
 | `just test-chaos-crowded-links` | The client of [crowded-links](#crowded-links) against a cluster in memory: a run that loses nothing, a confirmation nobody answers and its repeated delivery, a memory that never fills and a reader that fails. Then the scenario's option rules, its graph and where each part runs, and its verdict on a run whose every answer came, on a lost confirmation with its repeated records, on a lost batch, and on a client that pressed too little to tell |
 | `just test-chaos-crowded-sender` | The option rules of [crowded-sender](#crowded-sender), its record generator and the size of its messages and batches, its graph and where each part runs, its readings of the two small servers, that its slowed link crowds the receiver within the delivery bound, when the output has settled, and its verdict on an exact delivery, on lost records with failed acknowledgements and on a record delivered twice |
 | `just test-chaos-hostname-handover` | The option rules of [hostname-handover](#hostname-handover), the graphs, plan, routes and records it derives, its client's routes mode against a stub endpoint, the revisions it reads from node logs, the runs that count as exercised, and its verdict on one clean switch, posts under way at the switch, a path of either owner outside its time, a gap, a release a connected node did not install, a record another domain took, a record lost, repeated or delivered although it was refused, an unanswered post and a refused statement |
@@ -1263,7 +1263,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `kept-connections` | 1 or 3 | None; on three nodes up to 200 alterations that replace the ingestors of three WebSocket endpoints and an HTTP endpoint and outlast their pause, then thirty statements, one at a time, that pause and rebuild the domain or drop one of the ingestors that answer | 1 s, and up to 80 WebSocket frames and 20 posts a second through each node, each sent once | 1,000, 1,800 s |
 | `kept-records` | 3 | The packets of one follower reach the other nodes 500 ms late, while up to 200 alterations replace the ingestor that reads an MQTT topic and outlast its pause | 1 s, and an MQTT load of up to 100 records a second, each published once | 1,000, 1,800 s |
 | `crowded-relays` | 3 | None; a server with 1 GiB of memory owns sixteen relays, and two sources on the other nodes send to all of them at once, while it has room for three deliveries at a time | 1 s, and one burst load of an acknowledged and an unacknowledged source | 180, 1,200 s |
-| `many-rows` | 3 | None; a server with 1 GiB of memory hands on a batch of 260,000 small records and takes another one, both longer to describe than it can write or read at once | 1 s, and one burst load of an unacknowledged and an acknowledged source | 1,000, 1,200 s |
+| `many-rows` | 3 | None; a server with 1 GiB of memory hands on a batch of 800,000 small records, more than it can follow at once, and takes one of 260,000, longer to describe than it can read at once, and one of 16,000 records with lists, larger than it can take at once | 1 s, and one burst load of an acknowledged and two unacknowledged sources | 1,000, 1,200 s |
 | `crowded-links` | 3 | None; a client confirms deliveries and submits batches through one server to another whose memory for what other servers send is full for five seconds | 1 s, and the client's own batches | 1,000, 1,200 s |
 | `crowded-sender` | 3 | A link held to 32 Mbit/s, over which a server with 1 GiB of memory sends a large batch to each of sixteen relays on another server with 1 GiB at once, more than both servers' memory for deliveries holds | 1 s, and one burst load of an acknowledged and an unacknowledged source | 600, 1,200 s |
 | `hostname-handover` | 3 | A follower isolated from the other nodes while two hostnames pass from one domain to another, one release and one claim each, and healed once both claims are answered | 1 s, and HTTP posts at up to 240 a second to the isolated node and 160 a second to the other two, each sent once | 1,000, 1,800 s |
@@ -6411,48 +6411,82 @@ just chaos run many-rows --image <image of the base revision> \
     --expect-failure missing-records
 ```
 
-This is the chaos reproduction of [Node Memory 38](https://app.clickup.com/t/1k5v1m797f0). Before a
-node sends a batch to another one, it describes every row of it in at least 48 bytes: when the row
-was ingested, and where its acknowledgement goes. Neither node takes a description that is longer
-than a sixth of the memory it keeps for deliveries. A batch of very many small rows meets that limit
-long before its own size is a problem, and has to travel in parts. Before the fix it did not travel
-at all.
+This is the chaos reproduction of [Node Memory 38](https://app.clickup.com/t/1k5v1m797f0) and [Node
+Memory 39](https://app.clickup.com/t/1k5v1m79a6m). A batch can have more rows than a node can handle
+at once, and then has to travel in parts. Three limits make it so, and before the fix of each such a
+batch did not travel at all:
+
+- **The description.** Before a node sends a batch to another one, it describes every row of it in
+  at least 48 bytes: when the row was ingested, and where its acknowledgement goes. Neither node
+  takes a description that is longer than a sixth of the memory it keeps for deliveries.
+- **The records.** The node that sends a batch keeps a record of every row until the row's outcome
+  is reported. A record takes 88 bytes and the name of the other node, from the same memory.
+- **The rows.** The node that takes a batch holds the rows themselves, and takes no more of them at
+  once than fit into another sixth. The sending node cuts the batch until a part fits. It counted the
+  lists of the whole batch in every part, so a batch with lists that was too large to be taken at once
+  had no part that was small enough.
 
 **The small server.** `compose.small-node.yaml` gives node-3 1 GiB of memory. It keeps a sixteenth
-of that, 64 MiB, for deliveries, so it can describe about 233,000 rows at once. The run reads the
-64 MiB from node-3's metrics, and more than that fails it as an injection failure.
+of that, 64 MiB, for deliveries. So it can describe about 233,000 rows at once, follow about 714,000
+rows that it sent to node-1, and take about 10,900 rows that hold a list of 128 numbers each. The
+run reads the 64 MiB from node-3's metrics, and more than that fails it as an injection failure.
+Node-3 sends one large batch and takes two others in the same seconds. Its emitters need some of
+those 64 MiB to write out the rows it took, so a batch on its way out that waited for most of them
+at once would stop both, and the run would find records missing.
 
-**The graph.** `fixtures/many-rows.plexus` runs in its own domain, `chaos_many_rows`, and holds two
-paths, one for each side of a delivery:
+**The graph.** `fixtures/many-rows.plexus` runs in its own domain, `chaos_many_rows`, and holds three
+paths, one for each limit:
 
 - A [source without acknowledgements](#sources-without-acknowledgements) on node-3 sends to a relay
-  on node-1, so the small server has to write the description.
-- An acknowledged source on node-2 sends to a relay on node-3, so the small server has to take it.
+  on node-1, so the small server has to write the description and to follow the rows. It collects
+  only the number of each record, so that more rows than the server can follow still make a batch of
+  6.4 MB. Its emitter writes the whole record from that number.
+- An acknowledged source on node-2 sends to a relay on node-3, so the small server has to take the
+  description. The source reads on only once the records of its last read are answered, so one read
+  takes its whole burst and ends with the last message of it.
+- Another source without acknowledgements on node-2 sends to a second relay on node-3. A row is a
+  list of 128 numbers, counted up from the number of its record, so the small server has to take
+  16.4 MB of lists. The emitter writes the record from the first and the last number of its list, so
+  a list that lost its end or went to another row shows as a changed record.
 
-Each relay's emitter runs beside it. Each source collects for 20 seconds, up to 10 MiB. The run
-places every part with `RELOCATE` before `START`, and reads the owners from `SHOW CLUSTER STATUS`.
+Each relay's emitter runs beside it. Each source collects for 20 seconds, up to 10 MiB, or up to
+24 MiB of lists. The run places every part with `RELOCATE` before `START`, and reads the owners from
+`SHOW CLUSTER STATUS`.
 
 **The sequence.**
 
 1. The baseline emitter moves to node-2, so that node-3 carries nothing but the scenario.
-2. While the domain is stopped, each source gets a [burst](#burst-loads) of 260,000 records, a
-   thousand in each Kafka message. `START` follows, and each source collects its whole burst into one
-   batch of less than 10 MiB.
-3. Within 240 seconds the output must hold all 520,000 records and stand still for three
+2. While the domain is stopped, each source gets a [burst](#burst-loads), a thousand records in each
+   Kafka message: 800,000 records for the source on node-3, 260,000 for the acknowledged one, and
+   16,000 for the one with lists. `START` follows, and each source collects its whole burst into one
+   batch.
+3. Within 300 seconds the output must hold all 1,076,000 records and stand still for three
    observations about five seconds apart.
 
-**The verdict.** The [strict verdict](#the-strict-verdict) covers both sources and their
+**The verdict.** The [strict verdict](#the-strict-verdict) covers the three sources and their
 [negative-outcome counters](#negative-acknowledgements): every record arrives exactly once, and no
 source is told that a record failed. A run that delivered everything must also have been exercised:
-by their own metrics, each source handed on batches of more than 233,016 rows on average, the most
-that node-3 can describe at once. A run without them fails as an observation failure.
+by their own metrics, each source handed on batches of more rows on average than node-3 can handle
+at once. That is 713,924 rows for the source it sends for, the most it can follow, 233,016 rows for
+the acknowledged source, the most it can describe, and 10,880 rows for the source with lists, the
+most it can take. A run without them fails as an observation failure.
 
-**On the base revision.** None of the 520,000 records arrived. Node-3 gave its own batch up as soon
-as it had to describe it, so the source without acknowledgements lost its whole burst at once. The
-other batch never got further than its description. Node-3 refused it, and node-2 asked again and
-again until the run had waited its 240 seconds. The acknowledged source learned nothing until then,
-because a delivery may stay undecided for five minutes. So the red run expects only
-`missing-records`.
+**On the base revision.** The defects fail the run in the same way, `missing-records`, and hit
+different records.
+
+- Without the fix of Node Memory 38, neither batch arrived. That run used two bursts of 260,000
+  records. Node-3 gave its own batch up as soon as it had to describe it, so the source without
+  acknowledgements lost its whole burst at once. The other batch never got further than its
+  description. Node-3 refused it, and node-2 asked again and again until the run stopped waiting.
+  The acknowledged source learned nothing until then, because a delivery may stay undecided for five
+  minutes.
+- Without the fix of Node Memory 39, both sources without acknowledgements lost their whole bursts.
+  For the 800,000 small records, node-3 needed 92,784,994 bytes: for the records of the batch, its
+  body and its question. That is more than all of its 67,108,864, so it gave the batch up before it
+  sent anything, and logged both sizes. Node-2 had to cut the 16,000 records with lists for node-3.
+  It counted all 16.4 MB of lists in every part, down to a single row, so it logged that one row was
+  more than node-3 takes, and gave the batch up. The 260,000 records of the acknowledged source all
+  arrived, because that batch only has to be described.
 
 **Evidence.** `many-rows/` keeps the owners in `placement.txt`, the observations in `settle.ndjson`,
 every node's metrics before and after the burst, the negative-outcome counters and `delivery.json`.
@@ -7510,12 +7544,15 @@ A few soak entries need explanation:
   records that never arrive there. The first runs on the CI worker against the image of the fix
   measure it again.
 - **`many-rows`.** The chaos reproduction of [Node Memory
-  38](https://app.clickup.com/t/1k5v1m797f0), so a node that gives a batch up because the batch has
-  too many rows to describe at once cannot return unnoticed. It joins shard 9, one of the lightest,
-  with 12 minutes. On a loaded developer worker, a run against the image of the base revision took
-  just over six and a half minutes without the verifier self-check, which a suite runs once for every
-  entry. Four of them went to the wait for records that never arrive there. The first runs on the CI
-  worker against the image of the fix measure it again.
+  38](https://app.clickup.com/t/1k5v1m797f0) and [Node Memory
+  39](https://app.clickup.com/t/1k5v1m79a6m), so a node that gives a batch up because the batch has
+  too many rows to describe, to follow or to take at once cannot return unnoticed. It joins shard
+  9, one of the lightest, with 12 minutes. On a developer worker shared with other builds, five
+  runs against the image of the fix took between four and just over five minutes without the
+  verifier self-check, which a suite runs once for every entry. The run against the image of the
+  base revision took just over eight, five of them the wait for records that never arrive there, so
+  the budget holds either image. The first runs on the CI worker against the image of the fix
+  measure it again.
 - **`crowded-links`.** The chaos reproduction of [a server that forgets a message while it waits for
   memory](https://app.clickup.com/t/1k5v1m79aw6), so a confirmation or a batch that gets no answer
   cannot return unnoticed. It joins shard 10, one of the lightest, with 12 minutes. On a loaded
