@@ -2,8 +2,8 @@
 //!
 //! Layer: data plane.
 //! - **Owns.** The courses a unit can be on, the publication that takes a course from the unit's
-//!   handle to its branches, which changes of it a branch waits for, and whether a branch can owe a
-//!   result it left in its state.
+//!   handle to its branches, the way back from a course of a change that failed, which changes of
+//!   it a branch waits for, and whether a branch can owe a result it left in its state.
 //! - **Depends on.** The vocabulary's kinds, and which of them start results as time passes.
 //! - **Must not know.** Which change a unit is part of, who decided it, or what a processor does with
 //!   a course.
@@ -95,6 +95,47 @@ impl UnitCourse {
         if !dropped {
             std::future::pending::<()>().await;
         }
+    }
+}
+
+/// A course that a change told a unit before it ended the unit.
+///
+/// Dropped, it puts the unit back on the course it was on. That reaches a unit that still runs only
+/// where the change failed, because the change keeps this until it has ended the unit. A unit that
+/// has been put on another course since stays on that one: whoever did so knew better what becomes
+/// of it.
+pub(in crate::runtime) struct ProvisionalCourse {
+    unit: watch::Sender<UnitCourse>,
+    before: UnitCourse,
+    told: UnitCourse,
+}
+
+impl ProvisionalCourse {
+    /// Puts the unit whose handle holds `unit` on `course`.
+    pub(in crate::runtime) fn tell(unit: &watch::Sender<UnitCourse>, course: UnitCourse) -> Self {
+        let mut before = course;
+        unit.send_if_modified(|current| {
+            before = *current;
+            *current = course;
+            before != course
+        });
+        Self {
+            unit: unit.clone(),
+            before,
+            told: course,
+        }
+    }
+}
+
+impl Drop for ProvisionalCourse {
+    fn drop(&mut self) {
+        self.unit.send_if_modified(|current| {
+            if *current != self.told || self.before == self.told {
+                return false;
+            }
+            *current = self.before;
+            true
+        });
     }
 }
 
@@ -250,6 +291,29 @@ mod tests {
 
         UnitCourse::Ends.publish(&unit);
         assert!(course.changed().now_or_never().is_none());
+    }
+
+    /// A change that failed takes back what it told a unit, and nothing that the unit was told
+    /// since. Where a second part of the change told the unit the same, the first one takes it
+    /// back.
+    #[nervix_primitives::test]
+    async fn a_change_that_failed_puts_its_unit_back_on_the_course_it_was_on() {
+        let (unit, mut course) = watch::channel(UnitCourse::Rests);
+        let told = ProvisionalCourse::tell(&unit, UnitCourse::HandedOver);
+        assert_eq!(UnitCourse::observe(&mut course), UnitCourse::HandedOver);
+        let told_again = ProvisionalCourse::tell(&unit, UnitCourse::HandedOver);
+        drop(told_again);
+        assert!(
+            course.changed().now_or_never().is_none(),
+            "the change that told the unit first goes on"
+        );
+        drop(told);
+        assert_eq!(UnitCourse::observe(&mut course), UnitCourse::Rests);
+
+        let told = ProvisionalCourse::tell(&unit, UnitCourse::Ends);
+        UnitCourse::RunsOn.publish(&unit);
+        drop(told);
+        assert_eq!(UnitCourse::current(&course), UnitCourse::RunsOn);
     }
 
     /// A branch can owe a result from the moment its unit leaves one, and still once the unit runs

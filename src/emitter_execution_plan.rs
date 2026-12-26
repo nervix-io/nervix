@@ -698,7 +698,8 @@ impl EmitterEnvelopePlan {
             ..RecordEnvelope::default()
         };
 
-        let declared = emitter.connector.capabilities();
+        let kind = emitter.connector.kind();
+        let defined_names = nervix_models::defined_names(kind.connector());
         let mut values = Vec::new();
         // The destination comes before the envelope in a statement, so the routing key is the first
         // value a record's evaluation can fail at.
@@ -723,11 +724,10 @@ impl EmitterEnvelopePlan {
             });
         }
         for property in &envelope.properties {
-            let Some(declaration) = declared.property(&property.name) else {
+            let Some(declaration) = defined_names.property(kind, &property.name) else {
                 return Err(Report::new(invalid()).attach_printable(format!(
                     "{} emitters declare no PROPERTIES key '{}'",
-                    emitter.connector.kind(),
-                    property.name
+                    kind, property.name
                 )));
             };
             values.push(EnvelopeValue {

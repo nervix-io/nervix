@@ -16,7 +16,7 @@
 //!
 //! - **Owns.** The table of a unit's own partition as its node held it when the unit began to read
 //!   its lifecycle, what that table and the partition's owner say about each key, and when waiting
-//!   for the owner's word ends.
+//!   for the owner's word ends, also as a plan is about to install the partition anew.
 //! - **Depends on.** This node's view of the partition and how each branch came into it, the
 //!   questions to the partition's owner, cluster membership and the partitions this node installs.
 //! - **Must not know.** What a copy holds, how a unit claims a key or how it restores its branches.
@@ -81,8 +81,25 @@ enum SinceRead {
     Confirmed(StdArc<BranchTableView>),
     /// The owner is asked.
     Asked,
-    /// Its owner left, or this node goes by another table of the partition.
+    /// Its owner left, or this node goes by another table of the partition or is about to.
     Abandoned,
+}
+
+/// The tables of the partitions that a plan is about to install anew on this node.
+///
+/// The plan first waits for units to hand their branches over, and the owner it replaces may run
+/// the partition no longer and never give its word. So nobody waits for the word of such an owner
+/// until this is dropped, once the partitions are installed or the plan has failed.
+pub(in crate::runtime) struct AbandonedTables {
+    services: Vec<Arc<ParametrizerPartitionService>>,
+}
+
+impl Drop for AbandonedTables {
+    fn drop(&mut self) {
+        for service in &self.services {
+            service.confirmation.keep();
+        }
+    }
 }
 
 impl ClaimEvidence<'_> {
@@ -136,7 +153,10 @@ impl TableAtRead {
             SinceRead::Complete
         } else if service.confirmation.is_confirmed(self.question) {
             SinceRead::Confirmed(service.view.load_full())
-        } else if runtime.installs(service) && runtime.reaches_owner_of(service) {
+        } else if runtime.installs(service)
+            && !service.confirmation.is_abandoned()
+            && runtime.reaches_owner_of(service)
+        {
             SinceRead::Asked
         } else {
             SinceRead::Abandoned
@@ -150,8 +170,9 @@ impl TableAtRead {
     /// Resolves once [`Self::evidence`] leaves no key unanswered. Something else asks the owner.
     ///
     /// The owner's word is not worth waiting for once the owner left, or once this node installed
-    /// the partition anew. The plan that did so can itself wait for this unit to hand its branches
-    /// over, and the unit hands none over before it has restored them.
+    /// the partition anew or is about to. The plan that does so waits for this unit to hand its
+    /// branches over, before it installs the partition or after, and the unit hands none over
+    /// before it has restored them.
     pub(in crate::runtime) async fn until_answered(&self) {
         let TableBeforeRead {
             runtime, service, ..
@@ -159,6 +180,7 @@ impl TableAtRead {
         nervix_primitives::select! {
             biased;
             () = service.confirmation.until_confirmed(self.question) => {}
+            () = service.confirmation.until_abandoned() => {}
             () = runtime.until_replaced(service) => {}
             () = runtime.until_owner_left(service) => {}
         }
@@ -190,6 +212,32 @@ impl Runtime {
             service,
             table,
         })
+    }
+
+    /// Has nobody wait any more for the word of an owner whose partition this node installs anew
+    /// with `revision`, or withdraws.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "each swap to a committed schedule compares the installed partitions with it \
+                      once"
+        )
+    )]
+    pub(in crate::runtime) fn abandon_tables_replaced_by(
+        &self,
+        revision: &ExecutionRevision,
+    ) -> AbandonedTables {
+        let mut services = Vec::new();
+        for installed in self.inner.parametrizer_partitions.iter() {
+            if installed.key().entity.domain == revision.domain && !installed.goes_on_in(revision) {
+                services.push(installed.value().clone());
+            }
+        }
+        for service in &services {
+            service.confirmation.abandon();
+        }
+        AbandonedTables { services }
     }
 
     /// Whether `service` is the one this node has installed for its partition.

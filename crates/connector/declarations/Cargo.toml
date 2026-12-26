@@ -1,0 +1,28 @@
+[package]
+description = "Driver-free connector declaration contract: connector and entity kinds, client configuration keys, emitter properties, closed value contracts, and the typed client-setting reader"
+edition.workspace = true
+license-file.workspace = true
+name = "nervix-connector-declarations"
+version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Admits Arrow DataType checks on MappedValueType without adding Arrow to browser or default builds.
+arrow = ["dep:arrow-schema"]
+default = []
+
+[dependencies]
+arrow-schema = { workspace = true, optional = true }
+error-stack = { workspace = true }
+meticulous = { workspace = true }
+percent-encoding = { workspace = true }
+rkyv = { workspace = true }
+serde = { workspace = true }
+strum = { workspace = true, features = ["derive"] }
+thiserror = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+rstest = { workspace = true }

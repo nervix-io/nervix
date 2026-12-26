@@ -12,7 +12,7 @@
 
 use leptos::prelude::*;
 use nervix_client_wire::{ChoiceSelection, ChoiceTarget, ChoiceValue};
-use nervix_models::{EmitterBodyForm, ModelKind, NodeRef};
+use nervix_models::{EmitterBodyForm, EmitterEntityCapabilities, ModelKind, NodeRef};
 
 use super::{
     ChoiceControl, ChoiceQuery, CreateSignals,
@@ -181,12 +181,13 @@ impl CreateSignals {
         let draft = self.emitter.get_untracked();
         let mut controls = vec![ChoiceControl::EmitterInputRelay];
         if let Some(kind) = draft.destination.kind {
+            let capabilities = EmitterEntityCapabilities::of(kind);
             controls.push(ChoiceControl::EmitterReference);
-            if kind.capabilities().option("CATALOG").is_some() {
+            if capabilities.option("CATALOG").is_some() {
                 controls.push(ChoiceControl::EmitterCatalog);
             }
             if matches!(
-                kind.capabilities().body,
+                capabilities.body,
                 EmitterBodyForm::Codec | EmitterBodyForm::CodecOrWithoutBody
             ) && draft.body == Some(BodyChoice::Codec)
             {

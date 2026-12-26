@@ -33,8 +33,8 @@ use arrow_schema::{
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{
-    Attempt, BudgetedBuffer, BufferLimitExceeded, ChargedBytes, CpuForm, CpuSemaphore,
-    ExecutionError, ExecutionFailure, Executor, MemoryClass, Reservation,
+    Attempt, BudgetedBuffer, BufferLimitExceeded, ChargeReturn, ChargedBytes, CpuForm,
+    CpuSemaphore, ExecutionError, ExecutionFailure, Executor, MemoryClass, Reservation,
 };
 use nervix_primitives::sync::StdArc;
 use thiserror::Error;
@@ -325,6 +325,54 @@ impl RuntimeRecordBatch {
         executor: &Executor,
     ) -> Result<ChargedBytes, Report<ArrowBodyError>> {
         self.encode_body(executor, ArrowBodyCarriage::Relay).await
+    }
+
+    /// The relay memory encoding this batch as one relay body starts from: what its columns
+    /// already occupy, bounded by the body limit, as [`Self::encode_arrow_ipc`] charges first. A
+    /// delivery takes this much for its body in its one charge.
+    pub fn arrow_ipc_estimate(&self, executor: &Executor) -> u64 {
+        let estimate: u64 = self.batch.get_array_memory_size().arch_into();
+        estimate.min(ArrowBodyCarriage::Relay.encoded_limit(executor))
+    }
+
+    /// Encode this batch into one relay body in `room`, relay memory its delivery already holds
+    /// for it, instead of waiting for room in the relay class. The body grows past `room` only
+    /// while the class can back the growth at once. Otherwise the encoding gives `room` back and
+    /// reports the charge it needs, so that its delivery gives back everything it holds before it
+    /// waits for that charge. A body that fits is `keep`: [`RelayRoom::Exact`] gives back the room it
+    /// did not use, and [`RelayRoom::Whole`] keeps all of it, for a delivery that writes each part
+    /// of its batch into the room of the whole one.
+    pub async fn encode_arrow_ipc_within(
+        &self,
+        executor: &Executor,
+        room: Reservation,
+        keep: RelayRoom,
+    ) -> Result<RelayBodyWrite, Report<ArrowBodyError>> {
+        let carriage = ArrowBodyCarriage::Relay;
+        let limit = carriage.encoded_limit(executor);
+        let batch = self.batch.clone();
+        executor
+            .run(carriage.form(), room, move |room, cancellation| {
+                cancellation
+                    .check()
+                    .change_context(ArrowBodyError::Cancelled)?;
+                let mut buffer = BudgetedBuffer::with_limit(room, limit);
+                let written = write_ipc_stream(&mut buffer, &batch);
+                let Err(failure) = written else {
+                    let (bytes, room) = match keep {
+                        RelayRoom::Exact => buffer.into_parts(),
+                        RelayRoom::Whole => buffer.into_parts_keeping_charge(),
+                    };
+                    let (body, room) = ChargedBytes::from_owned_returning(bytes, room);
+                    return Ok(RelayBodyWrite::Written { body, room });
+                };
+                match buffer.shortfall() {
+                    Some(needed) => Ok(RelayBodyWrite::Short { needed }),
+                    None => Err(failure),
+                }
+            })
+            .await
+            .change_context(ArrowBodyError::Execution)?
     }
 
     /// Encode this batch as one Arrow section of a sealed runtime snapshot, charged to the bulk
@@ -729,6 +777,29 @@ pub(crate) fn decoded_array_bytes() -> Option<usize> {
     std::mem::size_of::<usize>()
         .checked_mul(2)?
         .checked_add(largest)
+}
+
+/// How much of the room a relay body was written into the body keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayRoom {
+    /// The body's own bytes: the room it did not use goes back to its class.
+    Exact,
+    /// All of the room, for a delivery that writes the next part of its batch into it.
+    Whole,
+}
+
+/// How encoding a relay body into room its delivery holds ended.
+#[derive(Debug)]
+pub enum RelayBodyWrite {
+    /// The body, charged to the room it was written into, and the way that room comes back to the
+    /// delivery, rather than to its class, once nothing holds the body any more.
+    Written {
+        body: ChargedBytes,
+        room: ChargeReturn,
+    },
+    /// The body needs at least `needed` bytes of relay memory, more than its room and what the
+    /// class could add at once. The room went back to the class.
+    Short { needed: u64 },
 }
 
 /// How one attempt at writing an Arrow IPC body ended: with the body or its failure, or short of

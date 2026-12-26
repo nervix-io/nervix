@@ -102,8 +102,8 @@ Feature: A node plans each domain's change from the revision that domain runs
     Then the last cluster status owner for scheduled "deduplicator" "lag_dedup" is saved as placeholder "lagging_node"
     # Every entity of both domains runs on one node, the lagging node: the second domain's swap
     # fails there, and the first domain's records never travel between nodes. A routed delivery
-    # that meets a swap is still refused, which loses a MODE NO ACK record; Relay Capacity 02
-    # (https://app.clickup.com/t/86bd1z226) removes that refusal.
+    # into a single partition that meets a swap is still refused, which loses a MODE NO ACK record;
+    # Relay Capacity 02 (https://app.clickup.com/t/86bd1z226) removes that refusal.
     When these Plexus commands are executed on the leader node
       """
       RELOCATE INGESTOR lag_acked, INGESTOR lag_unacked, RELAY lag_events, RELAY lag_checked_events, RELAY lag_unique_events, JUNCTION lag_check, EMITTER lag_output ONTO NODE {{lagging_node}} IGNORE PREFERENCES;

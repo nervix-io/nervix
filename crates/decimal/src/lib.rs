@@ -8,19 +8,25 @@
 //! Up to 38 digits fit in 128 bits and up to 76 in 256, the two widths a value is stored in.
 //!
 //! Two decimals of different digits compare by the numbers they hold, exactly: `19.90` with two
-//! digits after the point equals `19.9000` with four. A value moves to other digits only where no
-//! digit is lost and it still fits. Its canonical text writes every digit after the point and no
-//! exponent, with a leading `-` below zero and no negative zero: `19.90`, `-0.05`, `0.00`.
+//! digits after the point equals `19.9000` with four. A value moves to other digits where no digit
+//! is lost, or rounded by the rule its caller names, and only where it still fits. Its canonical
+//! text writes every digit after the point and no exponent, with a leading `-` below zero and no
+//! negative zero: `19.90`, `-0.05`, `0.00`.
+//!
+//! Two decimals add, subtract, multiply and divide into a result whose digits follow from theirs,
+//! so that `19.99` times `0.0825` is exactly `1.649175`. Only a quotient cuts digits. A result with
+//! more digits than its rule gives it is no result, and is never shortened to one.
 //!
 //! Layer: primitives.
 //!
 //! - **Owns.** The bounds of a decimal's digits and the width its value is stored in; the value and
 //!   whether it fits its digits; the exact comparison of two values of any digits; the exact change
-//!   of a value to other digits; the exact reading of a coefficient and scale or decimal text;
-//!   rounding decimal text to a fixed scale; canonical text; and the little-endian two's
-//!   complement bytes of its unscaled value.
+//!   of a value to other digits, and the rounded one; the digits and the value of a sum, a
+//!   difference, a product, a quotient and a remainder; rounding by each rule, and the sign; the
+//!   exact reading of a coefficient and scale or decimal text; rounding decimal text to a fixed
+//!   scale; canonical text; and the little-endian two's complement bytes of its unscaled value.
 //! - **Depends on.** Arrow's 256-bit integer, its decimal bounds, its check of a value's digits and
-//!   its decimal formatting, and bigdecimal's reading of decimal text.
+//!   its decimal formatting, bnum's 512-bit integer, and bigdecimal's reading of decimal text.
 //! - **Must not know.** Anything in Nervix: no Model, type name, codec, wire format, VM or client. A
 //!   caller decides what a refusal means for the value it carries.
 
@@ -41,6 +47,15 @@ use bigdecimal::{
 };
 use meticulous::{OptionExt as _, ResultExt as _};
 use thiserror::Error;
+
+mod arithmetic;
+mod rounding;
+mod unscaled;
+
+pub use arithmetic::{Addition, Division, Multiplication, ProductRefusal, Remainder};
+pub use rounding::{Rounding, RoundingRule, Signs};
+pub use unscaled::Unscaled;
+use unscaled::{Alignment, Integer as _};
 
 /// How many digits a decimal holds, its precision, and how many of them come after the point, its
 /// scale.
@@ -99,6 +114,13 @@ impl DecimalDigits {
     /// How many of its digits come after the point.
     pub const fn scale(self) -> u8 {
         self.scale
+    }
+
+    /// How many of its digits come before the point.
+    pub fn whole_digits(self) -> u8 {
+        self.precision
+            .checked_sub(self.scale)
+            .assured("a decimal scale never exceeds its precision")
     }
 
     /// The width a value of these digits is stored in.
@@ -284,12 +306,7 @@ impl DecimalValue {
             .checked_sub(i128::from(number.fractional_digit_count()))
             .assured("the difference of two 64-bit counts fits 128 bits");
         let scale = i128::from(digits.scale);
-        let room_before_point = i128::from(
-            digits
-                .precision
-                .checked_sub(digits.scale)
-                .assured("a decimal scale never exceeds its precision"),
-        );
+        let room_before_point = i128::from(digits.whole_digits());
         if before_point > room_before_point {
             return Err(TextRefusal::TooManyDigits {
                 precision: digits.precision,
@@ -349,12 +366,7 @@ impl DecimalValue {
         let digits_before_point = written_digits
             .checked_sub(written_scale)
             .assured("the difference of two 64-bit counts fits 128 bits");
-        let room_before_point = i128::from(
-            digits
-                .precision
-                .checked_sub(digits.scale)
-                .assured("a scale is at most its precision"),
-        );
+        let room_before_point = i128::from(digits.whole_digits());
         if digits_before_point > room_before_point {
             return Err(RescaleRefusal::TooManyDigits {
                 precision: digits.precision,
@@ -536,32 +548,14 @@ pub enum BytesRefusal {
 /// 256 bits, the moved value lies outside every number 256 bits hold, the other included, so its
 /// sign decides.
 #[derive(Debug, Clone, Copy)]
-pub struct ScaleComparison(Alignment);
-
-/// What brings the two values of a comparison to one scale.
-#[derive(Debug, Clone, Copy)]
-enum Alignment {
-    /// Both count units of the same digit after the point.
-    Shared,
-    /// The left value has fewer digits after the point, and `factor` moves it to the right's scale.
-    LeftMoves { factor: i256 },
-    /// The right value has fewer digits after the point, and `factor` moves it to the left's scale.
-    RightMoves { factor: i256 },
-}
+pub struct ScaleComparison(Alignment<i256>);
 
 impl ScaleComparison {
     /// The comparison of values with `left_scale` digits after the point, each with one of
     /// `right_scale`.
     pub fn new(left_scale: u8, right_scale: u8) -> Self {
-        let alignment = match left_scale.cmp(&right_scale) {
-            Ordering::Equal => Alignment::Shared,
-            Ordering::Less => Alignment::LeftMoves {
-                factor: power_of_ten(right_scale.abs_diff(left_scale)),
-            },
-            Ordering::Greater => Alignment::RightMoves {
-                factor: power_of_ten(left_scale.abs_diff(right_scale)),
-            },
-        };
+        let alignment = Alignment::new(left_scale, right_scale)
+            .assured("two scales are at most 76 apart, and ten to the 76th fits 256 bits");
         Self(alignment)
     }
 
@@ -588,7 +582,7 @@ impl ScaleComparison {
 
 /// How `value` times `factor`, a positive power of ten, compares with `other`.
 fn compare_moved(value: i256, factor: i256, other: i256) -> Ordering {
-    match value.checked_mul(factor) {
+    match value.times(factor) {
         Some(moved) => moved.cmp(&other),
         None if value.is_negative() => Ordering::Less,
         None => Ordering::Greater,
@@ -600,8 +594,7 @@ fn compare_moved(value: i256, factor: i256, other: i256) -> Ordering {
 /// A scale is at most 76, and 256 bits hold ten to the 76th power. A larger exponent is never
 /// asked for; it would mean a scale above the 76 digits a decimal holds.
 fn power_of_ten(exponent: u8) -> i256 {
-    i256::from_i128(10)
-        .checked_pow(u32::from(exponent))
+    i256::power_of_ten(exponent)
         .assured("a difference of two scales is at most 76, and ten to the 76th fits 256 bits")
 }
 

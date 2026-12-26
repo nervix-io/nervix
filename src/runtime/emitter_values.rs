@@ -830,7 +830,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        runtime::test_fixtures::{emitter_context, expression, input_schema, named, test_schema},
+        runtime::test_fixtures::{
+            emitter_context, expression, input_schema, named,
+            node_worker_stack::on_a_node_worker_stack, test_schema,
+        },
         runtime_schema::test_runtime_row,
     };
 
@@ -1373,8 +1376,12 @@ mod tests {
     /// A request the emitter divides ends its write. Its parts take its place and are sent at once,
     /// in the next write, ahead of the request after them, and each part's answer settles only the
     /// row it carries. Nothing is prepared again.
-    #[nervix_primitives::test]
-    async fn a_divided_request_is_sent_again_as_its_parts_at_once_ahead_of_the_requests_after_it() {
+    #[test]
+    fn a_divided_request_is_sent_again_as_its_parts_at_once_ahead_of_the_requests_after_it() {
+        on_a_node_worker_stack(sends_the_parts_of_a_divided_request());
+    }
+
+    async fn sends_the_parts_of_a_divided_request() {
         let context = emitter_context();
         let ScriptedRequests {
             mut connector,

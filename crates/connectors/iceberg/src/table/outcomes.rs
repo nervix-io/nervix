@@ -19,14 +19,14 @@ use iceberg_catalog_rest::RestResponseError;
 use meticulous::OptionExt as _;
 use nervix_connector::EmitterWriteError;
 use nervix_models::{
-    ConnectorOutcome, ExternalCodeDeclaration, ExternalErrorCode, ExternalResponseCode,
+    ConnectorOutcome, EmitterEntityCapabilities, ExternalCodeDeclaration, ExternalErrorCode,
+    ExternalResponseCode,
 };
 
 use super::{IcebergEmitterError, IcebergTableEmitter, storage::ObjectStoreOperation};
 
 pub(super) fn declaration() -> ExternalCodeDeclaration {
-    IcebergTableEmitter::KIND
-        .capabilities()
+    EmitterEntityCapabilities::of(IcebergTableEmitter::KIND)
         .external_code
         .verified("the Iceberg table emitter declares its external failures")
 }

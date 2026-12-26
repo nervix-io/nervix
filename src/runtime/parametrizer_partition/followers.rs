@@ -272,7 +272,8 @@ impl ParametrizerPartition {
         nervix::context(
             lifecycle,
             reason = "a follower asks once for each time its node restored branches that this \
-                      table decides about"
+                      table decides about, and once for the records its relays kept of branches \
+                      they could not ask about"
         )
     )]
     pub(super) async fn confirm_follower(

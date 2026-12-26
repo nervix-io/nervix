@@ -6,7 +6,7 @@
 use ahash::{HashMap, HashSet, HashSetExt};
 use rustc_attr_ir::AttrItem;
 use rustc_hir::{
-    Expr, ExprKind, HirId, MatchSource, Node,
+    Expr, ExprKind, HirId, MatchSource, Node, Pat, PatKind,
     def::{DefKind, Res},
 };
 use rustc_infer::infer::TyCtxtInferExt;
@@ -20,16 +20,18 @@ use crate::contracts::{Flow, INVALID_CONTRACT, contract_attribute, meta_items, t
 
 declare_tool_lint! { pub nervix::MODEL_IN_DATA_PLANE, Deny, "execution consumes plans rather than configuration models", @report_in_external_macro = true }
 declare_tool_lint! { pub nervix::PARSER_DEPENDENCY, Deny, "language definitions belong only to language and edge consumers", @report_in_external_macro = true }
-declare_tool_lint! { pub nervix::CONNECTOR_DEPENDENCY, Deny, "decisions use vocabulary and the shared connector contract", @report_in_external_macro = true }
+declare_tool_lint! { pub nervix::CONNECTOR_DEPENDENCY, Deny, "connector declarations, vocabulary, language and decisions use declarations rather than connector implementations", @report_in_external_macro = true }
 declare_tool_lint! { pub nervix::CLUSTER_AWAIT, Deny, "recurring execution retains published cluster observations", @report_in_external_macro = true }
 declare_tool_lint! { pub nervix::NODE_IDENTITY, Deny, "declared node identities use the shared typed vocabulary", @report_in_external_macro = true }
 declare_tool_lint! { pub nervix::INSTALLED_STATE, Deny, "installation-only fields cannot use replaceable read-write locks", @report_in_external_macro = true }
 declare_tool_lint! { pub nervix::STATE_CONTRACT, Deny, "optional names and shared handles behind read-write locks need an explicit lifetime contract", @report_in_external_macro = true }
 declare_tool_lint! { pub nervix::UNDECLARED_HOST_SERVICE, Deny, "a connector reaches only the host services its owner declares", @report_in_external_macro = true }
+declare_tool_lint! { pub nervix::UNDECLARED_CLIENT_CONFIG_READ, Deny, "a connector implementation reads client settings only through declared keys", @report_in_external_macro = true }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Layer {
     Primitives,
+    ConnectorDeclarations,
     Vocabulary,
     Language,
     Engine,
@@ -44,6 +46,7 @@ impl Layer {
     fn parse(kind: &str) -> Option<Self> {
         Some(match kind {
             "primitives" => Self::Primitives,
+            "connector_declarations" => Self::ConnectorDeclarations,
             "vocabulary" => Self::Vocabulary,
             "language" => Self::Language,
             "engine" => Self::Engine,
@@ -58,6 +61,17 @@ impl Layer {
 
     fn permits_parser(self) -> bool {
         matches!(self, Self::Language | Self::Edge | Self::Harness)
+    }
+
+    fn refuses_connector_implementation(self) -> bool {
+        matches!(
+            self,
+            Self::Primitives
+                | Self::ConnectorDeclarations
+                | Self::Vocabulary
+                | Self::Language
+                | Self::Decisions
+        )
     }
 
     fn consumes_plans(self) -> bool {
@@ -92,13 +106,27 @@ fn connector_implementation(tcx: TyCtxt<'_>, definition: DefId) -> bool {
         .is_some_and(|kind| kind.as_str() == "implementation")
 }
 
-/// A concrete connector is an engine whose crate receives typed plans from its host.
+fn enforces_declared_client_config(tcx: TyCtxt<'_>, owner: DefId) -> bool {
+    connector_implementation(tcx, owner) && layer(tcx, owner) != Some(Layer::Harness)
+}
+
+/// A connector crate owns either a driver-free declaration or a concrete engine implementation.
 fn connector_contract(tcx: TyCtxt<'_>, node: HirId, kind: Option<Symbol>) -> bool {
     let definition = node.owner.def_id.to_def_id();
-    node == rustc_hir::CRATE_HIR_ID
-        && kind.is_some_and(|kind| kind.as_str() == "implementation")
-        && layer(tcx, definition) == Some(Layer::Engine)
-        && declared(tcx, definition, "input").is_some_and(|kind| kind.as_str() == "plans")
+    let Some(kind) = kind else {
+        return false;
+    };
+    if node != rustc_hir::CRATE_HIR_ID {
+        return false;
+    }
+    match kind.as_str() {
+        "declaration" => layer(tcx, definition) == Some(Layer::ConnectorDeclarations),
+        "implementation" => {
+            layer(tcx, definition) == Some(Layer::Engine)
+                && declared(tcx, definition, "input").is_some_and(|kind| kind.as_str() == "plans")
+        }
+        _ => false,
+    }
 }
 
 /// The services a `host_services` contract lists: known, distinct and at least one, followed by a
@@ -358,7 +386,12 @@ pub fn validate(cx: &LateContext<'_>, node: HirId, attribute: &AttrItem) {
                 && contract.is_some_and(|kind| {
                     matches!(
                         kind.as_str(),
-                        "model" | "name" | "cluster_access" | "host_handle"
+                        "model"
+                            | "name"
+                            | "cluster_access"
+                            | "host_handle"
+                            | "client_config_entry"
+                            | "client_config_key"
                     )
                 })
         }
@@ -456,6 +489,39 @@ impl ArchitectureRules {
         }
     }
 
+    fn exact_role<'tcx>(&self, cx: &LateContext<'tcx>, value: Ty<'tcx>, role: &str) -> bool {
+        let value = self.normalize(cx, value).peel_refs();
+        match value.kind() {
+            ty::Adt(adt, _) => value_role(cx.tcx, adt.did(), role),
+            _ => false,
+        }
+    }
+
+    fn constructs_client_config_key(&self, cx: &LateContext<'_>, definition: DefId) -> bool {
+        if cx.tcx.def_kind(definition) != DefKind::AssocFn {
+            return false;
+        }
+        let Some(implementation) = cx.tcx.inherent_impl_of_assoc(definition) else {
+            return false;
+        };
+        let self_ty = cx
+            .tcx
+            .type_of(implementation)
+            .instantiate_identity()
+            .skip_norm_wip();
+        if !self.exact_role(cx, self_ty, "client_config_key") {
+            return false;
+        }
+        let output = cx
+            .tcx
+            .fn_sig(definition)
+            .instantiate_identity()
+            .skip_norm_wip()
+            .output()
+            .skip_binder();
+        self.exact_role(cx, output, "client_config_key")
+    }
+
     fn has_role<'tcx>(&self, cx: &LateContext<'tcx>, value: Ty<'tcx>, role: &str) -> bool {
         self.normalize(cx, value).walk().any(|argument| {
             let Some(value) = argument.as_type() else {
@@ -517,9 +583,11 @@ impl ArchitectureRules {
                 flow,
             );
         }
-        if consumer == Some(Layer::Decisions)
+        if consumer.is_some_and(Layer::refuses_connector_implementation)
             && self.type_references(cx, value, |definition| {
                 connector_implementation(cx.tcx, definition)
+                    || (consumer == Some(Layer::ConnectorDeclarations)
+                        && layer(cx.tcx, definition) == Some(Layer::Engine))
             })
         {
             self.diagnostic(
@@ -528,8 +596,8 @@ impl ArchitectureRules {
                 span,
                 CONNECTOR_DEPENDENCY,
                 format!(
-                    "resolved decision type {value} carries a connector implementation. Convert \
-                     vocabulary plans at the composition root"
+                    "resolved type {value} carries a connector implementation; use connector \
+                     declarations and vocabulary here and convert plans at the composition root"
                 ),
                 flow,
             );
@@ -572,15 +640,19 @@ impl ArchitectureRules {
     ) {
         let owner = node.owner.def_id;
         let consumer = layer(cx.tcx, owner.to_def_id());
-        if consumer == Some(Layer::Decisions) && connector_implementation(cx.tcx, definition) {
+        if consumer.is_some_and(Layer::refuses_connector_implementation)
+            && (connector_implementation(cx.tcx, definition)
+                || (consumer == Some(Layer::ConnectorDeclarations)
+                    && layer(cx.tcx, definition) == Some(Layer::Engine)))
+        {
             self.diagnostic(
                 cx,
                 node,
                 span,
                 CONNECTOR_DEPENDENCY,
                 format!(
-                    "decision references a connector implementation, {}. Convert vocabulary plans \
-                     at the composition root",
+                    "owner references a connector implementation, {}; use connector declarations \
+                     and vocabulary here and convert plans at the composition root",
                     cx.tcx.def_path_str(definition)
                 ),
                 flow,
@@ -939,31 +1011,123 @@ impl ArchitectureRules {
         }
     }
 
+    pub fn pattern<'tcx>(&mut self, cx: &LateContext<'tcx>, pat: &'tcx Pat<'tcx>, flow: &mut Flow) {
+        let owner = pat.hir_id.owner.def_id.to_def_id();
+        if !enforces_declared_client_config(cx.tcx, owner) {
+            return;
+        }
+        let Some(typeck) = cx.typeck_results else {
+            return;
+        };
+        if let PatKind::Struct(_, fields, _) = pat.kind
+            && self.exact_role(cx, typeck.pat_ty(pat), "client_config_entry")
+        {
+            for field in fields {
+                if field.ident.name.as_str() == "key" {
+                    self.diagnostic(
+                        cx,
+                        field.hir_id,
+                        field.span,
+                        UNDECLARED_CLIENT_CONFIG_READ,
+                        "a connector implementation reads client settings through \
+                         ClientConfigReader and its declared ClientConfigKey constants, never by \
+                         destructuring ClientConfigEntry::key"
+                            .into(),
+                        flow,
+                    );
+                }
+            }
+        }
+    }
+
     pub fn expression<'tcx>(
         &mut self,
         cx: &LateContext<'tcx>,
         expression: &'tcx Expr<'tcx>,
         flow: &mut Flow,
     ) {
+        let typeck = cx.typeck_results();
+        let owner = expression.hir_id.owner.def_id.to_def_id();
+        let enforce_client_keys = enforces_declared_client_config(cx.tcx, owner);
         self.check_type(
             cx,
             expression.hir_id,
             expression.span,
-            cx.typeck_results().expr_ty(expression),
+            typeck.expr_ty(expression),
             flow,
         );
+        if enforce_client_keys {
+            if let ExprKind::Field(base, ident) = expression.kind
+                && ident.name.as_str() == "key"
+                && self.exact_role(cx, typeck.expr_ty_adjusted(base), "client_config_entry")
+            {
+                self.diagnostic(
+                    cx,
+                    expression.hir_id,
+                    expression.span,
+                    UNDECLARED_CLIENT_CONFIG_READ,
+                    "a connector implementation reads client settings through ClientConfigReader \
+                     and its declared ClientConfigKey constants, never by inspecting \
+                     ClientConfigEntry::key directly"
+                        .into(),
+                    flow,
+                );
+            }
+            if let ExprKind::Struct(..) = expression.kind
+                && self.exact_role(cx, typeck.expr_ty(expression), "client_config_key")
+            {
+                self.diagnostic(
+                    cx,
+                    expression.hir_id,
+                    expression.span,
+                    UNDECLARED_CLIENT_CONFIG_READ,
+                    "a connector implementation uses declared ClientConfigKey constants from its \
+                     declaration crate rather than constructing a ClientConfigKey"
+                        .into(),
+                    flow,
+                );
+            }
+        }
         if let ExprKind::Path(path) = expression.kind
             && let Res::Def(_, definition) = cx.qpath_res(&path, expression.hir_id)
         {
             self.reference(cx, expression.hir_id, expression.span, definition, flow);
+            if enforce_client_keys && self.constructs_client_config_key(cx, definition) {
+                self.diagnostic(
+                    cx,
+                    expression.hir_id,
+                    expression.span,
+                    UNDECLARED_CLIENT_CONFIG_READ,
+                    format!(
+                        "a connector implementation uses declared ClientConfigKey constants from \
+                         its declaration crate rather than calling {}",
+                        cx.tcx.def_path_str(definition)
+                    ),
+                    flow,
+                );
+            }
         }
         if let ExprKind::MethodCall(..) = expression.kind
-            && let Some(definition) = cx.typeck_results().type_dependent_def_id(expression.hir_id)
+            && let Some(definition) = typeck.type_dependent_def_id(expression.hir_id)
         {
             self.reference(cx, expression.hir_id, expression.span, definition, flow);
+            if enforce_client_keys && self.constructs_client_config_key(cx, definition) {
+                self.diagnostic(
+                    cx,
+                    expression.hir_id,
+                    expression.span,
+                    UNDECLARED_CLIENT_CONFIG_READ,
+                    format!(
+                        "a connector implementation uses declared ClientConfigKey constants from \
+                         its declaration crate rather than calling {}",
+                        cx.tcx.def_path_str(definition)
+                    ),
+                    flow,
+                );
+            }
         }
         if let ExprKind::Call(function, _) = expression.kind
-            && let ty::FnDef(definition, _) = cx.typeck_results().expr_ty(function).kind()
+            && let ty::FnDef(definition, _) = typeck.expr_ty(function).kind()
         {
             self.reference(cx, expression.hir_id, expression.span, *definition, flow);
         }

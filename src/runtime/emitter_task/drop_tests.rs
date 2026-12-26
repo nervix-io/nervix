@@ -317,6 +317,7 @@ impl<'a> EmitterSetup<'a> {
                     domain: &domain,
                     shutdown_tx: &shutdown,
                     codecs: &surfaces.codecs,
+                    endpoint_routes: &surfaces.endpoint_routes,
                     deps,
                 },
                 plan,

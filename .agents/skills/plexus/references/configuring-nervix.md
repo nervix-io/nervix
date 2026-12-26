@@ -218,7 +218,7 @@ inputs. Keep placeholders obvious and list provisioning that must happen outside
 | Carry ONNX state between rows of each branch | `INFERENCER` with `STATE SCHEMA`, `INITIALIZE` and `SAVE`; read `Runtime Nodes` → `Carried state` for the schema, initialization, port binding and reset contract |
 | Run custom guest processing | `WASM PROCESSOR` |
 | Reuse trusted batch-column logic inside expressions | `UDF` |
-| Match records from left and right relay sets | `CORRELATOR` |
+| Match records from left and right relay sets | `CORRELATOR` with `CORRELATE BY SCHEMA <schema>` and independent `LEFT` and `RIGHT` key constructions |
 | Change or remove the parametrization | `REINGESTOR` |
 | Produce timed records from one materialized relay | `GENERATOR` |
 | Publish records outside Nervix | `<CONNECTOR> <ENTITY> EMITTER`, selected from the declared pairs |
@@ -226,10 +226,14 @@ inputs. Keep placeholders obvious and list provisioning that must happen outside
 | Read a session-local filtered view | `CREATE SUBSCRIPTION` |
 | Follow the active domain's clock from a client session | `ATTACH DOMAIN CLOCK` |
 
-For deduplication, define the identifying fields in an internal schema. `INHERIT` copies matching
-fields and `SET` computes or renames them in written order. The remembered key is separate from
-the branch key that places the record. Use `SHOW DEDUPLICATOR ... STATE` to read the typed fields
-and first-seen time, and `DELETE DEDUPLICATOR ... STATE` to let a record through again.
+For deduplication, reordering and correlation, define the key fields in an internal schema and
+construct the key with `INHERIT` and ordered `SET` (separately for `LEFT` and `RIGHT` on a
+correlator). The processor key is separate from the branch key that places the record, follows
+schema declaration order for reordering, supports nested `ARRAY`/`VEC` fields, and uses the same
+`NULL = NULL` equality rule as Plexus `=`, `!=`, `IN`, simple `CASE` and `nullif`. Read
+`Runtime Nodes` for `SHOW DEDUPLICATOR ... STATE keys` (`seen_at` collision suffixing),
+`SHOW REORDERER ... STATE pending` (`ordering_key.<field>`), `SHOW CORRELATOR ... STATE left|right`
+(`correlation_key.<field>`), and `DELETE DEDUPLICATOR ... STATE` to let a record through again.
 
 Use materialized relay dependencies when a node needs the latest record from another compatible
 relay. Do not use them to scan across branches. To correct a wrong value of such a record without

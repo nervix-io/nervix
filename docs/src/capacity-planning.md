@@ -378,8 +378,8 @@ The claim does not itself resize executor pools or memory budgets.
   admission budget has passed. Lowering `REMOTE_RELAY_TOTAL_TIMEOUT` shortens the retention of the
   channels opened afterwards, and `nervix_interconnect_relay_channel_watermarks`
   shows how many watermarks a node keeps. Management subquotas independently reserve streams for discovery, liveness,
-  replaceable domain-clock progress, relay admission, cancellation, and terminal outcomes even when
-  ordinary management requests are full.
+  replaceable domain-clock progress, relay admission, cancellation, and the relay acknowledgement
+  stream even when ordinary management requests are full.
   Bulk subquotas independently reserve streams for resource transfer and for runtime and Raft
   snapshot transfer. A runtime state snapshot is described before it is fetched, so a node that
   already holds the current revision causes no scan and no encoding on the node that owns it.

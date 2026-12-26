@@ -309,26 +309,64 @@ func decodeRoutedOutput(output *nervixwasm.RoutedOutput) (routedOutput, bool) {
 	}, true
 }
 
-func decodeBranchInitOutputRelays(data []byte) ([]string, int32) {
-	message, ok := validFlatBufferMessage(data)
-	if !ok || message.PayloadType() != nervixwasm.MessagePayloadBranchInit {
+func decodeBranchInitRoutes(data []byte) ([]routedOutput, int32) {
+	init, ok := decodeBranchInit(data)
+	if !ok {
 		return nil, errInvalidSize
 	}
-	var payload flatbuffers.Table
-	if !message.Payload(&payload) {
+	input := init.InputSchema(nil)
+	if input == nil {
 		return nil, errInvalidSize
 	}
-	init := nervixwasm.BranchInit{}
-	init.Init(payload.Bytes, payload.Pos)
-	relays := make([]string, 0, init.OutputSchemasLength())
+	routes := make([]routedOutput, 0, init.OutputSchemasLength())
 	for i := 0; i < init.OutputSchemasLength(); i++ {
 		var schema nervixwasm.ProcessorSchema
 		if !init.OutputSchemas(&schema, i) || schema.Name() == nil {
 			return nil, errInvalidSize
 		}
-		relays = append(relays, string(schema.Name()))
+		fieldCount := schema.FieldsLength()
+		columns := make([]outputColumn, 0, fieldCount)
+		for j := 0; j < fieldCount; j++ {
+			var destination nervixwasm.ProcessorField
+			if !schema.Fields(&destination, j) {
+				return nil, errEnvelope
+			}
+			column, found := inputColumn(input, &destination, fieldCount == 1)
+			if !found {
+				return nil, errEnvelope
+			}
+			columns = append(columns, column)
+		}
+		routes = append(routes, routedOutput{OutputRelay: string(schema.Name()), Columns: columns})
 	}
-	return relays, success
+	return routes, success
+}
+
+// The filter projects its first value into a one-column destination that can hold it. Other
+// destinations match input names and complete types, including each decimal's digits.
+func inputColumn(input *nervixwasm.ProcessorSchema, destination *nervixwasm.ProcessorField, oneField bool) (outputColumn, bool) {
+	if oneField && input.FieldsLength() != 0 {
+		var first nervixwasm.ProcessorField
+		if input.Fields(&first, 0) && sameFieldType(&first, destination) {
+			return outputColumn{Kind: "input", ColumnIndex: 0}, true
+		}
+	}
+	for i := 0; i < input.FieldsLength(); i++ {
+		var source nervixwasm.ProcessorField
+		if input.Fields(&source, i) &&
+			bytes.Equal(source.Name(), destination.Name()) &&
+			sameFieldType(&source, destination) {
+			return outputColumn{Kind: "input", ColumnIndex: uint32(i)}, true
+		}
+	}
+	if destination.Optional() {
+		return outputColumn{Kind: "uninitialized"}, true
+	}
+	return outputColumn{}, false
+}
+
+func sameFieldType(left *nervixwasm.ProcessorField, right *nervixwasm.ProcessorField) bool {
+	return left.Optional() == right.Optional() && sameProcessorType(left.Type(nil), right.Type(nil))
 }
 
 func encodeSnapshot(snapshot guestSnapshot) []byte {
@@ -435,10 +473,7 @@ func sameProcessorSchema(saved *nervixwasm.ProcessorSchema, current *nervixwasm.
 		if !bytes.Equal(savedField.Name(), currentField.Name()) {
 			return false
 		}
-		if savedField.Optional() != currentField.Optional() {
-			return false
-		}
-		if !sameProcessorType(savedField.Type(nil), currentField.Type(nil)) {
+		if !sameFieldType(&savedField, &currentField) {
 			return false
 		}
 	}
@@ -451,6 +486,10 @@ func sameProcessorType(saved *nervixwasm.ProcessorType, current *nervixwasm.Proc
 	}
 	if saved.Kind() != current.Kind() || saved.ArrayLen() != current.ArrayLen() {
 		return false
+	}
+	if saved.Kind() == nervixwasm.ProcessorTypeKindDecimal {
+		return saved.DecimalPrecision() == current.DecimalPrecision() &&
+			saved.DecimalScale() == current.DecimalScale()
 	}
 	return sameProcessorType(saved.Element(nil), current.Element(nil))
 }

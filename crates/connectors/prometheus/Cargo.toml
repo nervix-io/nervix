@@ -1,5 +1,5 @@
 [package]
-description = "The Prometheus ingestor connector for Nervix"
+description = "The Prometheus ingestor and exposition emitter connector for Nervix"
 edition.workspace = true
 license-file.workspace = true
 name = "nervix-connector-prometheus"
@@ -8,14 +8,29 @@ version.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+shuttle = [
+  "nervix-connector/shuttle",
+  "nervix-connector-fake/shuttle",
+  "nervix-model-harness/shuttle",
+  "nervix-primitives/shuttle",
+]
+
 [dependencies]
+ahash = { workspace = true }
+arrow-array = { workspace = true }
+arrow-schema = { workspace = true }
 async-trait = { workspace = true }
 error-stack = { workspace = true }
 meticulous = { workspace = true }
+nervix-approx-into = { workspace = true }
 nervix-connector = { workspace = true }
+nervix-connector-prometheus-declarations = { workspace = true }
 nervix-dns = { workspace = true }
 nervix-models = { workspace = true }
 nervix-primitives = { workspace = true, features = ["native"] }
+prometheus = { workspace = true }
 reqwest = { workspace = true, features = ["rustls"] }
 serde = { workspace = true }
 # `raw_value` reads an instant from the digits the API wrote; a float would round them.
@@ -26,4 +41,5 @@ url = { workspace = true }
 [dev-dependencies]
 bolero = { workspace = true }
 nervix-connector-fake = { workspace = true }
+nervix-model-harness = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }

@@ -13,8 +13,8 @@
 use error_stack::{Report, ResultExt as _};
 use nervix_models as vocabulary;
 use nervix_models::{
-    ClientName, EmitterEntity, EmitterEntityKind, EmitterReferenceKind, ExternalName, ModelKind,
-    ModelName, NodeRef,
+    ClientName, EmitterEntity, EmitterEntityCapabilities, EmitterEntityKind, EmitterReferenceKind,
+    ExternalName, ModelKind, ModelName, NodeRef,
 };
 use nervix_plexus::parse_expression;
 use strum::IntoEnumIterator as _;
@@ -38,6 +38,7 @@ pub(super) enum ConflictDraft {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MetricChoice {
+    Counter,
     Gauge,
     Sum,
     Histogram,
@@ -75,9 +76,12 @@ pub(super) struct EmitterDestinationDraft {
     pub(super) metric_name: String,
     pub(super) metric_unit: String,
     pub(super) metric_description: Option<String>,
+    pub(super) metric_help: Option<String>,
     pub(super) metric_kind: Option<MetricChoice>,
     pub(super) metric_monotonic: Option<bool>,
     pub(super) metric_temporality: Option<vocabulary::OtelAggregationTemporality>,
+    pub(super) max_series: String,
+    pub(super) labels: Vec<ValueDraft>,
     pub(super) conflict: ConflictDraft,
     pub(super) conflict_targets: Vec<String>,
     pub(super) namespace: String,
@@ -91,8 +95,9 @@ impl EmitterDestinationDraft {
         let Some(kind) = self.kind else {
             return;
         };
-        let expected = match kind.capabilities().reference {
+        let expected = match EmitterEntityCapabilities::of(kind).reference {
             EmitterReferenceKind::Schema => ModelKind::Schema,
+            EmitterReferenceKind::Endpoint(_) => ModelKind::Endpoint,
             EmitterReferenceKind::Client(_) | EmitterReferenceKind::StorageClient(_) => {
                 ModelKind::Client
             }
@@ -177,6 +182,9 @@ impl EmitterDestinationDraft {
                     .metric_temporality
                     .ok_or_else(|| Report::new(EmitterDraftError::Missing("metric temporality")))?,
             },
+            Some(MetricChoice::Counter) => {
+                return Err(Report::new(EmitterDraftError::Invalid("metric kind")));
+            }
             None => return Err(Report::new(EmitterDraftError::Missing("metric kind"))),
         };
         Ok(vocabulary::OtelMetric {
@@ -206,7 +214,7 @@ impl EmitterDestinationDraft {
         let kind = self
             .kind
             .ok_or_else(|| Report::new(EmitterDraftError::Missing("emitter entity type")))?;
-        if let Some(option) = kind.capabilities().option("SEND")
+        if let Some(option) = EmitterEntityCapabilities::of(kind).option("SEND")
             && let vocabulary::OptionPresence::Optional {
                 default: Some(default),
             } = option.presence
@@ -245,6 +253,7 @@ impl EmitterDestinationDraft {
             }
             "METRIC" => {
                 self.metric_kind = match choice {
+                    "COUNTER" => Some(MetricChoice::Counter),
                     "GAUGE" => Some(MetricChoice::Gauge),
                     "SUM" => Some(MetricChoice::Sum),
                     "HISTOGRAM" => Some(MetricChoice::Histogram),
@@ -266,6 +275,7 @@ impl EmitterDestinationDraft {
                 ConflictDraft::DoUpdate => Some("DO UPDATE"),
             },
             "METRIC" => match self.metric_kind {
+                Some(MetricChoice::Counter) => Some("COUNTER"),
                 Some(MetricChoice::Gauge) => Some("GAUGE"),
                 Some(MetricChoice::Sum) => Some("SUM"),
                 Some(MetricChoice::Histogram) => Some("HISTOGRAM"),
@@ -284,7 +294,9 @@ impl EmitterDestinationDraft {
         let Some(mode) = self.publication.kind else {
             return false;
         };
-        kind.capabilities().lost_in_flight.offered_in(mode)
+        EmitterEntityCapabilities::of(kind)
+            .lost_in_flight
+            .offered_in(mode)
     }
 
     /// Whether the action must be chosen independently of the client's transport.
@@ -292,7 +304,7 @@ impl EmitterDestinationDraft {
         let (Some(kind), Some(mode)) = (self.kind, self.publication.kind) else {
             return false;
         };
-        kind.capabilities()
+        EmitterEntityCapabilities::of(kind)
             .lost_in_flight
             .requires_in_every_transport(mode)
     }
@@ -309,9 +321,9 @@ impl EmitterDestinationDraft {
         let Some(kind) = self.kind else {
             return false;
         };
-        kind.capabilities().declared_publishing(mode).is_some()
-            && kind
-                .capabilities()
+        let capabilities = EmitterEntityCapabilities::of(kind);
+        capabilities.declared_publishing(mode).is_some()
+            && capabilities
                 .unmet_publishing(kind, mode, &|option| self.chosen_option(option))
                 .is_none()
     }
@@ -320,17 +332,22 @@ impl EmitterDestinationDraft {
         let kind = self
             .kind
             .ok_or_else(|| Report::new(EmitterDraftError::Missing("emitter entity type")))?;
-        let publishing = self
-            .publication
-            .kind
-            .ok_or_else(|| Report::new(EmitterDraftError::Missing("publishing mode")))?;
-        if !kind.capabilities().accepts_publishing_mode_kind(publishing) {
-            return Err(Report::new(EmitterDraftError::Invalid("publishing mode")));
-        }
-        if self.lost_in_flight_required() && self.publication.lost_in_flight.is_none() {
-            return Err(Report::new(EmitterDraftError::Missing(
-                "ON LOST IN FLIGHT action",
-            )));
+        if !EmitterEntityCapabilities::of(kind)
+            .publishing_modes
+            .is_empty()
+        {
+            let publishing = self
+                .publication
+                .kind
+                .ok_or_else(|| Report::new(EmitterDraftError::Missing("publishing mode")))?;
+            if !EmitterEntityCapabilities::of(kind).accepts_publishing_mode_kind(publishing) {
+                return Err(Report::new(EmitterDraftError::Invalid("publishing mode")));
+            }
+            if self.lost_in_flight_required() && self.publication.lost_in_flight.is_none() {
+                return Err(Report::new(EmitterDraftError::Missing(
+                    "ON LOST IN FLIGHT action",
+                )));
+            }
         }
         let entity = self.build_entity(kind)?;
         if let Some(requirement) = entity.unmet_publishing() {
@@ -399,6 +416,9 @@ impl EmitterDestinationDraft {
             }
             EmitterEntityKind::Iceberg(vocabulary::IcebergEmitterEntity::Table) => {
                 self.iceberg_entity()
+            }
+            EmitterEntityKind::Prometheus(vocabulary::PrometheusEmitterEntity::Exposition) => {
+                self.prometheus_exposition_entity()
             }
         }
     }
@@ -607,6 +627,38 @@ impl EmitterDestinationDraft {
                     .change_context(EmitterDraftError::Invalid("maximum commit size"))?,
             },
         )))
+    }
+
+    fn prometheus_exposition_entity(
+        &self,
+    ) -> error_stack::Result<EmitterEntity, EmitterDraftError> {
+        let metric_kind = match self.metric_kind {
+            Some(MetricChoice::Counter) => vocabulary::PrometheusMetricKind::Counter,
+            Some(MetricChoice::Gauge) => vocabulary::PrometheusMetricKind::Gauge,
+            Some(MetricChoice::Sum | MetricChoice::Histogram) => {
+                return Err(Report::new(EmitterDraftError::Invalid("metric kind")));
+            }
+            None => return Err(Report::new(EmitterDraftError::Missing("metric kind"))),
+        };
+        let metric = vocabulary::PrometheusExpositionMetric {
+            name: vocabulary::PrometheusMetricName::parse(&self.metric_name)
+                .change_context(EmitterDraftError::Invalid("metric name"))?,
+            help: self.metric_help.clone(),
+            kind: metric_kind,
+        };
+        let max_series = self
+            .max_series
+            .parse::<std::num::NonZeroU64>()
+            .change_context(EmitterDraftError::Invalid("MAX SERIES"))?;
+        Ok(EmitterEntity::Prometheus(
+            vocabulary::PrometheusEmitter::Exposition(vocabulary::PrometheusExpositionEmitter {
+                endpoint: vocabulary::EndpointName::from(self.reference()?),
+                metric,
+                max_series,
+                values: Self::mappings(&self.values)?,
+                labels: Self::mappings(&self.labels)?,
+            }),
+        ))
     }
 
     fn sqs_entity(&self) -> error_stack::Result<EmitterEntity, EmitterDraftError> {

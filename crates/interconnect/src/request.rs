@@ -364,7 +364,9 @@ pub enum RequestSubquota {
     Progress,
     Admission,
     Cancellation,
-    Terminal,
+    /// The one ordered stream that carries this node's relay acknowledgements to a peer, and its
+    /// replacement while the previous one closes.
+    Acknowledgements,
     /// A branch-table page needed to answer a placement that holds a command stream.
     BranchTable,
     /// What a partition's owner tells its followers while placements and activity reports that
@@ -390,7 +392,7 @@ impl RequestSubquota {
             Self::Progress => 6,
             Self::Admission => 7,
             Self::Cancellation => 8,
-            Self::Terminal => 9,
+            Self::Acknowledgements => 9,
             Self::BranchTable => 10,
             Self::BranchPublication => 11,
             Self::BranchClaim => 12,
@@ -975,7 +977,7 @@ fn subquota_belongs_to_class(subquota: RequestSubquota, class: PoolClass) -> boo
         | RequestSubquota::Progress
         | RequestSubquota::Admission
         | RequestSubquota::Cancellation
-        | RequestSubquota::Terminal => class == PoolClass::Management,
+        | RequestSubquota::Acknowledgements => class == PoolClass::Management,
     }
 }
 

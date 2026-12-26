@@ -278,7 +278,6 @@ impl TakingOver {
                 reads: read_rx,
                 claim_reports: None,
                 restore,
-                told_to_end: CancellationToken::new(),
             },
             Vec::new(),
             Duration::from_secs(60),

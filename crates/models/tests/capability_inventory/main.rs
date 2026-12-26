@@ -23,7 +23,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use nervix_models::{EmitterEntityKind, IngestorEntityKind};
+use nervix_models::{
+    EmitterEntityCapabilities, EmitterEntityKind, IngestorEntityCapabilities, IngestorEntityKind,
+};
 use serde::Deserialize;
 
 /// The inventory, as `tests/connector-capability-inventory.toml` writes it.
@@ -79,7 +81,7 @@ fn inventory() -> Inventory {
 fn declared() -> BTreeSet<Declared> {
     let mut declared = BTreeSet::new();
     for kind in IngestorEntityKind::all() {
-        for capability in kind.capabilities().runtime_capabilities() {
+        for capability in IngestorEntityCapabilities::of(kind).runtime_capabilities() {
             declared.insert(Declared {
                 entity: format!("{} INGESTOR", kind.phrase()),
                 capability: capability.to_string(),
@@ -87,7 +89,7 @@ fn declared() -> BTreeSet<Declared> {
         }
     }
     for kind in EmitterEntityKind::all() {
-        for capability in kind.capabilities().runtime_capabilities() {
+        for capability in EmitterEntityCapabilities::of(kind).runtime_capabilities(kind) {
             declared.insert(Declared {
                 entity: format!("{} EMITTER", kind.phrase()),
                 capability: capability.to_string(),

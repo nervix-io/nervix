@@ -55,7 +55,7 @@ use super::super::{
 };
 use crate::{
     application::test_fixtures::{TestCertificateAuthority, test_interconnect},
-    registry::{EntitySwapExecution, OwnershipFingerprints, SwapStopOrder},
+    registry::{EntitySwapExecution, OwnershipFingerprints, StateLeftBehind, SwapStopOrder},
     runtime::{
         BranchTemplate, DomainExecution, EntityGateLease, ProcessorRuntimeContext,
         ProcessorUnitRead, RelayBroadcast, RelayDispatchGate, RelayRecordBatch, RelayRuntimeFanIn,
@@ -488,6 +488,7 @@ impl PlannedMove {
             gate_relays: Vec::new(),
             forced_recovery_relays: Vec::new(),
             stop_order: SwapStopOrder::default(),
+            state_left_behind: StateLeftBehind::default(),
         };
         let failed = self
             .runtime

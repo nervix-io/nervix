@@ -6,10 +6,11 @@
 //! - **Owns.** The ordering invariants of the dispatch gate: a fence counts every dispatch that
 //!   finds the gate open, a lease follows what every counted dispatch did, the last dispatch to
 //!   leave a closed gate wakes its fence, and a dispatch that finds the gate reopened follows what
-//!   the protected mutation changed, and the same two claims for the hand-on of what the relay
-//!   already accepted, which an engagement holds back with a flag of its own. And the fan-out's: a consumer that frees room a waiting
-//!   publisher needs either admits it or wakes it; an audience registering as its parent ends
-//!   either observes that ending or has its publication observed by the ending parent.
+//!   the protected mutation changed. An engagement holds back the hand-on of what the relay already
+//!   accepted, and reads of the state it keeps, with a flag each: the first and the last claim hold
+//!   for a hand-on too, and the last one for a read. And the fan-out's: a consumer that frees room
+//!   a waiting publisher needs either admits it or wakes it; an audience registering as its parent
+//!   ends either observes that ending or has its publication observed by the ending parent.
 //! - **Depends on.** The production gate and fan-out, and the Loom runner of
 //!   `nervix-model-harness`.
 //! - **Must not know.** Relays, batches, acknowledgements, or why a gate is engaged.
@@ -54,6 +55,8 @@ const HAND_ON_ENTRY_FENCE: InvariantId =
     InvariantId::new("runtime.relay-dispatch-gate.hand-on-entry-fence");
 const HAND_ON_REOPEN_PUBLICATION: InvariantId =
     InvariantId::new("runtime.relay-dispatch-gate.hand-on-reopen-publication");
+const STATE_READ_REOPEN_PUBLICATION: InvariantId =
+    InvariantId::new("runtime.relay-dispatch-gate.state-read-reopen-publication");
 const ADMISSION_WAKEUP: InvariantId = InvariantId::new("runtime.relay-fanout.admission-wakeup");
 const AUDIENCE_ENDING: InvariantId = InvariantId::new("runtime.relay-fanout.audience-ending");
 
@@ -233,6 +236,33 @@ fn loom_a_hand_on_that_finds_the_gate_reopened_observes_the_protected_change() {
                 change.load(Ordering::Relaxed),
                 WITNESSED,
                 "a hand-on entered the reopened gate without the change made while it was held"
+            );
+        }
+        release
+            .join()
+            .assured("the releasing side only writes the change and releases its engagement");
+    });
+}
+
+#[test]
+fn loom_a_state_read_that_finds_the_gate_reopened_observes_the_protected_change() {
+    explore(STATE_READ_REOPEN_PUBLICATION, || {
+        let gate = Arc::new(RelayDispatchGate::new());
+        let generation = gate.engage_state_reads("loom state read reopen");
+        let change = Arc::new(AtomicUsize::new(0));
+        let releasing = Arc::clone(&gate);
+        let releasing_change = Arc::clone(&change);
+        let release = spawn(move || {
+            releasing_change.store(WITNESSED, Ordering::Relaxed);
+            releasing.release(generation);
+        });
+
+        if !gate.holds_state_reads() {
+            // Read the moment the gate lets reads go on, before the join could order the threads.
+            assert_eq!(
+                change.load(Ordering::Relaxed),
+                WITNESSED,
+                "a read passed the reopened gate without the change made while reads were held"
             );
         }
         release
