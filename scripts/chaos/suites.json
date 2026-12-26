@@ -1141,6 +1141,13 @@
           "run": ["resumed-owner"]
         },
         {
+          "id": "moved-relay-order",
+          "shard": 13,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of a relay move while a reader's queue is full; budget estimated before the first CI measurement",
+          "run": ["moved-relay-order"]
+        },
+        {
           "id": "repartition-holder-loss",
           "shard": 18,
           "budget_minutes": 24,

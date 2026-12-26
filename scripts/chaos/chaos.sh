@@ -59,6 +59,7 @@ Usage:
   just chaos run wasm-reset-owner-loss --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run held-rows --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run resumed-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run moved-relay-order --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run relocated-chain --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-timers --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run observed-handoff --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -328,6 +329,9 @@ held-rows  A burst of notifications out of order from an acknowledged and an una
 resumed-owner  A server that is paused until the cluster takes it for lost and moves its work, while it
                holds the records an error arm collected. It resumes and hands them over, judged
                strictly: every record delivered exactly once (three-node)
+moved-relay-order  Numbered records flow through a relay that RELOCATE and DRAIN NODE move while a
+                   reader on a third server is held up with a full queue, judged strictly: every
+                   record delivered exactly once in per-branch sequence order (three-node)
 relocated-chain  Planned moves while readings are on their way to a window: a collecting junction
                  together with the window it feeds, from two servers, and a window alone under a
                  flood, judged by the exact result ledger of each window (three-node)
@@ -492,7 +496,7 @@ case "${command_name}" in
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal \
-                | held-rows | resumed-owner | reset-moving-keys | backup-moving-keys)
+                | held-rows | resumed-owner | moved-relay-order | reset-moving-keys | backup-moving-keys)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             moved-timers)

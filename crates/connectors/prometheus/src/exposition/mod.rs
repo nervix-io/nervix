@@ -44,12 +44,12 @@ use nervix_connector::{
 use nervix_connector_prometheus_declarations::{EXPOSITION_VALUE_FIELD, PrometheusDeclarations};
 use nervix_models::{
     DomainName, EmitterEntityKind, EmitterName, FieldPath, PROMETHEUS_DOMAIN_LABEL,
-    PROMETHEUS_EMITTER_LABEL, PrometheusEmitterEntity, PrometheusExpositionMetric,
-    PrometheusLabelName, PrometheusMetricKind, Timestamp,
+    PROMETHEUS_EMITTER_LABEL, PROMETHEUS_HISTOGRAM_BUCKET_LABEL, PrometheusEmitterEntity,
+    PrometheusExpositionMetric, PrometheusLabelName, PrometheusMetricKind, Timestamp,
 };
 use nervix_primitives::{publication::ArcSwap, sync::StdArc, time::Instant};
 use prometheus::{
-    Counter, Gauge, IntCounter, Opts, Registry,
+    Counter, Gauge, Histogram, HistogramOpts, IntCounter, Opts, Registry,
     core::{Collector, Desc, Metric as _},
     proto::{MetricFamily, MetricType},
 };
@@ -78,6 +78,7 @@ enum SeriesHandle {
     IntCounter(IntCounter),
     FloatCounter(Counter),
     Gauge(Gauge),
+    Histogram(Histogram),
 }
 
 impl SeriesHandle {
@@ -86,23 +87,25 @@ impl SeriesHandle {
             Self::IntCounter(counter) => counter.metric(),
             Self::FloatCounter(counter) => counter.metric(),
             Self::Gauge(gauge) => gauge.metric(),
+            Self::Histogram(histogram) => histogram.metric(),
         }
     }
 }
 
-/// The parsed numeric value of one row, ready to apply to a counter or gauge series.
+/// The parsed numeric value of one row, ready to apply to a counter, gauge, or histogram series.
 #[derive(Debug, Clone, Copy)]
 enum RowValue {
     UnsignedCounter(u64),
     FloatCounter(f64),
     Gauge(f64),
+    Histogram(f64),
 }
 
 struct ExpositionCollectorState {
     desc: Desc,
     metric_name: String,
     help: Option<String>,
-    kind: PrometheusMetricKind,
+    metric_type: MetricType,
     snapshot: ArcSwap<Vec<SeriesHandle>>,
 }
 
@@ -112,6 +115,21 @@ struct ExpositionCollector(StdArc<ExpositionCollectorState>);
 impl ExpositionCollector {
     fn new(plan: &PrometheusExpositionEmitterPlan) -> Result<Self, Report<EmitterOpenError>> {
         let connector = PrometheusExpositionEmitter::KIND.connector().keyword();
+        if matches!(plan.metric.kind, PrometheusMetricKind::Histogram { .. })
+            && plan
+                .label_columns
+                .iter()
+                .any(|label| label.name.as_str() == PROMETHEUS_HISTOGRAM_BUCKET_LABEL)
+        {
+            return Err(
+                Report::new(EmitterOpenError::InvalidConfiguration { connector }).attach_printable(
+                    format!(
+                        "Prometheus histogram label name '{PROMETHEUS_HISTOGRAM_BUCKET_LABEL}' is \
+                         reserved for bucket upper bounds"
+                    ),
+                ),
+            );
+        }
         let desc_help = plan
             .metric
             .help
@@ -134,11 +152,16 @@ impl ExpositionCollector {
             const_labels,
         )
         .change_context(EmitterOpenError::InvalidConfiguration { connector })?;
+        let metric_type = match &plan.metric.kind {
+            PrometheusMetricKind::Counter => MetricType::COUNTER,
+            PrometheusMetricKind::Gauge => MetricType::GAUGE,
+            PrometheusMetricKind::Histogram { .. } => MetricType::HISTOGRAM,
+        };
         Ok(Self(StdArc::new(ExpositionCollectorState {
             desc,
             metric_name: plan.metric.name.as_str().to_owned(),
             help: plan.metric.help.clone(),
-            kind: plan.metric.kind,
+            metric_type,
             snapshot: ArcSwap::from_pointee(Vec::new()),
         })))
     }
@@ -167,10 +190,7 @@ impl Collector for ExpositionCollector {
         if let Some(help) = &self.0.help {
             family.set_help(help.clone());
         }
-        family.set_field_type(match self.0.kind {
-            PrometheusMetricKind::Counter => MetricType::COUNTER,
-            PrometheusMetricKind::Gauge => MetricType::GAUGE,
-        });
+        family.set_field_type(self.0.metric_type);
         family.set_metric(snapshot.iter().map(SeriesHandle::metric).collect());
         vec![family]
     }
@@ -279,6 +299,18 @@ impl PrometheusExpositionEmitter {
                 gauge.set(value);
                 SeriesHandle::Gauge(gauge)
             }
+            RowValue::Histogram(observation) => {
+                let buckets = match &self.plan.metric.kind {
+                    PrometheusMetricKind::Histogram { buckets } => Some(buckets),
+                    PrometheusMetricKind::Counter | PrometheusMetricKind::Gauge => None,
+                }
+                .verified("RowValue::Histogram is only extracted for Histogram plans");
+                let histogram_opts = HistogramOpts::from(opts).buckets(buckets.to_f64_vec());
+                let histogram = Histogram::with_opts(histogram_opts)
+                    .assured("validated metric, labels, and buckets build a Histogram");
+                histogram.observe(observation);
+                SeriesHandle::Histogram(histogram)
+            }
         }
     }
 
@@ -296,10 +328,22 @@ impl PrometheusExpositionEmitter {
             (SeriesHandle::Gauge(gauge), RowValue::Gauge(v)) => {
                 gauge.set(v);
             }
-            (SeriesHandle::IntCounter(_), RowValue::FloatCounter(_) | RowValue::Gauge(_))
-            | (SeriesHandle::FloatCounter(_), RowValue::Gauge(_))
-            | (SeriesHandle::Gauge(_), RowValue::UnsignedCounter(_) | RowValue::FloatCounter(_)) => {
+            (SeriesHandle::Histogram(histogram), RowValue::Histogram(v)) => {
+                histogram.observe(v);
             }
+            (
+                SeriesHandle::IntCounter(_),
+                RowValue::FloatCounter(_) | RowValue::Gauge(_) | RowValue::Histogram(_),
+            )
+            | (SeriesHandle::FloatCounter(_), RowValue::Gauge(_) | RowValue::Histogram(_))
+            | (
+                SeriesHandle::Gauge(_),
+                RowValue::UnsignedCounter(_) | RowValue::FloatCounter(_) | RowValue::Histogram(_),
+            )
+            | (
+                SeriesHandle::Histogram(_),
+                RowValue::UnsignedCounter(_) | RowValue::FloatCounter(_) | RowValue::Gauge(_),
+            ) => {}
         }
     }
 
@@ -377,9 +421,10 @@ impl PrometheusExpositionEmitter {
                 [self.value_field_path.clone()],
             )));
         }
-        let extracted = match self.plan.metric.kind {
+        let extracted = match &self.plan.metric.kind {
             PrometheusMetricKind::Counter => extract_counter_value(column, row),
             PrometheusMetricKind::Gauge => extract_gauge_value(column, row),
+            PrometheusMetricKind::Histogram { .. } => extract_histogram_value(column, row),
         };
         match extracted {
             RowValueOutcome::Value(value) => Ok(value),
@@ -464,8 +509,10 @@ enum RowValueRejection {
     NegativeCounterIncrement,
     NonFiniteCounterValue,
     NonFiniteGaugeValue,
+    NonFiniteHistogramValue,
     UnexpectedCounterType(DataType),
     UnexpectedGaugeType(DataType),
+    UnexpectedHistogramType(DataType),
 }
 
 impl fmt::Display for RowValueRejection {
@@ -474,11 +521,15 @@ impl fmt::Display for RowValueRejection {
             Self::NegativeCounterIncrement => f.write_str("counter increment must be non-negative"),
             Self::NonFiniteCounterValue => f.write_str("counter value must be finite"),
             Self::NonFiniteGaugeValue => f.write_str("gauge value must be finite"),
+            Self::NonFiniteHistogramValue => f.write_str("histogram value must be finite"),
             Self::UnexpectedCounterType(ty) => {
                 write!(f, "expected integer or F64 counter value, got {ty:?}")
             }
             Self::UnexpectedGaugeType(ty) => {
                 write!(f, "expected integer or F64 gauge value, got {ty:?}")
+            }
+            Self::UnexpectedHistogramType(ty) => {
+                write!(f, "expected integer or F64 histogram value, got {ty:?}")
             }
         }
     }
@@ -576,7 +627,13 @@ fn extract_counter_value(column: &ArrayRef, row: usize) -> RowValueOutcome {
     }
 }
 
-fn extract_gauge_value(column: &ArrayRef, row: usize) -> RowValueOutcome {
+enum FiniteF64Outcome {
+    Value(f64),
+    NonFinite,
+    UnexpectedType(DataType),
+}
+
+fn extract_finite_f64(column: &ArrayRef, row: usize) -> FiniteF64Outcome {
     let value = match column.data_type() {
         DataType::Int8 => f64::from(
             column
@@ -639,13 +696,37 @@ fn extract_gauge_value(column: &ArrayRef, row: usize) -> RowValueOutcome {
                 .verified("data type narrowed to Float64")
                 .value(row);
             if !v.is_finite() {
-                return RowValueOutcome::Invalid(RowValueRejection::NonFiniteGaugeValue);
+                return FiniteF64Outcome::NonFinite;
             }
             v
         }
-        ty => return RowValueOutcome::Invalid(RowValueRejection::UnexpectedGaugeType(ty.clone())),
+        ty => return FiniteF64Outcome::UnexpectedType(ty.clone()),
     };
-    RowValueOutcome::Value(RowValue::Gauge(value))
+    FiniteF64Outcome::Value(value)
+}
+
+fn extract_gauge_value(column: &ArrayRef, row: usize) -> RowValueOutcome {
+    match extract_finite_f64(column, row) {
+        FiniteF64Outcome::Value(value) => RowValueOutcome::Value(RowValue::Gauge(value)),
+        FiniteF64Outcome::NonFinite => {
+            RowValueOutcome::Invalid(RowValueRejection::NonFiniteGaugeValue)
+        }
+        FiniteF64Outcome::UnexpectedType(ty) => {
+            RowValueOutcome::Invalid(RowValueRejection::UnexpectedGaugeType(ty))
+        }
+    }
+}
+
+fn extract_histogram_value(column: &ArrayRef, row: usize) -> RowValueOutcome {
+    match extract_finite_f64(column, row) {
+        FiniteF64Outcome::Value(value) => RowValueOutcome::Value(RowValue::Histogram(value)),
+        FiniteF64Outcome::NonFinite => {
+            RowValueOutcome::Invalid(RowValueRejection::NonFiniteHistogramValue)
+        }
+        FiniteF64Outcome::UnexpectedType(ty) => {
+            RowValueOutcome::Invalid(RowValueRejection::UnexpectedHistogramType(ty))
+        }
+    }
 }
 
 impl ConnectorDeclarations for PrometheusExpositionEmitter {

@@ -2481,6 +2481,12 @@ impl Runtime {
                 remote.ack_timing,
             );
         }
+        // Take queue turns before answering the sending node with Ack so a later owner's batch
+        // cannot overtake this batch while a staying reader's queue is full or while this task
+        // yields between the reply and local dispatch.
+        let routed_turns = ingress
+            .is_none()
+            .then(|| services.begin_routed_turns(remote.unit));
         if let Some(admission) = admission {
             *admission.admitted = true;
             debug!(target: "nervix_relay_admission", "relay delivery admitted");
@@ -2494,7 +2500,7 @@ impl Runtime {
             .await;
             self.inner
                 .fault_injection
-                .pause_remote_relay_dispatch_if_armed(&remote.domain)
+                .pause_remote_relay_dispatch_if_armed(&remote.domain, ingress.is_none())
                 .await;
         }
         let dispatch = if ingress.is_some() {
@@ -2512,7 +2518,7 @@ impl Runtime {
         } else {
             trace_relay_admission_step(
                 "routed relay dispatch",
-                services.dispatch_routed_message(remote.unit, &batch),
+                services.dispatch_routed_message_with_turns(remote.unit, &batch, routed_turns),
             )
             .await
         };
@@ -2591,18 +2597,20 @@ impl Runtime {
                     &remote.relay,
                 ))
         })?;
-        let dispatch = services.fanout_local_subscriptions(&batch);
         if let Some(admission) = admission {
             if admission.transport.admit() == RelayAdmissionDecision::Cancelled {
                 return Ok(());
             }
+            let turn = services.begin_subscription_turn();
             *admission.admitted = true;
             self.send_remote_relay_admission_outcome(admission.registration, RemoteAckOutcome::Ack)
                 .await;
-            dispatch.await;
+            services
+                .fanout_local_subscriptions_with_turn(&batch, turn)
+                .await;
             return Ok(());
         }
-        dispatch.await;
+        services.fanout_local_subscriptions(&batch).await;
         Ok(())
     }
 
