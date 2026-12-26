@@ -1461,10 +1461,11 @@ impl BranchExecutionRuntime {
         domain: &DomainName,
         template: &BranchTemplate,
         lanes: &mut BranchDispatchLanes,
-        remaining: impl Iterator<Item = AdmittedBranchDispatch>,
+        first: AdmittedBranchDispatch,
+        rest: std::vec::IntoIter<AdmittedBranchDispatch>,
     ) {
         let mut carried = std::collections::VecDeque::new();
-        for item in remaining {
+        for item in std::iter::once(first).chain(rest) {
             lanes.release(item.admission);
             carried.push_back(CarriedRouteItem::Prepared(item.batch));
         }
@@ -1480,9 +1481,10 @@ impl BranchExecutionRuntime {
 
     fn refuse_enforced_inputs(
         lanes: &mut BranchDispatchLanes,
-        remaining: impl Iterator<Item = AdmittedBranchDispatch>,
+        first: AdmittedBranchDispatch,
+        rest: std::vec::IntoIter<AdmittedBranchDispatch>,
     ) {
-        for refused in remaining {
+        for refused in std::iter::once(first).chain(rest) {
             refuse_batch_for_stop(&refused.batch);
             lanes.release(refused.admission);
         }
@@ -1562,16 +1564,14 @@ impl BranchExecutionRuntime {
                                     domain,
                                     template,
                                     lanes,
-                                    std::iter::once(message).chain(inputs),
+                                    message,
+                                    inputs,
                                 )
                             );
                             return;
                         }
                         RouteBranch::Enforced => {
-                            Self::refuse_enforced_inputs(
-                                lanes,
-                                std::iter::once(message).chain(inputs),
-                            );
+                            Self::refuse_enforced_inputs(lanes, message, inputs);
                             return;
                         }
                     }
