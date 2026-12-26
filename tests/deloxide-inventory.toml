@@ -8673,8 +8673,8 @@ workloads = [
 ]
 
 [[workload]]
-coverage = "A three-node swap replaces a junction, reingestor, or junction error arm in the same revision as forced failover of its output relay off a stopped node onto either the swapping server or a third server. Exercises DeferredOwnerDeliveries' tracked state mutex across arming, deferring, drainer keepalive/pop, FIFO waiter, and disarming, plus relay boundary and consensus locks; async waits and interconnect transport scheduling remain outside Deloxide."
-examples = 4
+coverage = "A three-node swap replaces a junction, reingestor, or junction error arm in the same revision as forced failover of its output relay off a stopped node onto a third server. Exercises DeferredOwnerDeliveries' tracked state mutex across arming, deferring, drainer keepalive/pop, FIFO waiter, and disarming, plus relay boundary and consensus locks; async waits and interconnect transport scheduling remain outside Deloxide."
+examples = 3
 feature = "tests/features/cluster/dead_relay_owner_swap.feature"
 id = "scenario.dead-relay-owner-swap-replaced"
 invariant = "Records flushed by a replaced graph node toward a dead relay owner hand off to the relay's services and reach the replacement owner once, in order, without stalling or refusing."
@@ -8683,13 +8683,33 @@ scenario = "A server replaces <step_label> in one swap with the failover of its 
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Under scheduling stress: a three-node swap replaces a junction, reingestor, or junction error arm in the same revision as forced failover of its output relay off a stopped node, exercising DeferredOwnerDeliveries' tracked state mutex alongside relay boundary and consensus locks."
-examples = 4
+coverage = "Under scheduling stress: a three-node swap replaces a junction, reingestor, or junction error arm in the same revision as forced failover of its output relay off a stopped node onto a third server, exercising DeferredOwnerDeliveries' tracked state mutex alongside relay boundary and consensus locks."
+examples = 3
 feature = "tests/features/cluster/dead_relay_owner_swap.feature"
 id = "stress.dead-relay-owner-swap-replaced"
 invariant = "Records flushed by a replaced graph node toward a dead relay owner hand off to the relay's services and reach the replacement owner once, in order, without stalling or refusing."
 invocation = "stress-scenarios"
 scenario = "A server replaces <step_label> in one swap with the failover of its output relay onto <new_owner>"
+selections = ["deloxide-stress"]
+
+[[workload]]
+coverage = "A three-node swap replaces a junction in the same revision as forced failover of its output relay off a stopped node onto the swapping server itself. Exercises DeferredOwnerDeliveries' tracked state mutex across arming, deferring, local-admission draining, FIFO waiter, and disarming, plus relay boundary and consensus locks; async waits and interconnect transport scheduling remain outside Deloxide."
+examples = 1
+feature = "tests/features/cluster/dead_relay_owner_swap.feature"
+id = "scenario.dead-relay-owner-swap-replaced-local"
+invariant = "Records flushed by a replaced graph node toward a dead relay owner hand off to the relay's services and reach the new local owner once, in order, without stalling or refusing."
+invocation = "scenarios"
+scenario = "A server replaces a junction in one swap with the failover of its output relay onto itself"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: a three-node swap replaces a junction in the same revision as forced failover of its output relay off a stopped node onto the swapping server itself, exercising DeferredOwnerDeliveries' tracked state mutex alongside relay boundary and consensus locks."
+examples = 1
+feature = "tests/features/cluster/dead_relay_owner_swap.feature"
+id = "stress.dead-relay-owner-swap-replaced-local"
+invariant = "Records flushed by a replaced graph node toward a dead relay owner hand off to the relay's services and reach the new local owner once, in order, without stalling or refusing."
+invocation = "stress-scenarios"
+scenario = "A server replaces a junction in one swap with the failover of its output relay onto itself"
 selections = ["deloxide-stress"]
 
 [[workload]]
@@ -8718,6 +8738,8 @@ path = "src/runtime/relay_boundary_swap_handoff.rs"
 workloads = [
   "scenario.dead-relay-owner-swap-replaced",
   "stress.dead-relay-owner-swap-replaced",
+  "scenario.dead-relay-owner-swap-replaced-local",
+  "stress.dead-relay-owner-swap-replaced-local",
   "scenario.dead-relay-owner-swap-staying",
   "stress.dead-relay-owner-swap-staying",
   "scenario.forced-failover-delivery",

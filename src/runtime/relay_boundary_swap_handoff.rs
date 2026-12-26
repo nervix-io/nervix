@@ -16,14 +16,6 @@
     nervix_lint,
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
-#![cfg_attr(
-    nervix_lint,
-    nervix::context(
-        lifecycle,
-        reason = "forced-recovery swaps arm lost-owner handoffs and drain deferred batches onto \
-                  the newly published relay owner"
-    )
-)]
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -125,13 +117,6 @@ impl DeferredOwnerState {
 /// Shared across repartitions of the same relay on this node so batches deferred during a swap
 /// that moves (and optionally repartitions) a relay off a dead owner reach the replacement owner
 /// once, in per-branch FIFO order, without stalling the swap.
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        recurring,
-        reason = "relay deliveries check and coordinate with deferred swap handoffs"
-    )
-)]
 pub(in crate::runtime) struct DeferredOwnerDeliveries {
     /// Fast-path lock-free flag: true whenever any unit has an active lost-owner handoff or any
     /// deferred batch is still draining.
@@ -151,6 +136,16 @@ impl Default for DeferredOwnerDeliveries {
     }
 }
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        bounded,
+        key = "one relay's deferred lost-owner swap handoffs",
+        bound = "short in-memory read of queued handoff counts; takes no other lock and never \
+                 crosses await",
+        reason = "diagnostic formatting inspects deferred handoff state"
+    )
+)]
 impl fmt::Debug for DeferredOwnerDeliveries {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let state = self.state.lock();
@@ -175,6 +170,16 @@ pub(in crate::runtime) struct LostOwnerHandoffGuard {
     units: Vec<Unit>,
 }
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        bounded,
+        key = "one relay's deferred lost-owner swap handoffs",
+        bound = "short in-memory decrement of armed handoff units; takes no other lock and never \
+                 crosses await",
+        reason = "releasing a swap's lost-owner handoff guard disarms its units and wakes drainers"
+    )
+)]
 impl Drop for LostOwnerHandoffGuard {
     fn drop(&mut self) {
         if self.units.is_empty() {
@@ -224,6 +229,16 @@ struct DeferredQueueKeepalive<'a> {
     queue_unit: Unit,
 }
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        bounded,
+        key = "one relay's deferred lost-owner swap handoffs",
+        bound = "short in-memory scan of one unit's queued deferred batches; takes no other lock \
+                 and never crosses await",
+        reason = "remote acknowledgement keepalive refreshes queued deferred batches while waiting"
+    )
+)]
 impl AcknowledgementKeepalive for DeferredQueueKeepalive<'_> {
     fn keep_alive(&self) {
         let state = self.deferred.state.lock();
@@ -245,6 +260,17 @@ impl AcknowledgementKeepalive for DeferredQueueKeepalive<'_> {
     }
 }
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        bounded,
+        key = "one relay's deferred lost-owner swap handoffs",
+        bound = "short in-memory read or update of active handoff units and per-unit FIFO queues; \
+                 the guard takes no other lock and never crosses an await",
+        reason = "forced-recovery swaps, relay producers, and deferred drainers coordinate active \
+                  handoffs and per-unit FIFO queues"
+    )
+)]
 impl DeferredOwnerDeliveries {
     fn publish_state_locked(&self, state: &DeferredOwnerState) {
         self.active.store(state.is_active(), Ordering::Release);
@@ -594,6 +620,16 @@ enum FrontStep {
     },
 }
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        bounded,
+        key = "one relay's deferred lost-owner swap handoffs",
+        bound = "short in-memory snapshot of the unit's front deferred batch; takes no other lock \
+                 and never crosses await",
+        reason = "the deferred drainer inspects the front queued batch before attempting delivery"
+    )
+)]
 fn inspect_front(
     deferred: &DeferredOwnerDeliveries,
     queue_unit: Unit,

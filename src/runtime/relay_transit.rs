@@ -81,8 +81,16 @@ impl RelayStanding {
     /// whose replacement owner has not been published yet), or on their way to its owner on
     /// another node.
     pub(super) fn has_batches_waiting(self) -> bool {
-        let held = self.admitted.saturating_sub(self.handed_on);
-        let deferred = self.deferred_begun.saturating_sub(self.deferred_ended);
+        let held = self.admitted.checked_sub(self.handed_on).verified(
+            "every batch is admitted before it is handed on, and handed_on is read before admitted",
+        );
+        let deferred = self
+            .deferred_begun
+            .checked_sub(self.deferred_ended)
+            .verified(
+                "every deferred batch begins before it ends, and deferred_ended is read before \
+                 deferred_begun",
+            );
         held > deferred || self.sends_begun > self.sends_ended
     }
 

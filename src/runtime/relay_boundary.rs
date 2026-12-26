@@ -1413,6 +1413,13 @@ impl RelayBoundaryServices {
         )
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "relay setup and repartition construct per-unit audience handles"
+        )
+    )]
     #[allow(clippy::too_many_arguments)]
     fn with_deferred_handoff(
         fanout: RelayBoundaryFanout,
@@ -1860,7 +1867,8 @@ impl RelayBoundaryServices {
                     if !self.is_owned_locally(unit) {
                         return DeferredLocalAdmission::MovedElsewhere;
                     }
-                    let _ = RelayRejection::refuse(batch, RelayRefusal::OwnerBufferUnavailable);
+                    let _rejection =
+                        RelayRejection::refused(batch, RelayRefusal::OwnerBufferUnavailable);
                     return DeferredLocalAdmission::Failed;
                 };
                 let admission = RelayOwnerAdmission::new(self.transit_for_unit(unit).clone());
@@ -1892,7 +1900,7 @@ impl RelayBoundaryServices {
                             closed.batch.ack_success();
                             return DeferredLocalAdmission::MovedElsewhere;
                         }
-                        let _ = RelayRejection::returned(
+                        let _rejection = RelayRejection::returned(
                             batch,
                             &closed.batch,
                             RelayRefusal::OwnerBufferUnavailable,

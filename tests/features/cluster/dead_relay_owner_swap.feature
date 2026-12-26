@@ -131,10 +131,130 @@ Feature: A swap hands a graph node's last records to a relay's new owner after i
 
     Examples:
       | step_label           | new_owner | a_first_kind | incoming_param            | source_param                                          | create_a_first                                                                                                                                                                                                                    | alter_a_first                                                                                                                                                                                      | later_change                          |
-      | a junction           | node-1    | JUNCTION     | PARAMETRIZED BY by_branch | PARAMETRIZED BY by_branch SET branch = message.branch | CREATE JUNCTION a_first FROM incoming PARAMETRIZED BY by_branch TO between INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB                                                                                                          | ALTER JUNCTION a_first SET DETACHED, REPLACE ROUTE TO between INHERIT ALL FLUSH IMMEDIATE                                                                                                          | ALTER JUNCTION a_first SET ATTACHED   |
       | a junction           | node-2    | JUNCTION     | PARAMETRIZED BY by_branch | PARAMETRIZED BY by_branch SET branch = message.branch | CREATE JUNCTION a_first FROM incoming PARAMETRIZED BY by_branch TO between INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB                                                                                                          | ALTER JUNCTION a_first SET DETACHED, REPLACE ROUTE TO between INHERIT ALL FLUSH IMMEDIATE                                                                                                          | ALTER JUNCTION a_first SET ATTACHED   |
       | a reingestor         | node-2    | REINGESTOR   | UNPARAMETRIZED            | UNPARAMETRIZED                                        | CREATE REINGESTOR a_first FROM incoming ATTACHED TO between INHERIT ALL PARAMETRIZED BY by_branch SET branch = input.branch FLUSH EACH 1h MAX BATCH SIZE 1MiB                                                                     | ALTER REINGESTOR a_first SET DETACHED, REPLACE ROUTE TO between INHERIT ALL PARAMETRIZED BY by_branch SET branch = input.branch FLUSH IMMEDIATE                                                    | ALTER REINGESTOR a_first SET ATTACHED |
       | a junction error arm | node-2    | JUNCTION     | PARAMETRIZED BY by_branch | PARAMETRIZED BY by_branch SET branch = message.branch | CREATE JUNCTION a_first FROM incoming PARAMETRIZED BY by_branch TO unused_out INHERIT ALL SET v = 10 / input.v FLUSH EACH 1h MAX BATCH SIZE 1MiB ON ANY ERROR SEND TO between SET k = input.k, branch = input.branch, v = input.v | ALTER JUNCTION a_first SET DETACHED, REPLACE ROUTE TO unused_out INHERIT ALL SET v = 10 / input.v FLUSH IMMEDIATE ON ANY ERROR SEND TO between SET k = input.k, branch = input.branch, v = input.v | ALTER JUNCTION a_first SET ATTACHED   |
+
+  Scenario: A server replaces a junction in one swap with the failover of its output relay onto itself
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    When leadership is transferred to node "node-2"
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA rec ( k STRING, branch STRING, v I64 );
+      CREATE WIRE JSON SCHEMA rec_wire MODE STRICT ( k string, branch string, v integer );
+      CREATE WIRE JSON CODEC rec_codec FROM WIRE SCHEMA rec_wire TO SCHEMA rec;
+      CREATE SCHEMA branch_key ( branch STRING );
+      CREATE PARAMETRIZER by_branch SCHEMA branch_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY incoming SCHEMA rec PARAMETRIZED BY by_branch;
+      CREATE RELAY between SCHEMA rec PARAMETRIZED BY by_branch;
+      CREATE RELAY result SCHEMA rec PARAMETRIZED BY by_branch;
+      CREATE PLACEMENT prefer_between FOR between PREFER NODES WHERE node.name = 'node-1';
+      CREATE VHOST edge http-{{test_id}}-dead-local.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/in';
+      CREATE HTTP ENDPOINT ack_ingress ON edge PATH '/in-ack';
+      CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING rec_codec
+        TO incoming INHERIT ALL PARAMETRIZED BY by_branch SET branch = message.branch FLUSH IMMEDIATE;
+      CREATE HTTP ENDPOINT INGESTOR ack_source FROM ack_ingress MODE ACK MAX 8 ACK TIMEOUT 5m
+        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING rec_codec
+        TO incoming INHERIT ALL PARAMETRIZED BY by_branch SET branch = message.branch FLUSH IMMEDIATE;
+      CREATE JUNCTION a_first FROM incoming PARAMETRIZED BY by_branch TO between INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
+      CREATE JUNCTION z_later FROM between PARAMETRIZED BY by_branch TO result INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      RELOCATE JUNCTION a_first, JUNCTION z_later, RELAY incoming, RELAY result ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE RELAY between ONTO NODE node-3 IGNORE PREFERENCES;
+      """
+    Then node "node-2" eventually reports status containing "kind=relay name=between owner=node-3"
+    And node "node-2" eventually reports status containing "name=a_first owner=node-1"
+    And node "node-2" eventually reports status containing "name=z_later owner=node-1"
+    When these Plexus commands are executed on node "node-1"
+      """
+      CREATE SUBSCRIPTION observed TO result;
+      """
+    And http payload is accepted within "30s" by node "node-1" with host "http-{{test_id}}-dead-local.example.com" path "/in"
+      """
+      {"k":"u-1","branch":"acme","v":0}
+      """
+    And endpoint request "a-1" is posted on node "node-1" host "http-{{test_id}}-dead-local.example.com" path "/in-ack"
+      """
+      {"k":"a-1","branch":"beta","v":0}
+      """
+    And http payload is accepted within "30s" by node "node-1" with host "http-{{test_id}}-dead-local.example.com" path "/in"
+      """
+      {"k":"u-2","branch":"beta","v":0}
+      """
+    And endpoint request "a-2" is posted on node "node-1" host "http-{{test_id}}-dead-local.example.com" path "/in-ack"
+      """
+      {"k":"a-2","branch":"acme","v":0}
+      """
+    Then node "node-1" observability metric "nervix_messages_total" with labels eventually equals 4
+      """
+      target_kind="RELAY"
+      target="incoming"
+      direction="received"
+      relay="incoming"
+      """
+    And node "node-1" observability metric "nervix_messages_total" with labels eventually equals 4
+      """
+      target_kind="JUNCTION"
+      target="a_first"
+      direction="received"
+      relay="incoming"
+      """
+    When runtime installation on node "node-1" is paused
+    And node "node-3" is stopped
+    Then within "60s" node "node-2" reports no scheduled work on "node-3"
+    And node "node-2" eventually reports status containing "kind=relay name=between owner=node-1"
+    And node "node-1" reaches its runtime installation pause
+    When these Plexus commands begin executing in the background
+      """
+      BEGIN;
+      ALTER JUNCTION a_first SET DETACHED, REPLACE ROUTE TO between INHERIT ALL FLUSH IMMEDIATE;
+      CREATE RELAY after_alter SCHEMA rec UNPARAMETRIZED;
+      COMMIT;
+      """
+    Then node "node-2" eventually reports status containing "kind=relay name=after_alter"
+    When runtime installation on node "node-1" is released
+    Then within "60s" the background Plexus execution reaches a successful outcome
+    And within "25s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"branch":"acme"} | "k":"u-1"
+      key={"branch":"beta"} | "k":"a-1"
+      key={"branch":"beta"} | "k":"u-2"
+      key={"branch":"acme"} | "k":"a-2"
+      """
+    And the relay subscription does not receive a payload within "2s"
+    And endpoint request "a-1" answers HTTP 200 with "completed" cause "none"
+    And endpoint request "a-2" answers HTTP 200 with "completed" cause "none"
+    And within "60s" these Plexus commands complete on node "node-2"
+      """
+      ALTER JUNCTION a_first SET ATTACHED;
+      """
+    When these Plexus commands are executed on node "node-1"
+      """
+      CREATE SUBSCRIPTION observed_later TO result;
+      """
+    And http payload is accepted within "30s" by node "node-1" with host "http-{{test_id}}-dead-local.example.com" path "/in"
+      """
+      {"k":"u-3","branch":"acme","v":0}
+      """
+    And http payload is accepted within "30s" by node "node-1" with host "http-{{test_id}}-dead-local.example.com" path "/in"
+      """
+      {"k":"u-4","branch":"beta","v":0}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"branch":"acme"} | "k":"u-3"
+      key={"branch":"beta"} | "k":"u-4"
+      """
+    And the relay subscription does not receive a payload within "2s"
+    And within "60s" these Plexus commands complete on node "node-2"
+      """
+      STOP;
+      """
 
   Scenario Outline: A staying junction waiting for a dead relay owner unblocks when a swap replaces the relay's owner onto <new_owner>
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
