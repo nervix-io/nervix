@@ -20,8 +20,8 @@ use arch_into::ArchInto as _;
 use error_stack::Report;
 use meticulous::OptionExt as _;
 use nervix_execution::{
-    Attempt, BudgetedBuffer, Cancellation, ChargedBytes, CpuForm, CpuSemaphore, Executor,
-    MemoryClass, Reservation,
+    Attempt, BudgetedBuffer, Cancellation, ChargeReturn, ChargedBytes, CpuForm, CpuSemaphore,
+    Executor, MemoryClass, Reservation,
 };
 use nervix_models::{
     ClusterNodeName, NodePrerequisites, PrerequisiteMismatch, WireContractFingerprint,
@@ -61,8 +61,8 @@ const INITIAL_MESSAGE_CHARGE: u64 = 4 * 1024;
     )
 )]
 pub const WIRE_CONTRACT: WireContractFingerprint = WireContractFingerprint::from_digest([
-    0x0e, 0x5e, 0x2b, 0x7a, 0x0f, 0xd6, 0x73, 0x34, 0x31, 0xa5, 0x92, 0x6b, 0xd1, 0xe4, 0xf5, 0xef,
-    0x7f, 0x9c, 0xcd, 0x1d, 0x38, 0xd0, 0x63, 0x2f, 0x3f, 0x2b, 0x4d, 0xd5, 0x75, 0xaa, 0x1d, 0x59,
+    0x95, 0xeb, 0x82, 0xe3, 0xe5, 0x65, 0xc5, 0x9b, 0x59, 0x26, 0x73, 0xc5, 0x81, 0x95, 0x05, 0x78,
+    0xc1, 0xdb, 0x4f, 0xae, 0x5e, 0xc2, 0x50, 0x4f, 0xdb, 0x7c, 0xb3, 0x20, 0xfc, 0x3b, 0x31, 0x42,
 ]);
 
 /// A request's place among the requests of its joint stream, by which its answer names it.
@@ -135,6 +135,14 @@ pub(crate) struct ConnectionAccepted {
     pub(crate) process_epoch: u64,
     pub(crate) node_id: ClusterNodeName,
     pub(crate) prerequisites: NodePrerequisites,
+}
+
+/// What a node sends back on a peer's acknowledgement stream: how many of the stream's frames it
+/// has applied, in the order they were sent.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct AcknowledgementReceipt {
+    /// The frames of the stream applied so far, counted from its first.
+    pub(crate) applied: u64,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
@@ -339,6 +347,45 @@ where
         };
         Attempt::Finished(Err(failure))
     }
+
+    /// One attempt at serializing the value into `room`, which comes back with the bytes, or alone
+    /// when the value outgrows `limit` or needs more than the room and its class has at once.
+    fn encode_keeping_room(
+        self,
+        room: Reservation,
+        limit: u64,
+        cancellation: &Cancellation,
+    ) -> Result<RoomWrite, Report<TransportError>> {
+        if let Err(cancelled) = cancellation.check() {
+            return Err(TransportError::with_cause(
+                Report::new(cancelled),
+                TransportError::Encode,
+            ));
+        }
+        let mut buffer = BudgetedBuffer::with_limit(room, limit);
+        let written =
+            rkyv::api::high::to_bytes_in::<_, RkyvError>(&self.value, IoWriter::new(&mut buffer));
+        // The writer a successful write hands back borrows the buffer, so only its failure is kept.
+        let failed = written.err();
+        let shortfall = buffer.shortfall();
+        let over_limit = buffer.limit_exceeded().is_some();
+        let (bytes, room) = buffer.into_parts_keeping_charge();
+        let Some(error) = failed else {
+            let (bytes, room) = ChargedBytes::from_owned_returning(bytes, room);
+            return Ok(RoomWrite::Written { bytes, room });
+        };
+        drop(bytes);
+        if over_limit {
+            return Ok(RoomWrite::OverLimit { room, limit });
+        }
+        if let Some(needed) = shortfall {
+            return Ok(RoomWrite::Short { room, needed });
+        }
+        Err(TransportError::with_cause(
+            Report::new(error),
+            TransportError::Encode,
+        ))
+    }
 }
 
 /// How the codec runs one encoding attempt or decoding: inline while the message is small, and on a
@@ -526,6 +573,87 @@ where
     let buffer = encode_rkyv_buffer_within(executor, semaphore, limit, value, reservation).await?;
     let (bytes, reservation) = buffer.into_parts();
     Ok(EncodedPayload { bytes, reservation })
+}
+
+/// What writing one message into room its caller holds gave.
+pub(crate) enum RoomWrite {
+    /// The message, charged to all of the room, which comes back to the caller through `room` once
+    /// nothing holds the message any more, rather than to its class.
+    Written {
+        bytes: ChargedBytes,
+        room: ChargeReturn,
+    },
+    /// The message outgrew `limit`, so nothing of it was kept, and the room comes back as it was.
+    OverLimit { room: Reservation, limit: u64 },
+    /// The message needed `needed` bytes, more than the room and what its class could add at once.
+    /// Nothing of it was kept, and the room comes back with whatever the writing added to it.
+    Short { room: Reservation, needed: u64 },
+}
+
+/// Serialize a typed value into `room`, memory its caller already holds for it, as
+/// [`encode_rkyv_payload_within`] does, and keep all of `room` beside the bytes, the part they did
+/// not use included. The room comes back to the caller through the [`ChargeReturn`] of
+/// [`RoomWrite::Written`] once nothing holds the bytes any more, rather than to its class, so the
+/// caller writes into the same room again: a caller that writes one message after another into one
+/// room finds all of it there for each of them, however long the one before was. A value the room
+/// cannot hold hands the room back untouched, so the caller can write something smaller into it.
+pub(crate) async fn encode_rkyv_returning<T>(
+    executor: &Executor,
+    semaphore: CpuSemaphore,
+    limit: u64,
+    value: T,
+    room: Reservation,
+) -> Result<RoomWrite, Report<TransportError>>
+where
+    T: Send + 'static + for<'a, 'b> Serialize<MessageSerializer<'a, 'b>>,
+{
+    let encoding = RkyvEncoding { value };
+    executor
+        .run(
+            CpuForm::BySize(semaphore),
+            room,
+            move |room, cancellation| encoding.encode_keeping_room(room, limit, cancellation),
+        )
+        .await
+        .map_err(|error| TransportError::with_cause(error, TransportError::Encode))?
+}
+
+/// The serializer a value's encoded length is counted through: the writer every message is
+/// written through, writing into a sink that keeps nothing.
+pub(crate) type CountingSerializer<'a, 'b> =
+    HighSerializer<IoWriter<&'b mut CountedBytes>, ArenaHandle<'a>, RkyvError>;
+
+/// A writer that keeps nothing of what is written to it and counts its bytes.
+#[derive(Debug, Default)]
+pub(crate) struct CountedBytes(u64);
+
+impl std::io::Write for CountedBytes {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let written: u64 = bytes.len().arch_into();
+        self.0 = self
+            .0
+            .checked_add(written)
+            .ok_or_else(|| std::io::Error::other("a counted message past u64 bytes"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The bytes `value` encodes to, counted by writing it through the same serializer every message
+/// is written through into a sink that keeps nothing, so nothing is held but the serializer's own
+/// scratch. Positions and padding come from the serializer itself, so the count is exactly the
+/// length the value's encoding has.
+pub(crate) fn encoded_len<T>(value: &T) -> Result<u64, Report<TransportError>>
+where
+    T: for<'a, 'b> Serialize<CountingSerializer<'a, 'b>>,
+{
+    let mut counted = CountedBytes::default();
+    rkyv::api::high::to_bytes_in::<_, RkyvError>(value, IoWriter::new(&mut counted))
+        .map_err(|error| TransportError::with_cause(Report::new(error), TransportError::Encode))?;
+    Ok(counted.0)
 }
 
 /// Validate and deserialize one body read together with the room its decoding takes, `decoding`

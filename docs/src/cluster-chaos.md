@@ -114,7 +114,7 @@ Bolero obligation, and none of those discharges a suite.
 | `suite.sh`, `suites.json`, `suite-report.jq` | The suites: catalog, shard budgets, runs, verdict records, summaries and suite cleanup |
 | `compose.yaml`, `compose.diagnostic.yaml`, `compose.outward-tls.yaml`, `compose.node-settings.yaml`, `compose.database-failure.yaml`, `compose.consensus-failure.yaml`, `compose.iceberg-commit-drop.yaml`, `compose.replaced-owner.yaml` | The deployment, its diagnostic overlay, the outward TLS overlay of a three-node leader crash, the [node-settings](#node-setting-changes) overlay, the two [database-failure](#database-failure) overlays, the [iceberg-commit-drop](#iceberg-commit-drop) overlay, which gives each node a staging filesystem of its own and starts the Iceberg destination, and the overlay of [replaced-owner](#replaced-owner) and [returned-replica](#returned-replica), which spaces the branch expiration scans of every node an hour apart |
 | `compose.kept-records.yaml` | The overlay that starts the [kept-records](#kept-records) scenario's MQTT broker, its load and its observer |
-| `compose.acknowledgements.yaml`, `compose.small-node.yaml` | The overlays that make one node small: node-2 for [acknowledgements](#acknowledgements), and node-3 for [crowded-relays](#crowded-relays) and [many-rows](#many-rows) |
+| `compose.acknowledgements.yaml`, `compose.small-node.yaml`, `compose.crowded-sender.yaml` | The overlays that make nodes small: node-2 for [acknowledgements](#acknowledgements), node-3 for [crowded-relays](#crowded-relays) and [many-rows](#many-rows), and node-2 and node-3 for [crowded-sender](#crowded-sender) |
 | `compose.crowded-links.yaml` | The [crowded-links](#crowded-links) overlay, which gives node-3 little memory for what other nodes send to its relays and starts the scenario's client |
 | `compose.slow-replica.yaml` | The [slow-replica](#slow-replica) overlay, which gives each node's node database a filesystem of its own and keeps its consensus database and resource store on ordinary volumes |
 | `name-server.sh`, `compose.name-server.yaml`, `fixtures/name-server.corefile` | The [name server of its own](#network-and-addresses) that a [moved-branch](#moved-branch) run deploys when it crashes all three nodes: its overlay and its answers, the nodes it told that a name does not exist, and the [restart whose last node comes late](#process-faults) |
@@ -287,6 +287,7 @@ reference to one repository digest before shards start. A run builds and install
 | `fixtures/crowded-relays.plexus`, `fixtures/generate-crowded-relays.jq` | The [crowded-relays](#crowded-relays) domain's graph and its burst records: sixteen relays that two Kafka sources write to and one emitter reads, and eight records of each source for every relay |
 | `fixtures/many-rows.plexus`, `fixtures/generate-many-rows.jq` | The [many-rows](#many-rows) domain's graph and its burst records: two paths that each lead from a Kafka source over a relay on another node to an emitter, and 260,000 small records for each source, a thousand in one Kafka message |
 | `fixtures/crowded-links.plexus` | The [crowded-links](#crowded-links) domain's graph: four paths that each lead from a client ingestor over a relay to a client emitter, and the crowd, six more client ingestors whose relays one client emitter reads |
+| `fixtures/crowded-sender.plexus`, `fixtures/generate-crowded-sender.jq` | The [crowded-sender](#crowded-sender) domain's graph and its burst records: sixteen relays, eight that an acknowledged Kafka source writes to and eight that a source without acknowledgements writes to, one emitter that reads them all, and 600 records of 16,000 characters for every relay, in Kafka messages of 40 records each |
 | `fixtures/hostname-handover.plexus`, `fixtures/generate-hostname-handover.jq` | The graph each [hostname-handover](#hostname-handover) domain installs with its own hostnames, path, node and output topic, and the records of one client, which take turns over its routes and each name the node, the hostname and the path they are posted to |
 | `fixtures/wasm/processors/branch-counter.wat` | The prebuilt WASM guest of the stateful, the [wasm-replica-loss](#wasm-replica-loss) and the [wasm-reset-owner-loss](#wasm-reset-owner-loss) scenarios, in WebAssembly text |
 | `fixtures/wasm/processors/row-holder.wat` | The [slow-replica](#slow-replica) scenario's prebuilt WASM guest, in WebAssembly text |
@@ -360,10 +361,10 @@ A run needs a Linux Docker host with the following.
   mounts it into Pumba's container, after checking Pumba's version and its access with a dry run.
 - **Network fault support.** The partition, degraded-link, former-owner, backup-fault,
   restore-fault, graceful-stop, relocated-chain, stopped-confirmations, observed-handoff,
-  moved-partition, moved-rows, interrupted-copy, hostname-handover and kept-records scenarios, the
-  `owner-partition` and `voter-partition` faults and mixed instability need a kernel that offers the
-  `prio`, `sfq` and `netem` queueing disciplines and `iptables` inside container network namespaces.
-  Each run proves this on the worker before it starts; see [Network
+  moved-partition, moved-rows, interrupted-copy, hostname-handover, kept-records and crowded-sender
+  scenarios, the `owner-partition` and `voter-partition` faults and mixed instability need a kernel
+  that offers the `prio`, `sfq` and `netem` queueing disciplines and `iptables` inside container
+  network namespaces. Each run proves this on the worker before it starts; see [Network
   Preflight](#network-preflight).
   - GitHub-hosted `ubuntu-24.04` workers qualify once the job has loaded `sch_prio`, `sch_sfq` and
     `sch_netem`. The repository's CI shards run on them, and their job loads those modules before it
@@ -485,7 +486,7 @@ inspection where a verdict depends on them:
 | Branch expiration scan | The option's default, 30 seconds | 1 hour for `replaced-owner` and `returned-replica` |
 | Command retry validity | 15 minutes | 3 minutes for `restore-fault --fault reclamation-owner-crash` |
 | Interconnect relay receive bound | The executor's encoded relay limit | 8,192 bytes, node by node, for `capability-roll` |
-| Node memory | What the node detects | 1 GiB, on node-2 for `acknowledgements` and on node-3 for `crowded-relays` and `many-rows` |
+| Node memory | What the node detects | 1 GiB, on node-2 for `acknowledgements`, on node-3 for `crowded-relays` and `many-rows`, and on node-2 and node-3 for `crowded-sender` |
 | Memory for what other nodes send to a node's relays | A sixteenth of the node's memory | 8 MiB on node-3 for `crowded-links` |
 
 The [node-settings](#node-setting-changes) scenarios add `compose.node-settings.yaml`, which
@@ -560,7 +561,7 @@ take. Besides the scenarios the table names for it, [held-rows](#held-rows) and
 | `--max-backlog N`, `--min-throughput-pct N` | `degraded-links` | 1 to 1,000, default 200; 1 to 100, default 50 |
 | `--max-recovery-backlog N`, `--max-memory-bytes N`, `--max-pending N` | `degraded-links`, `mixed-instability` | 0 to `--max-backlog`, default 20; at least 1 MiB, default 1 GiB; at least 1, default 128 |
 | `--seed N`, `--duration D`, `--policy POLICY`, `--coverage LIST`, `--plan FILE` | `mixed-instability` | See [Mixed Instability](#mixed-instability) |
-| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `stopped-intake`, `stopped-rate-limit`, `stopped-poll`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `cbor-decimal`, `window-terminal`, `returning-branch`, `moved-branch`, `replaced-owner`, `returned-replica`, `surviving-copy`, `missing-copy`, `equal-copies`, `replaced-replica`, `replaced-state`, `relocated-chain`, `observed-handoff`, `moved-partition`, `moved-rows`, `interrupted-copy`, `traded-keys`, `new-keys`, `backup-moving-keys`, `paused-endpoint`, `stopped-requests`, `stopped-confirmations`, `iceberg-commit-drop`, `paused-subscriber`, `state-defaults`, `slow-replica`, `kept-connections`, `kept-records`, `wasm-replica-loss`, `wasm-reset-owner-loss`, `crowded-relays`, `many-rows` and `crowded-links` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
+| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `stopped-intake`, `stopped-rate-limit`, `stopped-poll`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `cbor-decimal`, `window-terminal`, `returning-branch`, `moved-branch`, `replaced-owner`, `returned-replica`, `surviving-copy`, `missing-copy`, `equal-copies`, `replaced-replica`, `replaced-state`, `relocated-chain`, `observed-handoff`, `moved-partition`, `moved-rows`, `interrupted-copy`, `traded-keys`, `new-keys`, `backup-moving-keys`, `paused-endpoint`, `stopped-requests`, `stopped-confirmations`, `iceberg-commit-drop`, `paused-subscriber`, `state-defaults`, `slow-replica`, `kept-connections`, `kept-records`, `wasm-replica-loss`, `wasm-reset-owner-loss`, `crowded-relays`, `many-rows`, `crowded-links` and `crowded-sender` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
 
 `hostname-handover` and `moved-timers` take `--expect-failure` as well; their sections, [Hostname
 Handover](#hostname-handover) and [Moved Timers](#moved-timers), show the command.
@@ -634,6 +635,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-crowded-relays` | The option rules of [crowded-relays](#crowded-relays), its record generator, its graph and where each part runs, its readings of the small server, when the output has settled, and its verdict on an exact delivery, on lost records with failed acknowledgements and on a record delivered twice |
 | `just test-chaos-many-rows` | The option rules of [many-rows](#many-rows), that its baseline load outlasts the wait for the output, its record generator and that a burst is too long to describe but not too large to send, its graph and where each part runs, what it reads about the batches each source handed on, when the output has settled, and its verdict on an exact delivery, on two lost bursts with failed acknowledgements and on a part delivered twice |
 | `just test-chaos-crowded-links` | The client of [crowded-links](#crowded-links) against a cluster in memory: a run that loses nothing, a confirmation nobody answers and its repeated delivery, a memory that never fills and a reader that fails. Then the scenario's option rules, its graph and where each part runs, and its verdict on a run whose every answer came, on a lost confirmation with its repeated records, on a lost batch, and on a client that pressed too little to tell |
+| `just test-chaos-crowded-sender` | The option rules of [crowded-sender](#crowded-sender), its record generator and the size of its messages and batches, its graph and where each part runs, its readings of the two small servers, that its slowed link crowds the receiver within the delivery bound, when the output has settled, and its verdict on an exact delivery, on lost records with failed acknowledgements and on a record delivered twice |
 | `just test-chaos-hostname-handover` | The option rules of [hostname-handover](#hostname-handover), the graphs, plan, routes and records it derives, its client's routes mode against a stub endpoint, the revisions it reads from node logs, the runs that count as exercised, and its verdict on one clean switch, posts under way at the switch, a path of either owner outside its time, a gap, a release a connected node did not install, a record another domain took, a record lost, repeated or delivered although it was refused, an unanswered post and a refused statement |
 | `just verify-chaos-clock ARGS` | The clock verifier over retained observer transcripts |
 | `just coverage-chaos-*` | The same controls under kcov, keeping their shell coverage under `target/chaos-*-coverage/` |
@@ -1270,6 +1272,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `crowded-relays` | 3 | None; a server with 1 GiB of memory owns sixteen relays, and two sources on the other nodes send to all of them at once, while it has room for three deliveries at a time | 1 s, and one burst load of an acknowledged and an unacknowledged source | 180, 1,200 s |
 | `many-rows` | 3 | None; a server with 1 GiB of memory hands on a batch of 260,000 small records and takes another one, both longer to describe than it can write or read at once | 1 s, and one burst load of an unacknowledged and an acknowledged source | 1,000, 1,200 s |
 | `crowded-links` | 3 | None; a client confirms deliveries and submits batches through one server to another whose memory for what other servers send is full for five seconds | 1 s, and the client's own batches | 1,000, 1,200 s |
+| `crowded-sender` | 3 | A link held to 32 Mbit/s, over which a server with 1 GiB of memory sends a large batch to each of sixteen relays on another server with 1 GiB at once, more than both servers' memory for deliveries holds | 1 s, and one burst load of an acknowledged and an unacknowledged source | 600, 1,200 s |
 | `hostname-handover` | 3 | A follower isolated from the other nodes while two hostnames pass from one domain to another, one release and one claim each, and healed once both claims are answered | 1 s, and HTTP posts at up to 240 a second to the isolated node and 160 a second to the other two, each sent once | 1,000, 1,800 s |
 
 A fixture runs out when the load has produced its last record, so its size bounds how long faults
@@ -5336,11 +5339,10 @@ last one. The link from the first to the last carries the `delay` profile of [Li
 Degradation](#link-degradation) through every round, so a reading arrives 180 ms after it was sent.
 The run proves the delay with a ping before and after it installs the fault. The leader reaches both
 nodes at full speed, so a move is under way while readings still cross that link. Over that link a
-relay hands on about one small batch every one to three seconds, also while no move is under way,
-so a move that waits until the window's relay has handed on everything it holds can take about a
-minute. The run therefore sets `ENTITY_GATE_DEADLINE` to two minutes for its cluster: the link's pace
-alone refuses no move, while a window that takes none of those batches in still holds its move up
-past the deadline.
+relay hands on one batch of each branch at a time and the batches of its branches at once, each in
+about two crossings of the link, so a move that waits until the window's relay has handed on
+everything it holds finishes within the default `ENTITY_GATE_DEADLINE` of 30 seconds, which the run
+keeps. A window that takes none of those batches in still holds its move up past the deadline.
 
 Each of four rounds starts there, with `chain_collected` beside the junction in the first and third
 round and beside the window in the others. A round then takes five steps:
@@ -6825,6 +6827,91 @@ received with every answer and every look at node-3's memory in `client.ndjson`,
 test-chaos-crowded-links` checks the client, the option rules, the graph and its placement and the
 verdict, without Docker.
 
+### Crowded Sender
+
+```bash
+just chaos run crowded-sender --image nervix:al2023
+just chaos run crowded-sender --image <image of the base revision> \
+    --expect-failure missing-records
+```
+
+This is the chaos reproduction of [Node Memory 37](https://app.clickup.com/t/1k5v1m797ez). A small
+server whose deliveries another server held back must ask again once that server has room. Before
+the fix every delivery it held back kept its encoded batch, and each question it asked again needed a
+few more KiB of the same memory, behind a batch that waited for more than was free. None of it came
+free, so the server never asked again, and every delivery it held failed once its time was over.
+
+**The two small servers.** `compose.crowded-sender.yaml` gives node-2 and node-3 1 GiB of memory
+each. Each keeps a sixteenth of that, 64 MiB, for relay deliveries. Node-2, the sender, takes one
+charge for each delivery it has on its way, for its encoded body of about 9.6 MB, the records of its
+rows and its question to the receiver, and keeps it until the receiver takes the delivery, so it has
+about six of the scenario's batches on their way at a time. Node-3, the receiver, charges each
+delivery its body, the largest batch it decodes and the room to decode it, about 26 MB, from its
+grant until the delivery's rows are in, so it has room for two at a time. A delivery that waits for
+room longer than its sender waits between two asks at most, 2.5 seconds, is turned away and held
+back. The run reads both 64 MiB from the nodes' metrics, and more than that fails it as an injection
+failure, as does a burst that node-2's memory for deliveries could hold at once.
+
+**The slowed link.** Over a link at full speed a delivery's rows are in within milliseconds of its
+grant, so node-3 never keeps a delivery waiting for 2.5 seconds. While the burst crosses it, the run
+holds the link from node-2 to node-3 to 32 Mbit/s with a Pumba netem rate on node-2's interface,
+toward node-3's address alone. Two batches on their way at once then take about 4.8 seconds to
+arrive, so node-3 turns every other delivery away, and the whole burst crosses in about 40 seconds.
+The run requires the installed netem to show that rate before `START`, and node-2's interface back
+in its default state once it heals the link. A rate at which two batches arrive within 2.5 seconds,
+or at which the burst would need more than a third of a delivery's bound, fails the run as an
+injection failure.
+
+**The graph.** `fixtures/crowded-sender.plexus` runs in its own domain, `chaos_sender`. Node-3 owns
+its sixteen unparametrized relays and the emitter that reads them all, which writes what it holds
+every five seconds. Node-2 runs both sources: an acknowledged Kafka source writes to relays 1 to 8,
+and a [source without acknowledgements](#sources-without-acknowledgements) to relays 9 to 16. A Kafka
+message holds 40 records as a JSON array, which both sources' JAQ codec unfolds. Every route holds
+what it reads for ten seconds, up to 10 MiB, so each relay gets its records in one batch. The run
+places every part with `RELOCATE` before `START`, and reads its owner from `DESCRIBE`.
+
+**The sequence.**
+
+1. The baseline relay and emitter move to node-1, where the baseline ingestor runs, so that node-2
+   and node-3 carry nothing but this scenario. `REMOTE_RELAY_TOTAL_TIMEOUT`, the longest a delivery
+   may stay undecided, is lowered from five minutes to two minutes. The burst needs about a third of
+   that to cross the slowed link, and a sender that stops asking loses records while the run still
+   watches.
+2. While the domain is stopped, each source gets a [burst](#burst-loads) of 4,800 records, 600 of
+   16,000 characters for each of its relays, in Kafka messages of 40 records. The link from node-2
+   to node-3 is slowed. `START` follows, and ten seconds later node-2 has sixteen batches to deliver
+   at once, 155 MB: more than its 64 MiB and node-3's together hold.
+3. Within 180 seconds the output must hold all 9,600 records and stand still for three observations
+   about five seconds apart. Each observation also keeps what both servers report: the memory their
+   deliveries hold, how often node-3 turned a delivery away for want of room, and how often node-2
+   was turned away. The link then heals.
+
+**The verdict.** The [strict verdict](#the-strict-verdict) covers both sources and their
+[negative-outcome counters](#negative-acknowledgements): every record arrives exactly once, and no
+source is told that a record failed. A run that delivered everything must also have been crowded:
+node-3 turned at least one of node-2's deliveries away for want of room. A run without that fails as
+an observation failure.
+
+**On the base revision.** Node-2's 64 MiB for deliveries was full 16 seconds after `START` and stayed
+full until its deliveries were given up. In those two minutes node-2 asked node-3 nothing, so node-3
+turned nothing away: the deliveries held their encoded batches and waited for the few KiB of their
+first question behind the next delivery, which waited for room for its batch. At the two-minute
+bound node-2 gave its deliveries up, and the source without acknowledgements lost its 4,800 records.
+The verdict names `missing-records`, and `negative-acknowledgements` as well when deliveries of the
+acknowledged source are among those given up, which depends on which deliveries take the memory
+first. The fixed image takes each delivery's batch, records and question as one charge, so a
+delivery that holds its batch always asks again, and on the fixed image node-3 turned node-2's
+deliveries away 15 to 23 times in each run while every record arrived once.
+
+**Evidence.** `crowded-sender/` keeps every owner in `placement.json`, the observations in
+`settle.ndjson`, every node's metrics before and after the burst, the negative-outcome counters and
+`delivery.json`. `crowded-sender/link/` keeps node-2's interface state before, under and after the
+slowed link, the injector's dry run, arguments and log, and node-3's address.
+`results/crowded-sender-progress.json` summarizes them. `just test-chaos-crowded-sender` checks the
+option rules, the record generator and the size of its messages and batches, the graph and its
+placement, the readings of the two small servers, that the slowed link crowds the receiver within
+the delivery bound, when the output has settled and the verdict, without Docker.
+
 ### Keeping Two Saves Apart
 
 A processor saves the list of its branches one `RUNTIME_STATE_SNAPSHOT_INTERVAL` after its last save
@@ -7132,8 +7219,8 @@ A failed run keeps `results/finding.json` when it is one of these scenarios:
 - a crash, pause, partition or degraded-link run
 - a recovery, backup-fault or fresh-cluster restore run
 - a stateful, domain-time, mixed, graceful-stop, stopped-intake, stopped-poll, stopped-requests,
-  stopped-confirmations, paused-subscriber, kept-connections, kept-records, crowded-relays, many-rows
-  or crowded-links run
+  stopped-confirmations, paused-subscriber, kept-connections, kept-records, crowded-relays, many-rows,
+  crowded-links or crowded-sender run
 - a [node-settings](#node-setting-changes) run
 
 Every diagnostic failure keeps one too. It holds:
@@ -7160,8 +7247,8 @@ Two kinds of violation are handled differently:
   - the recovery, backup-fault, fresh-cluster restore, stateful, domain-time, mixed, graceful-stop,
     stopped-intake, stopped-poll, stopped-requests, stopped-confirmations, observed-handoff,
     moved-partition, moved-rows, interrupted-copy, paused-subscriber, state-defaults, slow-replica,
-    kept-connections, kept-records, crowded-relays, many-rows, crowded-links and node-settings
-    scenarios:
+    kept-connections, kept-records, crowded-relays, many-rows, crowded-links, crowded-sender and
+    node-settings scenarios:
     `results/recovery-findings.ndjson`
   - the hostname-handover scenario: `results/recovery-findings.ndjson` too
   - degraded links: `degraded/findings.ndjson`
@@ -7261,7 +7348,7 @@ Each run writes bounded evidence under `ARTIFACTS/RUN_ID/`, by default `target/c
 | `traffic/` | Accepted input, observed output, every Kafka end-offset read, the output-boundary polls, consumer groups, load timestamps and producer results |
 | `results/` | The verdicts: the scenario's result and progress, the ledger, the output boundary, load pacing, container images, a diagnostic run's evidence verdict, `finding.json`, and the symptoms of a scenario whose verdict names them, `symptoms.json`. Also the verifier self-check's output, `verifier-self-test.txt`, and in a run of a suite the record it adopted, `verifier-self-check.json` |
 | `diagnostics/` | The live event recording and its bounds, container inspection, Compose logs (a fresh-cluster restore adds `fresh-compose-ps.json` and `fresh-compose.log` for its second project), the image-package and startup-status records, preflight and healing records, cleanup output. Also `verifier-self-test/`, the evidence of a [verifier self-check](#the-verifier-self-check) that did not pass or left something behind |
-| `backup/`, `backup-cycles/`, `backup-fault/`, `restore-fresh/`, `restore-fault/`, `restore-volume/`, `restarts/`, `crash/`, `pauses/`, `partitions/`, `degraded/`, `stale/`, `former-owner/`, `restart/`, `capability-roll/`, `parameter-return/`, `parameter-live/`, `prerequisite-refusal/`, `credential-renewal/`, `stateful/`, `domain-time/`, `graceful-stop/`, `stopped-intake/`, `stopped-poll/`, `replaced-owner/`, `returned-replica/`, `surviving-copy/`, `missing-copy/`, `equal-copies/`, `replaced-replica/`, `replaced-state/`, `resumed-owner/`, `observed-handoff/`, `moved-partition/`, `moved-rows/`, `interrupted-copy/`, `traded-keys/`, `new-keys/`, `backup-moving-keys/`, `stopped-requests/`, `stopped-confirmations/`, `iceberg-commit-drop/`, `paused-subscriber/`, `state-defaults/`, `slow-replica/`, `kept-connections/`, `kept-records/`, `wasm-replica-loss/`, `wasm-reset-owner-loss/`, `crowded-relays/`, `many-rows/`, `crowded-links/`, `mixed/` | Each scenario's own evidence, in catalog order: `restarts/` belongs to rolling restarts and `restart/` to cluster restarts |
+| `backup/`, `backup-cycles/`, `backup-fault/`, `restore-fresh/`, `restore-fault/`, `restore-volume/`, `restarts/`, `crash/`, `pauses/`, `partitions/`, `degraded/`, `stale/`, `former-owner/`, `restart/`, `capability-roll/`, `parameter-return/`, `parameter-live/`, `prerequisite-refusal/`, `credential-renewal/`, `stateful/`, `domain-time/`, `graceful-stop/`, `stopped-intake/`, `stopped-poll/`, `replaced-owner/`, `returned-replica/`, `surviving-copy/`, `missing-copy/`, `equal-copies/`, `replaced-replica/`, `replaced-state/`, `resumed-owner/`, `observed-handoff/`, `moved-partition/`, `moved-rows/`, `interrupted-copy/`, `traded-keys/`, `new-keys/`, `backup-moving-keys/`, `stopped-requests/`, `stopped-confirmations/`, `iceberg-commit-drop/`, `paused-subscriber/`, `state-defaults/`, `slow-replica/`, `kept-connections/`, `kept-records/`, `wasm-replica-loss/`, `wasm-reset-owner-loss/`, `crowded-relays/`, `many-rows/`, `crowded-links/`, `crowded-sender/`, `mixed/` | Each scenario's own evidence, in catalog order: `restarts/` belongs to rolling restarts and `restart/` to cluster restarts |
 | `node-launch/` | A node-settings run's launch settings: each node's `settings.env` and every change to them in `changes.ndjson` |
 | `hostname-handover/` | A [hostname-handover](#hostname-handover) run's plan, routes, posts, answers, installed revisions and verdict |
 | `deadlock/` | A diagnostic run's per-node evidence files, their inspections and qualifications, in `node-N/` for the run's nodes and `fresh-N/` for a fresh-cluster restore's |
@@ -7497,7 +7584,7 @@ shards:
 | 10 | `backup-cycles-1` 10; `backup-cycles-3` 12; `restore-into-fresh-cluster` 12; `backup-under-owner-crash` 14; `restore-under-leader-crash` 12; `restore-under-owner-crash` 11; `restore-staging-volume` 11; `traded-keys` 12; `stopped-requests-3` 12; `crowded-links` 12; `surviving-copy` 10 |
 | 11 | `backup-under-leader-crash` 14; `backup-under-partition` 15; `rolling-restart-during-backup-stream` 20; `restore-under-leader-partition` 20; `restore-reclamation-under-owner-crash` 19; `iceberg-commit-drop-3` 8; `replaced-owner` 15; `slow-replica` 12 |
 | 12 | `endpoints-1` 10; `endpoints-1-cluster-restart` 12; `endpoints-3` 10; `endpoints-3-owner-crash`, `endpoints-3-owner-partition`, `endpoints-3-cluster-restart` 12 each; `repartition-group-claimant-crash` (`--partitioning inherited-group --fault claimant-crash`) 21; `database-failure-consensus-volume` (`--fault consensus-volume`) 20; `resumed-owner` 12 |
-| 13 | `lifetimes-1` 20; `lifetimes-1-cluster-restart` 22; `lifetimes-3` 22; `repartition-inherited-holder-crash` (`--partitioning inherited --fault holder-crash`) 20; `returning-branch` 15; `replaced-state` 12 |
+| 13 | `lifetimes-1` 20; `lifetimes-1-cluster-restart` 22; `lifetimes-3` 22; `repartition-inherited-holder-crash` (`--partitioning inherited --fault holder-crash`) 20; `returning-branch` 15; `replaced-state` 12; `crowded-sender` 15 |
 | 14 | `lifetimes-3-owner-crash`, `lifetimes-3-owner-partition`, `lifetimes-3-cluster-restart` 25 each; `repartition-sequential-group-holder-crash` (`--partitioning inherited-group --growth sequential --fault holder-crash`) 23; `moved-rows` 12; `credential-renewal` 8; `missing-copy` 10 |
 | 15 | `stateful-partitions-3-owner-crash` 25; `inspection-partitions-3-owner-crash` 30; `alteration-handover` 12; `repartition-holder-crash` 20; `iceberg-commit-drop-1` 8; `held-rows` 12; `replaced-replica` 10; `interrupted-copy` 15 |
 | 16 | `binding-endpoints-1` 10; `binding-endpoints-3-owner-stop`, `binding-endpoints-3-owner-crash`, `binding-endpoints-1-cluster-restart` 12 each; `key-failures` 10; `repartition-claimant-crash` 21; `repartition-sequential-leader-crash` (`--partitioning inherited --growth sequential --fault leader-crash`) 20; `backup-moving-keys` 12; `node-file-failure` 12 |
@@ -7742,6 +7829,11 @@ A few soak entries need explanation:
   verifier self-check, which a suite runs once for every entry. Two of them went to the wait for
   answers that never come there. The first runs on the CI worker against the image of the fix
   measure it again.
+- **`crowded-sender`.** The chaos reproduction of [Node Memory
+  37](https://app.clickup.com/t/1k5v1m797ez), so a small server that stops asking for the deliveries
+  it holds back cannot return unnoticed. It joins shard 13, the lightest, with 15 minutes. Its
+  budget is an estimate until the first runs on the CI worker against the image of the fix measure
+  it.
 - **`stopped-confirmations`.** The chaos reproduction of [Graceful stop: Kafka consumer group had no
   committed offset 10s after STOP delivered every payload](https://app.clickup.com/t/1k5v1m797b5),
   so a stop that ends before the source heard of its records cannot return unnoticed. It joins soak

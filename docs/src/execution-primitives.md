@@ -63,6 +63,7 @@ native targets and none of them is compiled there.
 | `OnceLock` | `sync::blocking` | The standard library's | Opaque, with a scheduling point before and after each read and write; no initializing read | Real: the standard library's, outside every model |
 | `LazyLock` | `sync::blocking` | The standard library's | Unavailable | Real: the standard library's, outside every model |
 | Task spawning, joining, yielding, aborting, tracking, the cooperative budget, and polling a future outside it with `unconstrained` | `task` | Tokio's and Tokio Util's | Modeled: Shuttle's Tokio, with the boundary's abort-on-drop handle; Shuttle keeps no cooperative budget, so `unconstrained` only forwards the poll | Real: Tokio's and Tokio Util's, outside every model |
+| Polling a future only within the cooperative budget | `task::within_budget` | The boundary's own, over Tokio's budget | The boundary's own; Shuttle keeps no cooperative budget, so it only forwards the poll | The boundary's own, over Tokio's budget, outside every model |
 | Blocking the runtime worker thread that calls it: the declared owners outside the executor | `task::block_in_place` | Tokio's | Unavailable | Real: Tokio's, outside every model |
 | Running admitted CPU callbacks or draining the ordered consensus lane in simulation | `task::spawn_cpu` | Tokio's blocking pool. Turmoil uses a simulated task yielding between callbacks | Modeled: Shuttle's `spawn_blocking` | Real: Tokio's blocking pool, outside every model |
 | Running one synchronous job | `task::spawn_blocking` | Tokio's blocking pool. Turmoil runs the callback in one task of the calling simulated host | Modeled: Shuttle's `spawn_blocking` | Real: Tokio's blocking pool, outside every model |
@@ -242,6 +243,15 @@ every answer its broker gave before a publish failed this way. A future polled o
 is never made to yield, so its owner bounds how much it polls. Shuttle keeps no cooperative budget,
 and there `unconstrained` only forwards the poll. `std::time::Duration` remains a value in every
 mode.
+
+`nervix_primitives::task::within_budget` is the opposite, for a task that polls many futures at
+once, as one that owns a `FuturesUnordered` does. A Tokio primitive polled without budget does not
+wake its future at once, so the set goes on polling every other ready future, each in vain, before
+it lets the task yield. A turn then costs as many polls as the set has futures, and with thousands
+of them, finishing all costs the square of their number. A future within the budget is not polled
+once the budget is spent. It wakes itself instead, which ends the turn after a few of them. This is
+an operation of the boundary's own and no wrapper around one it re-exports: only the future handed
+to it pays for it, with one check of the budget for each poll and no allocation.
 The bounded executor still owns job admission, semaphore isolation, memory charges and cooperative
 cancellation; choosing a task primitive grants none of those permissions by itself.
 

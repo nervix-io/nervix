@@ -20,11 +20,12 @@
     )
 )]
 
-use error_stack::ResultExt as _;
 #[cfg(test)]
-use nervix_execution::MemoryClass;
+use error_stack::ResultExt as _;
 use nervix_execution::Reservation;
-use nervix_models::{RemoteAckTiming, RuntimeRelayMemoryRecheck, Setting};
+#[cfg(test)]
+use nervix_execution::{Executor, MemoryClass};
+use nervix_models::RemoteAckTiming;
 use nervix_primitives::{
     collections::{ConcurrentQueue, PopError, PushError},
     sync::{
@@ -35,7 +36,6 @@ use nervix_primitives::{
 };
 
 use super::{
-    relay_memory_hold::{RelayMemoryHold, RelayMemoryHolding},
     remote_dispatch::{RelayAdmissionUpdate, RemoteDispatchError},
     *,
 };
@@ -74,8 +74,6 @@ pub(super) struct RemoteDispatchRegistry {
     next_delivery: AtomicUsize,
     next_admission: AtomicUsize,
     delivery_capacity: usize,
-    executor: Executor,
-    relay_memory_recheck: Setting<RuntimeRelayMemoryRecheck>,
     timing: SharedRemoteAckTiming,
     changed: Notify,
     sweep_epoch: Instant,
@@ -84,21 +82,6 @@ pub(super) struct RemoteDispatchRegistry {
     /// until it is delivered ends here too: while the runtime stops, membership no longer updates
     /// the live set that would otherwise end it.
     stopped: CancellationToken,
-}
-
-/// How storing the acknowledgement records of one delivery ended.
-#[derive(Debug)]
-pub(super) enum RecordStorage {
-    /// The records are stored, under one registration for each row that carries an
-    /// acknowledgement.
-    Stored {
-        registrations: Vec<Option<u64>>,
-        timing: RemoteAckTiming,
-    },
-    /// The delivery stopped needing them while it waited for room to store them. Nothing was
-    /// stored, and the shares the delivery handed over come back unresolved, for whatever ends the
-    /// delivery to decide.
-    Cancelled { acks: Vec<AckSet> },
 }
 
 enum CorrelationSlot {
@@ -455,11 +438,7 @@ impl RemoteDispatchRegistry {
         &self.timing
     }
 
-    pub(super) fn new(
-        executor: Executor,
-        capacity: usize,
-        relay_memory_recheck: Setting<RuntimeRelayMemoryRecheck>,
-    ) -> Self {
+    pub(super) fn new(capacity: usize) -> Self {
         assert!(
             capacity > 0,
             "a correlation owner has at least one routing position"
@@ -488,18 +467,7 @@ impl RemoteDispatchRegistry {
             sweep_epoch: Instant::now(),
             next_sweep: Mutex::new(None),
             stopped: CancellationToken::new(),
-            executor,
-            relay_memory_recheck,
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn with_capacity(capacity: usize) -> Self {
-        Self::new(
-            Executor::default(),
-            capacity,
-            nervix_models::DataPlaneSettings::default().relay_memory_recheck,
-        )
     }
 
     /// The token the runtime cancels when it shuts this registry down.
@@ -591,23 +559,27 @@ impl RemoteDispatchRegistry {
         }
     }
 
+    /// Stores the record of `acks` at once, charged to `executor`'s relay class, or refuses it when
+    /// the class has no room.
     #[cfg(test)]
     pub(super) fn register_ack(
         &self,
+        executor: &Executor,
         receiver: ClusterNodeName,
         acks: AckSet,
     ) -> error_stack::Result<u64, RemoteDispatchError> {
-        self.register_ack_with_clock(receiver, acks, Instant::now)
+        self.register_ack_with_clock(executor, receiver, acks, Instant::now)
     }
 
     #[cfg(test)]
     pub(super) fn register_ack_with_clock(
         &self,
+        executor: &Executor,
         receiver: ClusterNodeName,
         acks: AckSet,
         now: impl FnOnce() -> Instant,
     ) -> error_stack::Result<u64, RemoteDispatchError> {
-        let registrations = self.register_acks_with_clock(receiver, vec![acks], now)?;
+        let registrations = self.register_acks_with_clock(executor, receiver, vec![acks], now)?;
         Ok(registrations
             .into_iter()
             .next()
@@ -617,7 +589,7 @@ impl RemoteDispatchRegistry {
 
     /// The relay memory the records of `acks` take while they wait for `receiver`, or `None` when
     /// no row carries an acknowledgement to store.
-    fn record_storage_bytes(
+    pub(super) fn record_storage_bytes(
         receiver: &ClusterNodeName,
         acks: &[AckSet],
     ) -> error_stack::Result<Option<u64>, RemoteDispatchError> {
@@ -643,55 +615,35 @@ impl RemoteDispatchRegistry {
         ))
     }
 
-    /// Stores the records of `acks`, to be resolved by `receiver`, holding the delivery back while
-    /// the relay budget has no room for them.
-    ///
-    /// The wait reads the budget rather than queueing in it, and ends without storing anything as
-    /// soon as `cancelled` resolves, handing `acks` back. Records larger than the whole budget, or
-    /// still without room at `deadline`, are refused with the budget's refusal beneath
-    /// `CorrelationMemory`.
-    pub(super) async fn store_acks(
+    /// Stores the records of `acks`, to be resolved by `receiver`, in `memory`: the records' share
+    /// of their delivery's one charge, which [`Self::record_storage_bytes`] sized. Storing them
+    /// never waits for memory.
+    pub(super) fn store_charged_acks(
         &self,
         receiver: ClusterNodeName,
         acks: Vec<AckSet>,
-        deadline: Instant,
+        memory: Reservation,
         timing: RemoteAckTiming,
-        cancelled: impl std::future::Future<Output = ()>,
-    ) -> error_stack::Result<RecordStorage, RemoteDispatchError> {
-        let Some(bytes) = Self::record_storage_bytes(&receiver, &acks)? else {
-            return Ok(RecordStorage::Stored {
-                registrations: vec![None; acks.len()],
-                timing,
-            });
-        };
-        let holding = RelayMemoryHold::new(bytes, deadline)
-            .charge(&self.executor, self.relay_memory_recheck, cancelled)
-            .await
-            .change_context(RemoteDispatchError::CorrelationMemory)?;
-        let RelayMemoryHolding::Charged(memory) = holding else {
-            return Ok(RecordStorage::Cancelled { acks });
-        };
-        let registrations =
-            self.register_charged_acks(receiver, acks, memory, timing, Instant::now)?;
-        Ok(RecordStorage::Stored {
-            registrations,
-            timing,
-        })
+    ) -> error_stack::Result<Vec<Option<u64>>, RemoteDispatchError> {
+        self.register_charged_acks(receiver, acks, memory, timing, Instant::now)
     }
 
-    /// Stores the records of `acks` at once, or refuses them when the relay budget has no room.
+    /// Stores the records of `acks` at once, charged to `executor`'s relay class, or refuses them
+    /// when the class has no room.
     #[cfg(all(test, not(any(feature = "loom", feature = "shuttle"))))]
     pub(super) fn register_acks(
         &self,
+        executor: &Executor,
         receiver: ClusterNodeName,
         acks: Vec<AckSet>,
     ) -> error_stack::Result<Vec<Option<u64>>, RemoteDispatchError> {
-        self.register_acks_with_clock(receiver, acks, Instant::now)
+        self.register_acks_with_clock(executor, receiver, acks, Instant::now)
     }
 
     #[cfg(test)]
     fn register_acks_with_clock(
         &self,
+        executor: &Executor,
         receiver: ClusterNodeName,
         acks: Vec<AckSet>,
         now: impl FnOnce() -> Instant,
@@ -699,8 +651,7 @@ impl RemoteDispatchRegistry {
         let Some(bytes) = Self::record_storage_bytes(&receiver, &acks)? else {
             return Ok(vec![None; acks.len()]);
         };
-        let memory = self
-            .executor
+        let memory = executor
             .try_reserve(MemoryClass::Relay, bytes)
             .change_context(RemoteDispatchError::CorrelationMemory)?;
         self.register_charged_acks(receiver, acks, memory, self.timing(), now)
