@@ -57,6 +57,11 @@ const ACCOUNTING_TURNS: usize = 1024;
 
 struct FakeRequestConnector(oneshot::Sender<EndpointIngestBinding>);
 
+impl nervix_connector::ConnectorDeclarations for FakeRequestConnector {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        nervix_models::defined_names(Self::KIND.connector());
+}
+
 impl IngestorConnector for FakeRequestConnector {
     const KIND: nervix_models::IngestorEntityKind =
         nervix_models::IngestorEntityKind::Http(nervix_models::HttpIngestorEntity::Endpoint);

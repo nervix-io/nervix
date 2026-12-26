@@ -43,7 +43,11 @@ impl EmitterComposition for NatsSubjectEmitterPlan {
         Ok(NatsSubjectEmitterConfig {
             config: self.client.config.entries.clone(),
             subject: self.subject.clone(),
-            retry_policy: unit.plan.retry_policy,
+            retry_policy: unit
+                .plan
+                .reopen_policy
+                .retry_policy()
+                .assured("NATS SUBJECT emitters declare a MODE retry policy"),
         })
     }
 }
@@ -57,7 +61,12 @@ impl EmitterComposition for NatsStreamEmitterPlan {
         unit: &EmitterUnit<'_>,
         _input: &EncodedRecords,
     ) -> EmitterStartResult<NatsStreamEmitterConfig> {
-        Ok(self.connector_config(unit.plan.retry_policy))
+        Ok(self.connector_config(
+            unit.plan
+                .reopen_policy
+                .retry_policy()
+                .assured("NATS STREAM emitters declare a MODE retry policy"),
+        ))
     }
 }
 

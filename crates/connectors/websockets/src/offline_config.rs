@@ -16,8 +16,11 @@
 )]
 
 use error_stack::{Report, ResultExt as _};
-use nervix_connector::{OfflineClientConfigError, client_tls_paths, read_tls_file};
-use nervix_models::{ClientConfigEntry, ClientConfigKey};
+use nervix_connector::{
+    ClientConfigReader, OfflineClientConfigError, client_tls_paths, read_tls_file,
+};
+use nervix_connector_websockets_declarations as ws_decl;
+use nervix_models::ClientConfigEntry;
 use rustls_pki_types::{CertificateDer, pem::PemObject as _};
 
 /// Reads the client's CA file without opening a connection. The ingestor adds this file's
@@ -27,10 +30,11 @@ use rustls_pki_types::{CertificateDer, pem::PemObject as _};
 pub fn validate_client_configuration(
     config: &[ClientConfigEntry],
 ) -> error_stack::Result<(), OfflineClientConfigError> {
-    let Some(ca_file) = client_tls_paths(config).ca_file else {
+    let reader = ClientConfigReader::for_connector::<ws_decl::WebsocketsDeclarations>(config);
+    let Some(ca_file) = client_tls_paths(reader).ca_file else {
         return Ok(());
     };
-    let key = ClientConfigKey::TLS_CA.name;
+    let key = ws_decl::TLS_CA.name;
     let ca_pem = read_tls_file(&ca_file, "TLS CA certificate")
         .change_context(OfflineClientConfigError::key(key))?;
     if CertificateDer::pem_slice_iter(&ca_pem).next().is_none() {

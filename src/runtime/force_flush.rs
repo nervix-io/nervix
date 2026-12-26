@@ -746,21 +746,21 @@ impl Runtime {
         domain: &DomainName,
         counters: Arc<NodeQuiesceCounters>,
     ) -> DomainForceFlushParticipant {
-        let coordinator = self
-            .inner
-            .force_flush_by_domain
-            .entry(domain.clone())
-            .or_insert_with(DomainForceFlush::new)
-            .clone();
-        DomainForceFlush::subscribe(&coordinator, Some(counters))
+        DomainForceFlush::subscribe(&self.domain_flushes(domain), Some(counters))
     }
 
-    pub(crate) fn force_flush_domain(&self, domain: &DomainName) -> u64 {
+    /// The flushes of `domain`, which everyone who holds rows of it here takes part in, also
+    /// whoever starts to later.
+    pub(in crate::runtime) fn domain_flushes(&self, domain: &DomainName) -> Arc<DomainForceFlush> {
         self.inner
             .force_flush_by_domain
             .entry(domain.clone())
             .or_insert_with(DomainForceFlush::new)
-            .request()
+            .clone()
+    }
+
+    pub(crate) fn force_flush_domain(&self, domain: &DomainName) -> u64 {
+        self.domain_flushes(domain).request()
     }
 }
 

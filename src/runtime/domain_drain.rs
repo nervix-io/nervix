@@ -23,10 +23,11 @@
 //! later. A settling question answers with the first reading that settles it. Which results a paused
 //! domain's units leave alone while it drains, [`super::domain_rest`] decides.
 //!
-//! Two questions name graph nodes instead. One asks them to deliver the rows they hold, for a hold
-//! elsewhere that waits until an ingestor's records are finished. It stands too, and announces
-//! nothing, because its coordinator reads what is left from the ingestor's own node. The other is
-//! answered once everything they held as it arrived is finished, and pauses none of them.
+//! Three questions name graph nodes instead. One asks them to deliver the rows they hold, for a
+//! hold elsewhere that waits until an ingestor's records are finished. It stands too, and announces
+//! nothing, because its coordinator reads what is left from the ingestor's own node. Another is
+//! answered once everything they held as it arrived is finished, and pauses none of them. The third
+//! is this node's own: a swap waits until the processors it ends hold nothing any more.
 
 #![cfg_attr(
     nervix_lint,
@@ -61,6 +62,9 @@ struct DomainDrainOwners {
     counters: Vec<Arc<NodeQuiesceCounters>>,
     /// Those of `counters` whose units start results as time passes.
     timed_units: Vec<Arc<NodeQuiesceCounters>>,
+    /// Those of `counters` whose WASM guests can keep rows that no other count shows. Only a
+    /// question about graph nodes registers with them: a swap's reads how many guests do.
+    guest_units: Vec<Arc<NodeQuiesceCounters>>,
     acks: Option<Arc<AckRootTracker>>,
     relays: Vec<RelayBoundaryFanout>,
     generators: Option<Arc<DrainCount>>,
@@ -290,6 +294,9 @@ impl DomainDrainOwners {
         }
         for counters in &self.counters {
             counts.push(counters.admitted_count().observe());
+        }
+        for unit in &self.guest_units {
+            counts.push(unit.unflushed_guest_count().observe());
         }
         if let (Some(acks), Some(acknowledgements)) = (&self.acks, acknowledgements) {
             counts.push(acknowledgements.count_of(acks).observe());
@@ -772,6 +779,11 @@ impl Runtime {
             }
             if key.entity.node.kind.starts_results_in_time() {
                 owners.timed_units.push(counters.value().clone());
+            }
+            if let (DrainReach::GraphNodes(_), ModelKind::WasmProcessor) =
+                (reach, key.entity.node.kind)
+            {
+                owners.guest_units.push(counters.value().clone());
             }
             owners.counters.push(counters.value().clone());
         }

@@ -723,6 +723,7 @@ async fn rejected_tls_replacement_keeps_the_previous_identity_usable() {
     transport_b.shutdown(crate::test_teardown_ceiling()).await;
 }
 
+mod acknowledgement_stream;
 mod bootstrap;
 mod broken_stream;
 mod cable;
@@ -733,6 +734,7 @@ mod peer_retry;
 mod peer_rotation;
 mod relay_body_queue;
 mod relay_grant_capacity;
+mod relay_membership;
 mod relay_owners;
 mod relay_row_descriptions;
 mod relay_send_progress;

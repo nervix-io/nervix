@@ -12,8 +12,11 @@ use super::*;
 #[test]
 fn every_entity_declares_unique_event_identities() {
     let declarations = crate::IngestorEntityKind::all()
-        .map(|kind| kind.capabilities().events)
-        .chain(crate::EmitterEntityKind::all().map(|kind| kind.capabilities().events));
+        .map(|kind| crate::IngestorEntityCapabilities::of(kind).events)
+        .chain(
+            crate::EmitterEntityKind::all()
+                .map(|kind| crate::EmitterEntityCapabilities::of(kind).events),
+        );
     for declared in declarations {
         let unique: BTreeSet<_> = declared.as_slice().iter().collect();
         assert_eq!(unique.len(), declared.as_slice().len());
@@ -31,8 +34,11 @@ fn bolero_declared_events_project_the_complete_current_set() {
         .with_max_len(32)
         .for_each(|bytes: &[u8]| {
             let declarations: Vec<_> = crate::IngestorEntityKind::all()
-                .map(|kind| kind.capabilities().events)
-                .chain(crate::EmitterEntityKind::all().map(|kind| kind.capabilities().events))
+                .map(|kind| crate::IngestorEntityCapabilities::of(kind).events)
+                .chain(
+                    crate::EmitterEntityKind::all()
+                        .map(|kind| crate::EmitterEntityCapabilities::of(kind).events),
+                )
                 .collect();
             let index = usize::from(bytes.first().copied().unwrap_or(0)) % declarations.len();
             let declared = declarations[index];

@@ -16,6 +16,7 @@
 
 use futures_util::FutureExt as _;
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_execution::Executor;
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_models::ClusterNodeName;
 use nervix_primitives::{sync::Arc, thread, time::Instant};
@@ -100,11 +101,12 @@ struct OneSweepFromFailing {
 
 impl OneSweepFromFailing {
     fn new() -> Self {
-        let registry = Arc::new(RemoteDispatchRegistry::with_capacity(2));
+        let registry = Arc::new(RemoteDispatchRegistry::new(2));
+        let executor = Executor::default();
         let membership = Arc::new(TestMembership::default());
         let (acks, completion) = AckSet::root();
         let ack_id = registry
-            .register_ack(receiver(), acks)
+            .register_ack(&executor, receiver(), acks)
             .assured("the fixture has free correlation capacity");
         registry.admit_ack(ack_id, RECEIVER_RUN);
         assert!(
@@ -200,14 +202,16 @@ fn shuttle_a_report_racing_the_sweep_of_an_ended_run_never_keeps_its_share() {
 #[test]
 fn shuttle_a_first_claim_racing_a_sweep_is_counted_by_that_sweep_or_the_next() {
     check_interleavings(|| {
-        let registry = Arc::new(RemoteDispatchRegistry::with_capacity(1));
+        let registry = Arc::new(RemoteDispatchRegistry::new(1));
+        let executor = Executor::default();
         let membership = Arc::new(TestMembership::default());
         membership.replace_run(&receiver(), RECEIVER_RUN);
         let (acks, completion) = AckSet::root();
         let registering = registry.clone();
+        let registering_executor = executor.clone();
         let registration = thread::spawn(move || {
             let ack_id = registering
-                .register_ack(receiver(), acks)
+                .register_ack(&registering_executor, receiver(), acks)
                 .assured("the fixture has free correlation capacity");
             registering.admit_ack(ack_id, RECEIVER_RUN);
             ack_id
@@ -243,10 +247,11 @@ fn shuttle_a_first_claim_racing_a_sweep_is_counted_by_that_sweep_or_the_next() {
 #[test]
 fn shuttle_a_sweep_waits_for_no_position_a_side_has_not_claimed() {
     check_interleavings(|| {
-        let registry = Arc::new(RemoteDispatchRegistry::with_capacity(2));
+        let registry = Arc::new(RemoteDispatchRegistry::new(2));
+        let executor = Executor::default();
         let (acks, completion) = AckSet::root();
         let ack_id = registry
-            .register_ack(receiver(), acks)
+            .register_ack(&executor, receiver(), acks)
             .assured("the fixture has free correlation capacity");
         registry.admit_ack(ack_id, RECEIVER_RUN);
         // The registration claimed the first delivery position. The second delivery position is
@@ -278,15 +283,16 @@ fn shuttle_a_sweep_waits_for_no_position_a_side_has_not_claimed() {
 #[test]
 fn shuttle_delayed_events_cannot_resolve_a_reused_delivery_position() {
     check_interleavings(|| {
-        let registry = Arc::new(RemoteDispatchRegistry::with_capacity(1));
+        let registry = Arc::new(RemoteDispatchRegistry::new(1));
+        let executor = Executor::default();
         let (first, first_completion) = AckSet::root();
         let first = registry
-            .register_ack(receiver(), first)
+            .register_ack(&executor, receiver(), first)
             .assured("the first delivery fits");
         assert!(registry.resolve_ack(first, AckOutcome::Ack));
         let (current, current_completion) = AckSet::root();
         let current = registry
-            .register_ack(receiver(), current)
+            .register_ack(&executor, receiver(), current)
             .assured("the completed delivery returned its position");
         assert_ne!(first, current);
         let delayed = registry.clone();
@@ -317,11 +323,16 @@ fn shuttle_delayed_events_cannot_resolve_a_reused_delivery_position() {
 #[test]
 fn shuttle_registration_racing_shutdown_leaves_no_unresolved_accepted_share() {
     check_interleavings(|| {
-        let registry = Arc::new(RemoteDispatchRegistry::with_capacity(1));
+        let registry = Arc::new(RemoteDispatchRegistry::new(1));
+        let executor = Executor::default();
         let (acks, completion) = AckSet::root();
         let registering = registry.clone();
+        let registering_executor = executor.clone();
         let registration = thread::spawn(move || {
-            if registering.register_ack(receiver(), acks.clone()).is_err() {
+            if registering
+                .register_ack(&registering_executor, receiver(), acks.clone())
+                .is_err()
+            {
                 acks.no_ack("registration was refused");
             }
         });
@@ -340,7 +351,7 @@ fn shuttle_registration_racing_shutdown_leaves_no_unresolved_accepted_share() {
 #[test]
 fn shuttle_a_departed_admission_waiter_racing_its_reply_returns_one_position() {
     check_interleavings(|| {
-        let registry = Arc::new(RemoteDispatchRegistry::with_capacity(1));
+        let registry = Arc::new(RemoteDispatchRegistry::new(1));
         let (id, updates) = registry
             .register_admission()
             .assured("the fixture has admission room");
@@ -368,7 +379,8 @@ fn shuttle_a_departed_admission_waiter_racing_its_reply_returns_one_position() {
 fn shuttle_retained_deliveries_keep_their_policy_and_late_sweeps_skip_missed_ticks() {
     check_interleavings(|| {
         crate::runtime::remote_ack_owner::policy_tests::policy_epochs();
-        let registry = Arc::new(RemoteDispatchRegistry::with_capacity(1));
+        let registry = Arc::new(RemoteDispatchRegistry::new(1));
+        let executor = Executor::default();
         let short = nervix_models::RemoteAckTiming {
             remote_ack_alive_interval: std::time::Duration::from_millis(1),
             remote_ack_sweep_interval: std::time::Duration::from_millis(10),
@@ -380,7 +392,7 @@ fn shuttle_retained_deliveries_keep_their_policy_and_late_sweeps_skip_missed_tic
         // The delivery never reports its admission, so it is given up at its captured bound.
         let (acks, completion) = AckSet::root();
         let id = registry
-            .register_ack(receiver(), acks)
+            .register_ack(&executor, receiver(), acks)
             .assured("the position is free");
         let changing = registry.clone();
         let update = thread::spawn(move || {
@@ -409,11 +421,12 @@ fn shuttle_retained_deliveries_keep_their_policy_and_late_sweeps_skip_missed_tic
 #[test]
 fn shuttle_registration_deadlines_survive_a_racing_sweep() {
     check_interleavings(|| {
-        let registry = Arc::new(RemoteDispatchRegistry::with_capacity(2));
+        let registry = Arc::new(RemoteDispatchRegistry::new(2));
+        let executor = Executor::default();
         let start = Instant::now();
         let (prior, _prior_completion) = AckSet::root();
         let prior = registry
-            .register_ack_with_clock(receiver(), prior, || start)
+            .register_ack_with_clock(&executor, receiver(), prior, || start)
             .assured("first free position");
         let mut faster = registry.timing();
         faster.remote_ack_sweep_interval = std::time::Duration::from_millis(1);
@@ -421,9 +434,10 @@ fn shuttle_registration_deadlines_survive_a_racing_sweep() {
         registry.install_timing(faster);
         let (arriving, _arriving_completion) = AckSet::root();
         let registering = registry.clone();
+        let registering_executor = executor.clone();
         let registration = thread::spawn(move || {
             registering
-                .register_ack_with_clock(receiver(), arriving, move || start)
+                .register_ack_with_clock(&registering_executor, receiver(), arriving, move || start)
                 .assured("second free position")
         });
         let sweeping = registry.clone();

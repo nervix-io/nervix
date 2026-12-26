@@ -49,8 +49,8 @@ use crate::{
     runtime::{
         Runtime,
         record_metadata::RecordMetadataColumns,
-        relay_boundary::RelayOutboundSlot,
-        remote_dispatch::RemoteAckStorage,
+        relay_boundary::{RelayDeliveryChannel, RelayOutboundSlot},
+        relay_delivery_charge::{DeliveryCourse, DeliveryPreparation, PreparedDelivery},
         test_fixtures::{attach_loopback_cluster_over, named, test_schema},
     },
     runtime_ack::AckSet,
@@ -116,10 +116,12 @@ struct AdmittedPart {
     acknowledgements: Vec<Option<u64>>,
 }
 
-/// How one delivery ended, and every part its receiver admitted, in the order they arrived.
+/// How one delivery ended, every part its receiver admitted, in the order they arrived, and the
+/// records of its rows when it reported their acknowledgements.
 struct Delivered {
     outcome: Result<(), Report<RemoteDispatchError>>,
     parts: Vec<AdmittedPart>,
+    records: Option<PendingRemoteAckDelivery>,
 }
 
 /// A node that sends relay batches on one channel, and the node it sends them to.
@@ -180,68 +182,96 @@ impl TwoNodes {
         }
     }
 
-    /// The next delivery on `slot`: every row of `outbound` under `key`, each with its own of `acks`.
-    async fn payload(
+    /// The course of a delivery to the receiver on `slot`, bounded as the dispatcher bounds one.
+    fn course<'a>(
+        &self,
+        node: &'a ClusterNodeName,
+        slot: &'a RelayOutboundSlot,
+    ) -> DeliveryCourse<'a> {
+        let timing = RemoteAckTiming::default();
+        DeliveryCourse {
+            node,
+            channel: RelayDeliveryChannel::new(slot, None),
+            deadline: self.dispatcher.delivery_deadline(timing),
+            timing,
+        }
+    }
+
+    /// The next delivery on `slot`, prepared as the dispatcher prepares one: every row of
+    /// `outbound` under `key`, reporting the acknowledgements of `shares` when given.
+    async fn prepare(
         &self,
         slot: &RelayOutboundSlot,
         outbound: &mut OutboundRelayBody<'_>,
         key: RemoteBranchKey,
-        acks: Vec<Option<RemoteAckRegistration>>,
-    ) -> RelayPayload {
-        let whole = outbound
-            .encoded(&self.dispatcher)
-            .await
-            .expect("an idle relay budget encodes the batch");
-        let numbers = 0..i64::try_from(acks.len()).expect("a test batch's rows fit i64");
+        shares: Option<Vec<AckSet>>,
+    ) -> PreparedDelivery {
+        let rows = outbound.rows().batch().num_rows();
+        let numbers = 0..i64::try_from(rows).expect("a test batch's rows fit i64");
         let ingested = numbers.collect::<Vec<_>>();
-        let timing = RemoteAckTiming::default();
-        RelayPayload {
-            ack_timing: timing,
-            decoded_bytes: whole.decoded_bytes,
-            delivery: slot.next_delivery_with_policy(timing),
+        let node = self.receiver.node_id().clone();
+        let course = self.course(&node, slot);
+        let payload_of = |encoded: EncodedRelayBody, acks, delivery| RelayPayload {
+            ack_timing: course.timing,
+            decoded_bytes: encoded.decoded_bytes,
+            delivery,
             route: RelayPayloadRoute::Routed(RelayMessagePosition::new([1; 16], 0)),
             domain: named("default"),
             relay: named("orders"),
             unit: Unit::SINGLE,
-            key,
-            batch_ipc: whole.batch_ipc,
-            metadata: RecordMetadataColumns::from_nanos(ingested.clone(), ingested).to_remote(),
+            key: key.clone(),
+            batch_ipc: encoded.batch_ipc,
+            metadata: RecordMetadataColumns::from_nanos(ingested.clone(), ingested.clone())
+                .to_remote(),
             acks,
             admission: None,
+        };
+        match self
+            .dispatcher
+            .prepare_delivery(course, outbound, shares, &payload_of)
+            .await
+        {
+            DeliveryPreparation::Prepared(prepared) => *prepared,
+            DeliveryPreparation::Cancelled { .. } => panic!("the test's channel stays open"),
+            DeliveryPreparation::Failed { failure, .. } => {
+                panic!("an idle relay budget prepares the batch: {failure:#}")
+            }
         }
     }
 
-    /// Delivers `rows` numbered rows under `key` while the receiver admits every part it gets.
+    /// Delivers `rows` numbered rows under `key`, reporting the acknowledgements of `shares` when
+    /// given, while the receiver admits every part it gets.
     async fn deliver(
         &mut self,
         rows: usize,
         key: RemoteBranchKey,
-        acknowledgements: Option<&mut PendingRemoteAckDelivery>,
+        shares: Option<Vec<AckSet>>,
     ) -> Delivered {
         let batch = numbered_rows(rows);
         let mut outbound = OutboundRelayBody::new(&batch);
-        let acks = match &acknowledgements {
-            Some(delivery) => delivery.registrations().to_vec(),
-            None => vec![None; rows],
-        };
-        let payload = self.payload(&self.slot, &mut outbound, key, acks).await;
-        let deadline = self.dispatcher.delivery_deadline(payload.ack_timing);
         let node = self.receiver.node_id().clone();
         let _gate = self
             .slot
             .lock_for_delivery()
             .await
             .expect("the channel stays open");
+        let PreparedDelivery {
+            payload,
+            mut records,
+            mut question,
+        } = self.prepare(&self.slot, &mut outbound, key, shares).await;
+        let course = self.course(&node, &self.slot);
         let sending = self.dispatcher.dispatch_sliced_relay_payload(
-            &node,
+            course,
             payload,
             &mut outbound,
-            RelayDeliveryChannel::new(&self.slot, None),
-            deadline,
-            acknowledgements,
+            &mut question,
+            records.as_mut(),
         );
         let arriving = while_outcomes_arrive(&self.runtime, &mut self.outcomes, sending);
-        delivered_to(&self.receiver, &mut self.received, arriving).await
+        let mut delivered = delivered_to(&self.receiver, &mut self.received, arriving).await;
+        delivered.records = records;
+        delivered
     }
 
     /// Tells the sending node that the receiver's committed record takes no batch whose body is
@@ -312,7 +342,11 @@ async fn delivered_to(
     })
     .await
     .expect("a delivery to a live node that takes every part ends");
-    Delivered { outcome, parts }
+    Delivered {
+        outcome,
+        parts,
+        records: None,
+    }
 }
 
 /// Admits every part that arrives at `receiver`, for as long as it runs.
@@ -444,34 +478,20 @@ async fn a_batch_its_receiver_will_not_read_about_at_once_arrives_in_parts() {
         acks.push(ack);
         completions.push(completion);
     }
-    let timing = RemoteAckTiming::default();
-    let storage = nodes
-        .dispatcher
-        .store_pending_acks(
-            nodes.receiver.node_id(),
-            acks,
-            nodes.dispatcher.delivery_deadline(timing),
-            timing,
-            std::future::pending(),
-        )
-        .await
-        .expect("the relay budget stores a thousand acknowledgements");
-    let RemoteAckStorage::Stored(mut acknowledgements) = storage else {
-        panic!("the uncancelled delivery stores every row");
-    };
-    let registered = registered_acknowledgements(acknowledgements.registrations());
-    assert!(registered.iter().all(Option::is_some));
 
-    let delivered = nodes
-        .deliver(
-            ROWS,
-            RemoteBranchKey::Unparametrized,
-            Some(&mut acknowledgements),
-        )
+    let Delivered {
+        outcome,
+        parts,
+        records,
+    } = nodes
+        .deliver(ROWS, RemoteBranchKey::Unparametrized, Some(acks))
         .await;
 
-    delivered.outcome.expect("the receiver admits every part");
-    assert_every_row_arrived_once(&delivered.parts, 0, PART_ROWS, &registered);
+    let acknowledgements = records.expect("the delivery stores the records of every row");
+    let registered = registered_acknowledgements(acknowledgements.registrations());
+    assert!(registered.iter().all(Option::is_some));
+    outcome.expect("the receiver admits every part");
+    assert_every_row_arrived_once(&parts, 0, PART_ROWS, &registered);
     assert_eq!(acknowledgements.admitted_rows(), ROWS);
     assert_eq!(
         nodes.refused_descriptions(),
@@ -558,7 +578,11 @@ async fn a_batch_too_large_after_a_send_that_asked_nobody_arrives_in_parts() {
         for slot in &slots {
             let mut outbound = OutboundRelayBody::new(&one_row);
             let key = RemoteBranchKey::Unparametrized;
-            let mut payload = nodes.payload(slot, &mut outbound, key, vec![None]).await;
+            let PreparedDelivery {
+                mut payload,
+                mut question,
+                ..
+            } = nodes.prepare(slot, &mut outbound, key, None).await;
             let dispatcher = &nodes.dispatcher;
             let node = &node;
             occupying.push(async move {
@@ -566,6 +590,7 @@ async fn a_batch_too_large_after_a_send_that_asked_nobody_arrives_in_parts() {
                     .dispatch_admitted_relay_payload(
                         node,
                         &mut payload,
+                        &mut question,
                         RelayDeliveryChannel::new(slot, None),
                         deadline,
                     )
@@ -592,16 +617,17 @@ async fn a_batch_too_large_after_a_send_that_asked_nobody_arrives_in_parts() {
         let batch = numbered_rows(ROWS);
         let mut outbound = OutboundRelayBody::new(&batch);
         let key = RemoteBranchKey::Unparametrized;
-        let payload = nodes
-            .payload(&nodes.slot, &mut outbound, key, vec![None; ROWS])
-            .await;
+        let PreparedDelivery {
+            payload,
+            mut question,
+            ..
+        } = nodes.prepare(&nodes.slot, &mut outbound, key, None).await;
         let whole_bytes: u64 = payload.batch_ipc.len().arch_into();
         let mut sending = pin!(nodes.dispatcher.dispatch_sliced_relay_payload(
-            &node,
+            nodes.course(&node, &nodes.slot),
             payload,
             &mut outbound,
-            RelayDeliveryChannel::new(&nodes.slot, None),
-            deadline,
+            &mut question,
             None,
         ));
         // A send holds a stream of the relay pool from its first step until it ends. The two
@@ -655,7 +681,11 @@ async fn a_batch_too_large_after_a_send_that_asked_nobody_arrives_in_parts() {
         .await
         .expect("a delivery to a live node that takes every part ends");
         ended.expect("the receiver admitted both deliveries");
-        Delivered { outcome, parts }
+        Delivered {
+            outcome,
+            parts,
+            records: None,
+        }
     };
 
     delivered.outcome.expect("the receiver admits every part");
@@ -742,17 +772,17 @@ async fn deliver_while_the_answer_is_lost(application: Application) -> Delivered
         let batch = numbered_rows(ROWS);
         let mut outbound = OutboundRelayBody::new(&batch);
         let key = RemoteBranchKey::Unparametrized;
-        let payload = nodes
-            .payload(&nodes.slot, &mut outbound, key, vec![None; ROWS])
-            .await;
+        let PreparedDelivery {
+            payload,
+            mut question,
+            ..
+        } = nodes.prepare(&nodes.slot, &mut outbound, key, None).await;
         let whole_bytes: u64 = payload.batch_ipc.len().arch_into();
-        let deadline = nodes.dispatcher.delivery_deadline(payload.ack_timing);
         let mut sending = pin!(nodes.dispatcher.dispatch_sliced_relay_payload(
-            &node,
+            nodes.course(&node, &nodes.slot),
             payload,
             &mut outbound,
-            RelayDeliveryChannel::new(&nodes.slot, None),
-            deadline,
+            &mut question,
             None,
         ));
         let whole = timeout(HANG_GUARD, async {
@@ -794,6 +824,7 @@ async fn deliver_while_the_answer_is_lost(application: Application) -> Delivered
         Delivered {
             outcome: delivered.outcome,
             parts,
+            records: None,
         }
     };
 

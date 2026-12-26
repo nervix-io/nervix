@@ -31,8 +31,9 @@ use super::{
 };
 use crate::{
     runtime::{
-        RelayBoundaryFanout, RelayBoundaryServices, RelayPartitioning, RelayRecordBatch,
-        RelayRuntimeFanIn, RelayStateTaskSpec, TaskStopWait,
+        RelayBoundaryFanout, RelayBoundaryServices, RelayBroadcast, RelayOwnerOrder,
+        RelayPartitioning, RelayRecordBatch, RelayRuntimeFanIn, RelayStateTaskSpec, TaskStopWait,
+        named,
     },
     runtime_ack::{AckRootTracker, AckSet},
     runtime_schema::{RuntimeRecordMetadata, RuntimeValue},
@@ -311,7 +312,7 @@ async fn a_record_is_listed_once_the_relays_task_applied_it() {
             Unit::SINGLE,
             &batch,
             &node.runtime.inner.fault_injection,
-            &watch::channel(false).1,
+            &watch::channel(RelayOwnerOrder::Serve).1,
         )
         .await
         .assured("the relay hands the batch to both of its consumers");
@@ -352,6 +353,78 @@ async fn a_record_is_listed_once_the_relays_task_applied_it() {
         .assured("the task has one batch to apply before it ends")
         .assured("a task that is stopped finishes what it holds");
     assert_eq!(shown().await, [record("", "five", 5)]);
+}
+
+/// The first record of a branch can reach a relay's unit while its node cannot reach the owner of
+/// the partition, which has not told the node of the branch either. The unit keeps the record, so
+/// no page of the relay ends without it: a page waits until the node shows a table that names the
+/// branch.
+#[nervix_primitives::test]
+async fn a_page_leaves_out_no_record_kept_while_the_partitions_owner_was_away() {
+    let node = TableNode::of_tenants(Runtime::default(), ModelKind::Relay, "events", ["acme"]);
+    let RecordedRelay {
+        node,
+        relay,
+        table,
+        records,
+    } = RecordedRelay::of(node, &text_schema());
+    let two = NonZeroUsize::new(2).assured("two is not zero");
+    let input = RelayBroadcast::with_capacity(two);
+    // The unit starts without a branch, so it needs no word about its node's table yet.
+    let task = node.runtime.spawn_relay_state_task(
+        &node.domain,
+        RelayStateTaskSpec {
+            relay,
+            unit: Unit::SINGLE,
+            partitioning: RelayPartitioning::Whole,
+            state: records.state,
+            parametrizer: Some(named("test_branch")),
+            receiver: RelayRuntimeFanIn::new(input.new_receiver()),
+            transition: None,
+            parked_capacity: 1,
+        },
+    );
+    for (name, payload, at) in [("acme", "one", 1), ("beta", "two", 2)] {
+        let row = text_record(payload, at);
+        let batch =
+            RelayRecordBatch::single(text_schema(), Some(tenant(name)), row, AckSet::empty())
+                .assured("one valid row forms a relay batch");
+        input
+            .broadcast(batch)
+            .await
+            .assured("the relay's task takes both batches");
+    }
+    let stop = task.stop(TaskStopWait::Finish {
+        report_after: PATIENCE,
+    });
+    timeout(PATIENCE, stop)
+        .await
+        .assured("the task has two batches to apply before it ends")
+        .assured("a task that is stopped finishes what it holds");
+
+    let read = node.read(&table, &layout(&text_columns()));
+    let executor = node.runtime.inspection_executor();
+    let progress = ReadProgress::default();
+    let page = node
+        .runtime
+        .read_state_table_page(executor, &read, &progress)
+        .await;
+    let ended_with = match &page {
+        Ok(page) => Some(listed(page)),
+        Err(_) => None,
+    };
+    assert_eq!(
+        ended_with, None,
+        "the node keeps a record of the branch 'beta' that this page leaves out"
+    );
+
+    let present = [(tenant("acme"), 1), (tenant("beta"), 2)];
+    node.partition().receive_complete_table(2, present).await;
+    let page = node.page(executor, &read).await;
+    assert_eq!(
+        listed(&page),
+        [record("acme", "one", 1), record("beta", "two", 2)]
+    );
 }
 
 /// A page is charged what its columns allocate and little more, so it neither holds memory nobody

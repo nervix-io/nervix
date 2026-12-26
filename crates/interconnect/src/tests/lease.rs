@@ -43,7 +43,7 @@ async fn leasing_a_stream_from_an_established_pool_does_not_allocate() {
     let leases = [
         (PoolClass::Relay, RequestSubquota::Shared),
         (PoolClass::Management, RequestSubquota::Admission),
-        (PoolClass::Management, RequestSubquota::Terminal),
+        (PoolClass::Management, RequestSubquota::Acknowledgements),
     ];
     for (class, subquota) in leases {
         // The lease is polled exactly once, so no other task runs on this thread while the counter
@@ -130,7 +130,7 @@ async fn a_released_stream_wakes_a_waiter_its_subquota_can_serve() {
         &transport_a,
         &node_b,
         PoolClass::Management,
-        RequestSubquota::Terminal,
+        RequestSubquota::Acknowledgements,
         deadline,
     );
     assert!(!admissions.is_empty() && !terminals.is_empty());
@@ -144,7 +144,7 @@ async fn a_released_stream_wakes_a_waiter_its_subquota_can_serve() {
                 .lease(
                     &node,
                     PoolClass::Management,
-                    RequestSubquota::Terminal,
+                    RequestSubquota::Acknowledgements,
                     deadline,
                 )
                 .await
@@ -203,7 +203,7 @@ async fn established_pool_cost() {
     for (class, quota) in [
         (PoolClass::Relay, RequestSubquota::Shared),
         (PoolClass::Management, RequestSubquota::Admission),
-        (PoolClass::Management, RequestSubquota::Terminal),
+        (PoolClass::Management, RequestSubquota::Acknowledgements),
     ] {
         let mut timings = Vec::with_capacity(10_000);
         let deadline = Some(crate::ExchangeDeadline::Caller(

@@ -13,6 +13,7 @@ workspace = true
 error-stack = { workspace = true }
 flatbuffers = { workspace = true }
 meticulous = { workspace = true }
+nervix-decimal = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

@@ -16,9 +16,10 @@ use std::{
 };
 
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_connector_mqtt_declarations::CLIENT_CONFIG;
 
 use super::{
-    CLIENT_CONFIG, MQTT_MAXIMUM_PACKET_BYTES,
+    MQTT_MAXIMUM_PACKET_BYTES,
     config::{MqttClientConfig, MqttClientConfigError, MqttTransport},
 };
 use crate::{CLIENT_CONFIG_REDACTION, ClientConfigEntry, ClientConfigSchemaError};

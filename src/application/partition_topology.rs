@@ -115,6 +115,18 @@ enum Observer {
     Pulsar(PulsarTopicPartitionInspector),
 }
 
+const fn assert_partition_inspector_declarations<I: nervix_connector::PartitionInspector>() {
+    assert!(
+        I::DEFINED_NAMES.const_eq(&nervix_models::defined_names(I::CONNECTOR)),
+        "partition inspector declarations must match the vocabulary declaration for its connector"
+    );
+}
+
+const _: () = {
+    assert_partition_inspector_declarations::<TopicPartitionInspector>();
+    assert_partition_inspector_declarations::<PulsarTopicPartitionInspector>();
+};
+
 struct ConnectedSource {
     observer: Observer,
     _mounts: Vec<Arc<ClientResourceMounts>>,

@@ -486,5 +486,6 @@ nodes with interleaved records of two branches, and through checks over the prod
 
 The [inferencer state qualification ledger](https://github.com/nervix-io/nervix/blob/main/tests/inferencer-state-qualification-ledger.md)
 names the executable evidence for every guarantee and the qualification record behind it.
-[Stateful Inference 09](https://app.clickup.com/t/86bcyakvx) retains the qualification results,
-with their commands and tested revision.
+[Stateful Inference 09](https://app.clickup.com/t/86bcyakvx) and
+[Processor Keys 06](https://app.clickup.com/t/1k5v1m77hx6) retain the qualification results,
+with their commands and tested revisions.

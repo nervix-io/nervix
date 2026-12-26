@@ -69,13 +69,10 @@ CREATE UDF risk_band
 
 The Roto column names for scalar declarations are `U8Column`, `I8Column`, `U16Column`,
 `I16Column`, `U32Column`, `I32Column`, `U64Column`, `I64Column`, `F32Column`, `F64Column`,
-`BoolColumn`, `StringColumn`, `BytesColumn`, `DatetimeColumn`, and `DurationColumn`. A one-level
-sequence uses `VecU8Column` through `VecDurationColumn`, including `VecBytesColumn`; deeper nesting
-uses `AnyColumn`. A bytes column carries Arrow `Binary` values directly. No column bridge reads or
-writes a `DECIMAL` yet, so a UDF that declares one as an argument or as its result, alone or as a
-list element at any depth, is refused when it is created: `UDF 'price_of' in domain 'trading'
-cannot take DECIMAL argument 'value': a UDF does not read a DECIMAL`, or `cannot return a DECIMAL:
-a UDF does not write one`.
+`BoolColumn`, `StringColumn`, `BytesColumn`, `DatetimeColumn`, `DurationColumn` and
+`DecimalColumn`. A flat sequence uses the matching `Vec*Column`, including `VecBytesColumn`
+and `VecDecimalColumn`. Deeper nesting uses `AnyColumn`. A bytes column carries Arrow
+`Binary` values directly.
 
 A duration column carries Arrow `Duration(Nanosecond)` values, each a signed 64-bit count of
 nanoseconds, which Roto's `i64` holds exactly; no value is narrowed or rounded on the way in or out.
@@ -189,8 +186,8 @@ User code is never executed by constant folding.
 
 ## Roto column operations
 
-Column methods operate elementwise and preserve the input row count. A base method takes another
-column of the identical type; an `_s` method broadcasts a Roto scalar.
+Column methods operate elementwise and preserve the input row count. An `_s` method broadcasts a
+Roto scalar over the column.
 
 The `ROTO_0_13` catalog currently includes:
 
@@ -207,6 +204,8 @@ The `ROTO_0_13` catalog currently includes:
 - `Duration` constants: `nanos`, `micros`, `millis`, `seconds`, `minutes`, `hours` and `days`,
   each taking an `i64` count of its unit, such as `seconds(30)`. A UDF that defines a function of
   one of these names keeps its own;
+- [decimal columns](#decimal-columns): `add`, `sub`, `mul`, `eq`, `lt`, `gt`, `neg`,
+  `rescale` and `text`. A string column reads decimal text with `decimal`;
 - `VecStringColumn.contains_s`;
 - string `coalesce`, `when_s(...).when_s(...).otherwise_s(...)`, and `reject_where_s`;
 - `ColumnBuilder.bool`, `push`, `push_null`, and `finish` for explicit per-row fallback code;
@@ -219,6 +218,41 @@ like any other. Invalid scalar configuration such as a malformed regular express
 
 Use column operations whenever possible. `get` and a builder are the explicit slow path for logic
 that has no vectorized kernel.
+
+### Decimal columns
+
+Use `DecimalColumn` for any `DECIMAL<p, s>` argument or result. Nervix keeps the exact Arrow
+column, through 38 digits in `Decimal128` and through 76 in `Decimal256`. The Plexus signature
+defines the argument and return precision and scale. Roto's scalar integers go up to 64 bits, so
+the decimal operations work on whole columns. A flat list of decimals passes through
+`VecDecimalColumn` with its element precision and scale intact.
+
+- `left.eq(right)`, `left.lt(right)` and `left.gt(right)` compare the exact numbers, including
+  across different precisions, scales and widths. `19.90` and `19.9000` compare equal.
+- `left.add(right)`, `left.sub(right)` and `left.mul(right)` compute exact results with the
+  same [result digit rules as decimal expressions](filter-map-functions.md#decimal-arithmetic).
+  `value.neg()` changes the sign and keeps the digits.
+- `value.rescale(precision, scale, rounding)` changes the digits explicitly. Use `"exact"`
+  when all digits must survive. Call it before returning an arithmetic result whenever its digits
+  differ from the declaration. A result column's type must match the declared return type.
+- `value.text()` writes canonical text with every digit of the scale, for example `"19.90"`
+  at scale 2. `text.decimal(precision, scale)` reads decimal text exactly into the given type.
+
+To round to fewer decimal places, choose one of these modes. The examples rescale `2.125` and
+`-2.125` to two decimal places.
+
+| Mode | Rule | `2.125` | `-2.125` |
+| --- | --- | ---: | ---: |
+| `"up"` | Round toward positive infinity | `2.13` | `-2.12` |
+| `"down"` | Round toward negative infinity | `2.12` | `-2.13` |
+| `"toward_zero"` | Drop the extra places | `2.12` | `-2.12` |
+| `"half_away_from_zero"` | Round to the nearest value, taking a tie away from zero | `2.13` | `-2.13` |
+| `"half_even"` | Round to the nearest value, taking the even last digit in a tie | `2.12` | `-2.12` |
+
+Nulls stay null. Overflow, invalid decimal text and loss of digits in an exact change of scale
+fail the affected row. An invalid precision, scale or rounding mode fails the call. A product whose
+combined scale exceeds the maximum for its result width also fails the call. Rescale an operand
+explicitly first if the calculation needs fewer places.
 
 ## Introspection and lifecycle
 

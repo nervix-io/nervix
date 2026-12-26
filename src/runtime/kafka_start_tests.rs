@@ -87,22 +87,19 @@ impl Fixture {
             time_rate: DomainTimeRate::ONE,
         };
         runtime.sync_domains(&BTreeMap::from([(domain.clone(), lifecycle.clone())]));
-        let mut nodes = Vec::new();
         let source_statement = format!(
             "CREATE KAFKA TOPIC INGESTOR source FROM broker TOPIC 'events' OFFSET BY DOMAIN \
              INSTANCES {instances} MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec TO \
              events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE"
         );
-        for source in [
+        let nodes = scheduled_statements(&[
             "CREATE SCHEMA event (value I64)",
             "CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value integer)",
             "CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event",
             "CREATE RELAY events SCHEMA event UNPARAMETRIZED",
             "CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' }",
             &source_statement,
-        ] {
-            nodes.push(scheduled_statement(source));
-        }
+        ]);
         let schedule = ScheduledDomain::new(domain.clone(), nodes, Vec::new());
         runtime
             .rebuild_domain_from_schedule(&node, &domain, Some(schedule.clone()), false)
@@ -393,7 +390,12 @@ fn swap_to_smaller_layout(fixture: &Fixture) -> (Arc<ExecutionRevision>, EntityS
     let held =
         crate::registry::entity_pause_relays_for_schedule(&fixture.schedule.schedule, &entities);
     let change = EntitySwapExecution {
-        stop_order: SwapStopOrder::plan(&fixture.schedule.schedule, &entities, &held),
+        stop_order: crate::registry::SwapStopOrder::plan(
+            &fixture.schedule.schedule,
+            &entities,
+            &held,
+        ),
+        state_left_behind: crate::registry::StateLeftBehind::default(),
         entities,
         reassignments: Vec::new(),
         dynamic_updates: Vec::new(),
