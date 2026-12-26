@@ -220,6 +220,7 @@ async fn a_unit_goes_by_its_own_list_while_another_owner_is_away() {
         epoch: epoch.number,
         current: RelayPartitioning::of_partitions(epoch.partitions),
         previous: RelayPartitioning::of_partitions(direct(1)),
+        holding: Default::default(),
         unit: Unit::partition(0),
     };
     let mut own_key = None;
