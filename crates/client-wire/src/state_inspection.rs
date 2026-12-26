@@ -68,10 +68,10 @@ impl StateTablePage {
         }
     }
 
-    /// Checks column scope ordering (`Partition` -> `Branch` -> `State` -> `OrderingKey`),
-    /// within-scope name uniqueness, `partition` type invariants, and total row count across
-    /// frames. An `OrderingKey` column may share its name with a `State` column: the scopes keep
-    /// them apart.
+    /// Checks column scope ordering (`Partition` -> `Branch` -> `State` -> one key scope,
+    /// `OrderingKey` or `CorrelationKey`), within-scope name uniqueness, `partition` type
+    /// invariants, and total row count across frames. A key column may share its name with a
+    /// `State` column: the scopes keep them apart.
     pub fn valid_structure(&self) -> bool {
         if self.columns.is_empty() {
             return false;
@@ -79,14 +79,15 @@ impl StateTablePage {
         let mut saw_partition = false;
         let mut saw_branch = false;
         let mut saw_state = false;
-        let mut saw_key = false;
+        // The scope of the key columns seen so far: a table carries one key, in one scope.
+        let mut saw_key: Option<StateTableColumnScope> = None;
         let mut branch_names = std::collections::BTreeSet::new();
         let mut state_names = std::collections::BTreeSet::new();
         let mut key_names = std::collections::BTreeSet::new();
         for column in &self.columns {
             match column.scope {
                 StateTableColumnScope::Partition => {
-                    if saw_partition || saw_branch || saw_state || saw_key {
+                    if saw_partition || saw_branch || saw_state || saw_key.is_some() {
                         return false;
                     }
                     if column.field.name.as_str() != "partition"
@@ -99,7 +100,7 @@ impl StateTablePage {
                     saw_partition = true;
                 }
                 StateTableColumnScope::Branch => {
-                    if !saw_partition || saw_state || saw_key {
+                    if !saw_partition || saw_state || saw_key.is_some() {
                         return false;
                     }
                     if !branch_names.insert(column.field.name.as_str()) {
@@ -108,7 +109,7 @@ impl StateTablePage {
                     saw_branch = true;
                 }
                 StateTableColumnScope::State => {
-                    if (saw_partition && !saw_branch) || saw_key {
+                    if (saw_partition && !saw_branch) || saw_key.is_some() {
                         return false;
                     }
                     if !state_names.insert(column.field.name.as_str()) {
@@ -116,14 +117,19 @@ impl StateTablePage {
                     }
                     saw_state = true;
                 }
-                StateTableColumnScope::OrderingKey => {
+                StateTableColumnScope::OrderingKey | StateTableColumnScope::CorrelationKey => {
                     if !saw_state {
+                        return false;
+                    }
+                    if let Some(scope) = saw_key
+                        && scope != column.scope
+                    {
                         return false;
                     }
                     if !key_names.insert(column.field.name.as_str()) {
                         return false;
                     }
-                    saw_key = true;
+                    saw_key = Some(column.scope);
                 }
             }
         }

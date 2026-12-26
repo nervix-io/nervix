@@ -98,6 +98,7 @@ fn swap_of(entity: NodeRef) -> EntitySwapExecution {
         gate_relays: Vec::new(),
         forced_recovery_relays: Vec::new(),
         stop_order: crate::registry::SwapStopOrder::default(),
+        state_left_behind: crate::registry::StateLeftBehind::default(),
     }
 }
 
@@ -893,7 +894,7 @@ async fn an_emitter_swap_keeps_the_task_that_did_not_stop() {
     let result = runtime
         .apply_schedule_delta(
             &revision,
-            &ExecutionDelta::EntitySwap(swap_of(emitter.node.clone())),
+            &ExecutionDelta::EntitySwap(Box::new(swap_of(emitter.node.clone()))),
         )
         .await;
     let Err(error) = result else {

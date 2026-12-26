@@ -20,7 +20,8 @@ use nervix_models::{
     DynamicModelUpdate, EntityGateTargets, FlushPolicy, ModelKind, ModelName, NodeRef, NodeUnitRef,
     OwnershipStateComponent, OwnershipStateRecoveryOutcome, OwnershipTransition, ParametrizerName,
     ParametrizerPartitionEpoch, PlacedNode, ResolvedParametrization, ScheduledDomain,
-    ScheduledNode, SchemaFingerprint, StatePurge, Unit, WasmStateGenerations, WasmStateReset,
+    ScheduledNode, ScheduledUnit, SchemaFingerprint, StatePurge, Unit, WasmStateGenerations,
+    WasmStateReset,
 };
 use nervix_primitives::sync::Arc;
 use thiserror::Error;
@@ -29,7 +30,7 @@ use thiserror::Error;
 use super::ActiveGraph;
 use super::{
     DomainActivationPlan, EntrypointPlans, ErrorArmsSpecs, HostnameTransfers, OwnedModels,
-    ResourceExecutionPlans, ScheduleDelta, ServedHostnames, SwapStopOrder,
+    ResourceExecutionPlans, ScheduleDelta, ServedHostnames, StateLeftBehind, SwapStopOrder,
     entity_pause_relays_for_schedule,
     hostname_transfer::HostnameTransferQuestion,
     ownership_fingerprint::{UnitOwnership, owns_units_together},
@@ -70,6 +71,18 @@ pub(crate) struct ExecutionUnit {
     pub(crate) wasm_state_reset: Option<nervix_models::WasmStateReset>,
 }
 
+impl From<&ScheduledUnit> for ExecutionUnit {
+    fn from(committed: &ScheduledUnit) -> Self {
+        Self {
+            primary_node: committed.primary_node.clone(),
+            assigned_nodes: committed.assigned_nodes.clone(),
+            ownership_transition: committed.ownership_transition.clone(),
+            wasm_state_generations: committed.wasm_state_generations.clone(),
+            wasm_state_reset: committed.wasm_state_reset.clone(),
+        }
+    }
+}
+
 impl ExecutionUnit {
     pub(crate) fn execution_node(&self) -> Option<&ClusterNodeName> {
         self.primary_node
@@ -85,6 +98,14 @@ impl ExecutionUnit {
             .iter()
             .filter(|node| Some(*node) != self.primary_node.as_ref())
             .collect()
+    }
+
+    /// Whether the unit is where `committed` has it, and came there by the same move. Every move has
+    /// an identity of its own, so a unit that left a node and came back is not taken for one that
+    /// stayed.
+    pub(crate) fn is_placed_as(&self, committed: &ScheduledUnit) -> bool {
+        self.execution_node() == committed.execution_node()
+            && self.ownership_transition == committed.ownership_transition
     }
 
     fn is_assigned_to(&self, node: &ClusterNodeName) -> bool {
@@ -207,18 +228,7 @@ impl ExecutionNode {
             units: placement
                 .units
                 .iter()
-                .map(|(unit, placed)| {
-                    (
-                        *unit,
-                        ExecutionUnit {
-                            primary_node: placed.primary_node.clone(),
-                            assigned_nodes: placed.assigned_nodes.clone(),
-                            ownership_transition: placed.ownership_transition.clone(),
-                            wasm_state_generations: placed.wasm_state_generations.clone(),
-                            wasm_state_reset: placed.wasm_state_reset.clone(),
-                        },
-                    )
-                })
+                .map(|(unit, placed)| (*unit, ExecutionUnit::from(placed)))
                 .collect(),
             materialized_relay,
             parametrizer,
@@ -582,6 +592,27 @@ impl ExecutionRevision {
             .target(&unit.node, &self.owned_units(unit))
     }
 
+    /// Whether the owner this revision gives `unit` goes on from the state the unit keeps under
+    /// `installed`: both revisions key that state by the same identity. A commit that alters the
+    /// unit's node beside moving it keys the state anew, so the next owner finds no copy that was
+    /// taken before the commit, and a unit this revision doesn't have goes on nowhere.
+    pub(crate) fn continues_unit_state(&self, installed: &Self, unit: &NodeUnitRef) -> bool {
+        let (Some(node), Some(installed_node)) =
+            (self.nodes.get(&unit.node), installed.nodes.get(&unit.node))
+        else {
+            return false;
+        };
+        let (Some(placed), Some(installed_unit)) = (
+            node.units.get(&unit.unit),
+            installed_node.units.get(&unit.unit),
+        ) else {
+            return false;
+        };
+        node.schema_fingerprint == installed_node.schema_fingerprint
+            && node.inferencer_model == installed_node.inferencer_model
+            && placed.wasm_state_generations == installed_unit.wasm_state_generations
+    }
+
     fn owned_units(&self, unit: &NodeUnitRef) -> Vec<UnitOwnership<'_>> {
         let mut owned = Vec::new();
         if let Some(node) = self.nodes.get(&unit.node) {
@@ -874,7 +905,7 @@ impl InstalledSchedule {
 pub(crate) enum ExecutionDelta {
     Unchanged,
     Dynamic(Vec<DynamicExecutionUpdate>),
-    EntitySwap(EntitySwapExecution),
+    EntitySwap(Box<EntitySwapExecution>),
     Rebuild,
 }
 
@@ -886,8 +917,12 @@ pub(crate) struct EntitySwapExecution {
     pub(crate) gate_relays: Vec<nervix_models::RelayName>,
     /// Input routes whose preceding delivery generation must end before the local swap fence.
     pub(crate) forced_recovery_relays: Vec<nervix_models::RelayName>,
-    /// The order in which the swap stops the parts it replaces, upstream first.
+    /// The order in which the swap holds relays and stops the parts it replaces, upstream first.
     pub(crate) stop_order: SwapStopOrder,
+    /// What the units that the change takes from a node which still runs them have to know there:
+    /// whose confirmation of a row would be lost with their state, and whose due results another
+    /// node sends.
+    pub(crate) state_left_behind: StateLeftBehind,
 }
 
 pub(crate) enum DynamicExecutionUpdate {
@@ -1014,7 +1049,13 @@ impl ExecutionDelta {
                     }
                     None => SwapStopOrder::default(),
                 };
-                Self::EntitySwap(EntitySwapExecution {
+                let state_left_behind = match (existing, desired) {
+                    (Some(existing), Some(desired)) => {
+                        StateLeftBehind::between(existing, desired, &reassignments)
+                    }
+                    _ => StateLeftBehind::default(),
+                };
+                Self::EntitySwap(Box::new(EntitySwapExecution {
                     entities,
                     reassignments,
                     dynamic_updates: dynamic_updates.into_iter().map(Into::into).collect(),
@@ -1022,7 +1063,8 @@ impl ExecutionDelta {
                     gate_relays,
                     forced_recovery_relays,
                     stop_order,
-                })
+                    state_left_behind,
+                }))
             }
             ScheduleDelta::Rebuild => Self::Rebuild,
         }
@@ -1291,6 +1333,65 @@ mod tests {
                 BTreeMap::from([(unit.clone(), Some(source.clone()))]),
                 "a node that still runs the previous schedule names the source"
             );
+        }
+    }
+
+    /// The next owner of a unit goes on from the state its previous owner kept while both revisions
+    /// key that state alike, wherever they place the unit.
+    #[test]
+    fn a_unit_continues_its_state_while_its_state_identity_stays() {
+        let unit = NodeUnitRef::new(relay(), Unit::SINGLE);
+        let planned = |scheduled: &ScheduledDomain| {
+            ExecutionRevision::from_scheduled(scheduled)
+                .assured("a schema and its relay form one complete execution revision")
+        };
+        let mut before = schedule(nonzero!(2usize));
+        place_relay(&mut before, &named::<ClusterNodeName>("node-1"));
+        let installed = planned(&before);
+        let mut moved = before.clone();
+        place_relay(&mut moved, &named::<ClusterNodeName>("node-2"));
+        assert!(planned(&moved).continues_unit_state(&installed, &unit));
+
+        let mut altered = moved.clone();
+        altered
+            .schedule
+            .nodes
+            .get_mut(&unit.node)
+            .assured("the fixture schedules its relay")
+            .schema_fingerprint = SchemaFingerprint::from_digest([8; 32]);
+        assert!(!planned(&altered).continues_unit_state(&installed, &unit));
+
+        let changed = |change: fn(&mut ExecutionNode)| {
+            let mut revision = planned(&moved);
+            let node = Arc::get_mut(&mut revision)
+                .verified("nothing else holds the revision planned above")
+                .nodes
+                .get_mut(&unit.node)
+                .assured("the revision plans the fixture's relay");
+            change(node);
+            revision
+        };
+        let rebound = changed(|node| {
+            node.inferencer_model = Some(nervix_models::InferencerModelFingerprint::from_digest(
+                [1; 32],
+            ));
+        });
+        assert!(!rebound.continues_unit_state(&installed, &unit));
+        let reset = changed(|node| {
+            for placed in node.units.values_mut() {
+                placed.wasm_state_generations = Some(WasmStateGenerations::first());
+            }
+        });
+        assert!(!reset.continues_unit_state(&installed, &unit));
+
+        for absent in [
+            NodeUnitRef::new(
+                NodeRef::new(ModelKind::Relay, named::<ModelName>("unscheduled")),
+                Unit::SINGLE,
+            ),
+            NodeUnitRef::new(relay(), Unit::partition(1)),
+        ] {
+            assert!(!installed.continues_unit_state(&installed, &absent));
         }
     }
 
@@ -1998,10 +2099,10 @@ mod tests {
                 ],
             ),
             (
-                "CREATE CORRELATOR pairs LEFT FROM events RIGHT FROM answers CORRELATE WHERE \
-                 left.value = right.value MATCH EARLIEST MAX TIME 10m ON CORRELATION TIMEOUT \
-                 DROP, DROP PARAMETRIZED BY by_tenant TO out SET tenant = left.tenant FLUSH \
-                 IMMEDIATE",
+                "CREATE CORRELATOR pairs LEFT FROM events RIGHT FROM answers CORRELATE BY SCHEMA \
+                 event_key LEFT INHERIT value RIGHT INHERIT value MATCH EARLIEST MAX TIME 10m ON \
+                 CORRELATION TIMEOUT DROP, DROP PARAMETRIZED BY by_tenant TO out SET tenant = \
+                 left.tenant FLUSH IMMEDIATE",
                 vec![
                     State::BranchAggregated,
                     State::BranchLifecycle,

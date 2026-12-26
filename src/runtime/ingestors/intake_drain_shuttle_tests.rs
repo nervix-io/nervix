@@ -31,7 +31,9 @@ use nervix_connector_fake::{
     FakeHttpRequest, FakeIngestor, FakeIngestorEntity, FakeKafkaTopic, FakeMessage, FakeMqttTopic,
     FakeNatsSubject, IngestorObservations,
 };
-use nervix_interconnect::{EntityDrainRequest, EntityDrainStep, EntityGatePurpose};
+use nervix_interconnect::{
+    EntityDrainRequest, EntityDrainStep, EntityGatePurpose, PausedDrainStep,
+};
 use nervix_model_harness::shuttle::{check_pct, check_random};
 use nervix_models::{
     CoordinationIdentity, DomainClockPeriod, EntityGateTargets, IngestQuiesceMode,
@@ -218,9 +220,15 @@ impl PlannedOperation {
             Operation::Rebuild => {
                 match self
                     .runtime
-                    .drain_paused_domain(domain, PAUSING_REVISION, &[], |status| {
-                        unit.drain_answered(status.is_drained());
-                    })
+                    .drain_paused_domain(
+                        domain,
+                        PAUSING_REVISION,
+                        PausedDrainStep::Release,
+                        &[],
+                        |status| {
+                            unit.drain_answered(status.is_drained());
+                        },
+                    )
                     .await {}
             }
             Operation::Backup => {
@@ -879,9 +887,10 @@ fn an_acknowledged_batch_with_skipped_messages_meets(operation: Operation) {
                 delivered_at_drain_end: None,
             }),
         });
-        unit.until("the transport gathered all four messages into one batch", |unit| {
-            unit.transport.capacity() == 4
-        })
+        unit.until(
+            "the transport gathered all four messages into one batch",
+            |unit| unit.transport.capacity() == 4,
+        )
         .await;
         *unit.decoding.lock() = Some(end_decoding);
 

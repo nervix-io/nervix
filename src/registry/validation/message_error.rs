@@ -21,8 +21,7 @@ use nervix_models::{
     Assignment, CreateSchema, DomainName, ErrorArmAction, ErrorArmPosition, ErrorArms, Expression,
     FieldName, FieldScope, HttpResponseOutcome, IngestorMetadataDeclaration, MessageErrorClass,
     Model, ModelIndex, ModelKind, ModelName, NodeParametrization, ParametrizerName,
-    ProcessorOutputs, RelayName, RouteConstruction, SchemaName,
-    StructuredMessageError,
+    ProcessorOutputs, RelayName, RouteConstruction, SchemaName, StructuredMessageError,
 };
 use nervix_primitives::sync::StdArc;
 use nervix_vm::{
@@ -185,7 +184,10 @@ pub(in crate::registry) fn validate_model_error_arms(
             let schemas = MessageErrorSchemas {
                 input: Some(input),
                 allow_header_reads: node.input.reads_headers(),
-                ingest_metadata: Some(node.input.entity_kind().capabilities().metadata),
+                ingest_metadata: Some(
+                    nervix_models::IngestorEntityCapabilities::of(node.input.entity_kind())
+                        .metadata,
+                ),
                 ..MessageErrorSchemas::default()
             };
             let rowless = ingestor_rowless_classes(&node.input);
@@ -1279,9 +1281,9 @@ mod tests {
             kind: ModelKind::Correlator,
             route: None,
             statement: "CREATE CORRELATOR handling LEFT FROM readings RIGHT FROM references \
-                        CORRELATE WHERE left.id = right.id MATCH EARLIEST MAX TIME 5s ON \
-                        CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED {arms} TO totals SET id = \
-                        left.id, amount = right.amount FLUSH IMMEDIATE;",
+                        CORRELATE BY SCHEMA reading_key LEFT INHERIT id RIGHT INHERIT id MATCH \
+                        EARLIEST MAX TIME 5s ON CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED \
+                        {arms} TO totals SET id = left.id, amount = right.amount FLUSH IMMEDIATE;",
         },
         ArmOwner {
             kind: ModelKind::Inferencer,
@@ -1340,9 +1342,9 @@ mod tests {
             kind: ModelKind::Correlator,
             route: Some("totals"),
             statement: "CREATE CORRELATOR handling LEFT FROM readings RIGHT FROM references \
-                        CORRELATE WHERE left.id = right.id MATCH EARLIEST MAX TIME 5s ON \
-                        CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED TO totals SET id = left.id, \
-                        amount = right.amount FLUSH IMMEDIATE {arms};",
+                        CORRELATE BY SCHEMA reading_key LEFT INHERIT id RIGHT INHERIT id MATCH \
+                        EARLIEST MAX TIME 5s ON CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED TO \
+                        totals SET id = left.id, amount = right.amount FLUSH IMMEDIATE {arms};",
         },
         ArmOwner {
             kind: ModelKind::Inferencer,
@@ -1383,6 +1385,7 @@ mod tests {
     fn owner_with(owner: &ArmOwner, arms: &str) -> Vec<Model> {
         vec![
             parsed("CREATE SCHEMA reading (id STRING, amount I64, vector ARRAY<F32, 2>);"),
+            parsed("CREATE SCHEMA reading_key (id STRING);"),
             parsed("CREATE SCHEMA total (id STRING, amount I64);"),
             parsed(
                 "CREATE SCHEMA failure (id STRING, reason STRING, note STRING OPTIONAL, attempts \
@@ -1465,12 +1468,8 @@ mod tests {
         assert_eq!(*scope, "input");
         assert_eq!(*class, MessageErrorClass::LIMIT);
 
-        let throttled_without_limit = applied(ingestor_with(
-            "",
-            "ON THROTTLED ERROR DROP",
-            false,
-        ))
-        .expect_err("ON THROTTLED ERROR requires a SKIP clause");
+        let throttled_without_limit = applied(ingestor_with("", "ON THROTTLED ERROR DROP", false))
+            .expect_err("ON THROTTLED ERROR requires a SKIP clause");
         assert!(
             matches!(
                 throttled_without_limit.current_context(),
@@ -1488,7 +1487,9 @@ mod tests {
         let kafka_pause_only = vec![
             parsed("CREATE SCHEMA event (id I64);"),
             parsed("CREATE WIRE JSON SCHEMA event_wire MODE STRICT (id INTEGER);"),
-            parsed("CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;"),
+            parsed(
+                "CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;",
+            ),
             parsed("CREATE RELAY out SCHEMA event UNPARAMETRIZED;"),
             parsed("CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };"),
             parsed(

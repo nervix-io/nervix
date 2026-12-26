@@ -381,8 +381,9 @@ connection until its own deadline, and its bytes are charged to its traffic clas
 size becomes known. The [stream slot layout](interconnect.md#traffic-and-resource-isolation) is
 fixed per connection, so a node's request capacity grows with every peer it has, without a
 derivation. An append stream keeps its slot for its whole lifetime, and the replication connection
-reserves a second slot for its replacement. Health checks, cancellations and terminal outcomes have
-slots of their own, so ordinary traffic cannot take their streams. No node-wide count refuses a
+reserves a second slot for its replacement; the relay acknowledgement stream does the same on the
+management connection. Health checks, cancellations and the acknowledgement stream have slots of
+their own, so ordinary traffic cannot take their streams. No node-wide count refuses a
 request: a slow peer holds back only the requests sent to it.
 
 The transport has no request or progress timeout. A typed request, a stream and a relay delivery
@@ -1258,7 +1259,6 @@ environment variable, formed by uppercasing the option and replacing hyphens wit
 | `--connector-reconnect-initial-delay` | 250ms | First wait of host-owned retry: of an ingestor whose mode declares no `RETRY POLICY`, on its [retry cadence](ingestors.md#retry-cadence) |
 | `--connector-reconnect-max-delay` | 30s | Longest wait of host-owned retry, at least the first |
 | `--runtime-branch-expiration-scan` | 30s | Cadence of branch lifetime expiration scans |
-| `--runtime-relay-memory-recheck` | 10ms | Delay before a held relay delivery checks for room again |
 | `--runtime-state-publication-interval` | 1s | How often a changed runtime state's newest version reaches its replicas: the most often a branch publishes its state, a processor or parametrizer partition offers the lifecycle that names its new branches and a node's metric totals are offered |
 | `--runtime-stop-report-after` | 2s | How long a stop waits for a part of the graph before it reports, once, that the part is still finishing its work; it never ends the stop |
 | `--state-replica-catch-up-concurrency` | 16 | Checkpoint fetches admitted in one catch-up round |
@@ -2394,11 +2394,18 @@ The runtime declares three local `NodeCapabilities` through `SettingDefinition`,
 
 Defaults and validation belong only to their definitions. CLI values resolve before runtime
 construction and round-trip through the runtime argument projection. Each serving node enforces
-its bounds; the coordinator also checks session collection and complete reply limits. The deadline
-bounds the complete operator read and governs remote admission/setup as well as owner work.
-The byte-stream request obtains its fallback read deadline through the same definition's
-`default_value`; no independent transport timeout duplicates that policy.
-These capabilities do not change materialized row delivery, replication or stored snapshot bounds.
+its bounds; the coordinator also checks session collection and complete reply limits.
+
+`state-inspection-read-timeout` is how long one reply looks for rows, counted from when its read
+began. A table read ends its reply there, with the rows it found and a continuation, so a longer
+time means fewer replies for a condition that selects few rows of a large state. A reply that has
+not brought the read any further by then goes on until it has, because the next one would begin at
+the same place. What it waits for on the way, such as memory or an owner that is behind, may each
+time take as long as this setting says. A WASM read is refused at that time, after the entries it
+has already sent. The serving node's value counts: every page request carries the times its owner
+may use, and no transport timeout stands beside them ([Deadlines And
+Liveness](state-inspection.md#deadlines-and-liveness)). These capabilities do not change
+materialized row delivery, replication or stored snapshot bounds.
 
 The committed parameter carrier stores duration settings as exact `u32` seconds and `u32`
 nanoseconds. Their declarations retain the positive bound of `u32::MAX` whole seconds, and their

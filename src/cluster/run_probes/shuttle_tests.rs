@@ -97,7 +97,7 @@ fn a_first_failure_racing_an_unreachable_wait() {
         });
         // Nothing but that failure changes the probes, and no deadline wakes the wait. A missed
         // failure leaves this real owner waiting and Shuttle reports a deadlock.
-        until_followed_run_unreachable(receiver, &interval, &node).await;
+        until_followed_run_absent(receiver, &interval, &node, RunAbsence::Unreachable).await;
         failing.await.assured(
             "Shuttle fails an execution when its failing task panics, so no join observes one",
         );

@@ -130,10 +130,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
+name = "bigdecimal"
+version = "0.4.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8fa3f3d8cbf4dffcfe4991de61d012bef509a409ecbe9dd41049bfe32b4d4653"
+dependencies = [
+ "autocfg",
+ "libm",
+ "num-bigint",
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
+
+[[package]]
+name = "bnum"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "119771309b95163ec7aaf79810da82f7cd0599c19722d48b9c03894dca833966"
 
 [[package]]
 name = "bumpalo"
@@ -547,6 +566,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-decimal"
+version = "0.1.0-dev"
+dependencies = [
+ "arrow-buffer",
+ "arrow-data",
+ "arrow-schema",
+ "bigdecimal",
+ "bnum",
+ "meticulous",
+ "thiserror",
+]
+
+[[package]]
 name = "nervix-wasm-protocol"
 version = "0.1.0-dev"
 dependencies = [
@@ -554,6 +586,7 @@ dependencies = [
  "flatbuffers",
  "flatc-rust",
  "meticulous",
+ "nervix-decimal",
  "thiserror",
 ]
 

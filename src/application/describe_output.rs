@@ -38,7 +38,6 @@ use nervix_models::{
     OwnershipStateComponent, PlacementName, PlacementPolicy, ProcessorInputs, ProcessorOutputs,
     RequestedResourceVersion, ResourceDescription, ResourceEntryContent, ResourceManifestEntry,
     ResourceUsage, ResourceVersionEntries, Unit, UnitKind, WasmUnitDescription,
-    expression_to_plexus,
 };
 use nervix_vm::window::{
     WindowAggregateDemand, WindowAggregateFunction, WindowAggregateInvocation,
@@ -589,7 +588,9 @@ pub(in crate::application) fn format_ingestor_describe_output(
     }
     lines.push(format!(
         "headers: {}",
-        format_header_model(ingestor.input.entity_kind().capabilities().headers)
+        format_header_model(
+            nervix_models::IngestorEntityCapabilities::of(ingestor.input.entity_kind()).headers
+        )
     ));
 
     append_entity_label_lines(&mut lines, &ingestor.labels);
@@ -1061,9 +1062,8 @@ pub(in crate::application) fn format_correlator_describe_output(
         format!("mode: {}", correlator.mode.as_ref()),
         format!("match: {}", correlator.match_policy.as_ref()),
         format!(
-            "correlate where: {}",
-            expression_to_plexus(&correlator.correlate_where)
-                .unwrap_or_else(|error| format!("<invalid: {error}>"))
+            "correlate by: {}",
+            correlator.correlate_by.to_canonical_plexus()?
         ),
         format!("max time: {}", correlator.max_time),
         format!(

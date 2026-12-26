@@ -310,6 +310,44 @@ async fn then_within_duration_describe_parametrizer_reports_moves(
     .await;
 }
 
+/// The moves of a parametrizer's units for as long as the step watches them, one line for each unit,
+/// compared without the owner a line names. Every answer has to hold every line, so a unit that
+/// goes on while the scenario holds back what it waits for fails the step.
+#[then(
+    expr = "for {string} DESCRIBE PARAMETRIZER {string} on node {string} keeps reporting these \
+            moves, whatever their owners"
+)]
+async fn then_for_duration_describe_parametrizer_keeps_reporting_moves(
+    world: &mut ScenarioWorld,
+    duration: String,
+    parametrizer: String,
+    node_id: String,
+    #[step] step: &Step,
+) {
+    let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let lines = listed_lines(world, step);
+    let expectation = DescribeParametrizerExpectation::LinesWhateverTheirOwners(lines);
+    let parametrizer = expand_placeholders(world, &parametrizer);
+    let command = format!("DESCRIBE PARAMETRIZER {parametrizer};");
+    let reader = named_node(world, &node_id);
+    let observation = PhaseDeadline::after(duration);
+    while !observation.has_passed() {
+        nervix_primitives::task::consume_budget().await;
+        let output = reader.run(world, &command).await.unwrap_or_else(|error| {
+            panic!(
+                "DESCRIBE PARAMETRIZER {parametrizer} on {reader} must answer while its moves are \
+                 watched: {error}"
+            )
+        });
+        assert!(
+            expectation.accepts(&output),
+            "the moves of parametrizer {parametrizer} changed within {duration:?}: {output}"
+        );
+        world.last_command_output = Some(output);
+        observation.pause(DESCRIBE_PARAMETRIZER_POLL_INTERVAL).await;
+    }
+}
+
 #[then(
     expr = "within {string} DESCRIBE PARAMETRIZER {string} on node {string} reports no partition \
             transition"

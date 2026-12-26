@@ -151,8 +151,8 @@ observer() {
         for line in "$@"; do printf '%s\n' "${line}"; done
     } >"${tmp_dir}/${name}.log"
 }
-observer events-expected "500 [events] runtime ${report}: CORRELATE WHERE side error division_by_zero"
-observer events-other "500 [events] runtime ${report}: CORRELATE WHERE side error division_by_zero" \
+observer events-expected "500 [events] runtime ${report}: correlator 'chaos_correlate_settle' CORRELATE BY RIGHT side error division_by_zero"
+observer events-other "500 [events] runtime ${report}: correlator 'chaos_correlate_settle' CORRELATE BY RIGHT side error division_by_zero" \
     "600 [events] runtime emitter 'chaos_correlate_output' batch failure in domain 'chaos_correlate': refused"
 strict() {
     "${chaos_dir}/verify-strict-delivery.sh" --output "$1" --result "$2" \

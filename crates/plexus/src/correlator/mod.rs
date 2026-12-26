@@ -13,26 +13,37 @@
 use chumsky::prelude::*;
 use meticulous::OptionExt as _;
 use nervix_models::{
-    CorrelationTimeoutAction, CorrelationTimeoutPolicy, CorrelatorMatchPolicy, CreateCorrelator,
-    CreateStatement, ProcessorInputs,
+    CorrelationKey, CorrelationTimeoutAction, CorrelationTimeoutPolicy, CorrelatorMatchPolicy,
+    CreateCorrelator, CreateStatement, ProcessorInputs,
 };
 
 use crate::{
     lexer::{Identifier, Token},
     parser_support::{
         LexedInput, ParseError, ParseFromSourceError, RelayRole, ack_mode, collect_for,
-        correlator_name, duration_lit, embedded_expression, error_arms,
-        flushed_explicit_processor_outputs, from_relay_clause, if_not_exists_clause,
-        into_parse_error, kw, kw_phrase2, kw_phrase3, lex_input, materialized_state_dependencies,
-        node_parametrization, relay_in_role, suggest_from, tok,
+        correlator_name, duration_lit, error_arms, flushed_explicit_processor_outputs,
+        from_relay_clause, if_not_exists_clause, into_parse_error, key_construction, kw,
+        kw_phrase2, kw_phrase3, lex_input, materialized_state_dependencies, node_parametrization,
+        relay_in_role, schema_ref, suggest_from, tok,
     },
 };
 
-fn correlate_where_clause<'src>()
--> impl Parser<'src, &'src [Token], nervix_models::Expression, extra::Err<ParseError<'src>>> + Clone
-{
-    kw_phrase2(Identifier::Correlate, Identifier::Where)
-        .ignore_then(embedded_expression("correlate_expression"))
+pub(crate) mod key_completion;
+
+/// `CORRELATE BY SCHEMA <schema> LEFT <construction> RIGHT <construction>`: the key both sides
+/// construct, each from its own record.
+fn correlate_by_clause<'src>()
+-> impl Parser<'src, &'src [Token], CorrelationKey, extra::Err<ParseError<'src>>> + Clone {
+    kw_phrase3(Identifier::Correlate, Identifier::By, Identifier::Schema)
+        .ignore_then(schema_ref())
+        .then(kw(Identifier::Left).ignore_then(key_construction(false)))
+        .then(kw(Identifier::Right).ignore_then(key_construction(false)))
+        .map(|((schema, left), right)| CorrelationKey {
+            schema,
+            left,
+            right,
+        })
+        .boxed()
 }
 
 fn match_policy<'src>()
@@ -104,7 +115,7 @@ pub fn create_correlator_parser<'src>()
             .then(side_from_clauses(Identifier::Right))
             .then(ack_mode().or_not())
             .boxed()
-            .then(correlate_where_clause())
+            .then(correlate_by_clause())
             .then(match_policy())
             .then_ignore(kw(Identifier::Max))
             .then_ignore(kw(Identifier::Time))
@@ -118,7 +129,7 @@ pub fn create_correlator_parser<'src>()
                 let (
                     (
                         (
-                            ((((base, correlate_where), match_policy), max_time), timeout_policy),
+                            ((((base, correlate_by), match_policy), max_time), timeout_policy),
                             parametrized_by,
                         ),
                         materialized_state,
@@ -134,7 +145,7 @@ pub fn create_correlator_parser<'src>()
                         right,
                         output_routes,
                         parametrized_by,
-                        correlate_where,
+                        correlate_by,
                         match_policy,
                         max_time,
                         timeout_policy,
@@ -224,18 +235,23 @@ pub fn suggest_alter_correlator(input: &str, cursor: usize) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use nervix_models::{AckMode, FlushPolicy};
+    use nervix_models::{AckMode, FlushPolicy, Inheritance, InheritedField, KeyConstruction};
 
     use super::*;
     use crate::lexer::lex;
+
+    /// The `CORRELATE BY` clause most tests use: both sides inherit `value`.
+    const KEY: &str = "CORRELATE BY SCHEMA value_key LEFT INHERIT value RIGHT INHERIT value";
 
     #[test]
     fn input_acknowledgement_clause_with_filtered_inputs() {
         crate::conformance_support::assert_input_acknowledgement_clause(
             "CREATE CORRELATOR tested LEFT FROM incoming WHERE left.value > 0 COLLECT FOR 5ms \
              RIGHT FROM other WHERE right.value < 100",
-            "CORRELATE WHERE left.value = right.value MATCH EARLIEST MAX TIME 1m ON CORRELATION \
-             TIMEOUT DROP, DROP UNPARAMETRIZED TO outgoing SET value = left.value FLUSH IMMEDIATE",
+            &format!(
+                "{KEY} MATCH EARLIEST MAX TIME 1m ON CORRELATION TIMEOUT DROP, DROP \
+                 UNPARAMETRIZED TO outgoing SET value = left.value FLUSH IMMEDIATE"
+            ),
         );
     }
 
@@ -243,13 +259,15 @@ mod tests {
     fn input_acknowledgement_clause() {
         crate::conformance_support::assert_input_acknowledgement_clause(
             "CREATE CORRELATOR tested LEFT FROM incoming COLLECT FOR 5ms RIGHT FROM other",
-            "CORRELATE WHERE left.value = right.value MATCH EARLIEST MAX TIME 1m ON CORRELATION \
-             TIMEOUT DROP, DROP UNPARAMETRIZED TO outgoing SET value = left.value FLUSH IMMEDIATE",
+            &format!(
+                "{KEY} MATCH EARLIEST MAX TIME 1m ON CORRELATION TIMEOUT DROP, DROP \
+                 UNPARAMETRIZED TO outgoing SET value = left.value FLUSH IMMEDIATE"
+            ),
         );
         crate::conformance_support::assert_offers_exactly(
             "CREATE CORRELATOR tested LEFT FROM incoming COLLECT FOR 5ms RIGHT FROM other \
              DETACHED ",
-            &["CORRELATE WHERE"],
+            &["CORRELATE BY SCHEMA"],
         );
     }
 
@@ -261,13 +279,32 @@ mod tests {
             .collect()
     }
 
+    fn inherited(fields: &[&str]) -> Option<Inheritance> {
+        Some(Inheritance::Fields(
+            fields
+                .iter()
+                .map(|field| InheritedField {
+                    field: nervix_models::FieldName::parse(field).expect("field name"),
+                    leak_sensitive: false,
+                })
+                .collect(),
+        ))
+    }
+
+    fn assignments(text: &str) -> Vec<nervix_models::Assignment> {
+        crate::parse_route_construction(text)
+            .expect("valid assignments")
+            .assignments
+    }
+
     #[test]
     fn parses_correlator_with_earliest_match() {
         let tokens = to_tokens(
             "CREATE CORRELATOR correlate LEFT FROM relay1 WHERE left.name != '', relay1_extra \
-             RIGHT FROM relay2 WHERE right.first_name != '', relay2_extra CORRELATE WHERE \
-             lower(left.name) = lower(right.first_name) MATCH EARLIEST MAX TIME 1s ON CORRELATION \
-             TIMEOUT DROP, SEND TO relay4 PARAMETRIZED BY tenant_branch TO relay3 SET name = \
+             RIGHT FROM relay2 WHERE right.first_name != '', relay2_extra CORRELATE BY SCHEMA \
+             name_key LEFT INHERIT tenant SET name = lower(left.name) RIGHT INHERIT tenant SET \
+             name = lower(right.first_name) MATCH EARLIEST MAX TIME 1s ON CORRELATION TIMEOUT \
+             DROP, SEND TO relay4 PARAMETRIZED BY tenant_branch TO relay3 SET name = \
              lower(left.name), surname = upper(right.surname) FLUSH EACH 100ms MAX BATCH SIZE \
              1MiB TO relay5 SET display_name = right.first_name WHERE output.display_name != '' \
              FLUSH IMMEDIATE;",
@@ -305,24 +342,21 @@ mod tests {
             "relay3"
         );
         assert_eq!(
-            parsed.correlate_where,
-            crate::parse_expression("lower(left.name) = lower(right.first_name)")
-                .expect("valid expression")
+            parsed.correlate_by,
+            CorrelationKey {
+                schema: nervix_models::SchemaName::parse("name_key").expect("schema name"),
+                left: KeyConstruction {
+                    inherit: inherited(&["tenant"]),
+                    assignments: assignments("SET name = lower(left.name)"),
+                },
+                right: KeyConstruction {
+                    inherit: inherited(&["tenant"]),
+                    assignments: assignments("SET name = lower(right.first_name)"),
+                },
+            }
         );
         assert_eq!(parsed.match_policy, CorrelatorMatchPolicy::Earliest);
-        assert!(
-            !parsed.output_routes.routes[0]
-                .construction
-                .assignments
-                .is_empty()
-        );
         assert_eq!(parsed.output_routes.routes.len(), 2);
-        assert!(
-            !parsed.output_routes.routes[1]
-                .construction
-                .assignments
-                .is_empty()
-        );
         assert!(
             parsed.output_routes.routes[1]
                 .construction
@@ -333,13 +367,130 @@ mod tests {
     }
 
     #[test]
-    fn parses_independent_input_collection_for_each_side() {
+    fn each_side_writes_inherit_set_or_both() {
+        for (left, right, expected_left, expected_right) in [
+            (
+                "INHERIT tenant, order_id",
+                "SET tenant = right.tenant",
+                KeyConstruction {
+                    inherit: inherited(&["tenant", "order_id"]),
+                    assignments: Vec::new(),
+                },
+                KeyConstruction {
+                    inherit: None,
+                    assignments: assignments("SET tenant = right.tenant"),
+                },
+            ),
+            (
+                "SET order_id = left.id, tenant = left.tenant",
+                "INHERIT ALL EXCEPT amount SET order_id = right.order_ref",
+                KeyConstruction {
+                    inherit: None,
+                    assignments: assignments("SET order_id = left.id, tenant = left.tenant"),
+                },
+                KeyConstruction {
+                    inherit: Some(Inheritance::AllExcept(vec![
+                        nervix_models::FieldName::parse("amount").expect("field name"),
+                    ])),
+                    assignments: assignments("SET order_id = right.order_ref"),
+                },
+            ),
+        ] {
+            let parsed = parse_create_correlator(&format!(
+                "CREATE CORRELATOR settle LEFT FROM orders RIGHT FROM payments CORRELATE BY \
+                 SCHEMA order_key LEFT {left} RIGHT {right} MATCH LATEST MAX TIME 5s ON \
+                 CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED TO paid SET id = left.id FLUSH \
+                 IMMEDIATE;"
+            ))
+            .unwrap_or_else(|error| panic!("LEFT {left} RIGHT {right}: {error:?}"));
+            assert_eq!(parsed.correlate_by.left, expected_left);
+            assert_eq!(parsed.correlate_by.right, expected_right);
+            assert_eq!(parsed.match_policy, CorrelatorMatchPolicy::Latest);
+        }
+    }
+
+    #[test]
+    fn a_field_or_a_call_named_right_stays_in_the_left_side_and_the_next_right_begins_its_side() {
         let parsed = parse_create_correlator(
-            "CREATE CORRELATOR correlate LEFT FROM relay1, relay1_extra COLLECT FOR 1s RIGHT FROM \
-             relay2 COLLECT FOR 2s MAX BATCH SIZE 10MiB CORRELATE WHERE left.name = \
-             right.first_name MATCH LATEST MAX TIME 5s ON CORRELATION TIMEOUT DROP, DROP \
-             UNPARAMETRIZED TO relay3 SET name = left.name FLUSH IMMEDIATE;",
+            "CREATE CORRELATOR suffixes LEFT FROM sensors RIGHT FROM labels CORRELATE BY SCHEMA \
+             suffix_key LEFT INHERIT right SET suffix = right(left.name, 2) RIGHT SET suffix = \
+             right.suffix, right = right.right MATCH EARLIEST MAX TIME 5s ON CORRELATION TIMEOUT \
+             DROP, DROP UNPARAMETRIZED TO matched SET id = left.id FLUSH IMMEDIATE;",
         )
+        .expect("a field and a call named like the side keyword stay in the left side");
+        assert_eq!(parsed.correlate_by.left.inherit, inherited(&["right"]));
+        assert_eq!(
+            parsed.correlate_by.left.assignments,
+            assignments("SET suffix = right(left.name, 2)")
+        );
+        assert_eq!(
+            parsed.correlate_by.right.assignments,
+            assignments("SET suffix = right.suffix, right = right.right")
+        );
+    }
+
+    #[test]
+    fn right_calls_and_scopes_stay_in_the_input_filters() {
+        let parsed = parse_create_correlator(&format!(
+            "CREATE CORRELATOR suffix_matches LEFT FROM sensors WHERE right(left.name, 2) = \
+             right.suffix RIGHT FROM labels WHERE max(right.readings) > output.id {KEY} MATCH \
+             EARLIEST MAX TIME 5s ON CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED TO matched SET \
+             id = left.id FLUSH IMMEDIATE;"
+        ))
+        .expect("calls and scopes named like side keywords must stay in the input filters");
+
+        assert_eq!(
+            parsed.left.where_clauses()[0].where_clause,
+            crate::parse_expression("right(left.name, 2) = right.suffix")
+                .expect("valid expression")
+        );
+        assert_eq!(
+            parsed.right.where_clauses()[0].where_clause,
+            crate::parse_expression("max(right.readings) > output.id").expect("valid expression")
+        );
+    }
+
+    #[test]
+    fn a_bare_right_where_an_operand_belongs_is_a_field_and_the_next_right_begins_the_inputs() {
+        let parsed = parse_create_correlator(&format!(
+            "CREATE CORRELATOR suffix_matches LEFT FROM sensors WHERE left.name = right RIGHT \
+             FROM labels {KEY} MATCH EARLIEST MAX TIME 5s ON CORRELATION TIMEOUT DROP, DROP \
+             UNPARAMETRIZED TO matched SET id = left.id FLUSH IMMEDIATE;"
+        ))
+        .expect("a bare right completes the left filter, which the RIGHT after it follows");
+
+        assert_eq!(
+            parsed.left.where_clauses()[0].where_clause,
+            crate::parse_expression("left.name = right").expect("valid expression")
+        );
+        assert_eq!(parsed.right.relays()[0].as_str(), "labels");
+    }
+
+    #[test]
+    fn a_field_named_like_the_match_clause_stays_in_the_right_side() {
+        let parsed = parse_create_correlator(
+            "CREATE CORRELATOR suffix_matches LEFT FROM sensors RIGHT FROM labels CORRELATE BY \
+             SCHEMA match_key LEFT SET match = left.match RIGHT SET match = right.match MATCH \
+             EARLIEST MAX TIME 5s ON CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED TO matched SET \
+             id = left.id FLUSH IMMEDIATE;",
+        )
+        .expect("fields named match stay in the key, and MATCH follows it");
+
+        assert_eq!(
+            parsed.correlate_by.right.assignments,
+            assignments("SET match = right.match")
+        );
+        assert_eq!(parsed.match_policy, CorrelatorMatchPolicy::Earliest);
+    }
+
+    #[test]
+    fn parses_independent_input_collection_for_each_side() {
+        let parsed = parse_create_correlator(&format!(
+            "CREATE CORRELATOR correlate LEFT FROM relay1, relay1_extra COLLECT FOR 1s RIGHT FROM \
+             relay2 COLLECT FOR 2s MAX BATCH SIZE 10MiB {KEY} MATCH LATEST MAX TIME 5s ON \
+             CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED TO relay3 SET name = left.name FLUSH \
+             IMMEDIATE;"
+        ))
         .expect("correlator side collection policies must parse");
         assert_eq!(
             parsed
@@ -360,85 +511,14 @@ mod tests {
     }
 
     #[test]
-    fn suggests_input_collection_after_correlator_side() {
-        let input = "CREATE CORRELATOR correlate LEFT FROM relay1 COL";
-        let suggestions = suggest_create_correlator(input, input.len());
-        assert!(suggestions.contains(&"COLLECT FOR".to_string()));
-        assert!(!suggestions.contains(&"FLUSH EACH".to_string()));
-    }
-
-    #[test]
-    fn right_calls_and_scopes_stay_in_the_input_filters() {
-        let parsed = parse_create_correlator(
-            "CREATE CORRELATOR suffix_matches LEFT FROM sensors WHERE right(left.name, 2) = \
-             right.suffix RIGHT FROM labels WHERE max(right.readings) > output.id CORRELATE WHERE \
-             left.id = right.id MATCH EARLIEST MAX TIME 5s ON CORRELATION TIMEOUT DROP, DROP \
-             UNPARAMETRIZED TO matched SET id = left.id FLUSH IMMEDIATE;",
-        )
-        .expect("calls and scopes named like side keywords must stay in the input filters");
-
-        assert_eq!(
-            parsed.left.where_clauses()[0].where_clause,
-            crate::parse_expression("right(left.name, 2) = right.suffix")
-                .expect("valid expression")
-        );
-        assert_eq!(
-            parsed.right.where_clauses()[0].where_clause,
-            crate::parse_expression("max(right.readings) > output.id").expect("valid expression")
-        );
-    }
-
-    #[test]
-    fn a_bare_right_where_an_operand_belongs_is_a_field_and_the_next_right_begins_the_inputs() {
-        let parsed = parse_create_correlator(
-            "CREATE CORRELATOR suffix_matches LEFT FROM sensors WHERE left.name = right RIGHT \
-             FROM labels CORRELATE WHERE left.id = right.id MATCH EARLIEST MAX TIME 5s ON \
-             CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED TO matched SET id = left.id FLUSH \
-             IMMEDIATE;",
-        )
-        .expect("a bare right completes the left filter, which the RIGHT after it follows");
-
-        assert_eq!(
-            parsed.left.where_clauses()[0].where_clause,
-            crate::parse_expression("left.name = right").expect("valid expression")
-        );
-        assert_eq!(parsed.right.relays()[0].as_str(), "labels");
-    }
-
-    #[test]
-    fn a_field_named_like_the_match_clause_stays_in_the_correlation() {
-        let parsed = parse_create_correlator(
-            "CREATE CORRELATOR suffix_matches LEFT FROM sensors RIGHT FROM labels CORRELATE WHERE \
-             left.match = right.match AND match > 0 MATCH EARLIEST MAX TIME 5s ON CORRELATION \
-             TIMEOUT DROP, DROP UNPARAMETRIZED TO matched SET id = left.id FLUSH IMMEDIATE;",
-        )
-        .expect("fields named match stay in the correlation, and MATCH follows it");
-
-        assert_eq!(
-            parsed.correlate_where,
-            crate::parse_expression("left.match = right.match AND match > 0")
-                .expect("valid expression")
-        );
-        assert_eq!(parsed.match_policy, CorrelatorMatchPolicy::Earliest);
-    }
-
-    #[test]
-    fn parses_compound_predicate_and_latest_match() {
-        let tokens = to_tokens(
-            "CREATE CORRELATOR correlate LEFT FROM relay1 RIGHT FROM relay2 DETACHED CORRELATE \
-             WHERE lower(left.name) = lower(right.first_name) AND left.tenant = right.tenant \
-             MATCH LATEST MAX TIME 1s ON CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED TO relay3 \
-             SET name = lower(left.name), surname = upper(right.surname) FLUSH IMMEDIATE;",
-        );
+    fn parses_detached_mode_and_latest_match() {
+        let tokens = to_tokens(&format!(
+            "CREATE CORRELATOR correlate LEFT FROM relay1 RIGHT FROM relay2 DETACHED {KEY} MATCH \
+             LATEST MAX TIME 1s ON CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED TO relay3 SET \
+             name = lower(left.name), surname = upper(right.surname) FLUSH IMMEDIATE;"
+        ));
         let parsed = parse_create_correlator_tokens(&tokens).expect("parse should succeed");
         assert_eq!(parsed.mode, AckMode::Detached);
-        assert_eq!(
-            parsed.correlate_where,
-            crate::parse_expression(
-                "lower(left.name) = lower(right.first_name) AND left.tenant = right.tenant",
-            )
-            .expect("valid expression")
-        );
         assert_eq!(parsed.match_policy, CorrelatorMatchPolicy::Latest);
         assert_eq!(
             parsed.output_routes.routes[0]
@@ -450,43 +530,65 @@ mod tests {
     }
 
     #[test]
+    fn refuses_a_key_without_both_sides_or_a_side_without_a_construction() {
+        for key in [
+            "CORRELATE BY SCHEMA value_key LEFT INHERIT value",
+            "CORRELATE BY SCHEMA value_key RIGHT INHERIT value",
+            "CORRELATE BY SCHEMA value_key LEFT RIGHT INHERIT value",
+            "CORRELATE BY SCHEMA value_key LEFT INHERIT value RIGHT",
+            "CORRELATE BY value_key LEFT INHERIT value RIGHT INHERIT value",
+            "CORRELATE BY SCHEMA value_key RIGHT INHERIT value LEFT INHERIT value",
+            "CORRELATE BY SCHEMA value_key LEFT WHERE left.value > 0 RIGHT INHERIT value",
+        ] {
+            let source = format!(
+                "CREATE CORRELATOR correlate LEFT FROM relay1 RIGHT FROM relay2 {key} MATCH \
+                 LATEST MAX TIME 1s ON CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED TO relay3 \
+                 SET name = left.name FLUSH IMMEDIATE;"
+            );
+            assert!(
+                parse_create_correlator(&source).is_err(),
+                "`{key}` must not parse"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_legacy_comma_separated_inputs() {
-        let tokens = to_tokens(
-            "CREATE CORRELATOR correlate FROM relay1, relay2 CORRELATE WHERE relay1.name = \
-             relay2.first_name MATCH LATEST MAX TIME 1s ON CORRELATION TIMEOUT DROP, DROP \
-             UNPARAMETRIZED TO relay3 SET name = left.name FLUSH IMMEDIATE;",
-        );
+        let tokens = to_tokens(&format!(
+            "CREATE CORRELATOR correlate FROM relay1, relay2 {KEY} MATCH LATEST MAX TIME 1s ON \
+             CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED TO relay3 SET name = left.name FLUSH \
+             IMMEDIATE;"
+        ));
         assert!(parse_create_correlator_tokens(&tokens).is_err());
     }
 
     #[test]
     fn rejects_missing_right_inputs() {
-        let tokens = to_tokens(
-            "CREATE CORRELATOR correlate LEFT FROM relay1 CORRELATE WHERE left.name = \
-             right.first_name MATCH LATEST MAX TIME 1s ON CORRELATION TIMEOUT DROP, DROP \
-             UNPARAMETRIZED TO relay3 SET name = left.name FLUSH IMMEDIATE;",
-        );
+        let tokens = to_tokens(&format!(
+            "CREATE CORRELATOR correlate LEFT FROM relay1 {KEY} MATCH LATEST MAX TIME 1s ON \
+             CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED TO relay3 SET name = left.name FLUSH \
+             IMMEDIATE;"
+        ));
         assert!(parse_create_correlator_tokens(&tokens).is_err());
     }
 
     #[test]
     fn rejects_output_route_without_set_assignments() {
-        let tokens = to_tokens(
-            "CREATE CORRELATOR correlate LEFT FROM relay1 RIGHT FROM relay2 CORRELATE WHERE \
-             left.name = right.first_name MATCH LATEST MAX TIME 1s ON CORRELATION TIMEOUT DROP, \
-             DROP UNPARAMETRIZED TO relay3 FLUSH IMMEDIATE;",
-        );
+        let tokens = to_tokens(&format!(
+            "CREATE CORRELATOR correlate LEFT FROM relay1 RIGHT FROM relay2 {KEY} MATCH LATEST \
+             MAX TIME 1s ON CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED TO relay3 FLUSH \
+             IMMEDIATE;"
+        ));
         assert!(parse_create_correlator_tokens(&tokens).is_err());
     }
 
     #[test]
     fn rejects_legacy_output_block() {
-        let tokens = to_tokens(
-            "CREATE CORRELATOR correlate LEFT FROM relay1 RIGHT FROM relay2 CORRELATE WHERE \
-             left.name = right.first_name MATCH LATEST MAX TIME 1s ON CORRELATION TIMEOUT DROP, \
-             DROP UNPARAMETRIZED OUTPUT name = left.name TO relay3 SET name = left.name FLUSH \
-             IMMEDIATE;",
-        );
+        let tokens = to_tokens(&format!(
+            "CREATE CORRELATOR correlate LEFT FROM relay1 RIGHT FROM relay2 {KEY} MATCH LATEST \
+             MAX TIME 1s ON CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED OUTPUT name = left.name \
+             TO relay3 SET name = left.name FLUSH IMMEDIATE;"
+        ));
         assert!(parse_create_correlator_tokens(&tokens).is_err());
     }
 
@@ -498,8 +600,8 @@ mod tests {
             suggestions.contains(&"RIGHT".to_string()),
             "{suggestions:?}"
         );
-        let input = "CREATE CORRELATOR correlate LEFT FROM relay1 RIGHT FROM relay2 CORRELATE \
-                     WHERE left.match = right.match AND match > 0 ";
+        let input = "CREATE CORRELATOR correlate LEFT FROM relay1 RIGHT FROM relay2 CORRELATE BY \
+                     SCHEMA match_key LEFT SET match = left.match RIGHT SET match = right.match ";
         let suggestions = suggest_create_correlator(input, input.len());
         assert!(
             suggestions.contains(&"MATCH".to_string()),
@@ -516,11 +618,74 @@ mod tests {
     }
 
     #[test]
-    fn suggests_correlate_where_without_schema_keyword_leakage() {
+    fn suggests_the_key_phrase_without_schema_keyword_leakage() {
         let input = "CREATE CORRELATOR correlate LEFT FROM relay1 RIGHT FROM relay2 ";
         let suggestions = suggest_create_correlator(input, input.len());
-        assert!(suggestions.contains(&"CORRELATE WHERE".to_string()));
+        assert!(
+            suggestions.contains(&"CORRELATE BY SCHEMA".to_string()),
+            "{suggestions:?}"
+        );
         assert!(!suggestions.contains(&"JSON".to_string()));
+    }
+
+    #[test]
+    fn suggests_each_side_of_the_key_in_order() {
+        let head = "CREATE CORRELATOR correlate LEFT FROM relay1 RIGHT FROM relay2 CORRELATE BY \
+                    SCHEMA order_key ";
+        let suggestions = suggest_create_correlator(head, head.len());
+        assert_eq!(suggestions, vec!["LEFT".to_string()], "{suggestions:?}");
+
+        let input = format!("{head}LEFT ");
+        let suggestions = suggest_create_correlator(&input, input.len());
+        assert!(
+            suggestions.contains(&"INHERIT".to_string()),
+            "{suggestions:?}"
+        );
+        assert!(suggestions.contains(&"SET".to_string()), "{suggestions:?}");
+        assert!(
+            !suggestions.contains(&"RIGHT".to_string()),
+            "{suggestions:?}"
+        );
+        assert!(
+            !suggestions.contains(&"WHERE".to_string()),
+            "{suggestions:?}"
+        );
+
+        // The shared construction reader owns what continues a list, as it does for a
+        // deduplicator key; the side keyword is the statement's next clause.
+        let input = format!("{head}LEFT INHERIT tenant ");
+        let suggestions = suggest_create_correlator(&input, input.len());
+        assert!(
+            suggestions.contains(&"RIGHT".to_string()),
+            "{suggestions:?}"
+        );
+        assert!(
+            !suggestions.contains(&"MATCH".to_string()),
+            "{suggestions:?}"
+        );
+
+        let input = format!("{head}LEFT INHERIT tenant RIGHT ");
+        let suggestions = suggest_create_correlator(&input, input.len());
+        assert!(
+            suggestions.contains(&"INHERIT".to_string()),
+            "{suggestions:?}"
+        );
+        assert!(suggestions.contains(&"SET".to_string()), "{suggestions:?}");
+        assert!(
+            !suggestions.contains(&"MATCH".to_string()),
+            "{suggestions:?}"
+        );
+
+        let input = format!("{head}LEFT INHERIT tenant RIGHT SET tenant = right.tenant ");
+        let suggestions = suggest_create_correlator(&input, input.len());
+        assert!(
+            suggestions.contains(&"MATCH".to_string()),
+            "{suggestions:?}"
+        );
+        assert!(
+            !suggestions.contains(&"LEFT".to_string()),
+            "{suggestions:?}"
+        );
     }
 
     #[test]
@@ -532,18 +697,24 @@ mod tests {
     }
 
     #[test]
-    fn suggests_where_after_correlate() {
+    fn suggests_by_schema_after_correlate() {
         let input = "CREATE CORRELATOR correlate LEFT FROM relay1 RIGHT FROM relay2 CORRELATE ";
         let suggestions = suggest_create_correlator(input, input.len());
-        assert!(suggestions.contains(&"WHERE".to_string()));
+        assert!(
+            suggestions
+                .iter()
+                .any(|suggestion| suggestion.starts_with("BY")),
+            "{suggestions:?}"
+        );
+        assert!(!suggestions.contains(&"WHERE".to_string()));
         assert!(!suggestions.contains(&"JSON".to_string()));
     }
 
     #[test]
     fn suggests_match_policy_without_schema_keyword_leakage() {
-        let input = "CREATE CORRELATOR correlate LEFT FROM relay1 RIGHT FROM relay2 CORRELATE \
-                     WHERE left.name = right.first_name MATCH ";
-        let suggestions = suggest_create_correlator(input, input.len());
+        let input =
+            format!("CREATE CORRELATOR correlate LEFT FROM relay1 RIGHT FROM relay2 {KEY} MATCH ");
+        let suggestions = suggest_create_correlator(&input, input.len());
         assert!(suggestions.contains(&"EARLIEST".to_string()));
         assert!(suggestions.contains(&"LATEST".to_string()));
         assert!(!suggestions.contains(&"JSON".to_string()));
@@ -551,10 +722,11 @@ mod tests {
 
     #[test]
     fn suggests_set_at_the_start_of_each_output_route() {
-        let input = "CREATE CORRELATOR correlate LEFT FROM relay1 RIGHT FROM relay2 CORRELATE \
-                     WHERE left.name = right.first_name MATCH LATEST MAX TIME 1s ON CORRELATION \
-                     TIMEOUT DROP, DROP UNPARAMETRIZED TO relay3 ";
-        let suggestions = suggest_create_correlator(input, input.len());
+        let input = format!(
+            "CREATE CORRELATOR correlate LEFT FROM relay1 RIGHT FROM relay2 {KEY} MATCH LATEST \
+             MAX TIME 1s ON CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED TO relay3 "
+        );
+        let suggestions = suggest_create_correlator(&input, input.len());
         assert!(suggestions.contains(&"SET".to_string()));
         assert!(!suggestions.contains(&"WHERE".to_string()));
         assert!(!suggestions.contains(&"UNSET".to_string()));
@@ -563,9 +735,11 @@ mod tests {
 
     #[test]
     fn suggests_correlation_timeout_phrase() {
-        let input = "CREATE CORRELATOR correlate LEFT FROM relay1 RIGHT FROM relay2 CORRELATE \
-                     WHERE left.name = right.first_name MATCH LATEST MAX TIME 1s ";
-        let suggestions = suggest_create_correlator(input, input.len());
+        let input = format!(
+            "CREATE CORRELATOR correlate LEFT FROM relay1 RIGHT FROM relay2 {KEY} MATCH LATEST \
+             MAX TIME 1s "
+        );
+        let suggestions = suggest_create_correlator(&input, input.len());
         assert!(suggestions.contains(&"ON CORRELATION TIMEOUT".to_string()));
         assert!(!suggestions.contains(&"ANY".to_string()));
         assert!(!suggestions.contains(&"ERROR".to_string()));
@@ -573,13 +747,22 @@ mod tests {
 
     #[test]
     fn suggests_branch_after_timeout_without_output_leakage() {
-        let input = "CREATE CORRELATOR correlate LEFT FROM relay1 RIGHT FROM relay2 CORRELATE \
-                     WHERE left.name = right.first_name MATCH LATEST MAX TIME 1s ON CORRELATION \
-                     TIMEOUT DROP, DROP ";
-        let suggestions = suggest_create_correlator(input, input.len());
+        let input = format!(
+            "CREATE CORRELATOR correlate LEFT FROM relay1 RIGHT FROM relay2 {KEY} MATCH LATEST \
+             MAX TIME 1s ON CORRELATION TIMEOUT DROP, DROP "
+        );
+        let suggestions = suggest_create_correlator(&input, input.len());
         assert!(suggestions.contains(&"PARAMETRIZED BY".to_string()));
         assert!(suggestions.contains(&"UNPARAMETRIZED".to_string()));
         assert!(!suggestions.contains(&"OUTPUT".to_string()));
         assert!(!suggestions.contains(&"JSON".to_string()));
+    }
+
+    #[test]
+    fn suggests_input_collection_after_correlator_side() {
+        let input = "CREATE CORRELATOR correlate LEFT FROM relay1 COL";
+        let suggestions = suggest_create_correlator(input, input.len());
+        assert!(suggestions.contains(&"COLLECT FOR".to_string()));
+        assert!(!suggestions.contains(&"FLUSH EACH".to_string()));
     }
 }

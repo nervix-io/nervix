@@ -15,11 +15,12 @@ CREATE WIRE JSON CODEC order_codec
   TO SCHEMA order_row;
 CREATE WIRE JSON SCHEMA throttled_wire MODE STRICT (
   class STRING,
-  body BYTES OPTIONAL
+  body STRING OPTIONAL
 );
 CREATE WIRE JSON CODEC throttled_codec
   FROM WIRE SCHEMA throttled_wire
-  TO SCHEMA throttled_row;
+  TO SCHEMA throttled_row
+  ENCODE body AS BASE64;
 
 CREATE RELAY orders SCHEMA order_row UNPARAMETRIZED CAPACITY 16;
 CREATE RELAY throttled SCHEMA throttled_row UNPARAMETRIZED CAPACITY 16;
@@ -30,15 +31,9 @@ CREATE KAFKA CLIENT order_broker
   };
 
 CREATE KAFKA TOPIC INGESTOR limited
-  FROM order_broker TOPIC 'chaos_rate_skip_input'
-    OFFSET BY CONSUMER GROUP 'chaos_rate_skip' START AT EARLIEST
-    MODE ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s
-      RETRY POLICY BACKOFF 100ms MAX 1s
-    RATE LIMIT 1 PER 1h BURST 2 SKIP
-    ON QUIESCE SUSPEND
+  FROM order_broker TOPIC 'chaos_rate_skip_input' OFFSET BY CONSUMER GROUP 'chaos_rate_skip' START AT EARLIEST MODE ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s RATE LIMIT 1 PER 1h BURST 2 SKIP ON QUIESCE SUSPEND
   DECODE USING order_codec
-  ON THROTTLED ERROR SEND TO throttled
-    SET class = error.class, body = leak_sensitive(error.payload)
+  ON THROTTLED ERROR SEND TO throttled SET class = error.class, body = leak_sensitive(error.payload)
   TO orders
     INHERIT ALL
     UNPARAMETRIZED

@@ -18,7 +18,9 @@
 )]
 
 use futures_util::stream::FuturesUnordered;
-use nervix_interconnect::{EntityDrainRequest, RemoteOperationFailure, RemoteOperationSubject};
+use nervix_interconnect::{
+    EntityDrainRequest, EntityDrainStep, RemoteOperationFailure, RemoteOperationSubject,
+};
 
 use super::*;
 use crate::runtime_drain_count::DrainCountObserver;
@@ -30,6 +32,9 @@ struct DrainOwners {
     /// The controls of the held ingestors, which count the reads they have yet to finish.
     ingestors: Vec<Arc<IngestorQuiesceControl>>,
     counters: Vec<Arc<NodeQuiesceCounters>>,
+    /// The WASM processor units among them whose guests this step of the drain waits for. Only a
+    /// planned move does, in the steps that read what its units hold.
+    guest_units: Vec<Arc<NodeQuiesceCounters>>,
     roots: Vec<Arc<AckRootTracker>>,
     /// What the relays hold in transit on this node, and the relays whose readers free room.
     transits: Vec<Arc<RelayTransit>>,
@@ -75,6 +80,9 @@ impl DrainOwners {
                 counts.push(counters.admitted_count().observe());
             }
         }
+        for unit in &self.guest_units {
+            counts.push(unit.unflushed_guest_count().observe());
+        }
         for roots in &self.roots {
             counts.push(roots.drain_count(purpose.keeps_parked_work()).observe());
         }
@@ -108,6 +116,25 @@ impl DrainOwners {
                 .iter()
                 .map(|counter| counter.buffered_admissions())
                 .sum(),
+        }
+    }
+
+    /// Asks the units to flush whose WASM guest took input in since its last flush, unless they owe
+    /// one already.
+    ///
+    /// The domain's next flush starts only once every participant answered the last one, and an
+    /// emitter whose destination is down keeps that open. So these units are asked on their own. A
+    /// unit owes its flush until its guests count as flushed, so a unit that owes none and still
+    /// counts such a guest took that input in after its last flush.
+    fn flush_waiting_guests(&self, flushes: &DomainForceFlush) {
+        let mut waiting = Vec::new();
+        for unit in &self.guest_units {
+            if unit.unflushed_guests() != 0 && unit.force_flush_obligations() == 0 {
+                waiting.push(unit.clone());
+            }
+        }
+        if !waiting.is_empty() {
+            flushes.request_for_units(&waiting);
         }
     }
 }
@@ -188,7 +215,7 @@ impl Runtime {
             let flush_progress = flushes
                 .as_ref()
                 .map(|flushes| flushes.observe_completions());
-            let owners = self.entity_drain_owners(scope);
+            let owners = self.entity_drain_owners(scope, *step);
             let mut last_flush = None;
             let counts = owners.observe(purpose);
             let consumer_releases = owners
@@ -257,6 +284,9 @@ impl Runtime {
                     tracing::trace!(%domain, %coordination, "entity gate requested a force flush");
                     last_flush = Some(motion);
                 }
+                if let Some(flushes) = &flushes {
+                    owners.flush_waiting_guests(flushes);
+                }
                 if previous.as_ref() != Some(&status) {
                     tracing::trace!(
                         %domain, %coordination,
@@ -282,7 +312,7 @@ impl Runtime {
         }
     }
 
-    fn entity_drain_owners(&self, scope: &EntityGateScope) -> DrainOwners {
+    fn entity_drain_owners(&self, scope: &EntityGateScope, step: EntityDrainStep) -> DrainOwners {
         let mut owners = DrainOwners::default();
         if scope.purpose == EntityGatePurpose::OwnershipHandoff {
             let revision = self
@@ -310,6 +340,15 @@ impl Runtime {
         let units = self.entity_gate_units(&scope.domain, &scope.targets);
         owners.ingestors = self.ingestor_controls_of(&scope.domain, &units);
         owners.counters = self.quiesce_counters_of(&scope.domain, &units);
+        let reads_units = match step {
+            EntityDrainStep::EmptyRelays => false,
+            EntityDrainStep::HandOn | EntityDrainStep::Settle => true,
+        };
+        if reads_units && scope.purpose == EntityGatePurpose::OwnershipHandoff {
+            let mut wasm_units = units.clone();
+            wasm_units.retain(|unit| unit.node.kind == ModelKind::WasmProcessor);
+            owners.guest_units = self.quiesce_counters_of(&scope.domain, &wasm_units);
+        }
         for unit in units {
             let key = DomainNodeUnitRef::new(unit.node.in_domain(&scope.domain), unit.unit);
             if unit.node.kind == ModelKind::Ingestor

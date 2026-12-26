@@ -115,6 +115,7 @@ mod mysql;
 mod nats;
 mod otel;
 mod postgres;
+mod prometheus;
 mod pulsar;
 mod rabbitmq;
 mod redis;
@@ -283,7 +284,10 @@ fn instances_clause<'src, S>()
 where
     S: EmitterEntityModel + 'src,
 {
-    match S::KIND.capabilities().instancing.refusal(S::KIND) {
+    match EmitterEntityCapabilities::of(S::KIND)
+        .instancing
+        .refusal(S::KIND)
+    {
         None => kw(Identifier::Instances)
             .ignore_then(instances_form())
             .or_not()
@@ -431,7 +435,7 @@ where
         + Clone
         + 'src,
 {
-    match S::KIND.capabilities().batch {
+    match EmitterEntityCapabilities::of(S::KIND).batch {
         EmitterBatchLegality::Required { .. } => definition
             .then(batch_clause())
             .map(|(destination, batch)| ParsedDestination {
@@ -694,7 +698,7 @@ where
 }
 
 fn declared_operations<'src>(kind: EmitterEntityKind) -> Vec<Operation<'src>> {
-    let capabilities = kind.capabilities();
+    let capabilities = EmitterEntityCapabilities::of(kind);
     let mut choices = Vec::new();
     match capabilities.instancing.refusal(kind) {
         None => choices.push(
@@ -752,7 +756,7 @@ fn declared_operations<'src>(kind: EmitterEntityKind) -> Vec<Operation<'src>> {
                 .boxed(),
         );
     }
-    choices.extend(envelope::alterations(&capabilities));
+    choices.extend(envelope::alterations(kind, &capabilities));
     let changes = match capabilities.body {
         EmitterBodyForm::Values => ConstructionChanges::FilterOnly,
         EmitterBodyForm::Codec | EmitterBodyForm::CodecOrWithoutBody | EmitterBodyForm::Native => {
@@ -791,7 +795,8 @@ fn declared_creation<'src>()
         creation::<PostgresTableEmitter, _>(postgres::table_body()),
         creation::<MySqlTableEmitter, _>(mysql::table_body()),
         creation::<MongoDbCollectionEmitter, _>(mongodb::collection_body()),
-        creation::<IcebergTableEmitter, _>(iceberg::table_body())
+        creation::<IcebergTableEmitter, _>(iceberg::table_body()),
+        creation::<PrometheusExpositionEmitter, _>(prometheus::exposition_body())
     )
 }
 fn declared_alteration<'src>()
@@ -857,7 +862,11 @@ fn declared_alteration<'src>()
         alteration::<PostgresTableEmitter, _, _>(postgres::table_body(), postgres::change()),
         alteration::<MySqlTableEmitter, _, _>(mysql::table_body(), mysql::change()),
         alteration::<MongoDbCollectionEmitter, _, _>(mongodb::collection_body(), mongodb::change()),
-        alteration::<IcebergTableEmitter, _, _>(iceberg::table_body(), iceberg::change())
+        alteration::<IcebergTableEmitter, _, _>(iceberg::table_body(), iceberg::change()),
+        alteration::<PrometheusExpositionEmitter, _, _>(
+            prometheus::exposition_body(),
+            prometheus::change()
+        )
     )
 }
 

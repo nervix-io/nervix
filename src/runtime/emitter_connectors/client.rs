@@ -18,6 +18,13 @@ use super::{
     composition::{ComposedEmitter, EmitterUnit},
 };
 
+const _: () = assert!(
+    <ClientConsumerConnector as nervix_connector::ConnectorDeclarations>::DEFINED_NAMES.const_eq(
+        &nervix_models::defined_names(nervix_models::ConnectorKind::Client)
+    ),
+    "client consumer declarations must match the vocabulary declaration for CLIENT"
+);
+
 #[async_trait]
 impl ComposedEmitter for ClientConsumerEmitterPlan {
     async fn open(
@@ -28,7 +35,10 @@ impl ComposedEmitter for ClientConsumerEmitterPlan {
             unit.context,
             self,
             unit.output_schema.clone(),
-            unit.plan.retry_policy,
+            unit.plan
+                .reopen_policy
+                .retry_policy()
+                .assured("CLIENT CONSUMER emitters declare a MODE retry policy"),
             unit.plan.give_up_after,
         )))
     }

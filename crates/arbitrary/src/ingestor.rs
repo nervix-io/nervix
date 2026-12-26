@@ -15,10 +15,9 @@ use nervix_models::{
     PrometheusQueryIngestor, PulsarIngestMode, PulsarIngestorEntity, PulsarSubscription,
     PulsarSubscriptionOwnership, PulsarTopicIngestor, RabbitMqIngestMode, RabbitMqIngestorEntity,
     RabbitMqQueueIngestor, RateLimit, RateLimitBehavior, RateLimits, RateQuantity,
-    RedisIngestorEntity,
-    RedisPubSubIngestMode, RedisPubSubIngestor, RedisSubscriptionTarget, RetryPolicy,
-    SqsIngestMode, SqsIngestorEntity, SqsQueueIngestor, SqsReceiveMax, SyslogIngestMode,
-    SyslogIngestorEntity, SyslogListenerIngestor, TransportIngestorInput,
+    RedisIngestorEntity, RedisPubSubIngestMode, RedisPubSubIngestor, RedisSubscriptionTarget,
+    RetryPolicy, SqsIngestMode, SqsIngestorEntity, SqsQueueIngestor, SqsReceiveMax,
+    SyslogIngestMode, SyslogIngestorEntity, SyslogListenerIngestor, TransportIngestorInput,
     WebsocketsConnectionIngestor, WebsocketsEndpointIngestor, WebsocketsIngestMode,
     WebsocketsIngestorEntity, ZeroMqIngestMode, ZeroMqIngestorEntity, ZeroMqPullIngestor,
 };
@@ -180,9 +179,13 @@ impl Arbitrary<'_> {
         let mut headers = Vec::new();
         for index in 0..(self.entropy().byte() % 3) {
             let value = if self.entropy.flag() {
+                let prefix = nervix_models::defined_names(nervix_models::ConnectorKind::Http)
+                    .client_schema(nervix_models::ConnectorKind::Http)
+                    .assured("HTTP declares a client schema")
+                    .secret_key_prefix()
+                    .assured("HTTP declares a secret key prefix");
                 nervix_models::HttpRequestHeaderValue::ClientSecret(format!(
-                    "{}fixture-{}'\"\\",
-                    nervix_models::HTTP_CLIENT_SECRET_KEY_PREFIX,
+                    "{prefix}fixture-{}'\"\\",
                     self.entropy().byte()
                 ))
             } else {
@@ -665,12 +668,12 @@ impl Arbitrary<'_> {
         } else {
             RateLimitBehavior::Skip
         };
-        let measure = if behavior == RateLimitBehavior::Pause && self.domain == crate::Domain::Plexus
-        {
-            None
-        } else {
-            self.optional_expression()
-        };
+        let measure =
+            if behavior == RateLimitBehavior::Pause && self.domain == crate::Domain::Plexus {
+                None
+            } else {
+                self.optional_expression()
+            };
         RateLimit {
             count: self.rate_quantity(),
             measure,

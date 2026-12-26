@@ -12,8 +12,9 @@
 
 use super::{WEBSOCKETS_TLS_FAILURE, outcomes::CONNECTION_OUTCOMES};
 use crate::{
-    ConnectorOutcome, ExternalOutcomeDeclaration, ExternalResponseCode, IngestorEntityKind,
-    WebsocketsConnectionIngestor, WebsocketsEndpointIngestor, WebsocketsIngestorEntity,
+    ConnectorOutcome, ExternalOutcomeDeclaration, ExternalResponseCode, IngestorEntityCapabilities,
+    IngestorEntityKind, WebsocketsConnectionIngestor, WebsocketsEndpointIngestor,
+    WebsocketsIngestorEntity,
 };
 
 /// A refused access, a failure of TLS and a policy close are what an operator repairs; the codes a
@@ -41,10 +42,13 @@ fn the_connection_declares_the_answers_an_operator_repairs_and_the_codes_that_pa
         connection,
         IngestorEntityKind::Websockets(WebsocketsIngestorEntity::Connection)
     );
-    assert_eq!(connection.external_outcomes(), CONNECTION_OUTCOMES);
+    assert_eq!(
+        IngestorEntityCapabilities::external_outcomes_of(connection),
+        CONNECTION_OUTCOMES
+    );
     // An endpoint serves its own peers and reads no outside system's answers.
     let endpoint = <WebsocketsEndpointIngestor as crate::IngestorEntityModel>::KIND;
-    assert!(endpoint.external_outcomes().is_empty());
+    assert!(IngestorEntityCapabilities::external_outcomes_of(endpoint).is_empty());
 }
 
 /// A number names one answer: an HTTP status of an upgrade below 1000, or a close code from it on.

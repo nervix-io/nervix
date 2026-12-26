@@ -156,8 +156,7 @@ pub(in crate::application) struct ClientProducerRouter {
     local_node: ClusterNodeName,
     links: ProducerLinks,
     settings: nervix_models::ClientLinkCapabilities,
-    /// The largest batch this node grants a producer another node forwards to it.
-    largest_received_batch: NonZeroU64,
+    bounds: ClientLinkBounds,
 }
 
 impl ClientProducerRouter {
@@ -176,13 +175,14 @@ impl ClientProducerRouter {
             local_node.clone(),
             settings,
             bounds.largest_sent_batch(),
+            bounds.received_frame_bytes(),
         );
         Self {
             runtime,
             local_node,
             links,
             settings,
-            largest_received_batch: bounds.largest_received_batch(),
+            bounds,
         }
     }
 
@@ -196,7 +196,7 @@ impl ClientProducerRouter {
             interconnect,
             self.runtime.clone(),
             self.settings,
-            self.largest_received_batch,
+            self.bounds,
         )
     }
 

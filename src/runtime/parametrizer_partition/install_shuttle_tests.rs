@@ -29,6 +29,7 @@ fn service_of(
         None,
         ClusterNodeName::parse("node-2").expect("the check names a valid node"),
         RelayPartitioning::Whole,
+        tenant_order(),
         runtime.next_branch_place_request(),
         freeze,
     )

@@ -74,6 +74,13 @@ pub struct FakeEntityIngestor<E> {
     entity: PhantomData<E>,
 }
 
+impl<E> ConnectorDeclarations for FakeEntityIngestor<E>
+where
+    E: FakeIngestorEntity,
+{
+    const DEFINED_NAMES: ConnectorDefinedNames = nervix_models::defined_names(E::KIND.connector());
+}
+
 #[async_trait]
 impl<E> IngestorConnector for FakeEntityIngestor<E>
 where

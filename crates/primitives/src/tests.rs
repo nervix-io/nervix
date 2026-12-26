@@ -495,6 +495,16 @@ mod ordinary {
         super::tasks::a_spent_budget_leaves_delivered_values_unread().await;
         super::tasks::unconstrained_reads_take_every_delivered_value().await;
     }
+
+    /// Tokio keeps a cooperative budget, so the control shows what a long set costs whose futures
+    /// go on past it before the same set within the budget polls each future about once.
+    #[cfg(feature = "native")]
+    #[crate::test]
+    async fn a_long_set_within_the_budget_costs_as_much_as_it_has_futures() {
+        super::tasks::a_long_set_beyond_the_budget_polls_all_its_futures_every_turn().await;
+        super::tasks::a_long_set_within_the_budget_polls_each_future_about_once().await;
+        super::tasks::futures_within_the_budget_all_finish().await;
+    }
 }
 
 #[cfg(feature = "shuttle")]
@@ -703,6 +713,16 @@ mod shuttle_mode {
                     super::tasks::unconstrained_reads_take_every_delivered_value(),
                 )
             },
+            1,
+        );
+    }
+
+    /// Shuttle keeps no cooperative budget, so a future within it only forwards the poll.
+    #[cfg(feature = "native")]
+    #[test]
+    fn futures_within_the_budget_all_finish_under_shuttle() {
+        shuttle::check_random(
+            || shuttle::future::block_on(super::tasks::futures_within_the_budget_all_finish()),
             1,
         );
     }

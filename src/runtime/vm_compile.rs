@@ -30,6 +30,9 @@ pub(in crate::runtime) enum KeyProjectionKind {
     Deduplicator,
     #[strum(serialize = "reorderer")]
     Reorderer,
+    /// The key one side of a correlator constructs from its own record.
+    #[strum(serialize = "correlator")]
+    Correlator(nervix_models::CorrelatorSide),
 }
 
 impl KeyProjectionKind {
@@ -37,6 +40,8 @@ impl KeyProjectionKind {
         match self {
             Self::Deduplicator => "DEDUPLICATE ON",
             Self::Reorderer => "BY",
+            Self::Correlator(nervix_models::CorrelatorSide::Left) => "CORRELATE BY LEFT",
+            Self::Correlator(nervix_models::CorrelatorSide::Right) => "CORRELATE BY RIGHT",
         }
     }
 
@@ -45,6 +50,15 @@ impl KeyProjectionKind {
         match self {
             Self::Deduplicator => MessageErrorOperation::Deduplicate,
             Self::Reorderer => MessageErrorOperation::Reorder,
+            Self::Correlator(_) => MessageErrorOperation::Correlate,
+        }
+    }
+
+    /// The record a named key of this kind is constructed from.
+    const fn key_input(self) -> nervix_vm::KeyInput {
+        match self {
+            Self::Correlator(side) => nervix_vm::KeyInput::Correlator(side),
+            Self::Deduplicator | Self::Reorderer => nervix_vm::KeyInput::Input,
         }
     }
 }
@@ -1626,6 +1640,7 @@ pub(super) fn compile_named_key_projection(
     udfs: Option<&UdfExecutor>,
     settings: nervix_vm::VmSettings,
 ) -> RuntimeVmCompileResult<CompiledKeyProjection> {
+    let key_input = kind.key_input();
     let target = KeyProjectionTarget {
         kind,
         processor: processor.clone(),
@@ -1633,6 +1648,7 @@ pub(super) fn compile_named_key_projection(
     let schema = crate::runtime_schema::compile_schema(key.schema.as_ref());
     let parsed = nervix_vm::lower_processor_key(
         &key.declaration,
+        key_input,
         &input_schema.arrow_schema(),
         &schema.arrow_schema(),
     )
@@ -1649,11 +1665,17 @@ pub(super) fn compile_named_key_projection(
         target: target.clone(),
         sites: key_part_error_sites(&parsed, target.kind.error_operation(), inherited_fields)?,
     };
-    let bindings = [
+    let mut bindings = vec![
         VmCompileBinding::readonly("input", input_schema.arrow_schema())
             .with_sensitivity(input_schema.vm_sensitivity()),
         VmCompileBinding::writeonly("output", schema.arrow_schema()),
     ];
+    if let nervix_vm::KeyInput::Correlator(side) = key_input {
+        bindings.push(
+            VmCompileBinding::readonly(side.scope_name(), input_schema.arrow_schema())
+                .with_sensitivity(input_schema.vm_sensitivity()),
+        );
+    }
     let program = compile_vm_program_with_options_for_bindings_with_sensitivity(
         &parsed,
         schema.arrow_schema(),

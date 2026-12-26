@@ -294,8 +294,7 @@ impl fmt::Display for RateLimitPauseRefusal {
 }
 
 /// Both `PAUSE` and `SKIP`, in declared completion order.
-const PAUSE_AND_SKIP: &[RateLimitBehavior] =
-    &[RateLimitBehavior::Pause, RateLimitBehavior::Skip];
+const PAUSE_AND_SKIP: &[RateLimitBehavior] = &[RateLimitBehavior::Pause, RateLimitBehavior::Skip];
 /// `SKIP` only.
 const SKIP_ONLY: &[RateLimitBehavior] = &[RateLimitBehavior::Skip];
 

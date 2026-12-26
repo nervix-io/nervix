@@ -282,6 +282,45 @@ impl LatestSnapshotWriter {
         })
     }
 
+    /// Keep the copy the header of `placement` selects readable when it is `metadata`, whatever is
+    /// selected after it: a copy stored in pieces is held where it is, and one stored whole, which
+    /// the next header replaces, is written as the one chunk of a held copy. `None` when the
+    /// placement selects anything else.
+    fn keep_selected_now(
+        &self,
+        placement: &RuntimeStatePlacement,
+        metadata: CheckpointMetadata,
+    ) -> error_stack::Result<Option<HeldCopy>, RuntimePersistenceError> {
+        self.with_installation(|| {
+            let view = self.db.snapshot();
+            let namespace = self.active_namespace(&view, &placement.domain)?;
+            let raw = view
+                .get(&self.latest, namespace.key(placement)?)
+                .stop_on_failure(&self.failures, LocalDatabaseOperation::Read)
+                .change_context(RuntimePersistenceError::ReadValue)?;
+            let Some(raw) = raw else {
+                return Ok(None);
+            };
+            match StoredCheckpoint::decode(&raw)? {
+                StoredCheckpoint::Segmented(selected) if selected == metadata => {
+                    self.hold_in(namespace, placement, metadata).map(Some)
+                }
+                StoredCheckpoint::Inline(entry) if CheckpointMetadata::of(&entry) == metadata => {
+                    let held = self.hold_in(namespace, placement, metadata)?;
+                    write_chunks(
+                        &self.failures,
+                        &self.checkpoint_chunks,
+                        &held.hold.address,
+                        &entry.payload,
+                        &mut || Ok(()),
+                    )?;
+                    Ok(Some(held))
+                }
+                StoredCheckpoint::Segmented(_) | StoredCheckpoint::Inline(_) => Ok(None),
+            }
+        })
+    }
+
     /// Hold the chunk set `metadata` names for `placement` in `namespace`. Runs under the
     /// installation barrier.
     pub(super) fn hold_in(
@@ -364,6 +403,36 @@ impl RuntimeStateStore {
             .hold_selected(placement, metadata)
     }
 
+    /// Keep the copy `placement` selects when it is `metadata`, so a node that was told of it can
+    /// still read it once a newer copy is selected. It stays readable until the last clone of the
+    /// returned copy is dropped. `None` when the placement selects anything else.
+    pub(in crate::runtime) async fn keep_selected(
+        &self,
+        placement: &RuntimeStatePlacement,
+        metadata: CheckpointMetadata,
+    ) -> error_stack::Result<Option<HeldCopy>, RuntimePersistenceError> {
+        // Only a copy stored whole is opened, and it fits one chunk.
+        let one_chunk =
+            u64::try_from(RESTORE_STATE_CHUNK_BYTES).verified("the chunk policy fits u64");
+        let opened = metadata.length.min(one_chunk);
+        let charge = self
+            .executor
+            .reserve(
+                MemoryClass::Bulk,
+                Self::bounded_snapshot_working_bytes(opened)?,
+            )
+            .await
+            .change_context(RuntimePersistenceError::StorageAdmission)?;
+        let writer = self.latest_snapshot_writer();
+        let placement = placement.clone();
+        self.executor
+            .run_blocking(charge, move |_charge, _cancellation| {
+                writer.keep_selected_now(&placement, metadata)
+            })
+            .await
+            .change_context(RuntimePersistenceError::StorageExecution)?
+    }
+
     /// Begin receiving the copy of `placement` that `metadata` describes. The copy's chunks are
     /// held from now until the returned receiver, or what it becomes, is dropped.
     pub(in crate::runtime) async fn receive_copy(
@@ -416,20 +485,13 @@ impl RuntimeStateStore {
     /// Write `entry`, a copy of `placement` this node offers another node or keeps for a
     /// preparation, in chunks it holds until the returned copy's last clone is dropped, and return
     /// once it is on stable storage. The caller's charge covers `entry` until it is written.
-    ///
-    /// Non-security BLAKE3: names and checks node-owned checkpoint chunks.
     pub(in crate::runtime) async fn write_held_copy(
         &self,
         placement: &RuntimeStatePlacement,
         entry: PersistedRuntimeStateEntry,
         charge: Reservation,
     ) -> error_stack::Result<HeldCopy, RuntimePersistenceError> {
-        let metadata = CheckpointMetadata {
-            lineage: entry.lineage,
-            lsm: entry.lsm,
-            length: u64::try_from(entry.payload.len()).verified("a payload length fits u64"),
-            digest: *blake3::hash(&entry.payload).as_bytes(),
-        };
+        let metadata = CheckpointMetadata::of(&entry);
         let writer = self.latest_snapshot_writer();
         let owned = placement.clone();
         let held = self
@@ -452,20 +514,13 @@ impl RuntimeStateStore {
     }
 
     /// [`Self::write_held_copy`] on the calling thread, for owner tests that build preparations.
-    ///
-    /// Non-security BLAKE3: names and checks node-owned checkpoint chunks.
     #[cfg(test)]
     pub(in crate::runtime) fn held_copy_of(
         &self,
         placement: &RuntimeStatePlacement,
         entry: &PersistedRuntimeStateEntry,
     ) -> error_stack::Result<HeldCopy, RuntimePersistenceError> {
-        let metadata = CheckpointMetadata {
-            lineage: entry.lineage,
-            lsm: entry.lsm,
-            length: u64::try_from(entry.payload.len()).verified("a payload length fits u64"),
-            digest: *blake3::hash(&entry.payload).as_bytes(),
-        };
+        let metadata = CheckpointMetadata::of(entry);
         let writer = self.latest_snapshot_writer();
         let (held, prefix) = writer.hold_copy(placement, metadata)?;
         write_chunks(
@@ -476,6 +531,17 @@ impl RuntimeStateStore {
             &mut || Ok(()),
         )?;
         Ok(held)
+    }
+
+    /// The chunks the store keeps once a sweep reclaimed every set that no header selects and
+    /// nothing holds, for tests of what a held copy costs.
+    #[cfg(test)]
+    pub(in crate::runtime) fn chunks_after_a_sweep(&self) -> usize {
+        self.reclaim_restore_staging(|_, _| false, || Ok(()))
+            .assured("a sweep reads and removes chunks of the test's own store");
+        self.checkpoint_chunks
+            .len()
+            .assured("the test's own store counts its chunks")
     }
 
     /// A reader of `copy`, a copy of `placement` this store holds, one chunk at a time from one
@@ -1293,6 +1359,116 @@ mod tests {
                 payload: third,
             })
         );
+    }
+
+    /// A copy kept for a node that was told of it stays readable whatever the placement selects
+    /// afterwards. One stored in pieces is kept where it is and one stored whole as a chunk of its
+    /// own, and either is reclaimed once nothing keeps it.
+    #[nervix_primitives::test]
+    async fn a_kept_copy_stays_readable_after_newer_ones_are_selected() {
+        struct StoredForm {
+            name: &'static str,
+            bytes: Vec<u8>,
+            kept_chunks: usize,
+        }
+        for form in [
+            StoredForm {
+                name: "whole",
+                bytes: payload(0, 513),
+                kept_chunks: 1,
+            },
+            StoredForm {
+                name: "whole and exactly one chunk long",
+                bytes: payload(1, 0),
+                kept_chunks: 1,
+            },
+            StoredForm {
+                name: "in pieces",
+                bytes: payload(2, 513),
+                kept_chunks: 3,
+            },
+        ] {
+            let directory = tempfile::tempdir().assured("the test directory opens");
+            let store = store(directory.path());
+            let placement = placement();
+            store
+                .persist_latest_snapshot(&placement, 1, &form.bytes)
+                .assured("the described checkpoint persists");
+            let kept = store
+                .keep_selected(&placement, metadata(1, &form.bytes))
+                .await
+                .assured("the store keeps the described copy")
+                .assured("the placement selects the described copy");
+            for revision in 2..=3 {
+                store
+                    .persist_latest_snapshot(&placement, revision, b"newer")
+                    .assured("a newer checkpoint persists");
+            }
+            assert_eq!(
+                store.chunks_after_a_sweep(),
+                form.kept_chunks,
+                "a copy stored {} is kept once",
+                form.name
+            );
+            let (read, _charge) = store
+                .read_held_copy(
+                    &placement,
+                    &kept,
+                    store.executor.charge_nothing(MemoryClass::Bulk),
+                )
+                .await
+                .assured("the kept copy reads");
+            assert_eq!(
+                read,
+                PersistedRuntimeStateEntry {
+                    lineage: nervix_models::CheckpointLineage::new(0),
+                    lsm: 1,
+                    payload: form.bytes,
+                },
+                "a copy stored {} reads as it was described",
+                form.name
+            );
+            drop(kept);
+            assert_eq!(
+                store.chunks_after_a_sweep(),
+                0,
+                "a copy stored {} is reclaimed once nothing keeps it",
+                form.name
+            );
+        }
+    }
+
+    /// Only the copy the placement selects can be kept. A copy a newer one replaced is gone, and
+    /// asking to keep it writes nothing.
+    #[nervix_primitives::test]
+    async fn a_copy_the_placement_no_longer_selects_is_not_kept() {
+        for replaced in [payload(0, 513), payload(2, 513)] {
+            let directory = tempfile::tempdir().assured("the test directory opens");
+            let store = store(directory.path());
+            let placement = placement();
+            let described = metadata(1, &replaced);
+            let absent = store
+                .keep_selected(&placement, described)
+                .await
+                .assured("the empty placement reads");
+            assert!(absent.is_none(), "an empty placement has no copy to keep");
+            store
+                .persist_latest_snapshot(&placement, 1, &replaced)
+                .assured("the described checkpoint persists");
+            store
+                .persist_latest_snapshot(&placement, 2, b"newer")
+                .assured("a newer checkpoint persists");
+            let gone = store
+                .keep_selected(&placement, described)
+                .await
+                .assured("the placement reads");
+            assert!(gone.is_none(), "a replaced copy can't be kept any longer");
+            assert_eq!(
+                chunk_keys(&store),
+                0,
+                "nothing is written for a copy that is gone"
+            );
+        }
     }
 
     /// The chunk set a newer checkpoint replaced is removed by its header switch, and the next

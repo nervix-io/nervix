@@ -2,13 +2,14 @@
 //! enum members, and these tests pair each member with the Rust client's corresponding outcome
 //! to preserve every refusal, cause, reopen reason and settlement label.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, num::NonZeroU32};
 
 use nervix_client_core::{
     ClientBatchDefect, ClientProcessingFailure, ClientProducerRefusal, ClientSubmissionRefusal,
     ConsumerReopenReason, EmitterSettlement, ProducerOutcome, ProducerReopenReason,
     SubmissionUncertainty, wire::EmitterOpenRefusal,
 };
+use nervix_models::{ClientRowOutcome, ClientRowResult, ClientSubmissionRows};
 use strum::IntoEnumIterator as _;
 
 use crate::{
@@ -255,7 +256,7 @@ fn assert_outcomes(table: &str, kind: OutcomeKind, cases: Vec<OutcomeCase>) {
     let words = python_table(table);
     assert_eq!(words.len(), cases.len());
     for case in cases {
-        let (printed_kind, cause) = outcome_of(&case.outcome);
+        let (printed_kind, cause) = outcome_of(&case.outcome, 0);
         assert_eq!(printed_kind, kind);
         assert_eq!(cause, word(&words, case.member));
     }
@@ -300,18 +301,22 @@ fn a_not_admitted_batch_prints_the_python_drivers_words() {
 
 #[test]
 fn a_failed_batch_prints_the_python_drivers_words() {
-    let failed = |failure| ProducerOutcome::ProcessingFailed {
-        failure,
-        message: String::new(),
+    let outcome = |result| {
+        ProducerOutcome::Rows(Box::new(ClientSubmissionRows {
+            row_count: NonZeroU32::MIN,
+            incomplete: vec![ClientRowOutcome { row: 0, result }],
+        }))
     };
     let cases = vec![
         OutcomeCase {
-            member: "nx.ProcessingFailure.ACK_TIMED_OUT",
-            outcome: failed(ClientProcessingFailure::AckTimedOut),
+            member: "nx.SubmissionRowResult.ACK_TIMED_OUT",
+            outcome: outcome(ClientRowResult::failed(
+                ClientProcessingFailure::AckTimedOut,
+            )),
         },
         OutcomeCase {
-            member: "nx.ProcessingFailure.REJECTED",
-            outcome: failed(ClientProcessingFailure::Rejected),
+            member: "nx.SubmissionRowResult.REJECTED",
+            outcome: outcome(ClientRowResult::failed(ClientProcessingFailure::Rejected)),
         },
     ];
     assert_eq!(ClientProcessingFailure::iter().count(), cases.len());
@@ -326,10 +331,6 @@ fn an_uncertain_batch_prints_the_python_drivers_words() {
     };
     let cases = vec![
         OutcomeCase {
-            member: "nx.Uncertainty.INTERRUPTED",
-            outcome: unknown(SubmissionUncertainty::Interrupted),
-        },
-        OutcomeCase {
             member: "nx.Uncertainty.OWNER_LOST",
             outcome: unknown(SubmissionUncertainty::OwnerLost),
         },
@@ -343,7 +344,7 @@ fn an_uncertain_batch_prints_the_python_drivers_words() {
 
 #[test]
 fn a_completed_batch_prints_no_cause() {
-    let (kind, cause) = outcome_of(&ProducerOutcome::Completed);
+    let (kind, cause) = outcome_of(&ProducerOutcome::Completed, 0);
     assert_eq!(kind, OutcomeKind::Completed);
     assert_eq!(cause, "");
 }

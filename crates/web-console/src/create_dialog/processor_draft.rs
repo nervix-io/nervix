@@ -944,10 +944,42 @@ impl ProcessorDraft {
         self.insert_into_last_assignment(&reference);
     }
 
-    /// Appends `field` of `side`'s record to a correlator's `CORRELATE WHERE`.
+    /// Appends `field` of `side`'s record to that side's key assignments of a correlator.
     pub(super) fn insert_correlation_reference(&mut self, side: CorrelationSide, field: FieldName) {
         if let Some(correlator) = self.correlator_mut() {
             correlator.insert_correlation_reference(side, field);
+        }
+    }
+
+    /// The key schema a deduplicator, reorderer or correlator draft selected.
+    pub(super) fn key_schema(&self) -> Option<&SelectedReference<SchemaName>> {
+        match &self.stage {
+            ProcessorStage::Deduplicator(keyed) | ProcessorStage::Reorderer(keyed) => {
+                keyed.schema.as_ref()
+            }
+            ProcessorStage::Correlator(correlator) => correlator.key_schema.as_ref(),
+            ProcessorStage::Junction
+            | ProcessorStage::Window(_)
+            | ProcessorStage::Reingestor
+            | ProcessorStage::Generator(_)
+            | ProcessorStage::Inferencer(_)
+            | ProcessorStage::Wasm(_) => None,
+        }
+    }
+
+    /// Selects `node` as the key schema of a deduplicator, reorderer or correlator draft.
+    pub(super) fn select_key_schema(&mut self, node: &NodeRef) {
+        match &mut self.stage {
+            ProcessorStage::Deduplicator(keyed) | ProcessorStage::Reorderer(keyed) => {
+                keyed.select_schema(node)
+            }
+            ProcessorStage::Correlator(correlator) => correlator.select_key_schema(node),
+            ProcessorStage::Junction
+            | ProcessorStage::Window(_)
+            | ProcessorStage::Reingestor
+            | ProcessorStage::Generator(_)
+            | ProcessorStage::Inferencer(_)
+            | ProcessorStage::Wasm(_) => {}
         }
     }
 
@@ -1000,6 +1032,9 @@ impl ProcessorDraft {
         self.invalidate_relays();
         if let Some(schema) = self.keyed_mut().and_then(|keyed| keyed.schema.as_mut()) {
             schema.invalidate();
+        }
+        if let Some(correlator) = self.correlator_mut() {
+            correlator.invalidate_key_schema();
         }
         if let Some(binding) = self.binding_mut() {
             binding.invalidate();
@@ -1253,7 +1288,7 @@ impl ProcessorDraft {
             right: correlation.right,
             output_routes: output.routes,
             parametrized_by: parametrization,
-            correlate_where: correlation.correlate_where,
+            correlate_by: correlation.correlate_by,
             match_policy: correlation.match_policy,
             max_time: correlation.max_time,
             timeout_policy: correlation.timeout_policy,
@@ -1525,8 +1560,19 @@ pub(super) enum ProcessorDraftError {
     StateSize,
     #[error("MAX STATE SIZE must be greater than zero")]
     StateSizeZero,
-    #[error("Enter a valid CORRELATE WHERE expression")]
-    CorrelateWhere,
+    #[error("Choose the CORRELATE BY key schema")]
+    CorrelationKeySchema,
+    #[error(
+        "Enter the fields the {side} side's key inherits: ALL, ALL EXCEPT fields, or field names"
+    )]
+    CorrelationKeyInheritance { side: CorrelationSide },
+    #[error(
+        "Enter the {side} side's key assignments as key fields and their values, separated by \
+         commas"
+    )]
+    CorrelationKeyAssignments { side: CorrelationSide },
+    #[error("Choose fields the {side} side's key inherits or add its SET assignments")]
+    CorrelationKeyConstruction { side: CorrelationSide },
     #[error("Choose MATCH EARLIEST or MATCH LATEST")]
     MatchPolicy,
     #[error("Choose the {side} timeout action: DROP or SEND TO")]
@@ -2294,7 +2340,9 @@ mod tests {
         let correlator = draft
             .correlator_mut()
             .assured("a correlator draft holds its correlation");
-        correlator.correlate_where = "left.order_id = right.order_id".into();
+        correlator.select_key_schema(&node(ModelKind::Schema, "order_key"));
+        correlator.left_key.inherit = "order_id".into();
+        correlator.right_key.assignments = "order_id = lower(right.order_ref)".into();
         correlator.match_policy = Some(CorrelatorMatchPolicy::Earliest);
         correlator.max_time = "5m".into();
         correlator.left_timeout.choose_drop();
@@ -2518,7 +2566,8 @@ mod tests {
             canonical.contains(
                 "\n  LEFT FROM orders WHERE left.active, order_backfill COLLECT FOR 10ms\n  RIGHT \
                  FROM payments WHERE right.amount > 0 COLLECT FOR 20ms MAX BATCH SIZE 1MiB\n  \
-                 DETACHED\n  CORRELATE WHERE left.order_id = right.order_id\n"
+                 DETACHED\n  CORRELATE BY SCHEMA order_key\n    LEFT INHERIT order_id\n    RIGHT \
+                 SET order_id = lower(right.order_ref)\n"
             ),
             "{canonical}"
         );

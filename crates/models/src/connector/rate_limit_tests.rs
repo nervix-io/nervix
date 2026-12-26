@@ -84,8 +84,9 @@ fn every_declaration_states_which_behaviors_each_delivery_mode_allows() {
         IngestorEntityKind::Nats(NatsIngestorEntity::Stream),
         IngestorEntityKind::Sqs(SqsIngestorEntity::Queue),
     ] {
-        let declaration = kind.capabilities().rate_limit;
-        for delivery in kind.capabilities().delivery {
+        let capabilities = crate::IngestorEntityCapabilities::of(kind);
+        let declaration = capabilities.rate_limit;
+        for delivery in capabilities.delivery {
             assert_eq!(
                 declaration.allowed_behaviors(delivery.kind),
                 &[RateLimitBehavior::Pause, RateLimitBehavior::Skip],
@@ -108,7 +109,7 @@ fn every_declaration_states_which_behaviors_each_delivery_mode_allows() {
     }
 
     let rabbit = IngestorEntityKind::RabbitMq(RabbitMqIngestorEntity::Queue);
-    let rabbit_decl = rabbit.capabilities().rate_limit;
+    let rabbit_decl = crate::IngestorEntityCapabilities::of(rabbit).rate_limit;
     assert_eq!(
         rabbit_decl.allowed_behaviors(IngestDeliveryKind::AckSequential),
         &[RateLimitBehavior::Pause, RateLimitBehavior::Skip]
@@ -165,8 +166,9 @@ fn every_declaration_states_which_behaviors_each_delivery_mode_allows() {
             RateLimitPauseRefusal::BatchesNotAnsweredPerRow,
         ),
     ] {
-        let declaration = kind.capabilities().rate_limit;
-        for delivery in kind.capabilities().delivery {
+        let capabilities = crate::IngestorEntityCapabilities::of(kind);
+        let declaration = capabilities.rate_limit;
+        for delivery in capabilities.delivery {
             assert_eq!(
                 declaration.allowed_behaviors(delivery.kind),
                 &[RateLimitBehavior::Skip],
@@ -192,12 +194,18 @@ fn every_declaration_states_which_behaviors_each_delivery_mode_allows() {
         IngestorEntityKind::Http(HttpIngestorEntity::Endpoint),
         IngestorEntityKind::Websockets(WebsocketsIngestorEntity::Endpoint),
     ] {
-        assert_eq!(kind.capabilities().rate_limit, RateLimitDeclaration::Unheld);
+        assert_eq!(
+            crate::IngestorEntityCapabilities::of(kind).rate_limit,
+            RateLimitDeclaration::Unheld
+        );
     }
     for kind in [
         IngestorEntityKind::Http(HttpIngestorEntity::Request),
         IngestorEntityKind::Prometheus(PrometheusIngestorEntity::Query),
     ] {
-        assert_eq!(kind.capabilities().rate_limit, RateLimitDeclaration::Paced);
+        assert_eq!(
+            crate::IngestorEntityCapabilities::of(kind).rate_limit,
+            RateLimitDeclaration::Paced
+        );
     }
 }

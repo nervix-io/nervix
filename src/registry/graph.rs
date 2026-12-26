@@ -453,9 +453,9 @@ impl ActiveGraph {
             .node_weight(index)
             .map(|node| node.config.as_ref());
         let processor_state = match model {
-            Some(model @ Model::WindowProcessor(_)) => Some((
+            Some(Model::WindowProcessor(window)) => Some((
                 b"nervix/window-state/model".as_slice(),
-                serde_json::to_vec(model.execution_configuration().as_ref())
+                serde_json::to_vec(&window.state_definition())
                     .assured("registry window models are plain serde structures with string keys"),
             )),
             Some(Model::Deduplicator(deduplicator)) => Some((
@@ -1331,9 +1331,9 @@ mod tests {
     use std::collections::BTreeSet;
 
     use nervix_models::{
-        CorrelationTimeoutAction, CorrelationTimeoutPolicy, MaterializedRelayState,
-        MaterializedStateDependency, MaterializedStatePolicy, NodeParametrization,
-        RouteParametrization,
+        CorrelationTimeoutAction, CorrelationTimeoutPolicy, CreateWindowProcessor,
+        MaterializedRelayState, MaterializedStateDependency, MaterializedStatePolicy,
+        NodeParametrization, RouteParametrization,
     };
 
     use super::*;
@@ -1459,6 +1459,64 @@ mod tests {
         }
 
         assert_ne!(fingerprint(10), fingerprint(12));
+    }
+
+    /// What becomes of an error says nothing about the rows a window retains, so a window that
+    /// changes only its error arms, its own or a route's, goes on from the rows it holds. Another
+    /// construction gives them another meaning.
+    #[test]
+    fn a_windows_error_arms_are_no_part_of_its_state_fingerprint() {
+        fn fingerprint(change: impl FnOnce(&mut CreateWindowProcessor)) -> SchemaFingerprint {
+            let registry = Registry::new();
+            let domain = DomainName::parse("default").expect("valid domain");
+            let mut window = window_processor(
+                "window",
+                "notifications",
+                "summaries",
+                "SET value = FIRST(input.value)",
+            );
+            let Model::WindowProcessor(processor) = &mut window else {
+                unreachable!("the fixture constructs a window processor");
+            };
+            change(processor);
+            registry
+                .apply_batch(
+                    &domain,
+                    vec![
+                        schema("event_schema"),
+                        relay_parametrized_by_relay_parametrizer("notifications", "event_schema"),
+                        relay_parametrized_like("summaries", "event_schema", "notifications"),
+                        branch_schema("value_branch", &["value"]),
+                        parametrizer_for_relay("notifications", "value_branch"),
+                        window,
+                    ],
+                )
+                .expect("window graph should validate");
+            let graph = registry.active_graph(&domain).expect("graph should exist");
+            let node = NodeRef::new(ModelKind::WindowProcessor, named::<ModelName>("window"));
+            let index = graph.indices[&node];
+            graph.schema_fingerprint_for_index(index)
+        }
+
+        let declared = fingerprint(|_| {});
+        assert_eq!(
+            declared,
+            fingerprint(|window| window.error_arms = error_arms("ON ANY ERROR LOG"))
+        );
+        assert_eq!(
+            declared,
+            fingerprint(|window| {
+                window.output_routes.routes[0].error_arms = error_arms("ON ANY ERROR LOG");
+            })
+        );
+        assert_ne!(
+            declared,
+            fingerprint(|window| {
+                window.output_routes.routes[0].construction =
+                    nervix_plexus::parse_route_construction("SET value = LAST(input.value)")
+                        .expect("window route construction must parse");
+            })
+        );
     }
 
     /// The rows a reorderer saved carry the keys its ordering gave them, so another construction of

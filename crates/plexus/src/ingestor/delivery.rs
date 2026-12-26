@@ -23,8 +23,8 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     ChoiceRequirement, DeclaredQuiesce, EndpointPauseResponse, Expression, IngestAcknowledgement,
     IngestDeliveryKind, IngestQuiesceKind, IngestQuiesceMode, IngestQuiesceOverflow,
-    IngestStartPosition, IngestorEntityKind, IngestorEntityModel, IngestorInstances, RateLimit,
-    RateLimitBehavior, RateLimits, RateQuantity, RetryPolicy,
+    IngestStartPosition, IngestorEntityCapabilities, IngestorEntityKind, IngestorEntityModel,
+    IngestorInstances, RateLimit, RateLimitBehavior, RateLimits, RateQuantity, RetryPolicy,
 };
 use strum::IntoEnumIterator as _;
 
@@ -121,7 +121,7 @@ fn transport_partition_form<'src>()
 pub(super) fn instances<'src, S: IngestorEntityModel>()
 -> impl Parser<'src, &'src [Token], IngestorInstances, extra::Err<ParseError<'src>>> + Clone {
     let count = instance_count();
-    let capability = S::KIND.capabilities().instancing;
+    let capability = IngestorEntityCapabilities::of(S::KIND).instancing;
     let grammar = match capability {
         nervix_models::IngestorInstancingCapability::PerTransportPartition { .. } => {
             choice((transport_partition_form(), count)).boxed()
@@ -206,7 +206,7 @@ where
             }))
         );
         let count_written = matches!(next, Some(Token::NumberLiteral(_)));
-        let capability = S::KIND.capabilities().instancing;
+        let capability = IngestorEntityCapabilities::of(S::KIND).instancing;
         let chosen = |option: &str| input.ctx().chosen(option);
         let partition_offered = capability.permits(IngestorInstances::PerTransportPartition)
             && ChoiceRequirement::all_met(
@@ -229,9 +229,11 @@ where
         .ignore_then(form)
         .try_map_with(|instances, extra| {
             let choices: &C = extra.ctx();
-            let unmet = S::KIND
-                .capabilities()
-                .unmet_instancing(S::KIND, instances, &|option| choices.chosen(option));
+            let unmet = IngestorEntityCapabilities::of(S::KIND).unmet_instancing(
+                S::KIND,
+                instances,
+                &|option| choices.chosen(option),
+            );
             if let Some(unmet) = unmet {
                 return Err(Rich::custom(extra.span(), unmet.to_string()));
             }
@@ -425,7 +427,7 @@ fn rate_limit_behavior<'src>(
     delivery: Option<IngestDeliveryKind>,
     measured: bool,
 ) -> Boxed<'src, 'src, &'src [Token], RateLimitBehavior, extra::Err<ParseError<'src>>> {
-    let declaration = entity.capabilities().rate_limit;
+    let declaration = IngestorEntityCapabilities::of(entity).rate_limit;
     let pause_refusal = match delivery {
         Some(delivery) => {
             declaration.behavior_refusal(entity, delivery, RateLimitBehavior::Pause, measured)
@@ -456,8 +458,8 @@ fn rate_limit_clause_for<'src>(
 ) -> impl Parser<'src, &'src [Token], RateLimit, extra::Err<ParseError<'src>>> + Clone {
     let unmeasured = rate_limit_behavior(entity, delivery, false);
     let measured = rate_limit_behavior(entity, delivery, true);
-    let behavior = custom::<_, _, _, extra::Full<ParseError<'src>, (), RateLimitPrefix>>(
-        move |input| {
+    let behavior =
+        custom::<_, _, _, extra::Full<ParseError<'src>, (), RateLimitPrefix>>(move |input| {
             let parser = if input.ctx().0.0.1.is_some() {
                 &measured
             } else {
@@ -471,8 +473,7 @@ fn rate_limit_clause_for<'src>(
                 extra::Err<ParseError<'src>>,
                 _,
             >(|_| (), parser.clone()))
-        },
-    );
+        });
     kw_phrase2(Identifier::Rate, Identifier::Limit)
         .ignore_then(rate_quantity("rate_limit_count"))
         .then(
@@ -485,13 +486,15 @@ fn rate_limit_clause_for<'src>(
         .then_ignore(kw(Identifier::Burst))
         .then(rate_quantity("rate_limit_burst"))
         .then_with_ctx(behavior)
-        .map(|((((count, measure), period), burst), behavior)| RateLimit {
-            count,
-            measure,
-            period,
-            burst,
-            behavior,
-        })
+        .map(
+            |((((count, measure), period), burst), behavior)| RateLimit {
+                count,
+                measure,
+                period,
+                burst,
+                behavior,
+            },
+        )
         .boxed()
 }
 
@@ -525,7 +528,10 @@ where
 pub(super) fn rate_limits_in<'src, S: IngestorEntityModel>(
     delivery: IngestDeliveryKind,
 ) -> Boxed<'src, 'src, &'src [Token], RateLimits, extra::Err<ParseError<'src>>> {
-    match S::KIND.capabilities().rate_limit.refusal(S::KIND, delivery) {
+    match IngestorEntityCapabilities::of(S::KIND)
+        .rate_limit
+        .refusal(S::KIND, delivery)
+    {
         None => rate_limit_clause_for(S::KIND, Some(delivery))
             .repeated()
             .collect::<Vec<_>>()

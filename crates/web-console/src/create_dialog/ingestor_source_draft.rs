@@ -23,22 +23,22 @@ use nervix_models::{
     HttpRequestHeader, HttpRequestHeaderValue, HttpRequestIngestMode, HttpRequestIngestor,
     HttpResponseReader, HttpResponseRules, IngestDeliveryKind, IngestQuiesceKind,
     IngestQuiesceMode, IngestQuiesceOverflow, IngestStartPosition, IngestorEntity,
-    IngestorEntityKind, KafkaConsumerGroupName, KafkaIngestMode, KafkaIngestorEntity,
-    KafkaOffsetMode, KafkaTopicIngestor, KafkaTopicName, ModelName, MqttIngestMode,
-    MqttIngestorEntity, MqttQos, MqttSession, MqttTopicFilter, MqttTopicIngestor, NatsConsumerName,
-    NatsIngestMode, NatsIngestorEntity, NatsQueueGroupName, NatsStreamIngestMode,
+    IngestorEntityCapabilities, IngestorEntityKind, KafkaConsumerGroupName, KafkaIngestMode,
+    KafkaIngestorEntity, KafkaOffsetMode, KafkaTopicIngestor, KafkaTopicName, ModelName,
+    MqttIngestMode, MqttIngestorEntity, MqttQos, MqttSession, MqttTopicFilter, MqttTopicIngestor,
+    NatsConsumerName, NatsIngestMode, NatsIngestorEntity, NatsQueueGroupName, NatsStreamIngestMode,
     NatsStreamIngestor, NatsStreamName, NatsSubjectIngestor, NatsSubjectName, NodeRef,
     PayloadSizeLimit, PrometheusIngestMode, PrometheusIngestorEntity, PrometheusQueryIngestor,
     PulsarIngestMode, PulsarIngestorEntity, PulsarSubscription, PulsarSubscriptionName,
     PulsarSubscriptionOwnership, PulsarSubscriptionType, PulsarTopicIngestor, PulsarTopicName,
     RabbitMqIngestMode, RabbitMqIngestorEntity, RabbitMqQueueIngestor, RabbitMqQueueName,
-    RateLimit, RateLimitBehavior, RateLimitRefusal, RateLimits, RateQuantity, RedisChannelName, RedisChannelPattern,
-    RedisIngestorEntity, RedisPubSubIngestMode, RedisPubSubIngestor, RedisSubscriptionTarget,
-    RetryPolicy, SqsIngestMode, SqsIngestorEntity, SqsQueueIngestor, SqsQueueName, SqsReceiveMax,
-    SyslogIngestMode, SyslogIngestorEntity, SyslogListenerIngestor, WebsocketsConnectionIngestor,
-    WebsocketsEndpointIngestor, WebsocketsIngestMode, WebsocketsIngestorEntity,
-    WebsocketsUpgradeHeader, WebsocketsUpgradeHeaders, ZeroMqIngestMode, ZeroMqIngestorEntity,
-    ZeroMqPullIngestor,
+    RateLimit, RateLimitBehavior, RateLimitRefusal, RateLimits, RateQuantity, RedisChannelName,
+    RedisChannelPattern, RedisIngestorEntity, RedisPubSubIngestMode, RedisPubSubIngestor,
+    RedisSubscriptionTarget, RetryPolicy, SqsIngestMode, SqsIngestorEntity, SqsQueueIngestor,
+    SqsQueueName, SqsReceiveMax, SyslogIngestMode, SyslogIngestorEntity, SyslogListenerIngestor,
+    WebsocketsConnectionIngestor, WebsocketsEndpointIngestor, WebsocketsIngestMode,
+    WebsocketsIngestorEntity, WebsocketsUpgradeHeader, WebsocketsUpgradeHeaders, ZeroMqIngestMode,
+    ZeroMqIngestorEntity, ZeroMqPullIngestor,
 };
 use nervix_plexus::parse_expression;
 use strum::IntoEnumIterator as _;
@@ -162,12 +162,10 @@ impl RateLimitDraft {
                 clause,
             }));
         };
-        if let Some(refusal) = kind.capabilities().rate_limit.behavior_refusal(
-            kind,
-            delivery,
-            behavior,
-            measure.is_some(),
-        ) {
+        if let Some(refusal) = IngestorEntityCapabilities::of(kind)
+            .rate_limit
+            .behavior_refusal(kind, delivery, behavior, measure.is_some())
+        {
             return Err(Report::new(IngestorEntityDraftError::RateLimitRefused(
                 refusal,
             )));
@@ -235,7 +233,9 @@ impl IngestorEntityDraft {
         let Some(kind) = self.kind else {
             return false;
         };
-        kind.capabilities().rate_limit.accepts_in_some_mode()
+        IngestorEntityCapabilities::of(kind)
+            .rate_limit
+            .accepts_in_some_mode()
     }
 
     /// The refusal the chosen entity's declaration gives a `RATE LIMIT` in the chosen delivery
@@ -243,7 +243,9 @@ impl IngestorEntityDraft {
     pub(super) fn rate_limit_refusal(&self) -> Option<RateLimitRefusal> {
         let kind = self.kind?;
         let mode = self.delivery?;
-        kind.capabilities().rate_limit.refusal(kind, mode)
+        IngestorEntityCapabilities::of(kind)
+            .rate_limit
+            .refusal(kind, mode)
     }
 
     /// Whether a `RATE LIMIT` row may be added: the chosen delivery mode accepts a `RATE LIMIT`.
@@ -256,7 +258,7 @@ impl IngestorEntityDraft {
         let Some(kind) = self.kind else {
             return &[];
         };
-        kind.capabilities()
+        IngestorEntityCapabilities::of(kind)
             .rate_limit
             .allowed_behaviors_in_any_mode()
     }
@@ -271,7 +273,7 @@ impl IngestorEntityDraft {
         let (Some(kind), Some(delivery)) = (self.kind, self.delivery) else {
             return false;
         };
-        kind.capabilities()
+        IngestorEntityCapabilities::of(kind)
             .rate_limit
             .behavior_refusal(kind, delivery, behavior, measured)
             .is_none()
@@ -308,8 +310,7 @@ impl IngestorEntityDraft {
         if self.kind != Some(kind) {
             *self = Self {
                 kind: Some(kind),
-                delivery: kind
-                    .capabilities()
+                delivery: IngestorEntityCapabilities::of(kind)
                     .delivery
                     .first()
                     .map(|delivery| delivery.kind),
@@ -322,7 +323,7 @@ impl IngestorEntityDraft {
         let Some(kind) = self.kind else {
             return;
         };
-        let expected = kind.capabilities().reference.model_kind();
+        let expected = IngestorEntityCapabilities::of(kind).reference.model_kind();
         if node.kind == expected {
             self.reference = Some(SelectedReference::chosen(node.identifier.clone()));
         }
@@ -332,7 +333,7 @@ impl IngestorEntityDraft {
         let Some(kind) = self.kind else {
             return false;
         };
-        let expected = kind.capabilities().reference.model_kind();
+        let expected = IngestorEntityCapabilities::of(kind).reference.model_kind();
         self.reference.as_ref().is_some_and(|reference| {
             reference.is_current() && node.kind == expected && reference.name() == &node.identifier
         })
@@ -349,7 +350,10 @@ impl IngestorEntityDraft {
         let Some(kind) = self.kind else {
             return false;
         };
-        kind.capabilities().reference.endpoint_type().is_some()
+        IngestorEntityCapabilities::of(kind)
+            .reference
+            .endpoint_type()
+            .is_some()
     }
 
     pub(super) fn current_reference(&self) -> Option<&ModelName> {
@@ -362,7 +366,7 @@ impl IngestorEntityDraft {
         let Some(kind) = self.kind else {
             return Vec::new();
         };
-        kind.capabilities()
+        IngestorEntityCapabilities::of(kind)
             .delivery
             .iter()
             .map(|delivery| delivery.kind)
@@ -373,7 +377,7 @@ impl IngestorEntityDraft {
         let Some(kind) = self.kind else {
             return Vec::new();
         };
-        kind.capabilities()
+        IngestorEntityCapabilities::of(kind)
             .quiesce
             .iter()
             .map(|quiesce| quiesce.kind)
@@ -381,7 +385,7 @@ impl IngestorEntityDraft {
     }
 
     fn option_default(&self, keywords: &str) -> Option<&'static str> {
-        let option = self.kind?.capabilities().option(keywords)?;
+        let option = IngestorEntityCapabilities::of(self.kind?).option(keywords)?;
         match option.presence {
             nervix_models::OptionPresence::Required => None,
             nervix_models::OptionPresence::Optional { default } => default,
@@ -471,7 +475,7 @@ impl IngestorEntityDraft {
         if keywords != "INSTANCES" || choice != TRANSPORT_PARTITION_INSTANCES {
             return true;
         }
-        kind.capabilities()
+        IngestorEntityCapabilities::of(kind)
             .instancing
             .requires(nervix_models::IngestorInstances::PerTransportPartition)
             .iter()
@@ -482,7 +486,7 @@ impl IngestorEntityDraft {
         let Some(kind) = self.kind else {
             return false;
         };
-        let Some(delivery) = kind.capabilities().declared_delivery(mode) else {
+        let Some(delivery) = IngestorEntityCapabilities::of(kind).declared_delivery(mode) else {
             return false;
         };
         delivery
@@ -498,7 +502,7 @@ impl IngestorEntityDraft {
         let Some(mode) = self.delivery else {
             return false;
         };
-        let Some(quiesce) = kind.capabilities().declared_quiesce(choice) else {
+        let Some(quiesce) = IngestorEntityCapabilities::of(kind).declared_quiesce(choice) else {
             return false;
         };
         quiesce.allows_delivery(mode)
@@ -526,7 +530,7 @@ impl IngestorEntityDraft {
         let mode = self
             .delivery
             .ok_or_else(|| Report::new(IngestorEntityDraftError::Mode))?;
-        let Some(delivery) = kind.capabilities().declared_delivery(mode) else {
+        let Some(delivery) = IngestorEntityCapabilities::of(kind).declared_delivery(mode) else {
             return Err(Report::new(IngestorEntityDraftError::Mode));
         };
         for requirement in delivery.requires {
@@ -779,7 +783,7 @@ impl IngestorEntityDraft {
         let Some(kind) = self.kind else {
             return Err(Report::new(IngestorEntityDraftError::Instances));
         };
-        let capability = kind.capabilities().instancing;
+        let capability = IngestorEntityCapabilities::of(kind).instancing;
         if !capability.permits(declared) {
             return Err(Report::new(IngestorEntityDraftError::Instances));
         }
@@ -1192,11 +1196,11 @@ mod tests {
     use nervix_models::{
         CodecName, CreateStatement, HttpIngestorEntity, HttpRequestHeader, HttpRequestHeaderValue,
         IngestDeliveryKind, IngestQuiesceKind, IngestQuiesceOverflow, IngestStartPosition,
-        IngestorEntity, IngestorEntityKind, KafkaIngestor, KafkaIngestorEntity, KafkaOffsetMode,
-        Model, ModelKind, ModelName, MqttIngestMode, MqttIngestor, MqttIngestorEntity, MqttQos,
-        MqttSession, NatsIngestorEntity, NodeRef, PulsarIngestor, PulsarIngestorEntity,
-        PulsarSubscriptionOwnership, RedisIngestorEntity, RequestedResourceVersion, Statement,
-        WebsocketsIngestorEntity,
+        IngestorEntity, IngestorEntityCapabilities, IngestorEntityKind, KafkaIngestor,
+        KafkaIngestorEntity, KafkaOffsetMode, Model, ModelKind, ModelName, MqttIngestMode,
+        MqttIngestor, MqttIngestorEntity, MqttQos, MqttSession, NatsIngestorEntity, NodeRef,
+        PulsarIngestor, PulsarIngestorEntity, PulsarSubscriptionOwnership, RedisIngestorEntity,
+        RequestedResourceVersion, Statement, WebsocketsIngestorEntity,
     };
     use nervix_plexus::statement::parse_statement;
     use strum::IntoEnumIterator as _;
@@ -1219,8 +1223,7 @@ mod tests {
                 .iter()
                 .map(|mode| mode.phrase())
                 .collect::<Vec<_>>();
-            let declared = kind
-                .capabilities()
+            let declared = IngestorEntityCapabilities::of(kind)
                 .delivery
                 .iter()
                 .map(|delivery| delivery.kind.phrase())
@@ -1234,7 +1237,7 @@ mod tests {
         for kind in IngestorEntityKind::modeled() {
             let mut draft = IngestorEntityDraft::default();
             draft.choose_kind(kind);
-            for option in kind.capabilities().options {
+            for option in IngestorEntityCapabilities::of(kind).options {
                 if let nervix_models::OptionForm::Choice(choices) = option.form {
                     for choice in choices {
                         draft.choose_option(option.keywords, choice.name);
@@ -1257,7 +1260,7 @@ mod tests {
         let mut draft = IngestorEntityDraft::default();
         draft.choose_kind(kind);
         draft.select_reference(&NodeRef::new(
-            kind.capabilities().reference.model_kind(),
+            IngestorEntityCapabilities::of(kind).reference.model_kind(),
             source.reference().name().clone(),
         ));
         draft.delivery = Some(source.acknowledgement().kind());
@@ -1649,7 +1652,7 @@ mod tests {
     fn an_instance_draft_follows_transport_partitions_only_where_the_entity_offers_it() {
         let declared = nervix_models::IngestorInstances::PerTransportPartition;
         for kind in IngestorEntityKind::modeled() {
-            let capabilities = kind.capabilities();
+            let capabilities = IngestorEntityCapabilities::of(kind);
             if capabilities.option("INSTANCES").is_none() {
                 continue;
             }
@@ -1780,7 +1783,7 @@ mod tests {
     fn complete(kind: IngestorEntityKind) -> IngestorEntityDraft {
         let mut draft = IngestorEntityDraft::default();
         draft.choose_kind(kind);
-        let reference_kind = kind.capabilities().reference.model_kind();
+        let reference_kind = IngestorEntityCapabilities::of(kind).reference.model_kind();
         draft.select_reference(&NodeRef::new(
             reference_kind,
             ModelName::parse("source").assured("valid source name"),
@@ -1804,7 +1807,7 @@ mod tests {
             IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic)
             | IngestorEntityKind::Pulsar(PulsarIngestorEntity::Topic)
             | IngestorEntityKind::Mqtt(MqttIngestorEntity::Topic) => IngestDeliveryKind::NoAck,
-            _ => kind.capabilities().delivery[0].kind,
+            _ => IngestorEntityCapabilities::of(kind).delivery[0].kind,
         });
         draft.ack_max = "2".into();
         draft.batch_timeout = "1s".into();
@@ -1939,7 +1942,7 @@ mod tests {
             for choice in draft.available_quiesce().iter() {
                 let mut candidate = draft.clone();
                 candidate.quiesce = Some(*choice);
-                let capabilities = kind.capabilities();
+                let capabilities = IngestorEntityCapabilities::of(kind);
                 if capabilities.reference.endpoint_type().is_some() {
                     let quiesce = capabilities
                         .declared_quiesce(*choice)
@@ -2030,7 +2033,7 @@ mod tests {
         let kind = IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic);
         let mut draft = complete(kind);
         draft.consumer_group = "readers".into();
-        let capabilities = kind.capabilities();
+        let capabilities = IngestorEntityCapabilities::of(kind);
         let offsets = capabilities
             .options
             .iter()

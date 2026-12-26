@@ -860,17 +860,18 @@ static void test_boundary_public_enumeration_domains(void) {
     DOMAIN(nx_ack_window, NX_ACK_SEQUENTIAL, NX_ACK_PARALLEL);
     DOMAIN(nx_admission, NX_ADMISSION_OPEN, NX_ADMISSION_SUSPENDED);
     DOMAIN(nx_submission_result, NX_SUBMISSION_NOT_ADMITTED, NX_SUBMISSION_COMPLETED,
-        NX_SUBMISSION_PROCESSING_FAILED, NX_SUBMISSION_OUTCOME_UNKNOWN);
+        NX_SUBMISSION_ROW_OUTCOMES, NX_SUBMISSION_OUTCOME_UNKNOWN);
     DOMAIN(nx_submission_refusal, NX_REFUSAL_INVALID_BATCH, NX_REFUSAL_SUSPENDED, NX_REFUSAL_BUSY,
         NX_REFUSAL_DRAINING, NX_REFUSAL_PRODUCER_ENDED, NX_REFUSAL_CREDIT_EXCEEDED);
     DOMAIN(nx_batch_defect, NX_DEFECT_MALFORMED, NX_DEFECT_UNEXPECTED_MESSAGE,
         NX_DEFECT_COMPRESSED, NX_DEFECT_SCHEMA_MISMATCH, NX_DEFECT_NOT_ONE_BATCH,
         NX_DEFECT_TOO_MANY_ROWS, NX_DEFECT_TOO_LARGE, NX_DEFECT_INVALID_DATA);
-    DOMAIN(nx_processing_failure, NX_FAILURE_ACK_TIMED_OUT, NX_FAILURE_REJECTED);
-    DOMAIN(nx_submission_uncertainty, NX_UNCERTAINTY_INTERRUPTED, NX_UNCERTAINTY_OWNER_LOST,
-        NX_UNCERTAINTY_SESSION_LOST);
+    DOMAIN(nx_submission_row_result, NX_SUBMISSION_ROW_ACK_TIMED_OUT, NX_SUBMISSION_ROW_REJECTED,
+        NX_SUBMISSION_ROW_INTERRUPTED);
+    DOMAIN(nx_submission_uncertainty, NX_UNCERTAINTY_OWNER_LOST, NX_UNCERTAINTY_SESSION_LOST);
     DOMAIN(nx_inspection_column_scope, NX_INSPECTION_COLUMN_PARTITION, NX_INSPECTION_COLUMN_BRANCH,
-        NX_INSPECTION_COLUMN_STATE, NX_INSPECTION_COLUMN_ORDERING_KEY);
+        NX_INSPECTION_COLUMN_STATE, NX_INSPECTION_COLUMN_ORDERING_KEY,
+        NX_INSPECTION_COLUMN_CORRELATION_KEY);
     DOMAIN(nx_settlement, NX_SETTLEMENT_CONFIRMED, NX_SETTLEMENT_STALE_REFERENCE,
         NX_SETTLEMENT_WRONG_CONSUMER, NX_SETTLEMENT_INVALID_REASON, NX_SETTLEMENT_CONSUMER_ENDED);
     DOMAIN(nx_discarded_work_kind, NX_DISCARDED_UNDELIVERED_RECORDS, NX_DISCARDED_HELD_ROWS,
@@ -886,14 +887,14 @@ static void test_boundary_public_enumeration_domains(void) {
         NX_STOP_CUT_INGESTOR_PAUSE_BUFFER);
     DOMAIN(nx_stop_cut_reason, NX_STOP_CUT_REASON_ENFORCEMENT, NX_STOP_CUT_REASON_NOT_SAVED_YET,
         NX_STOP_CUT_REASON_SESSION_ENDED);
-    DOMAIN(nx_state_change_operation, NX_STATE_CHANGE_DELETE);
+    DOMAIN(nx_state_change_operation, NX_STATE_CHANGE_DELETE, NX_STATE_CHANGE_UPDATE);
     DOMAIN(nx_partition_change_outcome, NX_PARTITION_CHANGE_APPLIED, NX_PARTITION_CHANGE_CANCELLED,
         NX_PARTITION_CHANGE_FAILED);
     DOMAIN(nx_state_change_cancellation, NX_STATE_CHANGE_CANCELLATION_REQUESTED,
         NX_STATE_CHANGE_CANCELLATION_LIMIT_PASSED, NX_STATE_CHANGE_CANCELLATION_TARGET_CHANGED);
     DOMAIN(nx_state_change_failure, NX_STATE_CHANGE_FAILURE_CONDITION_FAILED,
         NX_STATE_CHANGE_FAILURE_ROWS_TOO_LARGE, NX_STATE_CHANGE_FAILURE_INTERRUPTED,
-        NX_STATE_CHANGE_FAILURE_REFUSED);
+        NX_STATE_CHANGE_FAILURE_REFUSED, NX_STATE_CHANGE_FAILURE_ASSIGNMENT_FAILED);
 }
 #undef DOMAIN
 
@@ -1273,22 +1274,27 @@ static bool suite_contains(const uint8_t *data, size_t length, const char *text)
     return false;
 }
 
+/* How many rows a SHOW ... STATE returned, all of them on its first page. */
+static uint64_t suite_state_rows(nx_session *session, const char *show) {
+    size_t mark = suite_mark();
+    nx_outcome *outcome = suite_completed(session, show);
+    nx_inspection *inspection = NULL;
+    suite_check(nx_outcome_inspection(outcome, &inspection));
+    HOLD(nx_inspection, inspection);
+    const uint8_t *name = NULL;
+    size_t name_len = 0, columns = 0, frames = 0;
+    uint64_t rows = 0;
+    bool table = nx_inspection_table(inspection, &name, &name_len, &rows, &columns, &frames);
+    suite_cleanup_to(mark);
+    REQUIRE(table);
+    return rows;
+}
+
 /* Rows reach a materialized relay's owner after their submission completes, so a read polls,
  * bounded at 30 seconds, until the owner reports the expected count. */
 static void suite_await_state_rows(nx_session *session, const char *show, uint64_t expected) {
     for (int attempt = 0; attempt < 120; ++attempt) {
-        size_t mark = suite_mark();
-        nx_outcome *outcome = suite_completed(session, show);
-        nx_inspection *inspection = NULL;
-        suite_check(nx_outcome_inspection(outcome, &inspection));
-        HOLD(nx_inspection, inspection);
-        const uint8_t *name = NULL;
-        size_t name_len = 0, columns = 0, frames = 0;
-        uint64_t rows = 0;
-        bool table = nx_inspection_table(inspection, &name, &name_len, &rows, &columns, &frames);
-        suite_cleanup_to(mark);
-        REQUIRE(table);
-        if (rows == expected) return;
+        if (suite_state_rows(session, show) == expected) return;
         struct timespec pause = {0, 250000000};
         nanosleep(&pause, NULL);
     }
@@ -1742,7 +1748,8 @@ static void test_stop_report_says_how_the_stop_ended_and_what_it_cut(void) {
 }
 
 /* Deduplicator c_seen has let one reading of each of four sensors through and remembers it in the
- * sensor's own branch. The first sensor's reading is zero. */
+ * sensor's own branch, where relay c_signals keeps the reading as its record. The first sensor's
+ * reading is zero. */
 static void suite_readings_seen_by_a_deduplicator(nx_session *session, const char *domain) {
     suite_completed(session, "CREATE SCHEMA c_signal ( sensor U32, reading I64 );");
     suite_completed(session, "CREATE SCHEMA c_sensor ( sensor U32 );");
@@ -1750,7 +1757,9 @@ static void suite_readings_seen_by_a_deduplicator(nx_session *session, const cha
     suite_completed(session,
         "CREATE PARAMETRIZER c_by_sensor SCHEMA c_sensor TTL 1h PARTITIONS 2 MAX BRANCHES 64 "
         "EVICT LRU;");
-    suite_completed(session, "CREATE RELAY c_signals SCHEMA c_signal PARAMETRIZED BY c_by_sensor;");
+    suite_completed(session,
+        "CREATE RELAY c_signals SCHEMA c_signal PARAMETRIZED BY c_by_sensor "
+        "WITH MATERIALIZED STATE LAST BY TIMESTAMP;");
     suite_completed(session, "CREATE RELAY c_fresh SCHEMA c_signal PARAMETRIZED BY c_by_sensor;");
     suite_completed(session,
         "CREATE CLIENT PRODUCER INGESTOR c_signals_in FROM SCHEMA c_signal "
@@ -1884,6 +1893,28 @@ static void test_state_change_report_says_what_each_partition_changed(void) {
     suite_check(nx_outcome_state_change(applied, &report));
     HOLD(nx_state_change_report, report);
     REQUIRE(suite_changed_rows(report, NX_PARTITION_CHANGE_APPLIED) == 1);
+
+    suite_await_state_rows(session,
+        "SHOW RELAY c_signals MATERIALIZED STATE record WHERE state.reading >= 0 FORMAT JSON;", 4);
+    /* Dividing by the reading fails for the sensor whose reading is zero, which keeps its record. */
+    nx_outcome *updated = suite_execute(session,
+        "UPDATE RELAY c_signals MATERIALIZED STATE record SET reading = 100 / state.reading;");
+    REQUIRE(nx_outcome_disposition(updated) == NX_DISPOSITION_FAILED);
+    report = NULL;
+    suite_check(nx_outcome_state_change(updated, &report));
+    HOLD(nx_state_change_report, report);
+    nx_state_change_report_entity(report, &kind, &kind_len, &name, &name_len);
+    REQUIRE(suite_equal(kind, kind_len, "RELAY") && suite_equal(name, name_len, "c_signals"));
+    nx_state_change_report_table(report, &name, &name_len);
+    REQUIRE(suite_equal(name, name_len, "record"));
+    REQUIRE(nx_state_change_report_operation(report) == NX_STATE_CHANGE_UPDATE);
+    REQUIRE(nx_state_change_report_failed_branch_count(report) == 1);
+    REQUIRE(nx_state_change_report_failed_branch(report, 0, &numbered, &failed_partition, &failure));
+    REQUIRE(failure == NX_STATE_CHANGE_FAILURE_ASSIGNMENT_FAILED);
+    REQUIRE(suite_state_rows(session,
+        "SHOW RELAY c_signals MATERIALIZED STATE record WHERE state.reading = 0 FORMAT JSON;") == 1);
+    REQUIRE(suite_state_rows(session,
+        "SHOW RELAY c_signals MATERIALIZED STATE record WHERE state.reading > 10 FORMAT JSON;") == 3);
 
     nx_outcome *other = suite_completed(session, "SHOW NODES;");
     nx_state_change_report *none = NULL;
@@ -2463,16 +2494,29 @@ static void suite_failing_junction(nx_session *session, const char *prefix) {
     suite_completed(session, query);
 }
 
+static void suite_assert_rejected_rows(const nx_submission_outcome *outcome) {
+    REQUIRE(nx_submission_outcome_result(outcome) == NX_SUBMISSION_ROW_OUTCOMES);
+    REQUIRE(nx_submission_outcome_row_count(outcome) == 2);
+    REQUIRE(nx_submission_outcome_incomplete_count(outcome) == 2);
+    for (uint32_t expected = 0; expected < 2; ++expected) {
+        uint32_t row = UINT32_MAX;
+        nx_submission_row_result result = NX_SUBMISSION_ROW_ACK_TIMED_OUT;
+        const uint8_t *message = NULL;
+        size_t length = 0;
+        suite_check(nx_submission_outcome_row(outcome, expected, &row, &result, &message, &length));
+        REQUIRE(row == expected);
+        REQUIRE(result == NX_SUBMISSION_ROW_REJECTED);
+        REQUIRE(message != NULL && length > 0 && length <= 256);
+    }
+}
+
 /* Submits one batch to `<prefix>_in` and settles it. The junction's route logged the failure of
  * every row instead of acknowledging it, so the batch was admitted and its acknowledgement failed
  * as rejected downstream. */
 static void suite_submit_failing(nx_producer *producer, uint32_t first) {
     uint64_t submission = suite_submit(producer, suite_build(producer, first));
     nx_submission_outcome *outcome = suite_rejoin(producer, submission);
-    REQUIRE(nx_submission_outcome_result(outcome) == NX_SUBMISSION_PROCESSING_FAILED);
-    nx_processing_failure failure = NX_FAILURE_ACK_TIMED_OUT;
-    suite_check(nx_submission_outcome_failure(outcome, &failure));
-    REQUIRE(failure == NX_FAILURE_REJECTED);
+    suite_assert_rejected_rows(outcome);
     suite_drop(outcome);
     suite_check(nx_producer_close(producer, suite_deadline(120000)));
 }
@@ -2705,10 +2749,13 @@ static void test_b14_take_or_release_each_submission_and_read_its_outcome_class(
     nx_submission_outcome_message(outcome, &message, &message_len);
     REQUIRE(message_len == 0);
     nx_submission_refusal refusal = NX_REFUSAL_BUSY;
-    nx_processing_failure failure = NX_FAILURE_ACK_TIMED_OUT;
+    uint32_t row = UINT32_MAX;
+    nx_submission_row_result result = NX_SUBMISSION_ROW_ACK_TIMED_OUT;
     nx_submission_uncertainty uncertainty = NX_UNCERTAINTY_OWNER_LOST;
     suite_kind(nx_submission_outcome_refusal(outcome, &refusal), NX_ERROR_TYPE);
-    suite_kind(nx_submission_outcome_failure(outcome, &failure), NX_ERROR_TYPE);
+    REQUIRE(nx_submission_outcome_row_count(outcome) == 0);
+    REQUIRE(nx_submission_outcome_incomplete_count(outcome) == 0);
+    suite_kind(nx_submission_outcome_row(outcome, 0, &row, &result, NULL, NULL), NX_ERROR_TYPE);
     suite_kind(nx_submission_outcome_uncertainty(outcome, &uncertainty), NX_ERROR_TYPE);
     suite_check(nx_producer_pending(producer, NULL, NULL, 0, &count));
     REQUIRE(count == 0);
@@ -2739,9 +2786,7 @@ static void test_b14_take_or_release_each_submission_and_read_its_outcome_class(
                                     suite_deadline(120000), &settlement));
     REQUIRE(settlement == NX_SETTLEMENT_CONFIRMED);
     outcome = suite_rejoin(producer, submission);
-    REQUIRE(nx_submission_outcome_result(outcome) == NX_SUBMISSION_PROCESSING_FAILED);
-    suite_check(nx_submission_outcome_failure(outcome, &failure));
-    REQUIRE(failure == NX_FAILURE_REJECTED);
+    suite_assert_rejected_rows(outcome);
     // ANCHOR_END: submission_classes
     submission = suite_submit(producer, suite_build(producer, 1407));
     outcome = NULL;

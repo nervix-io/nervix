@@ -425,12 +425,12 @@ Feature: Ingestor rate limits
       """
 
     Examples:
-      | cluster_size | operation     | select_destination                                                                             | change                                                                                                                 | confirmed_change                                              | after_change     |
-      | 1            | a stop        | the last command output owner is saved as placeholder "rate_followup_node"                     | STOP;                                                                                                                  | stopped domain '{{domain}}': every message in motion finished | START;           |
-      | 3            | a stop        | the last command output owner is saved as placeholder "rate_followup_node"                     | STOP;                                                                                                                  | stopped domain '{{domain}}': every message in motion finished | START;           |
+      | cluster_size | operation     | select_destination                                                                             | change                                                                                                                      | confirmed_change                                              | after_change     |
+      | 1            | a stop        | the last command output owner is saved as placeholder "rate_followup_node"                     | STOP;                                                                                                                       | stopped domain '{{domain}}': every message in motion finished | START;           |
+      | 3            | a stop        | the last command output owner is saved as placeholder "rate_followup_node"                     | STOP;                                                                                                                       | stopped domain '{{domain}}': every message in motion finished | START;           |
       | 1            | an alteration | the last command output owner is saved as placeholder "rate_followup_node"                     | ALTER RABBITMQ QUEUE INGESTOR limited SET RATE LIMIT 1 OF payload.bytes PER 1m BURST 15 SKIP; SHOW CREATE INGESTOR limited; | RATE LIMIT 1 OF payload.bytes PER 1m BURST 15 SKIP            | DESCRIBE DOMAIN; |
       | 3            | an alteration | the last command output owner is saved as placeholder "rate_followup_node"                     | ALTER RABBITMQ QUEUE INGESTOR limited SET RATE LIMIT 1 OF payload.bytes PER 1m BURST 15 SKIP; SHOW CREATE INGESTOR limited; | RATE LIMIT 1 OF payload.bytes PER 1m BURST 15 SKIP            | DESCRIBE DOMAIN; |
-      | 3            | a move        | a node other than placeholder "rate_source_owner" is saved as placeholder "rate_followup_node" | RELOCATE INGESTOR limited ONTO NODE {{rate_followup_node}} IGNORE PREFERENCES; DESCRIBE INGESTOR limited;              | {{rate_followup_node}}                                        | DESCRIBE DOMAIN; |
+      | 3            | a move        | a node other than placeholder "rate_source_owner" is saved as placeholder "rate_followup_node" | RELOCATE INGESTOR limited ONTO NODE {{rate_followup_node}} IGNORE PREFERENCES; DESCRIBE INGESTOR limited;                   | {{rate_followup_node}}                                        | DESCRIBE DOMAIN; |
 
   Scenario Outline: An MQTT topic in NO ACK consumes an unhandled throttled payload
     Given MQTT is running
@@ -1090,7 +1090,7 @@ Feature: Ingestor rate limits
       | us     | o-6      | 6      |
       | us     | o-7      | 7      |
       | us     | o-8      | 8      |
-    Then batch "second" fails processing because "rejected"
+    Then batch "second" reports only rows "1, 2, 3, 4" rejected
     And producer "orders" eventually reports admission "open"
     And within "30s" the relay subscription receives exactly one payload for each fragment set
       """
@@ -1133,7 +1133,7 @@ Feature: Ingestor rate limits
       | eu     | o-1      | 1      |
       | eu     | o-2      | 2      |
       | eu     | o-3      | 3      |
-    Then batch "oversized" fails processing because "rejected"
+    Then batch "oversized" reports only rows "1, 2, 3" rejected
     # The refused batch spent nothing, so the full allowance admits the next one at once.
     When producer "orders" submits batch "fitting" with rows
       | region | order_id | amount |
@@ -1939,15 +1939,15 @@ Feature: Ingestor rate limits
       """
 
     Examples:
-      | statement                                                                                                                                                                                                                                                                  | refusal                                                                                  |
-      | CREATE RABBITMQ QUEUE INGESTOR refused FROM rabbit_main QUEUE 'q' MODE NO ACK RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE SUSPEND DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;                                                       | In NO ACK the broker deletes a delivery when it sends it, so it cannot take one back     |
-      | CREATE MQTT TOPIC INGESTOR refused FROM mqtt_main TOPIC 't' SESSION PERSISTENT QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE SUSPEND DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE; | A message that was read cannot go back to its sender                                     |
-      | CREATE ZEROMQ PULL INGESTOR refused FROM zeromq_main MODE NO ACK RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE SUSPEND DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;                                                                   | A message that was read cannot go back to its sender                                     |
-      | CREATE SYSLOG LISTENER INGESTOR refused FROM syslog_main MODE NO ACK RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE SUSPEND DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;                                                               | A message that was read cannot go back to its sender                                     |
-      | CREATE NATS SUBJECT INGESTOR refused FROM nats_main SUBJECT 's' QUEUE GROUP 'g' INSTANCES 1 MODE NO ACK RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE DROP DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;                               | The server pushes every message and keeps none                                           |
-      | CREATE REDIS PUBSUB INGESTOR refused FROM redis_main CHANNEL 'c' MODE NO ACK RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE DROP DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;                                                          | The server pushes every message and keeps none                                           |
-      | CREATE WEBSOCKETS CONNECTION INGESTOR refused FROM ws_main MODE NO ACK RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE DROP DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;                                                                | The server pushes every message and keeps none                                           |
-      | CREATE CLIENT PRODUCER INGESTOR refused FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE SUSPEND TIMESTAMP NOW TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;            | Its batches cannot be answered per row yet                                               |
+      | statement                                                                                                                                                                                                                                                                                       | refusal                                                                              |
+      | CREATE RABBITMQ QUEUE INGESTOR refused FROM rabbit_main QUEUE 'q' MODE NO ACK RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE SUSPEND DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;                                                                             | In NO ACK the broker deletes a delivery when it sends it, so it cannot take one back |
+      | CREATE MQTT TOPIC INGESTOR refused FROM mqtt_main TOPIC 't' SESSION PERSISTENT QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE SUSPEND DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE; | A message that was read cannot go back to its sender                                 |
+      | CREATE ZEROMQ PULL INGESTOR refused FROM zeromq_main MODE NO ACK RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE SUSPEND DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;                                                                                          | A message that was read cannot go back to its sender                                 |
+      | CREATE SYSLOG LISTENER INGESTOR refused FROM syslog_main MODE NO ACK RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE SUSPEND DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;                                                                                      | A message that was read cannot go back to its sender                                 |
+      | CREATE NATS SUBJECT INGESTOR refused FROM nats_main SUBJECT 's' QUEUE GROUP 'g' INSTANCES 1 MODE NO ACK RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE DROP DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;                                                      | The server pushes every message and keeps none                                       |
+      | CREATE REDIS PUBSUB INGESTOR refused FROM redis_main CHANNEL 'c' MODE NO ACK RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE DROP DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;                                                                                 | The server pushes every message and keeps none                                       |
+      | CREATE WEBSOCKETS CONNECTION INGESTOR refused FROM ws_main MODE NO ACK RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE DROP DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;                                                                                       | The server pushes every message and keeps none                                       |
+      | CREATE CLIENT PRODUCER INGESTOR refused FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE SUSPEND TIMESTAMP NOW TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;                                   | Its batches cannot be answered per row yet                                           |
 
   Scenario Outline: A measured RATE LIMIT clause with PAUSE is refused on every PAUSE-capable ingestor type
     Given a 1 node nervix cluster is started
@@ -1978,9 +1978,9 @@ Feature: Ingestor rate limits
       """
 
     Examples:
-      | entity         | body                                                                                                                                 |
-      | KAFKA TOPIC    | kafka_main TOPIC 'orders' OFFSET BY DOMAIN MODE NO ACK                                                                               |
-      | PULSAR TOPIC   | pulsar_main TOPIC 'orders' SUBSCRIPTION 'sub' SHARED TYPE OWNED START AT EARLIEST MODE NO ACK                                        |
-      | RABBITMQ QUEUE | rabbit_main QUEUE 'orders' MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s                                      |
-      | NATS STREAM    | nats_main STREAM 'orders' CONSUMER 'reader' MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s                     |
-      | SQS QUEUE      | sqs_main QUEUE 'orders' MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s                                         |
+      | entity         | body                                                                                                             |
+      | KAFKA TOPIC    | kafka_main TOPIC 'orders' OFFSET BY DOMAIN MODE NO ACK                                                           |
+      | PULSAR TOPIC   | pulsar_main TOPIC 'orders' SUBSCRIPTION 'sub' SHARED TYPE OWNED START AT EARLIEST MODE NO ACK                    |
+      | RABBITMQ QUEUE | rabbit_main QUEUE 'orders' MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s                  |
+      | NATS STREAM    | nats_main STREAM 'orders' CONSUMER 'reader' MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s |
+      | SQS QUEUE      | sqs_main QUEUE 'orders' MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s                     |

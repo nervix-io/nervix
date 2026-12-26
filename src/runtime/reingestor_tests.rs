@@ -570,6 +570,7 @@ async fn reingestor_propagates_attached_ack_into_parametrized_entrypoint() {
             parametrized_entrypoints: HashMap::default(),
             endpoint_routes: HashMap::default(),
             node_tasks: HashMap::default(),
+            units_run_on_since: None,
             emitter_tasks: HashMap::default(),
             generator_tasks: HashMap::default(),
             reingestor_tasks: HashMap::default(),
@@ -1174,6 +1175,22 @@ impl BufferingReingestor {
             ),
         );
         if !unpublished_routing {
+            if required_state {
+                // The relay's state has its place on this node, so a read finds it absent rather
+                // than unplaced, and its publication announces state arrivals to `REQUIRED WAIT`.
+                publish_state_identity(
+                    &runtime,
+                    &domain,
+                    ModelKind::Relay,
+                    ModelName::from(&state_relay),
+                );
+                routing_snapshot.materialized_stream_reads = runtime
+                    .materialized_relay_publications(
+                        &domain,
+                        &routing_snapshot.materialized_stream_specs,
+                        &HashMap::default(),
+                    );
+            }
             let (execution_shutdown, _) = watch::channel(false);
             runtime.install_domain_execution(
                 &domain,
@@ -1190,6 +1207,7 @@ impl BufferingReingestor {
                     parametrized_entrypoints: HashMap::default(),
                     endpoint_routes: HashMap::default(),
                     node_tasks: HashMap::default(),
+                    units_run_on_since: None,
                     emitter_tasks: HashMap::default(),
                     generator_tasks: HashMap::default(),
                     reingestor_tasks: HashMap::default(),
@@ -1199,16 +1217,6 @@ impl BufferingReingestor {
                     tasks: Vec::new(),
                 },
             );
-            if required_state {
-                // The relay's state has its place on this node, so a read finds it absent rather
-                // than unplaced.
-                publish_state_identity(
-                    &runtime,
-                    &domain,
-                    ModelKind::Relay,
-                    ModelName::from(&state_relay),
-                );
-            }
         }
         let (shutdown_tx, _) = watch::channel(false);
         let broadcast = RelayBroadcast::with_capacity(nonzero_capacity(4));
@@ -1305,6 +1313,60 @@ impl BufferingReingestor {
     /// The reingestor, as the drop that destroys it names it.
     fn node(&self) -> NodeRef {
         NodeRef::new(ModelKind::Reingestor, &self.reingestor)
+    }
+
+    /// The owner of what the relay `profiles` materializes in this fixture.
+    fn profiles(&self) -> MaterializedRelayStateOriginator {
+        let relay = named::<RelayName>("profiles");
+        let placement = self
+            .runtime
+            .owner_state_placement_for_unit(
+                &self.domain,
+                RuntimeStateKind::MaterializedRelay,
+                ModelKind::Relay,
+                &relay,
+                Unit::SINGLE,
+                None,
+            )
+            .assured("the fixture published the identity of the relay's state");
+        let schema = self
+            .runtime
+            .domain_routing(&self.domain)
+            .assured("the fixture installed its domain's routing")
+            .load()
+            .materialized_stream_specs
+            .get(&relay)
+            .assured("the fixture declares the materialized relay")
+            .schema
+            .clone();
+        self.runtime
+            .replicated_materialized_stream_state(placement, schema, None, Vec::new(), None)
+            .originator
+            .take()
+            .assured("a relay without an assigned owner originates its state here")
+    }
+
+    /// Publishes the row that satisfies the `profiles` materialized state dependency.
+    async fn publish_profile(&self, profiles: &mut MaterializedRelayStateOriginator) {
+        let schema = test_schema(&[("status", ParseAsType::String)]);
+        let row = schema
+            .batch_from_test_rows([[(
+                "status".to_string(),
+                RuntimeValue::String("ready".to_string()),
+            )]])
+            .assured("the row matches the profiles schema")
+            .runtime_row(
+                0,
+                crate::runtime_schema::RuntimeRecordMetadata::from_ingested_at_watermarks(
+                    Timestamp::from_unix_nanos(1),
+                    Timestamp::from_unix_nanos(1),
+                ),
+            )
+            .assured("the batch has its one row");
+        self.runtime
+            .apply_materialized_stream_records(profiles, &None, [row])
+            .await
+            .assured("the fixture owns the state it writes");
     }
 
     /// Drops the reingestor through its coordinator, as a `DROP` does, and keeps what the drop
@@ -2332,6 +2394,7 @@ async fn reingestor_output_without_an_entrypoint_fails_its_input_as_an_internal_
             parametrized_entrypoints: HashMap::default(),
             endpoint_routes: HashMap::default(),
             node_tasks: HashMap::default(),
+            units_run_on_since: None,
             emitter_tasks: HashMap::default(),
             generator_tasks: HashMap::default(),
             reingestor_tasks: HashMap::default(),
@@ -2423,6 +2486,177 @@ async fn reingestor_output_without_an_entrypoint_fails_its_input_as_an_internal_
         .await
         .expect("reingestor should stop after its shutdown")
         .expect("reingestor task should not panic");
+}
+
+/// While its domain runs, a reingestor waiting on `REQUIRED WAIT` leaves later batches in its
+/// input relay. Once the domain stops on every node, it drains those queued batches into its
+/// ordered `REQUIRED WAIT` queue and answers force-flushes. Calling the stop off restores
+/// backpressure, and when state arrives every batch is delivered in strict arrival order.
+#[nervix_primitives::test]
+async fn a_reingestor_waiting_for_required_state_drains_queued_input_only_while_stopping_and_preserves_order_on_cancel()
+ {
+    let mut reingestor = BufferingReingestor::start_with(BufferingReingestorSetup {
+        flush: FlushPolicy::Immediate,
+        required_state: true,
+        ..BufferingReingestorSetup::default()
+    });
+    let mut profiles = reingestor.profiles();
+    let first = reingestor.deliver(1).await;
+    timeout(Duration::from_secs(10), async {
+        while reingestor.output_counters.parked_work() == 0 {
+            nervix_primitives::task::consume_budget().await;
+            nervix_primitives::task::yield_now().await;
+        }
+    })
+    .await
+    .assured("the first batch parks on required state");
+
+    let second = reingestor.deliver(2).await;
+    let third = reingestor.deliver(3).await;
+    for _ in 0..64 {
+        nervix_primitives::task::consume_budget().await;
+        nervix_primitives::task::yield_now().await;
+    }
+    assert_eq!(
+        reingestor.output_counters.parked_work(),
+        1,
+        "a running domain's reingestor leaves queued input in its relay while waiting for state"
+    );
+
+    reingestor
+        .clock_lifecycle
+        .mark_node_saving(DomainStopping::EveryNode);
+    timeout(Duration::from_secs(10), async {
+        while reingestor.output_counters.parked_work() < 3 {
+            nervix_primitives::task::consume_budget().await;
+            nervix_primitives::task::yield_now().await;
+        }
+    })
+    .await
+    .assured("a stopping domain's reingestor drains queued batches into REQUIRED WAIT");
+
+    reingestor.runtime.force_flush_domain(&reingestor.domain);
+    timeout(Duration::from_secs(10), async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let pending = reingestor
+                .runtime
+                .inner
+                .force_flush_by_domain
+                .get(&reingestor.domain)
+                .map(|force_flush| force_flush.pending())
+                .unwrap_or_default();
+            if pending == 0 {
+                break;
+            }
+            nervix_primitives::task::yield_now().await;
+        }
+    })
+    .await
+    .assured("a reingestor parked on REQUIRED WAIT completes force-flush generations");
+
+    reingestor
+        .clock_lifecycle
+        .mark_node_saving(DomainStopping::Nowhere);
+    for _ in 0..32 {
+        nervix_primitives::task::consume_budget().await;
+        nervix_primitives::task::yield_now().await;
+    }
+    let fourth = reingestor.deliver(4).await;
+    for _ in 0..64 {
+        nervix_primitives::task::consume_budget().await;
+        nervix_primitives::task::yield_now().await;
+    }
+    assert_eq!(
+        reingestor.output_counters.parked_work(),
+        3,
+        "a cancelled stop restores backpressure until required state arrives"
+    );
+
+    reingestor.publish_profile(&mut profiles).await;
+    let mut delivered = Vec::new();
+    while delivered.len() < 4 {
+        let output = timeout(Duration::from_secs(10), reingestor.output_rx.recv())
+            .await
+            .assured("state arrival releases every queued batch")
+            .assured("the route stays open");
+        delivered.extend(user_ids(&output));
+        output.ack_success();
+    }
+    assert_eq!(
+        delivered,
+        vec![
+            RuntimeValue::U32(1),
+            RuntimeValue::U32(2),
+            RuntimeValue::U32(3),
+            RuntimeValue::U32(4),
+        ],
+        "batches resume in strict arrival order after a cancelled stop"
+    );
+    for completion in [first, second, third, fourth] {
+        assert_heard_done(completion).await;
+    }
+    assert_eq!(reingestor.output_counters.parked_work(), 0);
+    reingestor
+        .shutdown_tx
+        .send(true)
+        .assured("shutdown receiver stays open");
+    timeout(Duration::from_secs(10), reingestor.task.into_task())
+        .await
+        .assured("reingestor stops cleanly")
+        .assured("reingestor task does not panic");
+}
+
+/// Once teardown freezes a reingestor's `REQUIRED WAIT` queue before recording its cuts, state
+/// that arrives afterwards does not release parked batches into the tearing-down graph; shutdown
+/// negatively acknowledges them so they are never both delivered and listed as cut.
+#[nervix_primitives::test]
+async fn a_reingestor_frozen_for_teardown_never_resumes_parked_required_wait() {
+    let mut reingestor = BufferingReingestor::start_with(BufferingReingestorSetup {
+        flush: FlushPolicy::Immediate,
+        required_state: true,
+        ..BufferingReingestorSetup::default()
+    });
+    let mut profiles = reingestor.profiles();
+    let completion = reingestor.deliver(1).await;
+    timeout(Duration::from_secs(10), async {
+        while reingestor.output_counters.parked_work() == 0 {
+            nervix_primitives::task::consume_budget().await;
+            nervix_primitives::task::yield_now().await;
+        }
+    })
+    .await
+    .assured("the batch parks on required state");
+
+    reingestor.task.freeze_required_waits();
+    reingestor.publish_profile(&mut profiles).await;
+    reingestor.runtime.force_flush_domain(&reingestor.domain);
+    for _ in 0..64 {
+        nervix_primitives::task::consume_budget().await;
+        nervix_primitives::task::yield_now().await;
+    }
+    assert!(
+        reingestor.output_rx.try_recv().is_err(),
+        "a frozen reingestor never releases parked batches after cuts are recorded"
+    );
+    assert_eq!(reingestor.output_counters.parked_work(), 1);
+
+    reingestor
+        .shutdown_tx
+        .send(true)
+        .assured("shutdown receiver stays open");
+    timeout(Duration::from_secs(10), reingestor.task.into_task())
+        .await
+        .assured("reingestor stops on shutdown")
+        .assured("reingestor task does not panic");
+    assert!(reingestor.output_rx.try_recv().is_err());
+    assert!(matches!(
+        timeout(Duration::from_secs(10), completion.wait())
+            .await
+            .assured("cut batch resolves its acknowledgement"),
+        AckOutcome::NoAck(_)
+    ));
+    assert_eq!(reingestor.output_counters.parked_work(), 0);
 }
 
 #[cfg(feature = "shuttle")]

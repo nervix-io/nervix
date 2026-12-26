@@ -728,6 +728,21 @@ impl Serialize for CborArrowValue<'_> {
                     .map_err(serde::ser::Error::custom)?;
                 serializer.serialize_bytes(array.value(self.value.row_index))
             }
+            // CBOR uses native floats even in a schema whose program-facing JSON needs exact text.
+            ParseAsType::F32 => {
+                let array = self
+                    .value
+                    .typed::<arrow_array::Float32Array>()
+                    .map_err(serde::ser::Error::custom)?;
+                serializer.serialize_f32(array.value(self.value.row_index))
+            }
+            ParseAsType::F64 => {
+                let array = self
+                    .value
+                    .typed::<arrow_array::Float64Array>()
+                    .map_err(serde::ser::Error::custom)?;
+                serializer.serialize_f64(array.value(self.value.row_index))
+            }
             ParseAsType::Duration => self.serialize_duration(serializer),
             ParseAsType::Decimal(digits) => self.serialize_decimal(*digits, serializer),
             ParseAsType::Array { .. } | ParseAsType::Vec { .. } => {

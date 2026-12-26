@@ -180,7 +180,10 @@ impl UnitAllowance {
             return IngestorReadBudget::Take(window);
         }
         let now = Instant::now();
-        match self.limiter.unit_capacity_at(&self.bound.pause_clauses, now) {
+        match self
+            .limiter
+            .unit_capacity_at(&self.bound.pause_clauses, now)
+        {
             Ok(UnitCapacity::Available(units)) => {
                 let units: usize = units.get().arch_into();
                 let units = NonZeroUsize::new(units)

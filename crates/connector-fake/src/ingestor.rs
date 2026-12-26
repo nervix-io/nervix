@@ -244,6 +244,11 @@ pub struct FakeIngestor {
     pub observations: Arc<Mutex<IngestorObservations>>,
 }
 
+impl ConnectorDeclarations for FakeIngestor {
+    const DEFINED_NAMES: ConnectorDefinedNames =
+        nervix_models::defined_names(nervix_models::ConnectorKind::Kafka);
+}
+
 #[async_trait]
 impl IngestorConnector for FakeIngestor {
     const KIND: nervix_models::IngestorEntityKind =

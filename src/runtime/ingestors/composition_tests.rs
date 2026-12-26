@@ -277,7 +277,10 @@ async fn a_node_without_its_resolver_refuses_exactly_the_entities_that_declare_t
                 .runtime
                 .compose_ingestor(Plan::opening(ingestor), node.ingestor())
                 .await;
-            let required = $entity::KIND.capabilities().host.resolver.is_required();
+            let required = nervix_models::IngestorEntityCapabilities::of($entity::KIND)
+                .host
+                .resolver
+                .is_required();
             match composed {
                 Ok(_start) => assert!(!required, "{}", $entity::KIND),
                 Err(report) => {

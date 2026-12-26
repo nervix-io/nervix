@@ -66,6 +66,27 @@ impl Runtime {
             return Self::answer_lifecycle_request(placement, lifecycle, store, after);
         }
         if let Some(state) = request.state.as_ref()
+            && let ReplicatedState::Inferencer(state) = state.as_ref()
+        {
+            // An inferencer publishes after every batch that advanced its tensors, so its newest
+            // generation moves on while its replicas ask. Each is told of a copy as new as its own
+            // question, and the state keeps that copy until the replica has fetched it.
+            self.inner
+                .fault_injection
+                .wait_for_held_branch_state_writes()
+                .await;
+            let described = state
+                .describe_newest(
+                    request.asked_by.as_ref(),
+                    after,
+                    store,
+                    &self.inner.executor,
+                )
+                .await
+                .change_context_lazy(capture)?;
+            return Ok(described.map(CheckpointSource::stored));
+        }
+        if let Some(state) = request.state.as_ref()
             && let ReplicatedState::WasmProcessor(state) = state.as_ref()
         {
             // A guest saves after every callback, so its newest save moves on while its replicas

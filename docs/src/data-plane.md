@@ -71,9 +71,8 @@ hot-path runtime is never replicated.
 
 Subscription delivery observes relay fan-out, independently of the materialized state task that
 consumes its own queued batches. Receiving a row through a subscription does not establish that
-an inspection can already read that row or that a prior inspection continuation has become stale.
-A reader requiring a particular materialized publication observes that row through the owner-side
-inspection before relying on its changed cut.
+a state read already shows it. A reader that needs a particular row in the materialized state reads
+until the state shows it.
 
 Nervix is not a durable event log for every in-flight row. If hot-path message or ACK state is lost, external systems and ingestors react according to their delivery mode, offsets, and retry policy.
 
@@ -121,9 +120,9 @@ The relay owner holds a dispatch permit while it selects and fans out to attache
 schedule swap has already closed that gate before a buffered batch begins fan-out, the batch waits
 for the swap and then fans out to the consumers the swap published. A sibling attached consumer on
 the old node therefore never completes the ingestor ACK while a moving consumer is absent from the
-owner's routes, and the swap refuses nothing the relay accepted. Only an owner that is itself
-stopping while a swap holds its batch fails the batch's ACKs, because it cannot wait for a swap
-that waits for it to stop.
+owner's routes, and the swap refuses nothing the relay accepted. An owner the swap itself ends
+cannot wait for the swap that waits for it. It hands on every batch its buffer holds before it ends,
+along the routes it still has, and only then do the relay's consumers on this node stop.
 
 A batch that a relay owner routes to another node for its attached consumers carries record
 acknowledgements for them. If no attached consumer of the relay runs on that node when the batch
@@ -183,20 +182,22 @@ This design keeps latency low and avoids turning the runtime into a transactiona
 
 ## Operator State Pages
 
-Materialized relay inspection captures admitted shared Arrow row views from the published
-unit index. It preserves the existing assignment barrier: branch membership is fixed while the
-views are copied, while replacements of established records may proceed. Row watermarks strictly
-increase for an accepted replacement. Each captured-cut fingerprint therefore includes every source
-lifetime, source stamps, branch identity and both captured watermarks; a row changed during
-capture cannot silently reuse an earlier cut. Source lifetime numbers belong to the Runtime and
-are assigned once when state is constructed, without adding per-record work or ambient atomics.
-Inspection charges its row-view metadata against the finite Bulk budget;
-backup archive grouping metadata and its staging ceiling do not constrain an operator capture.
-Backup capture keeps its own grouping reservation and staging bound.
+`SHOW RELAY ... MATERIALIZED STATE` reads what the relay's task has published and never holds that
+task up. The owner walks the unit's branches in the order of their keys, over the partition's
+published [branch table](branch-owned-runtime.md#the-branch-table), and looks one branch at a time
+up in the unit's published index. What it finds there is an immutable view of one Arrow row, which
+the task replaces whole when a newer record arrives. So a page shows each branch as it is when its
+turn comes. It takes no assignment barrier, captures no unit whole and copies none of the rows it
+only passes. The number that tells one constructed state from the next belongs to the Runtime and is
+assigned once, when the state is built, without per-record work or an ambient atomic. [State
+Inspection](state-inspection.md#the-order-of-a-read) owns the order, the positions and the
+continuations.
 
-The owner scans and selects under the bounded Bulk executor, applies the resolved selector and
-row/byte budget before sending, and carries selected columns using the native snapshot container.
-Geometric row-view/source metadata growth is admitted before allocation, and stored pages retain
-their decoded-column admission. No row maps or scalar payload copies are introduced. Dependency and
-generator full-snapshot reads retain their separate production path and verified-generation reuse.
-Only the session reporting boundary converts captured columns to the shared typed Row encoding.
+A page charges the bulk class for the rows it takes, before it gathers their columns, and ends where
+the free memory does ([Bounds And Memory](state-inspection.md#bounds-and-memory)). The selected
+columns cross the interconnect as Arrow bodies, and only the session's reporting boundary converts
+them to the shared typed Row encoding: no row map and no scalar copy of a payload is made on the
+way. A unit without a live state, as in a stopped domain, is read from its stored copy, whose
+columns are admitted before they are decoded. Dependency and generator reads of a whole snapshot
+keep their own production path and reuse verified generations, and a backup capture keeps its own
+grouping reservation and staging bound.

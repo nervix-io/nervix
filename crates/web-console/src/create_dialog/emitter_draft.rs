@@ -16,8 +16,8 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_models::{
     AckMode, CodecName, CreateEmitter, EmitterBatchLegality, EmitterBatchPolicy, EmitterBody,
-    EmitterBodyForm, EmitterName, InputCollectPolicy, ModelKind, NodeRef, ProcessorInputWhere,
-    ProcessorInputs, RouteConstruction,
+    EmitterBodyForm, EmitterEntityCapabilities, EmitterName, InputCollectPolicy, ModelKind,
+    NodeRef, ProcessorInputWhere, ProcessorInputs, RouteConstruction,
 };
 use nervix_plexus::parse_expression;
 use thiserror::Error;
@@ -106,22 +106,26 @@ impl EmitterDraft {
         let Some(kind) = self.destination.kind else {
             return false;
         };
-        kind.capabilities().instancing.refusal(kind).is_none()
+        EmitterEntityCapabilities::of(kind)
+            .instancing
+            .refusal(kind)
+            .is_none()
     }
 
     pub(super) fn choose_kind(&mut self, kind: nervix_models::EmitterEntityKind) {
         if self.destination.kind == Some(kind) {
             return;
         }
+        let capabilities = EmitterEntityCapabilities::of(kind);
         self.destination = EmitterDestinationDraft {
             kind: Some(kind),
             ..EmitterDestinationDraft::default()
         };
         self.codec = None;
-        if kind.capabilities().instancing.refusal(kind).is_some() {
+        if capabilities.instancing.refusal(kind).is_some() {
             self.instances.clear();
         }
-        self.body = match kind.capabilities().body {
+        self.body = match capabilities.body {
             EmitterBodyForm::Codec => Some(BodyChoice::Codec),
             EmitterBodyForm::CodecOrWithoutBody => None,
             EmitterBodyForm::Values => Some(BodyChoice::Values),
@@ -131,10 +135,7 @@ impl EmitterDraft {
         self.invocations.clear();
         self.envelope = EnvelopeDraft::default();
         self.batch = BatchDraft {
-            enabled: matches!(
-                kind.capabilities().batch,
-                EmitterBatchLegality::Required { .. }
-            ),
+            enabled: matches!(capabilities.batch, EmitterBatchLegality::Required { .. }),
             ..BatchDraft::default()
         };
         self.inherit = if matches!(self.body, Some(BodyChoice::Values)) {

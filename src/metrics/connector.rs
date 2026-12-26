@@ -205,7 +205,10 @@ impl ConnectorInteractionMetrics {
                         selector: EmitterInteractions::selector(&values),
                         payloads: self.payloads.emitter(&values),
                         outcomes: self.outcomes.emitter(&values),
-                        events: self.events.emitter(&values, kind.capabilities().events),
+                        events: self.events.emitter(
+                            &values,
+                            nervix_models::EmitterEntityCapabilities::of(kind).events,
+                        ),
                         publish: OperationMetrics::register(
                             self,
                             &values,

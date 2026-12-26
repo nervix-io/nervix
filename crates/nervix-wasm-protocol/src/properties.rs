@@ -81,7 +81,7 @@ fn bolero_corrupt_messages_validate_sizes_offsets_and_counts() {
         });
 }
 
-fn encoded_type(kind: u8) -> Vec<u8> {
+fn encoded_type(kind: u8, decimal_precision: u8, decimal_scale: u8) -> Vec<u8> {
     let mut builder = FlatBufferBuilder::new();
     let ty = wire::ProcessorType::create(
         &mut builder,
@@ -89,6 +89,8 @@ fn encoded_type(kind: u8) -> Vec<u8> {
             kind: wire::ProcessorTypeKind(kind),
             element: None,
             array_len: 0,
+            decimal_precision,
+            decimal_scale,
         },
     );
     let name = builder.create_string("field");
@@ -172,7 +174,7 @@ fn bolero_message_tags_and_column_descriptors_fail_typed() {
         let mut values = WasmValues::new(bytes);
         let tag = values.entropy().byte();
         for kind in [tag,13,14,16,17,255] {
-            let encoded = encoded_type(kind);
+            let encoded = encoded_type(kind, 0, 0);
             match BranchInit::decode(&encoded) {
                 Ok(init) => {
                     assert!(kind<=16 && kind!=13 && kind!=14);
@@ -180,9 +182,20 @@ fn bolero_message_tags_and_column_descriptors_fail_typed() {
                 }
                 Err(error) => match kind {
                     13|14 => assert!(matches!(error.current_context(),ProtocolError::MissingElementType { .. })),
+                    17 => assert!(matches!(error.current_context(), ProtocolError::InvalidDecimalDigits { precision: 0, scale: 0 })),
                     _ => assert!(matches!(error.current_context(),ProtocolError::UnknownEnum { kind:"processor type",value } if *value==kind)),
                 },
             }
+        }
+        let precision = values.entropy().byte();
+        let scale = values.entropy().byte();
+        let encoded = encoded_type(wire::ProcessorTypeKind::Decimal.0, precision, scale);
+        if (1..=76).contains(&precision) && scale <= precision {
+            let init = BranchInit::decode(&encoded).assured("valid decimal digits decode");
+            assert_eq!(BranchInit::decode(&init.encode()).assured("decimal digits reencode"), init);
+        } else {
+            let error = BranchInit::decode(&encoded).expect_err("invalid digits are not a decimal type");
+            assert!(matches!(error.current_context(), ProtocolError::InvalidDecimalDigits { precision: found_precision, scale: found_scale } if *found_precision == precision && *found_scale == scale));
         }
         for source in [tag,0,1,2,3,255] {
             let index = u32::try_from(values.entropy().boundary_biased(1..=u64::from(u32::MAX)))
@@ -247,6 +260,7 @@ fn bolero_malformed_messages_fail_typed_within_bounds() {
                             | ProtocolError::UnexpectedPayload { .. }
                             | ProtocolError::UnknownEnum { .. }
                             | ProtocolError::MissingElementType { .. }
+                            | ProtocolError::InvalidDecimalDigits { .. }
                     )),
                 }
                 match GuestSnapshot::decode(input) {
@@ -274,6 +288,7 @@ fn bolero_malformed_messages_fail_typed_within_bounds() {
                             error.current_context(),
                             ProtocolError::UnknownEnum { .. }
                                 | ProtocolError::MissingElementType { .. }
+                                | ProtocolError::InvalidDecimalDigits { .. }
                         )),
                     },
                     Err(error) => assert!(matches!(
