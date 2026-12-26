@@ -52,6 +52,11 @@ pub(super) use routed::{RemoteRuntimeConsumer, RoutedDelivery, routed_payload};
 #[path = "relay_boundary_owner_delivery.rs"]
 mod owner_delivery;
 pub(super) use owner_delivery::{OwnerDelivery, OwnerEntry};
+#[path = "relay_boundary_swap_handoff.rs"]
+mod swap_handoff;
+pub(super) use swap_handoff::{
+    DeferredLocalAdmission, DeferredOwnerDeliveries, LostOwnerHandoffGuard,
+};
 #[path = "relay_boundary_hand_on.rs"]
 mod hand_on;
 #[cfg(test)]
@@ -147,6 +152,10 @@ pub(super) struct RelayBoundaryServices {
     /// Record ACK roots retain this domain drain tracker after the relay service's borrow ends.
     pub(super) domain_ack_tracker: Arc<AckRootTracker>,
     channels: RelayChannels,
+    /// Deferred owner deliveries shared across repartitions of this relay on this node.
+    pub(super) deferred_owner_deliveries: Arc<DeferredOwnerDeliveries>,
+    /// Epoch of this `RelayBoundaryServices` instance within `deferred_owner_deliveries`.
+    pub(super) deferred_services_epoch: u64,
     /// Whether the last change to this node's attached consumers of the relay was a drop that
     /// removed some. A batch the relay's owner on another node routed here for a consumer the drop
     /// destroyed, before that owner applied the drop, finds no attached consumer: its share is
@@ -1388,6 +1397,31 @@ impl RelayBoundaryServices {
         partitioning: RelayPartitioning,
         domain_ack_tracker: Arc<AckRootTracker>,
     ) -> Self {
+        Self::with_deferred_handoff(
+            fanout,
+            attached_runtime_consumer_count,
+            detached_runtime_consumer_count,
+            remote_runtime_consumers,
+            remote_dispatcher,
+            partitioning,
+            domain_ack_tracker,
+            Arc::new(DeferredOwnerDeliveries::default()),
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_deferred_handoff(
+        fanout: RelayBoundaryFanout,
+        attached_runtime_consumer_count: usize,
+        detached_runtime_consumer_count: usize,
+        remote_runtime_consumers: Vec<RemoteRuntimeConsumer>,
+        remote_dispatcher: Option<StdArc<RemoteDispatcher>>,
+        partitioning: RelayPartitioning,
+        domain_ack_tracker: Arc<AckRootTracker>,
+        deferred_owner_deliveries: Arc<DeferredOwnerDeliveries>,
+        deferred_services_epoch: u64,
+    ) -> Self {
         let unit_runtime_consumers = partitioning
             .units()
             .into_iter()
@@ -1422,6 +1456,8 @@ impl RelayBoundaryServices {
             owners: ArcSwap::from_pointee(RelayOwnerRoutes::default()),
             domain_ack_tracker,
             channels: RelayChannels::for_units(&partitioning.units()),
+            deferred_owner_deliveries,
+            deferred_services_epoch,
             attached_consumers_dropped: AtomicBool::new(false),
             dropped: AtomicBool::new(false),
         }
@@ -1432,6 +1468,7 @@ impl RelayBoundaryServices {
     /// gone or closed reads the mark set.
     pub(super) fn mark_dropped(&self) {
         self.dropped.store(true, Ordering::SeqCst);
+        self.deferred_owner_deliveries.mark_dropped();
     }
 
     /// Whether a drop removed the relay, so a batch that still reaches it counts as done.
@@ -1490,7 +1527,8 @@ impl RelayBoundaryServices {
         )
     )]
     pub(super) fn repartitioned(&self, partitioning: RelayPartitioning) -> Self {
-        let services = Self::new(
+        let epoch = self.deferred_owner_deliveries.allocate_repartition_epoch();
+        let services = Self::with_deferred_handoff(
             self.fanout.clone(),
             0,
             0,
@@ -1498,6 +1536,8 @@ impl RelayBoundaryServices {
             self.remote_dispatcher.clone(),
             partitioning,
             self.domain_ack_tracker.clone(),
+            self.deferred_owner_deliveries.clone(),
+            epoch,
         );
         services.replace_owner_routes(self.owners.load().as_ref().clone());
         services
@@ -1525,6 +1565,46 @@ impl RelayBoundaryServices {
         // Routes that keep every owner still take the revision that confirmed them, which the
         // deliveries that follow them name.
         self.owners.store(StdArc::new(routes));
+        self.deferred_owner_deliveries.notify_routes_changed();
+    }
+
+    /// The remote-owned units of this relay whose owners change under `routes` (excluding units
+    /// `leaving` this node).
+    pub(super) fn moved_remote_owners(
+        &self,
+        routes: &RelayOwnerRoutes,
+        leaving: &BTreeSet<Unit>,
+        local_node_id: &ClusterNodeName,
+    ) -> Vec<(Unit, ClusterNodeName)> {
+        let mut moved = Vec::new();
+        for unit in self.owners.load().changed_units(routes) {
+            if leaving.contains(&unit) {
+                continue;
+            }
+            if let Some(current_owner) = self.owner_of(unit)
+                && current_owner.node != *local_node_id
+            {
+                moved.push((unit, current_owner.node));
+            }
+        }
+        moved
+    }
+
+    /// Reopens fresh routing generations for units whose preceding generations were fenced during
+    /// a forced-recovery swap that later failed and rolled back, while the swap's gates are still
+    /// held closed.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "failed swap rollback restores live channels for previously fenced units"
+        )
+    )]
+    pub(super) fn reopen_fenced_routes(&self, units: &[Unit]) {
+        if units.is_empty() {
+            return;
+        }
+        self.channels.replace_owner_of(units);
     }
 
     /// A committed forced move cannot drain through its fenced former owner. Retire only a
@@ -1549,7 +1629,7 @@ impl RelayBoundaryServices {
         routes: &RelayOwnerRoutes,
         consumers: &[RemoteRuntimeConsumer],
         leaving: &BTreeSet<Unit>,
-    ) {
+    ) -> Vec<Unit> {
         let mut moved_owners = self.owners.load().changed_units(routes);
         moved_owners.retain(|unit| !leaving.contains(unit));
         let installed_consumers = self.remote_runtime_consumers.load();
@@ -1569,6 +1649,7 @@ impl RelayBoundaryServices {
         );
         self.channels
             .fence_routing_of(&changed, &moved_owners, &removed_consumers);
+        changed
     }
 
     /// Withdraws every consumer and subscriber node of the units `leaving` names from their owners
@@ -1624,6 +1705,16 @@ impl RelayBoundaryServices {
             (None, None) => true,
             (Some(_), None) | (None, Some(_)) => false,
         }
+    }
+
+    /// Whether this node owns `unit` under the installed owner routes.
+    pub(super) fn is_owned_locally(&self, unit: Unit) -> bool {
+        self.is_owned_by(
+            self.remote_dispatcher
+                .as_deref()
+                .map(RemoteDispatcher::local_node_id),
+            unit,
+        )
     }
 
     /// The owner of `unit` on the installed route, when a schedule places it.
@@ -1686,6 +1777,8 @@ impl RelayBoundaryServices {
     }
 
     pub(super) fn retire_channels(&self) {
+        self.deferred_owner_deliveries
+            .retire_if_current(self.deferred_services_epoch);
         self.channels.retire_all();
     }
 
@@ -1717,6 +1810,13 @@ impl RelayBoundaryServices {
         unit: Unit,
         entry: OwnerEntry,
     ) -> RelayDispatchResult {
+        if entry == OwnerEntry::Produced {
+            // Preserve per-branch FIFO order after a dead-owner swap without holding any relay
+            // gate permit while deferred batches drain into the replacement owner.
+            self.deferred_owner_deliveries
+                .wait_until_drained(&batch.key)
+                .await;
+        }
         // Counted from the first time the batch finds no room until the relay takes it or the
         // attempt ends.
         let mut waiting = None;
@@ -1732,6 +1832,75 @@ impl RelayBoundaryServices {
             waiting.get_or_insert_with(|| self.fanout.held_messages().wait_for_room(batch));
             // The gates are left: the room this batch waits for is freed by an owner that may be
             // waiting for a swap holding those gates.
+            full.batches.publication().wait_for_room().await;
+        }
+    }
+
+    /// Admits a deferred swap-handoff batch to this node's owner buffer of `unit` using
+    /// [`OwnerEntry::Accepted`]. Unlike [`Self::enqueue_owner_batch_as`], if a concurrent swap
+    /// moved `unit` off this node while this call waited at the relay's gates, it returns
+    /// [`DeferredLocalAdmission::MovedElsewhere`] without refusing the batch's acknowledgements so
+    /// the drainer forwards it to the new remote owner.
+    pub(super) async fn enqueue_deferred_owner_batch(
+        &self,
+        batch: &RelayRecordBatch,
+        unit: Unit,
+    ) -> DeferredLocalAdmission {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let full = {
+                let dispatch_gate = self.fanout.dispatch_gate();
+                let _permits = self
+                    .pass_owner_gates(&dispatch_gate, unit, &batch.key, OwnerEntry::Accepted)
+                    .await;
+                let Some(buffer) = self.fanout.owner_buffer(unit) else {
+                    if self.is_dropped() {
+                        return DeferredLocalAdmission::Dropped;
+                    }
+                    if !self.is_owned_locally(unit) {
+                        return DeferredLocalAdmission::MovedElsewhere;
+                    }
+                    let _ = RelayRejection::refuse(batch, RelayRefusal::OwnerBufferUnavailable);
+                    return DeferredLocalAdmission::Failed;
+                };
+                let admission = RelayOwnerAdmission::new(self.transit_for_unit(unit).clone());
+                let held_messages = self.fanout.held_messages();
+                held_messages.claim_borrowed(batch);
+                let held_bytes = batch.held_bytes();
+                match buffer.batches.publication().try_broadcast_with(|| {
+                    let mut held = batch.attached();
+                    held.claimed = true;
+                    held.relay_hold = RelayHeldMessages::admit_local(
+                        held_messages,
+                        held.message_count(),
+                        held_bytes,
+                    );
+                    held
+                }) {
+                    Ok(_departures) => {
+                        admission.accept();
+                        buffer.observe_length();
+                        return DeferredLocalAdmission::Admitted;
+                    }
+                    Err(RelayTryBroadcast::Full) => buffer,
+                    Err(RelayTryBroadcast::Closed(closed)) => {
+                        if self.is_dropped() {
+                            closed.batch.ack_success();
+                            return DeferredLocalAdmission::Dropped;
+                        }
+                        if !self.is_owned_locally(unit) {
+                            closed.batch.ack_success();
+                            return DeferredLocalAdmission::MovedElsewhere;
+                        }
+                        let _ = RelayRejection::returned(
+                            batch,
+                            &closed.batch,
+                            RelayRefusal::OwnerBufferUnavailable,
+                        );
+                        return DeferredLocalAdmission::Failed;
+                    }
+                }
+            };
             full.batches.publication().wait_for_room().await;
         }
     }

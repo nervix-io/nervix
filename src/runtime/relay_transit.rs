@@ -44,6 +44,12 @@ use crate::runtime_drain_count::DrainCount;
 pub(super) struct RelayTransit {
     admitted: AtomicU64,
     handed_on: DrainCount,
+    /// Batches handed off into deferred lost-owner delivery during a forced-recovery swap, and
+    /// those of them that finished draining to their replacement owner (or settled on teardown).
+    /// They count in `admitted` / `handed_on` so `STOP` and drains wait for them, while a swap's
+    /// downstream-progress check does not mistake its own deferred batches for a stuck relay.
+    deferred_begun: AtomicU64,
+    deferred_ended: AtomicU64,
     /// The deliveries this node began to the relay's owner on another node, and those of them that
     /// ended. Nothing the relay holds here is in them, and no drain reads them.
     sends_begun: AtomicU64,
@@ -58,20 +64,28 @@ pub(super) struct RelayTransit {
 pub(super) struct RelayStanding {
     admitted: u64,
     handed_on: u64,
+    deferred_begun: u64,
+    deferred_ended: u64,
     sends_begun: u64,
     sends_ended: u64,
 }
 
 impl RelayStanding {
-    /// Whether batches wait in the relay, or on their way to its owner on another node.
+    /// Whether batches wait in the relay (excluding batches deferred for a forced-recovery swap
+    /// whose replacement owner has not been published yet), or on their way to its owner on
+    /// another node.
     pub(super) fn has_batches_waiting(self) -> bool {
-        self.admitted > self.handed_on || self.sends_begun > self.sends_ended
+        let held = self.admitted.saturating_sub(self.handed_on);
+        let deferred = self.deferred_begun.saturating_sub(self.deferred_ended);
+        held > deferred || self.sends_begun > self.sends_ended
     }
 
-    /// Whether a batch got through the relay, or to its owner on another node, since `before` was
-    /// read.
+    /// Whether a batch got through the relay, was handed off to deferred swap delivery, or ended
+    /// its send to its owner on another node since `before` was read.
     pub(super) fn let_a_batch_through_since(self, before: Self) -> bool {
-        self.handed_on != before.handed_on || self.sends_ended != before.sends_ended
+        self.handed_on != before.handed_on
+            || self.sends_ended != before.sends_ended
+            || self.deferred_begun != before.deferred_begun
     }
 }
 
@@ -88,6 +102,20 @@ impl RelayTransit {
             parent.admit();
         }
         self.admitted.fetch_add(1, Ordering::Release);
+    }
+
+    fn begin_deferred(&self) {
+        if let Some(parent) = &self.parent {
+            parent.begin_deferred();
+        }
+        self.deferred_begun.fetch_add(1, Ordering::Release);
+    }
+
+    fn end_deferred(&self) {
+        self.deferred_ended.fetch_add(1, Ordering::Release);
+        if let Some(parent) = &self.parent {
+            parent.end_deferred();
+        }
     }
 
     /// Releases what the relay did with the batch before handing it on, such as admitting it to a
@@ -132,10 +160,14 @@ impl RelayTransit {
     pub(super) fn standing(&self) -> RelayStanding {
         let sends_ended = self.sends_ended.load(Ordering::Acquire);
         let sends_begun = self.sends_begun.load(Ordering::Acquire);
+        let deferred_ended = self.deferred_ended.load(Ordering::Acquire);
         let (admitted, handed_on) = self.drain_progress();
+        let deferred_begun = self.deferred_begun.load(Ordering::Acquire);
         RelayStanding {
             admitted,
             handed_on,
+            deferred_begun,
+            deferred_ended,
             sends_begun,
             sends_ended,
         }
@@ -255,6 +287,36 @@ impl<'a> RelayOwnerSend<'a> {
 impl Drop for RelayOwnerSend<'_> {
     fn drop(&mut self) {
         self.transit.sends_ended.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// A batch held in deferred lost-owner handoff on this node until the swap publishes the relay's
+/// replacement owner and that owner admits it (or teardown settles it).
+///
+/// It counts in `admitted` / `handed_on` so `STOP` and domain drains wait for it, while
+/// `deferred_begun` / `deferred_ended` prevent the current swap's own downstream-progress monitor
+/// from mistaking it for a stuck relay.
+#[derive(Debug)]
+pub(super) struct RelayDeferredAdmission {
+    transit: Arc<RelayTransit>,
+}
+
+impl RelayDeferredAdmission {
+    pub(super) fn new(transit: Arc<RelayTransit>) -> Self {
+        // Record `deferred_begun` before `admitted` so any standing reader that observes the
+        // admission also observes that it is deferred.
+        transit.begin_deferred();
+        transit.admit();
+        Self { transit }
+    }
+}
+
+impl Drop for RelayDeferredAdmission {
+    fn drop(&mut self) {
+        // Record `handed_on` before `deferred_ended` so any standing reader that observes
+        // `deferred_ended` also observes `handed_on`.
+        self.transit.hand_on();
+        self.transit.end_deferred();
     }
 }
 
@@ -405,5 +467,28 @@ mod tests {
 
         drop(second);
         assert!(!transit.standing().has_batches_waiting());
+    }
+
+    /// A deferred swap-handoff batch counts in `held()` for `STOP` and drains, while not making
+    /// the current swap's downstream progress check treat the relay as stuck.
+    #[test]
+    fn a_deferred_handoff_batch_counts_as_held_without_looking_stuck_to_a_swap() {
+        let parent = Arc::new(RelayTransit::default());
+        let child = Arc::new(RelayTransit::within(parent.clone()));
+        let before = parent.standing();
+        assert_eq!(parent.held(), 0);
+        assert!(!before.has_batches_waiting());
+
+        let deferred = RelayDeferredAdmission::new(child.clone());
+        assert_eq!(child.held(), 1);
+        assert_eq!(parent.held(), 1);
+        let during = parent.standing();
+        assert!(!during.has_batches_waiting());
+        assert!(during.let_a_batch_through_since(before));
+
+        drop(deferred);
+        assert_eq!(child.held(), 0);
+        assert_eq!(parent.held(), 0);
+        assert!(!parent.standing().has_batches_waiting());
     }
 }

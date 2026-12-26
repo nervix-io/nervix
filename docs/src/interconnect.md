@@ -2513,8 +2513,13 @@ its receiver left while the route that names it is still in force. If that owner
 delivery's body, the delivery is not failed then either, even though it may have asked for its grant
 already: it releases its channel position, its channel and its dispatch permits, which the installer
 and any other change take without waiting for it, and waits until the installation retires its
-channel, until membership lists the former owner live again, as a voter that returns within the
-failover grace keeps its work, or until its admission bound passes. Its producer then delivers the
+channel, until a forced-recovery swap on this node arms deferred lost-owner handoff for that unit,
+until membership lists the former owner live again, as a voter that returns within the
+failover grace keeps its work, or until its admission bound passes. When a forced-recovery swap arms
+deferred lost-owner handoff, unadmitted rows destined for the departed owner are handed over to the
+relay's services on this node (`DeferredOwnerDeliveries`) so the producer finishes immediately
+without stalling upstream swap stages, and the relay's drainer delivers them once in per-branch FIFO
+order as soon as the swap publishes the replacement owner. Otherwise its producer delivers the
 rows to the unit's owner on the current route, which is the returned owner when the route never
 changed, and only the admission bound or this node's own stop fails them.
 
