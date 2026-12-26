@@ -280,7 +280,7 @@ impl InterconnectRequest for DescribeKafkaOffsets {
 impl InterconnectStreamRequest for SyncKafkaOffsets {
     const NAME: &'static str = "sync_kafka_offsets";
     const CLASS: PoolClass = PoolClass::Bulk;
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Snapshot;
+    const SUBQUOTA: RequestSubquota = RequestSubquota::Transfer;
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
@@ -539,7 +539,7 @@ impl InterconnectRequest for MaterializedUnitsAwaitedRequest {
 impl InterconnectStreamRequest for FetchStateCheckpoint {
     const NAME: &'static str = "fetch_state_checkpoint";
     const CLASS: PoolClass = PoolClass::Bulk;
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Snapshot;
+    const SUBQUOTA: RequestSubquota = RequestSubquota::Transfer;
 }
 
 #[cfg(all(

@@ -643,7 +643,9 @@ impl RelayOffers {
     /// The newest revision offered since this was last asked, or `None` when nothing newer was.
     pub(super) fn newest(&mut self) -> Option<u64> {
         let mut newest = None;
-        while let AnnouncerStep::Offer { revision, .. } = self.announcer.next(&self.replicas) {
+        while let AnnouncerStep::Offer { revision, .. } =
+            self.announcer.next(|| self.replicas.clone())
+        {
             newest = Some(revision);
         }
         // An announcement ends once nobody is left to offer it to.

@@ -293,6 +293,13 @@
           "run": ["returned-replica"]
         },
         {
+          "id": "restarted-replica",
+          "shard": 14,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of a replica that restarts before it can take its owner's offers back up, and is never told about a newer copy again",
+          "run": ["restarted-replica"]
+        },
+        {
           "id": "moved-partition",
           "shard": 8,
           "budget_minutes": 12,
@@ -697,6 +704,13 @@
           "budget_minutes": 15,
           "note": "the chaos reproduction of a replica that never asked again for a copy whose connection broke on the way; budget estimated before the first CI measurement",
           "run": ["interrupted-copy"]
+        },
+        {
+          "id": "interrupted-takeover",
+          "shard": 12,
+          "budget_minutes": 15,
+          "note": "the four-node chaos reproduction of a forced recovery that never asked a surviving replica again when the connection broke mid-copy; budget estimated before the first CI measurement",
+          "run": ["interrupted-takeover"]
         },
         {
           "id": "database-failure-node-volume",

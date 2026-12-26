@@ -159,7 +159,11 @@ async fn a_changed_local_checkpoint_retries_recovery_instead_of_resetting_guest_
         descriptor,
     };
     let error = runtime
-        .forced_recovery_copy(&placement, &candidate)
+        .forced_recovery_copy(
+            &placement,
+            &candidate,
+            Instant::now() + Duration::from_secs(5),
+        )
         .await
         .expect_err("the stale description cannot authorize a reset from the older copy");
     assert!(

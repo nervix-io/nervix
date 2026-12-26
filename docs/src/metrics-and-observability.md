@@ -476,9 +476,10 @@ or `bulk` — and the execution class on admission series — `management`, `com
 `state_read`, `state_read_cache`, `bulk_window`, `restore_metadata` and `credentials` for memory.
 `semaphore` names a CPU semaphore: `data_path`, `password` or `control`. Execution byte-limit
 series use `operation` values `relay_encoded`, `relay_decoded`, `relay_scratch` and `bulk_chunk`.
-On transport series, `operation` is the reserved request subquota: `shared`, `append`, `resource`, `snapshot`,
-`discovery`, `liveness`, `progress`, `admission`, `cancellation`, `acknowledgements`,
-`state_claim`, `branch_claim`, `branch_publication` or `branch_table`.
+On transport series, `operation` is the reserved request subquota: `shared`, `append`, `transfer`,
+`snapshot`, `consensus`, `discovery`, `liveness`, `progress`, `drain`, `admission`,
+`cancellation`, `acknowledgements`, `state_claim`, `state_forget`, `branch_claim`,
+`branch_publication` or `branch_table`.
 
 Transport pools:
 

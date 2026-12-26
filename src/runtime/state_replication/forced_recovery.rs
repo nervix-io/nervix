@@ -848,10 +848,12 @@ impl Runtime {
     /// The newest checkpoint of `placement` this node or one of `recovery_sources` holds. One from
     /// before `oldest` counts as none.
     ///
-    /// A source that liveness ended is skipped. A live source that has not answered when
-    /// `deadline`, the recovery's budget, passes fails the recovery instead: it may hold a newer
-    /// checkpoint than any other, and the recovery never resets or skips state a live replica
-    /// still holds.
+    /// A source that liveness ended is skipped. A transient connection or peer-readiness failure
+    /// under a description question or checkpoint fetch is asked again as soon as a connection to
+    /// that server can carry it, within `deadline`, the recovery's budget (`OWNERSHIP_FORCED_RECOVERY_BUDGET`).
+    /// A live source that has not answered when `deadline` passes fails the recovery instead: it
+    /// may hold a newer checkpoint than any other, and the recovery never resets or skips state a
+    /// live replica still holds.
     pub(super) async fn forced_recovery_checkpoint(
         &self,
         placement: &RuntimeStatePlacement,
@@ -889,14 +891,7 @@ impl Runtime {
             }
             requests.push(async move {
                 let description = self
-                    .request_state_description_with_deadline(
-                        source,
-                        placement,
-                        None,
-                        Some(nervix_interconnect::ExchangeDeadline::OperationCeiling(
-                            deadline,
-                        )),
-                    )
+                    .forced_recovery_state_description(source, placement, deadline)
                     .await;
                 (source, description)
             });
@@ -907,10 +902,7 @@ impl Runtime {
                 Ok(Some(descriptor)) => descriptor,
                 Ok(None) => continue,
                 Err(error) => {
-                    if matches!(
-                        error.downcast_ref::<nervix_interconnect::RequestError>(),
-                        Some(nervix_interconnect::RequestError::TargetLeft { .. })
-                    ) {
+                    if Self::forced_recovery_source_departed(&error) {
                         continue;
                     }
                     // A live source may be starting up or lose a transfer temporarily. It may
@@ -960,7 +952,10 @@ impl Runtime {
             // older than the copy whose selection changed.
             for candidate in same_revision {
                 nervix_primitives::task::consume_budget().await;
-                let copy = match self.forced_recovery_copy(placement, candidate).await {
+                let copy = match self
+                    .forced_recovery_copy(placement, candidate, deadline)
+                    .await
+                {
                     Ok(RecoveryCandidateCopy::Held(copy)) => copy,
                     Ok(RecoveryCandidateCopy::Unavailable) => continue,
                     Ok(RecoveryCandidateCopy::Invalid) => {
@@ -988,6 +983,127 @@ impl Runtime {
             copy: None,
             reset_cause,
         })
+    }
+
+    /// Whether `error` shows that membership dropped the recovery source — either directly on the
+    /// send (`TargetLeft`) or while waiting for a broken connection to return (`MemberLeft`).
+    fn forced_recovery_source_departed(error: &Report<StateReplicationError>) -> bool {
+        nervix_interconnect::RetryEnd::of(error) == Some(nervix_interconnect::RetryEnd::MemberLeft)
+            || matches!(
+                error.downcast_ref::<nervix_interconnect::RequestError>(),
+                Some(nervix_interconnect::RequestError::TargetLeft { .. })
+            )
+    }
+
+    /// Ask `source` for its newest description of `placement`, repeating transient connection or
+    /// peer-readiness failures via `Transport::retry` within `deadline`.
+    async fn forced_recovery_state_description(
+        &self,
+        source: &ClusterNodeName,
+        placement: &RuntimeStatePlacement,
+        deadline: Instant,
+    ) -> error_stack::Result<Option<StateSnapshotEnvelope>, StateReplicationError> {
+        let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
+            return Err(Report::new(StateReplicationError::DispatcherUnavailable {
+                target: source.clone(),
+                placement: placement.clone(),
+            }));
+        };
+        let ceiling = nervix_interconnect::ExchangeDeadline::OperationCeiling(deadline);
+        let answered = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds forced recovery description retries to the operation ceiling",
+            nervix_primitives::time::timeout_at(
+                deadline,
+                dispatcher
+                    .retry::<nervix_interconnect::StateSyncRequest>(source)
+                    .until_answered(|| {
+                        self.request_state_description_with_deadline(
+                            source,
+                            placement,
+                            None,
+                            Some(ceiling),
+                        )
+                    }),
+            )
+        )
+        .await;
+        match answered {
+            Ok(result) => result,
+            Err(_) => Err(Report::new(
+                nervix_interconnect::RequestError::DeadlinePassed {
+                    node: source.clone(),
+                    request: <nervix_interconnect::StateSyncRequest as nervix_interconnect::InterconnectRequest>::NAME,
+                    deadline: nervix_interconnect::ExchangeDeadlineKind::OperationCeiling,
+                },
+            )
+            .change_context(StateReplicationError::Request {
+                target: source.clone(),
+                placement: placement.clone(),
+            })),
+        }
+    }
+
+    /// Receive the checkpoint `descriptor` names from `source`, repeating broken streams and
+    /// transient transport failures via `Transport::retry_stream` within `deadline`.
+    async fn forced_recovery_receive_copy(
+        &self,
+        source: &ClusterNodeName,
+        placement: &RuntimeStatePlacement,
+        descriptor: &StateSnapshotEnvelope,
+        deadline: Instant,
+    ) -> error_stack::Result<ReceivedCopy, StateReplicationError> {
+        if Instant::now() >= deadline {
+            return Err(Report::new(
+                nervix_interconnect::RequestError::DeadlinePassed {
+                    node: source.clone(),
+                    request: <nervix_interconnect::FetchStateCheckpoint as nervix_interconnect::InterconnectStreamRequest>::NAME,
+                    deadline: nervix_interconnect::ExchangeDeadlineKind::OperationCeiling,
+                },
+            )
+            .change_context(StateReplicationError::Request {
+                target: source.clone(),
+                placement: placement.clone(),
+            }));
+        }
+        let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
+            return Err(Report::new(StateReplicationError::DispatcherUnavailable {
+                target: source.clone(),
+                placement: placement.clone(),
+            }));
+        };
+        let received = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds forced recovery checkpoint fetch retries to the operation ceiling",
+            nervix_primitives::time::timeout_at(
+                deadline,
+                dispatcher
+                    .retry_stream::<nervix_interconnect::FetchStateCheckpoint>(source)
+                    .until_answered(|| {
+                        self.receive_state_checkpoint(
+                            source,
+                            placement,
+                            descriptor,
+                            nervix_interconnect::StateCheckpointRead::Published,
+                        )
+                    }),
+            )
+        )
+        .await;
+        match received {
+            Ok(result) => result,
+            Err(_) => Err(Report::new(
+                nervix_interconnect::RequestError::DeadlinePassed {
+                    node: source.clone(),
+                    request: <nervix_interconnect::FetchStateCheckpoint as nervix_interconnect::InterconnectStreamRequest>::NAME,
+                    deadline: nervix_interconnect::ExchangeDeadlineKind::OperationCeiling,
+                },
+            )
+            .change_context(StateReplicationError::Request {
+                target: source.clone(),
+                placement: placement.clone(),
+            })),
+        }
     }
 
     /// A restarted replica publishes its lifecycle handle before its task loads the durable
@@ -1033,14 +1149,16 @@ impl Runtime {
     }
 
     /// Hold `candidate` for a forced recovery of `placement`: this node's own copy where its store
-    /// keeps it, and another node's copy once it is received into this node's store. A departed
-    /// source or an invalid local copy may be skipped. A local copy replaced after its description,
-    /// or a live source's not-ready copy, retries selection. A transfer whose length or digest
-    /// proves it damaged is skipped so a different intact copy can be tried.
+    /// keeps it, and another node's copy once it is received into this node's store within
+    /// `deadline`. A departed source or an invalid local copy may be skipped. A local copy
+    /// replaced after its description, or a live source's not-ready or replaced copy, retries
+    /// selection. A transfer whose length or digest proves it damaged is skipped so a different
+    /// intact copy can be tried.
     pub(super) async fn forced_recovery_copy(
         &self,
         placement: &RuntimeStatePlacement,
         candidate: &RecoveryCandidate,
+        deadline: Instant,
     ) -> OwnershipHandoffResult<RecoveryCandidateCopy> {
         let descriptor = &candidate.descriptor;
         let held =
@@ -1058,12 +1176,7 @@ impl Runtime {
                 },
                 Some(source) => {
                     let received = self
-                        .receive_state_checkpoint(
-                            source,
-                            placement,
-                            descriptor,
-                            nervix_interconnect::StateCheckpointRead::Published,
-                        )
+                        .forced_recovery_receive_copy(source, placement, descriptor, deadline)
                         .await;
                     match received {
                         Ok(received) => received.into_held().await.change_context(
@@ -1101,10 +1214,7 @@ impl Runtime {
                 {
                     Ok(RecoveryCandidateCopy::Invalid)
                 } else if candidate.source.is_some()
-                    && !matches!(
-                        error.downcast_ref::<nervix_interconnect::RequestError>(),
-                        Some(nervix_interconnect::RequestError::TargetLeft { .. })
-                    )
+                    && !Self::forced_recovery_source_departed(&error)
                 {
                     Err(error.change_context(OwnershipHandoffError::BudgetPassed))
                 } else {

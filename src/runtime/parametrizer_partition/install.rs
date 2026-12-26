@@ -724,9 +724,6 @@ impl Runtime {
                 break;
             }
         }
-        // A replica that declined the next owner's offers before it knew that owner can take them
-        // now.
-        self.say_ready_where_declined();
         outcome
     }
 

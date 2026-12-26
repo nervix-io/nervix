@@ -3,8 +3,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** The invariants that every caller of a joint stream that stays is answered or told why
-//!   not, that no caller waits for the answer to another one's request unless their kind says how
-//!   many may wait, and that a stream ends with its last caller.
+//!   not, that callers of distinct kinds sharing a lane share one stream while distinct lanes keep
+//!   separate streams, and that a stream ends with its last caller.
 //! - **Depends on.** The production registry of joint streams, both production ends of a stream, and
 //!   the modeled streams between them.
 //! - **Must not know.** Sockets, stream slots, or what a product request asks for.
@@ -17,8 +17,6 @@
     nervix_lint,
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
-
-use std::num::NonZeroUsize;
 
 use error_stack::Report;
 use meticulous::ResultExt as _;
@@ -39,8 +37,7 @@ use super::{
     modeled_stream::{ModeledPeer, ModeledReader, ModeledWriter, node},
 };
 use crate::{
-    InterconnectRequest, PoolClass, RequestError, RequestStream, RetryEnd, TransportError,
-    UnansweredRequests,
+    InterconnectRequest, PoolClass, RequestError, RequestSubquota, RetryEnd, TransportError,
 };
 
 /// A request whose answer is its own number.
@@ -64,7 +61,27 @@ impl InterconnectRequest for Numbered {
     type Response = u64;
 
     const NAME: &'static str = "test_numbered";
-    const STREAM: RequestStream = RequestStream::Joint(UnansweredRequests::AsManyAsAsked);
+}
+
+/// A second request type sharing the `Commands::Shared` lane with [`Numbered`].
+#[derive(Debug, Archive, Serialize, Deserialize)]
+struct Doubled(u64);
+
+impl InterconnectRequest for Doubled {
+    type Response = u64;
+
+    const NAME: &'static str = "test_doubled";
+}
+
+/// A request type on a separate lane (`Commands::BranchClaim`).
+#[derive(Debug, Archive, Serialize, Deserialize)]
+struct Claimed(u64);
+
+impl InterconnectRequest for Claimed {
+    type Response = u64;
+
+    const NAME: &'static str = "test_claimed";
+    const SUBQUOTA: RequestSubquota = RequestSubquota::BranchClaim;
 }
 
 /// One connection between the two nodes, as the streams on it see it.
@@ -92,8 +109,9 @@ struct CountedStream {
 }
 
 impl CountedStream {
-    fn new(connection: ModeledConnection, open: Arc<AtomicUsize>) -> Self {
-        open.fetch_add(1, Ordering::AcqRel);
+    fn new(connection: ModeledConnection, open: Arc<AtomicUsize>, peak: &AtomicUsize) -> Self {
+        let now = open.fetch_add(1, Ordering::AcqRel) + 1;
+        peak.fetch_max(now, Ordering::AcqRel);
         Self { connection, open }
     }
 }
@@ -117,6 +135,7 @@ struct ModeledCarrier {
     first: ModeledConnection,
     peer: Arc<ModeledPeer>,
     open: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
 }
 
 impl JointCarrier for ModeledCarrier {
@@ -132,7 +151,7 @@ impl JointCarrier for ModeledCarrier {
             first.clone()
         };
         let broken = connection.broken.clone();
-        let stream = CountedStream::new(connection, self.open);
+        let stream = CountedStream::new(connection, self.open, &self.peak);
         Ok(ModeledPeer::accept(
             &self.peer,
             node("node-a"),
@@ -142,64 +161,31 @@ impl JointCarrier for ModeledCarrier {
     }
 }
 
-/// The requests a peer works on at the same time.
-struct AtWork {
-    requests: AtomicUsize,
-    unanswered: UnansweredRequests,
-}
-
-impl AtWork {
-    /// Counts one more request until the returned guard goes.
-    fn begin(at_work: &Arc<Self>) -> WorkOnRequest {
-        let others = at_work.requests.fetch_add(1, Ordering::AcqRel);
-        if let UnansweredRequests::AtMost(limit) = at_work.unanswered {
-            assert!(
-                others < limit.get(),
-                "a peer gets no more requests at once than their kind allows"
-            );
-        }
-        WorkOnRequest(Arc::clone(at_work))
-    }
-}
-
-struct WorkOnRequest(Arc<AtWork>);
-
-impl Drop for WorkOnRequest {
-    fn drop(&mut self) {
-        self.0.requests.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 /// The node that asks, its joint streams to the peer, and the callers it started.
 struct Asking {
     streams: JointStreams,
-    unanswered: UnansweredRequests,
     tasks: TaskTracker,
     stopping: CancellationToken,
     first: ModeledConnection,
     peer: Arc<ModeledPeer>,
     /// The streams whose asking end still holds them.
     open: Arc<AtomicUsize>,
+    /// The highest number of simultaneously open streams observed.
+    peak: Arc<AtomicUsize>,
 }
 
 impl Asking {
-    fn new(unanswered: UnansweredRequests) -> Arc<Self> {
+    fn new() -> Arc<Self> {
         let tasks = TaskTracker::new();
         let stopping = CancellationToken::new();
         let peer = Arc::new(ModeledPeer::new(PoolClass::Commands));
         let (let_go, going) = watch::channel(false);
         let let_go = Arc::new(let_go);
-        let at_work = Arc::new(AtWork {
-            requests: AtomicUsize::new(0),
-            unanswered,
-        });
         peer.requests
             .register::<Numbered, _, _>(move |_context, request| {
                 let let_go = Arc::clone(&let_go);
                 let mut going = going.clone();
-                let at_work = Arc::clone(&at_work);
                 async move {
-                    let _work = AtWork::begin(&at_work);
                     match request.turn {
                         Turn::AtOnce => {}
                         Turn::LettingOthersGo => {
@@ -215,31 +201,53 @@ impl Asking {
                     request.number
                 }
             })
-            .assured("the handler registers once");
+            .assured("the numbered handler registers once");
+        peer.requests
+            .register::<Doubled, _, _>(|_context, request| async move { request.0 * 2 })
+            .assured("the doubled handler registers once");
+        peer.requests
+            .register::<Claimed, _, _>(|_context, request| async move { request.0 + 100 })
+            .assured("the claimed handler registers once");
         Arc::new(Self {
             streams: JointStreams::new(Executor::default(), tasks.clone(), stopping.clone()),
-            unanswered,
             tasks,
             stopping,
             first: ModeledConnection::new(),
             peer,
             open: Arc::new(AtomicUsize::new(0)),
+            peak: Arc::new(AtomicUsize::new(0)),
         })
     }
 
-    async fn ask(&self, number: u64, turn: Turn) -> Result<u64, Report<RequestError>> {
-        let carrier = || ModeledCarrier {
+    fn carrier(&self) -> impl Fn() -> ModeledCarrier + '_ {
+        || ModeledCarrier {
             first: self.first.clone(),
             peer: Arc::clone(&self.peer),
             open: Arc::clone(&self.open),
-        };
+            peak: Arc::clone(&self.peak),
+        }
+    }
+
+    async fn ask(&self, number: u64, turn: Turn) -> Result<u64, Report<RequestError>> {
         self.streams
             .ask(
                 &node("node-b"),
                 Numbered { number, turn },
-                self.unanswered,
-                carrier,
+                (),
+                self.carrier(),
             )
+            .await
+    }
+
+    async fn ask_doubled(&self, number: u64) -> Result<u64, Report<RequestError>> {
+        self.streams
+            .ask(&node("node-b"), Doubled(number), (), self.carrier())
+            .await
+    }
+
+    async fn ask_claimed(&self, number: u64) -> Result<u64, Report<RequestError>> {
+        self.streams
+            .ask(&node("node-b"), Claimed(number), (), self.carrier())
             .await
     }
 
@@ -302,7 +310,7 @@ impl Outcome {
 fn shuttle_every_caller_that_stays_is_answered_while_others_leave_and_the_connection_is_replaced() {
     check_random_and_pct(|| {
         shuttle::future::block_on(async {
-            let asking = Asking::new(UnansweredRequests::AsManyAsAsked);
+            let asking = Asking::new();
             let held = Asking::start(&asking, [(0, Turn::Held)]);
             let in_turn = Asking::start(&asking, [(1, Turn::AtOnce), (2, Turn::AtOnce)]);
             let leave = CancellationToken::new();
@@ -340,37 +348,57 @@ fn shuttle_every_caller_that_stays_is_answered_while_others_leave_and_the_connec
     });
 }
 
-/// Callers of a kind that lets one request wait at its peer come and leave. The peer never works on
-/// two of their requests, and the caller whose turn is next gets it from one that was answered or
-/// left.
+/// Distinct request types sharing one lane share a single joint stream, while requests on a
+/// separate lane open their own stream and never wait behind held requests on the first lane.
 #[test]
-fn shuttle_a_bounded_kind_leaves_no_more_requests_unanswered_than_it_allows() {
+fn shuttle_independent_lanes_keep_separate_streams_while_callers_on_one_lane_share_a_stream() {
     check_random_and_pct(|| {
         shuttle::future::block_on(async {
-            let asking = Asking::new(UnansweredRequests::AtMost(NonZeroUsize::MIN));
-            let callers = [
-                Asking::start(&asking, [(0, Turn::AtOnce), (1, Turn::AtOnce)]),
-                Asking::start(&asking, [(2, Turn::AtOnce)]),
-                Asking::start(&asking, [(3, Turn::AtOnce)]),
-            ];
+            let asking = Asking::new();
+            let held = Asking::start(&asking, [(0, Turn::Held)]);
+            let doubled = nervix_primitives::task::spawn({
+                let asking = Arc::clone(&asking);
+                async move {
+                    let answer = asking
+                        .ask_doubled(7)
+                        .await
+                        .assured("the shared lane answers a second request type");
+                    assert_eq!(answer, 14);
+                }
+            });
+            let claimed = nervix_primitives::task::spawn({
+                let asking = Arc::clone(&asking);
+                async move {
+                    let answer = asking
+                        .ask_claimed(5)
+                        .await
+                        .assured("an independent lane answers while the shared lane holds work");
+                    assert_eq!(answer, 105);
+                }
+            });
             let leave = CancellationToken::new();
             let leaving = nervix_primitives::task::spawn({
                 let asking = Arc::clone(&asking);
                 let leave = leave.clone();
                 async move {
-                    // Nothing lets this request go, so its caller gives the place back by leaving.
                     nervix_primitives::select! {
                         biased;
                         _ = leave.cancelled() => {}
-                        _ = asking.ask(4, Turn::Held) => {
-                            panic!("no request lets the peer answer this one");
+                        answer = asking.ask(9, Turn::Held) => {
+                            Outcome { number: 9, answer }.assert_answered();
                         }
                     }
                 }
             });
+            // `claimed` and `doubled` both complete even before `LettingOthersGo` frees `held`.
+            claimed
+                .await
+                .assured("the branch-claim caller does not panic");
+            doubled.await.assured("the doubled caller does not panic");
             leave.cancel();
+            let release = Asking::start(&asking, [(1, Turn::LettingOthersGo)]);
 
-            for caller in callers {
+            for caller in [held, release] {
                 nervix_primitives::task::consume_budget().await;
                 let outcomes = caller.await.assured("a caller does not panic");
                 for outcome in outcomes {
@@ -378,6 +406,10 @@ fn shuttle_a_bounded_kind_leaves_no_more_requests_unanswered_than_it_allows() {
                 }
             }
             leaving.await.assured("a caller that leaves does not panic");
+            assert!(
+                asking.peak.load(Ordering::Acquire) <= 2,
+                "two lanes open at most two concurrent streams on an unreplaced connection"
+            );
             asking.ended().await;
         });
     });
@@ -389,7 +421,7 @@ fn shuttle_a_bounded_kind_leaves_no_more_requests_unanswered_than_it_allows() {
 fn shuttle_every_caller_learns_that_its_stream_broke_and_asks_again_on_another() {
     check_random_and_pct(|| {
         shuttle::future::block_on(async {
-            let asking = Asking::new(UnansweredRequests::AsManyAsAsked);
+            let asking = Asking::new();
             let mut callers = Vec::new();
             for (number, turn) in [
                 (0, Turn::AtOnce),
@@ -434,7 +466,7 @@ fn shuttle_every_caller_learns_that_its_stream_broke_and_asks_again_on_another()
 fn shuttle_a_transport_that_stops_ends_every_callers_wait() {
     check_random_and_pct(|| {
         shuttle::future::block_on(async {
-            let asking = Asking::new(UnansweredRequests::AsManyAsAsked);
+            let asking = Asking::new();
             let callers = [
                 Asking::start(&asking, [(0, Turn::Held)]),
                 Asking::start(&asking, [(1, Turn::Held)]),

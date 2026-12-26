@@ -602,7 +602,15 @@ impl RemoteDispatcher {
         if identity.node_id() == self.local_node_id() {
             return identity.incarnation() == self.local_node_incarnation();
         }
-        self.cluster.live_node_incarnation(identity.node_id()) == Some(identity.incarnation())
+        self.live_node_incarnation(identity.node_id()) == Some(identity.incarnation())
+    }
+
+    /// The run of `node_id` the member list names, while it lists the node as live.
+    pub(super) fn live_node_incarnation(
+        &self,
+        node_id: &ClusterNodeName,
+    ) -> Option<ClusterNodeIncarnation> {
+        self.cluster.live_node_incarnation(node_id)
     }
 
     /// A registration numbered in this process that names this run of the node, so its resolution
@@ -1915,6 +1923,7 @@ impl Runtime {
         let membership = interconnect.clone();
         let subscription_interest = cluster.subscription_interest_watch();
         let run_probes = cluster.run_probes_watch();
+        let live_runs = cluster.live_runs_watch();
         let dispatcher = RemoteDispatcher {
             cluster,
             interconnect,
@@ -1937,6 +1946,7 @@ impl Runtime {
         self.spawn_remote_ack_watcher_task(move || async move {
             registry.sweep_pending_acks(&membership).await;
         });
+        self.follow_replica_runs(live_runs);
     }
 
     /// Whether `node_id` names this node. A node that has not joined a cluster has no name, so no

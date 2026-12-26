@@ -83,7 +83,6 @@ impl InterconnectRequest for RuntimeAdmissionRead {
     const NAME: &'static str = "raft_runtime_admission_read";
     const CLASS: PoolClass = PoolClass::Management;
     const SUBQUOTA: RequestSubquota = RequestSubquota::Admission;
-    const CAPACITY_NOTICE: bool = true;
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -208,6 +207,7 @@ impl InterconnectRequest for HeartbeatRequest {
     type Response = Result<AppendEntriesResponseRecord, ConsensusRequestError>;
     const NAME: &'static str = "raft_heartbeat";
     const CLASS: PoolClass = PoolClass::Management;
+    const SUBQUOTA: RequestSubquota = RequestSubquota::Consensus;
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -273,6 +273,7 @@ impl InterconnectRequest for RequestVote {
     type Response = Result<VoteResponseRecord, ConsensusRequestError>;
     const NAME: &'static str = "raft_vote";
     const CLASS: PoolClass = PoolClass::Management;
+    const SUBQUOTA: RequestSubquota = RequestSubquota::Consensus;
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -282,6 +283,7 @@ impl InterconnectRequest for RequestPreVote {
     type Response = Result<VoteResponseRecord, ConsensusRequestError>;
     const NAME: &'static str = "raft_pre_vote";
     const CLASS: PoolClass = PoolClass::Management;
+    const SUBQUOTA: RequestSubquota = RequestSubquota::Consensus;
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -495,6 +497,7 @@ impl InterconnectRequest for TransferLeadership {
     type Response = Result<TransferLeadershipResponse, ConsensusRequestError>;
     const NAME: &'static str = "raft_transfer_leadership";
     const CLASS: PoolClass = PoolClass::Management;
+    const SUBQUOTA: RequestSubquota = RequestSubquota::Consensus;
 }
 
 #[cfg(test)]
