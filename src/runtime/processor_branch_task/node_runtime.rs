@@ -1706,3 +1706,153 @@ pub(in crate::runtime) async fn run_processor_unit(
         .await;
     }
 }
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        lifecycle,
+        reason = "ownership transfer checkpoints and detaches branch lifetimes"
+    )
+)]
+async fn handoff_all_processor_branches(
+    runtime: &Runtime,
+    domain: &DomainName,
+    processor: impl Into<ModelName>,
+    parametrizer: Option<&ParametrizerName>,
+    parts: &mut ProcessorParts,
+) -> Vec<ProcessorBranchHandoff> {
+    let processor = processor.into();
+    let mut handoffs = Vec::new();
+    let read = parts.read();
+    let node = parts.node().clone();
+    for HeldBranch { key, .. } in read.held(&node) {
+        let Some(entry) = parts.remove(&key) else {
+            continue;
+        };
+        runtime.observe_branch_removed(domain, parametrizer, &key, None);
+        let task = match entry.as_ref() {
+            ProcessorBranchSlot::Live(task) => task,
+            ProcessorBranchSlot::Released(released) => {
+                // A released key's state stays with this unit until its claimant asks to forget
+                // it, so the successor restores it as a branch and releases it again.
+                handoffs.push(ProcessorBranchHandoff {
+                    key,
+                    restored_at: released.last_activity,
+                    incarnation: released.incarnation,
+                    pending_materialized: VecDeque::new(),
+                });
+                continue;
+            }
+            // A unit hands its branches over once no step runs, so a changing slot remains only
+            // when the runtime ended its step's task as it shut down, and the branch with it.
+            ProcessorBranchSlot::Changing => continue,
+        };
+        let handoff = hand_off_processor_branch(
+            domain,
+            processor.clone(),
+            &key,
+            task,
+            PartitionReleaseTime::WorkFinished,
+            runtime.graceful_task_stop(),
+        )
+        .await;
+        if let Some(handoff) = handoff {
+            handoffs.push(handoff);
+        }
+    }
+    handoffs
+}
+
+/// Destroys every branch of a processor the drop removes: each releases what it holds as done and
+/// answers what it released, which `released` adds up.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        lifecycle,
+        reason = "the drop that destroys the processor ends its exact branch lifetimes"
+    )
+)]
+async fn discard_all_processor_branches(
+    runtime: &Runtime,
+    domain: &DomainName,
+    processor: impl Into<ModelName>,
+    parametrizer: Option<&ParametrizerName>,
+    parts: &mut ProcessorParts,
+    released: &mut entity_drop::DiscardedWorkCounts,
+) {
+    let processor = processor.into();
+    let read = parts.read();
+    let node = parts.node().clone();
+    for HeldBranch { key, .. } in read.held(&node) {
+        let Some(entry) = parts.remove(&key) else {
+            continue;
+        };
+        runtime.observe_branch_removed(domain, parametrizer, &key, None);
+        // A released key's branch already stopped and holds nothing in memory.
+        let Some(task) = entry.live() else {
+            continue;
+        };
+        let (response, receiver) = oneshot::channel();
+        stop_processor_branch_task(
+            domain,
+            processor.clone(),
+            &key,
+            task,
+            ProcessorBranchStopMode::Discard(response),
+            runtime.graceful_task_stop(),
+        )
+        .await;
+        match receiver.await {
+            Ok(branch_released) => released.merge(branch_released),
+            Err(_) => warn!(
+                domain = domain.as_str(),
+                processor = processor.as_str(),
+                scope = %BranchScope::from(&key),
+                "a dropped processor branch ended without reporting what it released"
+            ),
+        }
+    }
+}
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        lifecycle,
+        reason = "terminal teardown ends every retained branch lifetime"
+    )
+)]
+pub(super) async fn shutdown_all_processor_branches(
+    runtime: &Runtime,
+    domain: &DomainName,
+    processor: impl Into<ModelName>,
+    parametrizer: Option<&ParametrizerName>,
+    parts: &mut ProcessorParts,
+) {
+    let processor = processor.into();
+    let read = parts.read();
+    let node = parts.node().clone();
+    for HeldBranch { key, .. } in read.held(&node) {
+        let Some(entry) = parts.remove(&key) else {
+            continue;
+        };
+        runtime.observe_branch_removed(domain, parametrizer, &key, None);
+        let Some(task) = entry.live() else {
+            continue;
+        };
+        stop_processor_branch_task(
+            domain,
+            processor.clone(),
+            &key,
+            task,
+            ProcessorBranchStopMode::Detach,
+            runtime.graceful_task_stop(),
+        )
+        .await;
+        debug!(
+            domain = domain.as_str(),
+            processor = processor.as_str(),
+            scope = %BranchScope::from(&key),
+            "stopped processor branch task"
+        );
+    }
+}
