@@ -795,6 +795,7 @@ async fn a_retired_transition_runs_the_input_its_processor_unit_parked() {
         epoch: nervix_models::PartitionEpochNumber::FIRST.next(),
         current: RelayPartitioning::of_partitions(partitions(8)),
         previous: RelayPartitioning::of_partitions(partitions(4)),
+        holding: Default::default(),
         unit,
     };
     fixture.template.owner = NodeUnitRef::new(fixture.template.owner.node.clone(), unit);
@@ -898,6 +899,7 @@ async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while
         epoch: nervix_models::PartitionEpochNumber::FIRST.next(),
         current: RelayPartitioning::of_partitions(partitions(8)),
         previous: RelayPartitioning::of_partitions(partitions(4)),
+        holding: Default::default(),
         unit,
     };
     fixture.template.owner = NodeUnitRef::new(fixture.template.owner.node.clone(), unit);
@@ -1091,6 +1093,7 @@ async fn a_resumed_branch_is_installed_only_while_its_released_slot_holds_its_li
         epoch: nervix_models::PartitionEpochNumber::FIRST.next(),
         current: RelayPartitioning::of_partitions(partitions(8)),
         previous: RelayPartitioning::of_partitions(partitions(4)),
+        holding: Default::default(),
         unit,
     };
     fixture.template.owner = NodeUnitRef::new(fixture.template.owner.node.clone(), unit);

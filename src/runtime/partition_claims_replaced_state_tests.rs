@@ -167,6 +167,7 @@ async fn a_step_whose_released_state_was_replaced_asks_its_holder_again() {
                 epoch: PartitionEpochNumber::FIRST.next(),
                 current: RelayPartitioning::Whole,
                 previous: RelayPartitioning::Whole,
+                holding: Default::default(),
                 unit: HOLDER,
             },
             [],

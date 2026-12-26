@@ -171,6 +171,7 @@ impl RepartitionedUnit {
             previous: RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Direct(
                 FORMER_PARTITIONS,
             )),
+            holding: Default::default(),
             unit,
         };
         fixture.template.owner = NodeUnitRef::new(fixture.template.owner.node.clone(), unit);

@@ -208,6 +208,7 @@ fn a_reset_reaches_a_moving_key_in_the_unit_that_holds_it() {
             epoch: PartitionEpochNumber::FIRST.next(),
             current: partitions(nonzero!(8u16)),
             previous: partitions(nonzero!(4u16)),
+            holding: Default::default(),
             unit,
         });
         template
