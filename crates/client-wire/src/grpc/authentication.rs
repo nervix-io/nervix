@@ -10,7 +10,10 @@
     nervix::layer(engine, reason = "owns authenticated gRPC metadata")
 )]
 
+use std::error::Error;
+
 use nervix_models::CredentialRevision;
+use nervix_primitives::sync::StdArc;
 use tonic::{
     Status,
     metadata::{MetadataMap, MetadataValue},
@@ -29,17 +32,15 @@ pub fn read(metadata: &MetadataMap) -> Result<Option<CredentialRevision>, Status
     let Some(value) = metadata.get(CREDENTIAL_REVISION_HEADER) else {
         return Ok(None);
     };
-    let Ok(value) = value.to_str() else {
-        return Err(Status::invalid_argument(
-            "the credential revision is invalid",
-        ));
-    };
-    let Ok(revision) = value.parse() else {
-        return Err(Status::invalid_argument(
-            "the credential revision is invalid",
-        ));
-    };
+    let value = value.to_str().map_err(invalid_revision)?;
+    let revision = value.parse().map_err(invalid_revision)?;
     Ok(Some(CredentialRevision::at_revision(revision)))
+}
+
+fn invalid_revision(cause: impl Error + Send + Sync + 'static) -> Status {
+    let mut status = Status::invalid_argument("the credential revision is invalid");
+    status.set_source(StdArc::new(cause));
+    status
 }
 
 /// The generic refusal of a superseded credential. The status says nothing about the change.
@@ -59,4 +60,30 @@ pub fn is_revoked(status: &Status) -> bool {
             .metadata()
             .get(AUTHENTICATION_STATUS_HEADER)
             .is_some_and(|value| value == AUTHENTICATION_REVOKED)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::ParseIntError;
+
+    use super::*;
+
+    #[test]
+    fn malformed_revision_preserves_the_local_parse_failure() {
+        let mut metadata = MetadataMap::new();
+        metadata.insert(
+            CREDENTIAL_REVISION_HEADER,
+            MetadataValue::from_static("18446744073709551616"),
+        );
+        let Err(status) = read(&metadata) else {
+            panic!("a credential revision greater than u64::MAX cannot be read");
+        };
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(status.message(), "the credential revision is invalid");
+        assert!(
+            status
+                .source()
+                .is_some_and(|source| source.is::<ParseIntError>())
+        );
+    }
 }
