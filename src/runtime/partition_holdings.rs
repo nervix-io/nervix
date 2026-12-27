@@ -1968,7 +1968,7 @@ mod tests {
         tracker.publish(0, 0);
         tracker.leave_once_replicated(12, |key| key != &forgotten);
 
-        if tracker.withdraw(&[ordinary.clone()]) {
+        if tracker.withdraw(std::slice::from_ref(&ordinary)) {
             tracker.publish(0, 0);
         }
         let published = tracker.publication.misplaced();
