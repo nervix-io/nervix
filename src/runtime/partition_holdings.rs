@@ -1559,12 +1559,13 @@ mod tests {
     use futures_util::FutureExt as _;
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_interconnect::{
-        AwaitedUnitHoldings, InheritedCopyStanding, PartitionClaimOutcome, PartitionClaimSubject,
+        AwaitedUnitHoldings, PartitionClaimOutcome, PartitionClaimSubject,
         PartitionHoldingsAwaitedRequest, PartitionReleaseTime, UnitHoldingsRevision,
     };
     use nervix_models::{
         CheckpointLineage, ClusterSchedule, DomainName, DomainNodeRef, DomainNodeUnitRef,
-        ModelKind, ModelName, NodeRef, ParametrizerName, PartitionEpochNumber, Unit,
+        InheritedCopyStanding, ModelKind, ModelName, NodeRef, ParametrizerName,
+        PartitionEpochNumber, Unit,
     };
     use nervix_primitives::sync::mpsc;
     use nervix_recovery::NoReceiver as _;
