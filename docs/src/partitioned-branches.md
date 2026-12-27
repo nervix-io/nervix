@@ -594,7 +594,7 @@ Keys then move one at a time, when they are needed:
   too, which takes a second or two with the default settings and holds up no record. If an older
   record waits in the holder after a transport partition grew, the claimant asks once its own node
   stored the key so that record and the ones behind it can continue. Then the claimant tells the
-  holder to **forget** the key. In an ordinary claim, the key also survives when the claimant's
+  holder to **forget** the key. In an ordinary claim, this also protects the key when the claimant's
   server is lost for good right after the move. A graph node that has a key's state already keeps
   it as well when only the server of the key's parametrizer partition is lost: the partition takes
   the key over again from its former partition. The holder confirms that it forgot the key only
