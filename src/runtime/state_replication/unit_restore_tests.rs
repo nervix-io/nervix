@@ -93,6 +93,7 @@ impl PartitionedRelay {
             records.push(MaterializedGenerationRecord {
                 _identity: None,
                 branch: string_branch_key("tenant", &tenant),
+                standing: Default::default(),
                 row: test_runtime_row([
                     ("tenant".to_string(), RuntimeValue::String(tenant)),
                     (

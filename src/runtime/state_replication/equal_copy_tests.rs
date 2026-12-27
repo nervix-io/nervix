@@ -48,6 +48,7 @@ impl SavingServer {
                     _identity: None,
                     branch: None,
                     row,
+                    standing: Default::default(),
                 }],
             ),
         );

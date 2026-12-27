@@ -316,11 +316,13 @@ impl WindowGenerations {
                 _identity: None,
                 branch: entry.key.clone(),
                 row: entry.record.clone(),
+                standing: Default::default(),
             });
             argument_records.push(MaterializedGenerationRecord {
                 _identity: None,
                 branch: None,
                 row: entry.arguments.clone(),
+                standing: Default::default(),
             });
         }
         Self {

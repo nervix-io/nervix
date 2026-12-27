@@ -46,6 +46,7 @@ async fn transferred_container(executor: &Executor) -> (StdArc<ArrowSchema>, Vec
             _identity: None,
             branch: string_branch_key("tenant", &format!("tenant-{index}")),
             row: test_runtime_row([("index".to_string(), RuntimeValue::I64(i64::from(index)))]),
+            standing: Default::default(),
         });
     }
     let schema = records[0].row.arrow_schema();

@@ -214,6 +214,7 @@ impl SyncedServer {
                     _identity: None,
                     branch: None,
                     row,
+                    standing: Default::default(),
                 }],
             ),
         );

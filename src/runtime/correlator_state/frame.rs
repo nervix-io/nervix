@@ -140,6 +140,7 @@ impl SavedSide {
             rows.push(MaterializedGenerationRecord {
                 branch: branch.clone(),
                 row: record.row.clone(),
+                standing: Default::default(),
                 _identity: None,
             });
         }

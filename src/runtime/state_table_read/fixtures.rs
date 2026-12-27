@@ -587,6 +587,7 @@ impl TableNode {
                 _identity: None,
                 branch: branch.map(tenant),
                 row,
+                standing: Default::default(),
             })
             .collect::<Vec<_>>();
         let generation = MaterializedGeneration::new(1, 1, schema.arrow_schema(), records);

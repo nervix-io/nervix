@@ -1139,13 +1139,6 @@ void nx_sync_report_free(nx_sync_report *report);
 
 /* ---- Cluster status ----------------------------------------------------------------------- */
 
-/* Which execution-unit shape an under-replicated unit has. */
-typedef enum nx_unit_kind {
-    NX_UNIT_SINGLE = 1,
-    NX_UNIT_PARTITION = 2,
-    NX_UNIT_INSTANCE = 3
-} nx_unit_kind;
-
 /* Retain what SHOW CLUSTER STATUS says of the node that answered it and the cluster schedule,
    independently of outcome. Every other outcome fails with NX_ERROR_INVALID_ARGUMENT. Free with
    nx_cluster_status_free. */
