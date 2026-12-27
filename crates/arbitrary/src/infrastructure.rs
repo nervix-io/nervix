@@ -197,7 +197,7 @@ impl Arbitrary<'_> {
             _ => SignalingWireFormat::Protobuf(SignalingProtobufConfig {
                 resource: self.name(),
                 resource_version: self.requested_version(),
-                config: self.config_entries(),
+                config: self.protobuf_config_entries(),
                 send_message: self.string(),
                 wait_message: self.string(),
             }),

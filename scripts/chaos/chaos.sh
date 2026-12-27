@@ -37,6 +37,7 @@ Usage:
   just chaos run graceful-stop --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-intake --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-rate-limit --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run rate-limit-skip --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-poll --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run alteration-handover --image IMAGE [--nodes 1|3] [--replaces KIND]
       [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -49,8 +50,8 @@ Usage:
   just chaos run cbor-decimal --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run window-terminal --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run returning-branch --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
-  just chaos run moved-branch --image IMAGE [--nodes 1|3] [--fault cluster-restart|holder-crash]
-      [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run moved-branch --image IMAGE [--nodes 1|3]
+      [--fault cluster-restart|holder-crash|claimant-loss] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run replaced-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run returned-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run restarted-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -70,8 +71,10 @@ Usage:
   just chaos run interrupted-copy --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stale-claim --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run interrupted-takeover --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run long-catalog --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run traded-keys --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run new-keys --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run late-switch --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run grown-topic --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run reset-moving-keys --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run backup-moving-keys --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -253,6 +256,7 @@ stopped-intake  A domain STOP while an unacknowledged Kafka source has read a pa
                 every record exactly once, no error event, and a STOP answer that reports no cut
                 topologies: one-node (--nodes 1), three-node (--nodes 3, default)
 stopped-rate-limit  An excess Kafka payload is refused at intake, and admitted orders survive a domain STOP.
+rate-limit-skip  A Kafka reader with a SKIP clause through planned STOP/START, ALTER and owner crash.
 stopped-poll  A domain STOP while an unacknowledged Prometheus source still reads the answer to a
               poll, and nothing else is in motion, then a START, judged strictly: every sample exactly
               once, no error event, and a STOP answer that reports no cut
@@ -299,9 +303,10 @@ returning-branch  A window branch that returns after its key's former branch end
                   window, judged by an exact result ledger (one-node, three-node by default)
 moved-branch  Branches that a partition count change moves to new partitions, and a crash of every
               node, after which the last of three starts late, or of the former partitions' node
-              alone, before the partitions' next regular save, judged by an exact result ledger, by
-              the branches every partition says it holds and by the nodes a leader gave up
-              (one-node, three-node by default)
+              alone, before the partitions' next regular save, or the loss of a new partition's
+              node and its volume before that partition told its replica of the branch by itself,
+              judged by an exact result ledger, by the branches every partition says it holds and by
+              the nodes a leader gave up without cause (one-node, three-node by default)
 replaced-owner  A window whose node is paused until another one replaces it, which returns as the
                 replica of its successor and takes over again once that one is lost, judged by an
                 exact result ledger (three-node)
@@ -370,6 +375,11 @@ interrupted-takeover  A deduplicator's owner dies via SIGKILL and a fourth node 
                       mid-transfer inside OWNERSHIP_FORCED_RECOVERY_BUDGET, then every payment a
                       second time, judged strictly: no state reset, the first payment of each number
                       exactly once and no second one (four-node)
+long-catalog      A quiet branch-keyed deduplicator whose branch checkpoint catalog spans five pages
+                  loses its replica, a third node replaces it at one catalog page per catch-up round
+                  with no new input, then a SIGKILL of the owner and every payment a second time,
+                  judged strictly: each customer's first payment and new sentinels once, no repeat
+                  (three-node)
 traded-keys  Changes of a partition count in which two partitions take keys over from each other,
              fed by an acknowledged and an unacknowledged Kafka source, judged strictly: every
              reading delivered exactly once from its own partition, every window whole across a
@@ -377,6 +387,10 @@ traded-keys  Changes of a partition count in which two partitions take keys over
 new-keys  New customers after a change of a partition count ended and DRAIN NODE moved the partitions
           that would have held them before, with the graph, sources and strict verdict of traded-keys
           (three-node)
+late-switch  New customers whose first payments arrive at a server that switches to a new partition
+             count later than the partition owners, then every accepted payment repeated, judged
+             strictly: every first payment once, no repeated payment, and every change ended
+             (three-node)
 grown-topic  A Kafka topic that gets more partitions, and then the orders of 64 customers from their
              former and their new partition side by side, judged strictly: Nervix still remembers the
              first order and the row of every customer, every new order is delivered exactly once and
@@ -499,10 +513,10 @@ case "${command_name}" in
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | grown-topic | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows | crowded-links | crowded-sender)
+            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows | crowded-links | crowded-sender)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            slow-replica | interrupted-copy | stale-claim | interrupted-takeover)
+            slow-replica | interrupted-copy | stale-claim | interrupted-takeover | long-catalog)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             restarted-replica)

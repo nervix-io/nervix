@@ -689,7 +689,8 @@ mod tests {
         }
         let source = round_trip(&draft);
         assert!(source.contains("USING RESOURCE proto_bundle VERSION LATEST"));
-        assert!(source.contains("'file' = 'bundle.proto'"));
+        assert!(source.contains("file = 'bundle.proto'"));
+        assert!(source.contains("include = 'imports'"));
         assert!(source.contains("BATCH MESSAGE 'pkg.Batch'"));
         if let Some(CodecFormatDraft::Protobuf { binding, .. }) = &mut draft.format {
             binding.select_version(RequestedResourceVersion::Number(7));

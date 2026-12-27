@@ -110,7 +110,7 @@ impl FormerUnit {
     async fn locate(&self) {
         self.report(RowClaimProgress::Located {
             key: self.alpha.clone(),
-            result: Ok(Some(self.holder.subject.holder)),
+            result: Ok(Some(LocatedKey::only_in(self.holder.subject.holder))),
         })
         .await;
     }

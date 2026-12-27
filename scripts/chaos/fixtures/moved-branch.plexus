@@ -3,6 +3,7 @@ BEGIN;
 CREATE SCHEMA moved_reading (
   event_id STRING,
   branch_name STRING,
+  kind STRING,
   sequence I64,
   value I64
 );
@@ -22,6 +23,7 @@ CREATE SCHEMA moved_total (
 CREATE WIRE JSON SCHEMA moved_reading_wire MODE STRICT (
   event_id STRING,
   branch_name STRING,
+  kind STRING,
   sequence INTEGER,
   value INTEGER
 );
@@ -64,7 +66,7 @@ CREATE KAFKA TOPIC INGESTOR moved_ack
     FLUSH IMMEDIATE;
 
 CREATE WINDOW PROCESSOR moved_window
-  FROM moved_input
+  FROM moved_input WHERE input.kind = 'reading'
   ATTACHED
   WIDTH 3 MESSAGES
   STEP 3 MESSAGES

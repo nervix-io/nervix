@@ -132,7 +132,7 @@ pub use observation::{
 };
 pub use operation::{RemoteOperationFailure, RemoteOperationFailureKind, RemoteOperationSubject};
 pub use partition_transition::{
-    AwaitedUnitHoldings, BranchClaimRequest, ChangedUnitHoldings, PartitionCatalogKey,
+    AwaitedUnitHoldings, BranchClaimRequest, ChangedUnitHoldings, KeyTakeover, PartitionCatalogKey,
     PartitionCatalogShard, PartitionClaimOutcome, PartitionClaimSubject,
     PartitionHoldingsAwaitedRequest, PartitionHoldingsAwaitedResponse, PartitionHoldingsRequest,
     PartitionHoldingsResponse, PartitionKeyDemandRequest, PartitionKeyDemandResponse,
@@ -834,16 +834,16 @@ pub enum TransportPositionEnvelope {
     },
 }
 
-/// What one ingestor unit's `RATE LIMIT` allowance held back and rejected on the node that executes
+/// What one ingestor unit's `RATE LIMIT` allowance paused and rejected on the node that executes
 /// the unit.
 #[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IngestorRateLimitDescribeEnvelope {
-    /// How many times the unit held its source back.
-    pub held_total: u64,
-    /// Payloads consumed because an allowance had no room at arrival.
+    /// How many times the unit paused its source.
+    pub paused_total: u64,
+    /// Payloads consumed because a `SKIP` allowance had no room at arrival.
     pub throttled_total: u64,
-    /// How long it held its source back, in milliseconds of the physical clock.
-    pub hold_millis_total: u64,
+    /// How long it paused its source, in milliseconds of the physical clock.
+    pub pause_millis_total: u64,
     /// Payloads consumed because they cost more than a clause's burst.
     pub rejected_total: u64,
     /// Payloads consumed because a clause's measure failed on them.

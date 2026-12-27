@@ -1259,9 +1259,6 @@ impl Runtime {
         // A forced recovery went on without this node, so from here on nothing here may confirm a
         // row into state the change leaves behind, or send a result that the next owner sends.
         let told = self.tell_of_state_left_behind(domain, &revision, &change.state_left_behind);
-        // From here on the swap waits for parts to end, and it installs the next partitions only
-        // after the stages that stop some of them.
-        let abandoned = self.abandon_tables_replaced_by(&revision);
         // Arm deferred lost-owner handoff before stopping sources or closing stage holds so any
         // delivery to a departed remote relay owner hands off immediately without stalling the
         // swap.
@@ -1281,7 +1278,6 @@ impl Runtime {
             .await;
         }
         if let Err(error) = stopped {
-            drop(abandoned);
             return Err(Box::pin(self.fail_swap(
                 domain,
                 journal,
@@ -1312,7 +1308,6 @@ impl Runtime {
             &mut journal,
         ))
         .await;
-        drop(abandoned);
         let SwapPublication {
             processor_plans,
             error_arms,
@@ -1512,9 +1507,13 @@ impl Runtime {
             installed,
             local_node_id,
         } = targets;
-        let replaced_ingestor_layouts =
-            Box::pin(self.stop_replaced_ingestor_layouts_for_swap(domain, revision, journal))
-                .await?;
+        let replaced_ingestor_layouts = Box::pin(self.stop_replaced_ingestor_layouts_for_swap(
+            domain,
+            revision,
+            local_node_id,
+            journal,
+        ))
+        .await?;
         // A smaller layout can keep every remaining unit on its previous assignment. Its
         // prepared state still needs to replace the placement before the readers start.
         let mut placement_changes = SortedSet::from_unsorted(reassignments.to_vec());
@@ -1681,6 +1680,7 @@ impl Runtime {
         &self,
         domain: &DomainName,
         desired: &ExecutionRevision,
+        local_node_id: Option<&ClusterNodeName>,
         journal: &mut EntitySwapJournal,
     ) -> error_stack::Result<Vec<IngestorName>, RuntimeError> {
         let layouts = self.replaced_ingestor_layouts(domain, Some(desired));
@@ -1689,7 +1689,9 @@ impl Runtime {
             let step = journal.record(IngestorSwap::new(ingestor.clone()));
             for unit in self.running_ingestor_units(domain, ingestor) {
                 nervix_primitives::task::consume_budget().await;
-                self.stop_ingestor_unit(domain, ingestor, unit, RouteStop::Finish)
+                let route_stop =
+                    Self::ingestor_swap_route_stop(desired, ingestor, unit, local_node_id);
+                self.stop_ingestor_unit(domain, ingestor, unit, route_stop)
                     .await?;
                 journal.step(step).record_stopped(unit);
             }
