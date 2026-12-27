@@ -126,6 +126,13 @@ def repo_path(value: Any, name: str) -> pathlib.Path:
     return ROOT / path
 
 
+def checked_in_seed_count(corpus: pathlib.Path) -> int:
+    return sum(
+        1 for seed in corpus.iterdir()
+        if seed.is_file() and not seed.name.startswith(".")
+    )
+
+
 def load_inventory(path: pathlib.Path = INVENTORY) -> Inventory:
     with path.open("rb") as file:
         data = tomllib.load(file)
@@ -184,6 +191,10 @@ def load_inventory(path: pathlib.Path = INVENTORY) -> Inventory:
             raise BoleroError(f"{item['id']}: corpus differs from Bolero's actual work directory")
         if not source.is_file():
             raise BoleroError(f"{item['id']}: missing source {source}")
+        if not corpus.is_dir():
+            raise BoleroError(f"{item['id']}: missing corpus directory {corpus}")
+        if checked_in_seed_count(corpus) == 0:
+            raise BoleroError(f"{item['id']}: corpus has no checked-in seed files")
         if not isinstance(item["invariant"], str) or not item["invariant"].strip():
             raise BoleroError(f"{item['id']}: invariant is required")
         targets.append(
@@ -814,10 +825,7 @@ def test_targets(inventory: Inventory, selected: tuple[Target, ...]) -> None:
         if not inputs:
             raise BoleroError(f"{target.id}: Bolero did not report input counts")
         corpus_count, random_count = (int(value) for value in inputs.groups())
-        checked_in = sum(
-            1 for seed in target.corpus.iterdir()
-            if seed.is_file() and not seed.name.startswith(".")
-        )
+        checked_in = checked_in_seed_count(target.corpus)
         if checked_in == 0 or corpus_count < checked_in:
             raise BoleroError(f"{target.id}: checked-in corpus was not replayed")
         if random_count != target.random_iterations:
