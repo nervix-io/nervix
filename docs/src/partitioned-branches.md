@@ -600,14 +600,28 @@ Keys then move one at a time, when they are needed:
   the key over again from its former partition. An older record waiting at the holder can continue
   once that holder stores the removal locally. Settling the claim waits until the holder and its
   assigned replicas have stored it, so a promoted replica never resumes an outdated copy that
-  nobody asks for any more. The holder offers that removal promptly,
-  before its next regular save. A holder that is itself being moved to another node forgets no key
-  until that move is over.
+  nobody asks for any more. The holder offers that removal promptly, before its next regular save.
+  A holder that is itself being moved to another node forgets no key until that move is over.
   If the claimant already has an outdated copy of the key, it first saves the removal of that copy
   on its own node, then installs the newer copy without waiting for its replica. The former holder
   still keeps the newer copy until the claimant's replicas can restore it.
   Release and forget can be repeated. A forget that comes late leaves a key that an older record
   has brought back to its former unit since.
+- A server deletes the state of a key that it finds in no partition any more. So with `PARTITIONS n`
+  the former partition waits before it forgets a key until every server that may keep its state has
+  confirmed the new partition's table. A server out of reach has confirmed none. Only this last
+  claim step waits: the key and its records go on in the new partition, and so do all other keys. The
+  step is taken once the server is back, or once its units run on another server that knows where
+  the key is. No time limit ends the wait. Nobody waits for a server that only brings records in,
+  runs graph nodes without such state or keeps replicas.
+- With inherited partitions this last step waits only for the servers within reach (and for the
+  claimant's replicas). Older records of a key can still be unread in the Kafka or Pulsar partition
+  it came from, and its former partition takes them after its local removal is stored, when they
+  begin a new branch there. Until then everything the same ingestor instance reads after them waits
+  too, which is the whole topic with one instance, the default. So nobody waits there for a server
+  out of reach. When that server is back, it can hear that the key left its former partition before
+  it hears where the key went. It then [asks the partitions' owners](#guarantees-and-failures) and
+  keeps the key's state until they have answered.
 - After a topic grew, older records of a key can still arrive in its former partition while newer ones
   already go to another. Only a record read from a partition after the change — carrying the
   partition's current epoch — decides where the key's branch goes on; the first such record either
@@ -694,6 +708,15 @@ gives the protocol and its bounds.
   restarts after giving a key away and before the forget arrives, it restores the branch as draining
   and given to that claimant so an older record or third partition cannot reclaim the moved
   lifetime. So the change still finishes once the remaining keys have moved.
+- **A server out of reach while keys move.** A server that missed that a key moved still has the
+  key's state when it comes back, and the key's new unit goes on with it. With `PARTITIONS n`, the
+  key's former partition keeps the key until then, so the change stays open. `DESCRIBE PARAMETRIZER`
+  counts the key as `held` in that partition and names the units that do not answer with their
+  servers. The key neither expires in that time nor makes room for another one. With inherited
+  partitions no key waits for the server. Under both counts, a server that hears that a key left its
+  partition, but not which partition took it over, keeps what it holds of the key and asks the
+  owners of the partitions. Once they answer, the key's new unit takes the state over as usual, or
+  the server drops the state because the key has ended.
 - **Owner loss.** Failover moves only the lost node's units, each with its hard group. Every other
   unit keeps its owner, state and tasks. A unit's replicated state, such as materialized rows,
   processor state and domain-owned Kafka offsets, continues from its replicas. A relay owner's
