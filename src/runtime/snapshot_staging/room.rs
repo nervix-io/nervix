@@ -123,11 +123,6 @@ pub(crate) struct StagingReservation {
 }
 
 impl StagingReservation {
-    /// The most the file may hold.
-    pub(crate) fn bytes(&self) -> u64 {
-        self.bytes
-    }
-
     /// Opens the file this room was held for. It needs no more room until it is dropped.
     pub(crate) async fn open(self) -> Result<StagedSnapshotWriter, Report<SnapshotStagingError>> {
         let file = self.staging.open(self.bytes, self.room).await?;
