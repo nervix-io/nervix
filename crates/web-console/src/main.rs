@@ -3247,8 +3247,8 @@ async fn run_websocket_session(
     }
 }
 
-/// A failed WebSocket handshake does not tell browser JavaScript whether the server rejected the
-/// credentials or was unreachable. The authentication probe on the same node distinguishes them. A valid
+/// A WebSocket opening reports the same browser error for an unreachable node or a rejected
+/// credential. The authentication probe on the same node distinguishes them. A valid
 /// credential gets `204 No Content`, and a rejected credential gets `401 Unauthorized` without a
 /// browser-managed Basic authentication challenge.
 /// Network failures and a probe that `timeout`, the announced connect timeout, does not see
@@ -6827,9 +6827,7 @@ async fn post_resource_upload(
     };
     let response = match request.send().await {
         Ok(response) => response,
-        Err(error) => {
-            return UploadAnswer::Unknown(format!("The upload connection ended ({error})."));
-        }
+        Err(_) => return UploadAnswer::Unknown("The upload connection ended.".to_string()),
     };
     let status = response.status();
     let authentication_revoked = response

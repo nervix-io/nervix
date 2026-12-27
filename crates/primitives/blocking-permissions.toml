@@ -544,7 +544,7 @@ path = "crates/storage-keys/src/shuttle_tests.rs"
 reason = "The participants race the production publication owner inside Shuttle; they run no node work admitted to the executor."
 
 [[permission]]
-bound = "Three modeled participants open one idle wait, race one sign-in and publish one replacement. All three join before the final assertions."
+bound = "Four modeled participants hold an idle wait, end one wait, race one sign-in and apply two replacements and one replay. All four join before the final assertions."
 items = ["thread::spawn"]
 owner = "The consensus credential publication Shuttle check."
 path = "crates/consensus/src/credential_sessions.rs"

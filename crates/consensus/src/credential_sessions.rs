@@ -164,11 +164,74 @@ impl CredentialSessions {
 
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_tests {
-    use nervix_models::{EntityLabels, PasswordCredential};
-    use nervix_primitives::{runtime::Builder, sync::Arc, thread};
+    use std::{collections::BTreeSet, time::Duration};
+
+    use nervix_models::{ClusterNodeName, EntityLabels, PasswordCredential, Timestamp};
+    use nervix_primitives::{
+        runtime::Builder,
+        sync::{Arc, CancellationToken},
+        thread,
+    };
+    use openraft::vote::RaftLeaderId as _;
 
     use super::*;
-    use crate::UserRecord;
+    use crate::{
+        CommandExecution, CommandExecutionAdmissionPolicy, CommandExecutionEffect,
+        ConsensusCommand, ConsensusResponse, LogIdOf, TypeConfig, UserRecord,
+        apply_consensus_command,
+    };
+
+    fn log_id(revision: CredentialRevision) -> LogIdOf {
+        LogIdOf::new(
+            openraft::type_config::alias::CommittedLeaderIdOf::<TypeConfig>::new(
+                1,
+                ClusterNodeName::parse("node").assured("the model uses a valid leader name"),
+            ),
+            revision.revision(),
+        )
+    }
+
+    fn password_change(
+        name: &UserName,
+        reference: CommandExecutionReference,
+        authenticated_at: CredentialRevision,
+        seed: u8,
+    ) -> ConsensusCommand {
+        let at = Timestamp::from_unix_nanos(1_700_000_000_000_000_000);
+        let credential = PasswordCredential::from_parts(1000, [seed; 16], [seed; 64])
+            .assured("the model uses valid credential records");
+        let execution = CommandExecution::applying(
+            reference,
+            name.clone(),
+            None,
+            [seed; 32],
+            at,
+            CommandExecutionEffect::SetUserPassword {
+                name: name.clone(),
+                password_credential: credential,
+                authenticated_at,
+            },
+        );
+        ConsensusCommand::AdmitCommandExecution {
+            execution: Box::new(execution),
+            mutation_domains: BTreeSet::new(),
+            policy: CommandExecutionAdmissionPolicy::at(at, Duration::from_secs(60), 8),
+        }
+    }
+
+    fn publish_entry(
+        applied: &RwLock<StateMachineData>,
+        sessions: &CredentialSessions,
+        revision: CredentialRevision,
+        command: &ConsensusCommand,
+    ) {
+        let mut state = applied.write();
+        let preceding = state.clone();
+        state.last_applied_log_id = Some(log_id(revision));
+        let result = apply_consensus_command(&mut state, command);
+        assert_eq!(result.response, ConsensusResponse::Applied);
+        sessions.publish(&state, &preceding);
+    }
 
     #[test]
     fn shuttle_sign_in_racing_a_credential_publication_cannot_keep_the_superseded_credential() {
@@ -176,19 +239,20 @@ mod shuttle_tests {
             let name = UserName::parse("operator").assured("the fixture names a valid account");
             let original = CredentialRevision::at_revision(12);
             let replacement = CredentialRevision::at_revision(20);
+            let current = CredentialRevision::at_revision(21);
+            let first = CommandExecutionReference::parse("018bcfe5-6800-7000-8000-000000000001")
+                .assured("the first command has a valid execution reference");
+            let second = CommandExecutionReference::parse("018bcfe5-6800-7000-8000-000000000002")
+                .assured("the next command has a valid execution reference");
             let password = PasswordCredential::from_parts(1000, [1; 16], [1; 64])
                 .assured("the fixture uses a valid credential shape");
             let mut state = StateMachineData::default();
+            state.last_applied_log_id = Some(log_id(original));
             state.install_user(UserRecord {
                 name: name.clone(),
                 password_credential: password,
                 labels: EntityLabels::default(),
             });
-            state
-                .users
-                .get_mut(&name)
-                .assured("the fixture installed the account")
-                .credential_revision = original;
             let applied = Arc::new(RwLock::new(state));
             let sessions = Arc::new(CredentialSessions::default());
             let established = sessions
@@ -204,19 +268,32 @@ mod shuttle_tests {
                         .block_on(established.revoked())
                 }
             });
+            let cancellation = CancellationToken::new();
+            let leaving = thread::spawn({
+                let established = established.clone();
+                let cancellation = cancellation.clone();
+                move || {
+                    Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .assured("the modeled runtime needs no external resources")
+                        .block_on(cancellation.run_until_cancelled(established.revoked()))
+                }
+            });
             let writer = thread::spawn({
                 let applied = applied.clone();
                 let sessions = sessions.clone();
-                let name = name.clone();
+                let change = password_change(&name, first.clone(), original, 2);
+                let later = password_change(&name, second, replacement, 3);
                 move || {
-                    let mut state = applied.write();
-                    let preceding = state.clone();
-                    state
-                        .users
-                        .get_mut(&name)
-                        .assured("the account remains installed")
-                        .credential_revision = replacement;
-                    sessions.publish(&state, &preceding);
+                    publish_entry(&applied, &sessions, replacement, &change);
+                    publish_entry(&applied, &sessions, current, &later);
+                    publish_entry(
+                        &applied,
+                        &sessions,
+                        CredentialRevision::at_revision(22),
+                        &change,
+                    );
                 }
             });
             let signing_in = thread::spawn({
@@ -225,12 +302,17 @@ mod shuttle_tests {
                 let name = name.clone();
                 move || sessions.bind(&applied, name, original)
             });
+            cancellation.cancel();
             writer
                 .join()
                 .assured("the applied credential publication finishes");
-            waiting
+            let revoked = waiting
                 .join()
                 .assured("publishing the new credential wakes the idle call");
+            assert_eq!(revoked.command.as_ref(), Some(&first));
+            if let Some(revoked) = leaving.join().assured("the departing call also ends") {
+                assert_eq!(revoked.command.as_ref(), Some(&first));
+            }
             let competing_call = signing_in.join().assured("the racing sign-in finishes");
             if let Some(competing_call) = competing_call {
                 assert!(competing_call.revocation().is_some());
@@ -240,7 +322,7 @@ mod shuttle_tests {
             assert!(sessions.bind(&applied, name.clone(), original).is_none());
             assert!(
                 sessions
-                    .bind(&applied, name, replacement)
+                    .bind(&applied, name, current)
                     .and_then(|new| new.while_current(|| ()))
                     .is_some()
             );

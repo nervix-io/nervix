@@ -11,6 +11,7 @@ Feature: Password changes end the account's earlier sessions
     Given user "default" keeps native sessions open on every node with password "nervix-test-password"
     And user "rotation_user" keeps native sessions open on every node with password "rotation-password-a"
     And user "rotation_user" keeps a console session open on the leader with password "rotation-password-a"
+    And user "rotation_user" keeps a native session with a full reply queue on the leader with password "rotation-password-a"
     When the held leader session for user "default" runs this command under reference "bad_profile" and receives "password too short"
       """
       ALTER USER rotation_user SET PASSWORD 'short';
@@ -35,6 +36,7 @@ Feature: Password changes end the account's earlier sessions
       """
     Then the held sessions for user "rotation_user" end with a session-ending notice
     And the held console for user "rotation_user" ends because authentication was revoked
+    And the native session with a full reply queue ends because authentication was revoked
     And the held sessions for user "default" remain usable
     Given user "rotation_user" keeps native sessions open on every node with password "rotation-password-b"
     When the held leader session for user "default" runs this command under reference "later_rotation"

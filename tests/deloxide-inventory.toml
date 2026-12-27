@@ -7810,10 +7810,15 @@ selections = ["deloxide-stress-restore"]
 
 [[owner]]
 path = "crates/consensus/src/credential_sessions.rs"
-workloads = ["scenario.password-rotation", "scenario.password-replacement-restore", "stress.password-rotation", "stress.password-replacement-restore"]
+workloads = [
+  "scenario.password-rotation",
+  "scenario.password-replacement-restore",
+  "stress.password-rotation",
+  "stress.password-replacement-restore",
+]
 
 [[workload]]
-coverage = "Sign-in and repeated replacements use the tracked applied-state and active credential locks while one- and three-node sessions remain open. The sessions end through async notifications outside Deloxide."
+coverage = "Sign-in and repeated replacements reach the applied-state and credential locks with idle and backpressured sessions on one and three nodes. The workloads also lose and recover a self-change reply. Async session notifications are outside Deloxide."
 examples = 2
 feature = "tests/features/cluster/password_rotation.feature"
 id = "scenario.password-rotation"

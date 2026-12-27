@@ -20,6 +20,57 @@ use super::*;
 
 const BASIC_CHALLENGE: &str = "Basic realm=\"Nervix\"";
 const AUTHENTICATION_FAILURE: &str = "authentication failed";
+const UNREAD_WINDOW_BYTES: u32 = 16 * 1024;
+
+#[given(
+    expr = "user {string} keeps a native session with a full reply queue on the leader with \
+            password {string}"
+)]
+async fn keep_native_session_backpressured(
+    world: &mut ScenarioWorld,
+    user: String,
+    password: String,
+) -> anyhow::Result<()> {
+    let leader = current_leader_node(world).await;
+    let uri = world.cluster().grpc_uri(&leader)?;
+    let authorization = crate::common::cluster::basic_authorization_as(&user, &password);
+    let mut blocked = world
+        .fault_injection
+        .observe_session_backpressure_on(crate::common::cluster::node_name(&leader));
+    let peer = nervix_primitives::time::timeout(
+        Duration::from_secs(30),
+        crate::common::unread_session::UnreadSession::open_with_window(
+            &uri,
+            &authorization,
+            UNREAD_WINDOW_BYTES,
+        ),
+    )
+    .await
+    .context("the unread native session did not open")??;
+    let waiting = nervix_primitives::time::timeout(
+        Duration::from_secs(30),
+        blocked.wait_for(Option::is_some),
+    )
+    .await
+    .context("the unread native session never filled the server's reply queue")??;
+    assert!(waiting.is_some());
+    world.credential_backpressure = Some(peer);
+    Ok(())
+}
+
+#[then("the native session with a full reply queue ends because authentication was revoked")]
+async fn backpressured_credential_ends(world: &mut ScenarioWorld) -> anyhow::Result<()> {
+    let peer = world
+        .credential_backpressure
+        .take()
+        .context("the scenario held a backpressured session")?;
+    let ending =
+        nervix_primitives::time::timeout(Duration::from_secs(30), peer.ending_after_drain())
+            .await
+            .context("the backpressured session did not end when it could read again")??;
+    assert_eq!(ending, SessionEndReason::AuthenticationRevoked);
+    Ok(())
+}
 
 pub(crate) struct HeldCredentialConsole {
     socket: WebSocketStream<MaybeTlsStream<nervix_primitives::net::TcpStream>>,
