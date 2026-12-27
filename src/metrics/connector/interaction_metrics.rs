@@ -8,6 +8,8 @@
     nervix::layer(harness, reason = "tests own metric witnesses")
 )]
 
+use meticulous::OptionExt as _;
+
 use super::*;
 
 #[test]
@@ -332,4 +334,51 @@ fn staged_work_keeps_the_unsigned_connector_count_range() {
     assert_count(2);
     drop(second);
     assert_count(0);
+}
+
+#[test]
+fn prometheus_exposition_series_count_is_reported_only_for_exposition_emitters() {
+    let metrics = RuntimeMetrics::default();
+    let non_prom = registered(&metrics, "node-1", redis());
+    non_prom.record_exposition_series(3, std::num::NonZeroU64::new(10).assured("non-zero"));
+    assert!(
+        !non_prom
+            .describe_lines()
+            .iter()
+            .any(|line| line.starts_with("exposition_series:")),
+        "non-exposition emitters must not report exposition_series"
+    );
+
+    let prom = registered(
+        &metrics,
+        "node-1",
+        EmitterEntityKind::Prometheus(nervix_models::PrometheusEmitterEntity::Exposition),
+    );
+    assert!(
+        !prom
+            .describe_lines()
+            .iter()
+            .any(|line| line.starts_with("exposition_series:")),
+        "unset max_series must not emit a bogus 0/0 line"
+    );
+    let max_10 = std::num::NonZeroU64::new(10).assured("non-zero");
+    prom.record_exposition_series(0, max_10);
+    assert!(
+        prom.describe_lines()
+            .iter()
+            .any(|line| line.starts_with("exposition_series: 0/10 {"))
+    );
+    prom.record_exposition_series(4, max_10);
+    assert!(
+        prom.describe_lines()
+            .iter()
+            .any(|line| line.starts_with("exposition_series: 4/10 {"))
+    );
+    let max_50 = std::num::NonZeroU64::new(50).assured("non-zero");
+    prom.record_exposition_series(0, max_50);
+    assert!(
+        prom.describe_lines()
+            .iter()
+            .any(|line| line.starts_with("exposition_series: 0/50 {"))
+    );
 }

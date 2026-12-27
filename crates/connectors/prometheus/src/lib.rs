@@ -4,7 +4,7 @@
 //!
 //! - **Owns.** The query ingestor entity with its HTTP client and sample parsing, and the
 //!   exposition emitter entity with its bounded series table, lock-free snapshot publication, and
-//!   endpoint `prometheus::Registry` collector registration.
+//!   endpoint `PrometheusExpositionRegistry` collector registration.
 //! - **Depends on.** The connector contract, vocabulary values, Arrow arrays, the node's DNS
 //!   resolver, the primitives boundary, `async-trait`, `error-stack`, `meticulous`, `thiserror`,
 //!   and its driver stack: `prometheus`, `reqwest`, `url`, `serde` and `serde_json`.

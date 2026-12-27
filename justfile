@@ -6259,6 +6259,11 @@ test-chaos-stopped-timers:
 test-chaos-unplaced-reader:
     exec bash scripts/chaos/tests/unplaced-reader-self-test.sh
 
+# Run the prometheus-exposition option checks, fixture generator, exposition parser and strict
+# verdict without the other external harness checks or Docker.
+test-chaos-prometheus-exposition:
+    exec bash scripts/chaos/tests/prometheus-exposition-self-test.sh
+
 # Run the credential-renewal option checks, its in-place file replacement, its certificate probe
 # against local TLS 1.3 servers that ask for a client certificate, and its verdict over passing,
 # symptomatic and unjudgeable evidence, without the other external harness checks or Docker.

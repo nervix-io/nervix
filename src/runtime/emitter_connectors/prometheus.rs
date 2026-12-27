@@ -95,7 +95,7 @@ impl PrometheusExpositionStartPlan {
 pub(in crate::runtime) fn resolve_exposition_registry(
     connector: &EmitterConnectorPlan,
     endpoint_routes: &HashMap<EndpointName, EndpointRoute>,
-) -> Option<StdArc<prometheus::Registry>> {
+) -> Option<StdArc<nervix_connector_prometheus::PrometheusExpositionRegistry>> {
     let EmitterConnectorPlan::Prometheus(PrometheusEmitterPlan::Exposition(exposition)) = connector
     else {
         return None;
