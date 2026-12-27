@@ -1644,9 +1644,25 @@ Feature: Ingestor rate limits
       """
     And NATS JetStream stream "rate_stream_skip_{{test_id}}" exists for subject "rate_stream_skip_{{test_id}}.events"
     And NATS JetStream durable pull consumer "reader_{{test_id}}" exists on stream "rate_stream_skip_{{test_id}}"
-    And 5 NATS JetStream messages are published to subject "rate_stream_skip_{{test_id}}.events"
+    And NATS JetStream message is published to subject "rate_stream_skip_{{test_id}}.events"
       """
-      {"seq":{{sequence}}}
+      {"seq":1}
+      """
+    And NATS JetStream message is published to subject "rate_stream_skip_{{test_id}}.events"
+      """
+      {"seq":2}
+      """
+    And NATS JetStream message is published to subject "rate_stream_skip_{{test_id}}.events"
+      """
+      {"seq":3}
+      """
+    And NATS JetStream message is published to subject "rate_stream_skip_{{test_id}}.events"
+      """
+      {"seq":4}
+      """
+    And NATS JetStream message is published to subject "rate_stream_skip_{{test_id}}.events"
+      """
+      {"seq":5}
       """
     When these Plexus commands are executed
       """
@@ -1744,15 +1760,13 @@ Feature: Ingestor rate limits
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
-      CREATE SCHEMA log_entry (message STRING OPTIONAL);
-      CREATE SYSLOG CODEC syslog_codec TO SCHEMA log_entry FORMAT RFC5424;
+      CREATE SCHEMA log_entry (message STRING);
+      CREATE SYSLOG CODEC syslog_codec TO SCHEMA log_entry;
       CREATE RELAY logs SCHEMA log_entry UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_main CONFIG {
-        'addr' = '{{syslog_ingest_addr}}',
-        'transport' = 'tcp',
-        'max_connections' = '16',
-        'max_message_size' = '65536'
-      };
+        'protocol' = 'tcp',
+        'addr' = '{{syslog_ingest_addr}}'
+      } INGESTOR { 'max_connections' = '16' };
       CREATE SYSLOG LISTENER INGESTOR limited_syslog
         FROM syslog_main MODE NO ACK
         RATE LIMIT 1 PER 1h BURST 1 SKIP
@@ -1924,9 +1938,8 @@ Feature: Ingestor rate limits
         'handshake_timeout_ms' = '30000', 'max_connections' = '16', 'max_message_size' = '16777216'
       };
       CREATE SYSLOG CLIENT syslog_main CONFIG {
-        'addr' = '127.0.0.1:15514', 'transport' = 'tcp',
-        'max_connections' = '16', 'max_message_size' = '65536'
-      };
+        'protocol' = 'tcp', 'addr' = '127.0.0.1:15514'
+      } INGESTOR { 'max_connections' = '16' };
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:4222', 'max_message_size' = 1048576 };
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 4 CONFIG {
         'addr' = 'redis://127.0.0.1:6379', 'max_message_size' = '1048576', 'idle_timeout_ms' = '30000'
@@ -1959,7 +1972,9 @@ Feature: Ingestor rate limits
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
-      CREATE PULSAR CLIENT pulsar_main CONFIG { 'service_url' = 'pulsar://127.0.0.1:6650' };
+      CREATE PULSAR CLIENT pulsar_main CONFIG {
+        'addr' = 'pulsar://127.0.0.1:6650', 'max_message_size' = 1048576
+      };
       CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = 'amqp://127.0.0.1:5672' }
         INGESTOR { 'max_message_size' = 1048576 };
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:4222', 'max_message_size' = 1048576 }
