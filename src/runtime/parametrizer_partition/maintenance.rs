@@ -359,12 +359,14 @@ impl Runtime {
         {
             Ok(catalog) => catalog,
             Err(error) => {
-                let in_transition = service
-                    .owner
-                    .lock()
-                    .await
-                    .as_ref()
-                    .is_some_and(|owner| owner.transition.is_some());
+                let in_transition = nervix_primitives::expect_lint!(
+                    nervix::sync_acquisition,
+                    "one short owner lock tells a catalog read failure from the end of the \
+                     transition the catalog belongs to",
+                    service.owner.lock().await,
+                )
+                .as_ref()
+                .is_some_and(|owner| owner.transition.is_some());
                 if in_transition {
                     self.events().report_error(format!(
                         "failed to read parametrizer partition claim catalog: {error:#}"
