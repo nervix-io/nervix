@@ -18,8 +18,9 @@
 )]
 
 use nervix_models::EmitterName;
+use nervix_primitives::sync::{Arc, atomic::Ordering};
 
-use super::FaultInjection;
+use super::{FaultInjection, TestPause};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum EmitterFaultMode {
@@ -43,6 +44,61 @@ impl FaultInjection {
     ) -> Option<nervix_connector_fake::ProvisionedTopic> {
         let topic = self.inner.fake_emitter_topics.get(emitter)?;
         Some(topic.clone())
+    }
+
+    /// Holds `emitter` once, just before it reserves room for its next encoding behind the data
+    /// path.
+    pub fn pause_emitter_encoding(&self, emitter: &str) {
+        self.inner
+            .emitter_encoding_pauses
+            .insert(emitter.to_ascii_lowercase(), Arc::new(TestPause::default()));
+    }
+
+    pub async fn wait_for_emitter_encoding_pause(&self, emitter: &str) {
+        let pause = self.emitter_encoding_pause(emitter);
+        pause.wait_until_reached().await;
+    }
+
+    pub fn release_emitter_encoding_pause(&self, emitter: &str) {
+        let pause = self.emitter_encoding_pause(emitter);
+        pause.release();
+    }
+
+    fn emitter_encoding_pause(&self, emitter: &str) -> Arc<TestPause> {
+        let Some(pause) = self
+            .inner
+            .emitter_encoding_pauses
+            .get(&emitter.to_ascii_lowercase())
+        else {
+            panic!("the encoding pause of emitter '{emitter}' is not armed");
+        };
+        pause.value().clone()
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "one scenario-owned pause of an emitter's next encoding is claimed once",
+            key = "one test emitter",
+            bound = "one keyed read; its guard ends before the test-controlled wait"
+        )
+    )]
+    pub(crate) async fn pause_emitter_encoding_if_armed(&self, emitter: &EmitterName) {
+        let key = emitter.as_str().to_ascii_lowercase();
+        let Some(pause) = self
+            .inner
+            .emitter_encoding_pauses
+            .get(&key)
+            .map(|pause| pause.value().clone())
+        else {
+            return;
+        };
+        if pause.claimed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        pause.reach();
+        pause.wait_until_released().await;
     }
 
     pub fn fail_emitter(&self, emitter: &str) {

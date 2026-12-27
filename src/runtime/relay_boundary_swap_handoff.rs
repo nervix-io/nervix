@@ -792,20 +792,20 @@ async fn deliver_front_batch(
         .await;
     }
 
-    if dispatcher.is_none() {
+    let Some(dispatcher) = dispatcher.as_deref() else {
         let reason = RelayRefusal::OwnerDispatcherUnavailable.to_string();
         for ack in &batch.acks {
             ack.no_ack(reason.clone());
         }
         deferred.pop_front(queue_unit, false);
         return FrontDeliveryStep::Continue;
-    }
+    };
 
     let delivery = services
         .remote_ack_timing
         .keep_alive_while_pending(
             keepalive,
-            services.deliver_deferred_to_owner(domain, relay, unit, batch),
+            services.deliver_deferred_to_owner(domain, relay, unit, batch, dispatcher.executor()),
         )
         .await;
     match delivery {
@@ -1149,6 +1149,7 @@ impl RelayBoundaryServices {
         relay: &RelayName,
         unit: Unit,
         batch: &RelayRecordBatch,
+        executor: &Executor,
     ) -> OwnerDelivery {
         let branch = self.channels.bind_relay(&batch.key, unit);
         let route = OwnerDeliveryRoute {
@@ -1156,7 +1157,7 @@ impl RelayBoundaryServices {
             relay,
             unit,
             branch: &branch,
-            source: OwnerDeliverySource::Deferred,
+            source: OwnerDeliverySource::Deferred { executor },
         };
         self.deliver_rounds_to_owner(route, batch).await
     }

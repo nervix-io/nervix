@@ -81,6 +81,9 @@ pub(in crate::runtime) struct EmitterConnectorContext {
     /// The process-local metric store independently retains these children for inspection.
     pub(super) interactions: EmitterInteractionMetrics,
     pub(super) runtime: Runtime,
+    /// The executor the emitter's work runs through: the node's, within its unit's quiesce scope,
+    /// so the sends a quiesce of the unit waits for may go on into the Quiesce Extra.
+    pub(super) executor: Executor,
     pub(super) domain: DomainName,
     pub(super) emitter: EmitterName,
     /// The unit of the emitter this task runs: its `Single` unit, or one of its instances.
@@ -130,6 +133,8 @@ struct EmitterBatchContext<'a> {
     error_routing: &'a SharedDomainRouting,
     metrics_dirty: &'a BranchMetricsMark,
     runtime: &'a Runtime,
+    /// The emitter unit's executor, its context's.
+    executor: &'a Executor,
     routing: &'a mut DomainRoutingCache,
     /// Bound once with the task, so resolving a batch's materialized dependencies never re-binds
     /// the domain's execution.
@@ -1006,6 +1011,7 @@ impl EmitterTask {
             NodeUnitRef::new(NodeRef::new(ModelKind::Emitter, &emitter.name), unit),
         );
         let force_flush = runtime.force_flush_participant(domain, quiesce_counters.clone());
+        let unit_executor = runtime.unit_executor(&quiesce_counters);
         let held_messages = runtime
             .inner
             .emitter_buffers
@@ -1147,6 +1153,7 @@ impl EmitterTask {
                 confirmation_waits,
                 interactions: task_interactions,
                 runtime: runtime.clone(),
+                executor: unit_executor,
                 domain: task_domain.clone(),
                 emitter: task_emitter.clone(),
                 unit,
@@ -1202,6 +1209,7 @@ impl EmitterTask {
                 error_routing: &context.routing,
                 metrics_dirty: &context.metrics_dirty,
                 runtime: &runtime,
+                executor: &context.executor,
                 routing: &mut routing,
                 domain_clock: &domain_clock,
                 domain: &task_domain,

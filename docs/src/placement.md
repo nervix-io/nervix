@@ -288,7 +288,9 @@ including the former and new owners of a moved neighbor: it keeps buffered work,
 `REQUIRED WAIT` messages, branch-local state, and external ingestor sessions. Its neighbors re-point
 at the committed revision. A moved processor carries its branch-local state to the destination as
 each branch published it at the handoff's freeze: deduplicator keys, window rows, WASM guest
-checkpoints and stateful inferencer tensors. Draining a host moves hard groups and independent execution units one at a time in
+checkpoints and stateful inferencer tensors. The records a correlator holds stay behind: the move
+cuts them, their source is told that they were not processed, and the destination starts with none.
+Draining a host moves hard groups and independent execution units one at a time in
 canonical kind/name/unit order. Failover uses immediate termination because the former owner is already
 unavailable.
 

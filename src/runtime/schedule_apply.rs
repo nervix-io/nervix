@@ -248,7 +248,12 @@ impl Runtime {
             return Ok(());
         };
 
-        self.install_checkpoint_lineages(facts.checkpoint_lineages, revision_plan, local_node_id);
+        self.install_checkpoint_lineages_for_domains(
+            facts.checkpoint_lineages,
+            revision_plan,
+            Some(facts.domains),
+            local_node_id,
+        );
 
         Box::pin(self.capture_stop_teardowns(facts.domains)).await;
         self.sync_committed_domains(revision, facts.domains, facts.domain_clock_authorities);

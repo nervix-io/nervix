@@ -218,7 +218,8 @@ A key whose partition changes keeps its state. The partition the new count place
 it the first time it receives one of the key's records: that record and the key's later records
 wait while the partition that held the key drains the key's pending work, checkpoints its state and
 hands it over, and then the key continues with its deduplicator keys, its window, its WASM guest
-state, its inferencer's declared state and its materialized row. A direct materialized relay's partition does not wait for a record: it
+state, its inferencer's declared state and its materialized row. The change itself waits until every
+record a correlator holds has paired or timed out, so none of those has to move. A direct materialized relay's partition does not wait for a record: it
 claims every row the partitions of the previous count hold for it as soon as it starts, since a row
 is read far more often than it is written. A record that a `REQUIRED WAIT` dependency held in the old partition
 when the key moved is refused, and its source sends it again to the key's new partition. A key that
@@ -446,9 +447,9 @@ partition waits once its owner buffer and the fixed dispatch slots leading to it
 the relay's other partitions keep flowing. A producer waits for room in a full owner buffer before
 its batch enters the relay, so a change that fences the relay never waits for a producer that waits
 for the owner. A producer on another node also
-waits while the owner has no relay memory left to grant its next delivery, whose charge covers the
+waits while the owner has no room in Data left to grant its next delivery, whose charge covers the
 acknowledgement watches of the rows it sends, until the owner has reported enough earlier rows, and
-while its own node has no relay memory left to store the acknowledgements of the rows it sends; see
+while its own node's total has no room left for its delivery's charge; see
 [Capacity Planning](./capacity-planning.md) and
 [Held Deliveries](./interconnect.md#held-deliveries).
 
@@ -793,8 +794,7 @@ This is still recovery-oriented state, not transactional exactly-once storage.
 
 ## Runtime Capacity And Snapshots
 
-Nervix resolves materialized row-view metadata against the relay memory budget at both capture and
-restore. The same bound applies to branch identity metadata; streamed record sections remain
+Nervix resolves materialized row-view metadata against Data at both capture and restore. The same bound applies to branch identity metadata; streamed record sections remain
 independently charged and bounded. Temporary snapshots use the node's validated staging quotas,
 and chunk readers and writers use the executor bulk chunk bound. Configure these capacities and
 remote delivery timing through [Node Settings](node-settings.md#data-plane-runtime-policy-and-capacity).

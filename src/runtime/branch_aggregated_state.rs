@@ -258,6 +258,25 @@ impl ReplicatedBranchAggregatedState {
         });
     }
 
+    /// Discard a described checkpoint from an earlier revision when a revision-only offer of a
+    /// newer revision arrives, so the replica task asks the owner for the newer revision instead
+    /// of fetching the superseded copy.
+    pub(super) fn discard_older_offered_checkpoint(
+        &self,
+        revision: nervix_models::CheckpointRevision,
+    ) {
+        self.offered.rcu(|held| match held {
+            Some(earlier)
+                if nervix_models::CheckpointRevision::new(earlier.lineage, earlier.lsm)
+                    < revision =>
+            {
+                None
+            }
+            Some(current) => Some(StdArc::clone(current)),
+            None => None,
+        });
+    }
+
     /// Take the checkpoint the owner described whole that the replica task has not taken yet.
     pub(super) fn take_offered_checkpoint(
         &self,

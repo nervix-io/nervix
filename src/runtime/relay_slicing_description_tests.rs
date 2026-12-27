@@ -24,7 +24,7 @@
 use std::{future::Future, net::SocketAddr, pin::pin, time::Duration};
 
 use arrow_array::RecordBatch;
-use nervix_execution::{ExecutionConfig, Executor, MemoryBudgets, OperationLimits};
+use nervix_execution::{DataLimits, ExecutionConfig, Executor, OperationLimits};
 use nervix_interconnect::{
     ConnectionDirection, Envelope, IncomingEnvelopes, PoolClass, ReceivedEnvelope,
     RelayAdmissionDecision, RelayGrantRefusal, RelayMessagePosition, RelayPayloadRoute, Transport,
@@ -112,20 +112,21 @@ fn small_node() -> Executor {
 /// A node that describes and decodes [`ROWS`] rows at once, and whose relay memory has no room to
 /// follow the acknowledgements of half of them.
 fn node_following_few_rows() -> Executor {
+    let defaults = ExecutionConfig::default();
     Executor::new(ExecutionConfig {
-        budgets: MemoryBudgets {
-            relay: ByteUnit::Kibibyte(512),
-            ..MemoryBudgets::default()
+        data: DataLimits {
+            data: ByteUnit::Kibibyte(512),
+            ..defaults.data
         },
         limits: OperationLimits {
             relay_encoded_bytes: ByteUnit::Kibibyte(96),
             relay_decoded_bytes: ByteUnit::Kibibyte(96),
             relay_scratch_bytes: ByteUnit::Kibibyte(32),
-            ..OperationLimits::default()
+            ..defaults.limits
         },
-        ..ExecutionConfig::default()
+        ..defaults
     })
-    .expect("the smaller relay memory holds two of the smaller relay operations")
+    .expect("Data holds two of the smaller relay operations")
 }
 
 /// `rows` rows that each carry their own number.
@@ -268,15 +269,15 @@ impl TwoNodes {
 
     /// The course of a delivery to the receiver on `slot`, bounded as the dispatcher bounds one.
     fn course<'a>(
-        &self,
+        dispatcher: &'a RemoteDispatcher,
         node: &'a ClusterNodeName,
         slot: &'a RelayOutboundSlot,
     ) -> DeliveryCourse<'a> {
         let timing = RemoteAckTiming::default();
         DeliveryCourse {
             node,
-            channel: RelayDeliveryChannel::new(slot, None),
-            deadline: self.dispatcher.delivery_deadline(timing),
+            channel: RelayDeliveryChannel::new(slot, None, dispatcher.executor()),
+            deadline: dispatcher.delivery_deadline(timing),
             timing,
             parts_memory: None,
         }
@@ -295,7 +296,7 @@ impl TwoNodes {
         let numbers = 0..i64::try_from(rows).expect("a test batch's rows fit i64");
         let ingested = numbers.collect::<Vec<_>>();
         let node = self.receiver.node_id().clone();
-        let course = self.course(&node, slot);
+        let course = Self::course(&self.dispatcher, &node, slot);
         let payload_of = |_rows, encoded: EncodedRelayBody, acks, delivery| RelayPayload {
             ack_timing: course.timing,
             decoded_bytes: encoded.decoded_bytes,
@@ -348,7 +349,7 @@ impl TwoNodes {
             mut question,
             ..
         } = self.prepare(&self.slot, &mut outbound, key, shares).await;
-        let course = self.course(&node, &self.slot);
+        let course = Self::course(&self.dispatcher, &node, &self.slot);
         let sending = self.dispatcher.dispatch_sliced_relay_payload(
             course,
             payload,
@@ -732,7 +733,7 @@ async fn a_batch_too_large_after_a_send_that_asked_nobody_arrives_in_parts() {
                         node,
                         &mut payload,
                         &mut question,
-                        RelayDeliveryChannel::new(slot, None),
+                        RelayDeliveryChannel::new(slot, None, dispatcher.executor()),
                         deadline,
                     )
                     .await
@@ -765,7 +766,7 @@ async fn a_batch_too_large_after_a_send_that_asked_nobody_arrives_in_parts() {
         } = nodes.prepare(&nodes.slot, &mut outbound, key, None).await;
         let whole_bytes: u64 = payload.batch_ipc.len().arch_into();
         let mut sending = pin!(nodes.dispatcher.dispatch_sliced_relay_payload(
-            nodes.course(&node, &nodes.slot),
+            TwoNodes::course(&nodes.dispatcher, &node, &nodes.slot),
             payload,
             &mut outbound,
             &mut question,
@@ -921,7 +922,7 @@ async fn deliver_while_the_answer_is_lost(application: Application) -> Delivered
         } = nodes.prepare(&nodes.slot, &mut outbound, key, None).await;
         let whole_bytes: u64 = payload.batch_ipc.len().arch_into();
         let mut sending = pin!(nodes.dispatcher.dispatch_sliced_relay_payload(
-            nodes.course(&node, &nodes.slot),
+            TwoNodes::course(&nodes.dispatcher, &node, &nodes.slot),
             payload,
             &mut outbound,
             &mut question,

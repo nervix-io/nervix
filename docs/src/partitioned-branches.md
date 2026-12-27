@@ -646,9 +646,10 @@ Keys then move one at a time, when they are needed:
   Key](data-plane-concurrency.md#older-records-of-a-moved-key).
 
 What moves with a key is its branch's lifetime, its deduplicator keys, its window, its WASM guest
-state, the declared state of its inferencer and its materialized row. The parametrizer's own
-partitions hold the lifetimes, so every count change begins a transition, even when no graph node
-keeps state per key.
+state, the declared state of its inferencer and its materialized row. The records a correlator holds
+never move: the change first waits until each of them has paired or timed out, so a key starts in
+its new partition with none waiting. The parametrizer's own partitions hold the lifetimes, so every
+count change begins a transition, even when no graph node keeps state per key.
 
 A [reset of a WASM processor's state](wasm-state.md#coordinated-reset) can run while keys move. A reset
 of every branch also covers a key that is on its way at that moment, and the key's waiting records run
@@ -675,9 +676,17 @@ gives the protocol and its bounds.
   Records of different partitions have no order between them.
 - **Planned moves.** A drain, a colocation consolidation, `RELOCATE`, a count change and a topology
   change drain admitted work before an owner changes, and lose nothing.
-- **Restarts while keys move.** A server that crashes and starts again on its node brings back every
-  key its partitions have taken over, and none whose deletion they have confirmed. So the change
-  still finishes once the remaining keys have moved.
+- **Restarts while keys move.** A server that restarts, moves a partition, or fails over inside an
+  open partition transition brings back every key its partitions have taken over, and none whose
+  deletion they have confirmed. For `PARTITIONS INHERITED`, any key that a partition (or a
+  processor or materialized-relay unit) already claimed or confirmed in the current partition epoch
+  stays settled there after the restart: it is not listed as pending in `DESCRIBE PARAMETRIZER`, and
+  an older record arriving in the former partition starts its own branch instead of taking the key
+  back. If the new partition restarts after storing a claimed key and before the former partition
+  forgot its copy, its catalog read still finds and forgets the former copy. If the former partition
+  restarts after giving a key away and before the forget arrives, it restores the branch as draining
+  and given to that claimant so an older record or third partition cannot reclaim the moved
+  lifetime. So the change still finishes once the remaining keys have moved.
 - **Owner loss.** Failover moves only the lost node's units, each with its hard group. Every other
   unit keeps its owner, state and tasks. A unit's replicated state, such as materialized rows,
   processor state and domain-owned Kafka offsets, continues from its replicas. A relay owner's
