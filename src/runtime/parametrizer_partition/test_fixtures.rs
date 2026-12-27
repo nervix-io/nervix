@@ -294,7 +294,7 @@ impl Runtime {
             registry,
             owner,
             tenant_order(),
-            1,
+            self.next_branch_place_request(),
             self.test_partition_clock(&subject.domain),
             ServiceOrigin::on(self, &subject),
         );

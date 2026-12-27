@@ -23,6 +23,7 @@ use super::{
         branch_lru_state::{StoredBranch, StoredLifecycle},
         schedule_apply::StandingExecution,
     },
+    transition::BranchStateKeepers,
     *,
 };
 use crate::registry::{ExecutionNode, PlannedClusterRevision};
@@ -148,6 +149,8 @@ struct ScheduledPeers {
     /// Those that can hold something of a branch, which an owner asks before it ends one: the nodes
     /// above, and those that only listen for the graph's input, because records wait there as well.
     asked: Vec<ClusterNodeName>,
+    /// Those that may keep state of a parametrizer's branches while its partition count changes.
+    keepers: BTreeMap<ParametrizerName, Arc<BranchStateKeepers>>,
 }
 
 impl ScheduledPeers {
@@ -165,6 +168,26 @@ impl ScheduledPeers {
         Self {
             followers: followers.into_iter().cloned().collect(),
             asked: asked.into_iter().cloned().collect(),
+            keepers: BranchStateKeepers::scheduled_by(revision, local_node_id),
+        }
+    }
+
+    fn keepers_of(&self, parametrizer: &ParametrizerName) -> Arc<BranchStateKeepers> {
+        match self.keepers.get(parametrizer) {
+            Some(keepers) => keepers.clone(),
+            // Its count does not change, or no other node keeps state per key.
+            None => Arc::default(),
+        }
+    }
+}
+
+impl ParametrizerPartition {
+    /// Goes on under a newly applied schedule that keeps this owner and names `peers`.
+    fn reschedule(&mut self, peers: &ScheduledPeers) {
+        self.followers.reschedule(&peers.followers);
+        self.expiry.follow_schedule(&peers.asked);
+        if let Some(transition) = self.transition.as_mut() {
+            transition.reschedule(peers.keepers_of(&self.subject.parametrizer));
         }
     }
 }
@@ -205,9 +228,8 @@ impl Runtime {
         };
         if service.is_some() {
             for change in &publication.changes {
-                if let Some(key) = BranchKey::from_remote_key(change.key.clone())
-                    .ok()
-                    .flatten()
+                if change.kind == BranchDecisionKind::Remove
+                    && let Ok(Some(key)) = BranchKey::from_remote_key(change.key.clone())
                 {
                     self.observe_owned_branch_removed(
                         &owner.subject.domain,
@@ -339,6 +361,8 @@ impl Runtime {
         let restored = self
             .restorable_branch_lru_snapshot(&placement)
             .change_context(BranchOwnershipError::Restore)?;
+        // Only an owner that goes on from the count before saw this change begin.
+        let saw_change_begin = former.is_some();
         // The transition that the owner's own checkpoints of the registry are going to name.
         let transition = partition
             .transition
@@ -411,13 +435,19 @@ impl Runtime {
                         None
                     }
                 };
-                owner.transition = Some(OwnerTransition::begin_with_given(
+                let begun = OwnerTransition::begin_with_given(
                     self,
                     subject,
                     unit.clone(),
+                    peers.keepers_of(&subject.parametrizer),
                     &owner.registry,
                     branches.into_iter().filter_map(&mut valid_given),
-                ));
+                );
+                owner.transition = Some(if saw_change_begin {
+                    begun
+                } else {
+                    begun.resumed()
+                });
             }
             if moved_away > 0 || stored_during != transition || dropped_given {
                 // The owner's next save stores what its registry says now.
@@ -438,21 +468,30 @@ impl Runtime {
         if owner.transition.is_none()
             && let Some(unit) = partition.transition.clone()
         {
-            owner.transition = Some(OwnerTransition::begin_with_given(
+            let begun = OwnerTransition::begin_with_given(
                 self,
                 subject,
                 unit,
+                peers.keepers_of(&subject.parametrizer),
                 &owner.registry,
                 std::iter::empty(),
-            ));
+            );
+            owner.transition = Some(if saw_change_begin {
+                begun
+            } else {
+                begun.resumed()
+            });
         }
         if let Some(former) = former {
             owner.continue_claims(former);
         }
+        if owner.transition.is_some() {
+            owner.pin_given_away();
+        }
         self.enforce_installed_partition_limit(&mut owner, None)?;
         self.register_branch_lifecycle_metrics(&subject.domain, Some(&subject.parametrizer));
-        for entry in owner.registry.snapshot_entries() {
-            self.observe_owned_branch_created(&subject.domain, &subject.parametrizer, &entry.key);
+        for key in owner.active_branches() {
+            self.observe_owned_branch_created(&subject.domain, &subject.parametrizer, key);
         }
         Ok(owner)
     }
@@ -502,12 +541,10 @@ impl Runtime {
                 if runs_here && let Some(current) = current.as_mut() {
                     current.limit = partition.limit;
                     current.ttl = partition.ttl;
-                    current.limit_needs_trim = current.limit.is_some();
                     // An ingress node can keep using an existing branch without another place
                     // request. Keep its publication subscription across a revision that leaves this
                     // owner in place.
-                    current.followers.reschedule(&peers.followers);
-                    current.expiry.follow_schedule(&peers.asked);
+                    current.reschedule(peers);
                     return self.enforce_installed_partition_limit(current, Some(existing));
                 }
                 if !runs_here && current.is_none() {
@@ -522,11 +559,11 @@ impl Runtime {
                 }
             } else {
                 if let Some(current) = current.as_ref() {
-                    for entry in current.registry.snapshot_entries() {
+                    for key in current.active_branches() {
                         self.observe_owned_branch_removed(
                             &current.subject.domain,
                             &current.subject.parametrizer,
-                            &entry.key,
+                            key,
                             None,
                         );
                     }
@@ -594,6 +631,18 @@ impl Runtime {
             // activity reports to the successor, and let only the successor persist the registry.
             former.has_successor = true;
             former.successor = Some(service.clone());
+        }
+        if let Some(transition) =
+            UnitPartitionTransition::of(partition.node, partition.subject.unit)
+        {
+            // What this node knew of the same partition under another owner still holds.
+            let former = match &existing {
+                Some(existing) if existing.subject == partition.subject => {
+                    Some(existing.view.load_full())
+                }
+                Some(_) | None => None,
+            };
+            self.note_departures(&service, transition, former.as_deref());
         }
         self.install_partition_service(&service);
         self.start_parametrizer_partition_tasks(&service, runs_here);

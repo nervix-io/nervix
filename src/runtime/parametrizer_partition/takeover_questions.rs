@@ -115,8 +115,10 @@ impl Runtime {
         // A cut that asked for its instant may have read the claimant's partition before the
         // claimant took the branch over, so it must still find the branch here.
         let _backup_publication = self.backup_publication_after_cuts(&subject.domain).await;
+        // A branch that was given away counts in its new partition, and here no more.
+        let counted = !owner.gave_away(key);
         let change = owner.forget(key);
-        if change.is_some() {
+        if counted && change.is_some() {
             self.observe_owned_branch_removed(&subject.domain, &subject.parametrizer, key, None);
         }
         if change.is_some() || !service.claim_steps_are_settled(owner, self) {

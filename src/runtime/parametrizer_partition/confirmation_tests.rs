@@ -18,6 +18,7 @@
 use std::pin::{Pin, pin};
 
 use futures_util::{FutureExt as _, future::join};
+use nervix_interconnect::{BranchTableEntryWire, BranchTableStanding};
 use nervix_models::{ParametrizerPartitionEpoch, ResolvedParametrizerPartitions, ScheduledDomain};
 use nervix_primitives::{
     sync::{
@@ -31,6 +32,7 @@ use super::{
     super::{
         counted_view::FormerViews,
         follower_tests::{HANG_GUARD, NO_MAINTENANCE_TICK, OwnerAndFollower, by_tenant},
+        tenant_order,
         test_fixtures::owners_test_table,
         transition_tests::{
             TestNode, changed_epoch, direct, elsewhere, first_epoch, local, scheduled,
@@ -41,6 +43,19 @@ use super::{
 };
 use crate::runtime::test_fixtures::{domain, named};
 
+impl TableConfirmation {
+    /// Waits until this node asked the owner something that is yet to be answered, and returns its
+    /// last question.
+    pub(in crate::runtime::parametrizer_partition) async fn until_unanswered(&self) -> u64 {
+        let answered = *self.confirmed.borrow();
+        let mut asked = self.asked.subscribe();
+        *asked
+            .wait_for(|asked| *asked > answered)
+            .await
+            .verified("this confirmation keeps its sender for as long as it is borrowed")
+    }
+}
+
 impl TestBranchPartition {
     /// The owner brings this node its complete table, which holds `branches` at `version`, as it
     /// does when this node missed something. It answers whatever was asked before that.
@@ -49,20 +64,63 @@ impl TestBranchPartition {
         version: u64,
         branches: impl IntoIterator<Item = (BranchKey, u64)>,
     ) {
+        let table = owners_test_table(self.service.scheduled_owner.clone(), version, branches);
+        self.receive_table(&table).await;
+    }
+
+    /// The same while the branch that `key` has in `incarnation` is leaving the partition, which has
+    /// no other one.
+    pub(in crate::runtime) async fn receive_table_of_a_leaving_branch(
+        &self,
+        version: u64,
+        key: &BranchKey,
+        incarnation: u64,
+    ) {
+        let leaving = BranchTableEntryWire {
+            key: BranchKey::to_remote_key(&Some(key.clone())),
+            incarnation,
+            standing: BranchTableStanding::Released,
+        };
+        let table = OwnersTable {
+            owner: self.service.scheduled_owner.clone(),
+            table: BranchTable::from_wire(tenant_order(), version, vec![leaving])
+                .assured("the key of a test branch is valid"),
+        };
+        self.receive_table(&table).await;
+    }
+
+    async fn receive_table(&self, table: &OwnersTable) {
         let owner = self.service.scheduled_owner.clone();
-        let table = owners_test_table(owner.clone(), version, branches);
         let news = BranchPublicationRequest::ReplaceTable {
             subject: self.service.subject.clone(),
             version: table.table.version,
         };
         let held = self
             .service
-            .take_news(&owner, news, FormerViews::default, |_version| async {
+            .take_news(&owner, &news, FormerViews::default, |_version| async {
                 Ok(table.clone())
             })
             .await
             .assured("a follower takes the table of the partition's scheduled owner");
         assert_eq!(held.version, Some(table.table.version));
+    }
+
+    /// Waits until this node asked the owner about its table and has yet to get the answer.
+    #[cfg(feature = "shuttle")]
+    pub(in crate::runtime) async fn until_asked(&self) {
+        self.service.confirmation.until_unanswered().await;
+    }
+
+    /// Waits until the owner answered every question this node has asked about its table.
+    pub(in crate::runtime) async fn until_answered(&self) {
+        let confirmation = &self.service.confirmation;
+        let last = confirmation
+            .next_question()
+            .checked_sub(1)
+            .assured("questions are numbered from one");
+        timeout(HANG_GUARD, confirmation.until_confirmed(last))
+            .await
+            .expect("the partition's owner answers");
     }
 }
 

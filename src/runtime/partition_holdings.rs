@@ -8,15 +8,15 @@
 //!   it holds that the current count places in another unit, with that unit, and each one it gave
 //!   away until its node has stored that; the keys it claimed; the claims it has in flight), the
 //!   registry claimants and observers read them through, the announcement of every change to it,
-//!   the catalog pages and holdings answers built from them, the wait of a leader's question until
-//!   the units it names settle, the way a claimant's release or forget takes to the unit that
-//!   holds the key and back, the turn such steps and the demands of holders take for a place among
-//!   a processor unit's commands, whether a holder keeps what a claimant asks for because its own
-//!   partition goes on with it, and whether it takes a forget while a planned move may have captured
-//!   its state.
-//! - **Depends on.** Branch-key fingerprints, units, epochs, the interconnect answer shapes, the
-//!   commands of the holding units, their counted work and their ownership freeze, and the wait
-//!   for a stored revision of their state.
+//!   the catalog pages and holdings answers built from them, from when on the catalog of a
+//!   parametrizer's partition is whole, the wait of a leader's question until the units it names
+//!   settle, the way a claimant's release or forget takes to the unit that holds the key and back,
+//!   the turn such steps and the demands of holders take for a place among a processor unit's
+//!   commands, whether a holder keeps what a claimant asks for because its own partition goes on
+//!   with it, and whether it takes a forget while a planned move may have captured its state.
+//! - **Depends on.** Branch-key fingerprints, units, epochs, also the one the installed plan routes
+//!   by, the interconnect answer shapes, the commands of the holding units, their counted work and
+//!   their ownership freeze, and the wait for a stored revision of their state.
 //! - **Must not know.** How a unit parks input, moves or stores state, or when a transition retires.
 
 #![cfg_attr(
@@ -887,6 +887,17 @@ impl HoldingsTracker {
         self.publication.observe_claimed(&self.parametrizer, keys);
     }
 
+    /// Drops `keys`, which this unit no longer holds, and reports whether it counted any of them.
+    pub(super) fn withdraw(&mut self, keys: &[BranchKey]) -> bool {
+        let mut counted = false;
+        for key in keys {
+            if self.misplaced.remove(&key.fingerprint()).is_some() {
+                counted = true;
+            }
+        }
+        counted
+    }
+
     /// Drops every key `holds` says this unit no longer holds, and reports whether any was.
     #[cfg_attr(
         nervix_lint,
@@ -1071,6 +1082,26 @@ impl Runtime {
             },
         ))
     }
+
+    /// Whether this node can still go back to the count of partitions before the one `claim` is for.
+    ///
+    /// A node builds the partitions of the next count before it installs the plan that goes by them.
+    /// If it cannot install that plan, it goes on with the partitions of the count before, which can
+    /// take keys until the node builds the next ones again. So until then the catalog of such a
+    /// partition does not name every key it will have. A node without a plan of the domain has no
+    /// count to go back to.
+    fn may_go_back_before(&self, claim: &PartitionClaimSubject) -> bool {
+        let Some(partition) = claim.held_partition() else {
+            return false;
+        };
+        let Some(execution) = self.inner.executions.get(&partition.domain) else {
+            return false;
+        };
+        let installed = execution
+            .revision
+            .partition_epoch_of(&partition.parametrizer);
+        installed < partition.epoch
+    }
 }
 
 impl Runtime {
@@ -1096,6 +1127,11 @@ impl Runtime {
                 ))
             }
             PartitionTransitionRequest::CatalogShard { subject, after } => {
+                // A partition that has read the whole catalog takes over none of its keys later. It
+                // asks again, and nothing waits for that.
+                if self.may_go_back_before(&subject) {
+                    return Err(RemoteOperationFailure::not_ready(subject.operation()));
+                }
                 let Some(holdings) = self.holdings_for_claimant(&subject).await? else {
                     return Ok(PartitionTransitionAnswer::CatalogShard(
                         PartitionCatalogShard {

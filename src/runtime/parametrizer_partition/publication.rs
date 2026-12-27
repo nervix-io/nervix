@@ -96,6 +96,41 @@ impl ParametrizerPartitionService {
         owner.last_save != Some(RegistrySave::Superseded) && self.table_is_current(owner, news)
     }
 
+    /// Whether the partition `holder` may forget the keys `owner` took over from it.
+    ///
+    /// A node hears from the two partitions in any order. If it heard first that `holder` lost a
+    /// key, it would find the key in no table and delete the key's state, which can be the only
+    /// one. So every node that may keep such state has to know first where the key is now, also a
+    /// node that is out of reach or runs no graph. Neither a record nor a claim waits for that.
+    ///
+    /// A record would wait where Kafka or Pulsar places the keys. The former partition can still get
+    /// older records of the key, and takes none of them before it has forgotten the key. So it waits
+    /// only for the nodes within reach there.
+    pub(super) fn former_partition_may_forget(
+        &self,
+        owner: &ParametrizerPartition,
+        holder: Unit,
+        news: &impl FollowerNews,
+    ) -> bool {
+        if !self.claim_steps_are_settled(owner, news) {
+            return false;
+        }
+        if owner.former_partition_takes_records() {
+            return true;
+        }
+        let Some(keeper) = owner.keeper_without_table(holder) else {
+            return true;
+        };
+        tracing::debug!(
+            subject = ?owner.subject,
+            ?holder,
+            ?keeper,
+            "a former partition keeps the keys taken over from it until a node with state of them \
+             knows their new partition"
+        );
+        false
+    }
+
     /// Bring this node's view, and every follower `news` reaches, to the table of `owner`. `change`
     /// is the decision the caller just took, or nothing when it only repairs what somebody missed.
     /// This node can have counted a branch that enters its view in one of the `former` views.
@@ -178,7 +213,7 @@ impl ParametrizerPartitionService {
     pub(super) async fn take_news<Fetched>(
         &self,
         peer: &ClusterNodeName,
-        news: BranchPublicationRequest,
+        news: &BranchPublicationRequest,
         former: impl Fn() -> FormerViews,
         fetch: impl Fn(u64) -> Fetched,
     ) -> Result<HeldBranchTable, RemoteOperationFailure>
@@ -192,11 +227,11 @@ impl ParametrizerPartitionService {
         }
         match news {
             BranchPublicationRequest::Publish(change) => {
-                self.publish(&change, &former());
+                self.publish(change, &former());
                 Ok(self.held_table())
             }
             BranchPublicationRequest::ReplaceTable { version, .. } => {
-                let installed = self.install_table(former, || fetch(version)).await;
+                let installed = self.install_table(former, || fetch(*version)).await;
                 installed.map_err(|error| {
                     RemoteOperationFailure::failed(
                         subject_failure(&self.subject),
@@ -409,10 +444,10 @@ impl Runtime {
             .map_err(|_| RemoteOperationFailure::unavailable(subject_failure(&subject)))?;
         // The owner waits for this answer while it holds its placement lock. The pages of its table
         // come from the view it published, without that lock.
-        service
+        let held = service
             .take_news(
                 peer,
-                request,
+                &request,
                 || self.former_views(&service),
                 |version| {
                     Box::pin(self.fetch_branch_partition_table(
@@ -422,6 +457,10 @@ impl Runtime {
                     ))
                 },
             )
-            .await
+            .await;
+        if let BranchPublicationRequest::Publish(change) = &request {
+            self.end_witnessed_departures(&service, change);
+        }
+        held
     }
 }

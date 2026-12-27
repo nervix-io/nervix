@@ -159,16 +159,28 @@ async fn a_claimed_copy_goes_on_while_only_its_former_partition_lists_it() {
     claimant.partition.receive_complete_table(9, []).await;
     processor.until_it_runs(&both).await;
 
-    for (unit, other) in &claimant.others {
-        if *unit == HOLDER {
-            other.replace(2, lifetimes_of(&[&beta]));
-        } else {
-            other.replace(2, []);
+    // The other owners confirm their tables for both rounds of the unit's question, so the unit
+    // drops `zeta` while keeping `beta` (which only its former partition still lists).
+    timeout(WAIT, async {
+        loop {
+            for (unit, other) in &claimant.others {
+                if *unit == HOLDER {
+                    other
+                        .receive_complete_table(2, lifetimes_of(&[&beta]))
+                        .await;
+                } else {
+                    other.receive_complete_table(2, []).await;
+                }
+            }
+            claimant.partition.receive_complete_table(10, []).await;
+            if processor.inspected_branches().await.ok().as_deref() == Some(&[Some(beta.clone())]) {
+                return;
+            }
+            sleep(Duration::from_millis(5)).await;
         }
-    }
-    // The former partition's owner has yet to say so itself, so the unit looks again with the next
-    // change of its own partition's list.
-    claimant.partition.replace(10, []);
+    })
+    .await
+    .expect("the unit drops zeta once every partition confirms its table and keeps beta");
     processor
         .until_it_runs(&[(Some(beta.clone()), LIFETIME)])
         .await;

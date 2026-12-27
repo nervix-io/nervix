@@ -6,8 +6,9 @@
 //!   was decided for each branch, which copies of it the owner still has to have forgotten, the
 //!   number of released branches, and how a view takes a published change or a complete table
 //!   while keeping this node's branch work counts.
-//! - **Depends on.** One table's linked branches, branch work views, and the change and table
-//!   records owners send their followers.
+//! - **Depends on.** One table's linked branches, branch work views, the change and table records
+//!   owners send their followers, and what a view notes of the branches that left while the
+//!   partition count changes.
 //! - **Must not know.** How a branch is found or sorted, what makes an owner decide about one, how a
 //!   change travels, what a read looks for, or Plexus text.
 
@@ -26,6 +27,7 @@ use nervix_primitives::sync::Arc;
 use super::{
     counted_view::{BranchViewEntry, ChangedView, CountDecision, DecidedBranch, ViewCounts},
     linked_branches::LinkedBranches,
+    moving_branches::Departures,
     owed_forgets::OwedForget,
 };
 use crate::runtime::{
@@ -43,6 +45,10 @@ pub(in crate::runtime) struct BranchTableEntry {
     /// that they forgot the branch. The branch stays here at least until then. Only an owner in a
     /// partition transition reads it.
     pub(super) pending_forget: Option<Arc<OwedForget>>,
+    /// Whether this node owned or followed the table as the branch came into it. One that came with a
+    /// stored registry or a complete table may have been in it for long, and what happened to it
+    /// before is unknown.
+    pub(super) witnessed: bool,
 }
 
 impl BranchTableEntry {
@@ -52,6 +58,7 @@ impl BranchTableEntry {
             incarnation,
             standing: BranchTableStanding::Living,
             pending_forget: None,
+            witnessed: false,
         }
     }
 
@@ -100,11 +107,6 @@ impl BranchTable {
         self.branches.get(key).cloned()
     }
 
-    /// How many branches a claimant took over, so that they only wait to be forgotten.
-    pub(super) fn released(&self) -> usize {
-        self.released
-    }
-
     /// Whether a claimant took the branch of `key` over, so that it only waits to be forgotten.
     pub(super) fn is_released(&self, key: &BranchKey) -> bool {
         self.released > 0
@@ -117,6 +119,11 @@ impl BranchTable {
     /// The copies of the branch of `key` that other partitions have yet to forget.
     pub(super) fn owed_forget(&self, key: &BranchKey) -> Option<&Arc<OwedForget>> {
         self.branches.get(key)?.pending_forget.as_ref()
+    }
+
+    /// Whether the owner began with the branch of `key`.
+    pub(super) fn is_restored(&self, key: &BranchKey) -> bool {
+        self.entry(key).is_some_and(|entry| !entry.witnessed)
     }
 
     /// Changes which copies of the branch of `key` other partitions have yet to forget.
@@ -146,6 +153,16 @@ impl BranchTable {
     ) {
         let mut entry = BranchTableEntry::living(incarnation);
         entry.pending_forget = pending_forget;
+        entry.witnessed = true;
+        self.enter(key, entry);
+    }
+
+    /// Adds the branch of `key` that the owner began with, in its lifetime `incarnation`.
+    pub(super) fn restore(&mut self, key: OrderedBranchKey, incarnation: u64) {
+        self.enter(key, BranchTableEntry::living(incarnation));
+    }
+
+    fn enter(&mut self, key: OrderedBranchKey, entry: BranchTableEntry) {
         let replaced = self.branches.insert(key, entry);
         self.uncount_released(replaced.as_ref());
     }
@@ -245,6 +262,9 @@ pub(in crate::runtime) struct BranchTableView {
     pub(super) heard: u64,
     /// When the next sweep of unused unnamed branch counts runs.
     pub(super) next_sweep: usize,
+    /// The branches that left the partition and may go on in another one. Only while the partition
+    /// count changes.
+    pub(super) departures: Option<Departures>,
 }
 
 impl BranchTableView {
@@ -256,6 +276,7 @@ impl BranchTableView {
             owner: None,
             heard: 0,
             next_sweep: 0,
+            departures: None,
         }
     }
 
@@ -377,7 +398,11 @@ impl BranchTableView {
                         publication.version,
                         &mut decisions,
                     );
-                    let decision = BranchTableEntry::living(change.incarnation);
+                    let mut decision = BranchTableEntry::living(change.incarnation);
+                    decision.witnessed = true;
+                    if let Some(departures) = &mut view.departures {
+                        departures.take_back(key.key(), change.incarnation);
+                    }
                     decisions.push(CountDecision::Held(work.clone(), decision.standing));
                     view.set_decided(key, BranchViewEntry::holding(decision, work, awaited));
                 }
@@ -406,18 +431,24 @@ impl BranchTableView {
                     decisions.push(CountDecision::Held(work.clone(), decision.standing));
                 }
                 BranchDecisionKind::Remove => {
-                    let held = view
-                        .entry(key.key())
-                        .is_some_and(|entry| entry.incarnation == change.incarnation);
-                    if held {
-                        let awaited = counts.unnamed_by_table(
-                            view.branches.get(key.key()),
-                            None,
-                            publication.version,
-                            &mut decisions,
-                        );
-                        let raw_key = key.into_parts().1;
-                        view.set_undecided(raw_key, BranchViewEntry::awaiting(awaited));
+                    let Some(held) = view.entry(key.key()) else {
+                        continue;
+                    };
+                    if held.incarnation != change.incarnation {
+                        continue;
+                    }
+                    let awaited = counts.unnamed_by_table(
+                        view.branches.get(key.key()),
+                        None,
+                        publication.version,
+                        &mut decisions,
+                    );
+                    view.set_undecided(key.key().clone(), BranchViewEntry::awaiting(awaited));
+                    // A branch is released only where another partition may have taken it over.
+                    if held.is_released()
+                        && let Some(departures) = &mut view.departures
+                    {
+                        departures.note(key, held.incarnation);
                     }
                 }
             }
@@ -441,6 +472,7 @@ impl BranchTableView {
             owner: Some(followed.owner.clone()),
             heard: self.heard_once_more(),
             next_sweep: 0,
+            departures: None,
         };
         for (key, decision) in followed.table.branches.iter() {
             let before = self.branches.get(key);
@@ -468,6 +500,7 @@ impl BranchTableView {
                 view.branches.insert_entry_only(key.clone(), entry);
             }
         }
+        let view = view.in_place_of(self);
         ChangedView { view, decisions }
     }
 

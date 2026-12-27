@@ -139,7 +139,6 @@ async fn a_former_owner_skips_ttl_expiry_and_limit_eviction_once_its_successor_i
         assert!(owner.has_successor);
         owner.ttl = Duration::ZERO;
         owner.limit = Some(NonZeroUsize::new(1).expect("positive limit"));
-        owner.limit_needs_trim = true;
         planned
             .runtime
             .enforce_installed_partition_limit(owner, Some(&old_service))

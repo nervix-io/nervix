@@ -317,6 +317,7 @@ fn a_key_that_moved_while_the_nodes_answered_is_left_to_its_new_partition() {
         &Runtime::default(),
         &subject(),
         change,
+        Arc::default(),
         &owner.registry,
     ));
     for key in [&acme, &beta] {

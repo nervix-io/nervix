@@ -517,6 +517,7 @@ async fn a_replaced_partition_answers_no_claim_of_its_keys() {
                 holding: Default::default(),
                 unit: Unit::SINGLE,
             },
+            Arc::default(),
             &owner.registry,
         ));
     }

@@ -341,6 +341,7 @@ impl BranchTableView {
             owner: self.owner.clone(),
             heard: self.heard,
             next_sweep: 0,
+            departures: self.departures.clone(),
         };
         for (key, entry) in self.branches.iter() {
             let entry = entry.without_unused_counts();

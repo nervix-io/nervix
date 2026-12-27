@@ -307,7 +307,7 @@ precision. The tables give the other bounds.
 | Parameter | Default | Bounds | What the cluster promises |
 | --- | --- | --- | --- |
 | `NODE_UNAVAILABILITY_TIMEOUT` | `10s` | | How long a member may go unobserved before the cluster treats it as unavailable. Node-to-node connections ping every half of it, wait a quarter of it for the answer, and give an application health probe a tenth of it |
-| `RUNTIME_STATE_REPLICA_COUNT` | `0` | 0 to 4,294,967,295 | How many nodes besides its owner hold a replica of each piece of runtime state |
+| `RUNTIME_STATE_REPLICA_COUNT` | `1` | 0 to 4,294,967,295 | How many nodes besides its owner hold a replica of each piece of runtime state. `0` disables replicas; existing clusters keep whatever value they already committed |
 | `RUNTIME_STATE_SNAPSHOT_INTERVAL` | `30s` | | How often the owner of runtime state publishes a snapshot of it to its replicas |
 
 `NODE_UNAVAILABILITY_TIMEOUT` must exceed every admitted node's
@@ -321,6 +321,57 @@ admitted node, in name order, whose interval does not fit:
 ```text
 node-unavailability-timeout (1s) must exceed node 'node-1' control-plane-health-probe-interval (1s) plus probe-timeout (100ms), a tenth of node-unavailability-timeout
 ```
+
+#### Cost Of The Default Replica
+
+Because a newly bootstrapped cluster keeps one replica of runtime state by default
+(`RUNTIME_STATE_REPLICA_COUNT = 1`), any cluster with at least two schedulable nodes copies state
+snapshots from each unit's owner to one replica node. Operators who want zero replication traffic
+can set `--runtime-state-replica-count 0` at first bootstrap or run
+`ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 0;`.
+
+The tables below compare `RUNTIME_STATE_REPLICA_COUNT = 0` against `1` on the same host (AMD Ryzen
+AI 9 HX 370, 12 cores / 24 threads, 61 GiB RAM, two release `nervix-server` containers over mTLS
+interconnect). Each stateful graph node ran on `node-1` with its replica on `node-2` for 20 seconds
+of sustained HTTP intake after warming every branch, with `RUNTIME_STATE_SNAPSHOT_INTERVAL = 1s` so
+steady-state per-second rates could be measured directly. Network bytes are `node-2`'s received
+interface traffic (`eth0`, where the `0`-replica column is Raft and gossip baseline traffic);
+replica disk writes are `node-2`'s `nervix-server` process `wchar` write rate (for the materialized
+relay, physical block writeback `write_bytes` was also `3.15 MiB/s`); and replica memory is
+`node-2`'s resident set (`VmRSS`) and `nervix_jemalloc_allocated_bytes` at the end of the window.
+
+| Workload (1s snapshot interval) | Replicas | Replica network RX | Replica disk writes | Replica memory (`VmRSS` / allocated) |
+| --- | --- | --- | --- | --- |
+| Deduplicator (1,000 branches, 5.1k–6.1k msg/s) | 0 | 10.9 KiB/s | 0.1 KiB/s | 114.5 MiB / 48.2 MiB |
+| Deduplicator (1,000 branches, 5.1k–6.1k msg/s) | 1 | 338.6 KiB/s (+327.7 KiB/s) | 159.6 KiB/s | 145.4 MiB / 62.9 MiB (+30.9 MiB RSS) |
+| Window processor (`WIDTH 100`, 1,000 branches, 3.6k–5.9k msg/s) | 0 | 11.0 KiB/s | 0.1 KiB/s | 118.2 MiB / 47.8 MiB |
+| Window processor (`WIDTH 100`, 1,000 branches, 3.6k–5.9k msg/s) | 1 | 11.94 MiB/s (+11.93 MiB/s) | 5.05 MiB/s | 401.9 MiB / 234.4 MiB (+283.7 MiB RSS) |
+| WASM processor (`branch-counter.wat`, 1,000 branches, 4.0k–4.2k msg/s) | 0 | 10.9 KiB/s | 0.1 KiB/s | 123.6 MiB / 48.3 MiB |
+| WASM processor (`branch-counter.wat`, 1,000 branches, 4.0k–4.2k msg/s) | 1 | 1.12 MiB/s (+1.10 MiB/s) | 712.2 KiB/s | 177.7 MiB / 81.3 MiB (+54.1 MiB RSS) |
+| Materialized relay (`LAST BY TIMESTAMP`, 5,000 branches, 4.7k–6.3k msg/s) | 0 | 10.9 KiB/s | 0.1 KiB/s | 120.6 MiB / 47.2 MiB (0 B held `state`) |
+| Materialized relay (`LAST BY TIMESTAMP`, 5,000 branches, 4.7k–6.3k msg/s) | 1 | 1.44 MiB/s (+1.43 MiB/s) | 3.45 MiB/s | 189.5 MiB / 89.2 MiB (+68.9 MiB RSS; 2.23 MiB held `state`) |
+
+With the default `RUNTIME_STATE_SNAPSHOT_INTERVAL = 30s`, periodic snapshot network and disk write
+rates for deduplicators, windows, and WASM processors scale down roughly in proportion to the
+longer interval; replica memory is dominated by live replicated state plus the replica node's
+database caches and memtables. Window processors carry the largest snapshot traffic because each
+open window copies its buffered input rows; lengthening `RUNTIME_STATE_SNAPSHOT_INTERVAL` or sizing
+window widths accordingly bounds that bandwidth.
+
+Only a Kafka topic ingestor using `OFFSET BY DOMAIN` waits for its replica before advancing its
+acknowledged position. Measuring 300 back-to-back queued messages on a single-partition Kafka topic
+(`OFFSET BY DOMAIN MODE ACK SEQUENTIAL`) on the same two-node cluster gives:
+
+| Kafka `OFFSET BY DOMAIN` (`MODE ACK SEQUENTIAL`) | Mean per-record time | p95 | p99 | Sequential rate |
+| --- | --- | --- | --- | --- |
+| `RUNTIME_STATE_REPLICA_COUNT = 0` | 1.70 ms | 7.78 ms | 8.68 ms | 587 msg/s |
+| `RUNTIME_STATE_REPLICA_COUNT = 1` | 10.36 ms (+8.65 ms) | 13.64 ms | 14.74 ms | 96.6 msg/s |
+
+Each sequential `OFFSET BY DOMAIN` commit adds one local store write plus one mTLS replica
+confirmation round-trip (`+8.65 ms` on local loopback; expect network RTT plus disk write latency
+across hosts). Use `MODE ACK PARALLEL` or a consumer group (`OFFSET BY CONSUMER GROUP`) when higher
+single-partition throughput is needed. A WASM processor callback does not wait for its replica, so
+enabling the default replica adds no wait to WASM callback latency.
 
 ### Domain Lifecycle And Coordination
 

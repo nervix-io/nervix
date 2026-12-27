@@ -51,7 +51,7 @@ impl FollowerNews for Nodes {
     ) -> Result<HeldBranchTable, BranchExchangeRefusal> {
         yield_now().await;
         self.follower
-            .take_news(&owning(), news, FormerViews::default, |version| {
+            .take_news(&owning(), &news, FormerViews::default, |version| {
                 std::future::ready(complete_table(&self.home, version))
             })
             .await

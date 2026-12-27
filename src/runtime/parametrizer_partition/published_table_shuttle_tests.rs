@@ -80,7 +80,7 @@ impl FollowerNews for Way<'_> {
         }
         self.nodes
             .follower
-            .take_news(&owning(), news, FormerViews::default, |version| {
+            .take_news(&owning(), &news, FormerViews::default, |version| {
                 std::future::ready(complete_table(&self.nodes.home, version))
             })
             .await
