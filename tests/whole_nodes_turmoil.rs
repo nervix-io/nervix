@@ -1096,6 +1096,21 @@ enum Check {
     ReplannedCommit,
 }
 
+impl Check {
+    fn bootstrap_replica_count(self) -> Option<usize> {
+        match self {
+            // In Disrupt, the leader coordinates the move without holding its state. The
+            // forwarding case fills each node's bulk pool with client deliveries, and the state
+            // change restart recovers from the owner's own files.
+            Self::Disrupt
+            | Self::ForwardedConsumers
+            | Self::StateChange(StateChangeFault::OwnerRestart) => Some(0),
+            Self::BackupOwnerDeparture | Self::OneWayLoss(_) => Some(1),
+            _ => None,
+        }
+    }
+}
+
 /// How a follower that crashed catches up again while a read through it waits.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RegistryFault {
@@ -1503,6 +1518,11 @@ impl Fixture {
         if identity.allow_bootstrap && first_start {
             settings.parameter_seeds.password_iterations =
                 Some(nervix_models::PasswordIterations::MINIMUM);
+            if let Some(replica_count) = check.bootstrap_replica_count() {
+                settings.scheduling =
+                    nervix_server::application::SchedulingSettings::resolve(Some(replica_count))
+                        .map_err(|report| io::Error::other(report.into_error()))?;
+            }
             if let Check::Retirement(_) = check {
                 settings.parameter_seeds.state_snapshot_interval =
                     Some(RETIREMENT_SNAPSHOT_INTERVAL);
@@ -1941,6 +1961,22 @@ async fn exercise(
     first.set_domain(Some(domain())).await;
     command(&first, "BEGIN;").await?;
     command(&first, GRAPH).await?;
+    if check == Check::BackupOwnerDeparture {
+        // The section-opening hold can pause either the ingestor's lifecycle or the
+        // deduplicator's state. Both sections must come from the server the test crashes.
+        let capture_owner = NODES
+            .into_iter()
+            .find(|name| *name != initial_leader)
+            .assured("the backup has a remote section owner to choose");
+        command(
+            &first,
+            &format!(
+                "CREATE PLACEMENT capture_owner FOR ingest, dedupe PREFER NODES WHERE node.name = \
+                 '{capture_owner}';"
+            ),
+        )
+        .await?;
+    }
     command(&first, "COMMIT;").await?;
     command(&first, "START;").await?;
     command(&first, &format!("UNCORDON NODE {initial_leader};")).await?;
@@ -1976,6 +2012,12 @@ async fn exercise(
         _ => {}
     }
     if check == Check::BackupOwnerDeparture {
+        let ingestor = command(&first, "DESCRIBE INGESTOR ingest;").await?;
+        assert_eq!(
+            described_owner(&ingestor.message),
+            Some(owner.as_str()),
+            "the ingestor and deduplicator must stage their sections on the same server"
+        );
         assert_ne!(owner, leader, "the section must come from another node");
         return backup_owner_departure(
             first,
@@ -5497,6 +5539,16 @@ async fn one_way_loss_plan(
                 &format!("RELOCATE EMITTER output ONTO NODE {receiver} IGNORE PREFERENCES;"),
             )
             .await?;
+            let owner = format!("owner={sender}");
+            let replica = format!("replicas={receiver}");
+            wait_for_status_line(
+                sender_session,
+                "ingestor",
+                "ingest",
+                "on the sender with a replica on the emitter's server",
+                |fields| fields.contains(&owner.as_str()) && fields.contains(&replica.as_str()),
+            )
+            .await?;
             pauses.pause_remote_relay_admission(DOMAIN);
             trace.record(
                 "observer",
@@ -5551,7 +5603,13 @@ async fn one_way_loss_plan(
         "observer",
         format!("{bystander} committed {committed} statements, each within its bound"),
     );
-    drop(sending);
+    // Finish delivery cleanup while the simulated hosts can still run it.
+    sending.abort();
+    match sending.await {
+        Ok(_) | Err(nervix_primitives::task::Cancelled) => {}
+    }
+    request(&faults, Fault::Repair(receiver)).await?;
+    command(bystander_session, "STOP;").await?;
     Ok(())
 }
 
