@@ -1750,6 +1750,81 @@ async fn run_processor_branch_task(
             }
         }
     }
+    finalize_processor_branch(ProcessorBranchFinalization {
+        runtime_handle,
+        domain,
+        identity: ProcessorBranchRunIdentity {
+            processor,
+            incarnation,
+            claimed_copy,
+        },
+        branch,
+        input,
+        commands,
+        course,
+        ownership_freeze,
+        quiesce_counters,
+        quiesce_gauges,
+        snapshot,
+        domain_clock,
+        stop_mode,
+        handoff_execution_snapshot,
+    })
+    .await;
+}
+
+/// Owned state handed from [`run_processor_branch_task`] to [`finalize_processor_branch`] once its
+/// recurring loop ends.
+struct ProcessorBranchFinalization {
+    runtime_handle: Runtime,
+    domain: DomainName,
+    identity: ProcessorBranchRunIdentity,
+    branch: BranchRuntime,
+    input: mpsc::Receiver<Box<ProcessorBranchInput>>,
+    commands: BranchCommands,
+    course: BranchCourse,
+    ownership_freeze: OwnershipHandoffFreezeWatch,
+    quiesce_counters: Arc<NodeQuiesceCounters>,
+    quiesce_gauges: BranchQuiesceGauges,
+    snapshot: ProcessorSnapshotTask,
+    domain_clock: DomainClock,
+    stop_mode: Option<ProcessorBranchStopMode>,
+    handoff_execution_snapshot: Option<DomainExecutionSnapshot>,
+}
+
+/// Completes teardown for a processor branch after its recurring loop exits: finishes owed results
+/// and queued input, runs the finalizing flush or eviction, stops its snapshot task, withdraws its
+/// metrics, and answers any handoff or drop requester.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "the retained processor branch finalizes its state and answers its stop mode at \
+                  the end of its loop"
+    )
+)]
+async fn finalize_processor_branch(finalization: ProcessorBranchFinalization) {
+    let ProcessorBranchFinalization {
+        runtime_handle,
+        domain,
+        identity:
+            ProcessorBranchRunIdentity {
+                processor,
+                incarnation,
+                claimed_copy,
+            },
+        mut branch,
+        mut input,
+        mut commands,
+        mut course,
+        ownership_freeze,
+        quiesce_counters,
+        mut quiesce_gauges,
+        mut snapshot,
+        domain_clock,
+        stop_mode,
+        handoff_execution_snapshot,
+    } = finalization;
     #[cfg(feature = "testing")]
     runtime_handle
         .inner

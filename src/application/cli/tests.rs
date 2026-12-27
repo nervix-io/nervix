@@ -257,8 +257,6 @@ const SETTING_NAMES: &[&str] = &[
     "control-plane-restore-staging-memory-retry-interval",
     "control-plane-transaction-recovery-concurrency",
     "control-plane-resource-replication-concurrency",
-    "control-plane-entity-gate-release-retry-interval",
-    "control-plane-entity-gate-engagement-retry-interval",
     "control-plane-restore-admission-wait",
     "control-plane-restore-admission-retry-interval",
     "control-plane-model-inspection-timeout",
