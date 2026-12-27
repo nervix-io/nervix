@@ -899,7 +899,7 @@ impl RelayRuntimeFanIn {
         self.registration().unread.poll_take(cx)
     }
 
-    #[cfg(any(test, feature = "benchmarks"))]
+    #[cfg(test)]
     pub(super) fn try_recv(&mut self) -> RelayTryRecv<RelayRecordBatch> {
         self.registration().unread.try_take()
     }
