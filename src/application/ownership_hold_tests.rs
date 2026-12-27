@@ -642,6 +642,65 @@ async fn a_gate_whose_move_may_be_recorded_is_released_only_once_that_is_settled
     fixture.remove();
 }
 
+/// A barrier that settles a move and that consensus refused for a lapsed lease is proposed again
+/// once this node can write, not on a timer, and only once: the sole voter can write again at once.
+#[cfg(feature = "testing")]
+#[nervix_primitives::test]
+async fn a_settlement_barrier_refused_for_a_lapsed_lease_is_proposed_again_once_the_node_can_write()
+{
+    let fixture = HeldJunction::build().await;
+    let local: ClusterNodeName = fixture.service.inner.consensus.local_node_id().clone();
+    let tenure = fixture
+        .service
+        .inner
+        .consensus
+        .current_leader_tenure()
+        .verified("the fixture's node leads");
+    let mut gate = fixture
+        .service
+        .engage_cluster_entity_gates(
+            ClusterEntityGateScope {
+                domain: &fixture.domain,
+                relays: &[],
+                targets: &fixture.targets,
+                purpose: EntityGatePurpose::OwnershipHandoff,
+                participants: EntityGateParticipants::AvailableAmong(
+                    &std::collections::BTreeSet::from([local]),
+                ),
+                carriers: &RecordCarriers::default(),
+                engagement_order: &EntityGateEngagementOrder::default(),
+            },
+            Instant::now() + SERVICE_STEP,
+            None,
+        )
+        .await
+        .assured("the coordinator engages its own node");
+    let coordination = gate.coordination.clone();
+    fixture
+        .take_up(&coordination)
+        .assured("the coordinator reads the drain of its hold");
+    gate.settle(HoldSettlement::Proposed(tenure));
+    let faults = fixture.service.inner.runtime.fault_injection();
+    faults.refuse_next_proposal_barrier();
+    let before = fixture.service.inner.consensus.current_revision().await;
+
+    assert!(
+        !fixture.service.release_cluster_entity_gates(gate).await,
+        "a hold whose move may still be recorded is not released at once"
+    );
+    fixture.wait_until_ended(&coordination).await;
+    assert!(
+        fixture.service.inner.consensus.current_revision().await > before,
+        "the coordinator recorded the barrier once it could write"
+    );
+    assert_eq!(
+        faults.proposal_barriers_proposed(),
+        2,
+        "a refused barrier is proposed again exactly once after this node can write"
+    );
+    fixture.remove();
+}
+
 /// A preparation for the leader's move waits while a hold that a former process of a coordinator
 /// keeps owns its unit here, and goes on once that hold ends. The leader's own hold never holds it
 /// up, and nothing does when no hold owns the unit.
