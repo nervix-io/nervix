@@ -1478,12 +1478,13 @@ async fn serve_command(
     let Ok(response) = processed else {
         return None;
     };
-    let state_format = if let Some(state) = response.result.state.as_ref() {
-        Some(state.format)
-    } else if let Some(inspection) = response.result.user_inspection.as_ref() {
-        Some(inspection.format)
-    } else {
-        None
+    let state_format = match (
+        response.result.state.as_ref(),
+        response.result.user_inspection.as_ref(),
+    ) {
+        (Some(state), _) => Some(state.format),
+        (None, Some(inspection)) => Some(inspection.format),
+        (None, None) => None,
     };
     let outcome = command_outcome(execution_reference, response);
     #[cfg(not(feature = "testing"))]
