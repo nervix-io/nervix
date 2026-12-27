@@ -87,6 +87,7 @@ impl<'a> Listings<'a> {
                 branch_key: self.arbitrary.remote_branch_key(),
                 state: self.state(),
                 lsm: self.number(),
+                awaited: self.arbitrary.entropy().flag(),
             });
         }
         BranchCheckpointPage {
@@ -146,6 +147,7 @@ impl<'a> Listings<'a> {
                 branch_key: nervix_models::RemoteBranchKey::Direct((key).into()),
                 state: self.state(),
                 lsm: self.number(),
+                awaited: self.arbitrary.entropy().flag(),
             });
         }
         if restart {
@@ -209,6 +211,7 @@ fn assert_listings_eq(actual: &BranchCheckpointListing, expected: &BranchCheckpo
             for (actual, expected) in actual.revised.iter().zip(&expected.revised) {
                 assert_eq!(actual.state, expected.state);
                 assert_eq!(actual.lsm, expected.lsm);
+                assert_eq!(actual.awaited, expected.awaited);
                 assert_remote_keys_eq(&actual.branch_key, &expected.branch_key);
             }
         }
@@ -291,6 +294,7 @@ fn owner_listing_value_and_cursor_boundaries() {
                             .assured("the maximum generation is nonzero"),
                     },
                     lsm: u64::MAX,
+                    awaited: true,
                 },
                 BranchCheckpointRevision {
                     lineage: nervix_models::CheckpointLineage::new(0),
@@ -299,6 +303,7 @@ fn owner_listing_value_and_cursor_boundaries() {
                         schema: SchemaFingerprint::from_digest([0; 32]),
                     },
                     lsm: 0,
+                    awaited: false,
                 },
             ],
             more: true,

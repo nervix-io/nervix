@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 use meticulous::ResultExt as _;
 use nervix_interconnect::state_change::{HolderVisit, VisitedKey};
-use nervix_models::KeyVisit;
+use nervix_models::{BranchKeyPosition, KeyVisit};
 
 use super::*;
 use crate::runtime::{holder_start, state_change::moves::RangeVisits, u32_branch_key};
@@ -112,8 +112,10 @@ fn left(numbers: &[u32]) -> VisitedKeys {
 fn visited(numbers: &[u32], visit: KeyVisit) -> VisitedKeys {
     let mut keys = Vec::new();
     for key in numbers.iter().filter_map(|number| key_of(*number)) {
+        let fingerprint = key.fingerprint();
         keys.push(VisitedKey {
-            fingerprint: key.fingerprint(),
+            position: BranchKeyPosition::new(fingerprint.fingerprint().to_vec()),
+            fingerprint,
             visit,
         });
     }

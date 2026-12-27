@@ -48,7 +48,12 @@ async fn forced_recovery_keeps_a_live_current_history_before_its_periodic_snapsh
     );
 
     let recovered = runtime
-        .forced_recovery_checkpoint(&placement, &[], Instant::now() + Duration::from_secs(5))
+        .forced_recovery_checkpoint(
+            &placement,
+            None,
+            &[],
+            Instant::now() + Duration::from_secs(5),
+        )
         .await
         .expect("the live lifecycle can be captured for recovery");
     let copy = recovered
@@ -96,7 +101,7 @@ async fn forced_recovery_keeps_the_history_of_a_live_former_owner() {
     current.checkpoint_lineage = nervix_models::CheckpointLineage::new(11).into();
 
     let recovered = runtime
-        .forced_recovery_checkpoint(&current, &[], Instant::now() + Duration::from_secs(5))
+        .forced_recovery_checkpoint(&current, None, &[], Instant::now() + Duration::from_secs(5))
         .await
         .expect("recovery can inspect the former owner's live checkpoint");
     let copy = recovered
@@ -154,7 +159,11 @@ async fn a_changed_local_checkpoint_retries_recovery_instead_of_resetting_guest_
         descriptor,
     };
     let error = runtime
-        .forced_recovery_copy(&placement, &candidate)
+        .forced_recovery_copy(
+            &placement,
+            &candidate,
+            Instant::now() + Duration::from_secs(5),
+        )
         .await
         .expect_err("the stale description cannot authorize a reset from the older copy");
     assert!(
@@ -210,7 +219,7 @@ async fn forced_recovery_never_selects_a_checkpoint_of_a_replaced_generation() {
     let deadline = nervix_primitives::time::Instant::now() + Duration::from_secs(5);
 
     let recovered = runtime
-        .forced_recovery_checkpoint(&current, &[], deadline)
+        .forced_recovery_checkpoint(&current, None, &[], deadline)
         .await
         .expect("a recovery without live sources to wait for prepares within its budget");
     assert!(recovered.copy.is_none());
@@ -219,7 +228,7 @@ async fn forced_recovery_never_selects_a_checkpoint_of_a_replaced_generation() {
         OwnershipStateResetCause::MissingCheckpoint
     );
     let stale = runtime
-        .forced_recovery_checkpoint(&replaced, &[], deadline)
+        .forced_recovery_checkpoint(&replaced, None, &[], deadline)
         .await
         .expect("a recovery without live sources to wait for prepares within its budget");
     assert_eq!(stale.copy.map(|copy| copy.lsm()), Some(9));

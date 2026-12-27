@@ -405,8 +405,7 @@ capture until the domain runs again, the node makes no new request to forget a k
 - A key whose former unit was asked before that moment is already stored on this node, so this node's
   capture holds it. That request goes on, and is sent again if it fails.
 - A key the node takes over later stays in its former unit as well. The capture of that unit holds
-  it, however late it is taken. Where an inherited key lies in several units, the newest copy stays
-  and an outdated one can go.
+  it, however late it is taken. Where an inherited key lies in several units, all its copies stay.
 
 The coordinator resumes the domain once every owner has captured, or once the cut failed. The archive
 needs no further capture by then. As each node applies the resume, its units ask for the forgets they
@@ -414,7 +413,7 @@ withheld, and the count change goes on and ends.
 
 The hold begins with a node's own capture and not with the pause, because a drain can depend on a
 key that is moving. The former partition of an inherited key refuses the key's older records from
-its release until it forgot the key, and the drain waits for such a record.
+its release until the key's new partition has it, and the drain waits for such a record.
 
 A partition's capture waits until the partition has finished what it is doing at that moment:
 reading the other partitions' lists of keys, or taking one key over. During the hold neither a

@@ -77,6 +77,10 @@ pub(super) enum CheckpointTransferError {
     NoStore { lsm: u64 },
     #[error("checkpoint revision {lsm} could not be read where it is held")]
     Read { lsm: u64 },
+    #[error("checkpoint revision {lsm} could not be filed after what this node has stored since")]
+    File { lsm: u64 },
+    #[error("checkpoint revision {lsm} is no longer available on the holder")]
+    PreconditionChanged { lsm: u64 },
 }
 
 /// The checkpoint this node describes or sends. Neither form is a copy made for the transfer: the
@@ -369,15 +373,19 @@ impl Runtime {
             .await
             .map_err(StreamHandlerError::with_cause)?;
         let Some(source) = source else {
-            return Err(Report::new(StreamHandlerError::new(format!(
-                "{placement} no longer holds checkpoint revision {}",
-                request.lsm
-            ))));
+            return Err(
+                Report::new(StreamHandlerError::PreconditionChanged).attach_printable(format!(
+                    "{placement} no longer holds checkpoint revision {}",
+                    request.lsm
+                )),
+            );
         };
         if source.revision().lineage != request.lineage {
-            return Err(Report::new(StreamHandlerError::new(format!(
-                "{placement} no longer holds the requested checkpoint history"
-            ))));
+            return Err(
+                Report::new(StreamHandlerError::PreconditionChanged).attach_printable(format!(
+                    "{placement} no longer holds the requested checkpoint history"
+                )),
+            );
         }
         tracing::debug!(%placement, lsm = request.lsm, length = source.length(), "streaming runtime checkpoint");
         Ok(self.stream_checkpoint_source(source))
@@ -611,12 +619,16 @@ impl Runtime {
             Some(dispatcher) => dispatcher.local_node_id() == holder,
             None => true,
         };
-        let mut source = None;
+        let mut local_source = None;
         if local {
             let Some(admitted) = self.resolve_state_replication_request(placement) else {
-                return Err(not_assigned(placement).change_context(failure()));
+                return Err(not_assigned(placement)
+                    .change_context(CheckpointTransferError::PreconditionChanged {
+                        lsm: descriptor.lsm,
+                    })
+                    .change_context(failure()));
             };
-            source = self
+            let source = self
                 .owned_checkpoint_source(
                     &self.inner.executor,
                     admitted,
@@ -624,6 +636,26 @@ impl Runtime {
                     descriptor.revision(),
                 )
                 .await?;
+            let Some(source) = source else {
+                return Err(Report::new(CheckpointTransferError::PreconditionChanged {
+                    lsm: descriptor.lsm,
+                })
+                .attach_printable(format!(
+                    "{placement} no longer holds checkpoint revision {}",
+                    descriptor.lsm
+                ))
+                .change_context(failure()));
+            };
+            if source.revision().lineage != descriptor.lineage {
+                return Err(Report::new(CheckpointTransferError::PreconditionChanged {
+                    lsm: descriptor.lsm,
+                })
+                .attach_printable(format!(
+                    "{placement} no longer holds the requested checkpoint history"
+                ))
+                .change_context(failure()));
+            }
+            local_source = Some(source);
         }
         let kept = self
             .checkpoint_store(descriptor.lsm)
@@ -646,11 +678,47 @@ impl Runtime {
             into,
             descriptor,
             StateCheckpointRead::Published,
-            source,
+            local_source,
         )
         .await
     }
 
+    /// `received`, a released copy, filed after everything this node has stored of the same
+    /// placement by now. An outdated branch of the key that ran here until the copy had arrived can
+    /// have saved its state since the copy got its number, and stores once more as it ends.
+    ///
+    /// The copy changes its number on this node alone, because the holder it came from can be lost
+    /// by now.
+    pub(super) async fn file_after_stored(
+        &self,
+        received: ReceivedCopy,
+    ) -> error_stack::Result<ReceivedCopy, CheckpointTransferError> {
+        let metadata = received.metadata();
+        let filing = || CheckpointTransferError::File { lsm: metadata.lsm };
+        let store = self.checkpoint_store(metadata.lsm)?;
+        let stored = store
+            .latest_checkpoint_revision(received.placement())
+            .change_context_lazy(filing)?;
+        let revision = taken_over_revision(metadata.revision(), metadata.lineage, stored);
+        if revision == metadata.revision() {
+            return Ok(received);
+        }
+        let placement = received.placement().clone();
+        let held = received.into_held().await.change_context_lazy(filing)?;
+        let source = self
+            .held_copy_source(&placement, &held)
+            .change_context_lazy(filing)?;
+        let metadata = CheckpointMetadata {
+            lsm: revision.lsm,
+            ..metadata
+        };
+        self.copy_held_source(store, source, &placement, metadata)
+            .await
+            .change_context_lazy(filing)?
+            .finish()
+            .await
+            .change_context_lazy(filing)
+    }
     /// Receive the revision `descriptor` names into this node's store as `into` says, from `local`
     /// when this node holds it, and otherwise from `target` over the interconnect.
     async fn receive_checkpoint_from(
@@ -1059,3 +1127,7 @@ impl Runtime {
         ))
     }
 }
+
+#[cfg(test)]
+#[path = "state_checkpoint_transfer_tests.rs"]
+mod tests;

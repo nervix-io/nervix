@@ -155,6 +155,10 @@ impl StopDrainStatus {
 pub struct StopDrainRequest {
     pub coordination: CoordinationIdentity,
     pub domain: DomainName,
+    /// The committed runtime revision at which the stop began. A confirming question that reaches a
+    /// node after the domain already ran on at a newer revision is about a cancelled stop and rests
+    /// no unit.
+    pub began_at_revision: u64,
     pub step: StopDrainStep,
 }
 

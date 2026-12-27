@@ -1,9 +1,10 @@
 //! Layer: test harness.
 //! Owns: what an owner learns of its replica's copies when membership drops it before it takes an
-//! acknowledgement, and how long the replica waits to tell it, over a real loopback connection.
-//! May depend on: the runtime's replica acknowledgements, its Kafka position replica task and the
-//! remote owner of a branch-keyed entity, the replica acknowledgement hold and runtime test
-//! fixtures.
+//! acknowledgement, how long the replica waits to tell it, and what it learns of a relay's rows its
+//! replica had before, over a real loopback connection.
+//! May depend on: the runtime's replica acknowledgements, its Kafka position and relay replica
+//! tasks and the remote owner of a branch-keyed entity, the replica acknowledgement hold and
+//! runtime test fixtures.
 //! Must not know: production scheduling or control-plane orchestration.
 
 #![cfg_attr(
@@ -12,22 +13,18 @@
 )]
 
 use futures_util::FutureExt as _;
-use nervix_interconnect::{
-    ControlEnvelope, DescribeKafkaOffsets, IncomingEnvelopes, KafkaOffsetRevision,
-    StateReplicationAck, Transport, TransportOptions,
-};
-use nervix_models::NodeEndpoint;
+use nervix_interconnect::{ControlEnvelope, StateReplicationAck};
 use nervix_primitives::time::{sleep, timeout};
 
 use super::*;
 use crate::{
-    application::test_fixtures::{TestCertificateAuthority, test_teardown_ceiling},
     runtime::{
         kafka_offset_state::KafkaOffsetStateRead,
-        test_fixtures::{
-            attach_loopback_cluster_over, domain, named, publish_state_identity, string_branch_key,
-        },
+        state_replication::replica_and_owner_fixtures::ReplicaAndOwner,
+        state_snapshot_transfer::DescribedStateSnapshot,
+        test_fixtures::{domain, named, publish_state_identity, string_branch_key},
     },
+    runtime_schema::{RuntimeValue, test_runtime_row},
 };
 
 /// How long a test waits for something that has to happen.
@@ -37,58 +34,7 @@ fn rev(lsm: u64) -> CheckpointRevision {
     CheckpointRevision::new(nervix_models::CheckpointLineage::new(0), lsm)
 }
 
-/// A replica, and the owner of the state it copies on another node, joined by a real connection.
-struct ReplicaAndOwner {
-    runtime: Runtime,
-    replica: ClusterNodeName,
-    owner: ClusterNodeName,
-    replica_transport: Transport,
-    owner_transport: Transport,
-    /// What the owner's node receives.
-    received: IncomingEnvelopes,
-}
-
 impl ReplicaAndOwner {
-    /// Both nodes, each a member to the other. The owner answers every question about a Kafka
-    /// position with: this replica holds the newest one.
-    async fn connected() -> Self {
-        Self::with_runtime(Runtime::default()).await
-    }
-
-    async fn with_runtime(runtime: Runtime) -> Self {
-        let authority = TestCertificateAuthority::generate();
-        let replica = named::<ClusterNodeName>("node-2");
-        let owner = named::<ClusterNodeName>("node-1");
-        let (owner_transport, received) = authority
-            .interconnect_at(
-                "test",
-                &owner,
-                "127.0.0.1:0"
-                    .parse()
-                    .assured("a loopback address with no port of its own parses"),
-                TransportOptions::default(),
-                nervix_execution::Executor::default(),
-            )
-            .await;
-        owner_transport
-            .register_handler::<DescribeKafkaOffsets, _, _>(|_context, _request| async {
-                Ok(KafkaOffsetRevision::Current)
-            })
-            .assured("the owner registers its handler once");
-        let replica_transport = authority.interconnect("test", &replica).await;
-        attach_loopback_cluster_over(&runtime, &replica, replica_transport.clone()).await;
-        let nodes = Self {
-            runtime,
-            replica,
-            owner,
-            replica_transport,
-            owner_transport,
-            received,
-        };
-        nodes.name_the_owner();
-        nodes
-    }
-
     async fn with_persistence() -> (Self, tempfile::TempDir) {
         let directory = tempfile::tempdir().expect("the replica storage directory opens");
         let db = fjall::Database::builder(directory.path())
@@ -97,22 +43,6 @@ impl ReplicaAndOwner {
         let runtime = Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
             .expect("the replica opens persisted state");
         (Self::with_runtime(runtime).await, directory)
-    }
-
-    /// Takes the owner out of the replica's membership, as a node that answers no more is.
-    fn drop_the_owner(&self) {
-        self.replica_transport
-            .replace_live_nodes(&BTreeSet::from([self.replica.clone()]));
-    }
-
-    /// Names the owner a member to the replica, at the address it serves.
-    fn name_the_owner(&self) {
-        self.replica_transport.register_outbound_target(
-            self.owner.clone(),
-            NodeEndpoint::from(self.owner_transport.local_addr()),
-        );
-        self.replica_transport
-            .replace_live_nodes(&BTreeSet::from([self.replica.clone(), self.owner.clone()]));
     }
 
     fn hold_acknowledgements(&self) {
@@ -155,22 +85,11 @@ impl ReplicaAndOwner {
 
     /// The next acknowledgement the owner's node receives, or nothing when none arrives in time.
     async fn next_acknowledgement(&mut self) -> Option<StateReplicationAck> {
-        let received = timeout(PATIENCE, self.received.recv()).await.ok()?;
-        let envelope = received
-            .expect("the owner's transport runs for as long as the test")
-            .envelope;
-        let Envelope::Control(ControlEnvelope::StateReplicationAck(acknowledgement)) = envelope
-        else {
-            panic!("the owner receives nothing but acknowledgements: {envelope:?}");
+        let heard = self.owner_hears(PATIENCE).await?;
+        let ControlEnvelope::StateReplicationAck(acknowledgement) = heard else {
+            panic!("the owner receives nothing but acknowledgements: {heard:?}");
         };
         Some(acknowledgement)
-    }
-
-    async fn shut_down(self) {
-        self.replica_transport
-            .shutdown(test_teardown_ceiling())
-            .await;
-        self.owner_transport.shutdown(test_teardown_ceiling()).await;
     }
 }
 
@@ -880,7 +799,7 @@ async fn a_prepared_branch_list_and_its_states_remain_one_confirmed_selection() 
                 incarnation: 1,
             });
         }
-        encode_branch_lru_snapshot(&entries).expect("the branch list encodes")
+        encode_branch_lru_snapshot(&entries, None).expect("the branch list encodes")
     };
     let initial = [
         (lifecycle.clone(), entries(false)),
@@ -1083,5 +1002,137 @@ async fn an_acknowledgement_waiting_for_its_owner_ends_with_the_replica_task() {
     })
     .await
     .expect("the acknowledgement ends with the replica task it belongs to");
+    nodes.shut_down().await;
+}
+
+/// A materialized relay the replica copies from an owner that has nothing newer than the replica.
+struct ReplicatedRelay {
+    copy: MaterializedRelaySnapshotInstaller,
+    /// Whether the replica asked its owner for newer rows.
+    asked: watch::Receiver<bool>,
+}
+
+impl ReplicatedRelay {
+    /// The relay without a row on either node.
+    fn of(nodes: &ReplicaAndOwner) -> Self {
+        let (asking, asked) = watch::channel(false);
+        nodes
+            .owner_transport
+            .register_handler::<DescribeStateSnapshot, _, _>(move |_context, _request| {
+                asking.send_replace(true);
+                async { Ok(DescribedStateSnapshot::Current) }
+            })
+            .assured("the owner registers its handler once");
+        let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
+            domain: domain("default"),
+            state: RuntimeState::MaterializedRelay {
+                schema: nervix_models::SchemaFingerprint::from_digest([7; 32]),
+            },
+            kind: ModelKind::Relay,
+            identifier: named("last_orders"),
+            unit: nervix_models::Unit::SINGLE,
+            branch_key: None,
+        };
+        let state = Arc::new(ReplicatedMaterializedRelayState::new(
+            1,
+            placement,
+            Self::row().arrow_schema(),
+        ));
+        let roles =
+            StateReplicationRoles::new(Some(nodes.owner.clone()), vec![nodes.replica.clone()], 0);
+        let copy = ReplicatedMaterializedRelayState::bind(&state, roles, Some(&nodes.replica), 2)
+            .installer
+            .assured("the replica installs copies");
+        Self { copy, asked }
+    }
+
+    fn row() -> crate::runtime_schema::RuntimeRow {
+        test_runtime_row([("value".to_string(), RuntimeValue::I64(1))])
+    }
+
+    /// The replica took the relay's row from its owner at revision `lsm`.
+    fn copied_at(&self, lsm: u64) {
+        let row = Self::row();
+        let generation = MaterializedGeneration::new(
+            lsm,
+            lsm,
+            1,
+            row.arrow_schema(),
+            vec![MaterializedGenerationRecord {
+                _identity: None,
+                branch: None,
+                row,
+            }],
+        );
+        self.copy
+            .install(RestoredMaterializedSnapshot::from_captured_generation(
+                &nervix_execution::Executor::default(),
+                generation,
+            ))
+            .assured("the first copy of a relay installs");
+    }
+
+    /// Runs the relay's replica task until it has asked its owner and is through with the answer.
+    async fn follow_once(mut self, nodes: &ReplicaAndOwner) {
+        let (shutdown, _) = watch::channel(false);
+        let replicating = nodes
+            .runtime
+            .spawn_materialized_stream_replica_poll_task(&shutdown, self.copy)
+            .assured("the replica's assignment names an owner");
+        timeout(PATIENCE, self.asked.wait_for(|asked| *asked))
+            .await
+            .expect("a replica task that starts asks its owner for newer rows")
+            .assured("the owner's handler lives as long as its transport");
+        shutdown.send_replace(true);
+        timeout(PATIENCE, replicating)
+            .await
+            .expect("the replica task ends when it is told to stop")
+            .assured("the replica task never panics");
+    }
+}
+
+/// The owner of a materialized relay does not know that its replica has its rows: the replica task
+/// that took them ended before it could tell, or the owner opened the relay again. A quiet relay
+/// gives the replica nothing newer to take, and an owner that claimed a row waits for exactly this
+/// report before the row's former unit drops it. So a replica task that starts tells the owner what
+/// the replica has.
+#[nervix_primitives::test]
+async fn a_relay_replica_that_starts_again_tells_its_owner_of_the_rows_it_has() {
+    let mut nodes = ReplicaAndOwner::connected().await;
+    let relay = ReplicatedRelay::of(&nodes);
+    relay.copied_at(5);
+    let placement = relay.copy.read().placement().clone();
+
+    relay.follow_once(&nodes).await;
+
+    let acknowledged = nodes
+        .next_acknowledgement()
+        .await
+        .expect("the owner has nothing newer and still learns which rows its replica has");
+    assert_eq!(acknowledged.placement, placement.to_remote());
+    assert_eq!(
+        CheckpointRevision::new(acknowledged.lineage, acknowledged.lsm),
+        rev(5)
+    );
+    assert!(
+        nodes.received.try_recv().is_err(),
+        "the replica tells its owner once"
+    );
+    nodes.shut_down().await;
+}
+
+/// A relay that never had a row has no revision a replica could report, and its owner waits for
+/// none.
+#[nervix_primitives::test]
+async fn a_relay_replica_without_a_row_tells_its_owner_nothing() {
+    let mut nodes = ReplicaAndOwner::connected().await;
+
+    ReplicatedRelay::of(&nodes).follow_once(&nodes).await;
+
+    assert!(
+        nodes.received.try_recv().is_err(),
+        "there is no copy to report"
+    );
     nodes.shut_down().await;
 }

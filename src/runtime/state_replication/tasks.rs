@@ -47,11 +47,20 @@ impl SnapshotFailureReporter for crate::metrics::InferencerStateMetrics {
     }
 }
 
+/// What this node found as it published the identities of one schedule.
+#[derive(Default)]
+struct PublishedIdentities {
+    /// Every unit of the schedule, also one that keeps the identity it had.
+    units: HashSet<DomainNodeUnitRef>,
+    /// The replicas the schedule names anew for units this node goes on owning.
+    named: NamedReplicas,
+}
+
 /// Why a materialized relay's checkpoint writer saves the relay's records.
 enum RelaySaveCause {
     /// The snapshot interval has passed.
     Interval,
-    /// The relay's unit waits to see a revision persisted.
+    /// The relay's unit waits to see a revision persisted, or offered to the relay's replicas.
     Request,
 }
 
@@ -558,16 +567,20 @@ impl Runtime {
 
     /// Start the checkpoint writer of a materialized relay's records on this node, its owner or one
     /// of its replicas, which writes them on every snapshot interval, at once when the relay's unit
-    /// waits to see a revision persisted, and once more when its [`CheckpointWriter`] tells it to:
+    /// waits to see a revision saved, and once more when its [`CheckpointWriter`] tells it to:
     /// once its domain's stop has ended the relay's state task, which applies what the relay still
     /// delivers as it stops, and every other task that changes the records.
     ///
-    /// A save the unit waits for only stores the records. The unit asks for one to confirm that it
-    /// forgot rows it gave away, and the copy its own replicas keep of such a row can be the last
-    /// one beside the row's new unit, whose replicas may still be catching up. So this save tells
-    /// the replicas nothing, and the regular ones fall due as if it had never been made. The next
-    /// of those, or the last write, offers the replicas what is stored by then. A save the unit
-    /// waits for that fails is not repeated: the next regular one stores the records.
+    /// The unit asks for a save to confirm that it forgot rows it gave away. A row's new unit has
+    /// it on every replica of its own before it asks for that, so nothing waits for this unit's
+    /// replicas to drop their copy. So this save only stores the records and tells the replicas
+    /// nothing. The unit also asks for one when the former unit of a row it took over holds back
+    /// further records of the row's key until it may forget its copy. That save offers the
+    /// replicas what it stored, unless they would hear of a row given away with it.
+    ///
+    /// Whatever the unit asks for, the regular saves fall due as if it had not. The next of those,
+    /// or the last write, offers the replicas what is stored by then. A save the unit waits for
+    /// that fails is not repeated: the next regular one stores the records.
     pub(in crate::runtime) fn spawn_materialized_stream_snapshot_task(
         &self,
         state: MaterializedRelayStatePersistence,
@@ -653,7 +666,11 @@ impl Runtime {
                         );
                         continue;
                     }
-                    if matches!(cause, RelaySaveCause::Interval) {
+                    let offers = match cause {
+                        RelaySaveCause::Interval => true,
+                        RelaySaveCause::Request => state.offer_is_requested(),
+                    };
+                    if offers {
                         runtime.offer_stored_relay(&state);
                     }
                 }
@@ -910,7 +927,8 @@ impl Runtime {
     /// each node installs a schedule on its own and the owner can be ahead of this one, or in a
     /// state the schedule stopped naming while the round fetched it. The owner has nothing more to
     /// offer for that branch, so the next schedule this node installs, which `schedule` watches
-    /// for, starts a round too.
+    /// for, starts a round too. So does a round that read as much of the owner's catalog as one
+    /// round reads and left more: the owner offers only what changes later.
     pub(super) async fn follow_branch_state_owner(
         &self,
         owner: &impl StateOwner,
@@ -922,9 +940,11 @@ impl Runtime {
     ) {
         let mut checkpoints = ReplicaBranchCheckpoints::default();
         let mut initial_sync_pending = true;
+        let mut catalog = CatalogRead::Finished;
         loop {
             nervix_primitives::task::consume_budget().await;
             let round = nervix_primitives::select! {
+                // A stop is noticed before the rest of the catalog is read.
                 biased;
                 synchronize = self.wait_for_state_replica_sync_trigger(
                     &mut shutdown_rx,
@@ -936,6 +956,10 @@ impl Runtime {
                     }
                     if initial_sync_pending {
                         CatchUpRound::First
+                    } else if catalog == CatalogRead::Interrupted {
+                        // An offer whose catalog cursor matches the page just read must not hide
+                        // the remaining pages this task already knows are unread.
+                        CatchUpRound::Unread
                     } else {
                         CatchUpRound::Offered
                     }
@@ -943,20 +967,24 @@ impl Runtime {
                 () = schedule.replaced(), if checkpoints.awaits_schedule() => {
                     CatchUpRound::Scheduled
                 }
+                () = std::future::ready(()), if catalog == CatalogRead::Interrupted => {
+                    CatchUpRound::Unread
+                }
             };
             initial_sync_pending = false;
             // The task looks before the round's steps read the assignment, so a schedule installed
             // while the round runs starts another one if a branch waits for it.
             schedule.look();
-            self.catch_up_replica_branches(
-                owner,
-                branch_lru,
-                lifecycle,
-                &mut checkpoints,
-                branch_states,
-                round,
-            )
-            .await;
+            catalog = self
+                .catch_up_replica_branches(
+                    owner,
+                    branch_lru,
+                    lifecycle,
+                    &mut checkpoints,
+                    branch_states,
+                    round,
+                )
+                .await;
         }
     }
 
@@ -1001,18 +1029,26 @@ impl Runtime {
                     )
                     .await;
                 match installed {
-                    Ok(Some(revision)) => {
+                    Ok(installed) => {
+                        // An owner that has nothing newer may not know that this node holds its
+                        // rows. The acknowledgement of an earlier replica task can have ended with
+                        // that task, and an owner that opened the relay again keeps no record of
+                        // earlier ones.
+                        let held = installed.unwrap_or(after);
+                        // A relay without a row has nothing to acknowledge.
+                        if held.lsm == 0 {
+                            continue;
+                        }
                         runtime
                             .acknowledge_replica_copy(
                                 &primary_node,
                                 materialized.placement(),
-                                revision,
+                                held,
                                 || Some(materialized.current_revision()),
                                 replica_told_to_stop(&shutdown_rx),
                             )
                             .await;
                     }
-                    Ok(None) => {}
                     Err(error) => {
                         warn!(error = %format_args!("{error:#}"), "failed to sync replicated materialized relay state");
                     }
@@ -1176,17 +1212,34 @@ impl Runtime {
         self.publish_unit_state_assignment(DomainNodeUnitRef::single(node), assignment);
     }
 
+    /// Publishes the assignment of `unit`, and returns the replicas it names that the one before
+    /// did not, while this node owns the unit under both.
     pub(in crate::runtime) fn publish_unit_state_assignment(
         &self,
         unit: DomainNodeUnitRef,
         assignment: ScheduledStateAssignment,
-    ) {
-        self.state_assignment_for_unit(&unit)
-            .store(Some(StdArc::new(assignment)));
+    ) -> BTreeSet<ClusterNodeName> {
+        let assignment = StdArc::new(assignment);
+        let replaced = self
+            .state_assignment_for_unit(&unit)
+            .rcu(|_| Some(StdArc::clone(&assignment)));
         self.announce_state_assignments();
+        let Some(replaced) = replaced else {
+            return BTreeSet::new();
+        };
+        let dispatcher = self.inner.remote_dispatcher.load();
+        let Some(dispatcher) = dispatcher.as_deref() else {
+            return BTreeSet::new();
+        };
+        assignment.replicas_named_anew(&replaced, dispatcher.local_node_id())
     }
 
     /// Puts back the assignment `unit` had before a change of its placement that failed.
+    ///
+    /// As a replica, this node can then take the offers of the owner that assignment names again.
+    /// As that owner, it offers nothing anew. The committed schedule goes on naming another one, and
+    /// a later schedule that gives the unit back begins a later history, in which this node offers
+    /// its list of branches again ([`Self::continue_held_lifecycles`]).
     pub(in crate::runtime) fn restore_unit_state_assignment(
         &self,
         unit: &DomainNodeUnitRef,
@@ -1194,6 +1247,7 @@ impl Runtime {
     ) {
         self.state_assignment_for_unit(unit).store(previous);
         self.announce_state_assignments();
+        self.say_ready_where_declined();
     }
 
     /// Announce that a state assignment this node published changed, to every wait that follows
@@ -1306,6 +1360,10 @@ impl Runtime {
             self.announce_state_assignments();
         }
         self.continue_held_lifecycles(&continuing_lineages);
+        // An owner that goes on into a later history keeps on record that this node refused its
+        // offers for good in the one before. Where the placement stayed put, nothing but this has
+        // this node look at that refusal again.
+        self.say_ready_where_declined();
     }
 
     /// The announcements of every change of a state assignment this node published.
@@ -1334,12 +1392,20 @@ impl Runtime {
     /// then finds what this node holds for each of those units, and its replication, in place. Once
     /// the swap can't fail any more, [`Self::withdraw_unscheduled_state_identities`] ends them.
     pub(in crate::runtime) fn publish_state_identities(&self, revision: &ExecutionRevision) {
-        self.publish_state_identities_from_nodes(
+        let published = self.publish_state_identities_from_nodes(
             &revision.domain,
             revision.nodes.values(),
             &BTreeSet::new(),
         );
+        self.follow_published_identities(published.named);
+    }
+
+    /// Catches up what waited for the assignments this node just published. As a replica, this node
+    /// can take the offers of an owner it answered that it was not ready. As an owner, it offers
+    /// the newest copies to the replicas in `named`, which those assignments name anew.
+    fn follow_published_identities(&self, named: NamedReplicas) {
         self.say_ready_where_declined();
+        self.offer_newest_to_named_replicas(named);
     }
 
     /// Withdraws every unit of `revision`'s domain the revision no longer names, after
@@ -1375,6 +1441,7 @@ impl Runtime {
             return;
         };
         let start_version = self.identity_start_version(&revision.domain);
+        let mut named = NamedReplicas::default();
         for (unit, execution) in &scheduled.units {
             self.publish_scheduled_unit_identity(
                 &revision.domain,
@@ -1382,9 +1449,10 @@ impl Runtime {
                 scheduled,
                 *unit,
                 execution,
+                &mut named,
             );
         }
-        self.say_ready_where_declined();
+        self.follow_published_identities(named);
     }
 
     /// Installs the identity of one unit without changing the other units of its node.
@@ -1397,13 +1465,16 @@ impl Runtime {
         if let Some(node) = revision.nodes.get(owner)
             && let Some(execution) = node.units.get(&unit)
         {
+            let mut named = NamedReplicas::default();
             self.publish_scheduled_unit_identity(
                 &revision.domain,
                 self.identity_start_version(&revision.domain),
                 node,
                 unit,
                 execution,
+                &mut named,
             );
+            self.follow_published_identities(named);
         }
     }
 
@@ -1413,23 +1484,20 @@ impl Runtime {
         nodes: impl Iterator<Item = &'a ExecutionNode>,
         kept: &BTreeSet<DomainNodeUnitRef>,
     ) {
-        let scheduled = self.publish_state_identities_from_nodes(domain, nodes, kept);
-        self.retain_state_identities(domain, &scheduled);
-        // A replica that declined an owner's offers before it installed the schedule naming that
-        // owner can take them now.
-        self.say_ready_where_declined();
+        let published = self.publish_state_identities_from_nodes(domain, nodes, kept);
+        self.retain_state_identities(domain, &published.units);
+        self.follow_published_identities(published.named);
     }
 
-    /// Publishes the identity of every unit of `nodes` except those in `kept`, and returns all
-    /// units of `nodes`.
+    /// Publishes the identity of every unit of `nodes` except those in `kept`.
     fn publish_state_identities_from_nodes<'a>(
         &self,
         domain: &DomainName,
         nodes: impl Iterator<Item = &'a ExecutionNode>,
         kept: &BTreeSet<DomainNodeUnitRef>,
-    ) -> HashSet<DomainNodeUnitRef> {
+    ) -> PublishedIdentities {
         let start_version = self.identity_start_version(domain);
-        let mut scheduled = HashSet::default();
+        let mut published = PublishedIdentities::default();
         for node in nodes {
             for (unit, execution) in &node.units {
                 let key = DomainNodeUnitRef::new(node.identity.in_domain(domain), *unit);
@@ -1440,12 +1508,13 @@ impl Runtime {
                         node,
                         *unit,
                         execution,
+                        &mut published.named,
                     );
                 }
-                scheduled.insert(key);
+                published.units.insert(key);
             }
         }
-        scheduled
+        published
     }
 
     /// The start of `domain` that qualifies the identity of its materialized relay state: the
@@ -1457,7 +1526,8 @@ impl Runtime {
         }
     }
 
-    /// Publishes the identity and checkpoint owners the schedule gives `unit` of `node`.
+    /// Publishes the identity and checkpoint owners the schedule gives `unit` of `node`, and notes
+    /// in `named` the replicas that gives the unit anew while this node goes on owning it.
     fn publish_scheduled_unit_identity(
         &self,
         domain: &DomainName,
@@ -1465,6 +1535,7 @@ impl Runtime {
         node: &ExecutionNode,
         unit: Unit,
         execution: &ExecutionUnit,
+        named: &mut NamedReplicas,
     ) {
         let executors = execution
             .assigned_nodes
@@ -1487,8 +1558,8 @@ impl Runtime {
             Some(histories) => histories.of(UnitHistory::CommittedOwner).current(),
             None => CheckpointLineage::new(0),
         };
-        self.publish_unit_state_assignment(
-            key,
+        let named_anew = self.publish_unit_state_assignment(
+            key.clone(),
             ScheduledStateAssignment {
                 checkpoint_lineage,
                 identity: ScheduledStateIdentity {
@@ -1503,6 +1574,7 @@ impl Runtime {
                 }),
             },
         );
+        named.note(&key, named_anew);
     }
 
     #[cfg(test)]
@@ -1686,6 +1758,17 @@ impl Runtime {
     ) -> CheckpointLineage {
         self.checkpoint_lineage_for_unit(unit, UnitHistory::LocalRun, CheckpointLineage::new(0))
             .current()
+    }
+
+    /// The history of the committed owner of `unit`, as the schedule this node read last names it.
+    /// A unit without a committed owner is in the first history.
+    pub(super) fn owner_lineage_of_unit(&self, unit: &DomainNodeUnitRef) -> CheckpointLineage {
+        self.checkpoint_lineage_for_unit(
+            unit,
+            UnitHistory::CommittedOwner,
+            CheckpointLineage::new(0),
+        )
+        .current()
     }
 
     /// The placement of runtime state of `state` for `branch_key` in `unit`, in the identity the

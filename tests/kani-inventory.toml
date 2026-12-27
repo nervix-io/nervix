@@ -235,6 +235,30 @@ timeout_seconds = 45
 witnesses = 4
 
 [[proof]]
+assumptions = "the member list names the run throughout, and the run gives each number to one answer, a later answer the higher one, as it draws the number while it notes the answer"
+bound = "one step from every record the answers of a run can leave, a replica that said nothing included: any next answer, newer, overtaken or repeated, with full-width u64 incarnations, numbers and offered revisions, so any number of answers"
+harness = "replication::kani_proofs::the_newest_answer_of_a_run_stands"
+id = "replica-readiness-order"
+invariant = "the owner goes by the newest answer that arrived, and only a ready newer than every answer before it counts and forgets the revision offered"
+package = "nervix-checkpoint-replication"
+solver = "cadical"
+source = "crates/checkpoint-replication/src/replication/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 6
+
+[[proof]]
+assumptions = "a run gives each number to one answer, a later answer the higher one; the interconnect admits the next run's connection once the one before is gone, so the answers of runs that ended arrive before the first one of the next run; from some moment on the member list names the next run"
+bound = "one step from every record the events so far can leave: any answer of any run that ended, any answer of the next run, newer, overtaken or repeated, the member list settling on the next run after naming any run or none, or word of any run, with full-width u64 incarnations and numbers, so any number of events"
+harness = "replication::kani_proofs::a_run_that_ended_refuses_nothing_for_the_next_one"
+id = "replica-readiness-run"
+invariant = "once the owner was told of the next run, the replica counts as refusing offers only while that run's newest answer refuses them; a ready newer than every answer of its run always counts; word of a run reports a change exactly when it ended a refusal"
+package = "nervix-checkpoint-replication"
+solver = "cadical"
+source = "crates/checkpoint-replication/src/replication/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 8
+
+[[proof]]
 assumptions = "a number that the unit kept in its own history has a next one, because its store counts each change it persists"
 bound = "all pairs of u64 history and u64 number for the released and the optional kept revision, and all u64 histories of the unit"
 harness = "takeover::kani_proofs::state_taken_over_is_newer_than_what_its_unit_kept"

@@ -45,9 +45,11 @@ const CUSTOMERS: usize = 9;
 const LIMIT: NonZeroUsize = nonzero!(4_usize);
 const TTL: u8 = 3;
 
-/// The partition of these tests, and the one it takes branches over from.
+/// The partition of these tests, the one it takes branches over from, and the one that takes
+/// branches over from it.
 const PARTITION: Unit = Unit::partition(1);
 const FORMER: Unit = Unit::partition(3);
+const NEXT: Unit = Unit::partition(2);
 
 /// A customer with a branch of its own. Two of them compare as their keys do: by the tenant first,
 /// which the schema declares first, although `area` comes first by name.
@@ -176,13 +178,13 @@ enum Step {
         partition: u32,
         asks: bool,
     },
-    /// Another partition takes the customer's branch over, if this one held it since before the
+    /// [`NEXT`] takes the customer's branch over, if this partition held it since before the
     /// topic got more partitions.
     Release {
         #[generator(0..CUSTOMERS)]
         customer: usize,
     },
-    /// Another partition goes on with the customer's branch, and has this one forget it.
+    /// [`NEXT`] goes on with the customer's branch, and has this partition forget it.
     Forget {
         #[generator(0..CUSTOMERS)]
         customer: usize,
@@ -279,7 +281,7 @@ impl Partition {
             } => self.record(Customer::numbered(customer), partition, asks),
             Step::Release { customer } => {
                 let customer = Customer::numbered(customer);
-                let (_, change) = self.owner.release(&self.key(customer));
+                let (_, change) = self.owner.release(&self.key(customer), NEXT);
                 if change.is_some() {
                     self.given.insert(customer);
                 }
@@ -305,13 +307,16 @@ impl Partition {
                     self.taken.insert(customer);
                     let key = ordered(key);
                     let last = at(self.now);
-                    Some(self.owner.admit_claimed(key, last, incarnation, FORMER))
+                    let holders = vec![FORMER];
+                    Some(self.owner.admit_claimed(key, last, incarnation, holders))
                 }
             }
             Step::Forgotten { customer } => {
                 let customer = Customer::numbered(customer);
                 let key = self.key(customer);
-                self.owner.table.confirm_forgotten(&key, FORMER);
+                if let Some(owed) = self.owner.table.owed_forget(&key).cloned() {
+                    self.owner.table.confirm_forgotten(&key, &owed);
+                }
                 self.taken.remove(&customer);
                 None
             }
@@ -381,7 +386,8 @@ impl Partition {
             let held = registered.get(&customer).map(|held| held.incarnation);
             assert_eq!(entry, held, "the incarnation of {customer:?}");
             assert_eq!(table.is_draining(&key), self.given.contains(&customer));
-            assert_eq!(table.awaits_forget(&key), self.taken.contains(&customer));
+            let owed = table.owed_forget(&key).is_some();
+            assert_eq!(owed, self.taken.contains(&customer));
         }
         assert_eq!(table.draining(), self.given.len());
 
@@ -594,4 +600,48 @@ fn bolero_a_view_takes_exactly_the_keys_its_parametrizer_declares() {
                 assert_eq!(taken.is_some(), applies, "{kind:?} of {key:?}");
             }
         });
+}
+
+#[test]
+fn wire_entries_within_budget_pages_large_keys_without_overbuilding() {
+    let mut entries = Vec::new();
+    for index in 0..10_u64 {
+        let key = BranchKey::from_fields([
+            (
+                named("tenant"),
+                RuntimeValue::String(format!("key-{index:02}-{}", "x".repeat(4096))),
+            ),
+            (
+                named("area"),
+                RuntimeValue::I64(i64::try_from(index).expect("small test index")),
+            ),
+        ])
+        .assured("two fields form a branch key");
+        entries.push(BranchTableEntryWire {
+            key: BranchKey::to_remote_key(&Some(key)),
+            incarnation: index + 1,
+            draining: false,
+        });
+    }
+    let view = BranchTableView::replace_from_wire(order(), owning(), 1, entries.clone())
+        .assured("large test keys conform to the schema");
+
+    let mut gathered = Vec::new();
+    let mut pages = 0_usize;
+    while gathered.len() < entries.len() {
+        let page = view.wire_entries_within_budget(gathered.len(), entries.len(), 12 * 1024);
+        assert!(
+            (1..=3).contains(&page.len()),
+            "each 12 KiB page carries at most three 4 KiB keys, got {}",
+            page.len()
+        );
+        gathered.extend(page);
+        pages += 1;
+    }
+    assert!(pages >= 4, "paging splits 40 KiB of keys across pages");
+    assert_eq!(gathered, entries);
+
+    // Even a budget smaller than one key still returns one entry so the caller can enforce limits.
+    let single = view.wire_entries_within_budget(0, entries.len(), 64);
+    assert_eq!(single.len(), 1);
 }

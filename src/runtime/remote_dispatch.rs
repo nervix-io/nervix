@@ -602,7 +602,15 @@ impl RemoteDispatcher {
         if identity.node_id() == self.local_node_id() {
             return identity.incarnation() == self.local_node_incarnation();
         }
-        self.cluster.live_node_incarnation(identity.node_id()) == Some(identity.incarnation())
+        self.live_node_incarnation(identity.node_id()) == Some(identity.incarnation())
+    }
+
+    /// The run of `node_id` the member list names, while it lists the node as live.
+    pub(super) fn live_node_incarnation(
+        &self,
+        node_id: &ClusterNodeName,
+    ) -> Option<ClusterNodeIncarnation> {
+        self.cluster.live_node_incarnation(node_id)
     }
 
     /// A registration numbered in this process that names this run of the node, so its resolution
@@ -1925,6 +1933,7 @@ impl Runtime {
         let membership = interconnect.clone();
         let subscription_interest = cluster.subscription_interest_watch();
         let run_probes = cluster.run_probes_watch();
+        let live_runs = cluster.live_runs_watch();
         let dispatcher = RemoteDispatcher {
             cluster,
             interconnect,
@@ -1947,6 +1956,7 @@ impl Runtime {
         self.spawn_remote_ack_watcher_task(move || async move {
             registry.sweep_pending_acks(&membership).await;
         });
+        self.follow_replica_runs(live_runs);
     }
 
     /// Whether `node_id` names this node. A node that has not joined a cluster has no name, so no
@@ -2481,6 +2491,12 @@ impl Runtime {
                 remote.ack_timing,
             );
         }
+        // Take queue turns before answering the sending node with Ack so a later owner's batch
+        // cannot overtake this batch while a staying reader's queue is full or while this task
+        // yields between the reply and local dispatch.
+        let routed_turns = ingress
+            .is_none()
+            .then(|| services.begin_routed_turns(remote.unit));
         if let Some(admission) = admission {
             *admission.admitted = true;
             debug!(target: "nervix_relay_admission", "relay delivery admitted");
@@ -2494,7 +2510,7 @@ impl Runtime {
             .await;
             self.inner
                 .fault_injection
-                .pause_remote_relay_dispatch_if_armed(&remote.domain)
+                .pause_remote_relay_dispatch_if_armed(&remote.domain, ingress.is_none())
                 .await;
         }
         let dispatch = if ingress.is_some() {
@@ -2512,7 +2528,7 @@ impl Runtime {
         } else {
             trace_relay_admission_step(
                 "routed relay dispatch",
-                services.dispatch_routed_message(remote.unit, &batch),
+                services.dispatch_routed_message_with_turns(remote.unit, &batch, routed_turns),
             )
             .await
         };
@@ -2591,18 +2607,20 @@ impl Runtime {
                     &remote.relay,
                 ))
         })?;
-        let dispatch = services.fanout_local_subscriptions(&batch);
         if let Some(admission) = admission {
             if admission.transport.admit() == RelayAdmissionDecision::Cancelled {
                 return Ok(());
             }
+            let turn = services.begin_subscription_turn();
             *admission.admitted = true;
             self.send_remote_relay_admission_outcome(admission.registration, RemoteAckOutcome::Ack)
                 .await;
-            dispatch.await;
+            services
+                .fanout_local_subscriptions_with_turn(&batch, turn)
+                .await;
             return Ok(());
         }
-        dispatch.await;
+        services.fanout_local_subscriptions(&batch).await;
         Ok(())
     }
 
@@ -2829,6 +2847,92 @@ impl Runtime {
             }
         }
         consumers
+    }
+
+    /// The relay units of the relays this node owns under `revision` that have an active consumer
+    /// (processor, emitter or reingestor) assigned to no cluster node.
+    pub(in crate::runtime) fn unplaced_runtime_consumers_for_revision(
+        revision: &ExecutionRevision,
+        local_node_id: &ClusterNodeName,
+    ) -> HashMap<RelayName, UnplacedRuntimeConsumers> {
+        Self::unplaced_runtime_consumers_leaving_out(revision, local_node_id, &HashSet::default())
+    }
+
+    /// The relay units of the relays this node owns under `revision` that have an active consumer
+    /// assigned to no cluster node, leaving out the consumers `left_out` names.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the typed revision supplies bounded iteration over its \
+                                   installed processor, emitter and entrypoint plans")
+    )]
+    pub(in crate::runtime) fn unplaced_runtime_consumers_leaving_out(
+        revision: &ExecutionRevision,
+        local_node_id: &ClusterNodeName,
+        left_out: &HashSet<NodeRef>,
+    ) -> HashMap<RelayName, UnplacedRuntimeConsumers> {
+        let mut unplaced = HashMap::<RelayName, UnplacedRuntimeConsumers>::new();
+        let owned_relays = revision
+            .nodes
+            .values()
+            .filter(|node| node.kind() == ModelKind::Relay)
+            .filter(|node| !node.units_executing_on(local_node_id).is_empty())
+            .map(|node| RelayName::from(&node.identifier))
+            .collect::<HashSet<_>>();
+        for spec in &revision.processors.processors {
+            let identity = NodeRef::new(spec.spec.kind, spec.spec.processor.clone());
+            if left_out.contains(&identity) {
+                continue;
+            }
+            let Some(node) = revision.nodes.get(&identity) else {
+                continue;
+            };
+            if node.units.is_empty() {
+                for relay in &spec.spec.input_relays {
+                    if owned_relays.contains(relay) {
+                        unplaced.entry(relay.clone()).or_default().record(None);
+                    }
+                }
+                continue;
+            }
+            for unit in node.units.keys().copied() {
+                // A retained holding unit from a previous partition count takes no new input.
+                if node.is_holding_unit(unit) || node.unit_execution_node(unit).is_some() {
+                    continue;
+                }
+                for relay in &spec.spec.input_relays {
+                    if !owned_relays.contains(relay) {
+                        continue;
+                    }
+                    unplaced
+                        .entry(relay.clone())
+                        .or_default()
+                        .record((unit != Unit::SINGLE).then_some(unit));
+                }
+            }
+        }
+        Self::push_emitter_unplaced_consumers(revision, &owned_relays, left_out, &mut unplaced);
+        for plan in revision.entrypoints.reingestors() {
+            let identity = NodeRef::new(ModelKind::Reingestor, ModelName::from(&plan.name));
+            if left_out.contains(&identity) {
+                continue;
+            }
+            let node = revision
+                .nodes
+                .get(&identity)
+                .assured("every caller passes the entrypoint plans decided from this schedule");
+            if node.execution_node().is_some() {
+                continue;
+            }
+            for input in &plan.inputs {
+                if owned_relays.contains(&input.relay) {
+                    unplaced
+                        .entry(input.relay.clone())
+                        .or_default()
+                        .record(None);
+                }
+            }
+        }
+        unplaced
     }
 }
 

@@ -106,10 +106,19 @@ fn metric_locator<'src>()
         })
         .boxed()
 }
-fn mappings<'src>()
--> impl Parser<'src, &'src [Token], OtelMappings, extra::Err<ParseError<'src>>> + Clone {
+fn otel_value_fields(entity: OtelEmitterEntity, shape_index: usize) -> &'static [ClosedValueField] {
+    defined_names(ConnectorKind::Otel)
+        .values_for(EmitterEntityKind::Otel(entity))
+        .assured("every OTEL emitter entity declares its closed VALUES")
+        .shapes[shape_index]
+        .fields
+}
+
+fn mappings<'src>(
+    fields: &'static [ClosedValueField],
+) -> impl Parser<'src, &'src [Token], OtelMappings, extra::Err<ParseError<'src>>> + Clone {
     kw(Identifier::Values)
-        .ignore_then(value_mappings())
+        .ignore_then(closed_value_mappings(fields))
         .then(
             kw(Identifier::Attributes)
                 .ignore_then(value_mappings())
@@ -140,7 +149,7 @@ pub(super) fn logs_body<'src>()
         client_ref()
             .then_ignore(kw(Identifier::Mode))
             .then(logs_mode())
-            .then(mappings())
+            .then(mappings(otel_value_fields(OtelEmitterEntity::Logs, 0)))
             .map(|((client, mode), mappings)| OtelLogsEmitter {
                 client,
                 mode,
@@ -160,7 +169,7 @@ pub(super) fn traces_body<'src>()
         client_ref()
             .then_ignore(kw(Identifier::Mode))
             .then(traces_mode())
-            .then(mappings())
+            .then(mappings(otel_value_fields(OtelEmitterEntity::Traces, 0)))
             .map(|((client, mode), mappings)| OtelTracesEmitter {
                 client,
                 mode,
@@ -176,18 +185,29 @@ pub(super) fn metrics_mode<'src>()
 pub(super) fn metrics_body<'src>()
 -> impl Parser<'src, &'src [Token], ParsedDestination<OtelMetricsEmitter>, extra::Err<ParseError<'src>>>
 + Clone {
+    let head = client_ref()
+        .then(metric_locator())
+        .then_ignore(kw(Identifier::Mode))
+        .then(metrics_mode());
+    let number_mappings = mappings(otel_value_fields(OtelEmitterEntity::Metrics, 0));
+    let histogram_mappings = mappings(otel_value_fields(OtelEmitterEntity::Metrics, 1));
     values_destination(
-        client_ref()
-            .then(metric_locator())
-            .then_ignore(kw(Identifier::Mode))
-            .then(metrics_mode())
-            .then(mappings())
-            .map(|(((client, metric), mode), mappings)| OtelMetricsEmitter {
+        custom(move |input| {
+            let ((client, metric), mode) = input.parse(head.clone())?;
+            let mappings = match metric.kind {
+                OtelMetricKind::Gauge | OtelMetricKind::Sum { .. } => {
+                    input.parse(number_mappings.clone())?
+                }
+                OtelMetricKind::Histogram { .. } => input.parse(histogram_mappings.clone())?,
+            };
+            Ok(OtelMetricsEmitter {
                 client,
                 metric,
                 mode,
                 mappings,
-            }),
+            })
+        })
+        .boxed(),
     )
 }
 
@@ -262,7 +282,8 @@ pub(super) fn metrics_change<'src>()
 )]
 mod tests {
     //! Layer: test harness.
-    //! - **Owns.** Parsing and mapping order for every declared OTEL signal field.
+    //! - **Owns.** Parsing, refusal, completion and mapping order for every declared OTEL signal
+    //!   field.
     //! - **Depends on.** The composed emitter parser and public field declarations.
     //! - **Must not know.** Registry decisions, OTLP encoding or runtime publication.
 
@@ -272,24 +293,57 @@ mod tests {
         OtelAggregationTemporality, OtelEmitter, OtelEmitterEntity, OtelLogsEmitter, OtelMetric,
         OtelMetricKind, OtelMetricsEmitter, defined_names,
     };
+    use strum::IntoEnumIterator as _;
 
-    use crate::emitter::parse_create_emitter;
+    use crate::{
+        emitter::{parse_alter_emitter, parse_create_emitter, suggest_create_emitter},
+        lexer::Identifier,
+        statement::parse_statement,
+    };
+
+    /// Every closed `VALUES` key any connector declares must belong to the shared lexer token set
+    /// in exact lower case and stay non-reserved in expressions.
+    #[test]
+    fn every_declared_closed_value_key_is_a_non_reserved_lexer_token() {
+        for connector in ConnectorKind::iter() {
+            for values in defined_names(connector).values {
+                for shape in values.shapes {
+                    for field in shape.fields {
+                        let iden = field.key.parse::<Identifier>().unwrap_or_else(|error| {
+                            panic!(
+                                "{connector:?} {} {} declares closed VALUES key '{}' which is not \
+                                 an Identifier token: {error}",
+                                values.entity, shape.shape, field.key
+                            )
+                        });
+                        assert_eq!(
+                            <&'static str>::from(iden).to_ascii_lowercase(),
+                            field.key,
+                            "declared closed VALUES key '{}' must be exact lower case",
+                            field.key
+                        );
+                        assert!(
+                            !iden.is_expression_keyword(),
+                            "closed VALUES key '{}' must remain usable as an expression term",
+                            field.key
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     /// An Export request holds every record it carries while it is sent, so each OTEL emitter
     /// bounds it with its own `BATCH`: a statement without one is refused.
     #[test]
     fn otel_emitters_require_a_batch_clause() {
         for (entity, metric, values) in [
-            (
-                "LOGS",
-                "",
-                "'time' = input.event_ts, 'body' = input.message",
-            ),
-            ("TRACES", "", "'trace_id' = input.trace_id"),
+            ("LOGS", "", "time = input.event_ts, body = input.message"),
+            ("TRACES", "", "trace_id = input.trace_id"),
             (
                 "METRICS",
                 "METRIC 'requests' UNIT '1' GAUGE",
-                "'time' = input.event_ts, 'value' = input.value",
+                "time = input.event_ts, value = input.value",
             ),
         ] {
             let statement = |batch: &str| {
@@ -377,7 +431,7 @@ mod tests {
         {
             let values: Vec<_> = fields
                 .iter()
-                .map(|field| format!("'{}' = input.{}", field.key, field.key))
+                .map(|field| format!("{} = input.{}", field.key, field.key))
                 .collect();
             let text = format!(
                 "CREATE OTEL {signal} EMITTER outgoing FROM events TO collector {metric} MODE ACK \
@@ -418,7 +472,7 @@ mod tests {
     fn parses_otel_logs_traces_and_metric_shapes() {
         let logs = parse_create_emitter(&otel_emitter(
             "LOGS",
-            "'time' = input.event_ts, 'body' = input.message",
+            "time = input.event_ts, body = input.message",
             "ATTRIBUTES {'service.instance.id' = input.instance_id} RESOURCE {'service.name' = \
              'checkout'} SCOPE 'nervix/audit' VERSION '1.0'",
         ))
@@ -437,8 +491,8 @@ mod tests {
 
         let traces = parse_create_emitter(&otel_emitter(
             "TRACES",
-            "'trace_id' = input.trace_id, 'span_id' = input.span_id, 'name' = input.name, \
-             'start_time' = input.started_at, 'end_time' = input.finished_at",
+            "trace_id = input.trace_id, span_id = input.span_id, name = input.name, start_time = \
+             input.started_at, end_time = input.finished_at",
             "",
         ))
         .expect("OTEL traces emitter should parse");
@@ -449,7 +503,7 @@ mod tests {
 
         let gauge = parse_create_emitter(&otel_emitter(
             "METRIC 'queue.depth' UNIT '1' DESCRIPTION 'Pending work' GAUGE",
-            "'time' = input.observed_at, 'value' = input.depth",
+            "time = input.observed_at, value = input.depth",
             "",
         ))
         .expect("OTEL gauge emitter should parse");
@@ -466,7 +520,7 @@ mod tests {
 
         let sum = parse_create_emitter(&otel_emitter(
             "METRIC 'http.requests' UNIT '1' SUM MONOTONIC DELTA",
-            "'time' = input.finished_at, 'start_time' = input.started_at, 'value' = input.count",
+            "time = input.finished_at, start_time = input.started_at, value = input.count",
             "",
         ))
         .expect("OTEL sum emitter should parse");
@@ -486,8 +540,8 @@ mod tests {
 
         let histogram = parse_create_emitter(&otel_emitter(
             "METRIC 'http.duration' UNIT 'ms' HISTOGRAM CUMULATIVE",
-            "'time' = input.observed_at, 'count' = input.count, 'bucket_counts' = \
-             input.bucket_counts, 'explicit_bounds' = input.bounds",
+            "time = input.observed_at, count = input.count, bucket_counts = input.bucket_counts, \
+             explicit_bounds = input.bounds",
             "",
         ))
         .expect("OTEL histogram emitter should parse");
@@ -518,7 +572,7 @@ mod tests {
         assert!(
             parse_create_emitter(&otel_emitter(
                 "LOGS",
-                "'time' = input.event_ts, 'body' = input.message",
+                "time = input.event_ts, body = input.message",
                 "RESOURCE {'service.name' = input.service_name}",
             ))
             .is_err()
@@ -526,7 +580,7 @@ mod tests {
         assert!(
             parse_create_emitter(
                 "CREATE OTEL LOGS EMITTER telemetry FROM telemetry_relay TO otel_main  MODE NO \
-                 ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {'time' = input.event_ts, 'body' = \
+                 ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {time = input.event_ts, body = \
                  input.message} BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL \
                  ERROR LOG;"
             )
@@ -535,11 +589,176 @@ mod tests {
         assert!(
             parse_create_emitter(
                 "CREATE OTEL LOGS EMITTER telemetry FROM telemetry_relay TO otel_main  MODE ACK \
-                 RETRY POLICY BACKOFF 250ms MAX 30s VALUES {'time' = input.event_ts, 'body' = \
+                 RETRY POLICY BACKOFF 250ms MAX 30s VALUES {time = input.event_ts, body = \
                  input.message} ENCODE USING telemetry_codec BATCH MAX MESSAGES 100 MAX SIZE 1MiB \
                  FLUSH IMMEDIATE;"
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn refuses_wrong_case_quoted_duplicate_and_cross_signal_otel_values_at_the_key() {
+        for (signal, values, bad_token, expected_fragment) in [
+            ("LOGS", "'time' = input.event_ts", "'time'", "time"),
+            ("LOGS", "TIME = input.event_ts", "TIME", "time"),
+            (
+                "LOGS",
+                "parent_span_id = input.span_id",
+                "parent_span_id",
+                "severity_text",
+            ),
+            (
+                "LOGS",
+                "time = input.event_ts, time = input.other",
+                "time = input.other",
+                "duplicate VALUES key 'time'",
+            ),
+            (
+                "TRACES",
+                "severity_text = input.level",
+                "severity_text",
+                "trace_id",
+            ),
+            (
+                "METRIC 'm' UNIT '1' GAUGE",
+                "count = input.c",
+                "count",
+                "value",
+            ),
+            (
+                "METRIC 'm' UNIT '1' HISTOGRAM CUMULATIVE",
+                "value = input.v",
+                "value",
+                "bucket_counts",
+            ),
+        ] {
+            let source = otel_emitter(signal, values, "");
+            let error = parse_create_emitter(&source)
+                .expect_err(&format!("expected refusal for {signal}: {values}"));
+            let diagnostic = error
+                .current_context()
+                .diagnostics()
+                .first()
+                .expect("parse rejection carries a diagnostic");
+            assert!(
+                diagnostic.message.contains(expected_fragment),
+                "{signal} ({values}): expected '{expected_fragment}' in '{}'",
+                diagnostic.message
+            );
+            let bad_slice = &source[diagnostic.span.clone()];
+            assert!(
+                bad_token.starts_with(bad_slice) && !bad_slice.is_empty(),
+                "{signal} ({values}): expected span on '{bad_token}', got '{bad_slice}'"
+            );
+        }
+
+        // ALTER ... SET TO enforces the same closed VALUES grammar.
+        assert!(
+            parse_alter_emitter(
+                "ALTER OTEL LOGS EMITTER telemetry SET TO otel_main MODE ACK RETRY POLICY BACKOFF \
+                 250ms MAX 30s VALUES { 'time' = input.event_ts };"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_alter_emitter(
+                "ALTER OTEL LOGS EMITTER telemetry SET TO otel_main MODE ACK RETRY POLICY BACKOFF \
+                 250ms MAX 30s VALUES { time = input.event_ts, body = input.message };"
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn otel_values_completion_offers_only_remaining_declared_keys() {
+        let logs_open = "CREATE OTEL LOGS EMITTER e FROM events TO collector MODE ACK RETRY \
+                         POLICY BACKOFF 1s MAX 5s VALUES { ";
+        let logs_suggestions = suggest_create_emitter(logs_open, logs_open.len());
+        assert_eq!(
+            logs_suggestions,
+            vec![
+                "body",
+                "severity_number",
+                "severity_text",
+                "span_id",
+                "time",
+                "trace_id",
+            ]
+        );
+
+        let logs_after_time = "CREATE OTEL LOGS EMITTER e FROM events TO collector MODE ACK RETRY \
+                               POLICY BACKOFF 1s MAX 5s VALUES { time = input.ts, ";
+        let remaining = suggest_create_emitter(logs_after_time, logs_after_time.len());
+        assert!(!remaining.contains(&"time".to_owned()), "{remaining:?}");
+        assert!(remaining.contains(&"body".to_owned()), "{remaining:?}");
+        assert!(remaining.contains(&"}".to_owned()), "{remaining:?}");
+
+        let gauge_open = "CREATE OTEL METRICS EMITTER e FROM events TO collector METRIC 'm' UNIT \
+                          '1' GAUGE MODE ACK RETRY POLICY BACKOFF 1s MAX 5s VALUES { ";
+        assert_eq!(
+            suggest_create_emitter(gauge_open, gauge_open.len()),
+            vec!["start_time", "time", "value"]
+        );
+
+        let hist_open = "CREATE OTEL METRICS EMITTER e FROM events TO collector METRIC 'm' UNIT \
+                         '1' HISTOGRAM CUMULATIVE MODE ACK RETRY POLICY BACKOFF 1s MAX 5s VALUES \
+                         { ";
+        assert_eq!(
+            suggest_create_emitter(hist_open, hist_open.len()),
+            vec![
+                "bucket_counts",
+                "count",
+                "explicit_bounds",
+                "max",
+                "min",
+                "start_time",
+                "sum",
+                "time",
+            ]
+        );
+    }
+
+    #[test]
+    fn new_otel_value_tokens_stay_usable_as_entity_schema_field_and_call_names() {
+        let names = [
+            "severity_text",
+            "severity_number",
+            "trace_id",
+            "span_id",
+            "parent_span_id",
+            "name",
+            "kind",
+            "start_time",
+            "end_time",
+            "status_code",
+            "status_message",
+            "value",
+            "count",
+            "bucket_counts",
+            "explicit_bounds",
+        ];
+        let schema_fields: Vec<_> = names.iter().map(|n| format!("{n} STRING")).collect();
+        let schema_stmt = format!("CREATE SCHEMA name ({});", schema_fields.join(", "));
+        assert!(
+            parse_statement(&schema_stmt).is_ok(),
+            "schema using new tokens must parse: {schema_stmt}"
+        );
+        for entity_name in names {
+            let relay_stmt = format!("CREATE RELAY {entity_name} SCHEMA name UNPARAMETRIZED;");
+            assert!(
+                parse_statement(&relay_stmt).is_ok(),
+                "entity named '{entity_name}' must parse: {relay_stmt}"
+            );
+        }
+        let window_stmt = "CREATE WINDOW PROCESSOR value FROM count WIDTH 10s DURATION STEP 5s \
+                           DURATION MAX STATE SIZE 1MiB PARAMETRIZED BY kind TO name SET count = \
+                           COUNT(input.value), sum = SUM(input.value), min = MIN(input.value), \
+                           max = MAX(input.value), trace_id = FIRST(input.trace_id), span_id = \
+                           LAST(input.span_id);";
+        assert!(
+            parse_statement(window_stmt).is_ok(),
+            "window using new tokens as names and aggregates must parse"
         );
     }
 }

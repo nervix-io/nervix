@@ -1,9 +1,9 @@
 //! Layer: test harness.
-//! - **Owns.** Which branches a page covers, that the pages of a unit cover each branch once while
-//!   keys move between partitions too, and what a page reports when it ends whole, called off, or
-//!   with its unit's task.
-//! - **Depends on.** Published branch tables, a unit's published holdings and the report's
-//!   vocabulary.
+//! - **Owns.** Which branches a page covers, that the pages of a unit cover each branch once in
+//!   key order while keys move between partitions too, and what a page reports when it ends whole,
+//!   called off, or with its unit's task.
+//! - **Depends on.** Published branch tables, the key order, a unit's published holdings and the
+//!   report's vocabulary.
 //! - **Must not know.** What state a branch keeps or how it is changed.
 
 #![cfg_attr(
@@ -11,29 +11,54 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_models::{PartitionEpochNumber, ResolvedParametrizerPartitions};
+use std::ops::Bound;
+
+use meticulous::ResultExt as _;
+use nervix_interconnect::BranchTableEntryWire;
+use nervix_models::{
+    FieldName, ParseAsType, PartitionEpochNumber, ResolvedParametrizerPartitions, SchemaField,
+};
 use nonzero_ext::nonzero;
 
 use super::*;
-use crate::runtime::{
-    RelayPartitioning,
-    parametrizer_partition::test_table_view,
-    partition_claims::KeyPartitionTarget,
-    partition_holdings::MisplacedKey,
-    test_fixtures::{holder_start, named, string_branch_key},
+use crate::{
+    runtime::{
+        RelayPartitioning,
+        parametrizer_partition::test_table_view,
+        partition_claims::KeyPartitionTarget,
+        partition_holdings::MisplacedKey,
+        test_fixtures::{holder_start, named, string_branch_key},
+    },
+    runtime_schema::RuntimeValue,
 };
 
 const UNIT: Unit = Unit::partition(3);
 
 /// Every branch of a unit.
-const ALL: KeyRange = KeyRange {
-    after: None,
-    through: None,
-};
+fn all() -> KeyRange {
+    KeyRange {
+        after: None,
+        through: None,
+    }
+}
+
+fn tenant_order() -> BranchKeyOrder {
+    BranchKeyOrder::of(&[SchemaField {
+        name: FieldName::parse("tenant").assured("valid field name"),
+        ty: ParseAsType::String,
+        optional: false,
+        sensitive: false,
+    }])
+}
 
 fn key(number: u32) -> BranchKey {
     string_branch_key("tenant", &number.to_string()).assured("the fixture's key has a field")
+}
+
+fn pos(order: &BranchKeyOrder, branch: &BranchKey) -> BranchKeyPosition {
+    order
+        .position(branch)
+        .assured("the test key matches the test order")
 }
 
 fn table(branches: u32) -> BranchTableView {
@@ -45,7 +70,7 @@ fn table(branches: u32) -> BranchTableView {
 }
 
 /// A page of the only partition table a unit has outside a transition.
-async fn page_of(table: &BranchTableView, range: KeyRange) -> ChangePage {
+async fn page_of(table: &BranchTableView, range: &KeyRange) -> ChangePage {
     let tables = UnitTables {
         tables: vec![StdArc::new(table.clone())],
         moving: None,
@@ -54,17 +79,18 @@ async fn page_of(table: &BranchTableView, range: KeyRange) -> ChangePage {
 }
 
 /// The branches that follow `after`.
-fn behind(after: Option<BranchKeyFingerprint>) -> KeyRange {
+fn behind(after: Option<BranchKeyPosition>) -> KeyRange {
     KeyRange {
         after,
         through: None,
     }
 }
 
-/// The keys of `count` branches in the order a page covers them.
+/// The keys of `count` branches in the key order a page covers them.
 fn in_order(count: u32) -> Vec<BranchKey> {
+    let order = tenant_order();
     let mut keys = (0..count).map(key).collect::<Vec<_>>();
-    keys.sort_by_key(BranchKey::fingerprint);
+    keys.sort_by_key(|branch| pos(&order, branch));
     keys
 }
 
@@ -78,8 +104,19 @@ fn keys_of(page: &ChangePage) -> Vec<BranchKey> {
         .collect()
 }
 
+fn exact_seek(branch: &BranchKey) -> StateTableSeek {
+    let value = branch
+        .field_value("tenant")
+        .assured("the fixture key has a tenant field");
+    StateTableSeek {
+        fixed: vec![value.clone()],
+        lower: Bound::Unbounded,
+        upper: Bound::Unbounded,
+    }
+}
+
 #[nervix_primitives::test]
-async fn the_pages_of_a_unit_cover_each_branch_once_in_fingerprint_order() {
+async fn the_pages_of_a_unit_cover_each_branch_once_in_key_order() {
     let branches = u32::try_from(BRANCHES_PER_PAGE)
         .assured("a page's branches fit a u32")
         .checked_mul(2)
@@ -90,7 +127,7 @@ async fn the_pages_of_a_unit_cover_each_branch_once_in_fingerprint_order() {
     let mut sizes = Vec::new();
     let mut after = None;
     loop {
-        let mut page = page_of(&table, behind(after)).await;
+        let mut page = page_of(&table, &behind(after)).await;
         let keys = keys_of(&page);
         sizes.push(keys.len());
         covered.extend(keys);
@@ -110,14 +147,14 @@ async fn the_pages_of_a_unit_cover_each_branch_once_in_fingerprint_order() {
 #[nervix_primitives::test]
 async fn a_page_that_covers_the_last_branch_says_so() {
     let exactly_one_page = u32::try_from(BRANCHES_PER_PAGE).assured("a page's branches fit a u32");
-    let page = page_of(&table(exactly_one_page), ALL).await;
+    let page = page_of(&table(exactly_one_page), &all()).await;
     assert_eq!(page.open().count(), BRANCHES_PER_PAGE);
     assert_eq!(
         page.finish(UNIT, &unvisited(), None).next,
         NextPage::Finished
     );
 
-    let empty = page_of(&table(0), ALL).await;
+    let empty = page_of(&table(0), &all()).await;
     assert_eq!(
         empty.finish(UNIT, &unvisited(), None),
         ChangedPage {
@@ -133,17 +170,16 @@ fn unvisited() -> RangeVisits {
     RangeVisits::default()
 }
 
-/// Five branches in fingerprint order: the first lost two rows, the second had no state, the third
-/// failed, the fourth never ended and the fifth lost one row.
-async fn five_branches() -> (ChangePage, Vec<BranchKeyFingerprint>) {
-    let mut page = page_of(&table(5), ALL).await;
+/// Five branches in key order: the first lost two rows, the second had no state, the third failed,
+/// the fourth never ended and the fifth lost one row.
+async fn five_branches() -> (ChangePage, Vec<BranchKey>) {
+    let mut page = page_of(&table(5), &all()).await;
     page.changed(0, 2);
     page.absent(1);
     page.failed(2, StateChangeFailure::ConditionFailed);
     page.changed(4, 1);
     assert_eq!(page.open().collect::<Vec<_>>(), [3]);
-    let fingerprints = in_order(5).iter().map(BranchKey::fingerprint).collect();
-    (page, fingerprints)
+    (page, in_order(5))
 }
 
 fn one_failure(branch: BranchKeyFingerprint) -> FailedBranchChanges {
@@ -158,7 +194,7 @@ fn one_failure(branch: BranchKeyFingerprint) -> FailedBranchChanges {
 
 #[nervix_primitives::test]
 async fn a_page_called_off_counts_every_branch_whose_change_ended() {
-    let (page, fingerprints) = five_branches().await;
+    let (page, ordered) = five_branches().await;
     assert_eq!(
         page.finish(UNIT, &unvisited(), Some(PageCut::Stopped)),
         ChangedPage {
@@ -168,7 +204,7 @@ async fn a_page_called_off_counts_every_branch_whose_change_ended() {
                 rows_changed: 3,
                 rows_in_flight: 0,
             },
-            failed: one_failure(fingerprints[2]),
+            failed: one_failure(ordered[2].fingerprint()),
             next: NextPage::Stopped,
         }
     );
@@ -178,7 +214,8 @@ async fn a_page_called_off_counts_every_branch_whose_change_ended() {
 /// branch again, which this page therefore only counts as changed.
 #[nervix_primitives::test]
 async fn a_page_whose_unit_ended_goes_on_before_the_first_branch_it_did_not_reach() {
-    let (page, fingerprints) = five_branches().await;
+    let order = tenant_order();
+    let (page, ordered) = five_branches().await;
     let changed = page.finish(UNIT, &unvisited(), Some(PageCut::UnitEnded));
     assert_eq!(
         changed,
@@ -189,9 +226,9 @@ async fn a_page_whose_unit_ended_goes_on_before_the_first_branch_it_did_not_reac
                 rows_changed: 3,
                 rows_in_flight: 0,
             },
-            failed: one_failure(fingerprints[2]),
+            failed: one_failure(ordered[2].fingerprint()),
             next: NextPage::UnitEnded {
-                after: Some(fingerprints[2]),
+                after: Some(pos(&order, &ordered[2])),
             },
         }
     );
@@ -199,24 +236,30 @@ async fn a_page_whose_unit_ended_goes_on_before_the_first_branch_it_did_not_reac
     let NextPage::UnitEnded { after } = changed.next else {
         panic!("the page ended with its unit");
     };
-    let rest = page_of(&table(5), behind(after)).await;
-    assert_eq!(keys_of(&rest), in_order(5)[3..]);
+    let rest = page_of(&table(5), &behind(after)).await;
+    assert_eq!(keys_of(&rest), ordered[3..]);
 }
 
 #[nervix_primitives::test]
 async fn a_unit_that_ended_before_a_page_settled_anything_goes_on_where_the_page_began() {
-    let fingerprints = in_order(5)
+    let order = tenant_order();
+    let positions = in_order(5)
         .iter()
-        .map(BranchKey::fingerprint)
+        .map(|branch| pos(&order, branch))
         .collect::<Vec<_>>();
-    for after in [None, Some(fingerprints[1])] {
-        let page = page_of(&table(5), behind(after)).await;
+    for after in [None, Some(positions[1].clone())] {
+        let page = page_of(&table(5), &behind(after.clone())).await;
         let changed = page.finish(UNIT, &unvisited(), Some(PageCut::UnitEnded));
         assert_eq!(changed.counts, StateChangeCounts::default());
-        assert_eq!(changed.next, NextPage::UnitEnded { after });
+        assert_eq!(
+            changed.next,
+            NextPage::UnitEnded {
+                after: after.clone()
+            }
+        );
 
         let unchosen =
-            ChangePage::empty(after).finish(UNIT, &unvisited(), Some(PageCut::UnitEnded));
+            ChangePage::empty(after.clone()).finish(UNIT, &unvisited(), Some(PageCut::UnitEnded));
         assert_eq!(unchosen.next, NextPage::UnitEnded { after });
     }
 }
@@ -241,13 +284,14 @@ fn the_one_execution_of_an_unparametrized_node_is_one_branch_without_a_name() {
 
 #[nervix_primitives::test]
 async fn a_page_keeps_to_its_range() {
+    let order = tenant_order();
     let ordered = in_order(9);
-    let fingerprint = |position: usize| Some(ordered[position].fingerprint());
+    let at = |index: usize| Some(pos(&order, &ordered[index]));
     let page = page_of(
         &table(9),
-        KeyRange {
-            after: fingerprint(2),
-            through: fingerprint(6),
+        &KeyRange {
+            after: at(2),
+            through: at(6),
         },
     )
     .await;
@@ -260,8 +304,8 @@ async fn a_page_keeps_to_its_range() {
 
     let none = page_of(
         &table(9),
-        KeyRange {
-            after: fingerprint(8),
+        &KeyRange {
+            after: at(8),
             through: None,
         },
     )
@@ -319,11 +363,12 @@ async fn a_unit_visits_each_of_its_branches_once_while_their_entries_move() {
         ],
         moving: Some(&transition),
     };
-    let page = ChangePage::of_tables(&tables, ALL, None).await;
+    let page = ChangePage::of_tables(&tables, &all(), None).await;
     assert_eq!(keys_of(&page), expected);
 
     for key in in_order(64) {
-        let named = ChangePage::of_tables(&tables, ALL, Some(&key)).await;
+        let seek = exact_seek(&key);
+        let named = ChangePage::of_tables(&tables, &all(), Some(&seek)).await;
         let visited = keys_of(&named);
         if mine(&key) {
             assert_eq!(visited, [key]);
@@ -333,8 +378,7 @@ async fn a_unit_visits_each_of_its_branches_once_while_their_entries_move() {
     }
 }
 
-/// Entries of two tables fill a page in pairs, so the pages of a unit are smaller, and still cover
-/// every branch once.
+/// Entries of two tables that list the same branches are deduplicated as the walk merges them.
 #[nervix_primitives::test]
 async fn pages_over_two_tables_that_list_the_same_branches_cover_each_once() {
     let branches = u32::try_from(BRANCHES_PER_PAGE)
@@ -349,7 +393,7 @@ async fn pages_over_two_tables_that_list_the_same_branches_cover_each_once() {
     let mut covered = Vec::new();
     let mut after = None;
     loop {
-        let mut page = ChangePage::of_tables(&tables, behind(after), None).await;
+        let mut page = ChangePage::of_tables(&tables, &behind(after), None).await;
         covered.extend(keys_of(&page));
         for position in page.open().collect::<Vec<_>>() {
             page.changed(position, 0);
@@ -365,12 +409,14 @@ async fn pages_over_two_tables_that_list_the_same_branches_cover_each_once() {
 
 #[nervix_primitives::test]
 async fn a_change_that_names_one_branch_visits_it_once_and_no_other() {
+    let order = tenant_order();
     let ordered = in_order(5);
     let tables = UnitTables {
         tables: vec![StdArc::new(table(5))],
         moving: None,
     };
-    let mut page = ChangePage::of_tables(&tables, ALL, Some(&ordered[2])).await;
+    let seek = exact_seek(&ordered[2]);
+    let mut page = ChangePage::of_tables(&tables, &all(), Some(&seek)).await;
     assert_eq!(keys_of(&page), ordered[2..=2]);
     page.changed(0, 1);
     let NextPage::UnitEnded { after } = page
@@ -379,16 +425,115 @@ async fn a_change_that_names_one_branch_visits_it_once_and_no_other() {
     else {
         panic!("the page ended with its unit");
     };
-    assert_eq!(after, Some(ordered[2].fingerprint()));
-    let again = ChangePage::of_tables(&tables, behind(after), Some(&ordered[2])).await;
+    assert_eq!(after, Some(pos(&order, &ordered[2])));
+    let again = ChangePage::of_tables(&tables, &behind(after), Some(&seek)).await;
     assert_eq!(keys_of(&again), [], "the branch was visited");
 
-    let unlisted = ChangePage::of_tables(&tables, ALL, Some(&key(77))).await;
+    let missing_seek = exact_seek(&key(77));
+    let unlisted = ChangePage::of_tables(&tables, &all(), Some(&missing_seek)).await;
     assert_eq!(keys_of(&unlisted), []);
     assert_eq!(
         unlisted.finish(UNIT, &unvisited(), None).next,
         NextPage::Finished
     );
+}
+
+fn user_key(tenant: &str, user_id: i64) -> BranchKey {
+    BranchKey::from_fields([
+        (
+            FieldName::parse("tenant").assured("valid field name"),
+            RuntimeValue::String(tenant.to_owned()),
+        ),
+        (
+            FieldName::parse("user_id").assured("valid field name"),
+            RuntimeValue::I64(user_id),
+        ),
+    ])
+    .assured("two fields form a branch key")
+}
+
+fn user_key_order() -> BranchKeyOrder {
+    BranchKeyOrder::of(&[
+        SchemaField {
+            name: FieldName::parse("tenant").assured("valid field name"),
+            ty: ParseAsType::String,
+            optional: false,
+            sensitive: false,
+        },
+        SchemaField {
+            name: FieldName::parse("user_id").assured("valid field name"),
+            ty: ParseAsType::I64,
+            optional: false,
+            sensitive: false,
+        },
+    ])
+}
+
+fn user_table_view(branches: impl IntoIterator<Item = (BranchKey, u64)>) -> BranchTableView {
+    BranchTableView::replace_from_wire(
+        user_key_order(),
+        named("node-1"),
+        1,
+        branches
+            .into_iter()
+            .map(|(key, incarnation)| BranchTableEntryWire {
+                key: BranchKey::to_remote_key(&Some(key)),
+                incarnation,
+                draining: false,
+            })
+            .collect(),
+    )
+    .assured("the test table holds valid (tenant, user_id) keys")
+}
+
+#[nervix_primitives::test]
+async fn a_seek_covers_only_the_prefix_and_range_its_condition_names() {
+    let entries = [
+        ("beta", 1),
+        ("acme", 1),
+        ("acme", 2),
+        ("acme", 3),
+        ("acme", 4),
+        ("acme-west", 2),
+        ("zeta", 3),
+    ]
+    .map(|(tenant, user_id)| (user_key(tenant, user_id), 1));
+    let view = StdArc::new(user_table_view(entries));
+    let tables = UnitTables {
+        tables: vec![view],
+        moving: None,
+    };
+
+    let prefix = StateTableSeek {
+        fixed: vec![RuntimeValue::String("acme".to_owned())],
+        lower: Bound::Unbounded,
+        upper: Bound::Unbounded,
+    };
+    let page = ChangePage::of_tables(&tables, &all(), Some(&prefix)).await;
+    assert_eq!(
+        keys_of(&page),
+        [1, 2, 3, 4].map(|user| user_key("acme", user))
+    );
+
+    let within = StateTableSeek {
+        fixed: vec![RuntimeValue::String("acme".to_owned())],
+        lower: Bound::Included(RuntimeValue::I64(2)),
+        upper: Bound::Excluded(RuntimeValue::I64(4)),
+    };
+    let page = ChangePage::of_tables(&tables, &all(), Some(&within)).await;
+    assert_eq!(keys_of(&page), [2, 3].map(|user| user_key("acme", user)));
+
+    // The same seek restricts misplaced holdings too.
+    let order = user_key_order();
+    let held = holdings([
+        user_key("beta", 2),
+        user_key("acme", 1),
+        user_key("acme", 2),
+        user_key("acme", 3),
+        user_key("acme", 4),
+    ]);
+    let page = ChangePage::of_holdings(&held, &order, None, Some(&within)).await;
+    assert_eq!(keys_of(&page), [2, 3].map(|user| user_key("acme", user)));
 }
 
 /// The holdings of a unit that holds `keys` for the unit of partition 1.
@@ -414,8 +559,9 @@ fn holdings(keys: impl IntoIterator<Item = BranchKey>) -> UnitHoldings {
     }
 }
 
-fn visited(key: &BranchKey, visit: KeyVisit) -> VisitedKey {
+fn visited(order: &BranchKeyOrder, key: &BranchKey, visit: KeyVisit) -> VisitedKey {
     VisitedKey {
+        position: pos(order, key),
         fingerprint: key.fingerprint(),
         visit,
     }
@@ -426,18 +572,19 @@ fn visited(key: &BranchKey, visit: KeyVisit) -> VisitedKey {
 /// the same ones and count once. A failure of the new unit still shows, because its rows stay.
 #[nervix_primitives::test]
 async fn a_branch_a_former_holder_counted_counts_no_second_time() {
+    let order = tenant_order();
     let ordered = in_order(5);
     let visits = RangeVisits::of(&[HolderVisit {
         holder: Unit::partition(1),
         start: holder_start(4),
         keys: vec![
-            visited(&ordered[0], KeyVisit::Settled),
-            visited(&ordered[2], KeyVisit::Settled),
-            visited(&ordered[3], KeyVisit::Left),
-            visited(&ordered[4], KeyVisit::Settled),
+            visited(&order, &ordered[0], KeyVisit::Settled),
+            visited(&order, &ordered[2], KeyVisit::Settled),
+            visited(&order, &ordered[3], KeyVisit::Left),
+            visited(&order, &ordered[4], KeyVisit::Settled),
         ],
     }]);
-    let (page, fingerprints) = five_branches().await;
+    let (page, ordered) = five_branches().await;
     let changed = page.finish(UNIT, &visits, Some(PageCut::Stopped));
     assert_eq!(
         changed.counts,
@@ -449,9 +596,9 @@ async fn a_branch_a_former_holder_counted_counts_no_second_time() {
         },
         "only the branch without state was not counted before"
     );
-    assert_eq!(changed.failed, one_failure(fingerprints[2]));
+    assert_eq!(changed.failed, one_failure(ordered[2].fingerprint()));
 
-    let mut page = page_of(&table(5), ALL).await;
+    let mut page = page_of(&table(5), &all()).await;
     for position in page.open().collect::<Vec<_>>() {
         page.changed(position, 1);
     }
@@ -470,16 +617,17 @@ async fn a_branch_a_former_holder_counted_counts_no_second_time() {
 /// The unit that was visited first had rows of its own for the branch, so the ones here are others.
 #[nervix_primitives::test]
 async fn a_branch_with_rows_of_the_units_own_counts_though_another_unit_counted_it() {
+    let order = tenant_order();
     let ordered = in_order(5);
     let visits = RangeVisits::of(&[HolderVisit {
         holder: Unit::partition(1),
         start: holder_start(4),
         keys: vec![
-            visited(&ordered[0], KeyVisit::Settled),
-            visited(&ordered[1], KeyVisit::Settled),
+            visited(&order, &ordered[0], KeyVisit::Settled),
+            visited(&order, &ordered[1], KeyVisit::Settled),
         ],
     }]);
-    let mut page = page_of(&table(5), ALL).await;
+    let mut page = page_of(&table(5), &all()).await;
     page.has_own_rows(1);
     page.changed(0, 3);
     page.changed(1, 2);
@@ -497,8 +645,9 @@ async fn a_branch_with_rows_of_the_units_own_counts_though_another_unit_counted_
     );
 }
 
-#[test]
-fn the_pages_of_held_keys_cover_each_key_once_and_say_which_was_the_last() {
+#[nervix_primitives::test]
+async fn the_pages_of_held_keys_cover_each_key_once_and_say_which_was_the_last() {
+    let order = tenant_order();
     let count = u32::try_from(BRANCHES_PER_PAGE)
         .assured("a page's branches fit a u32")
         .checked_add(2)
@@ -509,7 +658,7 @@ fn the_pages_of_held_keys_cover_each_key_once_and_say_which_was_the_last() {
     let mut after = None;
     let mut pages = 0;
     loop {
-        let mut page = ChangePage::of_holdings(&held, after, None);
+        let mut page = ChangePage::of_holdings(&held, &order, after.as_ref(), None).await;
         pages += 1;
         covered.extend(keys_of(&page));
         for position in page.open().collect::<Vec<_>>() {
@@ -527,21 +676,70 @@ fn the_pages_of_held_keys_cover_each_key_once_and_say_which_was_the_last() {
             other => panic!("a page with keys visits them: {other:?}"),
         }
     }
-    assert_eq!(pages, 2);
+    assert!(
+        pages >= 2,
+        "more than a page of keys takes at least two pages"
+    );
     assert_eq!(covered, ordered);
-    let nothing =
-        ChangePage::of_holdings(&held, Some(ordered[ordered.len() - 1].fingerprint()), None);
+    let last_pos = pos(&order, &ordered[ordered.len() - 1]);
+    let nothing = ChangePage::of_holdings(&held, &order, Some(&last_pos), None).await;
     assert_eq!(
         nothing.finish_visit(UNIT, held.start, None),
         VisitedPage::unvisited(NextVisit::Finished)
     );
 }
 
-#[test]
-fn a_visit_tells_which_keys_it_settled_and_which_had_left() {
+#[nervix_primitives::test]
+async fn a_visit_splits_long_keys_within_its_byte_bound() {
+    let order = tenant_order();
+    let long_keys = (0..40_u32)
+        .map(|index| {
+            let text = format!("{index:02}-{}", "x".repeat(2048));
+            string_branch_key("tenant", &text).assured("a long tenant forms a branch key")
+        })
+        .collect::<Vec<_>>();
+    let held = holdings(long_keys.clone());
+    let mut covered = Vec::new();
+    let mut after = None;
+    let mut pages = 0;
+    loop {
+        let mut page = ChangePage::of_holdings(&held, &order, after.as_ref(), None).await;
+        pages += 1;
+        covered.extend(keys_of(&page));
+        for position in page.open().collect::<Vec<_>>() {
+            page.changed(position, 1);
+        }
+        match page.finish_visit(UNIT, held.start, None).next {
+            NextVisit::Visited { visit, through } => {
+                let mut total = 0usize;
+                for item in &visit.keys {
+                    total += item.budget_bytes();
+                }
+                if let Some(end) = &through {
+                    total += end.as_bytes().len();
+                }
+                assert!(
+                    total <= VISITED_BYTES_MAX,
+                    "a page of long keys stays within the exchange byte bound: {total}"
+                );
+                match through {
+                    Some(through) => after = Some(through),
+                    None => break,
+                }
+            }
+            other => panic!("a page with keys visits them: {other:?}"),
+        }
+    }
+    assert!(pages > 1, "40 2KiB keys exceed one visit byte bound");
+    assert_eq!(covered, long_keys);
+}
+
+#[nervix_primitives::test]
+async fn a_visit_tells_which_keys_it_settled_and_which_had_left() {
+    let order = tenant_order();
     let ordered = in_order(4);
     let held = holdings(ordered.clone());
-    let mut page = ChangePage::of_holdings(&held, None, None);
+    let mut page = ChangePage::of_holdings(&held, &order, None, None).await;
     page.changed(0, 2);
     page.elsewhere(1);
     page.failed(2, StateChangeFailure::ConditionFailed);
@@ -561,10 +759,10 @@ fn a_visit_tells_which_keys_it_settled_and_which_had_left() {
                     holder: UNIT,
                     start: held.start,
                     keys: vec![
-                        visited(&ordered[0], KeyVisit::Settled),
-                        visited(&ordered[1], KeyVisit::Left),
-                        visited(&ordered[2], KeyVisit::Settled),
-                        visited(&ordered[3], KeyVisit::Settled),
+                        visited(&order, &ordered[0], KeyVisit::Settled),
+                        visited(&order, &ordered[1], KeyVisit::Left),
+                        visited(&order, &ordered[2], KeyVisit::Settled),
+                        visited(&order, &ordered[3], KeyVisit::Settled),
                     ],
                 },
                 through: None,
@@ -575,11 +773,12 @@ fn a_visit_tells_which_keys_it_settled_and_which_had_left() {
 
 /// The units these keys move to have to learn of the visit, so it is told even though the unit's
 /// task ended; the keys the page did not reach are visited again.
-#[test]
-fn a_visit_whose_unit_ended_tells_what_it_reached() {
+#[nervix_primitives::test]
+async fn a_visit_whose_unit_ended_tells_what_it_reached() {
+    let order = tenant_order();
     let ordered = in_order(4);
     let held = holdings(ordered.clone());
-    let mut page = ChangePage::of_holdings(&held, None, None);
+    let mut page = ChangePage::of_holdings(&held, &order, None, None).await;
     page.changed(0, 1);
     page.elsewhere(1);
     page.changed(3, 1);
@@ -593,11 +792,11 @@ fn a_visit_whose_unit_ended_tells_what_it_reached() {
                 holder: UNIT,
                 start: held.start,
                 keys: vec![
-                    visited(&ordered[0], KeyVisit::Settled),
-                    visited(&ordered[1], KeyVisit::Left),
+                    visited(&order, &ordered[0], KeyVisit::Settled),
+                    visited(&order, &ordered[1], KeyVisit::Left),
                 ],
             },
-            through: Some(ordered[1].fingerprint()),
+            through: Some(pos(&order, &ordered[1])),
         }
     );
 
@@ -605,7 +804,7 @@ fn a_visit_whose_unit_ended_tells_what_it_reached() {
         (PageCut::UnitEnded, NextVisit::UnitEnded),
         (PageCut::Stopped, NextVisit::Stopped),
     ] {
-        let unvisited = ChangePage::of_holdings(&held, None, None);
+        let unvisited = ChangePage::of_holdings(&held, &order, None, None).await;
         assert_eq!(
             unvisited.finish_visit(UNIT, held.start, Some(cut)),
             VisitedPage::unvisited(next)
@@ -613,13 +812,284 @@ fn a_visit_whose_unit_ended_tells_what_it_reached() {
     }
 }
 
-#[test]
-fn a_visit_that_names_one_branch_finds_it_only_while_the_unit_holds_it() {
+#[nervix_primitives::test]
+async fn a_visit_that_names_one_branch_finds_it_only_while_the_unit_holds_it() {
+    let order = tenant_order();
     let ordered = in_order(3);
     let held = holdings(ordered[..2].to_vec());
-    let fingerprint = Some(ordered[1].fingerprint());
-    let covered = |after, key| keys_of(&ChangePage::of_holdings(&held, after, Some(key)));
-    assert_eq!(covered(None, &ordered[1]), ordered[1..=1]);
-    assert_eq!(covered(fingerprint, &ordered[1]), []);
-    assert_eq!(covered(None, &ordered[2]), []);
+    let position = pos(&order, &ordered[1]);
+    let seek_one = exact_seek(&ordered[1]);
+    let seek_two = exact_seek(&ordered[2]);
+    assert_eq!(
+        keys_of(&ChangePage::of_holdings(&held, &order, None, Some(&seek_one)).await),
+        ordered[1..=1]
+    );
+    assert_eq!(
+        keys_of(&ChangePage::of_holdings(&held, &order, Some(&position), Some(&seek_one)).await),
+        []
+    );
+    assert_eq!(
+        keys_of(&ChangePage::of_holdings(&held, &order, None, Some(&seek_two)).await),
+        []
+    );
+}
+
+#[cfg(not(any(feature = "shuttle", feature = "turmoil", feature = "loom")))]
+mod bolero_properties {
+    use std::collections::BTreeSet;
+
+    use nervix_arbitrary::Entropy;
+    use nervix_primitives::runtime::Builder;
+
+    use super::*;
+
+    const TENANTS: [&str; 4] = ["acme", "acme-west", "beta", "zeta"];
+
+    fn drawn_seek(entropy: &mut Entropy<'_>) -> StateTableSeek {
+        match entropy.byte() % 5 {
+            0 => StateTableSeek {
+                fixed: Vec::new(),
+                lower: Bound::Unbounded,
+                upper: Bound::Unbounded,
+            },
+            1 => {
+                let tenant = TENANTS[usize::from(entropy.byte()) % TENANTS.len()];
+                StateTableSeek {
+                    fixed: vec![RuntimeValue::String(tenant.to_owned())],
+                    lower: Bound::Unbounded,
+                    upper: Bound::Unbounded,
+                }
+            }
+            2 => {
+                let tenant = TENANTS[usize::from(entropy.byte()) % TENANTS.len()];
+                let low = i64::from(entropy.byte() % 10);
+                let high = i64::from(entropy.byte() % 10);
+                let lower = match entropy.byte() % 3 {
+                    0 => Bound::Unbounded,
+                    1 => Bound::Included(RuntimeValue::I64(low)),
+                    _ => Bound::Excluded(RuntimeValue::I64(low)),
+                };
+                let upper = match entropy.byte() % 3 {
+                    0 => Bound::Unbounded,
+                    1 => Bound::Included(RuntimeValue::I64(high)),
+                    _ => Bound::Excluded(RuntimeValue::I64(high)),
+                };
+                StateTableSeek {
+                    fixed: vec![RuntimeValue::String(tenant.to_owned())],
+                    lower,
+                    upper,
+                }
+            }
+            3 => {
+                let tenant = TENANTS[usize::from(entropy.byte()) % TENANTS.len()];
+                let user_id = i64::from(entropy.byte() % 10);
+                StateTableSeek {
+                    fixed: vec![
+                        RuntimeValue::String(tenant.to_owned()),
+                        RuntimeValue::I64(user_id),
+                    ],
+                    lower: Bound::Unbounded,
+                    upper: Bound::Unbounded,
+                }
+            }
+            _ => {
+                let low = TENANTS[usize::from(entropy.byte()) % TENANTS.len()];
+                let high = TENANTS[usize::from(entropy.byte()) % TENANTS.len()];
+                StateTableSeek {
+                    fixed: Vec::new(),
+                    lower: Bound::Included(RuntimeValue::String(low.to_owned())),
+                    upper: Bound::Excluded(RuntimeValue::String(high.to_owned())),
+                }
+            }
+        }
+    }
+
+    fn matches_seek(seek: &StateTableSeek, tenant: &str, user_id: i64) -> bool {
+        match seek.fixed.as_slice() {
+            [] => {
+                let low_ok = match &seek.lower {
+                    Bound::Unbounded => true,
+                    Bound::Included(RuntimeValue::String(low)) => tenant >= low.as_str(),
+                    Bound::Excluded(RuntimeValue::String(low)) => tenant > low.as_str(),
+                    _ => false,
+                };
+                let high_ok = match &seek.upper {
+                    Bound::Unbounded => true,
+                    Bound::Included(RuntimeValue::String(high)) => tenant <= high.as_str(),
+                    Bound::Excluded(RuntimeValue::String(high)) => tenant < high.as_str(),
+                    _ => false,
+                };
+                low_ok && high_ok
+            }
+            [RuntimeValue::String(fixed_tenant)] => {
+                if tenant != fixed_tenant.as_str() {
+                    return false;
+                }
+                let low_ok = match &seek.lower {
+                    Bound::Unbounded => true,
+                    Bound::Included(RuntimeValue::I64(low)) => user_id >= *low,
+                    Bound::Excluded(RuntimeValue::I64(low)) => user_id > *low,
+                    _ => false,
+                };
+                let high_ok = match &seek.upper {
+                    Bound::Unbounded => true,
+                    Bound::Included(RuntimeValue::I64(high)) => user_id <= *high,
+                    Bound::Excluded(RuntimeValue::I64(high)) => user_id < *high,
+                    _ => false,
+                };
+                low_ok && high_ok
+            }
+            [
+                RuntimeValue::String(fixed_tenant),
+                RuntimeValue::I64(fixed_user),
+            ] => tenant == fixed_tenant.as_str() && user_id == *fixed_user,
+            _ => false,
+        }
+    }
+
+    /// Walks pages of a unit across a partition transition while keys move from the former
+    /// partition's table into the unit's own table between pages (added to `own` before being
+    /// forgotten from `former`), and checks the result against a reference model.
+    #[test]
+    fn bolero_pages_cover_every_selected_branch_in_key_order_while_keys_move() {
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .assured("ordinary fixture runtime");
+        let order = user_key_order();
+        let transition = transition(UNIT);
+        let mine = |branch: &BranchKey| !transition.misplaces(&Some(branch.clone()));
+
+        bolero::check!()
+            .with_iterations(256)
+            .with_max_len(256)
+            .for_each(|bytes: &[u8]| {
+                let mut entropy = Entropy::new(bytes);
+                let seek = drawn_seek(&mut entropy);
+                let mut pairs = BTreeSet::new();
+                for _ in 0..entropy.count(24) {
+                    let tenant = TENANTS[usize::from(entropy.byte()) % TENANTS.len()];
+                    let user_id = i64::from(entropy.byte() % 10);
+                    pairs.insert((tenant, user_id));
+                }
+
+                // Stage of each key's entry: 0 = former only, 1 = both, 2 = own only (for mine).
+                let mut stage: Vec<((&str, i64), BranchKey, u8)> = pairs
+                    .into_iter()
+                    .map(|(tenant, user_id)| {
+                        let branch = user_key(tenant, user_id);
+                        let initial = if mine(&branch) { entropy.byte() % 3 } else { 0 };
+                        ((tenant, user_id), branch, initial)
+                    })
+                    .collect();
+
+                let expected: Vec<BranchKey> = stage
+                    .iter()
+                    .filter(|((tenant, user_id), branch, _)| {
+                        mine(branch) && matches_seek(&seek, tenant, *user_id)
+                    })
+                    .map(|(_, branch, _)| branch.clone())
+                    .collect();
+
+                runtime.block_on(async {
+                    let mut covered = Vec::new();
+                    let mut after: Option<BranchKeyPosition> = None;
+                    for _ in 0..64 {
+                        let mut former = Vec::new();
+                        let mut own = Vec::new();
+                        for (_, branch, current_stage) in &stage {
+                            if *current_stage == 0 || *current_stage == 1 {
+                                former.push((branch.clone(), 1));
+                            }
+                            if *current_stage == 1 || *current_stage == 2 {
+                                own.push((branch.clone(), 1));
+                            }
+                        }
+                        let tables = UnitTables {
+                            tables: vec![
+                                StdArc::new(user_table_view(former)),
+                                StdArc::new(user_table_view(own)),
+                            ],
+                            moving: Some(&transition),
+                        };
+                        let range = KeyRange {
+                            after: after.clone(),
+                            through: None,
+                        };
+                        let mut page = ChangePage::of_tables(&tables, &range, Some(&seek)).await;
+                        let page_keys = keys_of(&page);
+                        // Cut the page early on some iterations to exercise multi-page continuation
+                        // while entries advance from former -> both -> own between pages.
+                        let cut = if page_keys.len() > 1 && entropy.flag() {
+                            let settled = 1 + (usize::from(entropy.byte()) % (page_keys.len() - 1));
+                            for position in 0..settled {
+                                page.changed(position, 1);
+                            }
+                            covered.extend(page_keys[..settled].iter().cloned());
+                            Some(PageCut::UnitEnded)
+                        } else {
+                            for position in 0..page_keys.len() {
+                                page.changed(position, 1);
+                            }
+                            covered.extend(page_keys);
+                            None
+                        };
+                        let changed = page.finish(UNIT, &unvisited(), cut);
+
+                        // Advance some moving entries between two pages (former -> both -> own).
+                        for (_, branch, current_stage) in &mut stage {
+                            if mine(branch) && *current_stage < 2 && entropy.flag() {
+                                *current_stage += 1;
+                            }
+                        }
+
+                        match changed.next {
+                            NextPage::After(next) | NextPage::UnitEnded { after: Some(next) } => {
+                                if let Some(prev) = &after {
+                                    assert!(next > *prev, "cursor advances strictly in key order");
+                                }
+                                after = Some(next);
+                            }
+                            NextPage::UnitEnded { after: None } => {}
+                            NextPage::Finished => break,
+                            NextPage::Stopped => panic!("bolero walk never stops"),
+                        }
+                    }
+                    assert_eq!(covered, expected);
+
+                    // Also verify misplaced holdings against the same reference model.
+                    let held = holdings(stage.iter().map(|(_, branch, _)| branch.clone()));
+                    let expected_held: Vec<BranchKey> = stage
+                        .iter()
+                        .filter(|((tenant, user_id), _, _)| matches_seek(&seek, tenant, *user_id))
+                        .map(|(_, branch, _)| branch.clone())
+                        .collect();
+                    let mut held_covered = Vec::new();
+                    let mut held_after: Option<BranchKeyPosition> = None;
+                    for _ in 0..64 {
+                        let mut page = ChangePage::of_holdings(
+                            &held,
+                            &order,
+                            held_after.as_ref(),
+                            Some(&seek),
+                        )
+                        .await;
+                        let page_keys = keys_of(&page);
+                        for position in 0..page_keys.len() {
+                            page.changed(position, 1);
+                        }
+                        held_covered.extend(page_keys);
+                        match page.finish_visit(UNIT, held.start, None).next {
+                            NextVisit::Visited {
+                                through: Some(next),
+                                ..
+                            } => held_after = Some(next),
+                            NextVisit::Visited { through: None, .. } | NextVisit::Finished => break,
+                            other => panic!("unexpected visit end: {other:?}"),
+                        }
+                    }
+                    assert_eq!(held_covered, expected_held);
+                });
+            });
+    }
 }

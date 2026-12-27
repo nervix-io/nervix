@@ -101,11 +101,10 @@ async fn a_cut_takes_each_guests_newest_save_from_memory_or_the_store() {
         .publish_sealed_snapshot(
             &lifecycle,
             9,
-            &encode_branch_lru_snapshot(&[
-                branch("ahead", 3),
-                branch("stored", 4),
-                branch("moved", 5),
-            ])
+            &encode_branch_lru_snapshot(
+                &[branch("ahead", 3), branch("stored", 4), branch("moved", 5)],
+                None,
+            )
             .assured("lifecycle encodes"),
         )
         .assured("lifecycle persists");
@@ -196,7 +195,7 @@ async fn a_quiesced_cut_waits_for_a_guest_that_is_saving() {
         .publish_sealed_snapshot(
             &lifecycle,
             9,
-            &encode_branch_lru_snapshot(&[branch("saving", 1)]).assured("lifecycle encodes"),
+            &encode_branch_lru_snapshot(&[branch("saving", 1)], None).assured("lifecycle encodes"),
         )
         .assured("lifecycle persists");
     let state = runtime
@@ -332,7 +331,7 @@ async fn a_live_cut_reads_every_guests_save_after_the_offsets() {
         .publish_sealed_snapshot(
             &lifecycle,
             9,
-            &encode_branch_lru_snapshot(&[branch("busy", 1), branch("leaving", 2)])
+            &encode_branch_lru_snapshot(&[branch("busy", 1), branch("leaving", 2)], None)
                 .assured("lifecycle encodes"),
         )
         .assured("lifecycle persists");

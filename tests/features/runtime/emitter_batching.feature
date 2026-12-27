@@ -167,7 +167,7 @@ Feature: Emitter batching configuration
         FLUSH IMMEDIATE;
       CREATE OTEL LOGS EMITTER otel_batched FROM outgoing
         TO otel_main
-          MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s VALUES { 'time' = NOW(), 'body' = 'batched' } BATCH MAX MESSAGES 1000 MAX SIZE 3MiB
+          MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s VALUES { time = NOW(), body = 'batched' } BATCH MAX MESSAGES 1000 MAX SIZE 3MiB
         FLUSH IMMEDIATE;
       CREATE CLICKHOUSE TABLE EMITTER clickhouse_rows FROM outgoing
         TO clickhouse_main TABLE 'clickhouse_events'
@@ -387,7 +387,7 @@ Feature: Emitter batching configuration
         FLUSH IMMEDIATE;
       CREATE OTEL LOGS EMITTER record_emitter FROM outgoing
         TO otel_main
-          MODE ACK RETRY POLICY BACKOFF 10ms MAX 100ms VALUES { 'time' = NOW(), 'body' = 'record' } BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;
+          MODE ACK RETRY POLICY BACKOFF 10ms MAX 100ms VALUES { time = NOW(), body = 'record' } BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;
       """
     When these Plexus commands fail with "MONGODB COLLECTION emitters require BATCH MAX MESSAGES"
       """

@@ -378,11 +378,13 @@ The claim does not itself resize executor pools or memory budgets.
   nothing forgets a watermark to make room, and the wait ends the delivery only once its own total
   admission budget has passed. Lowering `REMOTE_RELAY_TOTAL_TIMEOUT` shortens the retention of the
   channels opened afterwards, and `nervix_interconnect_relay_channel_watermarks`
-  shows how many watermarks a node keeps. Management subquotas independently reserve streams for discovery, liveness,
-  replaceable domain-clock progress, relay admission, cancellation, and the relay acknowledgement
-  stream even when ordinary management requests are full.
-  Bulk subquotas independently reserve streams for resource transfer and for runtime and Raft
-  snapshot transfer. A runtime state snapshot is described before it is fetched, so a node that
+  shows how many watermarks a node keeps. Management lanes give dedicated joint or ordered streams
+  (1 active plus 1 replacement each) to consensus, discovery, liveness, replaceable domain-clock and
+  application progress, drain exchanges, relay admission, cancellation, and the relay
+  acknowledgement stream even when shared management requests are busy.
+  Bulk gives dedicated joint streams to small typed bulk and snapshot requests while deriving
+  concurrent bulk transfer stream capacity directly from how many bulk receive windows fit the
+  `bulk_window` memory budget. A runtime state snapshot is described before it is fetched, so a node that
   already holds the current revision causes no scan and no encoding on the node that owns it.
   Consensus replication uses one ordered append stream per follower, bounded at 16 outstanding
   batches and 16 MiB, and charges each batch against the shared command budget for as long as it
@@ -458,7 +460,9 @@ defaults.
 - `nervix_held_memory_bytes` is how much memory a node's graphs hold, in motion and at rest: the
   number the node's memory limit will apply to. `nervix_held_memory_by_holder_bytes` breaks it down
   by kind of holder, so a sustained `relays` or `waiting_for_room` line shows where data piles up,
-  and the `sessions`, `runs` and `guests` lines show what inferencers and WASM guests hold.
+  the `sessions`, `runs` and `guests` lines show what inferencers and WASM guests hold, and the
+  `branches` line shows what live parametrized branches retain across their runtime parts,
+  partition tables and per-branch metric series.
   The lines overlap where holders share a batch and need not add up to the total.
   The `ingest` figure includes owned Syslog frame storage, whole HTTP and Prometheus response
   bodies and the credits of the batches client producers send. The `emitters` figure includes OTLP

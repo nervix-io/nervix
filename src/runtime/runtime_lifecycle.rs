@@ -271,7 +271,9 @@ impl Runtime {
                 emitter_registrations: Notify::new(),
                 executions: DashMap::default(),
                 parametrizer_partitions: DashMap::default(),
+                parametrizer_branch_changes: DashMap::default(),
                 previous_parametrizer_partitions: DashMap::default(),
+                carried_route_items: DashMap::default(),
                 branch_place_sequence: AtomicU64::new(1),
                 domain_routings: domain_execution::DomainRoutings::default(),
                 message_error_routes: DashMap::default(),
@@ -337,6 +339,7 @@ impl Runtime {
                 prepared_runtime_state_snapshots: DashMap::default(),
                 projected_ingestor_unit_copies: DashMap::default(),
                 partition_holdings: Default::default(),
+                units_taken_away: Default::default(),
                 replicated_deduplicator_states: DashMap::default(),
                 replicated_kafka_offset_states: DashMap::default(),
                 replicated_materialized_stream_states: DashMap::default(),
@@ -391,8 +394,8 @@ impl Runtime {
                 replica_readiness: Default::default(),
                 stop_report_after: settings.data_plane.stop_report_after,
                 temp_dir,
+                metrics: RuntimeMetrics::with_held_memory(executor.held_memory()),
                 executor,
-                metrics: RuntimeMetrics::default(),
             }),
         })
     }
@@ -1270,6 +1273,12 @@ impl Runtime {
                 );
             }
         }
+        let carried_reason = if ending.parametrized == RouteStop::Now {
+            branch_runtime::ENFORCED_ROUTE_STOP
+        } else {
+            branch_runtime::UNNAMED_BRANCH_AT_ROUTE_STOP
+        };
+        self.clear_carried_route_items_for_domain(domain, carried_reason);
         let mut checkpoint_writers = Vec::new();
         for (entity, tasks) in execution.placement_tasks {
             let PlacementTasks {
@@ -1329,6 +1338,7 @@ impl Runtime {
         for services in execution.routing.relay_services.values() {
             services.retire_channels();
         }
+        self.inner.metrics.remove_domain_branch_series(domain);
         // The teardown of a stopped domain ended: every task ended, each emitter finished what its
         // client held and the final snapshot is written. Only now does this node report what the
         // stop cut, so the stop answers after every node's teardown.

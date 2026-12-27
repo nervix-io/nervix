@@ -803,7 +803,7 @@ async fn forward_to_an_owner_that_leaves_before_it_grants(
         .interconnect
         .clone();
     timeout(HANG_GUARD, async {
-        while sending.snapshot().leased_streams[PoolClass::Management.index()] == 0 {
+        while sending.snapshot().leased_streams[PoolClass::Relay.index()] == 0 {
             nervix_primitives::task::consume_budget().await;
             sleep(Duration::from_millis(5)).await;
         }

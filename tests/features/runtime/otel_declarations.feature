@@ -13,14 +13,14 @@ Feature: OTEL declarations
       };
       CREATE OTEL LOGS EMITTER outgoing FROM events TO destination
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
-        VALUES { 'time' = input.event_ts, 'body' = input.body }
+        VALUES { time = input.event_ts, body = input.body }
         BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "VALUES key '<key>' requires <constraint>"
       """
       <statement> TO destination
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
-        VALUES { 'time' = input.event_ts, 'body' = input.body, '<key>' = <value> }
+        VALUES { time = input.event_ts, body = input.body, <key> = <value> }
         <flush>;
       """
 
@@ -63,13 +63,13 @@ Feature: OTEL declarations
       """
 
     Examples:
-      | nodes | signal  | metric                           | values                                                                                                                           |
-      | 1     | LOGS    |                                  | 'time' = input.event_ts, 'body' = input.body                                                                                     |
-      | 3     | LOGS    |                                  | 'time' = input.event_ts, 'body' = input.body                                                                                     |
-      | 1     | TRACES  |                                  | 'trace_id' = input.body, 'span_id' = input.body, 'name' = input.body, 'start_time' = input.event_ts, 'end_time' = input.event_ts |
-      | 3     | TRACES  |                                  | 'trace_id' = input.body, 'span_id' = input.body, 'name' = input.body, 'start_time' = input.event_ts, 'end_time' = input.event_ts |
-      | 1     | METRICS | METRIC 'requests' UNIT '1' GAUGE | 'time' = input.event_ts, 'value' = input.value                                                                                   |
-      | 3     | METRICS | METRIC 'requests' UNIT '1' GAUGE | 'time' = input.event_ts, 'value' = input.value                                                                                   |
+      | nodes | signal  | metric                           | values                                                                                                                 |
+      | 1     | LOGS    |                                  | time = input.event_ts, body = input.body                                                                               |
+      | 3     | LOGS    |                                  | time = input.event_ts, body = input.body                                                                               |
+      | 1     | TRACES  |                                  | trace_id = input.body, span_id = input.body, name = input.body, start_time = input.event_ts, end_time = input.event_ts |
+      | 3     | TRACES  |                                  | trace_id = input.body, span_id = input.body, name = input.body, start_time = input.event_ts, end_time = input.event_ts |
+      | 1     | METRICS | METRIC 'requests' UNIT '1' GAUGE | time = input.event_ts, value = input.value                                                                             |
+      | 3     | METRICS | METRIC 'requests' UNIT '1' GAUGE | time = input.event_ts, value = input.value                                                                             |
 
   Scenario Outline: OTEL requires the declared severity type at CREATE on <nodes> nodes
     Given a <nodes> node nervix cluster is started
@@ -86,7 +86,7 @@ Feature: OTEL declarations
       """
       CREATE OTEL LOGS EMITTER outgoing FROM events TO destination
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
-        VALUES { 'time' = input.event_ts, 'body' = input.body, 'severity_number' = 9 }
+        VALUES { time = input.event_ts, body = input.body, severity_number = 9 }
         BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;
       """
 
@@ -136,17 +136,17 @@ Feature: OTEL declarations
       """
 
     Examples:
-      | nodes | signal  | metric                                        | kind             | key        | fields                             | values                                                                                                     |
-      | 1     | LOGS    |                                               | LOGS             | body       |                                    | 'time' = input.event_ts                                                                                    |
-      | 3     | LOGS    |                                               | LOGS             | body       |                                    | 'time' = input.event_ts                                                                                    |
-      | 1     | TRACES  |                                               | TRACES           | trace_id   |                                    | 'span_id' = input.span_id, 'name' = input.body, 'start_time' = input.event_ts, 'end_time' = input.event_ts |
-      | 3     | TRACES  |                                               | TRACES           | trace_id   |                                    | 'span_id' = input.span_id, 'name' = input.body, 'start_time' = input.event_ts, 'end_time' = input.event_ts |
-      | 1     | METRICS | METRIC 'events' UNIT '1' GAUGE                | METRIC GAUGE     | value      |                                    | 'time' = input.event_ts                                                                                    |
-      | 3     | METRICS | METRIC 'events' UNIT '1' GAUGE                | METRIC GAUGE     | value      |                                    | 'time' = input.event_ts                                                                                    |
-      | 1     | METRICS | METRIC 'events' UNIT '1' SUM DELTA            | METRIC SUM DELTA | start_time |                                    | 'time' = input.event_ts, 'value' = 1                                                                       |
-      | 3     | METRICS | METRIC 'events' UNIT '1' SUM DELTA            | METRIC SUM DELTA | start_time |                                    | 'time' = input.event_ts, 'value' = 1                                                                       |
-      | 1     | METRICS | METRIC 'events' UNIT '1' HISTOGRAM CUMULATIVE | METRIC HISTOGRAM | count      | , counts VEC<U64>, bounds VEC<F64> | 'time' = input.event_ts, 'bucket_counts' = input.counts, 'explicit_bounds' = input.bounds                  |
-      | 3     | METRICS | METRIC 'events' UNIT '1' HISTOGRAM CUMULATIVE | METRIC HISTOGRAM | count      | , counts VEC<U64>, bounds VEC<F64> | 'time' = input.event_ts, 'bucket_counts' = input.counts, 'explicit_bounds' = input.bounds                  |
+      | nodes | signal  | metric                                        | kind             | key        | fields                             | values                                                                                             |
+      | 1     | LOGS    |                                               | LOGS             | body       |                                    | time = input.event_ts                                                                              |
+      | 3     | LOGS    |                                               | LOGS             | body       |                                    | time = input.event_ts                                                                              |
+      | 1     | TRACES  |                                               | TRACES           | trace_id   |                                    | span_id = input.span_id, name = input.body, start_time = input.event_ts, end_time = input.event_ts |
+      | 3     | TRACES  |                                               | TRACES           | trace_id   |                                    | span_id = input.span_id, name = input.body, start_time = input.event_ts, end_time = input.event_ts |
+      | 1     | METRICS | METRIC 'events' UNIT '1' GAUGE                | METRIC GAUGE     | value      |                                    | time = input.event_ts                                                                              |
+      | 3     | METRICS | METRIC 'events' UNIT '1' GAUGE                | METRIC GAUGE     | value      |                                    | time = input.event_ts                                                                              |
+      | 1     | METRICS | METRIC 'events' UNIT '1' SUM DELTA            | METRIC SUM DELTA | start_time |                                    | time = input.event_ts, value = 1                                                                   |
+      | 3     | METRICS | METRIC 'events' UNIT '1' SUM DELTA            | METRIC SUM DELTA | start_time |                                    | time = input.event_ts, value = 1                                                                   |
+      | 1     | METRICS | METRIC 'events' UNIT '1' HISTOGRAM CUMULATIVE | METRIC HISTOGRAM | count      | , counts VEC<U64>, bounds VEC<F64> | time = input.event_ts, bucket_counts = input.counts, explicit_bounds = input.bounds                |
+      | 3     | METRICS | METRIC 'events' UNIT '1' HISTOGRAM CUMULATIVE | METRIC HISTOGRAM | count      | , counts VEC<U64>, bounds VEC<F64> | time = input.event_ts, bucket_counts = input.counts, explicit_bounds = input.bounds                |
 
   Scenario Outline: OTEL refuses unsupported attributes and computed resources on <nodes> nodes
     Given a <nodes> node nervix cluster is started
@@ -163,7 +163,7 @@ Feature: OTEL declarations
       """
       CREATE OTEL LOGS EMITTER outgoing FROM events TO destination
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
-        VALUES { 'time' = input.event_ts, 'body' = input.body }
+        VALUES { time = input.event_ts, body = input.body }
         <mapping>
         BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;
       """
@@ -193,21 +193,21 @@ Feature: OTEL declarations
       CREATE OTEL METRICS EMITTER outgoing FROM events TO destination
         METRIC 'events' UNIT '1' HISTOGRAM CUMULATIVE
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
-        VALUES { 'time' = input.event_ts, 'count' = <count>,
-          'bucket_counts' = input.buckets, 'explicit_bounds' = input.bounds <extra> }
+        VALUES { time = input.event_ts, count = <count>,
+          bucket_counts = input.buckets, explicit_bounds = input.bounds <extra> }
         BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;
       """
 
     Examples:
-      | nodes | key   | type       | count        | extra                  | counts   | bounds   |
-      | 1     | count | U64        | input.signed |                        | VEC<U64> | VEC<F64> |
-      | 3     | count | U64        | input.signed |                        | VEC<U64> | VEC<F64> |
-      | 1     | sum   | F32 or F64 | input.count  | , 'sum' = input.signed | VEC<U64> | VEC<F64> |
-      | 3     | sum   | F32 or F64 | input.count  | , 'sum' = input.signed | VEC<U64> | VEC<F64> |
-      | 1     | min   | F32 or F64 | input.count  | , 'min' = input.signed | VEC<U64> | VEC<F64> |
-      | 3     | min   | F32 or F64 | input.count  | , 'min' = input.signed | VEC<U64> | VEC<F64> |
-      | 1     | max   | F32 or F64 | input.count  | , 'max' = input.signed | VEC<U64> | VEC<F64> |
-      | 3     | max   | F32 or F64 | input.count  | , 'max' = input.signed | VEC<U64> | VEC<F64> |
+      | nodes | key   | type       | count        | extra                | counts   | bounds   |
+      | 1     | count | U64        | input.signed |                      | VEC<U64> | VEC<F64> |
+      | 3     | count | U64        | input.signed |                      | VEC<U64> | VEC<F64> |
+      | 1     | sum   | F32 or F64 | input.count  | , sum = input.signed | VEC<U64> | VEC<F64> |
+      | 3     | sum   | F32 or F64 | input.count  | , sum = input.signed | VEC<U64> | VEC<F64> |
+      | 1     | min   | F32 or F64 | input.count  | , min = input.signed | VEC<U64> | VEC<F64> |
+      | 3     | min   | F32 or F64 | input.count  | , min = input.signed | VEC<U64> | VEC<F64> |
+      | 1     | max   | F32 or F64 | input.count  | , max = input.signed | VEC<U64> | VEC<F64> |
+      | 3     | max   | F32 or F64 | input.count  | , max = input.signed | VEC<U64> | VEC<F64> |
 
   Scenario Outline: An OTEL client requires its export deadline on <nodes> nodes
     Given a <nodes> node nervix cluster is started
@@ -238,7 +238,7 @@ Feature: OTEL declarations
     When these Plexus statements fail with "ACK"
       """
       CREATE OTEL <signal> EMITTER outgoing FROM events TO destination <metric>
-        MODE NO ACK VALUES { 'time' = now(), 'body' = 'event' }
+        MODE NO ACK VALUES { time = now(), body = 'event' }
         BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;
       """
 
@@ -250,3 +250,88 @@ Feature: OTEL declarations
       | 3     | TRACES  |                                |
       | 1     | METRICS | METRIC 'events' UNIT '1' GAUGE |
       | 3     | METRICS | METRIC 'events' UNIT '1' GAUGE |
+
+  Scenario Outline: OTEL VALUES accepts unquoted lower-case keys and rejects wrong, upper-case, repeated, and quoted keys on <nodes> nodes
+    Given a <nodes> node nervix cluster is started
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (
+        event_ts DATETIME,
+        started_at DATETIME,
+        body STRING,
+        trace_id STRING,
+        span_id STRING,
+        amount F64,
+        count U64 <extra_fields>
+      );
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE OTEL CLIENT destination CONFIG {
+        'endpoint' = 'http://127.0.0.1:1', 'protocol' = 'grpc', 'timeout_ms' = 5000
+      };
+      """
+    When these Plexus statements are executed on the leader node
+      """
+      CREATE OTEL <signal> EMITTER outgoing FROM events TO destination <metric>
+        MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
+        VALUES { <valid_values> }
+        ATTRIBUTES { 'service.env' = 'prod' }
+        RESOURCE { 'service.name' = 'nervix' }
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;
+      SHOW CREATE EMITTER outgoing;
+      """
+    Then the last command output contains
+      """
+      <canonical_fragment>
+      """
+    And the last command output contains
+      """
+      'service.env' = 'prod'
+      """
+    When these Plexus statements are executed on the leader node
+      """
+      ALTER OTEL <signal> EMITTER outgoing SET TO destination <metric>
+        MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
+        VALUES { <valid_values> };
+      """
+    And these Plexus statements fail with "found <wrong_key>"
+      """
+      CREATE OTEL <signal> EMITTER wrong_key FROM events TO destination <metric>
+        MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
+        VALUES { <wrong_key> = input.event_ts }
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;
+      """
+    And these Plexus statements fail with "found <upper_key>"
+      """
+      CREATE OTEL <signal> EMITTER upper_key FROM events TO destination <metric>
+        MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
+        VALUES { <upper_key> = input.event_ts }
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;
+      """
+    And these Plexus statements fail with "duplicate VALUES key '<dup_key>'"
+      """
+      CREATE OTEL <signal> EMITTER dup_key FROM events TO destination <metric>
+        MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
+        VALUES { <dup_values> }
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;
+      """
+    And these Plexus statements fail with "found \"<dup_key>\""
+      """
+      CREATE OTEL <signal> EMITTER quoted_key FROM events TO destination <metric>
+        MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
+        VALUES { '<dup_key>' = input.event_ts }
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;
+      """
+
+    Examples:
+      | nodes | signal  | metric                                        | extra_fields                        | valid_values                                                                                                                    | canonical_fragment            | wrong_key      | upper_key  | dup_key  | dup_values                                                      |
+      | 1     | LOGS    |                                               |                                     | time = input.event_ts, severity_text = 'INFO', body = input.body                                                                | severity_text = 'INFO'        | parent_span_id | TIME       | time     | time = input.event_ts, time = input.started_at                  |
+      | 3     | LOGS    |                                               |                                     | time = input.event_ts, severity_text = 'INFO', body = input.body                                                                | severity_text = 'INFO'        | parent_span_id | TIME       | time     | time = input.event_ts, time = input.started_at                  |
+      | 1     | TRACES  |                                               |                                     | trace_id = input.trace_id, span_id = input.span_id, name = input.body, start_time = input.started_at, end_time = input.event_ts | trace_id = input.trace_id     | severity_text  | TRACE_ID   | trace_id | trace_id = input.trace_id, trace_id = input.span_id             |
+      | 3     | TRACES  |                                               |                                     | trace_id = input.trace_id, span_id = input.span_id, name = input.body, start_time = input.started_at, end_time = input.event_ts | trace_id = input.trace_id     | severity_text  | TRACE_ID   | trace_id | trace_id = input.trace_id, trace_id = input.span_id             |
+      | 1     | METRICS | METRIC 'events' UNIT '1' GAUGE                |                                     | time = input.event_ts, value = input.amount                                                                                     | value = input.amount          | count          | VALUE      | value    | time = input.event_ts, value = input.amount, value = 1.0        |
+      | 3     | METRICS | METRIC 'events' UNIT '1' GAUGE                |                                     | time = input.event_ts, value = input.amount                                                                                     | value = input.amount          | count          | VALUE      | value    | time = input.event_ts, value = input.amount, value = 1.0        |
+      | 1     | METRICS | METRIC 'events' UNIT '1' SUM MONOTONIC DELTA  |                                     | time = input.event_ts, start_time = input.started_at, value = input.amount                                                      | start_time = input.started_at | bucket_counts  | START_TIME | time     | time = input.event_ts, time = input.started_at                  |
+      | 3     | METRICS | METRIC 'events' UNIT '1' SUM MONOTONIC DELTA  |                                     | time = input.event_ts, start_time = input.started_at, value = input.amount                                                      | start_time = input.started_at | bucket_counts  | START_TIME | time     | time = input.event_ts, time = input.started_at                  |
+      | 1     | METRICS | METRIC 'events' UNIT '1' HISTOGRAM CUMULATIVE | , buckets VEC<U64>, bounds VEC<F64> | time = input.event_ts, count = input.count, bucket_counts = input.buckets, explicit_bounds = input.bounds                       | bucket_counts = input.buckets | value          | COUNT      | count    | time = input.event_ts, count = input.count, count = input.count |
+      | 3     | METRICS | METRIC 'events' UNIT '1' HISTOGRAM CUMULATIVE | , buckets VEC<U64>, bounds VEC<F64> | time = input.event_ts, count = input.count, bucket_counts = input.buckets, explicit_bounds = input.bounds                       | bucket_counts = input.buckets | value          | COUNT      | count    | time = input.event_ts, count = input.count, count = input.count |

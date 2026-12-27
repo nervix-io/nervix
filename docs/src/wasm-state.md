@@ -399,13 +399,19 @@ keeps.
 
 ### Replicas
 
-A replica takes an offer only while the placement is current on it and the offering node is the
-owner its schedule names; otherwise it answers that it is not ready, and says it is ready again once
-it installs that schedule or starts keeping the processor's branches, which has the owner offer it
-the processor's changes then. The offer wakes the replica task that keeps the processor's branches
-current, which asks the owner for the checkpoint in its next round. The owner stores its newest save
-before it answers, unless its disk already holds what it offered last, so a replica never learns of
-a save the owner could lose, and describes the stored checkpoint by its revision, length and digest.
+A replica takes the processor's offers while the offering node is the owner its schedule names and it
+keeps the processor's branches; otherwise it answers that it is not ready, and says it is ready again
+once it installs that schedule or starts keeping them, which has the owner offer it the processor's
+changes then ([Whether a replica takes
+offers](./data-plane-concurrency.md#whether-a-replica-takes-offers)). An offer of a guest state the
+replica's schedule does not name is no reason to refuse: after a reset or a rebinding that state may
+have ended, or the replica has not installed the change yet and looks at the branch again once it
+has.
+
+The offer wakes the replica task that keeps the processor's branches current, which asks the owner
+for the checkpoint in its next round. The owner stores its newest save before it answers, unless its
+disk already holds what it offered last, so a replica never learns of a save the owner could lose,
+and describes the stored checkpoint by its revision, length and digest.
 
 The replica then fetches exactly that revision through the bulk pool in configured bulk chunks, 64
 KiB by default, and writes each chunk to its own store as it arrives. The checkpoint is installed
@@ -547,7 +553,9 @@ from every other node the new schedule assigns the processor, and stages the new
 node that liveness ended is passed over; one that lives but has not answered when the budget passes
 fails the attempt instead, because it may hold the newest checkpoint. Two different checkpoints at the
 same highest revision are a conflict, and the branch is reset. A branch with no surviving checkpoint
-is reset. The destination restores every staged checkpoint into a guest before the schedule is
+is reset, unless it is moving between partitions: the unit it comes from [still holds
+it](./shutdown.md#when-the-former-owner-is-gone), and the new owner takes it over from there.
+The destination restores every staged checkpoint into a guest before the schedule is
 published, a promoted replica from the module it compiled while it was a replica, and activation
 publishes the staged checkpoints in the new generation. `SHOW CLUSTER STATUS` reports the transition
 with `state_recovery=reset` and `resets=wasm_processor:<cause>` when it reset branches.

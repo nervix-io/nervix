@@ -101,7 +101,7 @@ impl InterconnectDuplexRequest for BulkOpening {
     type Response = CountingAnswer;
     const NAME: &'static str = "test_bulk_opening";
     const CLASS: PoolClass = PoolClass::Bulk;
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Snapshot;
+    const SUBQUOTA: RequestSubquota = RequestSubquota::Transfer;
     const SETUP_DEADLINE: crate::DuplexSetupDeadline = crate::DuplexSetupDeadline::Liveness;
 }
 

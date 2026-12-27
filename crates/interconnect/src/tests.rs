@@ -316,7 +316,6 @@ struct ResourceStreamRequest;
 
 impl InterconnectStreamRequest for ResourceStreamRequest {
     const NAME: &'static str = "test_resource_stream";
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Resource;
 }
 
 #[derive(Debug, Archive, Serialize, Deserialize)]
@@ -324,7 +323,6 @@ struct SnapshotStreamRequest;
 
 impl InterconnectStreamRequest for SnapshotStreamRequest {
     const NAME: &'static str = "test_snapshot_stream";
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Snapshot;
 }
 
 #[derive(Debug, Archive, Serialize, Deserialize)]
@@ -334,7 +332,6 @@ struct DeadlineStreamRequest {
 
 impl InterconnectStreamRequest for DeadlineStreamRequest {
     const NAME: &'static str = "test_deadline_stream";
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Snapshot;
 }
 
 pub(crate) struct ConnectedTransports {
@@ -617,35 +614,6 @@ fn invalid_transport_options_report_the_failed_contract() {
         };
         assert!(reason.contains(contract), "{reason}");
     }
-}
-
-#[nervix_primitives::test]
-async fn one_way_control_send_refuses_a_typed_request() {
-    let ConnectedTransports {
-        transport_a,
-        transport_b,
-        node_b,
-        ..
-    } = connected_transports().await;
-    let error = transport_a
-        .send(
-            &node_b,
-            Envelope::Control(ControlEnvelope::Request(RequestEnvelope {
-                class: PoolClass::Management,
-                request: "test_echo".to_string(),
-                payload: Vec::new(),
-            })),
-        )
-        .await
-        .expect_err("typed requests require the request protocol");
-    assert!(matches!(
-        error.current_context(),
-        TransportError::Decode(reason)
-            if reason.contains("typed request envelopes cannot be sent as one-way controls")
-    ));
-
-    transport_a.shutdown(crate::test_teardown_ceiling()).await;
-    transport_b.shutdown(crate::test_teardown_ceiling()).await;
 }
 
 #[test]
@@ -1244,8 +1212,9 @@ async fn slow_management_work_cannot_consume_cancellation_streams() {
         })
         .expect("cancellation handler should register");
 
+    const HELD_MANAGEMENT_REQUESTS: usize = 32;
     let mut blocked = Vec::new();
-    for _ in 0..connection::stream_slots::MANAGEMENT_SHARED_STREAMS {
+    for _ in 0..HELD_MANAGEMENT_REQUESTS {
         let requester = transport_a.clone();
         let target = node_b.clone();
         blocked.push(nervix_primitives::task::spawn(async move {
@@ -1255,16 +1224,14 @@ async fn slow_management_work_cannot_consume_cancellation_streams() {
     timeout(Duration::from_secs(2), async {
         loop {
             nervix_primitives::task::consume_budget().await;
-            if started.load(Ordering::Acquire)
-                == connection::stream_slots::MANAGEMENT_SHARED_STREAMS
-            {
+            if started.load(Ordering::Acquire) == HELD_MANAGEMENT_REQUESTS {
                 break;
             }
             nervix_primitives::task::yield_now().await;
         }
     })
     .await
-    .expect("all shared management streams should become occupied");
+    .expect("every held shared management request should reach its handler");
 
     assert_eq!(
         timeout(
@@ -1319,9 +1286,9 @@ async fn cancellations_beyond_a_connections_streams_wait_for_one_instead_of_bein
         })
         .expect("cancellation handler should register");
 
-    let streams = connection::stream_slots::MANAGEMENT_CANCELLATION_STREAMS;
+    const HELD_CANCELLATIONS: usize = 32;
     let mut cancellations = Vec::new();
-    for _ in 0..streams.checked_mul(2).expect("the stream count doubles") {
+    for _ in 0..HELD_CANCELLATIONS {
         let requester = transport_a.clone();
         let target = node_b.clone();
         cancellations.push(nervix_primitives::task::spawn(async move {
@@ -1331,14 +1298,14 @@ async fn cancellations_beyond_a_connections_streams_wait_for_one_instead_of_bein
     timeout(Duration::from_secs(2), async {
         loop {
             nervix_primitives::task::consume_budget().await;
-            if started.load(Ordering::Acquire) == streams {
+            if started.load(Ordering::Acquire) == HELD_CANCELLATIONS {
                 break;
             }
             nervix_primitives::task::yield_now().await;
         }
     })
     .await
-    .expect("every cancellation stream of the connection should become occupied");
+    .expect("every cancellation request should reach its handler on the cancellation lane");
 
     release.send_replace(true);
     for cancellation in cancellations {
@@ -1480,8 +1447,9 @@ async fn discovery_beyond_its_streams_waits_and_never_crowds_out_management_requ
         })
         .expect("management handler should register");
 
+    const HELD_DISCOVERIES: usize = 32;
     let mut discoveries = Vec::new();
-    for _ in 0..=connection::stream_slots::MANAGEMENT_DISCOVERY_STREAMS {
+    for _ in 0..HELD_DISCOVERIES {
         let requester = transport_a.clone();
         let target = node_b.clone();
         discoveries.push(nervix_primitives::task::spawn(async move {
@@ -1491,16 +1459,14 @@ async fn discovery_beyond_its_streams_waits_and_never_crowds_out_management_requ
     timeout(Duration::from_secs(2), async {
         loop {
             nervix_primitives::task::consume_budget().await;
-            if started.load(Ordering::Acquire)
-                == connection::stream_slots::MANAGEMENT_DISCOVERY_STREAMS
-            {
+            if started.load(Ordering::Acquire) == HELD_DISCOVERIES {
                 break;
             }
             nervix_primitives::task::yield_now().await;
         }
     })
     .await
-    .expect("every discovery stream of the connection should become occupied");
+    .expect("every discovery request should reach its handler on the discovery lane");
 
     let management = timeout(
         Duration::from_secs(2),
