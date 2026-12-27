@@ -2,8 +2,8 @@
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** The invariant that two nodes answer every branch placement, activity report and key
-//!   claim although such exchanges hold every stream of their kind between them.
+//! - **Owns.** The invariant that two nodes answer every branch placement, activity report, key claim
+//!   and forget although such exchanges hold every stream of their kind between them.
 //! - **Depends on.** The production stream-slot partition with its release wakeups, the subquota
 //!   and the stream each branch-ownership message declares, the production joint streams, and the
 //!   interconnect Shuttle runner.
@@ -13,22 +13,25 @@
 //! answers may first need a stream of its own in the other direction. The checks run both directions
 //! at once and leave each node one stream of every kind, so one waiting exchange holds all of its
 //! kind, and no number of streams can stand in for the order in which the kinds wait for each other.
-//! The claims on processors wait for each other without such an order, so they share one stream. Two
-//! exchanges that waited for each other's stream would leave Shuttle with no task to run, which it
-//! reports as a deadlock.
+//! The claims on processors wait for each other without such an order, so they share one lane. The
+//! forgets that only the end of a transition waits for travel on their own lane (`StateForget`).
+//! Two exchanges that waited for each other's stream would leave Shuttle with no task to run, which
+//! it reports as a deadlock.
 
 #![cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use std::marker::PhantomData;
+
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::Executor;
 use nervix_model_harness::shuttle::check_random_and_pct;
 use nervix_models::{
-    ClusterNodeName, DomainName, ModelKind, ModelName, NodeRef, PartitionEpochNumber,
-    RemoteBranchKey, RemoteRuntimeField, RemoteRuntimeValue, Unit,
+    BranchKeyFingerprint, ClusterNodeName, DomainName, ModelKind, ModelName, NodeRef,
+    PartitionEpochNumber, RemoteBranchKey, RemoteRuntimeField, RemoteRuntimeValue, Unit,
 };
 use nervix_primitives::{
     sync::{Arc, CancellationToken, Mutex, OwnedSemaphorePermit, mpsc},
@@ -39,9 +42,10 @@ use shuttle::rand::{Rng as _, thread_rng};
 use super::{COMMANDS_LANES, STREAMS_PER_LANE, StreamSlotQuotas, commands_streams};
 use crate::{
     BranchClaimRequest, BranchOwnershipRequest, BranchPublicationRequest, BranchTablePageRequest,
-    InterconnectRequest, PartitionClaimOutcome, PartitionClaimSubject, PartitionReleaseTime,
-    PartitionTransitionAnswer, PartitionTransitionRequest, PartitionTransitionResponse, PoolClass,
-    ProcessorClaimRequest, RequestSubquota, TransportError,
+    InterconnectRequest, PartitionCatalogKey, PartitionClaimOutcome, PartitionClaimSubject,
+    PartitionReleaseTime, PartitionTransitionAnswer, PartitionTransitionRequest,
+    PartitionTransitionResponse, PoolClass, ProcessorClaimRequest, ProcessorForgetRequest,
+    RequestSubquota, TransportError,
     connection::{
         joint::{
             JointCarrier, JointConnection, JointStreams, OpenedJointStream,
@@ -146,20 +150,21 @@ impl JointConnection for OpenStream {
     fn stream_broke(&self, _failure: &TransportError) {}
 }
 
-/// Opens the stream that a node's claims on the processors of the other node share.
-struct ProcessorClaimStream {
+/// Opens the stream that a node's requests of type `M` to the processors of the other node share.
+struct ProcessorStream<M> {
     asking: ClusterNodeName,
     to_peer: Arc<CommandStreams>,
     peer: Arc<ModeledPeer>,
+    carries: PhantomData<fn(M)>,
 }
 
-impl JointCarrier for ProcessorClaimStream {
+impl<M: InterconnectRequest> JointCarrier for ProcessorStream<M> {
     type Requests = ModeledWriter;
     type Answers = ModeledReader;
     type Connection = OpenStream;
 
     async fn open(self) -> Result<OpenedJointStream<Self>, Report<TransportError>> {
-        let stream = OpenStream::of::<ProcessorClaimRequest>(&self.to_peer).await;
+        let stream = OpenStream::of::<M>(&self.to_peer).await;
         let never_broken = CancellationToken::new();
         Ok(ModeledPeer::accept(
             &self.peer,
@@ -201,12 +206,9 @@ impl Processor {
         NodeRef::new(kind, name)
     }
 
-    /// The processor whose key `request` releases.
-    fn releasing(request: &PartitionTransitionRequest) -> Self {
-        let PartitionTransitionRequest::Release { subject, .. } = request else {
-            panic!("the checks ask processors only for releases");
-        };
-        if subject.entity == Self::First.entity() {
+    /// The processor whose unit `step` asks.
+    fn asked_by(step: &PartitionTransitionRequest) -> Self {
+        if step.subject().entity == Self::First.entity() {
             Self::First
         } else {
             Self::Next
@@ -214,50 +216,98 @@ impl Processor {
     }
 
     /// Asks a unit of this processor to release a key once the key's branch finished its work.
-    fn release(self) -> ProcessorClaimRequest {
+    fn release(self) -> PartitionTransitionRequest {
+        PartitionTransitionRequest::Release {
+            subject: self.subject(),
+            key: Self::moved_key(),
+            time: PartitionReleaseTime::WorkFinished,
+        }
+    }
+
+    /// Asks a unit of this processor to forget a key that the other node has taken over.
+    fn forget(self) -> PartitionTransitionRequest {
+        let key = PartitionCatalogKey {
+            fingerprint: BranchKeyFingerprint::new([7; 32]),
+            key: Self::moved_key(),
+        };
+        PartitionTransitionRequest::Forget {
+            subject: self.subject(),
+            keys: vec![key],
+        }
+    }
+
+    fn subject(self) -> PartitionClaimSubject {
+        PartitionClaimSubject {
+            domain: DomainName::parse("shop").assured("the test names follow the public grammar"),
+            entity: self.entity(),
+            epoch: PartitionEpochNumber::FIRST,
+            holder: Unit::partition(1),
+            claimant: Unit::partition(5),
+        }
+    }
+
+    fn moved_key() -> RemoteBranchKey {
         let tenant = RemoteRuntimeField {
             name: "tenant".to_owned(),
             value: RemoteRuntimeValue::String("acme".to_owned()),
         };
-        ProcessorClaimRequest(PartitionTransitionRequest::Release {
-            subject: PartitionClaimSubject {
-                domain: DomainName::parse("shop")
-                    .assured("the test names follow the public grammar"),
-                entity: self.entity(),
-                epoch: PartitionEpochNumber::FIRST,
-                holder: Unit::partition(1),
-                claimant: Unit::partition(5),
-            },
-            key: RemoteBranchKey::parametrized(vec![tenant].into_boxed_slice(), None),
-            time: PartitionReleaseTime::WorkFinished,
-        })
+        RemoteBranchKey::parametrized(vec![tenant].into_boxed_slice(), None)
     }
 }
 
-/// The units of one node's two processors. Each runs one batch or answers one claim at a time.
+/// The units of one node's two processors. Each runs one batch or takes one step of a claim at a time.
 struct Processors {
     first: Mutex<Completed>,
     next: Mutex<Completed>,
     /// The relay the last result of each branch the first one releases goes to, if its branches
-    /// have one. It feeds the next processor on the node that claims the branch's key.
+    /// have one. It feeds the next processor on the node a check names.
     last_results: Option<mpsc::Sender<LastResult>>,
 }
 
 impl Processors {
-    /// Releases a key of `processor`. A branch that still has a result to pass on ends only once the
-    /// relay has room for it.
-    async fn release(&self, processor: Processor) {
+    /// Has `peer` answer the requests of type `M`, whose step `step_of` takes out.
+    fn answer_at<M>(
+        processors: &Arc<Self>,
+        peer: &ModeledPeer,
+        step_of: fn(M) -> PartitionTransitionRequest,
+    ) where
+        M: InterconnectRequest<Response = PartitionTransitionResponse>,
+    {
+        let processors = Arc::clone(processors);
+        peer.requests
+            .register::<M, _, _>(move |_context, request| {
+                let processors = Arc::clone(&processors);
+                async move { processors.take(step_of(request)).await }
+            })
+            .assured("each handler registers once");
+    }
+
+    /// Takes one step of a claim in the unit it asks. A branch that still has a result to pass on is
+    /// released only once the relay has room for it, and whatever the unit is asked meanwhile waits.
+    async fn take(&self, step: PartitionTransitionRequest) -> PartitionTransitionResponse {
+        let processor = Processor::asked_by(&step);
         let mut unit = match processor {
             Processor::First => self.first.lock().await,
             Processor::Next => self.next.lock().await,
         };
-        if let (Processor::First, Some(relay)) = (processor, &self.last_results) {
-            relay
-                .send(LastResult)
-                .await
-                .assured("the next processor reads its relay until every branch has ended");
-        }
+        let answer = match step {
+            PartitionTransitionRequest::Release { .. } => {
+                if let (Processor::First, Some(relay)) = (processor, &self.last_results) {
+                    relay
+                        .send(LastResult)
+                        .await
+                        .assured("the next processor reads its relay until every branch has ended");
+                }
+                PartitionTransitionAnswer::Claim(PartitionClaimOutcome::NotHeld)
+            }
+            PartitionTransitionRequest::Forget { .. } => PartitionTransitionAnswer::Forgotten,
+            PartitionTransitionRequest::Locate { .. }
+            | PartitionTransitionRequest::CatalogShard { .. } => {
+                panic!("the checks ask processors only for releases and forgets")
+            }
+        };
         unit.one_more();
+        PartitionTransitionResponse { result: Ok(answer) }
     }
 }
 
@@ -266,11 +316,11 @@ struct Node {
     name: ClusterNodeName,
     /// The command streams this node opens to the other.
     to_peer: Arc<CommandStreams>,
-    /// The streams its claims on the other node's processors share.
-    processor_claims: JointStreams,
+    /// The streams its requests to the other node's processors share.
+    processor_requests: JointStreams,
     /// The asking ends of those streams.
     claiming: TaskTracker,
-    /// What answers the other node's claims on this node's processors.
+    /// What answers the other node's requests to this node's processors.
     answering: Arc<ModeledPeer>,
     processors: Arc<Processors>,
     /// The turn of this node's partition to claim keys from the other one. Whoever has it waits for
@@ -288,29 +338,14 @@ impl Node {
             next: Mutex::new(Completed::default()),
             last_results,
         });
-        let answering = Arc::new(ModeledPeer::new(ProcessorClaimRequest::CLASS));
-        answering
-            .requests
-            .register::<ProcessorClaimRequest, _, _>({
-                let processors = Arc::clone(&processors);
-                move |_context, ProcessorClaimRequest(request)| {
-                    let processors = Arc::clone(&processors);
-                    async move {
-                        processors.release(Processor::releasing(&request)).await;
-                        PartitionTransitionResponse {
-                            result: Ok(PartitionTransitionAnswer::Claim(
-                                PartitionClaimOutcome::NotHeld,
-                            )),
-                        }
-                    }
-                }
-            })
-            .assured("the handler registers once");
+        let answering = Arc::new(ModeledPeer::new(PartitionTransitionRequest::CLASS));
+        Processors::answer_at(&processors, &answering, |ProcessorClaimRequest(step)| step);
+        Processors::answer_at(&processors, &answering, |ProcessorForgetRequest(step)| step);
         let claiming = TaskTracker::new();
         Arc::new(Self {
             name: node(name),
             to_peer: CommandStreams::with_one_of_every_kind(),
-            processor_claims: JointStreams::new(
+            processor_requests: JointStreams::new(
                 Executor::default(),
                 claiming.clone(),
                 CancellationToken::new(),
@@ -377,20 +412,50 @@ impl Node {
         processor.one_more();
     }
 
-    /// Claims the state of a moved key from a processor's unit on `holding`, over the lane's joint
-    /// stream.
-    async fn claim_state_from(&self, holding: &Node, processor: Processor) {
-        let carrier = || ProcessorClaimStream {
+    /// Asks a processor's unit on `holding` for `step`, in the request that `request` makes of it and
+    /// over its lane's joint stream.
+    async fn ask_processor<M>(
+        &self,
+        holding: &Node,
+        request: fn(PartitionTransitionRequest) -> M,
+        step: PartitionTransitionRequest,
+    ) where
+        M: InterconnectRequest<Response = PartitionTransitionResponse>,
+    {
+        let carrier = || ProcessorStream::<M> {
             asking: self.name.clone(),
             to_peer: Arc::clone(&self.to_peer),
             peer: Arc::clone(&holding.answering),
+            carries: PhantomData,
         };
         let answer = self
-            .processor_claims
-            .ask(&holding.name, processor.release(), (), carrier)
+            .processor_requests
+            .ask(&holding.name, request(step), (), carrier)
             .await
-            .assured("the nodes stay connected until every claim was answered");
-        assert!(answer.result.is_ok(), "the unit releases every key");
+            .assured("the nodes stay connected until every request was answered");
+        assert!(answer.result.is_ok(), "the unit takes every step");
+    }
+
+    /// Claims the state of a moved key from a processor's unit on `holding`.
+    async fn claim_state_from(&self, holding: &Node, processor: Processor) {
+        self.ask_processor(holding, ProcessorClaimRequest, processor.release())
+            .await;
+    }
+
+    /// Moves a key of the first processor here from its unit on `holding`. Only the end of the
+    /// transition waits for the forget that follows the claim.
+    async fn take_key_of_first_from(&self, holding: &Node) {
+        self.claim_state_from(holding, Processor::First).await;
+        self.ask_processor(holding, ProcessorForgetRequest, Processor::First.forget())
+            .await;
+    }
+
+    /// Moves a key of the next processor here from its unit on `holding`, which keeps an older record
+    /// of the key waiting until it was asked to forget it.
+    async fn take_demanded_key_of_next_from(&self, holding: &Node) {
+        self.claim_state_from(holding, Processor::Next).await;
+        self.ask_processor(holding, ProcessorClaimRequest, Processor::Next.forget())
+            .await;
     }
 
     /// Runs the next processor on this node until `relay` carried a result of each moved key. The
@@ -404,6 +469,24 @@ impl Node {
                 .await
                 .assured("the first processor's unit lives as long as the check");
             self.claim_state_from(holding, Processor::Next).await;
+        }
+    }
+
+    /// Runs the next processor's former unit on this node until `relay` carried an older record of
+    /// each moved key. The key belongs to the unit on `claiming`, so this one keeps the record back
+    /// until that unit has taken the key over, and takes no further record meanwhile.
+    async fn run_former_unit_of_next(
+        &self,
+        claiming: &Node,
+        mut relay: mpsc::Receiver<LastResult>,
+    ) {
+        for _ in 0..MOVED_KEYS {
+            nervix_primitives::task::consume_budget().await;
+            let LastResult = relay
+                .recv()
+                .await
+                .assured("the first processor's unit lives as long as the check");
+            claiming.take_demanded_key_of_next_from(self).await;
         }
     }
 
@@ -467,6 +550,30 @@ impl TwoNodes {
                 Arc::clone(&self.first),
             )));
         }
+    }
+
+    /// Starts the move of the keys of two processors in a row from `holding` to `claiming`. `relay`
+    /// carries the last results of the first one's branches to the next one's unit on `holding`.
+    fn start_moves_past_older_records(
+        &mut self,
+        claiming: &Arc<Node>,
+        holding: &Arc<Node>,
+        relay: mpsc::Receiver<LastResult>,
+    ) {
+        for _ in 0..MOVED_KEYS {
+            let claiming = Arc::clone(claiming);
+            let holding = Arc::clone(holding);
+            self.running
+                .push(nervix_primitives::task::spawn(async move {
+                    claiming.take_key_of_first_from(&holding).await;
+                }));
+        }
+        let claiming = Arc::clone(claiming);
+        let holding = Arc::clone(holding);
+        self.running
+            .push(nervix_primitives::task::spawn(async move {
+                holding.run_former_unit_of_next(&claiming, relay).await;
+            }));
     }
 
     /// Waits until every started exchange was answered, which no exchange reaches if two of them
@@ -602,6 +709,45 @@ fn shuttle_two_processors_in_a_row_claim_their_moved_keys_at_the_same_time() {
                     node.processors.next.lock().await.0,
                     MOVED_KEYS,
                     "the next processor hands over the key of every result it is sent"
+                );
+            }
+        });
+    });
+}
+
+/// Two processors in a row hand their moved keys over to the other node, in both directions at once,
+/// while older records of these keys still arrive. The last result of each branch the first one
+/// releases is such a record. The next one's unit beside it still holds the record's key for the
+/// other node, so it keeps the record back until it was asked to forget the key, and makes no room in
+/// the relay before. A release of the first processor waits for that room, and a forget can wait
+/// behind the release. So the forget that lets a record go waits behind no forget of that kind.
+#[test]
+fn shuttle_a_forget_that_older_records_wait_for_passes_the_ones_that_wait_behind_a_release() {
+    check_random_and_pct(|| {
+        shuttle::future::block_on(async {
+            let (results_of_first, relay_of_first) = mpsc::channel(RELAY_CAPACITY);
+            let (results_of_second, relay_of_second) = mpsc::channel(RELAY_CAPACITY);
+            let first = Node::new("node-a", Some(results_of_first));
+            let second = Node::new("node-b", Some(results_of_second));
+            let mut nodes = TwoNodes {
+                first: Arc::clone(&first),
+                second: Arc::clone(&second),
+                running: Vec::new(),
+            };
+            nodes.start_moves_past_older_records(&second, &first, relay_of_first);
+            nodes.start_moves_past_older_records(&first, &second, relay_of_second);
+            nodes.answered().await;
+            for node in [&first, &second] {
+                nervix_primitives::task::consume_budget().await;
+                assert_eq!(
+                    node.processors.first.lock().await.0,
+                    MOVED_KEYS + MOVED_KEYS,
+                    "the first processor releases and forgets every moved key"
+                );
+                assert_eq!(
+                    node.processors.next.lock().await.0,
+                    MOVED_KEYS + MOVED_KEYS,
+                    "the next processor releases and forgets the key of every record it kept back"
                 );
             }
         });

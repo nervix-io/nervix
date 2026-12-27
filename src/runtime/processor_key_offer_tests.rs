@@ -575,3 +575,10 @@ async fn a_unit_of_a_paused_domain_takes_no_offered_key() {
     );
     processor.discard().await;
 }
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_key_demand_tests.rs"]
+mod key_demands;

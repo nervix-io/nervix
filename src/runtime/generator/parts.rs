@@ -68,10 +68,10 @@ impl GeneratorBranches {
             decided: true,
         });
         let branches = view.into_iter().flat_map(|view| {
-            view.branches.held().map(|(key, entry)| GeneratorBranch {
-                key: Some(key.clone()),
-                parts: entry.parts().clone(),
-                decided: entry.decision().is_some(),
+            view.branches.held().map(|branch| GeneratorBranch {
+                key: Some(branch.key().clone()),
+                parts: branch.parts().clone(),
+                decided: branch.is_decided(),
             })
         });
         single.chain(branches)
@@ -280,10 +280,10 @@ impl Drop for GeneratorParts {
         let Some(view) = partition.view() else {
             return;
         };
-        for (key, entry) in view.branches.held() {
-            end_parts(&self.node, entry.parts());
-            if entry.decision().is_none() {
-                partition.release_removed(key);
+        for branch in view.branches.held() {
+            end_parts(&self.node, branch.parts());
+            if !branch.is_decided() {
+                partition.release_removed(branch.key());
             }
         }
     }

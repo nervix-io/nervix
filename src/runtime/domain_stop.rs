@@ -324,18 +324,32 @@ impl Runtime {
         }
     }
 
-    /// The confirming step of a stop's drain: rests retrying emitters so they start no further
-    /// attempts after this point, reads this node's view, and then starts the force-flush
-    /// generation that confirms nothing is still moving. A node that runs the domain and has not
-    /// applied the stop yet cannot rest its emitters or flush for the stop, so it reports the
-    /// domain as still in motion until it applies the stop.
+    /// The confirming step of a stop's drain: puts timed processor units (windows and WASM guests)
+    /// to rest for the stop that began at `began_at_revision`, rests retrying emitters once this
+    /// node has applied the stop, reads this node's view, and starts the force-flush generation
+    /// that confirms nothing is still moving.
     ///
-    /// Resting emitters comes before the view and the generation so any retry attempt already
-    /// begun either shows in this view or runs to its outcome before the emitter can complete the
-    /// generation, which makes any resulting acknowledgement visible to the settling step.
-    pub(crate) fn confirm_stopping_domain(&self, domain: &DomainName) -> StopDrainStatus {
+    /// A node that has not applied the stop yet still rests timed processor units (flushing only
+    /// newly rested WASM guests) so due results stay in saved state, but leaves emitters untouched
+    /// and reports unapplied work — including any retrying emitter — as still in motion until it
+    /// applies the stop.
+    ///
+    /// Putting timed units and emitters to rest comes before reading the view and starting the
+    /// generation so any timer turn or retry attempt already begun shows in this view or completes
+    /// before the generation finishes, while any later one leaves its work untouched for teardown
+    /// or `START`.
+    pub(crate) fn confirm_stopping_domain(
+        &self,
+        domain: &DomainName,
+        began_at_revision: u64,
+    ) -> StopDrainStatus {
+        let guests = self.begin_stopping_rest(domain, began_at_revision);
         if !self.applied_stop(domain) {
-            return self.observe_unapplied_stopping_domain(domain);
+            let view = self.observe_unapplied_stopping_domain(domain);
+            if !guests.is_empty() {
+                self.flush_guests(domain, &guests);
+            }
+            return view;
         }
         self.note_stopping_emitters(domain, StoppingEmitters::Rest);
         let view = self.observe_stopping_domain(domain);

@@ -158,8 +158,13 @@ impl LinkedBranches {
     }
 
     /// Every branch this node holds parts for (decided or still stopping), in key order.
+    pub(in crate::runtime) fn held(&self) -> impl Iterator<Item = &SortedBranch> {
+        self.sorted.values()
+    }
+
+    /// The parts container of every branch this node holds parts for, in key order.
     pub(in crate::runtime) fn held_parts(&self) -> impl Iterator<Item = &BranchParts> {
-        self.sorted.values().map(SortedBranch::parts)
+        self.held().map(SortedBranch::parts)
     }
 
     /// The keys of the decided branches in their order.

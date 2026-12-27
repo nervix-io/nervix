@@ -176,16 +176,6 @@ pub(in crate::runtime) struct BranchViewEntry {
     pub(super) parts: BranchParts,
 }
 
-impl BranchViewEntry {
-    pub(in crate::runtime) fn decision(&self) -> Option<&BranchTableEntry> {
-        self.decision.as_ref()
-    }
-
-    pub(in crate::runtime) fn parts(&self) -> &BranchParts {
-        &self.parts
-    }
-}
-
 impl PartialEq for BranchViewEntry {
     fn eq(&self, other: &Self) -> bool {
         self.decision == other.decision && self.parts.same(&other.parts)
@@ -310,13 +300,6 @@ impl BranchTableView {
 
     pub(in crate::runtime) fn entry(&self, key: &BranchKey) -> Option<BranchTableEntry> {
         self.branches.get(key).cloned()
-    }
-
-    /// The key this table lists `key`'s branch under, when it holds the branch. Both keys are
-    /// equal, and each can carry the external partition origin of another record.
-    pub(in crate::runtime) fn listed_key(&self, key: &BranchKey) -> Option<&BranchKey> {
-        let (listed, _) = self.branches.get_key_value(key)?;
-        Some(listed)
     }
 
     /// The order in which this table keeps its branches.

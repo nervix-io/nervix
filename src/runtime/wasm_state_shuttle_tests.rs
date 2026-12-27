@@ -593,7 +593,11 @@ async fn an_evicted_branch_beside_a_replica(branch: OwnedBranch) {
         None,
         "the returning key starts empty"
     );
-    returned.save(SAVES);
+    assert_eq!(
+        returned.state.save(guest_bytes(SAVES), LIFETIME),
+        1,
+        "the returning branch starts fresh at revision 1"
+    );
     assert_eq!(returned.restorable_save(), Some((1, SAVES)));
 }
 
