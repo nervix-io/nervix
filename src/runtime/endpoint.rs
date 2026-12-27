@@ -58,7 +58,9 @@ impl EndpointRoute {
     pub(super) fn declared(
         planned: &PlannedEndpoint,
         protocols: &DomainSignalingProtocols,
-        exposition_registry: Option<StdArc<prometheus::Registry>>,
+        exposition_registry: Option<
+            StdArc<nervix_connector_prometheus::PrometheusExpositionRegistry>,
+        >,
     ) -> Option<Self> {
         let kind = match &planned.kind {
             EndpointKind::Http => RoutedEndpoint::Http,
@@ -101,7 +103,7 @@ pub(super) enum RoutedEndpoint {
     Websockets {
         signaling_protocol: Option<InstalledSignalingProtocol>,
     },
-    Prometheus(StdArc<prometheus::Registry>),
+    Prometheus(StdArc<nervix_connector_prometheus::PrometheusExpositionRegistry>),
 }
 
 impl RoutedEndpoint {
@@ -120,7 +122,9 @@ impl RoutedEndpoint {
         }
     }
 
-    pub(super) fn prometheus_registry(&self) -> Option<&StdArc<prometheus::Registry>> {
+    pub(super) fn prometheus_registry(
+        &self,
+    ) -> Option<&StdArc<nervix_connector_prometheus::PrometheusExpositionRegistry>> {
         match self {
             Self::Prometheus(registry) => Some(registry),
             Self::Http | Self::Websockets { .. } => None,

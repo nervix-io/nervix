@@ -111,7 +111,8 @@ pub(in crate::runtime) struct EmitterConnectorContext {
     pub(super) lost_in_flight: Option<nervix_models::LostInFlightAction>,
     /// The endpoint's Prometheus exposition registry, installed for `PROMETHEUS EXPOSITION`
     /// emitters from the domain revision's `endpoint_routes`.
-    pub(super) exposition_registry: Option<StdArc<prometheus::Registry>>,
+    pub(super) exposition_registry:
+        Option<StdArc<nervix_connector_prometheus::PrometheusExpositionRegistry>>,
 }
 
 impl EmitterConnectorContext {
@@ -939,6 +940,11 @@ impl EmitterTask {
             physical_node_id,
             plan.connector.kind(),
         );
+        if let EmitterConnectorPlan::Prometheus(PrometheusEmitterPlan::Exposition(exposition)) =
+            &plan.connector
+        {
+            task_interactions.record_exposition_series(0, exposition.max_series);
+        }
         let task_node = ModelName::from(&emitter.name);
         let mut task_input_metrics = HashMap::new();
         for input in &inputs {

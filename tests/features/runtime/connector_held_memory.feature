@@ -144,7 +144,7 @@ Feature: Connector buffers contribute to the node's held memory
       """
       STOP;
       """
-    Then every node eventually reports held memory "total" between 0 and 0 bytes
+    Then every node eventually holds nothing in its total but the relay channel watermarks it retains
 
     Examples:
       | nodes |

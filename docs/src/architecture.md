@@ -251,7 +251,8 @@ the action change in the same statement. The [emitters manual](emitters.md#lost-
 contract, and the [connector contract](connector-contract.md#transfers-that-break-partway) the
 declaration and its host boundary.
 
-A supported kinded `ALTER` repeats the stored kind. For example, an ingestor or emitter alteration
+A supported kinded `ALTER` repeats the stored kind. For example, a client alteration retains its
+connector (`ALTER <CONNECTOR> CLIENT`), an ingestor or emitter alteration
 retains its connector and entity, and a wire-schema alteration retains its format. Changing a
 kind requires dropping and creating the entity. Endpoints and codecs currently have no `ALTER`.
 Other body properties, such as collection, filtering, parametrization and batching, keep their
