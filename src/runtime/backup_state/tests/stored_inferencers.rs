@@ -46,7 +46,7 @@ async fn a_cut_archives_a_taken_over_branch_at_the_revision_its_unit_stores() {
         .publish_sealed_snapshot(
             &lifecycle,
             9,
-            &encode_branch_lru_snapshot(&[branch("beta", 3)]).assured("lifecycle encodes"),
+            &encode_branch_lru_snapshot(&[branch("beta", 3)], None).assured("lifecycle encodes"),
         )
         .assured("lifecycle persists");
     store

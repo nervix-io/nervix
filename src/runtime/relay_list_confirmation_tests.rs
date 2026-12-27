@@ -228,12 +228,14 @@ impl ReturnedNode {
                 // No other unit runs here that could answer where the row is.
                 Some(RowClaimProgress::Located {
                     key: branch,
-                    result: Ok(Some(Unit::SINGLE)),
+                    result: Ok(Some(crate::runtime::partition_claims::LocatedKey::only_in(
+                        Unit::SINGLE,
+                    ))),
                 })
             }
             Arrival::Claimed => Some(RowClaimProgress::Claimed {
                 key: branch,
-                holder: Unit::partition(1),
+                copies: crate::runtime::partition_claims::LocatedKey::only_in(Unit::partition(1)),
                 result: Ok(Some(TakenRow {
                     row,
                     start: holder_start(1),

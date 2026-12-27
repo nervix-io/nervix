@@ -79,9 +79,11 @@ hear only that partition 1 no longer has `beta`. It keeps the window then, and a
 partitions of the change where `beta` is. Their answers either show `beta` in partition 5, or show
 that it has ended, and only then does the window end.
 
-The owner's answer then also helps a unit to tell a branch that it has claimed from an outdated copy
-of it, as [Settling an installed claim](data-plane-concurrency.md#settling-an-installed-claim)
-describes.
+While a partition count changes, a key's former partition can also be the only one whose table names
+the key's branch. That is so when the server of the key's new partition was lost for good before a
+replica had the key. The partition's next owner takes the key over again. Until then a unit that
+already has the key's state keeps it, because it ends a branch that the change brought it only once
+[no partition's table names it](data-plane-concurrency.md#branch-processor-state).
 
 A change of a parametrizer's partition count (declared or inherited from a topic, growing or
 shrinking) installs the next epoch's partition owners on each node independently. The moment a node

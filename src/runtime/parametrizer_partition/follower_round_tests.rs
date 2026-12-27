@@ -79,7 +79,7 @@ impl Table {
         let mut branches = BTreeMap::new();
         for name in TENANTS {
             if let Some(entry) = entries.get(&tenant(name)) {
-                let mut told = *entry;
+                let mut told = entry.clone();
                 // How a branch came into a follower's table is a note of that follower.
                 told.witnessed = false;
                 branches.insert(name, told);
@@ -304,8 +304,7 @@ impl FollowerNews for Way<'_> {
     }
 }
 
-/// The table of the owner's node as a follower builds it from the pages that node serves. They do
-/// not say how a branch came into the view of the owner's node.
+/// The table of the owner's node as a follower builds it from the pages that node serves.
 pub(super) fn served_table(home: &ParametrizerPartitionService) -> BranchTableView {
     let view = home.view.load_full();
     let entries = view.wire_entries(0, view.branches.len());

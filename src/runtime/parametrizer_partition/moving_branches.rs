@@ -484,7 +484,7 @@ impl Runtime {
             let Some(left) = noted.departed.entry(&key) else {
                 continue;
             };
-            if self.next_partition_names(&service.subject.domain, &noted.transition, &key, left) {
+            if self.next_partition_names(&service.subject.domain, &noted.transition, &key, &left) {
                 let key = found
                     .departed
                     .ordered(key)
@@ -502,11 +502,11 @@ impl Runtime {
         domain: &DomainName,
         transition: &UnitPartitionTransition,
         key: &BranchKey,
-        left: BranchTableEntry,
+        left: &BranchTableEntry,
     ) -> bool {
         let units = match transition.target_of(&Some(key.clone())) {
             Some(KeyPartitionTarget::Known(unit)) => BTreeSet::from([unit]),
-            Some(KeyPartitionTarget::Unknown) => transition.units(),
+            Some(KeyPartitionTarget::Unknown | KeyPartitionTarget::Given(_)) => transition.units(),
             None => return false,
         };
         for unit in units {

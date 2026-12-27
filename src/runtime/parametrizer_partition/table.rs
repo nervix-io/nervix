@@ -3,8 +3,8 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** The table a partition's owner publishes and the view a cluster node keeps of it: what
-//!   was decided for each branch, the number of draining branches, and how a view takes a published
-//!   change or a complete table.
+//!   was decided for each branch, which copies of it the owner still has to have forgotten, the
+//!   number of draining branches, and how a view takes a published change or a complete table.
 //! - **Depends on.** One table's linked branches, the change and table records owners send their
 //!   followers, and what a view notes of the branches that left while the partition count changes.
 //! - **Must not know.** How a branch is found or sorted, what makes an owner decide about one, how a
@@ -19,23 +19,26 @@ use meticulous::OptionExt as _;
 use nervix_interconnect::{
     BranchDecisionChange, BranchDecisionKind, BranchTableEntryWire, BranchTablePublication,
 };
-use nervix_models::{ClusterNodeName, RemoteBranchKey, Unit};
+use nervix_models::{ClusterNodeName, RemoteBranchKey};
+use nervix_primitives::sync::Arc;
 
-use super::{linked_branches::LinkedBranches, moving_branches::Departures};
+use super::{
+    linked_branches::LinkedBranches, moving_branches::Departures, owed_forgets::OwedForget,
+};
 use crate::runtime::{
     BranchKey,
     branch_key_order::{BranchKeyOrder, OrderedBranchKey},
 };
 
 /// What the owner decided for one branch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::runtime) struct BranchTableEntry {
     pub(in crate::runtime) incarnation: u64,
     pub(in crate::runtime) draining: bool,
-    /// The partition this owner took the branch over from, until that partition confirms it forgot
-    /// the branch. The branch stays here at least until then. Only an owner in a partition
-    /// transition reads it.
-    pub(super) pending_forget: Option<Unit>,
+    /// The copies of a branch this owner took over, until the partitions that have them confirm
+    /// that they forgot the branch. The branch stays here at least until then. Only an owner in a
+    /// partition transition reads it.
+    pub(super) pending_forget: Option<Arc<OwedForget>>,
     /// Whether this node owned or followed the table as the branch came into it. One that came with a
     /// stored registry or a complete table may have been in it for long, and what happened to it
     /// before is unknown.
@@ -79,18 +82,17 @@ impl BranchTable {
     }
 
     pub(super) fn entry(&self, key: &BranchKey) -> Option<BranchTableEntry> {
-        self.branches.get(key).copied()
+        self.branches.get(key).cloned()
     }
 
     /// Whether a claimant took the branch of `key` over, so that it only waits to be forgotten.
     pub(super) fn is_draining(&self, key: &BranchKey) -> bool {
-        self.draining > 0 && self.entry(key).is_some_and(|entry| entry.draining)
+        self.draining > 0 && self.branches.get(key).is_some_and(|entry| entry.draining)
     }
 
-    /// Whether the partition the branch of `key` was taken over from has yet to forget it.
-    pub(super) fn awaits_forget(&self, key: &BranchKey) -> bool {
-        self.entry(key)
-            .is_some_and(|entry| entry.pending_forget.is_some())
+    /// The copies of the branch of `key` that other partitions have yet to forget.
+    pub(super) fn owed_forget(&self, key: &BranchKey) -> Option<&Arc<OwedForget>> {
+        self.branches.get(key)?.pending_forget.as_ref()
     }
 
     /// Whether the owner began with the branch of `key`.
@@ -98,10 +100,19 @@ impl BranchTable {
         self.entry(key).is_some_and(|entry| !entry.witnessed)
     }
 
-    /// Withdraws the mark that `holder` has yet to forget the branch of `key`.
-    pub(super) fn confirm_forgotten(&mut self, key: &BranchKey, holder: Unit) {
+    /// Changes which copies of the branch of `key` other partitions have yet to forget.
+    pub(super) fn owe_forget(&mut self, key: &BranchKey, owed: Option<Arc<OwedForget>>) {
+        self.branches
+            .get_mut(key)
+            .verified("whoever changes what is owed for a branch found it in this table")
+            .pending_forget = owed;
+    }
+
+    /// Withdraws the mark that the partitions `owed` names have yet to forget the branch of `key`,
+    /// unless the table owes another forget for it by now.
+    pub(super) fn confirm_forgotten(&mut self, key: &BranchKey, owed: &Arc<OwedForget>) {
         if let Some(entry) = self.branches.get_mut(key)
-            && entry.pending_forget == Some(holder)
+            && entry.pending_forget.as_ref() == Some(owed)
         {
             entry.pending_forget = None;
         }
@@ -112,7 +123,7 @@ impl BranchTable {
         &mut self,
         key: OrderedBranchKey,
         incarnation: u64,
-        pending_forget: Option<Unit>,
+        pending_forget: Option<Arc<OwedForget>>,
     ) {
         let mut entry = BranchTableEntry::live(incarnation);
         entry.pending_forget = pending_forget;
@@ -127,7 +138,7 @@ impl BranchTable {
 
     fn enter(&mut self, key: OrderedBranchKey, entry: BranchTableEntry) {
         let replaced = self.branches.insert(key, entry);
-        self.uncount_draining(replaced);
+        self.uncount_draining(replaced.as_ref());
     }
 
     pub(super) fn drain(&mut self, key: &BranchKey) {
@@ -144,12 +155,12 @@ impl BranchTable {
 
     pub(super) fn remove(&mut self, key: &BranchKey) -> Option<BranchTableEntry> {
         let removed = self.branches.remove(key);
-        self.uncount_draining(removed);
+        self.uncount_draining(removed.as_ref());
         removed
     }
 
     /// Forgets that the branch `gone` drained, when it did, after it left the table.
-    fn uncount_draining(&mut self, gone: Option<BranchTableEntry>) {
+    fn uncount_draining(&mut self, gone: Option<&BranchTableEntry>) {
         if gone.is_some_and(|gone| gone.draining) {
             self.draining = self
                 .draining
@@ -203,7 +214,7 @@ impl BranchTableView {
     }
 
     pub(in crate::runtime) fn entry(&self, key: &BranchKey) -> Option<BranchTableEntry> {
-        self.branches.get(key).copied()
+        self.branches.get(key).cloned()
     }
 
     /// The order in which this table keeps its branches.
@@ -242,14 +253,12 @@ impl BranchTableView {
                     next.branches.insert(key, created);
                 }
                 BranchDecisionKind::Keep => {
-                    let held = next.entry(key.key())?;
-                    if held.incarnation != change.incarnation {
+                    if next.entry(key.key())?.incarnation != change.incarnation {
                         return None;
                     }
                     // A kept branch takes the external origin of the key this change names.
-                    let mut kept = BranchTableEntry::live(change.incarnation);
-                    kept.witnessed = held.witnessed;
-                    next.branches.replace(key, kept);
+                    next.branches
+                        .replace(key, BranchTableEntry::live(change.incarnation));
                 }
                 BranchDecisionKind::Drain => {
                     let entry = next.branches.get_mut(key.key())?;

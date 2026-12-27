@@ -3,8 +3,9 @@
 //! Layer: test harness.
 //! - **Owns.** Which question's answer is enough for a caller, what else than an answer makes a
 //!   table good enough, what a node that missed changes holds once its table is confirmed, which
-//!   partitions a unit asks about, what ends a question whose owner is away or refuses, and when
-//!   whoever lists a partition's branches may go by the table of the node.
+//!   partitions a unit asks about, what ends a question whose owner is away or refuses, when
+//!   whoever lists a partition's branches may go by the table of the node, and the owner's complete
+//!   table as the tests of other modules have it reach a node.
 //! - **Depends on.** The production questions, a partition's owner and follower on two nodes over
 //!   loopback transports, and a node that applies the schedules of a partition transition.
 //! - **Must not know.** What a unit does with the branches it compares with a table.
@@ -17,6 +18,7 @@
 use std::pin::{Pin, pin};
 
 use futures_util::{FutureExt as _, future::join};
+use nervix_interconnect::BranchTableEntryWire;
 use nervix_models::{ParametrizerPartitionEpoch, ResolvedParametrizerPartitions, ScheduledDomain};
 use nervix_primitives::{
     sync::{
@@ -29,6 +31,7 @@ use nervix_primitives::{
 use super::{
     super::{
         follower_tests::{HANG_GUARD, NO_MAINTENANCE_TICK, OwnerAndFollower, by_tenant},
+        tenant_order, test_table_view,
         transition_tests::{
             TestNode, changed_epoch, direct, elsewhere, first_epoch, local, scheduled,
             with_partition_on,
@@ -48,6 +51,74 @@ impl TableConfirmation {
             .wait_for(|asked| *asked > answered)
             .await
             .verified("this confirmation keeps its sender for as long as it is borrowed")
+    }
+}
+
+impl TestBranchPartition {
+    /// The owner brings this node its complete table, which holds `branches` at `version`, as it
+    /// does when this node missed something. It answers whatever was asked before that.
+    pub(in crate::runtime) async fn receive_complete_table(
+        &self,
+        version: u64,
+        branches: impl IntoIterator<Item = (BranchKey, u64)>,
+    ) {
+        let table = test_table_view(self.service.scheduled_owner.clone(), version, branches);
+        self.receive_table(&table).await;
+    }
+
+    /// The same while the branch that `key` has in `incarnation` is leaving the partition, which has
+    /// no other one.
+    pub(in crate::runtime) async fn receive_table_of_a_leaving_branch(
+        &self,
+        version: u64,
+        key: &BranchKey,
+        incarnation: u64,
+    ) {
+        let leaving = BranchTableEntryWire {
+            key: BranchKey::to_remote_key(&Some(key.clone())),
+            incarnation,
+            draining: true,
+        };
+        let table = BranchTableView::replace_from_wire(
+            tenant_order(),
+            self.service.scheduled_owner.clone(),
+            version,
+            vec![leaving],
+        )
+        .assured("the key of a test branch is valid");
+        self.receive_table(&table).await;
+    }
+
+    async fn receive_table(&self, table: &BranchTableView) {
+        let owner = self.service.scheduled_owner.clone();
+        let news = BranchPublicationRequest::ReplaceTable {
+            subject: self.service.subject.clone(),
+            version: table.version,
+        };
+        let held = self
+            .service
+            .take_news(&owner, &news, |_version| async { Ok(table.clone()) })
+            .await
+            .assured("a follower takes the table of the partition's scheduled owner");
+        assert_eq!(held.version, Some(table.version));
+    }
+
+    /// Waits until this node asked the owner about its table and has yet to get the answer.
+    #[cfg(feature = "shuttle")]
+    pub(in crate::runtime) async fn until_asked(&self) {
+        self.service.confirmation.until_unanswered().await;
+    }
+
+    /// Waits until the owner answered every question this node has asked about its table.
+    pub(in crate::runtime) async fn until_answered(&self) {
+        let confirmation = &self.service.confirmation;
+        let last = confirmation
+            .next_question()
+            .checked_sub(1)
+            .assured("questions are numbered from one");
+        timeout(HANG_GUARD, confirmation.until_confirmed(last))
+            .await
+            .expect("the partition's owner answers");
     }
 }
 
