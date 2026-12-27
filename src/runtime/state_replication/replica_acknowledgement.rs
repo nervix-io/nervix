@@ -486,7 +486,7 @@ impl ReplicaAcknowledgementGates {
                     }
                     gate.resolved_by_schedule(
                         scheduled.primary_node.as_ref(),
-                        revision.ownership_base(&NodeUnitRef::new(node.identity(), *unit)),
+                        revision.forced_recovery_base(&NodeUnitRef::new(node.identity(), *unit)),
                     );
                 }
             }

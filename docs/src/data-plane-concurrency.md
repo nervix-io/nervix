@@ -3129,11 +3129,14 @@ already being sent for that unit. A source may remain a replica even when it can
 owner. A departed replica does not hold up recovery when another live node has the saved copy.
 While the destination selects the lifecycle and its branches, later saves may be stored but
 are not confirmed to the former owner. Discarding the preparation wakes those confirmations after
-the staged record is durably removed; they report the newest saved revisions. Installing the new
-schedule durably removes the finished hold and suppresses confirmations to the former owner for
-the replaced checkpoint history. A new leader discards an unpublished predecessor's hold after its
-consensus barrier, but keeps a committed move's hold until installation. Thus a
-later branch save cannot become a confirmed branch whose name is absent from the prepared lifecycle.
+the staged record is durably removed; they report the newest saved revisions. Installing an
+unrelated graph change that leaves the unit's own forced-recovery base fingerprint unchanged keeps
+the pending hold active in memory and on disk; changing the unit itself releases an obsolete hold,
+while installing the committed takeover durably removes the finished hold and suppresses
+confirmations to the former owner for the replaced checkpoint history. A new leader discards an
+unpublished predecessor's hold after its consensus barrier, but keeps a committed move's hold until
+installation. Thus a later branch save cannot become a confirmed branch whose name is absent from
+the prepared lifecycle.
 
 #### What A Replica Already Holds
 

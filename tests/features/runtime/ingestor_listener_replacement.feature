@@ -146,7 +146,7 @@ Feature: An ingestor keeps listening while an alteration replaces its running co
     And the relay subscription does not receive a payload within "1s"
 
     Examples:
-      | nodes | change                                    | allowance                     | alteration                     |
-      | 1     | the subscription changes                  |                               | PATTERN 'switch_{{test_id}}_*' |
-      | 3     | the subscription changes                  |                               | PATTERN 'switch_{{test_id}}_*' |
-      | 1     | the original copy has an input rate limit | RATE LIMIT 10 PER 1s BURST 10 | DECODE USING next_codec        |
+      | nodes | change                                    | allowance                          | alteration                     |
+      | 1     | the subscription changes                  |                                    | PATTERN 'switch_{{test_id}}_*' |
+      | 3     | the subscription changes                  |                                    | PATTERN 'switch_{{test_id}}_*' |
+      | 1     | the original copy has an input rate limit | RATE LIMIT 10 PER 1s BURST 10 SKIP | DECODE USING next_codec        |

@@ -21,8 +21,7 @@ use nervix_models::{
     Assignment, CreateSchema, DomainName, ErrorArmAction, ErrorArmPosition, ErrorArms, Expression,
     FieldName, FieldScope, HttpResponseOutcome, IngestorMetadataDeclaration, MessageErrorClass,
     Model, ModelIndex, ModelKind, ModelName, NodeParametrization, ParametrizerName,
-    ProcessorOutputs, RateLimitHandling, RelayName, RouteConstruction, SchemaName,
-    StructuredMessageError,
+    ProcessorOutputs, RelayName, RouteConstruction, SchemaName, StructuredMessageError,
 };
 use nervix_primitives::sync::StdArc;
 use nervix_vm::{
@@ -193,6 +192,20 @@ pub(in crate::registry) fn validate_model_error_arms(
             };
             let rowless = ingestor_rowless_classes(&node.input);
             arms.node(&node.error_arms, &rowless, schemas, None)?;
+            if !node.input.rate_limits().has_skip() {
+                for (position, arm) in node.error_arms.numbered() {
+                    if arm.class
+                        == nervix_models::ErrorClassSelector::Class(MessageErrorClass::THROTTLED)
+                    {
+                        return Err(Report::new(RegistryError::ThrottledErrorArmRequiresSkip {
+                            domain: domain.clone(),
+                            node: identifier.clone(),
+                            list: ErrorArmList::Node,
+                            arm: position,
+                        }));
+                    }
+                }
+            }
             arms.outputs(&node.output_routes, schemas, None)
         }
         Model::Reingestor(node) => {
@@ -434,11 +447,8 @@ fn ingestor_rowless_classes(input: &nervix_models::IngestorInput) -> Vec<Message
     // A payload costing more than a clause's burst is refused before it becomes rows.
     if !clauses.is_empty() {
         classes.push(MessageErrorClass::LIMIT);
-        let handling = nervix_models::IngestorEntityCapabilities::of(input.entity_kind())
-            .rate_limit
-            .handling(input.delivery_kind());
-        // A source read budget cannot know the exact charge of a measured payload.
-        if measured || handling == Some(RateLimitHandling::Throttle) {
+        // Only a SKIP clause consumes excess messages as THROTTLED errors.
+        if input.rate_limits().has_skip() {
             classes.push(MessageErrorClass::THROTTLED);
         }
     }
@@ -1436,7 +1446,7 @@ mod tests {
         .expect("without a RATE LIMIT every limit error of an ingestor names its row");
 
         let error = applied(ingestor_with(
-            "RATE LIMIT 2 OF payload.rows PER 1s BURST 4",
+            "RATE LIMIT 2 OF payload.rows PER 1s BURST 4 SKIP",
             "ON LIMIT ERROR SEND TO raw SET id = input.id, class = error.class",
             false,
         ))
@@ -1457,6 +1467,51 @@ mod tests {
         assert_eq!(*arm, ErrorArmPosition::of_index(0));
         assert_eq!(*scope, "input");
         assert_eq!(*class, MessageErrorClass::LIMIT);
+
+        let throttled_without_limit = applied(ingestor_with("", "ON THROTTLED ERROR DROP", false))
+            .expect_err("ON THROTTLED ERROR requires a SKIP clause");
+        assert!(
+            matches!(
+                throttled_without_limit.current_context(),
+                RegistryError::ThrottledErrorArmRequiresSkip { .. }
+            ),
+            "{throttled_without_limit:?}"
+        );
+        applied(ingestor_with(
+            "RATE LIMIT 2 OF payload.rows PER 1s BURST 4 SKIP",
+            "ON THROTTLED ERROR DROP",
+            false,
+        ))
+        .expect("ON THROTTLED ERROR is accepted when a SKIP clause is written");
+
+        let kafka_pause_only = vec![
+            parsed("CREATE SCHEMA event (id I64);"),
+            parsed("CREATE WIRE JSON SCHEMA event_wire MODE STRICT (id INTEGER);"),
+            parsed(
+                "CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;",
+            ),
+            parsed("CREATE RELAY out SCHEMA event UNPARAMETRIZED;"),
+            parsed("CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };"),
+            parsed(
+                "CREATE KAFKA TOPIC INGESTOR handling FROM broker TOPIC 'events' OFFSET BY DOMAIN \
+                 MODE NO ACK RATE LIMIT 2 PER 1s BURST 2 PAUSE ON QUIESCE SUSPEND DECODE USING \
+                 event_codec ON THROTTLED ERROR DROP TO out INHERIT ALL UNPARAMETRIZED FLUSH \
+                 IMMEDIATE;",
+            ),
+        ];
+        let pause_only_error = Registry::new()
+            .apply_batch(
+                &DomainName::parse("default").expect("valid domain"),
+                kafka_pause_only,
+            )
+            .expect_err("PAUSE-only ingestor must refuse ON THROTTLED ERROR");
+        assert!(
+            matches!(
+                pause_only_error.current_context(),
+                RegistryError::ThrottledErrorArmRequiresSkip { .. }
+            ),
+            "{pause_only_error:?}"
+        );
     }
 
     #[test]
