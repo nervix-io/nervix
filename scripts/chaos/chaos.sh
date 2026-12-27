@@ -37,6 +37,7 @@ Usage:
   just chaos run graceful-stop --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-intake --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-rate-limit --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run rate-limit-skip --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-poll --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run alteration-handover --image IMAGE [--nodes 1|3] [--replaces KIND]
       [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -64,6 +65,7 @@ Usage:
   just chaos run relocated-chain --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-timers --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run unplaced-reader --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run prometheus-exposition --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run observed-handoff --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-partition --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-rows --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -256,6 +258,7 @@ stopped-intake  A domain STOP while an unacknowledged Kafka source has read a pa
                 every record exactly once, no error event, and a STOP answer that reports no cut
                 topologies: one-node (--nodes 1), three-node (--nodes 3, default)
 stopped-rate-limit  An excess Kafka payload is refused at intake, and admitted orders survive a domain STOP.
+rate-limit-skip  A Kafka reader with a SKIP clause through planned STOP/START, ALTER and owner crash.
 stopped-poll  A domain STOP while an unacknowledged Prometheus source still reads the answer to a
               poll, and nothing else is in motion, then a START, judged strictly: every sample exactly
               once, no error event, and a STOP answer that reports no cut
@@ -350,6 +353,11 @@ moved-timers  Planned moves of a window while its results fall due, one after an
 unplaced-reader  Records arrive from acknowledged and unacknowledged Kafka sources while no node may
                  run the relay's emitter (survivors cordoned and emitter node stopped), then a node
                  is uncordoned and every record must arrive exactly once (three-node)
+prometheus-exposition  Kafka rows drive a PROMETHEUS EXPOSITION EMITTER while an interval scraper
+                       queries every node's Prometheus endpoint across a Pumba SIGKILL and restart
+                       of the emitter owner; verifies the family moves to a survivor, the counter
+                       resets exactly once, no node exposes two copies, and no live scrape fails
+                       (three-node)
 observed-handoff  A committed change that moves a running Kafka reader to other nodes over slow links
                   while the leader observes the reader's topic again, judged by an exact delivery
                   ledger (three-node)
@@ -517,7 +525,7 @@ case "${command_name}" in
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | second-growth | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows | crowded-links | crowded-sender)
+            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | second-growth | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows | crowded-links | crowded-sender)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             slow-replica | interrupted-copy | stale-claim | interrupted-takeover | long-catalog)
@@ -533,7 +541,7 @@ case "${command_name}" in
                 | held-rows | resumed-owner | lost-relay-owner | moved-relay-order | reset-moving-keys | backup-moving-keys)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            moved-timers | stopped-timers | unplaced-reader)
+            moved-timers | stopped-timers | unplaced-reader | prometheus-exposition)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             *)

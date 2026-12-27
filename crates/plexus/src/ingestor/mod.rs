@@ -287,19 +287,19 @@ where
     choice(operations).boxed()
 }
 
-/// `SET RATE LIMIT <clause> …` and `DROP RATE LIMIT` where the pair `S` can hold its source or
-/// throttle excess payloads. Elsewhere both are refused by name and never offered.
+/// `SET RATE LIMIT <clause> …` and `DROP RATE LIMIT` where the pair `S` accepts `RATE LIMIT` in
+/// at least one delivery mode. Elsewhere both are refused by name and never offered.
 fn rate_limit_operations<'src, S>()
 -> Vec<Boxed<'src, 'src, &'src [Token], AlterIngestorOperation<S>, extra::Err<ParseError<'src>>>>
 where
     S: IngestorEntityModel + Clone + 'src,
 {
     let refusal = match IngestorEntityCapabilities::of(S::KIND).rate_limit {
-        RateLimitDeclaration::Held
-        | RateLimitDeclaration::HeldIn(_)
-        | RateLimitDeclaration::Throttled => {
+        RateLimitDeclaration::PauseAndSkip
+        | RateLimitDeclaration::PauseIn { .. }
+        | RateLimitDeclaration::SkipOnly { .. } => {
             let set = kw(Identifier::Set)
-                .ignore_then(delivery::rate_limit_sequence())
+                .ignore_then(delivery::rate_limit_sequence_for::<S>())
                 .map(|limits| AlterIngestorOperation::SetRateLimit { limits });
             let drop = kw(Identifier::Drop)
                 .ignore_then(kw_phrase2(Identifier::Rate, Identifier::Limit))

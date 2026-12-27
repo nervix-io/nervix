@@ -1332,8 +1332,12 @@ The destination first waits for the execution schedule it validates to finish in
 the recovery's budget, the committed `OWNERSHIP_FORCED_RECOVERY_BUDGET` (five seconds by default). Lifecycle
 state can be published before the graph, so recovery also orders its schedule read after local
 application completes. A missing startup execution is a wait for installation, rather than evidence
-that the replica lacks checkpoints. An installed schedule with a different fingerprint still
-refuses preparation.
+that the replica lacks checkpoints. Validation compares the unit-scoped forced-recovery base
+fingerprint — the unit's own node definition, schema fingerprint, parametrization, partition
+transition, placement, move history and guest-state generations — so a destination or live source
+replica lagging behind an unrelated graph change can still prepare failover for an unchanged unit.
+An installed schedule whose fingerprint for the failing-over unit itself differs still refuses
+preparation and retries as a passed budget instead of resetting saved state.
 
 The budget is the ceiling of the whole recovery attempt, and its expiry never resets state a live
 node still holds. When the connection to a live replica breaks while the destination asks it to
@@ -1642,6 +1646,14 @@ can take returns to its emitter, because only a consumer that attaches could mov
 holds it for a retry, and the save cuts it as held work rather than waiting for a consumer. An
 attached upstream ingestor may replay after restart, including a batch whose application effect
 happened but whose ACK was lost. No durable consumer cursor is restored.
+
+A `PROMETHEUS EXPOSITION` emitter finishes with `NothingHeld` during node drain, stop, or domain
+teardown, because each publish updates its in-memory series and republishes its snapshot before
+returning. Closing the emitter clears its published snapshot and unregisters its collector from the
+endpoint's exposition registry before subsequent scrapes read it, so a scrape never observes a
+family of an emitter that ended. Series are not persisted across failover or restart: the new owner
+and a restarted domain start from empty (counters reset to zero), and a restarted non-owner answers
+`503` before routes install and an empty `200` exposition afterwards.
 
 An HTTP emitter force-flushes its collected records into one request per eligible record, then
 waits for each request's answer: its complete final response headers, or its whole body where an
