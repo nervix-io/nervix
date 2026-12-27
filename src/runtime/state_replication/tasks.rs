@@ -1317,10 +1317,13 @@ impl Runtime {
                 if !(old_owner && new_owner) {
                     return None;
                 }
-                let start_version = domains
-                    .and_then(|committed| committed.get(&unit.entity.domain))
-                    .map(|state| state.start_version)
-                    .unwrap_or_else(|| self.identity_start_version(&unit.entity.domain));
+                let start_version = if let Some(committed) = domains
+                    && let Some(state) = committed.get(&unit.entity.domain)
+                {
+                    state.start_version
+                } else {
+                    self.identity_start_version(&unit.entity.domain)
+                };
                 let identity = ScheduledStateIdentity {
                     schema_fingerprint: Self::state_schema_fingerprint(desired_node, start_version),
                     inferencer_model: desired_node.inferencer_model,

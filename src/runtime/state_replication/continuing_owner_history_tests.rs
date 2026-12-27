@@ -16,7 +16,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::atomic::Ordering,
     time::Duration,
 };
 
@@ -35,7 +34,11 @@ use nervix_models::{
     Unit,
 };
 use nervix_primitives::{
-    sync::{Arc, mpsc, watch},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc, watch,
+    },
     task::JoinHandle,
     time::{sleep, timeout},
 };
@@ -79,8 +82,8 @@ struct ConnectedPair {
     replica_cluster: Arc<ClusterHandle>,
     owner_transport: Transport,
     replica_transport: Transport,
-    drop_acks_before: Arc<std::sync::atomic::AtomicU64>,
-    drop_offers_before: Arc<std::sync::atomic::AtomicU64>,
+    drop_acks_before: Arc<AtomicU64>,
+    drop_offers_before: Arc<AtomicU64>,
     observed_offers: mpsc::UnboundedReceiver<StateCheckpointAvailable>,
     pumps: Vec<JoinHandle<()>>,
     _owner_dir: TempDir,
@@ -137,8 +140,8 @@ impl ConnectedPair {
         owner_transport.replace_live_nodes(&live);
         replica_transport.replace_live_nodes(&live);
 
-        let drop_acks_before = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let drop_offers_before = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let drop_acks_before = Arc::new(AtomicU64::new(0));
+        let drop_offers_before = Arc::new(AtomicU64::new(0));
         let (offer_tx, observed_offers) = mpsc::unbounded_channel();
 
         let owner_pump = Self::spawn_owner_pump(
@@ -261,7 +264,7 @@ impl ConnectedPair {
     fn spawn_owner_pump(
         runtime: Runtime,
         mut incoming: IncomingEnvelopes,
-        drop_acks_before: Arc<std::sync::atomic::AtomicU64>,
+        drop_acks_before: Arc<AtomicU64>,
     ) -> JoinHandle<()> {
         nervix_primitives::task::spawn(async move {
             while let Some(msg) = incoming.recv().await {
@@ -292,7 +295,7 @@ impl ConnectedPair {
     fn spawn_replica_pump(
         runtime: Runtime,
         mut incoming: IncomingEnvelopes,
-        drop_offers_before: Arc<std::sync::atomic::AtomicU64>,
+        drop_offers_before: Arc<AtomicU64>,
         offer_tx: mpsc::UnboundedSender<StateCheckpointAvailable>,
     ) -> JoinHandle<()> {
         nervix_primitives::task::spawn(async move {
