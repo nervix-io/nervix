@@ -1134,6 +1134,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/new-keys-self-test.sh"
 "${script_dir}/late-switch-self-test.sh"
 "${script_dir}/grown-topic-self-test.sh"
+"${script_dir}/restarted-partition-self-test.sh"
 "${script_dir}/reset-moving-keys-self-test.sh"
 "${script_dir}/backup-moving-keys-self-test.sh"
 "${script_dir}/paused-endpoint-self-test.sh"

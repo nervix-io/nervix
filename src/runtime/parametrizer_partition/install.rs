@@ -336,6 +336,7 @@ impl Runtime {
             .transition
             .as_ref()
             .map(|transition| transition.epoch);
+        let mut restored_given = Vec::new();
         if let Some(former) = former {
             for BranchSnapshotEntry {
                 key,
@@ -380,6 +381,9 @@ impl Runtime {
                 let Some(key) = owner.table.ordered(key) else {
                     return Err(Report::new(BranchOwnershipError::Restore));
                 };
+                if let Some(given) = branch.given {
+                    restored_given.push((key.key().clone(), given));
+                }
                 owner.restore_entry(key, last_ingestion, incarnation);
             }
             owner.registry.set_version(lsm);
@@ -401,7 +405,32 @@ impl Runtime {
             self.release_restored_branch_lru_snapshot(restored);
         }
         if let Some(unit) = partition.transition.clone() {
-            owner.transition = Some(OwnerTransition::begin(self, subject, unit, &owner.registry));
+            let current_units = unit.current.units();
+            let mut given = Vec::new();
+            let mut dropped_given = false;
+            for (key, entry) in restored_given {
+                let branch = Some(key.clone());
+                let valid = current_units.contains(&entry.claimant)
+                    && unit.misplaces(&branch)
+                    && !(unit.current.is_inherited() && unit.shows_place_here(&key));
+                if valid {
+                    owner.table.drain(&key);
+                    given.push((key, entry));
+                } else {
+                    dropped_given = true;
+                }
+            }
+            if dropped_given && former.is_none() {
+                owner.renew_registry();
+                owner.table.version = owner.registry.version();
+            }
+            owner.transition = Some(OwnerTransition::begin_with_given(
+                self,
+                subject,
+                unit,
+                &owner.registry,
+                given,
+            ));
         }
         if let Some(former) = former {
             owner.continue_claims(former);

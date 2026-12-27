@@ -1580,9 +1580,9 @@ impl ProcessorPartitionMoves {
     fn keeps_branch(
         &mut self,
         context: &ProcessorRuntimeContext,
-        instances: &ProcessorBranches,
+        instances: &mut ProcessorBranches,
         key: &Option<BranchKey>,
-        slot: &ProcessorBranchSlot,
+        live: bool,
         step: PartitionClaimStep,
     ) -> bool {
         let (Some(branch), Some(incarnation)) = (key, instances.incarnation_of(key)) else {
@@ -1598,7 +1598,15 @@ impl ProcessorPartitionMoves {
         );
         // Input of the key that waits here confirms it once it is located.
         let unconfirmed = self.holdings.needs_confirmation(key) && !self.claimant.is_moving(branch);
-        if kept && unconfirmed && slot.live().is_some() {
+        if kept && unconfirmed && live {
+            let own = self.transition.unit;
+            if let Some(in_use) =
+                context
+                    .runtime_handle
+                    .key_in_use(&context.domain, &self.transition, own, branch)
+            {
+                instances.replace_key(Some(in_use.key));
+            }
             self.holdings.confirmed_here(key);
             self.publish();
         }
@@ -2283,13 +2291,10 @@ pub(super) fn begin_holder_step(
     let stays = match slot.as_ref() {
         ProcessorBranchSlot::Changing { .. } => false,
         ProcessorBranchSlot::Live(_) if moves.is_replacing(&request.key) => false,
-        _ => moves.keeps_branch(
-            context,
-            instances,
-            &request.key,
-            slot.as_ref(),
-            request.step.kind(),
-        ),
+        _ => {
+            let live = slot.live().is_some();
+            moves.keeps_branch(context, instances, &request.key, live, request.step.kind())
+        }
     };
     if stays {
         return nothing_to_take(moves, instances, request.step);
