@@ -221,7 +221,7 @@ fn a_reset_reaches_a_moving_key_in_the_unit_that_holds_it() {
                 Some((*key).clone()),
                 Timestamp::from_unix_nanos(1_000),
                 1,
-                ProcessorBranchSlot::Changing,
+                ProcessorBranchSlot::Changing { claimed_copy: None },
             );
         }
         instances
@@ -362,6 +362,7 @@ async fn a_branch_task_ends_with_the_handle_its_processor_task_holds() {
         task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
         continued_copy: None,
         claimed: None,
+        claimed_copy: None,
     };
 
     drop(entry);
@@ -412,6 +413,7 @@ async fn waiting_branch_task_for_test(
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_copy: None,
             claimed: None,
+            claimed_copy: None,
         },
         has_ended,
     )
@@ -554,6 +556,7 @@ mod accepted_work_shuttle {
                                 drop(instances.insert_restored(successor, at, 2,
                                     ProcessorBranchSlot::Released(crate::runtime::processor_partition_moves::ReleasedProcessorBranch {
                                         last_activity: at, incarnation: 2, checkpoints: Vec::new(),
+                                        claimed_copy: None,
                                         start: holder_start(1),
                                     })));
                                 let evicted =
@@ -1041,6 +1044,7 @@ async fn processor_dispatch_hands_dequeued_work_into_branch_mailbox() {
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_copy: None,
             claimed: None,
+            claimed_copy: None,
         }),
     );
 
@@ -1119,6 +1123,7 @@ async fn accepted_processor_input_records_branch_activity_at_its_own_domain_time
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_copy: None,
             claimed: None,
+            claimed_copy: None,
         }),
     );
     let domain_clock = runtime
@@ -1643,7 +1648,7 @@ async fn run_junction_branch(
     runtime: Runtime,
     domain: DomainName,
     branch: BranchRuntime,
-    input: mpsc::Receiver<BranchTaskInput>,
+    input: mpsc::Receiver<Box<BranchTaskInput>>,
     commands: mpsc::Receiver<ProcessorBranchCommand>,
 ) {
     let processor = named::<ModelName>("route_orders");
@@ -1653,6 +1658,7 @@ async fn run_junction_branch(
     let identity = ProcessorBranchRunIdentity {
         processor,
         incarnation: 1,
+        claimed_copy: None,
     };
     let commands = BranchCommands::new(
         &context,
@@ -2368,14 +2374,14 @@ mod waiting_for_required_state {
             );
             self.task
                 .input
-                .send(BranchTaskInput {
+                .send(Box::new(BranchTaskInput {
                     input: ProcessorBranchInput {
                         relay: self.input.clone(),
                         batch,
                         work: NodeQuiesceWorkGuard::begin(counters),
                     },
                     report: None,
-                })
+                }))
                 .await
                 .expect("the branch takes input until it is stopped");
             completion
@@ -2515,14 +2521,14 @@ mod owed_activity_reports {
             );
             self.task
                 .input
-                .send(BranchTaskInput {
+                .send(Box::new(BranchTaskInput {
                     input: ProcessorBranchInput {
                         relay: self.input.clone(),
                         batch,
                         work: NodeQuiesceWorkGuard::begin(counters),
                     },
                     report,
-                })
+                }))
                 .await
                 .expect("the branch takes input until it is stopped");
             completion

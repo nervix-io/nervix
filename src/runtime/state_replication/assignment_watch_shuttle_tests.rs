@@ -66,6 +66,7 @@ fn listing(branch: Option<BranchKey>, generation: WasmStateGeneration) -> Checkp
             },
             lineage: CheckpointLineage::new(0),
             lsm: 1,
+            awaited: false,
         }],
         more: false,
     })

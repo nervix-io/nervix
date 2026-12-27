@@ -293,7 +293,7 @@ impl Runtime {
                     PersistedRuntimeStateEntry {
                         lineage,
                         lsm: 0,
-                        payload: encode_branch_lru_snapshot(&[]).map_err(|error| {
+                        payload: encode_branch_lru_snapshot(&[], None).map_err(|error| {
                             OwnershipHandoffError::checkpoint(error.to_string())
                         })?,
                     },

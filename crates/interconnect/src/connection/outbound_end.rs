@@ -84,9 +84,12 @@ impl TransportState {
     }
 
     /// Wait until every stream a retired connection still carries has ended: its retirement, a
-    /// rotation or a departure, costs those streams nothing. Only a forced close, at the end of
-    /// the shutdown budget, cuts them.
+    /// rotation or a departure, costs those streams nothing. Long-lived streams (such as the relay
+    /// acknowledgement stream) watch `connection.draining` so they end cleanly instead of holding
+    /// the drain open indefinitely. Only a forced close, at the end of the shutdown budget, cuts
+    /// streams that do not finish on their own.
     async fn drain_outbound_connection(&self, connection: &ClientConnection) {
+        connection.draining.cancel();
         if connection.closed.is_cancelled() {
             return;
         }

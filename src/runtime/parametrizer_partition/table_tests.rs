@@ -45,9 +45,11 @@ const CUSTOMERS: usize = 9;
 const LIMIT: NonZeroUsize = nonzero!(4_usize);
 const TTL: u8 = 3;
 
-/// The partition of these tests, and the one it takes branches over from.
+/// The partition of these tests, the one it takes branches over from, and the one that takes
+/// branches over from it.
 const PARTITION: Unit = Unit::partition(1);
 const FORMER: Unit = Unit::partition(3);
+const NEXT: Unit = Unit::partition(2);
 
 /// A customer with a branch of its own. Two of them compare as their keys do: by the tenant first,
 /// which the schema declares first, although `area` comes first by name.
@@ -176,13 +178,13 @@ enum Step {
         partition: u32,
         asks: bool,
     },
-    /// Another partition takes the customer's branch over, if this one held it since before the
+    /// [`NEXT`] takes the customer's branch over, if this partition held it since before the
     /// topic got more partitions.
     Release {
         #[generator(0..CUSTOMERS)]
         customer: usize,
     },
-    /// Another partition goes on with the customer's branch, and has this one forget it.
+    /// [`NEXT`] goes on with the customer's branch, and has this partition forget it.
     Forget {
         #[generator(0..CUSTOMERS)]
         customer: usize,
@@ -279,7 +281,7 @@ impl Partition {
             } => self.record(Customer::numbered(customer), partition, asks),
             Step::Release { customer } => {
                 let customer = Customer::numbered(customer);
-                let (_, change) = self.owner.release(&self.key(customer));
+                let (_, change) = self.owner.release(&self.key(customer), NEXT);
                 if change.is_some() {
                     self.given.insert(customer);
                 }
@@ -305,13 +307,16 @@ impl Partition {
                     self.taken.insert(customer);
                     let key = ordered(key);
                     let last = at(self.now);
-                    Some(self.owner.admit_claimed(key, last, incarnation, FORMER))
+                    let holders = vec![FORMER];
+                    Some(self.owner.admit_claimed(key, last, incarnation, holders))
                 }
             }
             Step::Forgotten { customer } => {
                 let customer = Customer::numbered(customer);
                 let key = self.key(customer);
-                self.owner.table.confirm_forgotten(&key, FORMER);
+                if let Some(owed) = self.owner.table.owed_forget(&key).cloned() {
+                    self.owner.table.confirm_forgotten(&key, &owed);
+                }
                 self.taken.remove(&customer);
                 None
             }
@@ -381,7 +386,8 @@ impl Partition {
             let held = registered.get(&customer).map(|held| held.incarnation);
             assert_eq!(entry, held, "the incarnation of {customer:?}");
             assert_eq!(table.is_draining(&key), self.given.contains(&customer));
-            assert_eq!(table.awaits_forget(&key), self.taken.contains(&customer));
+            let owed = table.owed_forget(&key).is_some();
+            assert_eq!(owed, self.taken.contains(&customer));
         }
         assert_eq!(table.draining(), self.given.len());
 

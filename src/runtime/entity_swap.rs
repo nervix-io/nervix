@@ -621,7 +621,13 @@ impl Runtime {
         for unit in self.running_ingestor_units(domain, &ingestor) {
             nervix_primitives::task::consume_budget().await;
             self.keep_ingestor_listener(context.revision, &ingestor, unit, context.local_node_id);
-            self.stop_ingestor_unit(domain, &ingestor, unit, RouteStop::Finish)
+            let route_stop = Self::ingestor_swap_route_stop(
+                context.revision,
+                &ingestor,
+                unit,
+                context.local_node_id,
+            );
+            self.stop_ingestor_unit(domain, &ingestor, unit, route_stop)
                 .await
                 .change_context_lazy(build)?;
             journal.step(step).record_stopped(unit);
@@ -648,6 +654,7 @@ impl Runtime {
         domain: &DomainName,
         entity: &NodeRef,
         revision: &ExecutionRevision,
+        local_node_id: Option<&ClusterNodeName>,
         journal: &mut EntitySwapJournal,
     ) -> error_stack::Result<(), RuntimeError> {
         let build = || RuntimeError::build_domain_execution(domain);
@@ -714,10 +721,11 @@ impl Runtime {
                 entrypoints: old_entrypoints,
             }
         };
+        let route_stop = Self::reingestor_swap_route_stop(revision, entity, local_node_id);
         // A route that waits for the owner of a branch's partition holds up the task that feeds it,
         // so each route learns of its stop first.
         for route in &old_entrypoints {
-            route.begin_stop(RouteStop::Finish);
+            route.begin_stop(route_stop);
         }
         // The tasks end first: what they flush goes to the routes, which finish it afterwards.
         for task in old_tasks {
@@ -726,7 +734,7 @@ impl Runtime {
         }
         for runtime in old_entrypoints {
             nervix_primitives::task::consume_budget().await;
-            runtime.stop(RouteStop::Finish).await;
+            runtime.stop(route_stop).await;
         }
         Ok(())
     }

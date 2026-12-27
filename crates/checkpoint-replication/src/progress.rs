@@ -62,8 +62,8 @@ trait RevisionLedger {
         nervix_lint,
         nervix::context(
             recurring,
-            reason = "each announcement step looks up what a replica reported in the caller-owned \
-                      ledger"
+            reason = "each announcement step or look at the replicas reads one replica's revision \
+                      in the caller-owned ledger"
         )
     )]
     fn held(&self, replica: &Self::Replica) -> Option<u64>;
