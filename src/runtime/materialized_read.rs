@@ -79,6 +79,7 @@ impl Iterator for MaterializedGenerationRead {
                     _identity: None,
                     branch: record.branch.clone(),
                     row: record.row.clone(),
+                    standing: record.standing,
                 })
             }
         }
@@ -581,6 +582,7 @@ impl Runtime {
                     _identity: None,
                     branch: record.branch,
                     row: record.row,
+                    standing: record.standing,
                 }));
             }
         }
@@ -930,6 +932,13 @@ impl Runtime {
             in_readers_unit: bool,
             /// Whether the row lies in the unit of the partition its record came from.
             own_unit: bool,
+            /// How the holding unit came to hold its copy in that epoch (`Claimed > Begun >
+            /// Retained`), matching [`Runtime::locate_partition_key`].
+            standing: nervix_models::InheritedCopyStanding,
+            /// Final deterministic tie-breaker when the reader itself names a partition. A read
+            /// that names no partition (`current.is_none()`) leaves equal-standing copies
+            /// ambiguous.
+            tie_break: Option<Unit>,
         }
         struct Candidate {
             record: MaterializedGenerationRecord,
@@ -1030,6 +1039,8 @@ impl Runtime {
                 epoch: origin.map(|origin| origin.epoch),
                 in_readers_unit: current == Some(unit),
                 own_unit: partitioning.unit_of(&record.branch).ok() == Some(unit),
+                standing: record.standing,
+                tie_break: current.map(|_| unit),
             };
             match &selected {
                 Some(previous) if previous.fit > fit => {}
@@ -1374,6 +1385,7 @@ impl Runtime {
                 _identity: None,
                 branch: record.branch,
                 row: record.row,
+                standing: record.standing,
             }))
     }
 
@@ -1625,6 +1637,7 @@ mod tests {
                     "payload".to_string(),
                     RuntimeValue::String("p".repeat(512 * 1024)),
                 )]),
+                standing: Default::default(),
             })
             .collect::<Vec<_>>();
         let schema = rows[0].row.arrow_schema();

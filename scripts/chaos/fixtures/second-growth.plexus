@@ -1,0 +1,131 @@
+BEGIN;
+
+// The graph of the second-growth scenario: a Kafka topic grows twice while every customer is active
+// in both its former and its new partition after the first growth. A deduplicator remembers which
+// orders each customer already accepted, and a materialized relay remembers the last order written
+// in each partition. After the second growth, each customer's third partition must pick the
+// new-partitioning branch from the first growth without stalling, drop a repeat of an order that
+// branch remembers, and read that branch's materialized row.
+
+CREATE SCHEMA second_order (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  order_name STRING,
+  placed_first STRING,
+  read_from I64
+);
+CREATE SCHEMA second_key (
+  branch_name STRING
+);
+CREATE SCHEMA second_order_name (
+  order_name STRING
+);
+CREATE SCHEMA second_row (
+  branch_name STRING,
+  order_name STRING
+);
+CREATE SCHEMA second_delivery (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  order_name STRING,
+  placed_first STRING,
+  read_from I64,
+  row_order STRING
+);
+
+CREATE WIRE JSON SCHEMA second_order_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  order_name STRING,
+  placed_first STRING,
+  read_from INTEGER
+);
+CREATE WIRE JSON CODEC second_order_json
+  FROM WIRE SCHEMA second_order_wire
+  TO SCHEMA second_order;
+CREATE WIRE JSON SCHEMA second_delivery_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  order_name STRING,
+  placed_first STRING,
+  read_from INTEGER,
+  row_order STRING
+);
+CREATE WIRE JSON CODEC second_delivery_json
+  FROM WIRE SCHEMA second_delivery_wire
+  TO SCHEMA second_delivery;
+
+CREATE PARAMETRIZER by_second_key SCHEMA second_key TTL 1h PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+CREATE RELAY second_arrived SCHEMA second_order PARAMETRIZED BY by_second_key CAPACITY 16;
+CREATE RELAY second_accepted SCHEMA second_order PARAMETRIZED BY by_second_key CAPACITY 16;
+CREATE RELAY second_rows SCHEMA second_row PARAMETRIZED BY by_second_key CAPACITY 16 WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+CREATE RELAY second_delivered SCHEMA second_delivery PARAMETRIZED BY by_second_key CAPACITY 16;
+
+CREATE KAFKA CLIENT second_source
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  };
+CREATE KAFKA CLIENT second_destination
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+CREATE KAFKA TOPIC INGESTOR second_in
+  FROM second_source TOPIC 'chaos_second_growth_input' OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION MODE NO ACK ON QUIESCE SUSPEND
+  DECODE USING second_order_json
+  TO second_arrived
+    INHERIT ALL
+    PARAMETRIZED BY by_second_key SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE DEDUPLICATOR second_dedup
+  FROM second_arrived
+  ATTACHED
+  DEDUPLICATE ON SCHEMA second_order_name
+  INHERIT order_name
+  MAX TIME 1h
+  PARAMETRIZED BY by_second_key
+  TO second_accepted
+    INHERIT ALL
+    FLUSH IMMEDIATE;
+
+// Rounds 0, 1 and 2 write each partition's materialized row so both epoch-2 copies hold distinct
+// values. Round 5 writes once on the third partition after round 4 has read the carried row, so
+// the materialized relay claims the winning copy, forgets the outdated copy, and lets epoch 3 end.
+CREATE JUNCTION second_note
+  FROM second_arrived
+  ATTACHED
+  FILTER WHERE input.sequence = 0 OR input.sequence = 1 OR input.sequence = 2 OR input.sequence = 5
+  PARAMETRIZED BY by_second_key
+  TO second_rows
+    INHERIT branch_name, order_name
+    FLUSH IMMEDIATE;
+
+// Every accepted order leaves with the order its customer's materialized row names.
+CREATE JUNCTION second_recall
+  FROM second_accepted
+  ATTACHED
+  PARAMETRIZED BY by_second_key
+  USING MATERIALIZED STATE second_rows DEFAULT { branch_name = 'forgotten', order_name = 'forgotten' }
+  TO second_delivered
+    INHERIT ALL
+    SET row_order = relay_state.second_rows.order_name
+    FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER second_out
+  FROM second_delivered
+  INSTANCES PER PARTITION
+  ATTACHED
+  TO second_destination TOPIC 'chaos_second_growth_output'
+    MODE ACK SEQUENTIAL ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING second_delivery_json
+    PARTITION FROM BRANCH
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;

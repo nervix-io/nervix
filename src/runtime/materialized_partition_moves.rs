@@ -41,7 +41,8 @@ use nervix_interconnect::{
     ReleasedKey, ReleasedRow, RemoteOperationFailure, RemoteOperationSubject,
 };
 use nervix_models::{
-    DomainName, DomainNodeRef, DomainNodeUnitRef, HolderStart, NodeRef, PartitionEpochNumber, Unit,
+    DomainName, DomainNodeRef, DomainNodeUnitRef, HolderStart, InheritedCopyStanding, NodeRef,
+    PartitionEpochNumber, Unit,
 };
 use nervix_primitives::sync::{Arc, CancellationToken, DropGuard, StdArc, mpsc, watch};
 use nervix_recovery::NoReceiver as _;
@@ -387,7 +388,7 @@ impl MaterializedPartitionMoves {
     pub(super) fn begin<'a>(
         runtime: &Runtime,
         moving: MovingRelayUnit,
-        held: impl IntoIterator<Item = &'a Option<BranchKey>>,
+        held: impl IntoIterator<Item = (&'a Option<BranchKey>, InheritedCopyStanding)>,
         commands: mpsc::Sender<RelayStateCommand>,
         capacity: usize,
     ) -> Self {
@@ -403,8 +404,13 @@ impl MaterializedPartitionMoves {
             transition.unit,
         );
         let forgets = ForgetAdmission::of(runtime, unit.clone());
-        let holdings =
-            HoldingsTracker::begin(runtime, unit, &transition, held.into_iter().cloned());
+        let holdings = HoldingsTracker::begin(
+            runtime,
+            unit,
+            &transition,
+            held.into_iter()
+                .map(|(key, standing)| (key.clone(), standing)),
+        );
         let offers = (transition.current.is_inherited() && holdings.holds_misplaced()).then(|| {
             PartitionKeyOffers::begin(runtime, &domain, entity.clone(), transition.clone(), None)
         });
@@ -905,10 +911,14 @@ impl MaterializedPartitionMoves {
             // must not make the offered row's holder forget before the replicas have that row.
             if let Some(end) = offer_end {
                 let taken = TakenOver::within(state.placement().clone(), revision);
-                let page = ForgetPage::of(&key, copies.holder);
+                let in_order = copies
+                    .into_forget_order(self.transition.unit)
+                    .into_iter()
+                    .map(|holder| ForgetPage::of(&key, holder))
+                    .collect();
                 self.spawn_forgets(
                     runtime,
-                    vec![page],
+                    in_order,
                     taken,
                     ForgetAwaitedBy::Transition,
                     Some(end),
@@ -1864,7 +1874,7 @@ mod tests {
                 transition,
                 saves,
             };
-            self.state.read().with_held_keys(|held| {
+            self.state.read().with_held_standings(|held| {
                 MaterializedPartitionMoves::begin(&self.runtime, moving, held, commands, 4)
             })
         }
