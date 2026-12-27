@@ -7,10 +7,11 @@
 //! hold or claim the key.
 //!
 //! Layer: data plane.
-//! - **Owns.** Tracking which claimant units have an in-flight takeover check, grouping resting
-//!   misplaced branches by claimant unit, running each check through `until_partition_step` with
-//!   no timer, and applying the claimant's answer (marking taken branches quiet until forgotten,
-//!   or waking confirmed-unclaimed branches once their partition list still names them).
+//! - **Owns.** Tracking which claimant units have an in-flight takeover check, running one
+//!   event-driven check per idle claimant unit through `until_partition_step` with no timer, and
+//!   applying the claimant's answer (marking taken branches quiet until forgotten, or waking
+//!   confirmed-unclaimed branches once their partition list still names them) before advancing to
+//!   the next resting branch for that claimant.
 //! - **Depends on.** The unit's branch registry, `UnitBranchLists`, `UnitPartitionTransition`,
 //!   `PartitionTransitionRequest::ClaimStatus`, and `until_partition_step`.
 //! - **Must not know.** Plexus text, transaction planning, consensus, or checkpoint storage.
@@ -23,12 +24,12 @@
     nervix_lint,
     nervix::context(
         lifecycle,
-        reason = "a moved holding unit checks its restored misplaced branches once per claimant \
-                  until each settles as taken or absent"
+        reason = "a moved holding unit checks its restored misplaced branches one key per idle \
+                  claimant until each settles as taken or absent"
     )
 )]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use error_stack::Report;
 use meticulous::OptionExt as _;
@@ -53,7 +54,7 @@ pub(super) struct RestedTakeoverChecks {
     in_flight: BTreeSet<Unit>,
 }
 
-/// What a holding unit needs from a claimant for one batch of resting misplaced branches.
+/// What a holding unit needs from a claimant for one resting misplaced branch check.
 pub(super) struct TakeoverCheckContext<'a> {
     pub(super) runtime: &'a Runtime,
     pub(super) domain: &'a DomainName,
@@ -65,13 +66,13 @@ pub(super) struct TakeoverCheckContext<'a> {
 }
 
 impl RestedTakeoverChecks {
-    /// Checks every resting misplaced branch in `instances` that still awaits a claimant check.
+    /// Checks resting misplaced branches in `instances` that still await a claimant check.
     ///
     /// Called once `confirmation.every_list_decides()` is true so `lists` can confirm each branch
     /// is still named by a partition table. For inherited partitions, a branch named only by this
     /// unit's own partition wakes immediately without a network round trip. For all other resting
-    /// branches, fingerprints are grouped by target claimant unit and at most one event-driven
-    /// check task runs per claimant unit at a time.
+    /// branches, at most one event-driven check task runs per claimant unit at a time, advancing
+    /// through remaining resting branches as each answer arrives.
     pub(super) fn check_resting_misplaced(
         &mut self,
         context: &TakeoverCheckContext<'_>,
@@ -81,7 +82,6 @@ impl RestedTakeoverChecks {
         let Some(parametrizer) = context.template.parametrizer.as_ref() else {
             return;
         };
-        let mut by_claimant: BTreeMap<Unit, Vec<BranchKeyFingerprint>> = BTreeMap::new();
         for (key, slot) in instances.branches() {
             let Some(task) = slot.live() else {
                 continue;
@@ -110,64 +110,54 @@ impl RestedTakeoverChecks {
                 ClaimantTarget::WakeNow => task.wake_claim_rest(),
                 ClaimantTarget::WaitForViews => {}
                 ClaimantTarget::Ask(claimant) => {
-                    by_claimant
-                        .entry(claimant)
-                        .or_default()
-                        .push(branch_key.fingerprint());
+                    self.spawn_if_idle(context, claimant, branch_key.fingerprint());
                 }
             }
         }
-        for (claimant, fingerprints) in by_claimant {
-            self.spawn_if_idle(context, claimant, fingerprints);
-        }
     }
 
-    /// Applies one claimant's answer to `instances` and, if any checked key was still `Claiming`,
-    /// starts the next event-driven check for that claimant.
+    /// Applies one claimant's answer to `instances` and starts the next event-driven check for any
+    /// remaining resting misplaced branch targeting `claimant`.
     pub(super) fn apply_checked(
         &mut self,
         context: &TakeoverCheckContext<'_>,
         instances: &ProcessorBranches,
         lists: &UnitBranchLists<'_>,
         claimant: Unit,
-        checked: Vec<(BranchKeyFingerprint, PartitionKeyTakeover)>,
+        fingerprint: BranchKeyFingerprint,
+        status: PartitionKeyTakeover,
     ) {
         self.in_flight.remove(&claimant);
-        let mut still_claiming = false;
-        for (fingerprint, status) in checked {
-            match status {
-                PartitionKeyTakeover::Claiming => still_claiming = true,
-                PartitionKeyTakeover::Taken => {
-                    if let Some((_, task)) = find_live_by_fingerprint(instances, fingerprint) {
-                        task.mark_claim_rest_taken();
-                    }
+        match status {
+            PartitionKeyTakeover::Claiming => {}
+            PartitionKeyTakeover::Taken => {
+                if let Some((_, task)) = find_live_by_fingerprint(instances, fingerprint) {
+                    task.mark_claim_rest_taken();
                 }
-                PartitionKeyTakeover::Absent => {
-                    if let Some((key, task)) = find_live_by_fingerprint(instances, fingerprint)
-                        && task.needs_claim_rest_check()
-                    {
-                        let incarnation = instances
-                            .incarnation_of(key)
-                            .verified("the registry holds the key it just listed");
-                        if lists.find(key, incarnation) == ListedLifetime::Named {
-                            task.wake_claim_rest();
-                        }
+            }
+            PartitionKeyTakeover::Absent => {
+                if let Some((key, task)) = find_live_by_fingerprint(instances, fingerprint)
+                    && task.needs_claim_rest_check()
+                {
+                    let incarnation = instances
+                        .incarnation_of(key)
+                        .verified("the registry holds the key it just listed");
+                    if lists.find(key, incarnation) == ListedLifetime::Named {
+                        task.wake_claim_rest();
                     }
                 }
             }
         }
-        if still_claiming {
-            self.check_resting_misplaced(context, instances, lists);
-        }
+        self.check_resting_misplaced(context, instances, lists);
     }
 
     fn spawn_if_idle(
         &mut self,
         context: &TakeoverCheckContext<'_>,
         claimant: Unit,
-        fingerprints: Vec<BranchKeyFingerprint>,
+        fingerprint: BranchKeyFingerprint,
     ) {
-        if fingerprints.is_empty() || !self.in_flight.insert(claimant) {
+        if !self.in_flight.insert(claimant) {
             return;
         }
         let runtime = context.runtime.clone();
@@ -183,46 +173,47 @@ impl RestedTakeoverChecks {
             claimant,
         };
         nervix_primitives::task::spawn(async move {
-            let result = runtime
-                .until_partition_step(&domain, &entity, &ended, || {
+            let result = nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "a moved holding unit waits once per resting misplaced key until its claimant \
+                 confirms taken or absent",
+                runtime.until_partition_step(&domain, &entity, &ended, || {
                     let runtime = &runtime;
                     let subject = &subject;
-                    let fingerprints = &fingerprints;
                     async move {
-                        let statuses = runtime
-                            .request_partition_claim_status(subject, fingerprints)
-                            .await?;
-                        if statuses.len() != fingerprints.len() {
-                            return Err(Report::new(PartitionClaimError::UnexpectedAnswer {
-                                entity: subject.entity.clone(),
-                                unit: subject.claimant,
-                            }));
-                        }
-                        if statuses
-                            .iter()
-                            .all(|status| *status == PartitionKeyTakeover::Claiming)
-                        {
-                            // Every asked key is still being claimed by the claimant: wait for
-                            // the claimant's next holdings publication before asking again.
+                        let status = nervix_primitives::expect_lint!(
+                            nervix::lifecycle_call,
+                            "a moved holding unit asks a claimant about one resting misplaced \
+                             key, again only once what ended a failed check arrived",
+                            runtime.request_partition_claim_status(subject, fingerprint)
+                        )
+                        .await?;
+                        if status == PartitionKeyTakeover::Claiming {
+                            // The key is still being claimed by the claimant: wait for the
+                            // claimant's next holdings publication before asking again.
                             return Err(Report::new(PartitionClaimError::Refused {
                                 entity: subject.entity.clone(),
                                 unit: subject.claimant,
                                 failure: RemoteOperationFailure::not_ready(subject.operation()),
                             }));
                         }
-                        Ok(statuses)
+                        Ok(status)
                     }
                 })
-                .await;
+            )
+            .await;
             let Some(result) = result else {
                 return;
             };
             match result {
-                Ok(statuses) => {
-                    let checked = fingerprints.into_iter().zip(statuses).collect();
+                Ok(status) => {
                     commands
                         .send(ProcessorNodeCommand::PartitionClaim(
-                            ClaimProgress::CheckedTakeover { claimant, checked },
+                            ClaimProgress::CheckedTakeover {
+                                claimant,
+                                fingerprint,
+                                status,
+                            },
                         ))
                         .await
                         .means_shutdown("processor node supervisor");
@@ -233,7 +224,7 @@ impl RestedTakeoverChecks {
                         entity = %entity.identifier,
                         claimant = ?claimant,
                         error = %format_args!("{error:#}"),
-                        "takeover check for resting misplaced branches ended without an answer"
+                        "takeover check for resting misplaced branch ended without an answer"
                     );
                 }
             }

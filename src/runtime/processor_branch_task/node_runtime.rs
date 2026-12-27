@@ -943,7 +943,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             }
             UnitEvent::Read(Some(ProcessorUnitRead::CheckTakenOver {
                 epoch,
-                fingerprints,
+                fingerprint,
                 response,
             })) => {
                 answer_taken_over_check(
@@ -956,7 +956,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         pending_build: pending_build.as_ref(),
                     },
                     epoch,
-                    &fingerprints,
+                    fingerprint,
                     response,
                 );
                 continue;
@@ -2015,9 +2015,9 @@ struct TakenOverView<'a> {
 fn answer_taken_over_check(
     view: TakenOverView<'_>,
     epoch: PartitionEpochNumber,
-    fingerprints: &[BranchKeyFingerprint],
+    fingerprint: BranchKeyFingerprint,
     response: oneshot::Sender<
-        Result<Vec<nervix_interconnect::PartitionKeyTakeover>, RemoteOperationFailure>,
+        Result<nervix_interconnect::PartitionKeyTakeover, RemoteOperationFailure>,
     >,
 ) {
     let subject = RemoteOperationSubject::entity(
@@ -2034,26 +2034,22 @@ fn answer_taken_over_check(
             .means_peer_left("partition takeover check requester");
         return;
     };
-    let mut statuses = Vec::with_capacity(fingerprints.len());
-    for &fingerprint in fingerprints {
-        let taken = view.instances.branches().any(|(key, _)| {
-            key.as_ref()
-                .is_some_and(|concrete| concrete.fingerprint() == fingerprint)
-        });
-        let status = if taken {
-            nervix_interconnect::PartitionKeyTakeover::Taken
-        } else if moves.is_moving_fingerprint(fingerprint)
-            || view
-                .pending_build
-                .is_some_and(|build| build.matches_fingerprint(fingerprint))
-        {
-            nervix_interconnect::PartitionKeyTakeover::Claiming
-        } else {
-            nervix_interconnect::PartitionKeyTakeover::Absent
-        };
-        statuses.push(status);
-    }
+    let taken = view.instances.branches().any(|(key, _)| {
+        key.as_ref()
+            .is_some_and(|concrete| concrete.fingerprint() == fingerprint)
+    });
+    let status = if taken {
+        nervix_interconnect::PartitionKeyTakeover::Taken
+    } else if moves.is_moving_fingerprint(fingerprint)
+        || view
+            .pending_build
+            .is_some_and(|build| build.matches_fingerprint(fingerprint))
+    {
+        nervix_interconnect::PartitionKeyTakeover::Claiming
+    } else {
+        nervix_interconnect::PartitionKeyTakeover::Absent
+    };
     response
-        .send(Ok(statuses))
+        .send(Ok(status))
         .means_peer_left("partition takeover check requester");
 }

@@ -594,14 +594,14 @@ impl BuiltBranches {
             // may already have been released to that partition after this unit's state was
             // captured. Keep its timers resting until that partition confirms it did not take the
             // key over.
-            let rest = template
-                .partition_transition
-                .as_ref()
-                .filter(|transition| {
-                    template.owner.node.kind.starts_results_in_time()
-                        && transition.misplaces(&built.lifetime.key)
-                })
-                .map(|_| super::branch_listing::branch_rest());
+            let rest = if let Some(transition) = &template.partition_transition
+                && template.owner.node.kind.starts_results_in_time()
+                && transition.misplaces(&built.lifetime.key)
+            {
+                Some(super::branch_listing::branch_rest())
+            } else {
+                None
+            };
             if rest.is_some() {
                 has_resting_misplaced = true;
             }

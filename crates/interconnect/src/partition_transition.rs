@@ -225,12 +225,12 @@ pub enum PartitionTransitionRequest {
         subject: PartitionClaimSubject,
         after: Option<BranchKeyFingerprint>,
     },
-    /// Ask the claimant unit named by `subject.claimant` whether it has taken over each key in
-    /// `fingerprints`, so a moved holding unit knows whether a restored misplaced branch may wake
+    /// Ask the claimant unit named by `subject.claimant` whether it has taken over the key with
+    /// `fingerprint`, so a moved holding unit knows whether a restored misplaced branch may wake
     /// its timers or must stay resting until forgotten.
     ClaimStatus {
         subject: PartitionClaimSubject,
-        fingerprints: Vec<BranchKeyFingerprint>,
+        fingerprint: BranchKeyFingerprint,
     },
     /// Whether the claimant has a key that the holder released to it.
     ///
@@ -315,9 +315,8 @@ pub enum PartitionTransitionAnswer {
     /// The holding unit gave up every key the forget named, and its node has stored that.
     Forgotten,
     CatalogShard(PartitionCatalogShard),
-    /// For each fingerprint in the `ClaimStatus` request, in the same order, whether the claimant
-    /// has taken the key over, is still claiming it, or does not hold it.
-    ClaimStatus(Vec<PartitionKeyTakeover>),
+    /// Whether the claimant has taken the key over, is still claiming it, or does not hold it.
+    ClaimStatus(PartitionKeyTakeover),
     Takeover(KeyTakeover),
 }
 
@@ -690,11 +689,7 @@ mod properties {
                 },
                 PartitionTransitionRequest::ClaimStatus {
                     subject: self.subject(),
-                    fingerprints: self
-                        .named_keys()
-                        .into_iter()
-                        .map(|named| named.fingerprint)
-                        .collect(),
+                    fingerprint,
                 },
                 PartitionTransitionRequest::Takeover {
                     subject: self.subject(),
@@ -812,11 +807,15 @@ mod properties {
                         next,
                     },
                 )),
-                Ok(PartitionTransitionAnswer::ClaimStatus(vec![
+                Ok(PartitionTransitionAnswer::ClaimStatus(
                     PartitionKeyTakeover::Taken,
+                )),
+                Ok(PartitionTransitionAnswer::ClaimStatus(
                     PartitionKeyTakeover::Claiming,
+                )),
+                Ok(PartitionTransitionAnswer::ClaimStatus(
                     PartitionKeyTakeover::Absent,
-                ])),
+                )),
                 Ok(PartitionTransitionAnswer::Takeover(KeyTakeover::Settled)),
                 Ok(PartitionTransitionAnswer::Takeover(KeyTakeover::Pending)),
                 Err(self.refusal()),

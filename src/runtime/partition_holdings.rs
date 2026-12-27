@@ -1123,9 +1123,9 @@ impl Runtime {
             }
             PartitionTransitionRequest::ClaimStatus {
                 subject,
-                fingerprints,
+                fingerprint,
             } => {
-                self.answer_partition_claim_status(&subject, fingerprints)
+                self.answer_partition_claim_status(&subject, fingerprint)
                     .await
             }
             PartitionTransitionRequest::Takeover { subject, key } => {
@@ -1147,7 +1147,7 @@ impl Runtime {
     async fn answer_partition_claim_status(
         &self,
         subject: &PartitionClaimSubject,
-        fingerprints: Vec<BranchKeyFingerprint>,
+        fingerprint: BranchKeyFingerprint,
     ) -> Result<PartitionTransitionAnswer, RemoteOperationFailure> {
         let reads = self.processor_unit(subject, subject.claimant, |task| task.reads.clone())?;
         let (response, answer) = oneshot::channel();
@@ -1155,7 +1155,7 @@ impl Runtime {
             .send(
                 super::processor_branch_task::ProcessorUnitRead::CheckTakenOver {
                     epoch: subject.epoch,
-                    fingerprints,
+                    fingerprint,
                     response,
                 },
             )

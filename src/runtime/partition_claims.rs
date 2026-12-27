@@ -1377,27 +1377,26 @@ impl Runtime {
         }
     }
 
-    /// Asks the claimant unit `subject.claimant` whether it has taken over each key fingerprint.
+    /// Asks the claimant unit `subject.claimant` whether it has taken over `fingerprint`.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
             lifecycle,
-            reason = "a moved holding unit asks a claimant once per batch of resting misplaced \
-                      keys"
+            reason = "a moved holding unit asks a claimant once per resting misplaced key"
         )
     )]
     pub(super) async fn request_partition_claim_status(
         &self,
         subject: &PartitionClaimSubject,
-        fingerprints: &[BranchKeyFingerprint],
-    ) -> error_stack::Result<Vec<PartitionKeyTakeover>, PartitionClaimError> {
+        fingerprint: BranchKeyFingerprint,
+    ) -> error_stack::Result<PartitionKeyTakeover, PartitionClaimError> {
         let request = PartitionTransitionRequest::ClaimStatus {
             subject: subject.clone(),
-            fingerprints: fingerprints.to_vec(),
+            fingerprint,
         };
         let kind = ClaimRequestKind::reading(&subject.entity);
         match self.send_partition_request(request, kind).await? {
-            PartitionTransitionAnswer::ClaimStatus(statuses) => Ok(statuses),
+            PartitionTransitionAnswer::ClaimStatus(status) => Ok(status),
             PartitionTransitionAnswer::Located(_)
             | PartitionTransitionAnswer::Claim(_)
             | PartitionTransitionAnswer::Forgotten
