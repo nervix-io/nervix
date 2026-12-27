@@ -787,7 +787,7 @@ class InventoryTests(unittest.TestCase):
             "client-wire-entity-labels": 11,
             "client-wire-node-inspection": 21,
             "client-wire-command-reports": 7,
-            "client-wire-cluster-status": 1,
+            "client-wire-cluster-status": 2,
             "client-host-command-reports": 3,
             "client-python-command-reports": 7,
             "client-jvm-command-reports": 6,

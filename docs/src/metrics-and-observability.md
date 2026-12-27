@@ -180,6 +180,9 @@ families for ingestors and emitters. Nervix also records these raw metric famili
   node records
 - `nervix_placement_waiting_units{domain}`: units of the domain with no live owner their node rules
   admit and no cluster node that satisfies them, as the physical node observes them
+- `nervix_placement_under_replicated_units{domain}`: stateful units of the domain that keep
+  replicated state and currently have fewer assigned replicas than the committed
+  `RUNTIME_STATE_REPLICA_COUNT`, computed from the same source as `SHOW CLUSTER STATUS`
 - `nervix_parametrizer_partition_epoch`: the partition epoch a parametrizer executes in on the
   physical node
 - `nervix_parametrizer_partition_keys_pending`: concrete keys the physical node's units still have

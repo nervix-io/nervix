@@ -1455,12 +1455,17 @@ impl Application {
             let mut missing_init_default_user_password_warned = false;
             let mut node_rule_observation =
                 crate::application::node_rule_observation::NodeRuleObservation::default();
+            let mut under_replicated_observation =
+                crate::application::cluster_status::UnderReplicatedObservation::default();
             loop {
                 nervix_primitives::task::consume_budget().await;
                 // A pass waits on consensus writes and on requests to peers, and neither completes
                 // once the peers have stopped. The pass therefore ends with drain support rather
                 // than holding terminal teardown until the grace period aborts the whole task.
                 let reconcile_pass = async {
+                    service_for_reconcile
+                        .observe_under_replicated_units(&mut under_replicated_observation)
+                        .await;
                     if consensus_for_reconcile.current_leader().await.as_ref()
                         != Some(consensus_for_reconcile.local_node_id())
                     {
