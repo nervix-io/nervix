@@ -2197,14 +2197,17 @@ pub(super) fn begin_holder_step(
     let stays = match slot.as_ref() {
         ProcessorBranchSlot::Changing { .. } => false,
         ProcessorBranchSlot::Live(_) if moves.is_replacing(&request.key) => false,
-        _ => moves.keeps_branch(
-            context,
-            instances,
-            request.claimant,
-            &request.key,
-            slot.as_ref(),
-            request.step.kind(),
-        ),
+        _ => {
+            let live = slot.live().is_some();
+            moves.keeps_branch(
+                context,
+                instances,
+                request.claimant,
+                &request.key,
+                live,
+                request.step.kind(),
+            )
+        }
     };
     if stays {
         return nothing_to_take(moves, instances, request.step);

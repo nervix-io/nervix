@@ -31,7 +31,7 @@ fn relay_payload(registrar: &ClusterNodeName, sequence: u64) -> RelayPayload {
         unit: nervix_models::Unit::SINGLE,
         key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
-            .try_charge_owned(MemoryClass::Relay, vec![1])
+            .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
             .expect("the test relay body should fit its budget"),
         metadata: Vec::new(),
         acks: Vec::new(),

@@ -67,9 +67,9 @@ pub(in crate::application) fn executor_with_relay_payload_limit(payload_limit: u
 
 pub(in crate::application) fn assert_nothing_stays_charged(executor: &Executor) {
     assert_eq!(
-        executor.snapshot().relay_memory.reserved_bytes,
+        executor.snapshot().data.total_bytes,
         0,
-        "no relay charge outlives its frame"
+        "no charge in the node's total outlives its frame"
     );
 }
 

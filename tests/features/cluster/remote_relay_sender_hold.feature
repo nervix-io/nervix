@@ -1,5 +1,5 @@
 @remote_relay_sender_hold
-Feature: Remote relay senders held back while relay memory is full
+Feature: Remote relay senders held back while the room for transfers is full
 
   Scenario: A delivery whose grant finds the relay owner's memory full is held past the dispatch bound and delivered once room returns
     Given Kafka is running
@@ -55,7 +55,7 @@ Feature: Remote relay senders held back while relay memory is full
       """
       - domain={{domain}} kind=emitter name=grant_hold_emitter owner=node-2
       """
-    When node "node-2" fills its relay memory, leaving room for no relay grant
+    When node "node-2" fills its Data, leaving room for no relay grant
     And these Kafka messages are rapidly published to topic "grant_hold_in_{{test_id}}"
       """
       {"event_id":"held-1"}
@@ -75,7 +75,7 @@ Feature: Remote relay senders held back while relay memory is full
       direction="inbound"
       reason="memory"
       """
-    When node "node-2" keeps its relay memory filled for "8s" before releasing it
+    When node "node-2" keeps the room it filled for "8s" before releasing it
     Then within "60s" the observed broker receives exactly these payloads
       """
       {"event_id":"held-1"}
@@ -101,7 +101,7 @@ Feature: Remote relay senders held back while relay memory is full
       """
       """
 
-  Scenario: A delivery whose sender has no relay memory for its record storage is held and delivered once room returns
+  Scenario: A delivery whose sender has no room for its record storage is held and delivered once room returns
     Given Kafka is running
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
@@ -155,7 +155,7 @@ Feature: Remote relay senders held back while relay memory is full
       """
       - domain={{domain}} kind=emitter name=storage_hold_emitter owner=node-2
       """
-    When node "node-1" fills its relay memory before it stores the records of its next delivery
+    When node "node-1" fills the room for its transfers before it stores the records of its next delivery
     And these Kafka messages are rapidly published to topic "storage_hold_in_{{test_id}}"
       """
       {"event_id":"stored-1"}
@@ -167,8 +167,8 @@ Feature: Remote relay senders held back while relay memory is full
       {"event_id":"stored-7"}
       {"event_id":"stored-8"}
       """
-    Then within "60s" node "node-1" has filled its relay memory
-    When node "node-1" keeps its relay memory filled for "2s" before releasing it
+    Then within "60s" node "node-1" has filled the room for its transfers
+    When node "node-1" keeps the room it filled for "2s" before releasing it
     Then within "60s" the observed broker receives exactly these payloads
       """
       {"event_id":"stored-1"}
@@ -180,19 +180,25 @@ Feature: Remote relay senders held back while relay memory is full
       {"event_id":"stored-7"}
       {"event_id":"stored-8"}
       """
-    And node "node-1" observability metric "nervix_execution_memory_rejections_total" with labels eventually equals 0
+    And node "node-1" observability metric "nervix_data_rejections_total" with labels eventually equals 0
       """
-      class="relay"
       """
 
   # A sender keeps every delivery a receiver held back, with its encoded body, until it asks again.
-  # Node-1's relay memory holds six of these batches, and its other two deliveries wait for room for
-  # theirs. The six may never wait for room to ask again behind them: once node-2 has room, they ask,
-  # the receiver takes them in turn, and every batch arrives.
-  Scenario: A sender whose relay memory is full of held-back deliveries asks again once the receiver has room
+  # Node-1's Data and Transfer Extra hold the batches in motion beside some of their encoded bodies,
+  # and the remaining deliveries wait for room for theirs. The held-back deliveries may never wait
+  # for room to ask again behind them: once node-2 has room, they ask, the receiver takes them in
+  # turn, and every batch arrives.
+  Scenario: A sender whose transfer room is full of held-back deliveries asks again once the receiver has room
     Given Kafka is running
     And the production sticky scheduler is configured
-    And node-1 starts with execution-relay-memory-bytes = 1MiB
+    And node-1 starts with execution-data-memory-bytes = 2MiB
+    And node-1 starts with execution-transfer-extra-bytes = 256KiB
+    And node-1 starts with execution-relay-encoded-bytes = 384KiB
+    And node-1 starts with execution-relay-decoded-bytes = 384KiB
+    And node-1 starts with execution-relay-scratch-bytes = 192KiB
+    And node-1 starts with endpoint-http-max-request-body-bytes = 64KiB
+    And node-1 starts with public-listener-http1-buffer-bytes = 8KiB
     And a 3 node nervix cluster is started
     And Kafka topic "full_sender_in_{{test_id}}" exists with 1 partitions
     And Kafka topic "full_sender_out_{{test_id}}" is observed
@@ -297,9 +303,9 @@ Feature: Remote relay senders held back while relay memory is full
       """
       - domain={{domain}} kind=emitter name=full_sender_emitter owner=node-2
       """
-    When node "node-2" fills its relay memory, leaving room for no relay grant
-    # Three records of 50,000 characters for every relay make one batch of about 150 KB each, and
-    # node-1's relay memory has room for six.
+    When node "node-2" fills its Data, leaving room for no relay grant
+    # Three records of 50,000 characters for every relay make one batch of about 150 KB each, so
+    # node-1 holds them in Data and fills the Transfer Extra with the first deliveries' charges.
     And these Kafka messages are rapidly published to topic "full_sender_in_{{test_id}}"
       """
       {"event_id":"held-1-0","lane":1}
@@ -332,7 +338,7 @@ Feature: Remote relay senders held back while relay memory is full
       direction="outbound"
       reason="memory"
       """
-    When node "node-2" keeps its relay memory filled for "8s" before releasing it
+    When node "node-2" keeps the room it filled for "8s" before releasing it
     Then within "60s" the observed broker receives exactly these payloads
       """
       {"event_id":"held-1-0"}
@@ -373,7 +379,6 @@ Feature: Remote relay senders held back while relay memory is full
       ingestor="full_sender_ingestor"
       outcome="timed_out"
       """
-    And node "node-1" observability metric "nervix_execution_memory_rejections_total" with labels eventually equals 0
+    And node "node-1" observability metric "nervix_data_rejections_total" with labels eventually equals 0
       """
-      class="relay"
       """

@@ -16,7 +16,7 @@
 
 use futures_util::FutureExt as _;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Executor, MemoryClass};
+use nervix_execution::{DataKind, Executor};
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_models::{ClusterNodeName, RemoteAckTiming};
 use nervix_primitives::{sync::Arc, thread, time::Instant};
@@ -470,8 +470,8 @@ impl TwoRecords {
             .assured("one delivery numbers two rows")
             .assured("both rows wait for their acknowledgement");
         let memory = executor
-            .try_reserve(MemoryClass::Relay, bytes)
-            .assured("an idle relay class holds two records");
+            .try_reserve(DataKind::Transfer, bytes)
+            .assured("an idle transfer budget holds two records");
         let ids: Vec<_> = registry
             .store_charged_acks(receiver(), acks, memory, None, RemoteAckTiming::default())
             .assured("the fixture has a free delivery position")
@@ -540,8 +540,8 @@ fn shuttle_a_delivery_learns_that_its_records_returned_however_the_last_one_ends
             answer.join().assured(JOINED);
             end.join().assured(JOINED);
             delivery.join().assured(JOINED);
-            let memory = records.executor.memory(MemoryClass::Relay);
-            assert_eq!(memory.reserved_bytes, 0, "the records gave back their room");
+            let memory = records.executor.data_memory();
+            assert_eq!(memory.total_bytes, 0, "the records gave back their room");
         });
     }
 }
