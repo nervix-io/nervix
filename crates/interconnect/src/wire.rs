@@ -84,12 +84,23 @@ impl JointRequestNumber {
 }
 
 /// One frame the asking node writes on a joint stream.
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub(crate) enum JointAsk {
-    /// One request, numbered in the order the asking node sends them.
+    /// One typed request, numbered in the order the asking node sends them.
     Request {
         number: JointRequestNumber,
         request: crate::request::RequestEnvelope,
+    },
+    /// One one-way control envelope delivered to the peer's incoming queue.
+    Control {
+        number: JointRequestNumber,
+        control: crate::ControlEnvelope,
+    },
+    /// One relay cancellation (`cancel = true`) or admission status query (`cancel = false`).
+    RelayAdmission {
+        number: JointRequestNumber,
+        cancel: bool,
+        request: RelayAdmissionRequest,
     },
     /// The caller of the request with this number stopped waiting for its answer, so whatever still
     /// works on it may stop. An answer that was already on its way crosses this frame.
@@ -135,6 +146,8 @@ pub(crate) struct ConnectionAccepted {
     pub(crate) process_epoch: u64,
     pub(crate) node_id: ClusterNodeName,
     pub(crate) prerequisites: NodePrerequisites,
+    /// Concurrent streams the accepting node admits on this bound connection's pool class.
+    pub(crate) max_streams: u32,
 }
 
 /// What a node sends back on a peer's acknowledgement stream: how many of the stream's frames it

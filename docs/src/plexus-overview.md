@@ -326,7 +326,7 @@ Operations in one `ALTER RELAY`, `ALTER JUNCTION`, `ALTER DEDUPLICATOR`, `ALTER 
 processor's own list directly, and a route's inside `ALTER ROUTE TO <relay>`. An ingestor or emitter
 `ALTER` repeats its stored connector and entity, such as `ALTER KAFKA TOPIC INGESTOR` or `ALTER OTEL
 METRICS EMITTER`, and preserves that pair. Its replacement body uses the same entity's grammar. See
-[Streams And State](relay.md#altering-relays) for relay operations and [Relay
+[Relays And State](relay.md#altering-relays) for relay operations and [Relay
 Partitions](relay.md#changing-the-partition-count) for `ALTER PARAMETRIZER ... SET PARTITIONS`,
 which moves each key's state to its new partition on a running domain, [Processors](processors.md)
 for the full processor operation shapes, and [Emitters](emitters.md#altering-emitters) and

@@ -1694,3 +1694,122 @@ Feature: Deleting rows of a state table while the graph keeps running
       """
       tenant-1
       """
+
+  Scenario Outline: A condition on the first fields of the key examines only the branches it selects across <cluster_size> nodes
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event ( tenant STRING, user_id I64, txn_id I64, attempt I64 );
+      CREATE SCHEMA dedup_key ( txn_id I64 );
+      CREATE SCHEMA user_key ( tenant STRING, user_id I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, user_id integer, txn_id integer, attempt integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE PARAMETRIZER by_user SCHEMA user_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_user WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_user;
+      CREATE VHOST edge state-seek-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM event_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO incoming INHERIT ALL PARAMETRIZED BY by_user SET tenant = message.tenant, user_id = message.user_id
+        FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR seen_txns FROM incoming
+        DEDUPLICATE ON SCHEMA dedup_key INHERIT txn_id
+        MAX TIME 1h PARAMETRIZED BY by_user
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      START;
+      """
+    And these events are posted to node "node-1" host "state-seek-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"acme","user_id":1,"txn_id":10,"attempt":1}
+      {"tenant":"beta","user_id":1,"txn_id":10,"attempt":1}
+      {"tenant":"acme","user_id":2,"txn_id":10,"attempt":1}
+      {"tenant":"beta","user_id":2,"txn_id":10,"attempt":1}
+      {"tenant":"acme","user_id":3,"txn_id":10,"attempt":1}
+      {"tenant":"beta","user_id":3,"txn_id":10,"attempt":1}
+      {"tenant":"acme","user_id":4,"txn_id":10,"attempt":1}
+      {"tenant":"beta","user_id":4,"txn_id":10,"attempt":1}
+      {"tenant":"acme","user_id":1,"txn_id":20,"attempt":1}
+      {"tenant":"beta","user_id":1,"txn_id":20,"attempt":1}
+      {"tenant":"acme","user_id":2,"txn_id":20,"attempt":1}
+      {"tenant":"beta","user_id":2,"txn_id":20,"attempt":1}
+      {"tenant":"acme","user_id":3,"txn_id":20,"attempt":1}
+      {"tenant":"beta","user_id":3,"txn_id":20,"attempt":1}
+      {"tenant":"acme","user_id":4,"txn_id":20,"attempt":1}
+      {"tenant":"beta","user_id":4,"txn_id":20,"attempt":1}
+      """
+    Given client "operator" is connected to node "node-1"
+    And client "reader" is connected to node "node-1"
+    Then within "30s" client "reader" sees deduplicator "seen_txns" hold 16 rows
+    And within "30s" a client of every node sees relay "incoming" hold 8 materialized rows
+    # Leading key field plus range on the second key field.
+    When client "operator" executes these Plexus commands
+      """
+      DELETE DEDUPLICATOR seen_txns STATE keys WHERE branch.tenant = 'acme' AND branch.user_id > 2 AND state.txn_id = 10;
+      """
+    Then the last command output contains
+      """
+      deleted 2 rows of table 'keys' of deduplicator 'seen_txns' in 2 of 2 examined branches
+      """
+    # Leading key field alone.
+    When client "operator" executes these Plexus commands
+      """
+      DELETE DEDUPLICATOR seen_txns STATE keys WHERE branch.tenant = 'acme' AND state.txn_id = 20;
+      """
+    Then the last command output contains
+      """
+      deleted 4 rows of table 'keys' of deduplicator 'seen_txns' in 4 of 4 examined branches
+      """
+    # Condition naming no leading key field still examines every branch and deletes only matching rows.
+    When client "operator" executes these Plexus commands
+      """
+      DELETE DEDUPLICATOR seen_txns STATE keys WHERE branch.user_id = 1 AND state.txn_id = 10;
+      """
+    Then the last command output contains
+      """
+      deleted 2 rows of table 'keys' of deduplicator 'seen_txns' in 2 of 8 examined branches
+      """
+    Then within "30s" client "reader" sees deduplicator "seen_txns" hold 8 rows
+    # UPDATE shares the same seek and examines only the matching range.
+    When client "operator" executes these Plexus commands
+      """
+      UPDATE RELAY incoming MATERIALIZED STATE record SET attempt = 99 WHERE branch.tenant = 'acme' AND branch.user_id >= 2 AND branch.user_id < 4;
+      """
+    Then the last command output contains
+      """
+      updated 2 rows of table 'record' of relay 'incoming' in 2 of 2 examined branches
+      """
+    # Seek during a partition count change deletes and reports each matching row once.
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER PARAMETRIZER by_user SET PARTITIONS 4;
+      """
+    And client "operator" executes these Plexus commands
+      """
+      DELETE RELAY incoming MATERIALIZED STATE record WHERE branch.tenant = 'acme' AND branch.user_id >= 2 AND branch.user_id <= 3;
+      """
+    Then the last command output contains
+      """
+      deleted 2 rows of table 'record' of relay 'incoming' in 2 of 2 examined branches
+      """
+    Then within "30s" a client of every node sees relay "incoming" hold 6 materialized rows
+    When client "reader" executes these Plexus commands
+      """
+      SHOW RELAY incoming MATERIALIZED STATE record WHERE state.attempt = 99 FORMAT JSON;
+      """
+    Then the last command output is a JSON document where
+      """
+      /outcome = "table"
+      /table = "record"
+      /rows = 0
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |

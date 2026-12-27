@@ -2628,8 +2628,8 @@ async fn given_large_native_metadata(world: &mut ScenarioWorld, source: String, 
     off_the_runner(move || with_large_native_metadata(&source, &target)).await;
 }
 
-/// Copies the archive at `source` to `target` with its ingestor branch lifecycle and its Kafka
-/// offsets each enlarged above 32 MiB.
+/// Copies the archive at `source` to `target` with its parametrizer and ingestor branch lifecycles
+/// and its Kafka offsets each enlarged above 32 MiB.
 fn with_large_native_metadata(source: &Path, target: &Path) {
     use nervix_backup::{
         BranchLifecycleEntry, KafkaOffsetsRecord, KafkaPartitionOffset, StateField, StateValue,
@@ -2638,13 +2638,15 @@ fn with_large_native_metadata(source: &Path, target: &Path) {
     let copy = copy_of_archive(source);
     let mut replaced = BTreeMap::new();
     for (path, bytes) in &copy.sections {
-        if path.contains("/state/branch_lifecycle/ingestor/metric_ingestor/") {
+        if path.contains("/state/branch_lifecycle/ingestor/metric_ingestor/")
+            || path.contains("/state/branch_lifecycle/parametrizer/by_tenant/")
+        {
             let mut record = BranchLifecycleRecord::decode(path, bytes)
                 .assured("the fixture lifecycle is current");
             let last_ingestion = record
                 .branches
                 .first()
-                .assured("the ingestor captured an active branch")
+                .assured("the owner captured an active branch")
                 .last_ingestion;
             for index in 0..1024_u64 {
                 record.branches.push(BranchLifecycleEntry {
@@ -2687,8 +2689,8 @@ fn with_large_native_metadata(source: &Path, target: &Path) {
     }
     assert_eq!(
         replaced.len(),
-        2,
-        "both native metadata records were enlarged"
+        3,
+        "parametrizer lifecycle, ingestor lifecycle, and Kafka offsets records were enlarged"
     );
     write_archive(&copy, &replaced, target);
 }

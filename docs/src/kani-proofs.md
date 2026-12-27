@@ -100,6 +100,7 @@ The registered families cover the decisions listed below.
 | Relay byte budget and publication keys | `nervix-relay-channel` | `relay-exact-fit`, `relay-admission-precedence`, `relay-budget-word-encoding`, `relay-budget-word-decoding`, `relay-inline-reservation`, `relay-inline-head-grant`, `relay-inline-return-charge`, `relay-slot-key-encoding`, `relay-slot-key-decoding` | Full width: every `u64` limit, charge, weight and budget word, every `usize` waiter count, every `u32` slot index and every generation below 2^31 | [Standalone weighted relay channel](./data-plane-concurrency.md#standalone-weighted-relay-channel) |
 | Bounded writes | `nervix-bounded-write` | `bounded-write-accept`, `bounded-write-refuse`, `bounded-write-outcome`, `bounded-write-sticky-example` | Bounded sequences: up to three writes of zero to four arbitrary bytes under limits of one to twelve bytes, with every encoder result | [Value Models](./wire-schema-binding.md#value-models) |
 | Replica checkpoint progress | `nervix-checkpoint-replication` | `replica-progress-report`, `replica-progress-holding`, `replica-progress-awaiting` | Bounded sequences of up to four reports over three replica identities, every membership, full-width `u64` revisions | [Checkpoint replication](./data-plane-concurrency.md#checkpoint-replication) |
+| Replica readiness | `nervix-checkpoint-replication` | `replica-readiness-order`, `replica-readiness-run` | Full width: one event from every record an owner can have of a replica, with every `u64` run and every `u64` number of an answer | [Whether a replica takes offers](./data-plane-concurrency.md#whether-a-replica-takes-offers) |
 | Revision of state taken over | `nervix-checkpoint-replication` | `taken-over-revision` | Full width: every `u64` history and number of the released state and of the state the unit kept, if it kept one, and every `u64` history of the unit | [Checkpoint replication](./data-plane-concurrency.md#checkpoint-replication) |
 | Whole-unit durations | `nervix-duration-interchange` | `duration-write-` and `duration-read-` for `nanoseconds`, `microseconds`, `milliseconds` and `seconds` | Full width: every `i64` nanosecond count written under every rounding rule, every `i128` whole count read | [Encoding Rules](./wire-schema-binding.md#encoding-rules) |
 | Decimal digits | `nervix-decimal` | `decimal-digits-bound` | Full width: every 256-bit unscaled integer under every precision from 1 to 76 and every scale up to it | [Decimals](./schemas-and-codecs.md#decimals) |
@@ -118,12 +119,21 @@ word and slot keys are encodings whose fields must neither bleed into one anothe
 the inline tag. The bounded writer decides whether an encoding fit, and a caller deciding whether
 to split an oversized result must tell a full buffer from a bad encoding. The progress ledger
 decides which replicas hold a checkpoint, and a stale report counted as current misstates what
-recovery can rely on. The rule for state taken over decides the history and the number under which a
-unit keeps the state of a key that another unit gave it. In a later history the state counts as newer
-than whatever the unit saves next, and all of that is lost. With a number no greater than one that
-the unit kept in the same history, a replica takes an outdated state for the newer one. The proof
-orders revisions by one `u128` made of the history and the number, which shares no comparison with
-the rule. The duration conversion decides which whole number a duration becomes, and a
+recovery can rely on. The readiness record decides whether an owner goes on offering its copies to a
+replica. One wrong comparison lets a refusal stand after the replica took it back, or lets the
+refusal of a run that has ended count for the next one. The owner then offers that replica nothing,
+and losing the owner loses everything since the replica's last copy. Each proof lets one event reach
+every record the events before can leave: an answer that arrives in time, late or twice, or word of
+which run of the replica's node is live. The runs are arbitrary numbers, because the clock that names
+a run can be set back. The record is held to the newest answer of the run, which the proofs keep
+apart from it. The record of a silent replica is one of the starting points, and every event leaves
+another one, so the claims hold after any number of events. The rule for state taken over decides
+the history and the number under which a unit keeps the state of a key that another unit gave it. In
+a later history the state counts as newer than whatever the unit saves next, and all of that is
+lost. With a number no greater than one that the unit kept in the same history, a replica takes an
+outdated state for the newer one. The proof orders revisions by one `u128` made of the history and
+the number, which shares no comparison with the rule. The duration conversion decides which whole
+number a duration becomes, and a
 tie rounded the wrong way or a count past the range changes a value without the rule the codec
 wrote. A float conversion decides whether a float is a whole number an integer type holds and
 whether an `F64` has a closest `F32` inside the `F32` range; a wrong answer turns `2.9` into `2` or
@@ -343,6 +353,7 @@ ClickUp task. The mutation is never committed. The families were qualified this 
 | Relay inline fast path | `used > limit - weight` changed to `>=` in the inline reservation | An exact fit that no longer produced the granted budget word |
 | Bounded writes | The refusal latch removed | A one-byte write accepted after a refused two-byte write under a three-byte limit |
 | Replica progress | `>=` changed to `==` when a report is recorded | A stale report overwriting a newer one, failing the changed-flag assertion |
+| Replica readiness | An answer that arrives again taken for a newer one; the numbers of the answers ignored; the offered revision left on record by a "ready"; a refusal counted whichever run the member list names; a "ready" forgotten on word of another run; the refusal of an ended run kept on word of the next one; runs put in the order of their start times; each alone | A "ready" numbered 17179869184 counted twice; the refusal numbered 6821452235590511273 put in place of the one numbered 6821452235590511275; revision 18446744073709551615 not offered again after a "ready"; a refusal of run 13835058055282163707 counted after the owner was told of run 18446744073709551611; the "ready" of run 18446744073709551613 forgotten on word of run 18446744073709551612; the refusal of run 9223372036854775807 still standing after word of run 18446744073709551615; a newer "ready" of run 6917529027641081918 not counted, because the clock had the run before it start one nanosecond later |
 | Whole-unit durations | The halfway comparison weakened | -1,500,000,000 nanoseconds written as -1 second instead of -2 |
 | Decimal rounding | A half that goes away from zero left where it is; a half sent to the odd multiple; a multiple itself moved up; the number of digits to keep read without its sign; one digit more dropped; the farther multiple taken on the wrong side below zero; a result of one digit too many admitted; a number below zero moved toward zero; a gain of digits computed as a loss; each alone | Half of a step beside the count 170141183460469231731687303715884105726 left at the lower multiple; a remainder of 2 under a step of 4 sent to the odd multiple 170141183460469231731687303715884105727; nothing left over and still moved up; a `DECIMAL<12, 10>` rounded to -171 digits and keeping them all; a `DECIMAL<31, 31>` rounded to 16 digits by a step of 10^16 instead of 10^15; -0.62 rounded to 1.00 instead of -1.00; 9999.32 rounded up to 10000.00 in six digits; -0.98 moved to 0 instead of -1; -7550.02 moved to -0.7551 instead of refused |
 | Float conversions | The whole-number check removed, the integer range limit made inclusive, the `F32` underflow check removed and the overflow check widened to the infinities, each alone | The largest subnormal converted to `U8` as 0; 256 converted to `U8` and 2^63 to `I64`, each saturated; -6.44e-232 narrowed to zero; `inf` refused although it keeps its value |

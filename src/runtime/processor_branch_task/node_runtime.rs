@@ -918,6 +918,17 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 locating = Some(lookup);
                 continue;
             }
+            UnitEvent::Read(Some(ProcessorUnitRead::PartitionOfBranch(question))) => {
+                if let Some(moves) = moves.as_ref() {
+                    nervix_primitives::expect_lint!(
+                        nervix::lifecycle_call,
+                        "the unit asks itself about a key it holds outside its partition at most \
+                         twice per expiry scan",
+                        question.answer(&runtime_handle, &domain, moves.transition(), &instances)
+                    );
+                }
+                continue;
+            }
             UnitEvent::Read(None) => {
                 reads_open = false;
                 continue;
@@ -1413,6 +1424,14 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     }
                     continue;
                 }
+                // The key's holder keeps input of it waiting until this unit has the branch, so the
+                // unit takes the key as it takes one whose input waits here.
+                ProcessorNodeCommand::PartitionDemand(demanded) => {
+                    if let Some(moves) = moves.as_mut() {
+                        moves.take_demand(&restore_context, &template, &instances, demanded);
+                    }
+                    continue;
+                }
                 // What a frozen unit holds is captured for its next owner, so a claimed branch waits
                 // for the freeze to end. A move that captures this unit asks it to through this loop,
                 // after it published the freeze that this turn read.
@@ -1433,6 +1452,12 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     let Some(moves_in_progress) = moves.as_mut() else {
                         continue;
                     };
+                    // This unit cannot tell any more where the state of the branch is that a
+                    // statement looks for. The statement sees its lookup dropped and waits for the
+                    // unit's end.
+                    if claim.is_given_up() {
+                        locating = None;
+                    }
                     let ClaimProgressOutcome {
                         mut released,
                         install,
@@ -1452,7 +1477,23 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     // branch as an attempt. It runs alone while it makes progress, as an install
                     // awaited inline did; one that waits for capacity goes on beside the unit's
                     // commands and reports back once built, while the key's input stays parked.
-                    if let Some(install) = install {
+                    if let Some(mut install) = install {
+                        let installed = nervix_primitives::expect_lint!(
+                            nervix::lifecycle_call,
+                            "an installed claim writes its fetched checkpoints only while this \
+                             unit owns them",
+                            install.install_checkpoints(&restore_context).await
+                        );
+                        if let Err(error) = installed {
+                            tracing::error!(
+                                domain = domain.as_str(),
+                                processor = template.owner.node.identifier.as_str(),
+                                branch = %crate::runtime::BranchScope::from(&Some(install.key().clone())),
+                                error = %format_args!("{error:#}"),
+                                "partition claim failed for good; the key's input stays parked"
+                            );
+                            continue;
+                        }
                         let offered = install.is_offered();
                         let mut attempt = nervix_primitives::expect_lint!(
                             nervix::lifecycle_call,

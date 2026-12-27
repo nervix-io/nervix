@@ -128,27 +128,148 @@ impl Runtime {
         let Some(state) = self.inner.domains.get(domain) else {
             return UnitCourse::RunsOn;
         };
-        match state.status {
-            nervix_models::DomainStatus::Paused => UnitCourse::at_rest(kind),
-            nervix_models::DomainStatus::Running
-            | nervix_models::DomainStatus::Stopping
-            | nervix_models::DomainStatus::Stopped => UnitCourse::RunsOn,
+        if matches!(state.status, nervix_models::DomainStatus::Paused) || state.clock.units_rest() {
+            UnitCourse::at_rest(kind)
+        } else {
+            UnitCourse::RunsOn
         }
     }
 
     /// Lets every processor unit of `domain` on this node run on, once a pass over `revision` applied
-    /// a state in which the domain runs. This also takes back what a pause announced for a change
-    /// that never applied: a change that ends a unit's state replaces the unit, so a unit that is
-    /// still here goes on.
+    /// a state in which the domain runs. This also takes back what a pause or cancelled stop
+    /// announced: a change that ends a unit's state replaces the unit, so a unit that is still here
+    /// goes on.
+    ///
+    /// A node saving itself to stop never wakes its rested units, and an older revision applied
+    /// before a stop's `began_at_revision` never wakes units that the stop's confirmation already
+    /// put to rest.
     pub(super) fn let_units_run_on(&self, domain: &DomainName, revision: Option<u64>) {
+        if self
+            .domain_clock_lifecycle(domain)
+            .is_ok_and(|clock| clock.saving_units_rest())
+        {
+            return;
+        }
         let Some(mut execution) = self.inner.executions.get_mut(domain) else {
             return;
         };
-        if revision.is_some() {
-            execution.units_run_on_since = revision;
+        if let Some(revision) = revision {
+            let updated_run_on_since = match execution.units_run_on_since {
+                Some(since) => since.max(revision),
+                None => revision,
+            };
+            execution.units_run_on_since = Some(updated_run_on_since);
+            if execution
+                .units_rest_since
+                .is_some_and(|rest_since| revision < rest_since)
+            {
+                return;
+            }
         }
+        execution.units_rest_since = None;
         for task in execution.node_tasks.values() {
             task.put_on_course(UnitCourse::RunsOn);
+        }
+    }
+
+    /// Clears leftover pause courses when a pass installs `domain` in `Stopping` without advancing
+    /// `units_run_on_since`. If the stop's confirmation (at `stopping_began_at` or later) already
+    /// put timed units to rest, those timed units stay at rest; a saving node wakes nothing.
+    pub(super) fn let_unrested_stopping_units_run_on(
+        &self,
+        domain: &DomainName,
+        stopping_began_at: Option<u64>,
+    ) {
+        if self
+            .domain_clock_lifecycle(domain)
+            .is_ok_and(|clock| clock.saving_units_rest())
+        {
+            return;
+        }
+        let Some(execution) = self.inner.executions.get(domain) else {
+            return;
+        };
+        let keep_timed_resting = execution
+            .units_rest_since
+            .is_some_and(|rest_since| stopping_began_at.is_none_or(|began| rest_since >= began));
+        for (unit, task) in &execution.node_tasks {
+            if keep_timed_resting && unit.node.kind.starts_results_in_time() {
+                continue;
+            }
+            task.put_on_course(UnitCourse::RunsOn);
+        }
+    }
+
+    /// Puts every processor unit of `domain` that starts results as time passes (windows and WASM
+    /// guests) on [`UnitCourse::Rests`] as the stop that began at `began_at_revision` enters its
+    /// confirming step, and holds branch expiration on this node until the domain runs on.
+    ///
+    /// Returns the WASM guests that were not yet resting so the caller can flush them when this
+    /// node has not applied the stopping record yet. A confirming question from a cancelled stop
+    /// whose revision is at or before `units_run_on_since` is ignored.
+    pub(super) fn begin_stopping_rest(
+        &self,
+        domain: &DomainName,
+        began_at_revision: u64,
+    ) -> Vec<DomainNodeUnitRef> {
+        let mut guests = Vec::new();
+        {
+            let Some(mut execution) = self.inner.executions.get_mut(domain) else {
+                return guests;
+            };
+            if execution
+                .units_run_on_since
+                .is_some_and(|since| since >= began_at_revision)
+            {
+                return guests;
+            }
+            let updated_rest_since = match execution.units_rest_since {
+                Some(since) => since.max(began_at_revision),
+                None => began_at_revision,
+            };
+            execution.units_rest_since = Some(updated_rest_since);
+            for (unit, task) in &execution.node_tasks {
+                if !unit.node.kind.starts_results_in_time() {
+                    continue;
+                }
+                if unit.node.kind == ModelKind::WasmProcessor
+                    && task.current_course() != UnitCourse::Rests
+                {
+                    guests.push(DomainNodeUnitRef::new(
+                        unit.node.in_domain(domain),
+                        unit.unit,
+                    ));
+                }
+                task.put_on_course(UnitCourse::Rests);
+            }
+        }
+        // Last, so a removal decided before this note finds branches that already rest: they send
+        // what they owe as they end, and the confirming view sees it.
+        if let Ok(lifecycle) = self.domain_clock_lifecycle(domain) {
+            lifecycle.note_stopping_units_rest(began_at_revision);
+        }
+        guests
+    }
+
+    /// Puts every processor unit of `domain` that starts results as time passes on
+    /// [`UnitCourse::Rests`] as this node's orderly save confirms that nothing moves, and holds
+    /// branch expiration until the node stops.
+    pub(super) fn begin_saved_rest(&self, domain: &DomainName) {
+        if !self.inner.node_save.borrow().is_saving() {
+            return;
+        }
+        {
+            let Some(execution) = self.inner.executions.get(domain) else {
+                return;
+            };
+            for (unit, task) in &execution.node_tasks {
+                if unit.node.kind.starts_results_in_time() {
+                    task.put_on_course(UnitCourse::Rests);
+                }
+            }
+        }
+        if let Ok(lifecycle) = self.domain_clock_lifecycle(domain) {
+            lifecycle.note_saving_units_rest();
         }
     }
 
@@ -211,11 +332,11 @@ impl Runtime {
         self.flush_guests(domain, &guests);
     }
 
-    /// Asks every branch of `guests` for the flush a guest is promised when its domain pauses. By the
-    /// first step's end the guests have what was on its way to them, and no other flush is sure to
-    /// follow while the domain holds no work. The rest round's readings count each flush still owed,
-    /// so nothing waits for them here.
-    fn flush_guests(&self, domain: &DomainName, guests: &[DomainNodeUnitRef]) {
+    /// Asks every branch of `guests` for the flush a guest is promised when its domain pauses or
+    /// confirms a stop. By the first step's end the guests have what was on its way to them, and no
+    /// other flush is sure to follow while the domain holds no work. The rest or confirming round's
+    /// readings count each flush still owed, so nothing waits for them here.
+    pub(super) fn flush_guests(&self, domain: &DomainName, guests: &[DomainNodeUnitRef]) {
         let mut units = Vec::with_capacity(guests.len());
         for guest in guests {
             if let Some(counters) = self.inner.node_quiesce_counters.get(guest) {

@@ -392,8 +392,9 @@ impl RelayStateRun {
         ControlFlow::Continue(())
     }
 
-    /// Handles one claim step another unit asks of this one, one claim of this unit's progress, or
-    /// one change a statement asks of the unit's records.
+    /// Handles one claim step another unit asks of this one, one row another unit waits for this one
+    /// to take over, one claim of this unit's progress, or one change a statement asks of the unit's
+    /// records.
     async fn command(&mut self, command: RelayStateCommand) -> ControlFlow<()> {
         match command {
             RelayStateCommand::PartitionKey(request) => {
@@ -415,6 +416,14 @@ impl RelayStateRun {
                 ControlFlow::Continue(())
             }
             RelayStateCommand::PartitionClaim(progress) => self.claim_progressed(progress).await,
+            RelayStateCommand::PartitionDemand(demanded) => {
+                if let Some(moves) = self.moves.as_mut() {
+                    moves
+                        .take_demand(&self.runtime, &self.state, demanded)
+                        .await;
+                }
+                ControlFlow::Continue(())
+            }
             RelayStateCommand::TransitionRetired => self.retire().await,
             RelayStateCommand::ChangeRecords(change) => self.change_records(change).await,
         }
@@ -427,6 +436,11 @@ impl RelayStateRun {
         let Some(moves) = self.moves.as_mut() else {
             return ControlFlow::Continue(());
         };
+        // This unit cannot tell any more where the record that a statement looks for is. The
+        // statement sees its lookup dropped and waits for the unit's end.
+        if progress.is_given_up() {
+            self.sought = None;
+        }
         let install = if progress.installs_claimed_row() {
             let Some(work) = self.freeze.begin_own_work(&self.counters) else {
                 moves.install_once_thawed(self.freeze.clone(), progress);
@@ -436,7 +450,7 @@ impl RelayStateRun {
         } else {
             None
         };
-        let settled = moves.progress(&self.runtime, progress);
+        let settled = moves.progress(&self.runtime, self.state.read(), progress);
         let flow = self.settle(settled).await;
         drop(install);
         flow
@@ -543,7 +557,7 @@ impl RelayStateRun {
             let revision = self.state.read().current_lsm();
             if let Some(moves) = self.moves.as_mut() {
                 moves
-                    .installed(&self.runtime, self.state.read(), claimed, revision)
+                    .installed(&self.runtime, &self.state, claimed, revision)
                     .await;
             }
         }
@@ -554,19 +568,14 @@ impl RelayStateRun {
         ControlFlow::Continue(())
     }
 
-    /// Refuses every batch still waiting for its key's claim when the unit ends: its key's row stays
-    /// in its holder, and its source sends it again.
-    /// Refuses the batches the unit parked while their keys' claims settled, which no successor
-    /// takes over.
+    /// Refuses every batch that still waits for its key's claim when the unit ends. No successor
+    /// takes it over, and the key's row stays in its holder.
     fn end(&mut self) {
         let Some(moves) = self.moves.as_mut() else {
             return;
         };
         for parked in moves.drain_parked() {
-            for ack in parked.batch.acks.iter() {
-                ack.no_ack("the materialized relay unit stopped before its key's claim settled");
-            }
-            drop(parked.work);
+            parked.refuse("the materialized relay unit stopped before its key's claim settled");
         }
     }
 }
