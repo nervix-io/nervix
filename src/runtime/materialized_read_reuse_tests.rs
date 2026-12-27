@@ -1040,18 +1040,19 @@ impl LoopbackCable {
     }
 }
 
-/// How the first `FetchStateSnapshot` attempt of [`CabledRemoteReadFixture`] stalls so the test
-/// can cut its link at a deterministic boundary.
+/// How the first remote exchange of [`CabledRemoteReadFixture`] stalls so the test can cut its
+/// link at a deterministic boundary without relying on `--features testing` hooks.
 #[derive(Clone, Copy)]
-enum FirstFetchStall {
-    /// No stall; answer every transfer immediately.
-    None,
-    /// Hold the first opening before sending response headers, mirroring a lost bulk connection at
-    /// `OpenTransfer`.
-    BeforeHeaders,
-    /// Stream one chunk of the first transfer and then stall before the rest, mirroring a lost
-    /// bulk connection midway through `Receive`.
-    AfterFirstChunk,
+enum FirstReadStall {
+    /// Hold the first `DescribeStateSnapshot` request before answering, mirroring a lost
+    /// `Commands` connection during description.
+    Describe,
+    /// Hold the first `FetchStateSnapshot` opening before sending response headers, mirroring a
+    /// lost `Bulk` connection at `OpenTransfer`.
+    FetchBeforeHeaders,
+    /// Stream one chunk of the first `FetchStateSnapshot` transfer and then stall before the rest,
+    /// mirroring a lost `Bulk` connection midway through `Receive`.
+    FetchAfterFirstChunk,
 }
 
 struct CabledRemoteReadFixture {
@@ -1064,12 +1065,13 @@ struct CabledRemoteReadFixture {
     relay: RelayName,
     schema: CompiledSchema,
     expected: Vec<MaterializedGenerationRecord>,
+    describe_attempts: StdArc<std::sync::atomic::AtomicUsize>,
     fetch_attempts: StdArc<std::sync::atomic::AtomicUsize>,
     stalled: StdArc<nervix_primitives::sync::Notify>,
 }
 
 impl CabledRemoteReadFixture {
-    async fn new(stall: FirstFetchStall, rows: usize) -> Self {
+    async fn new(stall: FirstReadStall, rows: usize) -> Self {
         let reader = Runtime::new();
         attach_loopback_cluster(&reader, &named("reader")).await;
         let owner_name = named("owner");
@@ -1172,22 +1174,37 @@ impl CabledRemoteReadFixture {
             });
         }
 
+        let describe_attempts = StdArc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fetch_attempts = StdArc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stalled = StdArc::new(nervix_primitives::sync::Notify::new());
         let describe_owner = owner_runtime.clone();
         owner_transport
-            .register_handler::<DescribeStateSnapshot, _, _>(move |_context, request| {
-                let owner = describe_owner.clone();
-                async move {
-                    let placement = RuntimeStatePlacement::from_remote(request.placement)
-                        .assured("the request carries the fixture placement");
-                    owner
-                        .describe_sealed_materialized_snapshot(&placement, request.after_revision)
-                        .await
+            .register_handler::<DescribeStateSnapshot, _, _>({
+                let describe_attempts = StdArc::clone(&describe_attempts);
+                let stalled = StdArc::clone(&stalled);
+                move |_context, request| {
+                    let owner = describe_owner.clone();
+                    let attempt =
+                        describe_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let stalled = StdArc::clone(&stalled);
+                    async move {
+                        if attempt == 0 && matches!(stall, FirstReadStall::Describe) {
+                            stalled.notify_one();
+                            return std::future::pending().await;
+                        }
+                        let placement = RuntimeStatePlacement::from_remote(request.placement)
+                            .assured("the request carries the fixture placement");
+                        owner
+                            .describe_sealed_materialized_snapshot(
+                                &placement,
+                                request.after_revision,
+                            )
+                            .await
+                    }
                 }
             })
             .assured("the snapshot description handler registers");
 
-        let fetch_attempts = StdArc::new(std::sync::atomic::AtomicUsize::new(0));
-        let stalled = StdArc::new(nervix_primitives::sync::Notify::new());
         let fetch_owner = owner_runtime.clone();
         owner_transport
             .register_stream_handler::<FetchStateSnapshot, _, _>({
@@ -1200,12 +1217,12 @@ impl CabledRemoteReadFixture {
                     async move {
                         if attempt == 0 {
                             match stall {
-                                FirstFetchStall::None => {}
-                                FirstFetchStall::BeforeHeaders => {
+                                FirstReadStall::Describe => {}
+                                FirstReadStall::FetchBeforeHeaders => {
                                     stalled.notify_one();
                                     return std::future::pending().await;
                                 }
-                                FirstFetchStall::AfterFirstChunk => {
+                                FirstReadStall::FetchAfterFirstChunk => {
                                     let placement =
                                         RuntimeStatePlacement::from_remote(request.placement)
                                             .assured("the request carries the fixture placement");
@@ -1272,6 +1289,7 @@ impl CabledRemoteReadFixture {
             relay,
             schema,
             expected,
+            describe_attempts,
             fetch_attempts,
             stalled,
         }
@@ -1333,22 +1351,6 @@ impl CabledRemoteReadFixture {
         self.reader.announce_installed_revision(&self.domain);
     }
 
-    async fn read_remote_record(
-        &self,
-        branch_key: Option<BranchKey>,
-    ) -> error_stack::Result<Option<MaterializedGenerationRecord>, MaterializedReadError> {
-        self.reader
-            .remote_materialized_record(&RemoteBranchRead {
-                owner: &self.owner_name,
-                unit: Unit::SINGLE,
-                domain: &self.domain,
-                relay: &self.relay,
-                branch_key: &branch_key,
-                schema: &self.schema.arrow_schema(),
-            })
-            .await
-    }
-
     async fn shutdown(self) {
         self.cable.cut.cancel();
         self.owner_transport
@@ -1366,7 +1368,7 @@ impl CabledRemoteReadFixture {
 
 #[nervix_primitives::test]
 async fn remote_materialized_record_retries_when_bulk_link_breaks_at_opening() {
-    let mut fixture = CabledRemoteReadFixture::new(FirstFetchStall::BeforeHeaders, 2).await;
+    let mut fixture = CabledRemoteReadFixture::new(FirstReadStall::FetchBeforeHeaders, 2).await;
     let reader = fixture.reader.clone();
     let owner = fixture.owner_name.clone();
     let domain = fixture.domain.clone();
@@ -1416,7 +1418,7 @@ async fn remote_materialized_record_retries_when_bulk_link_breaks_at_opening() {
 
 #[nervix_primitives::test]
 async fn remote_materialized_record_retries_when_bulk_link_breaks_mid_transfer() {
-    let mut fixture = CabledRemoteReadFixture::new(FirstFetchStall::AfterFirstChunk, 6).await;
+    let mut fixture = CabledRemoteReadFixture::new(FirstReadStall::FetchAfterFirstChunk, 6).await;
     let reader = fixture.reader.clone();
     let owner = fixture.owner_name.clone();
     let domain = fixture.domain.clone();
@@ -1484,38 +1486,57 @@ async fn remote_materialized_record_retries_when_bulk_link_breaks_mid_transfer()
 
 #[nervix_primitives::test]
 async fn remote_materialized_record_retries_when_describe_link_breaks() {
-    let fixture = CabledRemoteReadFixture::new(FirstFetchStall::None, 2).await;
-    let broken = nervix_primitives::sync::CancellationToken::new();
-    fixture
-        .dispatcher()
-        .interconnect
-        .break_link_on_next_request_for_test::<DescribeStateSnapshot>(
-            fixture.owner_name.clone(),
-            broken.clone(),
-        );
-    let record = nervix_primitives::time::timeout(
-        std::time::Duration::from_secs(15),
-        fixture.read_remote_record(fixture.read_branch(1)),
+    let mut fixture = CabledRemoteReadFixture::new(FirstReadStall::Describe, 2).await;
+    let reader = fixture.reader.clone();
+    let owner = fixture.owner_name.clone();
+    let domain = fixture.domain.clone();
+    let relay = fixture.relay.clone();
+    let schema = fixture.schema.arrow_schema();
+    let branch_key = fixture.read_branch(1);
+    let read = nervix_primitives::task::spawn(async move {
+        reader
+            .remote_materialized_record(&RemoteBranchRead {
+                owner: &owner,
+                unit: Unit::SINGLE,
+                domain: &domain,
+                relay: &relay,
+                branch_key: &branch_key,
+                schema: &schema,
+            })
+            .await
+    });
+
+    nervix_primitives::time::timeout(
+        std::time::Duration::from_secs(10),
+        fixture.stalled.notified(),
     )
     .await
-    .assured("the describe retry finished after reconnecting")
-    .assured("a lost commands connection during describe retries over the replacement link")
-    .assured("the saved row was read from the owner");
-    assert!(
-        broken.is_cancelled(),
-        "the armed link break interrupted the first describe request"
-    );
+    .assured("the first describe request reached the owner");
+    fixture.replace_cable().await;
+
+    let record = nervix_primitives::time::timeout(std::time::Duration::from_secs(15), read)
+        .await
+        .assured("the describe retry finished after reconnecting")
+        .assured("the read task did not panic")
+        .assured("a lost commands connection during describe retries over the replacement link")
+        .assured("the saved row was read from the owner");
     assert_eq!(record.branch, fixture.expected[1].branch);
     assert_eq!(
         record.row.value_at(0).assured("value column is present"),
         Some(RuntimeValue::I64(71))
+    );
+    assert_eq!(
+        fixture
+            .describe_attempts
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2
     );
     fixture.shutdown().await;
 }
 
 #[nervix_primitives::test]
 async fn remote_materialized_record_ends_when_owner_leaves_membership_during_retry() {
-    let fixture = CabledRemoteReadFixture::new(FirstFetchStall::BeforeHeaders, 2).await;
+    let fixture = CabledRemoteReadFixture::new(FirstReadStall::FetchBeforeHeaders, 2).await;
     let reader = fixture.reader.clone();
     let owner = fixture.owner_name.clone();
     let domain = fixture.domain.clone();
@@ -1561,7 +1582,7 @@ async fn remote_materialized_record_ends_when_owner_leaves_membership_during_ret
 
 #[nervix_primitives::test]
 async fn remote_materialized_record_yields_when_routing_moves_unit_away_from_unreachable_owner() {
-    let fixture = CabledRemoteReadFixture::new(FirstFetchStall::BeforeHeaders, 2).await;
+    let fixture = CabledRemoteReadFixture::new(FirstReadStall::FetchBeforeHeaders, 2).await;
     fixture.install_routing_owner(fixture.owner_name.clone());
     let reader = fixture.reader.clone();
     let owner = fixture.owner_name.clone();
@@ -1606,7 +1627,7 @@ async fn remote_materialized_record_yields_when_routing_moves_unit_away_from_unr
 
 #[nervix_primitives::test]
 async fn remote_materialized_record_ends_when_domain_stops_during_retry() {
-    let fixture = CabledRemoteReadFixture::new(FirstFetchStall::BeforeHeaders, 2).await;
+    let fixture = CabledRemoteReadFixture::new(FirstReadStall::FetchBeforeHeaders, 2).await;
     fixture.install_routing_owner(fixture.owner_name.clone());
     let reader = fixture.reader.clone();
     let owner = fixture.owner_name.clone();
@@ -1667,7 +1688,7 @@ async fn remote_materialized_record_ends_when_domain_stops_during_retry() {
 
 #[nervix_primitives::test]
 async fn cached_unit_read_retries_when_bulk_link_breaks_at_opening() {
-    let mut fixture = CabledRemoteReadFixture::new(FirstFetchStall::BeforeHeaders, 2).await;
+    let mut fixture = CabledRemoteReadFixture::new(FirstReadStall::FetchBeforeHeaders, 2).await;
     fixture.install_routing_owner(fixture.owner_name.clone());
     let reader = fixture.reader.clone();
     let domain = fixture.domain.clone();
