@@ -58,7 +58,9 @@ impl EndpointRoute {
     pub(super) fn declared(
         planned: &PlannedEndpoint,
         protocols: &DomainSignalingProtocols,
-        exposition_registry: Option<StdArc<prometheus::Registry>>,
+        exposition_registry: Option<
+            StdArc<nervix_connector_prometheus::PrometheusExpositionRegistry>,
+        >,
     ) -> Option<Self> {
         let kind = match &planned.kind {
             EndpointKind::Http => RoutedEndpoint::Http,
@@ -101,7 +103,7 @@ pub(super) enum RoutedEndpoint {
     Websockets {
         signaling_protocol: Option<InstalledSignalingProtocol>,
     },
-    Prometheus(StdArc<prometheus::Registry>),
+    Prometheus(StdArc<nervix_connector_prometheus::PrometheusExpositionRegistry>),
 }
 
 impl RoutedEndpoint {
@@ -120,7 +122,9 @@ impl RoutedEndpoint {
         }
     }
 
-    pub(super) fn prometheus_registry(&self) -> Option<&StdArc<prometheus::Registry>> {
+    pub(super) fn prometheus_registry(
+        &self,
+    ) -> Option<&StdArc<nervix_connector_prometheus::PrometheusExpositionRegistry>> {
         match self {
             Self::Prometheus(registry) => Some(registry),
             Self::Http | Self::Websockets { .. } => None,
@@ -974,12 +978,15 @@ impl Runtime {
         let mut collector = intake.collector(self, context.output_routes.metadata.clone(), 1);
         let (root, completion) = context.handles.tracked_root();
         let mut root = PayloadRoot::new(root);
+        // The listener reserved the body as new work from a source before it read it, and holds
+        // that room until the request ends: its decoding is accepted work.
         let mut decoding = BatchDecoding::new(
             &graph.codec,
             [BatchPayload::Lent(payload)],
             self.ingest_group_row_bound(),
             graph.decode_rejections.refused_bytes(&context.ingestor),
-        );
+        )
+        .reserving_as(nervix_execution::DataKind::Completion);
         let mut runs = Vec::new();
         let mut refused = None;
         let mut dispatched = Ok(());
@@ -1080,9 +1087,10 @@ impl Runtime {
     /// Decodes and dispatches the body of one unacknowledged request, its messages in groups of
     /// the normal size while the rest of it is decoded.
     ///
-    /// A message waits when decoding needs a data-path permit or room for its next piece. The
-    /// caller holds the [`AdmittedRequest`] while this runs, so a drain waits for it and a graceful
-    /// stop keeps the routes alive. A body its codec refuses is consumed as a decode rejection.
+    /// A message waits when decoding needs a data-path permit or room in Data and the Completion
+    /// Extra for its next piece. The caller holds the [`AdmittedRequest`] while this runs, so a
+    /// drain waits for it and a graceful stop keeps the routes alive. A body its codec refuses is
+    /// consumed as a decode rejection.
     async fn dispatch_endpoint_binding(
         &self,
         graph: &EndpointGraphIntake,
@@ -1095,12 +1103,15 @@ impl Runtime {
         // that unfolds into several messages grows them.
         let mut collector = intake.collector(self, context.output_routes.metadata.clone(), 1);
         let metadata = payload.first_metadata_row();
+        // The listener reserved the message as new work from a source before it read it, and
+        // holds that room until the message is answered: its decoding is accepted work.
         let mut decoding = BatchDecoding::new(
             &graph.codec,
             [BatchPayload::Lent(payload.payload())],
             self.ingest_group_row_bound(),
             graph.decode_rejections.refused_bytes(&context.ingestor),
-        );
+        )
+        .reserving_as(nervix_execution::DataKind::Completion);
         let mut runs = Vec::new();
         let mut rejected = false;
         loop {

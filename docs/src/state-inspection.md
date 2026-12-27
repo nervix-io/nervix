@@ -267,7 +267,7 @@ at every key of the branch.
 | --- | --- | --- | --- |
 | Materialized relay | The row the relay published last; a stopped domain's stored copy | One `record`, which the branch alone names | The rows' logical payload bytes |
 | Deduplicator | The generation the branch published last, without the keys that have expired in domain time | `keys`: the remembered keys, oldest first, which is the order they expire in. Keys first seen at one time, as those of one batch are, stand in the order of a digest of their values. A key is named by that time and that digest | The key values and their `seen_at` timestamps |
-| Window processor | The generation the branch published last | `rows`: the retained inputs by their `sequence`. `header`: one row. `accumulators`: in the order the processor's aggregates are declared | The `MAX STATE SIZE` charge of the retained state |
+| Window processor | The generation the branch published last | `rows`: the retained inputs and aggregate arguments (including `DECIMAL` values in canonical form) by their `sequence`. `header`: one row. `accumulators`: in the order the processor's aggregates are declared | The `MAX STATE SIZE` charge of the retained state |
 | Inferencer | The record generation the branch published last | `state` and `header`: one row each | The declared fields' bytes of each branch |
 | Reorderer | What the branch task held at the end of its last event | `pending`: route by route, and the rows of a route as they arrived. A row is named by its route and its arrival number, and one held for two routes is two rows | The logical Arrow bytes each route charges against `MAX BATCH SIZE` |
 | Correlator | What the branch task held at the end of its last event | `left` and `right`: the pending records of that side as the side took them. A record is named by its number among those the side ever took | The batches the pending records keep alive, each counted once |
@@ -413,8 +413,9 @@ domain, and puts its keys in order for one page at a time. Only a stopped domain
 while the domain runs, a node's stored copy can be from before the unit moved away. The state of a
 processor is read only from its running units, so a read of a stopped one is refused as
 `owner_unavailable`, and its `DESCRIBE` reports every count of every unit as unavailable for the
-same reason. That includes a reorderer whose stop was enforced: the rows of its last snapshot show
-again once `START` runs its branches.
+same reason. That includes a reorderer or correlator whose stop was enforced: what its last snapshot
+holds shows again once `START` runs its branches. No read opens the copies those branches save for a
+recovery.
 
 ## The Envelope
 

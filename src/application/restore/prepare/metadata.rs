@@ -19,6 +19,7 @@ use std::{
 };
 
 use error_stack::{Report, ResultExt as _};
+use meticulous::ResultExt as _;
 use nervix_backup::{
     ArchiveReadError, BackupManifest, SectionContent, SectionEntry, SectionReader, SectionVisitor,
     read_archive, read_manifest_header,
@@ -76,7 +77,9 @@ impl DescriptionCharge {
     pub(in crate::application::restore) fn new(executor: &Executor, charge: Reservation) -> Self {
         Self {
             bytes: charge.bytes(),
-            share: executor.allowance_of(charge),
+            share: executor
+                .allowance_of(charge)
+                .verified("the description charge comes from the restore metadata class"),
         }
     }
 
@@ -250,8 +253,6 @@ impl SectionVisitor for MetadataMeasure<'_> {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use meticulous::ResultExt as _;
-
     use super::*;
     use crate::runtime::{SealedContainer, WindowConversion};
 

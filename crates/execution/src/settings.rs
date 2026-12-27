@@ -1,7 +1,8 @@
 //! Capability-derived execution settings and their checked projection into executor limits.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** Execution setting declarations, CPU semaphore permits and memory derivations.
+//! - **Owns.** Execution setting declarations, CPU semaphore permits and memory derivations, Data
+//!   and the four extras included.
 //! - **Depends on.** Typed node capabilities, setting definitions and the executor's limits.
 //! - **Must not know.** Detection, command-line parsing, graphs, peers or running tasks.
 
@@ -19,7 +20,8 @@ use nervix_primitives::sync::Semaphore;
 use ubyte::ByteUnit;
 
 use crate::{
-    CpuPermitCounts, ExecutionConfig, ExecutionConfigError, MemoryBudgets, OperationLimits,
+    CpuPermitCounts, DataLimits, ExecutionConfig, ExecutionConfigError, MemoryBudgets,
+    OperationLimits,
 };
 
 /// Local overrides kept optional until the node has resolved its detected capabilities.
@@ -31,14 +33,18 @@ pub struct ExecutionOverrides {
     pub connector_blocking_permits: Option<NonZeroUsize>,
     pub management_memory_bytes: Option<ByteUnit>,
     pub commands_memory_bytes: Option<ByteUnit>,
-    pub relay_memory_bytes: Option<ByteUnit>,
+    pub graph_memory_bytes: Option<ByteUnit>,
+    pub data_memory_bytes: Option<ByteUnit>,
+    pub completion_extra_bytes: Option<ByteUnit>,
+    pub transfer_extra_bytes: Option<ByteUnit>,
+    pub emitting_extra_bytes: Option<ByteUnit>,
+    pub quiesce_extra_bytes: Option<ByteUnit>,
     pub state_read_memory_bytes: Option<ByteUnit>,
     pub state_read_cache_memory_bytes: Option<ByteUnit>,
     pub bulk_memory_bytes: Option<ByteUnit>,
     pub bulk_window_memory_bytes: Option<ByteUnit>,
     pub restore_metadata_memory_bytes: Option<ByteUnit>,
     pub credentials_memory_bytes: Option<ByteUnit>,
-    pub intake_memory_bytes: Option<ByteUnit>,
     pub relay_encoded_bytes: Option<ByteUnit>,
     pub relay_decoded_bytes: Option<ByteUnit>,
     pub relay_scratch_bytes: Option<ByteUnit>,
@@ -179,8 +185,65 @@ macro_rules! memory_setting {
     };
 }
 
-macro_rules! read_memory_setting {
-    ($definition:ident, $name:literal) => {
+/// Data and the four extras together: the most the node's graphs can hold. The node's memory is
+/// `node-memory-limit`'s value; a node whose memory is unknown is refused at startup before this
+/// default is used, so the default for unknown memory serves a standalone executor alone.
+pub struct GraphMemory;
+
+impl SettingDefinition for GraphMemory {
+    type Class = NodeCapabilities;
+    type Value = ByteUnit;
+    type Context = Option<NonZeroU64>;
+    type Error = ExecutionConfigError;
+    const NAME: &'static str = "execution-graph-memory-bytes";
+    const DERIVATION: Option<&'static str> = Some(
+        "70% of the node's memory, node-memory-limit's value; 320 MiB for a standalone executor, \
+         whose memory is unknown",
+    );
+    fn default_value(memory: &Self::Context) -> ByteUnit {
+        match memory {
+            Some(memory) => ByteUnit::Byte(share_of(memory.get(), 7, 10)),
+            None => ByteUnit::Mebibyte(320),
+        }
+    }
+    fn validate(value: &ByteUnit, _: &Self::Context) -> Result<(), Report<Self::Error>> {
+        validate_size(Self::NAME, *value)
+    }
+}
+
+/// `numerator / denominator` of `bytes`, rounded down, without overflowing.
+fn share_of(bytes: u64, numerator: u64, denominator: u64) -> u64 {
+    let share = u128::from(bytes)
+        .checked_mul(u128::from(numerator))
+        .assured("a u64 times a small numerator fits u128")
+        .checked_div(u128::from(denominator))
+        .assured("a share has a positive denominator");
+    u64::try_from(share).assured("a share of at most the whole of a u64 fits u64")
+}
+
+/// Data: the limit on the node's total for every request without an extra, and the line past
+/// which only work the node has accepted may go.
+pub struct DataMemory;
+
+impl SettingDefinition for DataMemory {
+    type Class = NodeCapabilities;
+    type Value = ByteUnit;
+    type Context = ByteUnit;
+    type Error = ExecutionConfigError;
+    const NAME: &'static str = "execution-data-memory-bytes";
+    const DERIVATION: Option<&'static str> =
+        Some("80% of execution-graph-memory-bytes, Data and the four extras together");
+    fn default_value(graph: &ByteUnit) -> ByteUnit {
+        ByteUnit::Byte(share_of(graph.as_u64(), 4, 5))
+    }
+    fn validate(value: &ByteUnit, _: &ByteUnit) -> Result<(), Report<Self::Error>> {
+        validate_size(Self::NAME, *value)
+    }
+}
+
+macro_rules! extra_setting {
+    ($definition:ident, $name:literal, $what:literal) => {
+        #[doc = $what]
         pub struct $definition;
         impl SettingDefinition for $definition {
             type Class = NodeCapabilities;
@@ -188,15 +251,50 @@ macro_rules! read_memory_setting {
             type Context = ByteUnit;
             type Error = ExecutionConfigError;
             const NAME: &'static str = $name;
-            const DERIVATION: Option<&'static str> = Some("the resolved relay memory capacity");
-            fn default_value(relay: &ByteUnit) -> ByteUnit {
-                *relay
+            const DERIVATION: Option<&'static str> =
+                Some("5% of execution-graph-memory-bytes, Data and the four extras together");
+            fn default_value(graph: &ByteUnit) -> ByteUnit {
+                ByteUnit::Byte(share_of(graph.as_u64(), 1, 20))
             }
             fn validate(value: &ByteUnit, _: &ByteUnit) -> Result<(), Report<Self::Error>> {
-                validate_bytes(Self::NAME, *value)
+                validate_size(Self::NAME, *value)
             }
         }
     };
+}
+
+extra_setting!(
+    CompletionExtra,
+    "execution-completion-extra-bytes",
+    "How far work the node has accepted may take its total past Data to finish: the Data \
+     Completion Extra."
+);
+extra_setting!(
+    TransferExtra,
+    "execution-transfer-extra-bytes",
+    "How far the bytes of transfers between nodes, on either node, may take the total past Data: \
+     the Transfer Extra."
+);
+extra_setting!(
+    EmittingExtra,
+    "execution-emitting-extra-bytes",
+    "How far sends to external systems may take the total past Data: the Emitting Extra."
+);
+extra_setting!(
+    QuiesceExtra,
+    "execution-quiesce-extra-bytes",
+    "How far the work a quiesce holds may take the total past Data and its own extra: the Quiesce \
+     Extra."
+);
+
+/// A size of the node's total: positive, and any size a node's memory can have.
+fn validate_size(name: &'static str, bytes: ByteUnit) -> Result<(), Report<ExecutionConfigError>> {
+    if bytes.as_u64() == 0 {
+        return Err(Report::new(ExecutionConfigError::EmptyBudget {
+            class: name,
+        }));
+    }
+    Ok(())
 }
 
 fn validate_bytes(name: &'static str, bytes: ByteUnit) -> Result<(), Report<ExecutionConfigError>> {
@@ -233,17 +331,18 @@ memory_setting!(
     24 * 1024 * 1024
 );
 memory_setting!(
-    IntakeMemory,
-    "execution-intake-memory-bytes",
-    128,
+    StateReadMemory,
+    "execution-state-read-memory-bytes",
+    192,
     16,
-    128 * 1024 * 1024
+    1
 );
-memory_setting!(RelayMemory, "execution-relay-memory-bytes", 192, 16, 1);
-read_memory_setting!(StateReadMemory, "execution-state-read-memory-bytes");
-read_memory_setting!(
+memory_setting!(
     StateReadCacheMemory,
-    "execution-state-read-cache-memory-bytes"
+    "execution-state-read-cache-memory-bytes",
+    192,
+    16,
+    1
 );
 memory_setting!(
     BulkMemory,
@@ -280,23 +379,28 @@ macro_rules! relay_limit_setting {
         impl SettingDefinition for $definition {
             type Class = NodeCapabilities;
             type Value = ByteUnit;
-            type Context = ByteUnit;
+            type Context = Option<NonZeroU64>;
             type Error = ExecutionConfigError;
             const NAME: &'static str = $name;
-            const DERIVATION: Option<&'static str> =
-                Some("a share of the relay budget, capped by the declared operation default");
-            fn default_value(budget: &ByteUnit) -> ByteUnit {
-                let defaults = OperationLimits::default();
-                ByteUnit::Byte(
-                    budget
-                        .as_u64()
-                        .checked_div($divisor)
-                        .assured("the relay fraction has a positive divisor")
-                        .max(1)
-                        .min(defaults.$field.as_u64()),
-                )
+            const DERIVATION: Option<&'static str> = Some(
+                "a share of the node's memory, capped by the declared operation default, which is \
+                 also the default when the memory is unknown",
+            );
+            fn default_value(memory: &Self::Context) -> ByteUnit {
+                let declared = OperationLimits::default().$field.as_u64();
+                match memory {
+                    Some(memory) => ByteUnit::Byte(
+                        memory
+                            .get()
+                            .checked_div($divisor)
+                            .assured("the memory fraction has a positive divisor")
+                            .max(1)
+                            .min(declared),
+                    ),
+                    None => ByteUnit::Byte(declared),
+                }
             }
-            fn validate(value: &ByteUnit, _: &ByteUnit) -> Result<(), Report<Self::Error>> {
+            fn validate(value: &ByteUnit, _: &Self::Context) -> Result<(), Report<Self::Error>> {
                 validate_bytes(Self::NAME, *value)
             }
         }
@@ -306,19 +410,19 @@ relay_limit_setting!(
     RelayEncodedBytes,
     "execution-relay-encoded-bytes",
     relay_encoded_bytes,
-    6
+    96
 );
 relay_limit_setting!(
     RelayDecodedBytes,
     "execution-relay-decoded-bytes",
     relay_decoded_bytes,
-    6
+    96
 );
 relay_limit_setting!(
     RelayScratchBytes,
     "execution-relay-scratch-bytes",
     relay_scratch_bytes,
-    12
+    192
 );
 
 pub struct ResidentReplicationBatches;
@@ -434,14 +538,18 @@ pub struct ExecutionSettings {
     connector_blocking_permits: Option<NonZeroUsize>,
     pub management_memory_bytes: Setting<ManagementMemory>,
     pub commands_memory_bytes: Setting<CommandsMemory>,
-    pub relay_memory_bytes: Setting<RelayMemory>,
+    pub graph_memory_bytes: Setting<GraphMemory>,
+    pub data_memory_bytes: Setting<DataMemory>,
+    pub completion_extra_bytes: Setting<CompletionExtra>,
+    pub transfer_extra_bytes: Setting<TransferExtra>,
+    pub emitting_extra_bytes: Setting<EmittingExtra>,
+    pub quiesce_extra_bytes: Setting<QuiesceExtra>,
     pub state_read_memory_bytes: Setting<StateReadMemory>,
     pub state_read_cache_memory_bytes: Setting<StateReadCacheMemory>,
     pub bulk_memory_bytes: Setting<BulkMemory>,
     pub bulk_window_memory_bytes: Setting<BulkWindowMemory>,
     pub restore_metadata_memory_bytes: Setting<RestoreMetadataMemory>,
     pub credentials_memory_bytes: Setting<CredentialsMemory>,
-    pub intake_memory_bytes: Setting<IntakeMemory>,
     pub relay_encoded_bytes: Setting<RelayEncodedBytes>,
     pub relay_decoded_bytes: Setting<RelayDecodedBytes>,
     pub relay_scratch_bytes: Setting<RelayScratchBytes>,
@@ -456,19 +564,27 @@ impl ExecutionSettings {
         memory: Option<NonZeroU64>,
     ) -> Result<Self, Report<ExecutionConfigError>> {
         let permits = PermitSettings::resolve(&overrides, cpus)?;
-        let relay_memory_bytes =
-            Setting::<RelayMemory>::resolve(overrides.relay_memory_bytes, &memory)?;
+        let graph_memory_bytes =
+            Setting::<GraphMemory>::resolve(overrides.graph_memory_bytes, &memory)?;
+        let graph = graph_memory_bytes.value();
+        let data_memory_bytes = Setting::<DataMemory>::resolve(overrides.data_memory_bytes, graph)?;
+        let completion_extra_bytes =
+            Setting::<CompletionExtra>::resolve(overrides.completion_extra_bytes, graph)?;
+        let transfer_extra_bytes =
+            Setting::<TransferExtra>::resolve(overrides.transfer_extra_bytes, graph)?;
+        let emitting_extra_bytes =
+            Setting::<EmittingExtra>::resolve(overrides.emitting_extra_bytes, graph)?;
+        let quiesce_extra_bytes =
+            Setting::<QuiesceExtra>::resolve(overrides.quiesce_extra_bytes, graph)?;
         let management_memory_bytes =
             Setting::<ManagementMemory>::resolve(overrides.management_memory_bytes, &memory)?;
         let commands_memory_bytes =
             Setting::<CommandsMemory>::resolve(overrides.commands_memory_bytes, &memory)?;
-        let state_read_memory_bytes = Setting::<StateReadMemory>::resolve(
-            overrides.state_read_memory_bytes,
-            relay_memory_bytes.value(),
-        )?;
+        let state_read_memory_bytes =
+            Setting::<StateReadMemory>::resolve(overrides.state_read_memory_bytes, &memory)?;
         let state_read_cache_memory_bytes = Setting::<StateReadCacheMemory>::resolve(
             overrides.state_read_cache_memory_bytes,
-            relay_memory_bytes.value(),
+            &memory,
         )?;
         let bulk_memory_bytes =
             Setting::<BulkMemory>::resolve(overrides.bulk_memory_bytes, &memory)?;
@@ -478,8 +594,6 @@ impl ExecutionSettings {
             overrides.restore_metadata_memory_bytes,
             &memory,
         )?;
-        let intake_memory_bytes =
-            Setting::<IntakeMemory>::resolve(overrides.intake_memory_bytes, &memory)?;
         let credentials_memory_bytes =
             Setting::<CredentialsMemory>::resolve(overrides.credentials_memory_bytes, &memory)?;
         let settings = Self {
@@ -487,26 +601,21 @@ impl ExecutionSettings {
             connector_blocking_permits: overrides.connector_blocking_permits,
             management_memory_bytes,
             commands_memory_bytes,
-            relay_memory_bytes,
+            graph_memory_bytes,
+            data_memory_bytes,
+            completion_extra_bytes,
+            transfer_extra_bytes,
+            emitting_extra_bytes,
+            quiesce_extra_bytes,
             state_read_memory_bytes,
             state_read_cache_memory_bytes,
             bulk_memory_bytes,
             bulk_window_memory_bytes,
             restore_metadata_memory_bytes,
             credentials_memory_bytes,
-            intake_memory_bytes,
-            relay_encoded_bytes: Setting::resolve(
-                overrides.relay_encoded_bytes,
-                relay_memory_bytes.value(),
-            )?,
-            relay_decoded_bytes: Setting::resolve(
-                overrides.relay_decoded_bytes,
-                relay_memory_bytes.value(),
-            )?,
-            relay_scratch_bytes: Setting::resolve(
-                overrides.relay_scratch_bytes,
-                relay_memory_bytes.value(),
-            )?,
+            relay_encoded_bytes: Setting::resolve(overrides.relay_encoded_bytes, &memory)?,
+            relay_decoded_bytes: Setting::resolve(overrides.relay_decoded_bytes, &memory)?,
+            relay_scratch_bytes: Setting::resolve(overrides.relay_scratch_bytes, &memory)?,
             resident_replication_batches: Setting::resolve(
                 overrides.resident_replication_batches,
                 commands_memory_bytes.value(),
@@ -517,20 +626,34 @@ impl ExecutionSettings {
             )?,
         };
         let config = settings.config();
-        config.validate()?;
-        if let Some(memory) = memory {
-            let budgets = config
-                .budgets
-                .total()
-                .verified("individually validated permit budgets sum within u64");
-            if budgets.as_u64() > memory.get() {
-                return Err(Report::new(ExecutionConfigError::MemoryBudgetExceeded {
-                    budgets,
-                    memory: ByteUnit::Byte(memory.get()),
-                }));
-            }
+        // Data and the extras share the one size for all five, so explicit values that add up to
+        // more than it ask for more than the node's graphs may hold.
+        let Some(data_and_extras) = config.data.total() else {
+            return Err(Report::new(ExecutionConfigError::UnaddressableData));
+        };
+        if data_and_extras > *graph {
+            return Err(Report::new(ExecutionConfigError::DataAboveGraphMemory {
+                data_and_extras,
+                graph: *graph,
+            }));
         }
+        config.validate()?;
         Ok(settings)
+    }
+
+    /// Data and the four extras, as this node announces them in its capability record.
+    pub fn data_capabilities(&self) -> nervix_models::DataMemoryCapabilities {
+        let announced = |bytes: &ByteUnit| {
+            NonZeroU64::new(bytes.as_u64())
+                .verified("every size of the total is validated positive")
+        };
+        nervix_models::DataMemoryCapabilities {
+            data: announced(self.data_memory_bytes.value()),
+            completion_extra: announced(self.completion_extra_bytes.value()),
+            transfer_extra: announced(self.transfer_extra_bytes.value()),
+            emitting_extra: announced(self.emitting_extra_bytes.value()),
+            quiesce_extra: announced(self.quiesce_extra_bytes.value()),
+        }
     }
 
     /// The validated configuration consumed by the executor; all defaults live in declarations.
@@ -541,14 +664,19 @@ impl ExecutionSettings {
             budgets: MemoryBudgets {
                 management: *self.management_memory_bytes.value(),
                 commands: *self.commands_memory_bytes.value(),
-                relay: *self.relay_memory_bytes.value(),
                 state_read: *self.state_read_memory_bytes.value(),
                 state_read_cache: *self.state_read_cache_memory_bytes.value(),
                 bulk: *self.bulk_memory_bytes.value(),
                 bulk_window: *self.bulk_window_memory_bytes.value(),
                 restore_metadata: *self.restore_metadata_memory_bytes.value(),
                 credentials: *self.credentials_memory_bytes.value(),
-                intake: *self.intake_memory_bytes.value(),
+            },
+            data: DataLimits {
+                data: *self.data_memory_bytes.value(),
+                completion_extra: *self.completion_extra_bytes.value(),
+                transfer_extra: *self.transfer_extra_bytes.value(),
+                emitting_extra: *self.emitting_extra_bytes.value(),
+                quiesce_extra: *self.quiesce_extra_bytes.value(),
             },
             limits: OperationLimits {
                 relay_encoded_bytes: *self.relay_encoded_bytes.value(),
@@ -585,9 +713,20 @@ impl ExecutionOverrides {
             crate::ConnectorBlockingPermits::validate(&permits, &permits)?;
         }
         for (name, value) in [
+            (GraphMemory::NAME, self.graph_memory_bytes),
+            (DataMemory::NAME, self.data_memory_bytes),
+            (CompletionExtra::NAME, self.completion_extra_bytes),
+            (TransferExtra::NAME, self.transfer_extra_bytes),
+            (EmittingExtra::NAME, self.emitting_extra_bytes),
+            (QuiesceExtra::NAME, self.quiesce_extra_bytes),
+        ] {
+            if let Some(value) = value {
+                validate_size(name, value)?;
+            }
+        }
+        for (name, value) in [
             (ManagementMemory::NAME, self.management_memory_bytes),
             (CommandsMemory::NAME, self.commands_memory_bytes),
-            (RelayMemory::NAME, self.relay_memory_bytes),
             (StateReadMemory::NAME, self.state_read_memory_bytes),
             (
                 StateReadCacheMemory::NAME,
@@ -600,7 +739,6 @@ impl ExecutionOverrides {
                 self.restore_metadata_memory_bytes,
             ),
             (CredentialsMemory::NAME, self.credentials_memory_bytes),
-            (IntakeMemory::NAME, self.intake_memory_bytes),
             (RelayEncodedBytes::NAME, self.relay_encoded_bytes),
             (RelayDecodedBytes::NAME, self.relay_decoded_bytes),
             (RelayScratchBytes::NAME, self.relay_scratch_bytes),

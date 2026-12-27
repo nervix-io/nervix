@@ -2011,8 +2011,12 @@ in memory, applies backpressure, and restarts resolution from the first dependen
 These are successful *resolution outcomes*, not error reports. A missing record during an ownership
 handoff may take the same declared policy when a remote description says rejected, absent, or not
 ready. A transport failure or an executed remote failure does not become absence. A remote read
-has no deadline of its own: a busy owner delays the message rather than failing it. When the
-interconnect's liveness ends the owner or its connection, the read ends as a transport failure.
+has no deadline of its own: a busy owner delays the message rather than failing it. When a
+connection to a live owner breaks while describing or transferring a snapshot, the read waits
+for a replacement connection and asks again from the start; if an installed routing revision
+moves the unit to another owner before the read completes, that handoff becomes absence so the
+reader follows the new owner. When the owner leaves cluster membership, the domain stops, or an
+executed remote read fails, the read ends as a failure.
 
 Schema mismatch, a repeated dependency, an invalid default expression, a missing required default
 field, and a snapshot that cannot be decoded are failures. The materialized read or snapshot owner
@@ -3288,30 +3292,30 @@ with `BulkReceiveWindowUnbacked`, which carries the window and the budget as num
 
 The interconnect validates and bounds the wire request before its operation handler runs. A delivery
 correlation that has no free position reports `CorrelationCapacity`; an exhausted generation reports
-`CorrelationIdentityExhausted`. A delivery the sender's relay budget has no room for waits for room
-before its body is encoded, or sends fewer of its rows first, because that lack of room is
-temporary. It reports `AdmissionTotalTimeout`, with the budget's typed `AdmissionError` beneath it,
-once its five-minute bound has passed. A batch that takes more than the whole budget is not refused
-either: it goes in parts that fit. When the parts that are out get no answer for as long as that
-bound, the rows after them report `PartsUnanswered`, naming a node that owes answers and the bound.
-`CorrelationMemory`, with the `AdmissionError` beneath it as well, is left for a budget that closed
-because the node stops. A receiver that cannot issue a relay grant answers with a typed
+`CorrelationIdentityExhausted`. A delivery the sender's total has no room for waits for room, as
+transfer work, before its body is encoded, or sends fewer of its rows first, because that lack of
+room is temporary. It reports `AdmissionTotalTimeout`, with the typed `AdmissionError` beneath it,
+once its five-minute bound has passed. A batch that takes more than transfer work may ever hold is
+not refused either: it goes in parts that fit. When the parts that are out get no answer for as long
+as that bound, the rows after them report `PartsUnanswered`, naming a node that owes answers and the
+bound. `CorrelationMemory`, with the `AdmissionError` beneath it as well, is left for a total that
+closed because the node stops. A receiver that cannot issue a relay grant answers with a typed
 `RelayGrantRefusal`, never an HTTP status, and the sender decides from the refusal's class, a method
-of the refusal, without reading any text. A grant request waits for
-the relay memory its reading, decoding and operation need, as one charge taken while the grant holds
-nothing of the budget, for as long as its sender declared it may be held: half the delivery's
-dispatch timeout. A grant still without room when that wait ends is answered with the memory
-refusal, a capacity refusal the delivery is held back on, and so is a budget closed because the node
-stops. A delivery with more rows than the receiver's relay budget has room for is refused with
-`RowDescriptions` before it waits, and its sender goes on with fewer rows at a time. The sender's
-transport reports the refusal as `TransportError::RelayGrantRefused`. A capacity refusal is
-temporary: the delivery is held back, the refusal counts as the receiver's progress, and the sender
-asks for the grant again. A permanent refusal fails the delivery at once with
-`RemoteDispatchError::GrantRefused`, which names the target and the refusal and keeps the transport
-report beneath it. A delivery still held when its bound passes fails with `AdmissionTotalTimeout`,
-with the last capacity refusal beneath it. These refusals judge no payload and preserve ingestor
-retry ownership. Ending a registered delivery before admission or shutting its owner down resolves
-its held shares negatively once. Stale generations and registrar runs are ordinary unmatched reports
+of the refusal, without reading any text. A grant request waits for the room in Data its reading,
+decoding and operation need, as one charge taken while the grant holds nothing of the node's total,
+for as long as its sender declared it may be held: half the delivery's dispatch timeout. A grant
+still without room when that wait ends is answered with the memory refusal, a capacity refusal the
+delivery is held back on, and so is a total closed because the node stops. A delivery with more rows
+than the receiver's Data has room for is refused with `RowDescriptions` before it waits, and its
+sender goes on with fewer rows at a time. The sender's transport reports the refusal as
+`TransportError::RelayGrantRefused`. A capacity refusal is temporary: the delivery is held back, the
+refusal counts as the receiver's progress, and the sender asks for the grant again. A permanent
+refusal fails the delivery at once with `RemoteDispatchError::GrantRefused`, which names the target
+and the refusal and keeps the transport report beneath it. A delivery still held when its bound
+passes fails with `AdmissionTotalTimeout`, with the last capacity refusal beneath it. These refusals
+judge no payload and preserve ingestor retry ownership. Ending a registered delivery before
+admission or shutting its owner down resolves its held shares negatively once. Stale generations and
+registrar runs are ordinary unmatched reports
 logged at `debug`, and never resolve current work.
 
 A transport error describes connection, admission, framing, deadline, or delivery failure. A remote

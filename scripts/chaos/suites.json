@@ -60,6 +60,13 @@
           "run": ["endpoints", "--nodes", "3", "--fault", "owner-crash"]
         },
         {
+          "id": "prometheus-exposition",
+          "shard": 2,
+          "budget_minutes": 10,
+          "note": "scrapes every node on an interval while the Prometheus exposition emitter owner is killed and restarted; budget estimated before the first CI measurement",
+          "run": ["prometheus-exposition", "--nodes", "3"]
+        },
+        {
           "id": "lifetimes-3-owner-crash",
           "shard": 3,
           "budget_minutes": 25,
@@ -246,6 +253,13 @@
           "shard": 1,
           "budget_minutes": 7,
           "run": ["cluster-restart", "--nodes", "3"]
+        },
+        {
+          "id": "correlator-takeover",
+          "shard": 1,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of State Replication 04",
+          "run": ["correlator-takeover", "--nodes", "3"]
         },
         {
           "id": "mixed-seed-45",
@@ -485,6 +499,27 @@
           "budget_minutes": 12,
           "note": "the chaos reproduction of Branch Ownership 24; budget estimated before the first CI measurement",
           "run": ["grown-topic", "--nodes", "3"]
+        },
+        {
+          "id": "twice-grown-topic",
+          "shard": 2,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Branch Ownership 34; budget estimated before the first CI measurement",
+          "run": ["twice-grown-topic", "--nodes", "3"]
+        },
+        {
+          "id": "grown-timers",
+          "shard": 2,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Branch Ownership 25; budget estimated before the first CI measurement",
+          "run": ["grown-timers", "--nodes", "3"]
+        },
+        {
+          "id": "restarted-partition",
+          "shard": 2,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Branch Ownership 28; budget estimated before the first CI measurement",
+          "run": ["restarted-partition", "--nodes", "3"]
         },
         {
           "id": "mixed-rotating-temporary",
@@ -1230,6 +1265,13 @@
           "budget_minutes": 10,
           "note": "the chaos reproduction of records lost while no node runs a relay's consumer; budget estimated before the first CI measurement",
           "run": ["unplaced-reader", "--nodes", "3"]
+        },
+        {
+          "id": "prometheus-exposition",
+          "shard": 9,
+          "budget_minutes": 10,
+          "note": "scrapes every node on an interval while the Prometheus exposition emitter owner is killed and restarted; budget estimated before the first CI measurement",
+          "run": ["prometheus-exposition", "--nodes", "3"]
         },
         {
           "id": "node-file-failure",

@@ -12,6 +12,7 @@
     nervix::layer(data_plane, reason = "owns the assembly of native window checkpoints")
 )]
 
+use arch_into::ArchInto as _;
 use meticulous::ResultExt as _;
 
 use super::*;

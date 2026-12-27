@@ -15,8 +15,6 @@
 pub(in crate::runtime) mod assembly;
 pub(in crate::runtime) mod layout;
 
-use std::io::Write as _;
-
 use arch_into::ArchInto as _;
 use arrow_schema::Schema as ArrowSchema;
 use error_stack::{Report, ResultExt as _};
@@ -767,14 +765,10 @@ async fn write_in_units(
     bytes: &[u8],
     section: WindowSnapshotSection,
 ) -> Result<(), Report<WindowSnapshotError>> {
-    let unit: usize = nervix_execution::COOPERATIVE_UNIT_BYTES.arch_into();
-    for chunk in bytes.chunks(unit) {
-        buffer
-            .write_all(chunk)
-            .change_context(WindowSnapshotError::Encode { section })?;
-        nervix_execution::yield_unit().await;
-    }
-    Ok(())
+    buffer
+        .extend_in_units(bytes)
+        .await
+        .change_context(WindowSnapshotError::Encode { section })
 }
 
 /// The schemas a window snapshot's two Arrow sections are laid out by.
@@ -2545,7 +2539,7 @@ pub(super) mod tests {
     }
 
     /// A window may retain more rows than one relay's row-view metadata ceiling, and a branch
-    /// reopens all of them, charged to the relay memory class while it does.
+    /// reopens all of them, reserved in the node's total while it does.
     #[nervix_primitives::test]
     async fn a_window_beyond_one_relays_row_view_ceiling_reopens() {
         use meticulous::{OptionExt as _, ResultExt as _};
@@ -2564,7 +2558,7 @@ pub(super) mod tests {
         assert_eq!(restored.entries.len(), 100_000);
         assert_eq!(restored.entries[99_999].sequence, 100_099);
         drop(restored);
-        assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
+        assert_eq!(executor.snapshot().data.total_bytes, 0);
     }
 
     /// A window whose rows alone exceed the whole bulk budget is refused by the resident encoding

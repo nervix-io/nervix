@@ -625,3 +625,321 @@ fn bolero_window_totals_and_averages_match_a_reference_in_every_result_type() {
             runtime.block_on(TotalOracle::new(totals).check(&mut entropy));
         });
 }
+
+fn decimal_bigint_power_of_ten(exponent: u8) -> bigdecimal::num_bigint::BigInt {
+    bigdecimal::num_bigint::BigInt::from(10_u8).pow(u32::from(exponent))
+}
+
+fn decimal_bigint_fits(value: &bigdecimal::num_bigint::BigInt, precision: u8) -> bool {
+    use bigdecimal::num_traits::Signed as _;
+    value.abs() < decimal_bigint_power_of_ten(precision)
+}
+
+fn decimal_column_from_bigints(
+    ty: nervix_models::DecimalType,
+    values: &[Option<bigdecimal::num_bigint::BigInt>],
+) -> ArrayRef {
+    use arrow_array::{Decimal128Array, Decimal256Array};
+    use nervix_models::{DecimalWidth, i256};
+
+    let data_type = ty.arrow_data_type();
+    match ty.width() {
+        DecimalWidth::Bits128 => {
+            let cells = values
+                .iter()
+                .map(|value| {
+                    value.as_ref().map(|big| {
+                        i128::try_from(big).assured("generated 128-bit decimal fits i128")
+                    })
+                })
+                .collect::<Vec<_>>();
+            StdArc::new(Decimal128Array::from(cells).with_data_type(data_type))
+        }
+        DecimalWidth::Bits256 => {
+            let cells = values
+                .iter()
+                .map(|value| {
+                    value.as_ref().map(|big| {
+                        let signed = big.to_signed_bytes_le();
+                        let fill = if big.sign() == bigdecimal::num_bigint::Sign::Minus {
+                            0xFF_u8
+                        } else {
+                            0x00_u8
+                        };
+                        let mut bytes = [fill; 32];
+                        bytes[..signed.len()].copy_from_slice(&signed);
+                        i256::from_le_bytes(bytes)
+                    })
+                })
+                .collect::<Vec<_>>();
+            StdArc::new(Decimal256Array::from(cells).with_data_type(data_type))
+        }
+    }
+}
+
+fn decimal_cell_to_bigint(
+    ty: nervix_models::DecimalType,
+    column: &ArrayRef,
+) -> Option<bigdecimal::num_bigint::BigInt> {
+    use arrow_array::types::{Decimal128Type, Decimal256Type};
+    use nervix_models::DecimalWidth;
+
+    if column.is_null(0) {
+        return None;
+    }
+    Some(match ty.width() {
+        DecimalWidth::Bits128 => {
+            bigdecimal::num_bigint::BigInt::from(column.as_primitive::<Decimal128Type>().value(0))
+        }
+        DecimalWidth::Bits256 => bigdecimal::num_bigint::BigInt::from_signed_bytes_le(
+            &column
+                .as_primitive::<Decimal256Type>()
+                .value(0)
+                .to_le_bytes(),
+        ),
+    })
+}
+
+fn generate_decimal_unscaled(
+    precision: u8,
+    entropy: &mut Entropy<'_>,
+) -> bigdecimal::num_bigint::BigInt {
+    use bigdecimal::num_bigint::BigInt;
+
+    let limit = decimal_bigint_power_of_ten(precision) - BigInt::from(1_u8);
+    let offset = BigInt::from(entropy.between(0..=300));
+    let raw = match entropy.byte() % 3 {
+        0 => offset - BigInt::from(150_i32),
+        1 => -limit.clone() + offset,
+        _ => limit.clone() - offset,
+    };
+    raw.clamp(-limit.clone(), limit)
+}
+
+fn build_decimal_total_window(
+    source: nervix_models::DecimalType,
+    sum_target: nervix_models::DecimalType,
+    avg_target: nervix_models::DecimalType,
+) -> TestWindow {
+    TestWindow::new(
+        "SET total = SUM(input.value), average = AVG(input.value)",
+        &[OptionalTestField {
+            name: "value",
+            ty: ParseAsType::Decimal(source),
+            optional: true,
+        }],
+        &[
+            OptionalTestField {
+                name: "total",
+                ty: ParseAsType::Decimal(sum_target),
+                optional: true,
+            },
+            OptionalTestField {
+                name: "average",
+                ty: ParseAsType::Decimal(avg_target),
+                optional: true,
+            },
+        ],
+    )
+}
+
+struct ExpectedDecimalTotals {
+    sum: Option<Option<bigdecimal::num_bigint::BigInt>>,
+    avg: Option<Option<bigdecimal::num_bigint::BigInt>>,
+}
+
+fn expected_decimal_sum_and_avg(
+    source: nervix_models::DecimalType,
+    sum_target: nervix_models::DecimalType,
+    avg_target: nervix_models::DecimalType,
+    retained: &VecDeque<Option<bigdecimal::num_bigint::BigInt>>,
+) -> ExpectedDecimalTotals {
+    use bigdecimal::num_bigint::BigInt;
+
+    let mut total = BigInt::from(0_u8);
+    let mut count = 0_u64;
+    for value in retained.iter().flatten() {
+        total += value;
+        count = count
+            .checked_add(1)
+            .assured("retained count stays below u64::MAX");
+    }
+    if count == 0 {
+        return ExpectedDecimalTotals {
+            sum: Some(None),
+            avg: Some(None),
+        };
+    }
+    let scale_gain = sum_target
+        .scale()
+        .checked_sub(source.scale())
+        .assured("SUM target scale is at least source scale");
+    let scaled_sum = &total * decimal_bigint_power_of_ten(scale_gain);
+    let expected_sum =
+        decimal_bigint_fits(&scaled_sum, sum_target.precision()).then_some(Some(scaled_sum));
+    let expected_avg = {
+        let quotient = if avg_target.scale() >= source.scale() {
+            let diff = avg_target.scale() - source.scale();
+            (&total * decimal_bigint_power_of_ten(diff)) / BigInt::from(count)
+        } else {
+            let diff = source.scale() - avg_target.scale();
+            &total / (BigInt::from(count) * decimal_bigint_power_of_ten(diff))
+        };
+        decimal_bigint_fits(&quotient, avg_target.precision()).then_some(Some(quotient))
+    };
+    ExpectedDecimalTotals {
+        sum: expected_sum,
+        avg: expected_avg,
+    }
+}
+
+async fn verify_decimal_window(
+    window: &TestWindow,
+    source: nervix_models::DecimalType,
+    sum_target: nervix_models::DecimalType,
+    avg_target: nervix_models::DecimalType,
+    retained: &VecDeque<Option<bigdecimal::num_bigint::BigInt>>,
+) {
+    if retained.is_empty() {
+        return;
+    }
+    let expected = expected_decimal_sum_and_avg(source, sum_target, avg_target, retained);
+    let emitted = window.emit().await;
+    match (expected.sum, expected.avg) {
+        (Some(sum_val), Some(avg_val)) => {
+            let batch = emitted.assured("both decimal SUM and AVG fit their targets");
+            assert_eq!(
+                decimal_cell_to_bigint(sum_target, batch.batch().column(0)),
+                sum_val
+            );
+            assert_eq!(
+                decimal_cell_to_bigint(avg_target, batch.batch().column(1)),
+                avg_val
+            );
+        }
+        (None, _) | (_, None) => {
+            let Err(error) = emitted else {
+                panic!("overflowing decimal SUM or AVG must fail emission");
+            };
+            assert!(
+                matches!(
+                    error.current_context(),
+                    WindowProcessorError::SumOverflow { .. }
+                        | WindowProcessorError::StatisticOverflow { .. }
+                ),
+                "unexpected decimal emission error: {error:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn bolero_decimal_window_totals_and_averages_match_a_big_integer_reference() {
+    use nervix_models::DecimalType;
+
+    bolero::check!()
+        .with_iterations(128)
+        .with_max_len(1024)
+        .for_each(|bytes: &[u8]| {
+            let runtime = nervix_primitives::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .assured("a property runtime opens");
+            let mut entropy = Entropy::new(bytes);
+            let source_precision = if entropy.flag() {
+                u8::try_from(entropy.between(1..=38)).assured("128-bit precision fits u8")
+            } else {
+                u8::try_from(entropy.between(39..=76)).assured("256-bit precision fits u8")
+            };
+            let source_scale = u8::try_from(entropy.between(0..=u64::from(source_precision)))
+                .assured("scale fits u8");
+            let source = DecimalType::new(u64::from(source_precision), u64::from(source_scale))
+                .assured("generated source decimal type is valid");
+            let sum_scale = u8::try_from(entropy.between(u64::from(source_scale)..=76))
+                .assured("sum scale fits u8");
+            let sum_precision = u8::try_from(entropy.between(u64::from(sum_scale.max(1))..=76))
+                .assured("sum precision fits u8");
+            let sum_target = DecimalType::new(u64::from(sum_precision), u64::from(sum_scale))
+                .assured("generated sum decimal type is valid");
+            let avg_precision =
+                u8::try_from(entropy.between(1..=76)).assured("avg precision fits u8");
+            let avg_scale = u8::try_from(entropy.between(0..=u64::from(avg_precision)))
+                .assured("avg scale fits u8");
+            let avg_target = DecimalType::new(u64::from(avg_precision), u64::from(avg_scale))
+                .assured("generated avg decimal type is valid");
+
+            let mut window = build_decimal_total_window(source, sum_target, avg_target);
+            assert_eq!(
+                window.plan.demands().len(),
+                1,
+                "SUM and decimal AVG of one argument share one DecimalSum structure"
+            );
+            runtime.block_on(async {
+                let mut retained = VecDeque::new();
+                let ops = entropy
+                    .count(20)
+                    .checked_add(1)
+                    .assured("bounded operation count");
+                for _ in 0..ops {
+                    nervix_primitives::task::consume_budget().await;
+                    match entropy.byte() % 3 {
+                        0 if retained.len() < 64 => {
+                            let room = 64 - retained.len();
+                            let count = entropy.count(room.min(8)).max(1);
+                            let mut batch = Vec::with_capacity(count);
+                            let mut timestamps = Vec::with_capacity(count);
+                            for _ in 0..count {
+                                let value = (!entropy.flag()).then(|| {
+                                    generate_decimal_unscaled(source_precision, &mut entropy)
+                                });
+                                batch.push(value.clone());
+                                retained.push_back(value);
+                                timestamps.push(
+                                    i64::try_from(entropy.between(0..=7))
+                                        .assured("generated timestamps are small"),
+                                );
+                            }
+                            let col = decimal_column_from_bigints(source, &batch);
+                            let refused = window.admit(vec![col], &timestamps).await;
+                            assert!(
+                                refused.is_empty(),
+                                "every decimal row is admitted: {refused:?}"
+                            );
+                        }
+                        1 if !retained.is_empty() => {
+                            let step = entropy.count(retained.len()).max(1);
+                            window.step(step, 8);
+                            drop(retained.drain(..step));
+                        }
+                        _ => {
+                            let saved = window
+                                .state
+                                .to_snapshot(
+                                    crate::runtime::WindowCopy::Final,
+                                    crate::runtime::WindowSavePace::Interval,
+                                )
+                                .assured("window snapshot builds");
+                            window.state = WindowProcessorState::from_snapshot(
+                                &window.plan,
+                                &window.input_schema,
+                                &saved,
+                            )
+                            .assured("window restores snapshot");
+                        }
+                    }
+                    verify_decimal_window(&window, source, sum_target, avg_target, &retained).await;
+                }
+                // Grouping independence: admitting every surviving row in one single batch yields
+                // the exact same SUM and AVG as the multi-batch + stepping + restore sequence.
+                if !retained.is_empty() {
+                    let all: Vec<_> = retained.iter().cloned().collect();
+                    let timestamps = vec![0_i64; all.len()];
+                    let mut single = build_decimal_total_window(source, sum_target, avg_target);
+                    let col = decimal_column_from_bigints(source, &all);
+                    let refused = single.admit(vec![col], &timestamps).await;
+                    assert!(refused.is_empty(), "single batch rows admit cleanly");
+                    verify_decimal_window(&single, source, sum_target, avg_target, &retained).await;
+                }
+            });
+        });
+}

@@ -1,9 +1,9 @@
-//! Channel watermark retention and relay memory charge evidence.
+//! Channel watermark retention and Data charge evidence.
 //!
 //! Layer: test harness.
 //! - **Owns.** Retention, expiry order, retired-channel floor and charge assertions through the
 //!   production watermark set.
-//! - **Depends on.** The connection's channel identities and the executor's relay memory class.
+//! - **Depends on.** The connection's channel identities and the executor's Data class.
 //! - **Must not know.** Peer owners, grants, runtime graphs or connector behavior.
 
 #![cfg_attr(
@@ -49,14 +49,24 @@ fn at(start: Instant, millis: u64) -> Instant {
 fn note(executor: &Executor) -> Reservation {
     executor
         .try_reserve(
-            MemoryClass::Relay,
+            nervix_execution::DataKind::Arriving,
             RelayChannelWatermarks::watermark_charge(),
         )
-        .assured("the fixture's relay memory holds a watermark's charge")
+        .assured("the fixture's Data holds a watermark's charge")
+}
+
+/// One watermark's charge, reserved as a cancellation that fences a position reserves it.
+fn fence(executor: &Executor) -> Reservation {
+    executor
+        .try_reserve(
+            nervix_execution::DataKind::Transfer,
+            RelayChannelWatermarks::watermark_charge(),
+        )
+        .assured("the fixture's Data holds a watermark's charge")
 }
 
 fn reserved(executor: &Executor) -> u64 {
-    executor.snapshot().relay_memory.reserved_bytes
+    executor.snapshot().data.total_bytes
 }
 
 /// What `floors` retired-channel floors are charged.
@@ -350,7 +360,7 @@ fn the_floors_keep_only_what_a_longer_retention_does_not_cover() {
     assert_eq!(reserved(&executor), 0);
 }
 
-/// A rejection's reason is charged with its watermark. When the relay memory class has no room
+/// A rejection's reason is charged with its watermark. When the Data class has no room
 /// for the reason's text, the watermark keeps the rejection without it, and stays charged exactly
 /// what it holds.
 #[test]
@@ -373,14 +383,14 @@ fn a_rejection_reason_is_charged_or_left_out_for_want_of_room() {
     );
     assert_eq!(watermarks.charged_bytes(), watermarks.charge_owed());
 
-    let memory = executor.snapshot().relay_memory;
+    let memory = executor.data_memory();
     let charge = note(&executor);
     let filled = executor
         .try_reserve(
-            MemoryClass::Relay,
-            memory.capacity_bytes - memory.reserved_bytes - charge.bytes(),
+            nervix_execution::DataKind::Arriving,
+            memory.limits.data.as_u64() - memory.total_bytes - charge.bytes(),
         )
-        .assured("the rest of the fixture's relay memory can be taken");
+        .assured("the rest of the fixture's Data can be taken");
     watermarks.record(
         &attempt(2, 0),
         RelayAdmissionStatus::Rejected(reason.to_string()),
@@ -397,6 +407,58 @@ fn a_rejection_reason_is_charged_or_left_out_for_want_of_room() {
     );
     assert_eq!(watermarks.charged_bytes(), watermarks.charge_owed());
     drop(filled);
+    watermarks.clear();
+    assert_eq!(reserved(&executor), 0);
+}
+
+/// A grant reserves its watermark with its delivery's arriving batch, and a cancellation that
+/// fences a position reserves its watermark as a transfer's bookkeeping. One peer's set retains
+/// both kinds side by side, charges each watermark's rejection reason on top, and returns every
+/// byte of both as their watermarks expire.
+#[test]
+fn a_granted_and_a_fenced_watermark_keep_their_own_kinds_of_charge() {
+    let executor = Executor::default();
+    let mut watermarks = RelayChannelWatermarks::new();
+    let start = Instant::now();
+    watermarks.record(
+        &attempt(1, 0),
+        RelayAdmissionStatus::Admitted,
+        retention(100),
+        Some(note(&executor)),
+        start,
+    );
+    watermarks.record(
+        &attempt(2, 0),
+        RelayAdmissionStatus::Cancelled,
+        retention(200),
+        Some(fence(&executor)),
+        start,
+    );
+    watermarks.record(
+        &attempt(3, 0),
+        RelayAdmissionStatus::Rejected("refused by the fixture".to_string()),
+        retention(300),
+        Some(fence(&executor)),
+        start,
+    );
+    watermarks.record(
+        &attempt(1, 1),
+        RelayAdmissionStatus::Rejected("refused again by the fixture".to_string()),
+        retention(100),
+        None,
+        at(start, 10),
+    );
+    assert_eq!(watermarks.len(), 3);
+    assert_eq!(watermarks.charged_bytes(), watermarks.charge_owed());
+    assert_eq!(reserved(&executor), watermarks.charge_owed());
+    watermarks.expire(at(start, 110), nothing_outstanding);
+    assert_eq!(watermarks.len(), 2);
+    assert_eq!(watermarks.charged_bytes(), watermarks.charge_owed());
+    assert_eq!(reserved(&executor), watermarks.charge_owed());
+    watermarks.expire(at(start, 300), nothing_outstanding);
+    assert_eq!(watermarks.len(), 0);
+    assert_eq!(watermarks.charged_bytes(), watermarks.charge_owed());
+    assert_eq!(reserved(&executor), watermarks.charge_owed());
     watermarks.clear();
     assert_eq!(reserved(&executor), 0);
 }

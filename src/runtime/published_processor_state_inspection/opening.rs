@@ -136,13 +136,13 @@ pub(super) async fn try_open_sealed_window(
     let Ok(metadata) = node.try_reserve(MemoryClass::RestoreMetadata, metadata) else {
         return Ok(None);
     };
-    let (generation, admitted) = WindowCheckpointLayout::open_owned(
-        &node.allowance_of(metadata),
-        generation,
-        sealed_publication,
-    )
-    .await
-    .map_err(unopened_window)?;
+    let metadata_allowance = node
+        .allowance_of(metadata)
+        .change_context(ProcessorStatePageError::Admission)?;
+    let (generation, admitted) =
+        WindowCheckpointLayout::open_owned(&metadata_allowance, generation, sealed_publication)
+            .await
+            .map_err(unopened_window)?;
     let admitted = admitted.ok_or_else(|| Report::new(ProcessorStatePageError::Unrestored))?;
     let payload = sealed_publication(&generation)
         .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))?;
@@ -154,7 +154,11 @@ pub(super) async fn try_open_sealed_window(
     let Ok(working) = node.try_reserve(MemoryClass::Bulk, need.working) else {
         return Ok(None);
     };
-    let within = node.allowance_of(kept).allowance_of(working);
+    let within = node
+        .allowance_of(kept)
+        .change_context(ProcessorStatePageError::Admission)?
+        .allowance_of(working)
+        .change_context(ProcessorStatePageError::Admission)?;
     let mut decoded = decode_window_processor_layout(payload, &within, schemas, admitted.layout)
         .await
         .map_err(unopened_window)?;

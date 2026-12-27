@@ -218,6 +218,7 @@ nervix-crypto = { workspace = true }
 nervix-crypto-policy = { workspace = true }
 nervix-dataflow-graph = { workspace = true }
 nervix-deadlock = { workspace = true, optional = true }
+nervix-decimal = { workspace = true }
 nervix-dns = { workspace = true }
 nervix-duration-interchange = { workspace = true }
 nervix-execution = { workspace = true }

@@ -24,7 +24,7 @@ use nervix_models::{
     PrometheusLabelName, PrometheusMetricKind, PrometheusMetricName, RejectedErrorClass, Timestamp,
 };
 use nervix_primitives::{sync::StdArc, time::Instant};
-use prometheus::{Encoder as _, Registry, TextEncoder};
+use prometheus::{Encoder as _, TextEncoder};
 
 use super::*;
 
@@ -57,7 +57,7 @@ fn test_plan(
     }
 }
 
-fn render_registry(registry: &Registry) -> String {
+fn render_registry(registry: &PrometheusExpositionRegistry) -> String {
     let families = registry.gather();
     let mut buffer = Vec::new();
     TextEncoder::new()
@@ -107,7 +107,7 @@ async fn publish_all(
 
 #[nervix_primitives::test]
 async fn counter_and_gauge_reject_invalid_rows_and_expose_valid_series() {
-    let registry = StdArc::new(Registry::new());
+    let registry = StdArc::new(PrometheusExpositionRegistry::new());
     let host =
         EmitterHost::with_exposition_registry(FakeEmitterHost::default(), StdArc::clone(&registry));
     let mut counter = PrometheusExpositionEmitter::open(
@@ -198,7 +198,7 @@ async fn counter_and_gauge_reject_invalid_rows_and_expose_valid_series() {
 
 #[nervix_primitives::test]
 async fn gauge_omitted_help_and_non_finite_rejection_and_shared_family() {
-    let registry = StdArc::new(Registry::new());
+    let registry = StdArc::new(PrometheusExpositionRegistry::new());
     let mut g1 = PrometheusExpositionEmitter::open_with_registry(
         test_plan(
             "g_west",
@@ -258,7 +258,7 @@ async fn gauge_omitted_help_and_non_finite_rejection_and_shared_family() {
 
 #[nervix_primitives::test]
 async fn histogram_observes_rows_exposes_cumulative_buckets_sum_count_and_enforces_limits() {
-    let registry = StdArc::new(Registry::new());
+    let registry = StdArc::new(PrometheusExpositionRegistry::new());
     let buckets = PrometheusHistogramBuckets::parse(vec![
         0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
     ])
@@ -479,7 +479,7 @@ async fn histogram_observes_rows_exposes_cumulative_buckets_sum_count_and_enforc
 
 #[nervix_primitives::test]
 async fn histogram_shared_family_and_reserved_le_label_refusal() {
-    let registry = StdArc::new(Registry::new());
+    let registry = StdArc::new(PrometheusExpositionRegistry::new());
     let buckets = PrometheusHistogramBuckets::parse(vec![0.1, 1.0, 5.0]).expect("valid buckets");
 
     let reserved_err = PrometheusExpositionEmitter::open_with_registry(
@@ -826,7 +826,7 @@ fn check_exposition_matches_reference(bytes: &[u8]) {
     };
     let outcome = build_reference_outcome(&case);
 
-    let registry = StdArc::new(Registry::new());
+    let registry = StdArc::new(PrometheusExpositionRegistry::new());
     let mut emitter = PrometheusExpositionEmitter::open_with_registry(
         test_plan(
             "prop_em",
@@ -886,6 +886,180 @@ fn check_exposition_matches_reference(bytes: &[u8]) {
             .expect("observed series in reference");
         assert_metric_matches_reference(metric, expected, &case.declared_bounds);
     }
+}
+
+#[nervix_primitives::test]
+async fn alter_reregistration_changes_help_labels_kind_and_buckets_while_sibling_serves() {
+    let registry = StdArc::new(PrometheusExpositionRegistry::new());
+    let sibling_host = FakeEmitterHost::default();
+    let mut sibling = PrometheusExpositionEmitter::open(
+        test_plan(
+            "sibling",
+            "sibling_depth",
+            Some("Sibling gauge"),
+            PrometheusMetricKind::Gauge,
+            10,
+            &["region"],
+        ),
+        EmitterHost::with_exposition_registry(sibling_host.clone(), StdArc::clone(&registry)),
+    )
+    .await
+    .expect("sibling opens");
+    assert_eq!(sibling_host.exposition_series(), (0, 10));
+    let sibling_batch = int_batch(vec![Some(42)], vec![Some("us")]);
+    assert_eq!(
+        publish_all(&mut sibling, &sibling_batch)
+            .await
+            .delivered
+            .len(),
+        1
+    );
+    assert_eq!(sibling_host.exposition_series(), (1, 10));
+
+    let host = FakeEmitterHost::default();
+    let mut first = PrometheusExpositionEmitter::open(
+        test_plan(
+            "orders_total",
+            "orders_metric",
+            Some("Initial help"),
+            PrometheusMetricKind::Counter,
+            2,
+            &["region"],
+        ),
+        EmitterHost::with_exposition_registry(host.clone(), StdArc::clone(&registry)),
+    )
+    .await
+    .expect("first emitter opens");
+    assert_eq!(host.exposition_series(), (0, 2));
+
+    // Active duplicate registration of the same emitter is refused.
+    let duplicate = PrometheusExpositionEmitter::open_with_registry(
+        test_plan(
+            "orders_total",
+            "orders_metric",
+            Some("Initial help"),
+            PrometheusMetricKind::Counter,
+            2,
+            &["region"],
+        ),
+        StdArc::clone(&registry),
+    );
+    assert!(duplicate.is_err());
+
+    // Active conflicting family on the same metric name is refused.
+    let conflict = PrometheusExpositionEmitter::open_with_registry(
+        test_plan(
+            "other_emitter",
+            "orders_metric",
+            Some("Different help"),
+            PrometheusMetricKind::Counter,
+            2,
+            &["region"],
+        ),
+        StdArc::clone(&registry),
+    );
+    assert!(conflict.is_err());
+
+    // A compatible sibling emitter sharing the same metric family merges into one MetricFamily.
+    let mut compatible_sibling = PrometheusExpositionEmitter::open_with_registry(
+        test_plan(
+            "orders_extra",
+            "orders_metric",
+            Some("Initial help"),
+            PrometheusMetricKind::Counter,
+            2,
+            &["region"],
+        ),
+        StdArc::clone(&registry),
+    )
+    .expect("compatible sibling opens on shared metric family");
+    assert_eq!(
+        publish_all(
+            &mut compatible_sibling,
+            &int_batch(vec![Some(7)], vec![Some("ca")])
+        )
+        .await
+        .delivered
+        .len(),
+        1
+    );
+
+    let batch = int_batch(
+        vec![Some(3), Some(4), Some(1)],
+        vec![Some("us"), Some("eu"), Some("ap")],
+    );
+    let parts = publish_all(&mut first, &batch).await;
+    assert_eq!(parts.delivered.len(), 2);
+    assert_eq!(parts.rejected.len(), 1);
+    assert_eq!(host.exposition_series(), (2, 2));
+    let merged = registry.gather();
+    let orders_family = merged
+        .iter()
+        .find(|family| family.name() == "orders_metric")
+        .expect("merged orders_metric family");
+    assert_eq!(orders_family.get_metric().len(), 3);
+    drop(compatible_sibling);
+
+    // Close unregisters immediately and resets active series count to 0 while sibling remains.
+    assert_eq!(
+        first.finish(Instant::now()).await.expect("finish"),
+        EmitterFinish::NothingHeld
+    );
+    first.close().await.expect("close");
+    assert_eq!(host.exposition_series(), (0, 2));
+    let after_close = render_registry(&registry);
+    assert!(!after_close.contains("orders_metric"), "{after_close}");
+    assert!(after_close.contains("sibling_depth"), "{after_close}");
+
+    // Re-registering the exact same metric name with a new HELP, new label name, and new kind
+    // succeeds immediately on the same endpoint registry.
+    let buckets = PrometheusHistogramBuckets::parse(vec![1.0, 10.0]).expect("valid buckets");
+    let mut altered = PrometheusExpositionEmitter::open(
+        test_plan(
+            "orders_total",
+            "orders_metric",
+            Some("Altered histogram help"),
+            PrometheusMetricKind::Histogram { buckets },
+            5,
+            &["status"],
+        ),
+        EmitterHost::with_exposition_registry(host.clone(), StdArc::clone(&registry)),
+    )
+    .await
+    .expect("altered emitter opens on same metric name with different help, labels, and kind");
+    assert_eq!(host.exposition_series(), (0, 5));
+
+    let hist_batch = int_batch(vec![Some(5)], vec![Some("ok")]);
+    assert_eq!(
+        publish_all(&mut altered, &hist_batch).await.delivered.len(),
+        1
+    );
+    assert_eq!(host.exposition_series(), (1, 5));
+
+    let after_alter = render_registry(&registry);
+    assert!(
+        after_alter.contains("# HELP orders_metric Altered histogram help\n"),
+        "{after_alter}"
+    );
+    assert!(
+        after_alter.contains("# TYPE orders_metric histogram\n"),
+        "{after_alter}"
+    );
+    assert!(
+        after_alter.contains(
+            "orders_metric_bucket{domain=\"shop\",emitter=\"orders_total\",status=\"ok\",le=\"10\"\
+             } 1\n"
+        ),
+        "{after_alter}"
+    );
+    assert!(after_alter.contains("sibling_depth"), "{after_alter}");
+
+    // Dropping resets reported series count back to 0 as well.
+    drop(altered);
+    assert_eq!(host.exposition_series(), (0, 5));
+    drop(sibling);
+    assert_eq!(sibling_host.exposition_series(), (0, 10));
+    assert!(registry.gather().is_empty());
 }
 
 #[test]

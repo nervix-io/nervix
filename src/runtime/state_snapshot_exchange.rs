@@ -36,8 +36,8 @@
 use error_stack::{Report, ResultExt as _};
 use futures_util::stream;
 use nervix_interconnect::{
-    IncomingByteStream, RemoteOperationFailure, RemoteOperationFailureKind, RemoteOperationSubject,
-    RequestError, StreamHandlerError, StreamingResponse,
+    RemoteOperationFailure, RemoteOperationFailureKind, RemoteOperationSubject, RequestError,
+    StreamHandlerError, StreamingResponse,
 };
 use nervix_models::ClusterNodeName;
 #[cfg(feature = "testing")]
@@ -48,7 +48,6 @@ use super::{
     RestoredMaterializedSnapshot, Runtime, RuntimeStatePlacement, SealedSource,
     materialized_state::{MaterializedRelayStateRead, OfferedSource},
     remote_dispatch::RemoteDispatcher,
-    snapshot_staging::StagingReservation,
     state_snapshot_transfer::{
         DescribeStateSnapshot, DescribedStateSnapshot, FetchStateSnapshot, SealedSnapshotEnvelope,
     },
@@ -129,6 +128,11 @@ pub(in crate::runtime) enum MaterializedSnapshotExchangeError {
         target: ClusterNodeName,
         placement: RuntimeStatePlacement,
     },
+    #[error("domain '{}' stopped while fetching {placement} from node '{target}'", placement.domain)]
+    DomainStopped {
+        target: ClusterNodeName,
+        placement: RuntimeStatePlacement,
+    },
 }
 
 impl MaterializedSnapshotExchangeError {
@@ -178,13 +182,6 @@ impl MaterializedSnapshotExchangeError {
             }
         )
     }
-}
-
-/// One described generation whose transfer is open, with the room its copy takes on this node.
-struct OpenedSnapshot {
-    envelope: SealedSnapshotEnvelope,
-    room: StagingReservation,
-    body: IncomingByteStream,
 }
 
 impl Runtime {
@@ -391,15 +388,19 @@ impl Runtime {
             ));
         };
         // The owner seals its generation behind its data-path semaphore before it answers: a busy
-        // owner costs the description latency, and only its liveness ends the wait.
+        // owner costs the description latency, and only its liveness ends the wait. When a
+        // connection to a live owner breaks on the way, ask again over its replacement connection.
         let described = dispatcher
-            .request(
-                target_node_id,
-                DescribeStateSnapshot {
-                    placement: placement.to_remote(),
-                    after_revision,
-                },
-            )
+            .retry::<DescribeStateSnapshot>(target_node_id)
+            .until_answered(|| {
+                dispatcher.request(
+                    target_node_id,
+                    DescribeStateSnapshot {
+                        placement: placement.to_remote(),
+                        after_revision,
+                    },
+                )
+            })
             .await
             .change_context_lazy(|| MaterializedSnapshotExchangeError::Describe {
                 target: target_node_id.clone(),
@@ -416,6 +417,103 @@ impl Runtime {
             DescribedStateSnapshot::Current => None,
             DescribedStateSnapshot::Sealed(envelope) => Some(envelope),
         })
+    }
+
+    /// Open and receive every chunk of one described generation into a freshly staged artifact,
+    /// asking again over a replacement bulk connection when a connection to a live owner is lost
+    /// before opening or midway through the stream.
+    ///
+    /// Each attempt waits for this node's staging room before it opens the transfer, and receives
+    /// into that room without asking for anything more.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "materialized readers stream a described sealed generation and retry on lost \
+                      bulk connections"
+        )
+    )]
+    async fn receive_described_materialized_snapshot(
+        &self,
+        dispatcher: &RemoteDispatcher,
+        target_node_id: &ClusterNodeName,
+        placement: &RuntimeStatePlacement,
+        envelope: SealedSnapshotEnvelope,
+    ) -> error_stack::Result<
+        super::snapshot_staging::StagedSnapshotWriter,
+        MaterializedSnapshotExchangeError,
+    > {
+        let staging_refused = || MaterializedSnapshotExchangeError::Stage {
+            target: target_node_id.clone(),
+            placement: placement.clone(),
+        };
+        dispatcher
+            .retry_stream::<FetchStateSnapshot>(target_node_id)
+            .until_answered(|| async {
+                let room = self
+                    .inner
+                    .snapshot_staging
+                    .reserve(envelope.length)
+                    .await
+                    .change_context_lazy(staging_refused)?;
+                let mut body = dispatcher
+                    .request_stream(
+                        target_node_id,
+                        FetchStateSnapshot {
+                            placement: placement.to_remote(),
+                            revision: envelope.checkpoint_revision(),
+                        },
+                    )
+                    .await
+                    .map_err(|error| {
+                        MaterializedSnapshotExchangeError::from_stream_opening(
+                            error,
+                            target_node_id,
+                            placement,
+                        )
+                    })?;
+                if body.content_length() != envelope.length {
+                    return Err(Report::new(
+                        MaterializedSnapshotExchangeError::TransferLength {
+                            target: target_node_id.clone(),
+                            placement: placement.clone(),
+                            declared: envelope.length,
+                            actual: body.content_length(),
+                        },
+                    ));
+                }
+                let mut staged = room.open().await.change_context_lazy(staging_refused)?;
+                let mut held_first_chunk = false;
+                while let Some(chunk) = body.next_received().await.change_context_lazy(|| {
+                    MaterializedSnapshotExchangeError::Receive {
+                        target: target_node_id.clone(),
+                        placement: placement.clone(),
+                    }
+                })? {
+                    nervix_primitives::task::consume_budget().await;
+                    if !held_first_chunk {
+                        held_first_chunk = true;
+                        // A scenario can hold one fetch here, with the transfer open and its first
+                        // chunk not yet stored.
+                        self.inner
+                            .fault_injection
+                            .hold_materialized_snapshot_fetch_if_armed(dispatcher.local_node_id())
+                            .await;
+                    }
+                    staged.write_chunk(chunk).await.change_context_lazy(|| {
+                        MaterializedSnapshotExchangeError::WriteChunk {
+                            target: target_node_id.clone(),
+                            placement: placement.clone(),
+                        }
+                    })?;
+                }
+                // EOF ends transport ownership. File verification and Arrow materialization are
+                // local work and must not retain a shared transfer request or connection-stream
+                // permit.
+                drop(body);
+                Ok(staged)
+            })
+            .await
     }
 
     /// Receive and verify exactly a described generation. When publication replaced it before
@@ -451,16 +549,6 @@ impl Runtime {
                 },
             ));
         };
-        let staging_refused = || MaterializedSnapshotExchangeError::Stage {
-            target: target_node_id.clone(),
-            placement: placement.clone(),
-        };
-        let room = self
-            .inner
-            .snapshot_staging
-            .reserve(envelope.length)
-            .await
-            .change_context_lazy(staging_refused)?;
         #[cfg(feature = "testing")]
         self.inner
             .fault_injection
@@ -470,87 +558,83 @@ impl Runtime {
                 &placement.identifier,
             ))
             .await;
-        // The opening waits for its owner for as long as the owner lives. A producer that replaced
-        // the generation it was asked for refuses the opening as a changed precondition: the fetch
-        // describes the owner again and opens the replacement, and ends as not ready only when no
-        // replacement exists.
-        let opened = dispatcher
-            .request_stream(
+        // The opening and transfer wait for their owner for as long as the owner lives, retrying
+        // over replacement bulk connections when a link breaks on the way. A producer that
+        // replaced the generation it was asked for refuses the opening as a changed precondition:
+        // the fetch describes the owner again and opens the replacement, and ends as not ready
+        // only when no replacement exists.
+        let (envelope, staged) = match self
+            .receive_described_materialized_snapshot(
+                &dispatcher,
                 target_node_id,
-                FetchStateSnapshot {
-                    placement: placement.to_remote(),
-                    revision: envelope.checkpoint_revision(),
-                },
-            )
-            .await;
-        let OpenedSnapshot {
-            envelope,
-            room,
-            mut body,
-        } = match opened {
-            Ok(body) => OpenedSnapshot {
+                placement,
                 envelope,
-                room,
-                body,
-            },
+            )
+            .await
+        {
+            Ok(staged) => (envelope, staged),
             Err(error) => {
-                if !error.current_context().is_stream_precondition_change() {
-                    return Err(MaterializedSnapshotExchangeError::from_stream_opening(
-                        error,
-                        target_node_id,
-                        placement,
-                    ));
+                if !error
+                    .downcast_ref::<RequestError>()
+                    .is_some_and(RequestError::is_stream_precondition_change)
+                {
+                    return Err(error);
                 }
                 // Keep the retry state off the ordinary read's inline future: its one allocation
                 // exists only after a producer refuses the first opening.
-                Box::pin(self.reopen_materialized_snapshot(
-                    &dispatcher,
-                    target_node_id,
-                    placement,
-                    envelope.checkpoint_revision(),
-                    room,
-                ))
+                Box::pin(async {
+                    let mut refused_revision = envelope.checkpoint_revision();
+                    loop {
+                        nervix_primitives::task::consume_budget().await;
+                        let Some(envelope) = self
+                            .describe_materialized_snapshot_from(target_node_id, placement, None)
+                            .await?
+                        else {
+                            return Err(Report::new(
+                                MaterializedSnapshotExchangeError::NoGeneration {
+                                    target: target_node_id.clone(),
+                                    placement: placement.clone(),
+                                },
+                            ));
+                        };
+                        if envelope.checkpoint_revision() == refused_revision {
+                            // The producer has not published a replacement for the refused
+                            // generation. Preserve the materialized dependency's WAIT/SKIP
+                            // policy instead of turning temporary absence into a record error.
+                            return Err(Report::new(
+                                MaterializedSnapshotExchangeError::RemoteFailure {
+                                    target: target_node_id.clone(),
+                                    placement: placement.clone(),
+                                    failure: RemoteOperationFailure::not_ready(
+                                        RemoteOperationSubject::state(&placement.to_remote()),
+                                    ),
+                                },
+                            ));
+                        }
+                        match self
+                            .receive_described_materialized_snapshot(
+                                &dispatcher,
+                                target_node_id,
+                                placement,
+                                envelope,
+                            )
+                            .await
+                        {
+                            Ok(staged) => return Ok((envelope, staged)),
+                            Err(error)
+                                if error
+                                    .downcast_ref::<RequestError>()
+                                    .is_some_and(RequestError::is_stream_precondition_change) =>
+                            {
+                                refused_revision = envelope.checkpoint_revision();
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                })
                 .await?
             }
         };
-        if body.content_length() != envelope.length {
-            return Err(Report::new(
-                MaterializedSnapshotExchangeError::TransferLength {
-                    target: target_node_id.clone(),
-                    placement: placement.clone(),
-                    declared: envelope.length,
-                    actual: body.content_length(),
-                },
-            ));
-        }
-        let mut staged = room.open().await.change_context_lazy(staging_refused)?;
-        let mut held_first_chunk = false;
-        while let Some(chunk) = body.next_received().await.change_context_lazy(|| {
-            MaterializedSnapshotExchangeError::Receive {
-                target: target_node_id.clone(),
-                placement: placement.clone(),
-            }
-        })? {
-            nervix_primitives::task::consume_budget().await;
-            if !held_first_chunk {
-                held_first_chunk = true;
-                // A scenario can hold one fetch here, with the transfer open and its first chunk
-                // not yet stored.
-                self.inner
-                    .fault_injection
-                    .hold_materialized_snapshot_fetch_if_armed(dispatcher.local_node_id())
-                    .await;
-            }
-            staged.write_chunk(chunk).await.change_context_lazy(|| {
-                MaterializedSnapshotExchangeError::WriteChunk {
-                    target: target_node_id.clone(),
-                    placement: placement.clone(),
-                }
-            })?;
-        }
-        // EOF ends transport ownership. File verification and Arrow materialization are local
-        // work and must not retain a shared Snapshot request or connection-stream permit.
-        drop(body);
         let staged = staged
             .finish(envelope.digest)
             .await
@@ -570,96 +654,6 @@ impl Runtime {
         })?;
         restored.lineage = envelope.lineage;
         Ok((envelope, restored))
-    }
-
-    /// Describes the owner again and opens what replaced the generation it refused to open at
-    /// `refused_revision`, for as long as its owner goes on replacing it.
-    ///
-    /// The copy keeps `room` where it covers the replacement. A larger one gives it back and waits
-    /// for its own, so the wait holds nothing.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            recurring,
-            reason = "materialized readers open what replaced a described generation"
-        )
-    )]
-    async fn reopen_materialized_snapshot(
-        &self,
-        dispatcher: &RemoteDispatcher,
-        target_node_id: &ClusterNodeName,
-        placement: &RuntimeStatePlacement,
-        mut refused_revision: nervix_models::CheckpointRevision,
-        mut room: StagingReservation,
-    ) -> error_stack::Result<OpenedSnapshot, MaterializedSnapshotExchangeError> {
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let Some(envelope) = self
-                .describe_materialized_snapshot_from(target_node_id, placement, None)
-                .await?
-            else {
-                return Err(Report::new(
-                    MaterializedSnapshotExchangeError::NoGeneration {
-                        target: target_node_id.clone(),
-                        placement: placement.clone(),
-                    },
-                ));
-            };
-            if envelope.checkpoint_revision() == refused_revision {
-                // The producer has not published a replacement for the refused generation. Preserve
-                // the materialized dependency's WAIT/SKIP policy instead of turning temporary
-                // absence into a record error.
-                return Err(Report::new(
-                    MaterializedSnapshotExchangeError::RemoteFailure {
-                        target: target_node_id.clone(),
-                        placement: placement.clone(),
-                        failure: RemoteOperationFailure::not_ready(RemoteOperationSubject::state(
-                            &placement.to_remote(),
-                        )),
-                    },
-                ));
-            }
-            if envelope.length > room.bytes() {
-                drop(room);
-                room = self
-                    .inner
-                    .snapshot_staging
-                    .reserve(envelope.length)
-                    .await
-                    .change_context_lazy(|| MaterializedSnapshotExchangeError::Stage {
-                        target: target_node_id.clone(),
-                        placement: placement.clone(),
-                    })?;
-            }
-            let opened = dispatcher
-                .request_stream(
-                    target_node_id,
-                    FetchStateSnapshot {
-                        placement: placement.to_remote(),
-                        revision: envelope.checkpoint_revision(),
-                    },
-                )
-                .await;
-            match opened {
-                Ok(body) => {
-                    return Ok(OpenedSnapshot {
-                        envelope,
-                        room,
-                        body,
-                    });
-                }
-                Err(error) if error.current_context().is_stream_precondition_change() => {
-                    refused_revision = envelope.checkpoint_revision();
-                }
-                Err(error) => {
-                    return Err(MaterializedSnapshotExchangeError::from_stream_opening(
-                        error,
-                        target_node_id,
-                        placement,
-                    ));
-                }
-            }
-        }
     }
 
     /// Refresh one materialized relay state from the node that owns it, installing whatever it

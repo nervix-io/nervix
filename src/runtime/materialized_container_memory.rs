@@ -30,7 +30,7 @@ use arch_into::ArchInto as _;
 use arrow_schema::Schema as ArrowSchema;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
-use nervix_execution::{Executor, MemoryClass, Reservation};
+use nervix_execution::{Executor, Reservation};
 use nervix_models::{InheritedRemoteBranchKey, RemoteRuntimeElementValue, RemoteRuntimeField};
 
 use super::{
@@ -549,7 +549,7 @@ impl<'a> OpeningCount<'a> {
         rows: RestoredRows,
     ) -> Result<Self, Report<MaterializedSnapshotError>> {
         let limits = executor.limits();
-        let relay_budget = executor.memory(MemoryClass::Relay).capacity_bytes;
+        let relay_budget = executor.data_limits().data.as_u64();
         let layout = MaterializedRecordLayout::of(records, groups, rows, relay_budget)?;
         let metadata = layout.metadata_bytes.max(1);
         Ok(Self {

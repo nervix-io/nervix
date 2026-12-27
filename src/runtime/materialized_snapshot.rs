@@ -30,10 +30,7 @@ mod container_memory;
 #[path = "materialized_container_writer.rs"]
 mod container_writer;
 
-use std::{
-    io::{Read as _, Write as _},
-    ops::Range,
-};
+use std::{io::Read as _, ops::Range};
 
 pub(in crate::runtime) mod column_index;
 
@@ -225,11 +222,11 @@ struct MaterializedRecordLayout {
 /// Whose rows an opened container restores, which decides how many row views it may hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) enum RestoredRows {
-    /// A relay's materialized records, within the resolved relay memory budget.
+    /// A relay's materialized records, within Data.
     Relay,
     /// The rows a processor branch keeps, which its processor's own model bounds: a window's retained
-    /// rows, or the rows a reorderer holds and their order. As many as the state-read memory class
-    /// holds while the branch reopens.
+    /// rows, the records a correlator keeps waiting, or the rows a reorderer holds and their order.
+    /// As many as the state-read memory class holds while the branch reopens.
     Window,
 }
 
@@ -902,7 +899,7 @@ pub(in crate::runtime) struct RestoredMaterializedSnapshot {
 }
 
 impl RestoredMaterializedSnapshot {
-    /// Admit optional retention without occupying the live relay pool between reads. A full
+    /// Admit optional retention without occupying the live state-read pool between reads. A full
     /// cache leaves the snapshot's current admission intact for this one uncached read.
     pub(in crate::runtime) fn try_retain_for_reads(
         &mut self,
@@ -1019,9 +1016,9 @@ impl RestoredMaterializedSnapshot {
         Ok(snapshot)
     }
 
-    /// Opens one of the two containers of a window's or a reorderer's checkpoint, held in memory by
-    /// its owner, within `share`, the state-read memory its owner admitted for what `opening` says
-    /// its rows keep.
+    /// Opens one of the two containers of a window's, a reorderer's or a correlator's checkpoint,
+    /// held in memory by its owner, within `share`, the state-read memory its owner admitted for
+    /// what `opening` says its rows keep.
     ///
     /// Each section's bytes and its decoder's scratch are one bulk charge, which the opening takes
     /// while it holds nothing else of the bulk class. So it never waits for state-read memory, and
@@ -1123,7 +1120,7 @@ impl RestoredMaterializedSnapshot {
         let header = cursor.take_header(executor).await?;
         let identity_limit = executor.limits().snapshot_record_bytes.as_u64();
         let section_limit = executor.limits().snapshot_section_bytes.as_u64();
-        let relay_capacity = executor.memory(MemoryClass::Relay).capacity_bytes;
+        let relay_capacity = executor.data_limits().data.as_u64();
         let layout = header.metadata_layout(rows, relay_capacity)?;
         let metadata_bytes = layout.metadata_bytes.max(1);
         let mut retained = share
@@ -2041,15 +2038,12 @@ async fn write_in_units(
     buffer: &mut BudgetedBuffer,
     bytes: &[u8],
 ) -> Result<(), Report<MaterializedSnapshotError>> {
-    let unit: usize = nervix_execution::COOPERATIVE_UNIT_BYTES.arch_into();
-    for chunk in bytes.chunks(unit) {
-        buffer
-            .write_all(chunk)
-            .map_err(MaterializedSnapshotError::encoding)?;
-        nervix_execution::yield_unit().await;
-    }
-    Ok(())
+    buffer
+        .extend_in_units(bytes)
+        .await
+        .map_err(|error| MaterializedSnapshotError::encoding(format_args!("{error:#}")))
 }
+
 /// Encodes `header` as its archive on `charge`, memory its caller already holds for exactly that
 /// archive, which the encoded bytes keep. The header holds nothing out of line, so its serializer
 /// takes no scratch.

@@ -110,7 +110,8 @@ impl Runtime {
                 }
                 return;
             }
-            ReplicatedState::Deduplicator(_)
+            ReplicatedState::Correlator(_)
+            | ReplicatedState::Deduplicator(_)
             | ReplicatedState::Inferencer(_)
             | ReplicatedState::Reorderer(_)
             | ReplicatedState::WasmProcessor(_)
@@ -156,6 +157,34 @@ impl Runtime {
         drop(self.inner.state_replication_tasks.spawn(async move {
             runtime.renew_offers(renewed).await;
         }));
+    }
+
+    /// Drive the announcers that a continuing owner started in a later history, in canonical order
+    /// by unit, kind of state and branch so simulated runs repeat across processes.
+    pub(super) fn spawn_continuing_offers(&self, mut offers: Vec<routing::ContinuingOffer>) {
+        if offers.is_empty() {
+            return;
+        }
+        offers.sort_unstable_by(|left, right| {
+            let (left_state, right_state) = (left.route.placement(), right.route.placement());
+            left_state
+                .unit_ref()
+                .cmp(&right_state.unit_ref())
+                .then_with(|| {
+                    u8::from(left_state.state.kind()).cmp(&u8::from(right_state.state.kind()))
+                })
+                .then_with(|| {
+                    BranchKey::canonical_order(&left_state.branch_key, &right_state.branch_key)
+                })
+        });
+        for offer in offers {
+            let runtime = self.clone();
+            drop(self.inner.state_replication_tasks.spawn(async move {
+                runtime
+                    .offer_to_lagging_replicas(offer.route, offer.announcer)
+                    .await;
+            }));
+        }
     }
 
     /// Offer the newest copies of this node's states to the replicas `named` holds, which a

@@ -35,10 +35,6 @@ pub struct OperationalArgs {
     pub control_plane_transaction_recovery_concurrency: Option<NonZeroU64>,
     #[arg(value_name = super::value_kind::COUNT, long = ResourceReplicationConcurrency::NAME, env = "NERVIX_CONTROL_PLANE_RESOURCE_REPLICATION_CONCURRENCY", help = capability_help(NodeOperationalCapabilities::default().control_plane.resource_replication_concurrency().to_string(), ResourceReplicationConcurrency::DERIVATION))]
     pub control_plane_resource_replication_concurrency: Option<NonZeroU64>,
-    #[arg(value_name = super::value_kind::DURATION, long = EntityGateReleaseRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_ENTITY_GATE_RELEASE_RETRY_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.entity_gate_release_retry_interval()).to_string(), EntityGateReleaseRetryInterval::DERIVATION))]
-    pub control_plane_entity_gate_release_retry_interval: Option<HumanDuration>,
-    #[arg(value_name = super::value_kind::DURATION, long = EntityGateEngagementRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_ENTITY_GATE_ENGAGEMENT_RETRY_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.entity_gate_engagement_retry_interval()).to_string(), EntityGateEngagementRetryInterval::DERIVATION))]
-    pub control_plane_entity_gate_engagement_retry_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = ModelInspectionTimeout::NAME, env = "NERVIX_CONTROL_PLANE_MODEL_INSPECTION_TIMEOUT", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.model_inspection_timeout()).to_string(), ModelInspectionTimeout::DERIVATION))]
     pub control_plane_model_inspection_timeout: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = LeaderKafkaPartitionWatchInterval::NAME, env = "NERVIX_CONTROL_PLANE_KAFKA_PARTITION_WATCH_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.kafka_partition_watch_interval()).to_string(), LeaderKafkaPartitionWatchInterval::DERIVATION))]
@@ -131,12 +127,6 @@ impl OperationalArgs {
                     .control_plane_transaction_recovery_concurrency,
                 resource_replication_concurrency: self
                     .control_plane_resource_replication_concurrency,
-                entity_gate_release_retry_interval: self
-                    .control_plane_entity_gate_release_retry_interval
-                    .map(|value| value.0),
-                entity_gate_engagement_retry_interval: self
-                    .control_plane_entity_gate_engagement_retry_interval
-                    .map(|value| value.0),
                 model_inspection_timeout: self
                     .control_plane_model_inspection_timeout
                     .map(|value| value.0),
@@ -205,14 +195,6 @@ impl OperationalArgs {
             control_plane_resource_replication_concurrency: Some(
                 settings.control_plane.resource_replication_concurrency(),
             ),
-            control_plane_entity_gate_release_retry_interval: Some(HumanDuration(
-                settings.control_plane.entity_gate_release_retry_interval(),
-            )),
-            control_plane_entity_gate_engagement_retry_interval: Some(HumanDuration(
-                settings
-                    .control_plane
-                    .entity_gate_engagement_retry_interval(),
-            )),
             control_plane_model_inspection_timeout: Some(HumanDuration(
                 settings.control_plane.model_inspection_timeout(),
             )),
@@ -289,14 +271,6 @@ impl OperationalArgs {
         command_line.optional(
             ResourceReplicationConcurrency::NAME,
             self.control_plane_resource_replication_concurrency,
-        );
-        command_line.optional(
-            EntityGateReleaseRetryInterval::NAME,
-            self.control_plane_entity_gate_release_retry_interval,
-        );
-        command_line.optional(
-            EntityGateEngagementRetryInterval::NAME,
-            self.control_plane_entity_gate_engagement_retry_interval,
         );
         command_line.optional(
             ModelInspectionTimeout::NAME,
