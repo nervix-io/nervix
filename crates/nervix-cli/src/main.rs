@@ -58,8 +58,9 @@ use nervix_primitives::{
 use nervix_recovery::Discarded as _;
 use reedline::{
     Completer, CompletionResult, DefaultHinter, DefaultPrompt, DefaultPromptSegment, Emacs,
-    ExternalOutput, FileBackedHistory, KeyCode, KeyModifiers, ListMenu, MenuBuilder, Reedline,
-    ReedlineEvent, ReedlineMenu, Signal, Suggestion,
+    ExternalOutput, FileBackedHistory, History, HistoryItem, HistoryItemId, HistorySessionId,
+    KeyCode, KeyModifiers, ListMenu, MenuBuilder, Reedline, ReedlineEvent, ReedlineMenu,
+    SearchQuery, Signal, Suggestion,
 };
 use thiserror::Error;
 
@@ -122,7 +123,7 @@ const _: () = assert!(EVENT_BUFFER_BYTES == 1024 * 1024);
 
 mod connection_args;
 
-#[derive(Parser, Debug, Clone)]
+#[derive(Parser, Clone)]
 #[command(name = "nervix-cli")]
 #[command(about = "Interactive Nervix client")]
 struct Args {
@@ -179,6 +180,33 @@ struct Args {
     cursor: Option<usize>,
     #[command(subcommand)]
     subcommand: Option<Command>,
+}
+
+impl std::fmt::Debug for Args {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_command = self.command.as_deref().map(|cmd| {
+            nervix_plexus::user::redact_user_passwords(cmd)
+                .text()
+                .to_string()
+        });
+        let redacted_suggest = self.suggest.as_deref().map(|input| {
+            nervix_plexus::user::redact_user_passwords(input)
+                .text()
+                .to_string()
+        });
+        formatter
+            .debug_struct("Args")
+            .field("server", &self.server)
+            .field("tls", &self.tls)
+            .field("domain", &self.domain)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("command", &redacted_command)
+            .field("suggest", &redacted_suggest)
+            .field("cursor", &self.cursor)
+            .field("subcommand", &self.subcommand)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -432,18 +460,28 @@ impl Completer for GrpcCompleter {
             return CompletionResult::fresh(Vec::<Suggestion>::new());
         };
         let combined = format!("{prefix}{line}");
+        let Some(prepared) =
+            nervix_plexus::user::redact_user_passwords_for_completion(&combined, cursor)
+        else {
+            return CompletionResult::fresh(Vec::<Suggestion>::new());
+        };
         let client = self.client.clone();
         let runtime = self.runtime.clone();
 
-        let outcome =
-            block_in_place(|| runtime.block_on(collect_suggestions(&client, combined, cursor)));
+        let outcome = block_in_place(|| {
+            runtime.block_on(collect_suggestions(
+                &client,
+                prepared.input().to_string(),
+                prepared.cursor(),
+            ))
+        });
         let Ok(outcome) = outcome else {
             return CompletionResult::fresh(Vec::<Suggestion>::new());
         };
         if outcome.status != nervix_client_core::SuggestionStatus::Ready {
             return CompletionResult::fresh(Vec::<Suggestion>::new());
         }
-        let suggestions = outcome.suggestions;
+        let suggestions = map_completion_suggestions_back(&prepared, outcome.suggestions);
 
         if suggestions
             .iter()
@@ -459,6 +497,34 @@ impl Completer for GrpcCompleter {
 
         CompletionResult::fresh(Self::text_suggestions(line, prefix.len(), suggestions))
     }
+}
+
+fn map_completion_suggestions_back(
+    prepared: &nervix_plexus::user::CompletionRedaction,
+    suggestions: Vec<AutocompleteSuggestion>,
+) -> Vec<AutocompleteSuggestion> {
+    let mut mapped = Vec::with_capacity(suggestions.len());
+    for mut suggestion in suggestions {
+        let Ok(start) = usize::try_from(suggestion.edit.start) else {
+            continue;
+        };
+        let Ok(end) = usize::try_from(suggestion.edit.end) else {
+            continue;
+        };
+        let Some(original) = prepared.map_edit_back(start..end) else {
+            continue;
+        };
+        let Ok(orig_start) = u32::try_from(original.start) else {
+            continue;
+        };
+        let Ok(orig_end) = u32::try_from(original.end) else {
+            continue;
+        };
+        suggestion.edit.start = orig_start;
+        suggestion.edit.end = orig_end;
+        mapped.push(suggestion);
+    }
+    mapped
 }
 
 impl GrpcCompleter {
@@ -651,9 +717,22 @@ async fn main() -> Result<RunEnd, StackReport<ClientError>> {
             .change_context(ClientError::Connect)?;
     if let Some(input) = args.suggest.as_deref() {
         let cursor = args.cursor.unwrap_or(input.len());
-        let outcome = collect_suggestions(&client, input.to_string(), cursor).await?;
-        let local_hint = outcome
-            .suggestions
+        let Some(prepared) =
+            nervix_plexus::user::redact_user_passwords_for_completion(input, cursor)
+        else {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "Ready",
+                    "suggestions": [],
+                })
+            );
+            return Ok(RunEnd::Completed);
+        };
+        let outcome =
+            collect_suggestions(&client, prepared.input().to_string(), prepared.cursor()).await?;
+        let mapped_suggestions = map_completion_suggestions_back(&prepared, outcome.suggestions);
+        let local_hint = mapped_suggestions
             .iter()
             .find(|suggestion| suggestion.kind == ClientSuggestionKind::LocalDirectoryLookup);
         let suggestions = if let Some(hint) = local_hint {
@@ -673,8 +752,7 @@ async fn main() -> Result<RunEnd, StackReport<ClientError>> {
                 })
                 .collect::<Vec<_>>()
         } else {
-            outcome
-                .suggestions
+            mapped_suggestions
                 .iter()
                 .map(|suggestion| {
                     serde_json::json!({
@@ -725,10 +803,11 @@ async fn main() -> Result<RunEnd, StackReport<ClientError>> {
     println!("Type 'exit' to quit. Trailing ';' is optional.");
     println!("[events] notifications are printed above the prompt");
 
-    let mut line_editor = create_line_editor(completer)?.with_external_printer(ReplEventOutput {
-        receiver: event_receiver,
-        sender: event_sender,
-    });
+    let mut line_editor = create_line_editor(completer, buffer_prefix.clone())?
+        .with_external_printer(ReplEventOutput {
+            receiver: event_receiver,
+            sender: event_sender,
+        });
 
     // A statement's outcome never ends the REPL: the runner prints it, whatever it is.
     let mut statements = StatementRunner::at_prompt();
@@ -774,8 +853,10 @@ async fn main() -> Result<RunEnd, StackReport<ClientError>> {
                 buffer.push('\n');
 
                 if command_buffer_is_complete(&buffer) {
-                    let payload = std::mem::take(&mut buffer);
-                    statements.run(&client, payload).await?;
+                    let mut payload = std::mem::take(&mut buffer);
+                    let run = statements.run(&client, payload.clone()).await;
+                    zeroize::Zeroize::zeroize(&mut payload);
+                    run?;
                 }
             }
             Ok(_) => break,
@@ -1003,11 +1084,78 @@ fn print_json_inspection_error(code: &str, message: &str) {
     );
 }
 
-fn create_line_editor(completer: GrpcCompleter) -> Result<Reedline, StackReport<ClientError>> {
-    let history = Box::new(
-        FileBackedHistory::with_file(200, HISTORY_FILE.into())
-            .map_err(|cause| StackReport::new(cause).change_context(ClientError::InitHistory))?,
-    );
+/// Wraps [`FileBackedHistory`] so submissions containing user password positions are never stored
+/// in memory, written to `.nervix_client_history`, recalled, or offered as inline hints, without
+/// rewriting existing entries on disk.
+struct SecretFilteringHistory {
+    inner: FileBackedHistory,
+    buffer_prefix: Arc<Mutex<String>>,
+}
+
+impl SecretFilteringHistory {
+    fn new(inner: FileBackedHistory, buffer_prefix: Arc<Mutex<String>>) -> Self {
+        Self {
+            inner,
+            buffer_prefix,
+        }
+    }
+}
+
+impl History for SecretFilteringHistory {
+    fn save(&mut self, mut item: HistoryItem) -> reedline::Result<HistoryItem> {
+        let prefix = self.buffer_prefix.lock().clone();
+        let combined = format!("{prefix}{}", item.command_line);
+        if nervix_plexus::user::should_omit_from_history(&combined) {
+            zeroize::Zeroize::zeroize(&mut item.command_line);
+            return Ok(item);
+        }
+        self.inner.save(item)
+    }
+
+    fn load(&self, id: HistoryItemId) -> reedline::Result<HistoryItem> {
+        self.inner.load(id)
+    }
+
+    fn count(&self, query: SearchQuery) -> reedline::Result<i64> {
+        self.inner.count(query)
+    }
+
+    fn search(&self, query: SearchQuery) -> reedline::Result<Vec<HistoryItem>> {
+        self.inner.search(query)
+    }
+
+    fn update(
+        &mut self,
+        id: HistoryItemId,
+        updater: &dyn Fn(HistoryItem) -> HistoryItem,
+    ) -> reedline::Result<()> {
+        self.inner.update(id, updater)
+    }
+
+    fn clear(&mut self) -> reedline::Result<()> {
+        self.inner.clear()
+    }
+
+    fn delete(&mut self, id: HistoryItemId) -> reedline::Result<()> {
+        self.inner.delete(id)
+    }
+
+    fn sync(&mut self) -> std::io::Result<()> {
+        self.inner.sync()
+    }
+
+    fn session(&self) -> Option<HistorySessionId> {
+        self.inner.session()
+    }
+}
+
+fn create_line_editor(
+    completer: GrpcCompleter,
+    buffer_prefix: Arc<Mutex<String>>,
+) -> Result<Reedline, StackReport<ClientError>> {
+    let file_history = FileBackedHistory::with_file(200, HISTORY_FILE.into())
+        .map_err(|cause| StackReport::new(cause).change_context(ClientError::InitHistory))?;
+    let history = Box::new(SecretFilteringHistory::new(file_history, buffer_prefix));
     let completion_menu = ListMenu::default()
         .with_name("completion_menu")
         .with_only_buffer_difference(false);
@@ -2996,5 +3144,76 @@ mod tests {
             "tenant"
         );
         assert_eq!(prompt_domain(None, None), "no domain");
+    }
+
+    #[test]
+    fn secret_filtering_history_omits_password_lines_and_keeps_existing_and_ordinary_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(".nervix_client_history");
+        std::fs::write(&path, "PRIOR ENTRY FROM EARLIER RELEASE;\n").expect("seed prior file");
+
+        let file_history = FileBackedHistory::with_file(200, path.clone()).expect("open history");
+        let buffer_prefix = Arc::new(Mutex::new(String::new()));
+        let mut history = SecretFilteringHistory::new(file_history, buffer_prefix.clone());
+
+        let item = |line: &str| HistoryItem {
+            id: None,
+            start_timestamp: None,
+            command_line: line.to_string(),
+            session_id: None,
+            hostname: None,
+            cwd: None,
+            duration: None,
+            exit_status: None,
+            more_info: None,
+        };
+
+        history
+            .save(item("LIST DOMAINS;"))
+            .expect("ordinary command saves");
+        history
+            .save(item("CREATE USER sam WITH PASSWORD 'secret-single-101';"))
+            .expect("single-line secret ignored");
+        history
+            .save(item("CREATE USER sam WITH PASSWORD 'secret-unclosed-102"))
+            .expect("unclosed secret ignored");
+        history
+            .save(item("CREATE USER sam WITH PASSWORD 'secret-esc\\'103';"))
+            .expect("escaped secret ignored");
+
+        // Multiline input: line 1 stops at PASSWORD, line 2 supplies only the secret literal.
+        history
+            .save(item("CREATE USER sam WITH PASSWORD"))
+            .expect("prefix line ignored");
+        *buffer_prefix.lock() = "CREATE USER sam WITH PASSWORD\n".to_string();
+        history
+            .save(item("'secret-multiline-104';"))
+            .expect("continuation secret ignored");
+        *buffer_prefix.lock() = String::new();
+
+        history.sync().expect("sync history");
+        let disk = std::fs::read_to_string(&path).expect("read history file");
+        assert!(disk.contains("PRIOR ENTRY FROM EARLIER RELEASE;"));
+        assert!(disk.contains("LIST DOMAINS;"));
+        assert!(!disk.contains("secret-single-101"));
+        assert!(!disk.contains("secret-unclosed-102"));
+        assert!(!disk.contains("secret-esc"));
+        assert!(!disk.contains("secret-multiline-104"));
+    }
+
+    #[test]
+    fn args_debug_redacts_password_and_command_passwords() {
+        let parsed = Args::try_parse_from([
+            "nervix-cli",
+            "--password",
+            "secret-login-arg-555",
+            "--command",
+            "CREATE USER sam WITH PASSWORD 'secret-cmd-arg-666';",
+        ])
+        .expect("args parse");
+        let debug = format!("{parsed:?}");
+        assert!(!debug.contains("secret-login-arg-555"));
+        assert!(!debug.contains("secret-cmd-arg-666"));
+        assert!(debug.contains("<redacted>"));
     }
 }

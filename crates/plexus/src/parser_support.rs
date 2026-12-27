@@ -1864,7 +1864,7 @@ fn embedded_rejection<'src>(
             span,
         );
     }
-    let mut rejection = Rich::custom(span, format_parse_error(&error));
+    let mut rejection = Rich::custom(span, format_parse_error(&error, false));
     for pattern in error.expected() {
         if is_expression_reference(pattern) {
             <ParseError<'src> as LabelError<
@@ -2195,16 +2195,42 @@ pub fn completion_tokens(source: &str) -> Option<Vec<Token>> {
 pub fn lex_input(input: &str) -> error_stack::Result<LexedInput, ParseFromSourceError> {
     let source = input.to_string();
     let spanned_tokens = lex(input).map_err(|errs| {
-        Report::new(ParseFromSourceError::Lex {
-            text: source.clone(),
-            diagnostics: errs
+        let redacted = crate::user::redact_user_passwords(input);
+        let (text, diagnostics) = if redacted.whole_submission_redacted() {
+            let diagnostics = errs
+                .into_iter()
+                .map(|err| Diagnostic {
+                    message: sanitize_lex_error_message(&err.to_string()),
+                    span: 0..0,
+                })
+                .collect();
+            (String::new(), diagnostics)
+        } else if redacted.is_redacted() {
+            let diagnostics = errs
+                .into_iter()
+                .map(|err| {
+                    let original_span = err.span().into_range();
+                    let message = if redacted.overlaps_secret(&original_span) {
+                        sanitize_lex_error_message(&err.to_string())
+                    } else {
+                        err.to_string()
+                    };
+                    let span = redacted.map_span(original_span).unwrap_or(0..0);
+                    Diagnostic { message, span }
+                })
+                .collect();
+            (redacted.text().to_string(), diagnostics)
+        } else {
+            let diagnostics = errs
                 .into_iter()
                 .map(|err| Diagnostic {
                     message: err.to_string(),
                     span: err.span().into_range(),
                 })
-                .collect(),
-        })
+                .collect();
+            (source.clone(), diagnostics)
+        };
+        Report::new(ParseFromSourceError::Lex { text, diagnostics })
     })?;
 
     let tokens = spanned_tokens
@@ -2225,20 +2251,58 @@ pub fn into_parse_error(
     source_len: usize,
     errs: Vec<ParseError<'_>>,
 ) -> Report<ParseFromSourceError> {
-    Report::new(ParseFromSourceError::Parse {
-        text: source,
-        diagnostics: errs
+    let redacted = crate::user::redact_user_passwords(&source);
+    let (text, diagnostics) = if redacted.whole_submission_redacted() {
+        let diagnostics = errs
             .into_iter()
             .map(|err| Diagnostic {
-                message: format_parse_error(&err),
+                message: format_parse_error(&err, true),
+                span: 0..0,
+            })
+            .collect();
+        (String::new(), diagnostics)
+    } else if redacted.is_redacted() {
+        let diagnostics = errs
+            .into_iter()
+            .map(|err| {
+                let original_span =
+                    token_span_to_source_span(err.span().into_range(), spanned_tokens, source_len);
+                let redact_found = redacted.overlaps_secret(&original_span);
+                let span = redacted.map_span(original_span).unwrap_or(0..0);
+                Diagnostic {
+                    message: format_parse_error(&err, redact_found),
+                    span,
+                }
+            })
+            .collect();
+        (redacted.text().to_string(), diagnostics)
+    } else {
+        let diagnostics = errs
+            .into_iter()
+            .map(|err| Diagnostic {
+                message: format_parse_error(&err, false),
                 span: token_span_to_source_span(
                     err.span().into_range(),
                     spanned_tokens,
                     source_len,
                 ),
             })
-            .collect(),
-    })
+            .collect();
+        (source, diagnostics)
+    };
+    Report::new(ParseFromSourceError::Parse { text, diagnostics })
+}
+
+fn sanitize_lex_error_message(raw: &str) -> String {
+    if raw.contains("unterminated dollar-quoted string") {
+        "unterminated dollar-quoted string".to_string()
+    } else if raw.contains("unterminated dollar-quote delimiter") {
+        "unterminated dollar-quote delimiter".to_string()
+    } else if raw.contains("dollar-quote tag") {
+        "dollar-quote tag must contain only letters, digits, or underscores".to_string()
+    } else {
+        "invalid lexical token in credential statement".to_string()
+    }
 }
 
 /// Split completion input at the cursor into the source the grammar should parse and the partial
@@ -2428,7 +2492,7 @@ fn token_span_to_source_span(
     start..end
 }
 
-fn format_parse_error(err: &ParseError<'_>) -> String {
+fn format_parse_error(err: &ParseError<'_>, redact_found: bool) -> String {
     match err.reason() {
         RichReason::Custom(msg) => msg.clone(),
         RichReason::ExpectedFound { expected, found } => {
@@ -2449,6 +2513,7 @@ fn format_parse_error(err: &ParseError<'_>) -> String {
             };
 
             let found_text = match found.as_deref() {
+                Some(_) if redact_found => crate::user::REDACTED_USER_PASSWORD_MARKER.to_string(),
                 Some(found) => format_found_token(found),
                 None => "end of input".to_string(),
             };

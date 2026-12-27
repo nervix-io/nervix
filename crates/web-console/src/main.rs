@@ -2179,10 +2179,21 @@ fn App() -> impl IntoView {
             suggestions.set(Vec::new());
             return;
         }
+        let Some(prepared) =
+            nervix_plexus::user::redact_user_passwords_for_completion(&value, cursor)
+        else {
+            suggestions.set(Vec::new());
+            suggestion_status.set(None);
+            suggestion_query.set(None);
+            suggestion_continuation.set(None);
+            return;
+        };
+        let safe_input = prepared.input().to_string();
+        let safe_cursor = prepared.cursor();
         let domain = active_domain.get_untracked();
         suggestion_query.set(Some(SuggestionQuery {
-            input: value.clone(),
-            cursor,
+            input: safe_input.clone(),
+            cursor: safe_cursor,
             domain: domain.clone(),
         }));
         let auth_at_schedule = suggestion_session.auth_token.get_untracked();
@@ -2200,7 +2211,7 @@ fn App() -> impl IntoView {
             {
                 return;
             }
-            let request = SuggestRequest::new(value, cursor, domain)
+            let request = SuggestRequest::new(safe_input, safe_cursor, domain)
                 .assured("the browser cursor is converted to a UTF-8 character boundary");
             let request = request
                 .with_page(64, continuation)
@@ -2283,8 +2294,11 @@ fn App() -> impl IntoView {
         }
         let prompt_transaction =
             transaction_status.with_untracked(|status| ActiveTransaction::of(status.as_ref()));
+        let prompt_display = nervix_plexus::user::redact_user_passwords(&command)
+            .text()
+            .to_string();
         terminal_lines.update(|lines| {
-            lines.push(TermLine::prompt(command.clone(), prompt_transaction));
+            lines.push(TermLine::prompt(prompt_display, prompt_transaction));
         });
         if command.eq_ignore_ascii_case("clear") {
             terminal_lines.set(TermLineHistory::default());
@@ -2954,8 +2968,11 @@ fn AuthPanel(credentials: Credentials, auth_error: RwSignal<Option<String>>) -> 
             auth_error.set(Some("Username is required".to_string()));
             return;
         }
-        let password_value = password.get_untracked();
-        let token = BASE64_STANDARD.encode(format!("{username_value}:{password_value}"));
+        let mut password_value = password.get_untracked();
+        let raw_pair = zeroize::Zeroizing::new(format!("{username_value}:{password_value}"));
+        let token = BASE64_STANDARD.encode(raw_pair.as_bytes());
+        zeroize::Zeroize::zeroize(&mut password_value);
+        password.set(String::new());
         auth_error.set(None);
         credentials.sign_in(token);
     };
@@ -3169,8 +3186,8 @@ async fn run_websocket_session(
                     }
                 }
             }
-            Err(error) => {
-                leptos::logging::error!("failed to open web console websocket: {error:?}");
+            Err(_error) => {
+                leptos::logging::error!("failed to open web console websocket");
             }
         }
         if !opened_this_attempt
@@ -5469,15 +5486,19 @@ fn first_created_domain_from_query(query: &str) -> Option<DomainName> {
 /// The span arrives from the server, so it is shown only when it is a non-empty range whose ends
 /// both lie within `query` on character boundaries; any other span shows the message alone.
 fn diagnostic_line(query: &str, diagnostic: Diagnostic) -> TermLine {
+    let redacted = nervix_plexus::user::redact_user_passwords(query);
     let Diagnostic { message, span } = diagnostic;
-    if let Some(span) = span {
+    if !redacted.whole_submission_redacted()
+        && let Some(span) = span
+    {
+        let safe_query = redacted.text();
         let start = usize::try_from(span.start())
             .assured("supported browser and test targets have at least 32-bit pointers");
         let end = usize::try_from(span.end())
             .assured("supported browser and test targets have at least 32-bit pointers");
         // `str::get` answers `None` for a range outside the text or off a character boundary.
         if start < end
-            && let Some(covered) = query.get(start..end)
+            && let Some(covered) = safe_query.get(start..end)
         {
             return TermLine::output(format!(
                 "- {covered} at {}..{}: {message}",
@@ -7928,8 +7949,11 @@ fn ReplPanel(
         };
         completion_cycle.set(None);
         let mut pushed = HistoryPush::Kept;
-        command_history.update(|history| pushed = history.push(command.as_str()));
-        input.set(command.clone());
+        let omit_from_history = nervix_plexus::user::should_omit_from_history(command.as_str());
+        if !omit_from_history {
+            command_history.update(|history| pushed = history.push(command.as_str()));
+        }
+        input.set(String::new());
         run_command(Some(command));
         if pushed == HistoryPush::TooLarge {
             terminal_lines
@@ -8255,7 +8279,10 @@ impl CommandHistory {
         self.reset_navigation();
         let command = command.trim();
         let repeats_newest = self.entries.back().is_some_and(|entry| entry == command);
-        if command.is_empty() || repeats_newest {
+        if command.is_empty()
+            || repeats_newest
+            || nervix_plexus::user::should_omit_from_history(command)
+        {
             return HistoryPush::Kept;
         }
         if command.len() > MAX_COMMAND_HISTORY_BYTES {
@@ -8352,6 +8379,14 @@ fn browser_cursor_byte_offset(value: &str, element: &web_sys::HtmlInputElement) 
 fn apply_completion(input: &str, edit: &TextEdit) -> String {
     let start = usize::try_from(edit.start).assured("wire offsets fit the target pointer width");
     let end = usize::try_from(edit.end).assured("wire offsets fit the target pointer width");
+    let (start, end) =
+        match nervix_plexus::user::redact_user_passwords_for_completion(input, input.len()) {
+            Some(prepared) => match prepared.map_edit_back(start..end) {
+                Some(original) => (original.start, original.end),
+                None => return input.to_string(),
+            },
+            None => return input.to_string(),
+        };
     if start > end || input.get(start..end).is_none() {
         return input.to_string();
     }
@@ -15498,5 +15533,101 @@ mod tests {
                 statistics: GraphStatistics::default(),
             })
             .collect()
+    }
+
+    #[test]
+    fn command_history_omits_user_password_commands_and_keeps_ordinary_ones() {
+        let mut history = CommandHistory::default();
+        assert_eq!(history.push("LIST DOMAINS;"), HistoryPush::Kept);
+        assert_eq!(
+            history.push("CREATE USER sam WITH PASSWORD 'web-hist-secret-1';"),
+            HistoryPush::Kept
+        );
+        assert_eq!(
+            history.push("CREATE USER sam WITH PASSWORD 'web-hist-unclosed"),
+            HistoryPush::Kept
+        );
+        assert_eq!(
+            history.push("CREATE USER sam WITH PASSWORD 'web-hist-secret-2' LABELS { bad = };"),
+            HistoryPush::Kept
+        );
+        assert_eq!(history.push("DESCRIBE CLUSTER;"), HistoryPush::Kept);
+
+        let first = history
+            .previous(String::new())
+            .expect("ordinary command should be recalled");
+        assert_eq!(first.command, "DESCRIBE CLUSTER;");
+        let second = history
+            .previous(String::new())
+            .expect("earlier ordinary command should be recalled");
+        assert_eq!(second.command, "LIST DOMAINS;");
+        assert!(
+            history
+                .entries
+                .iter()
+                .all(|entry| !entry.contains("web-hist-"))
+        );
+    }
+
+    #[test]
+    fn diagnostic_line_and_apply_completion_protect_user_passwords() {
+        let malformed = "CREATE USER sam WITH PASSWORD 'web-diag-secret-9' LABELS { bad = };";
+        let redacted = nervix_plexus::user::redact_user_passwords(malformed);
+        let bad_start = redacted.text().find("bad").expect("bad token in redacted");
+        let line = diagnostic_line(
+            malformed,
+            Diagnostic {
+                message: "unexpected token".to_string(),
+                span: Some(
+                    nervix_client_wire::SourceSpan::new(
+                        u32::try_from(bad_start).expect("small offset"),
+                        u32::try_from(bad_start + 3).expect("small offset"),
+                    )
+                    .expect("valid span"),
+                ),
+            },
+        );
+        assert!(!line.text.contains("web-diag-secret-9"));
+        assert!(line.text.contains("bad"));
+
+        let unclosed = "CREATE USER sam WITH PASSWORD 'web-unclosed-secret-10";
+        let unclosed_line = diagnostic_line(
+            unclosed,
+            Diagnostic {
+                message: "unterminated string literal".to_string(),
+                span: Some(nervix_client_wire::SourceSpan::new(0, 10).expect("valid span")),
+            },
+        );
+        assert!(!unclosed_line.text.contains("web-unclosed-secret-10"));
+        assert!(unclosed_line.text.contains("unterminated string literal"));
+
+        let completing = "CREATE USER sam WITH PASSWORD 'very-long-web-secret-11' LAB";
+        let prepared =
+            nervix_plexus::user::redact_user_passwords_for_completion(completing, completing.len())
+                .expect("completion allowed after closed password");
+        let lab_start = prepared.input().find("LAB").expect("LAB in redacted");
+        let updated = apply_completion(
+            completing,
+            &TextEdit {
+                start: u32::try_from(lab_start).expect("small offset"),
+                end: u32::try_from(lab_start + 3).expect("small offset"),
+                replacement: "LABELS".to_string(),
+            },
+        );
+        assert_eq!(
+            updated,
+            "CREATE USER sam WITH PASSWORD 'very-long-web-secret-11' LABELS"
+        );
+        assert_eq!(
+            apply_completion(
+                unclosed,
+                &TextEdit {
+                    start: 0,
+                    end: 6,
+                    replacement: "CREATE".to_string(),
+                },
+            ),
+            unclosed
+        );
     }
 }

@@ -7136,6 +7136,7 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -7187,6 +7188,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -9295,6 +9297,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "zeroize",
 ]
 
 [[package]]
