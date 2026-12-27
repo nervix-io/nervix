@@ -462,6 +462,7 @@ async fn a_recovery_finds_this_servers_own_copy_under_the_owner_run_that_made_it
         .runtime
         .forced_recovery_checkpoint(
             &offsets(LATER_RUN),
+            None,
             &[],
             Instant::now() + Duration::from_secs(60),
         )

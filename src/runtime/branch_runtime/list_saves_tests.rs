@@ -245,9 +245,12 @@ async fn hand_over(route: &BranchExecutionRuntime, user: u32) {
     )
     .expect("one row forms a batch");
     let input = route.sender();
-    let taken = timeout(WAIT, input.send(BranchHandOver::counted_apart(batch)))
-        .await
-        .expect("the route takes a row in time");
+    let taken = timeout(
+        WAIT,
+        input.send(Box::new(BranchHandOver::counted_apart(batch))),
+    )
+    .await
+    .expect("the route takes a row in time");
     assert!(taken.is_ok(), "the route takes rows while it runs");
 }
 

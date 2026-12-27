@@ -323,6 +323,7 @@ impl<'a> Messages<'a> {
                 branch_key: self.arbitrary.remote_branch_key(),
                 state: self.state(),
                 lsm: self.number(),
+                awaited: self.arbitrary.entropy().flag(),
             });
         }
         let page = BranchCheckpointPage {
@@ -1170,6 +1171,7 @@ fn runtime_state_wire_variant_boundaries() {
                     branch_key: nervix_models::RemoteBranchKey::Direct(fields.clone().into()),
                     state,
                     lsm: u64::MAX,
+                    awaited: true,
                 })
                 .collect(),
             more: true,
@@ -1276,6 +1278,7 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
             let stop_drain = DrainWatch::StopDrain(StopDrainRequest {
                 coordination: coordination.clone(),
                 domain: domain.clone(),
+                began_at_revision: messages.number(),
                 step: stop_step,
             });
             let stop_report = DrainWatch::StopReport(StopReportRequest {

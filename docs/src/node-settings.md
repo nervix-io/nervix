@@ -1262,7 +1262,7 @@ environment variable, formed by uppercasing the option and replacing hyphens wit
 | `--runtime-state-publication-interval` | 1s | How often a changed runtime state's newest version reaches its replicas: the most often a branch publishes its state, a processor or parametrizer partition offers the lifecycle that names its new branches and a node's metric totals are offered |
 | `--runtime-stop-report-after` | 2s | How long a stop waits for a part of the graph before it reports, once, that the part is still finishing its work; it never ends the stop |
 | `--state-replica-catch-up-concurrency` | 16 | Checkpoint fetches admitted in one catch-up round |
-| `--state-replica-catch-up-pages-per-pass` | 64 | Catalog pages visited in one catch-up round |
+| `--state-replica-catch-up-pages-per-pass` | 64 | Catalog pages visited in one catch-up round; a catalog with more of them takes further rounds, one right after the other |
 | `--state-replica-retained-catalog-removals` | 1024 | Catalog removals retained for incremental replication |
 | `--runtime-snapshot-staging-bytes` | smaller of 128GiB and temporary volume capacity | Concurrent temporary snapshot staging quota |
 | `--runtime-event-capacity` | 256 | Runtime events retained for a lagging observer |

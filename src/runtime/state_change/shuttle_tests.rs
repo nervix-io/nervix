@@ -1376,6 +1376,7 @@ impl RelayNode {
         let forgotten = ask_holder(&self.task.commands, &subject, |reply| {
             RelayStateCommand::PartitionKey(RowHolderRequest {
                 epoch: subject.epoch,
+                claimant: subject.claimant,
                 step: RowHolderStep::Forget {
                     keys: vec![PartitionCatalogKey::from(&key)],
                     reply,

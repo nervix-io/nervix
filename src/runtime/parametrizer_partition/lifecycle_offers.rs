@@ -3,10 +3,11 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** The task that stores and offers the registry of the parametrizer partition this
-//!   node owns when the offer its new branches ask for is due, and at once when a sync asks.
+//!   node owns when the offer its new branches ask for is due, at once when a sync asks, and where
+//!   that registry is placed.
 //! - **Depends on.** The shared pacing of lifecycle offers, the partition's count of the branches
-//!   its table created, its state placement, the saves syncs ask of it and the store-then-offer
-//!   path of its registry.
+//!   its table created, the published state identities, the saves syncs ask of it and the
+//!   store-then-offer path of its registry.
 //! - **Must not know.** Plexus text, message payloads or another partition's registry.
 
 #![cfg_attr(
@@ -20,7 +21,8 @@ use nervix_checkpoint_replication::SaveShare;
 
 use super::*;
 use crate::runtime::{
-    RuntimeStatePlacement, lifecycle_offers::LifecycleOffers, state_replication::LifecycleAudience,
+    RuntimeStatePlacement, StateIdentityError, lifecycle_offers::LifecycleOffers,
+    state_replication::LifecycleAudience,
 };
 
 /// What a partition owner's offers of its registry act on: whom an offer would reach, the store
@@ -139,6 +141,21 @@ impl RegistryOffers for PartitionRegistry {
 }
 
 impl Runtime {
+    /// Places the registry of the partition `subject`, as its schema's published identity names it.
+    pub(super) fn partition_registry_placement(
+        &self,
+        subject: &BranchPartitionSubject,
+    ) -> error_stack::Result<RuntimeStatePlacement, StateIdentityError> {
+        self.owner_state_placement_for_unit(
+            &subject.domain,
+            RuntimeStateKind::BranchLru,
+            ModelKind::Parametrizer,
+            ModelName::from(&subject.parametrizer),
+            subject.unit,
+            None,
+        )
+    }
+
     /// Start the task that stores and offers the registry of the partition `service` holds to the
     /// partition's replicas as branches are created, at most once every publication interval.
     ///

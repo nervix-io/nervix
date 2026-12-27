@@ -727,7 +727,7 @@ async fn a_live_source_that_misses_the_recovery_budget_fails_the_attempt() {
     let deadline = Instant::now() + Duration::from_millis(500);
     let failure = owner
         .runtime
-        .forced_recovery_checkpoint(&placement, std::slice::from_ref(&source), deadline)
+        .forced_recovery_checkpoint(&placement, None, std::slice::from_ref(&source), deadline)
         .await
         .err()
         .expect("a live source that has not answered within the budget fails the attempt");
@@ -760,6 +760,7 @@ async fn a_live_source_that_cannot_supply_its_copy_retries_forced_recovery() {
         .runtime
         .forced_recovery_checkpoint(
             &placement,
+            None,
             std::slice::from_ref(&owner.node),
             Instant::now() + Duration::from_secs(5),
         )
@@ -799,6 +800,7 @@ async fn a_damaged_source_copy_is_skipped_for_forced_recovery() {
             .runtime
             .forced_recovery_checkpoint(
                 &placement,
+                None,
                 std::slice::from_ref(&owner.node),
                 Instant::now() + Duration::from_secs(5),
             )
@@ -835,6 +837,7 @@ async fn a_live_source_with_an_interrupted_stream_retries_forced_recovery() {
         .runtime
         .forced_recovery_checkpoint(
             &placement,
+            None,
             std::slice::from_ref(&owner.node),
             Instant::now() + Duration::from_secs(5),
         )
@@ -877,6 +880,7 @@ async fn forced_recovery_retries_on_unavailable_live_copy_and_passes_over_damage
             .runtime
             .forced_recovery_checkpoint(
                 &placement,
+                None,
                 std::slice::from_ref(&owner.node),
                 Instant::now() + Duration::from_secs(5),
             )
@@ -920,6 +924,7 @@ async fn forced_recovery_retries_on_unavailable_live_copy_and_passes_over_damage
             .runtime
             .forced_recovery_checkpoint(
                 &placement,
+                None,
                 std::slice::from_ref(&owner.node),
                 Instant::now() + Duration::from_secs(5),
             )
@@ -1058,7 +1063,7 @@ impl ForcedRecoveryPeer {
         deadline: Instant,
     ) -> OwnershipHandoffResult<DebugForcedRecovery> {
         self.runtime
-            .forced_recovery_checkpoint(&self.placement, sources, deadline)
+            .forced_recovery_checkpoint(&self.placement, None, sources, deadline)
             .await
             .map(DebugForcedRecovery)
     }
@@ -1311,6 +1316,7 @@ async fn forced_recovery_uses_another_replicas_intact_copy_when_one_copy_is_dama
         PATIENCE,
         peer.runtime.forced_recovery_checkpoint(
             &peer.placement,
+            None,
             &sources,
             Instant::now() + PATIENCE,
         ),
@@ -1357,6 +1363,7 @@ async fn a_replaced_local_copy_retries_even_when_a_peer_has_the_described_revisi
         .runtime
         .forced_recovery_checkpoint(
             &placement,
+            None,
             std::slice::from_ref(&owner.node),
             Instant::now() + Duration::from_secs(5),
         )

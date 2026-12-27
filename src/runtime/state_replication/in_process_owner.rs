@@ -31,6 +31,14 @@ pub(in crate::runtime) enum OwnerRequest {
     },
 }
 
+/// What a replica told its owner of a copy it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ReportedCopy {
+    /// The branch whose state the copy is of. The entity's branch lifecycle has none.
+    pub(super) branch: Option<BranchKey>,
+    pub(super) lsm: u64,
+}
+
 /// An owner runtime a replica reaches in the same process, recording every request it answers.
 pub(in crate::runtime) struct InProcessOwner {
     pub(in crate::runtime) runtime: Runtime,
@@ -39,9 +47,16 @@ pub(in crate::runtime) struct InProcessOwner {
     replica: Runtime,
     replica_node: ClusterNodeName,
     /// The requests answered since a test last took them, which a test can also wait for.
-    requests: watch::Sender<Vec<OwnerRequest>>,
+    pub(super) requests: watch::Sender<Vec<OwnerRequest>>,
     /// Whether every catalog read fails, as one does when the owner does not answer in time.
     listing_fails: AtomicBool,
+    /// How many branches a page of the catalog lists, where a test counts them.
+    pub(super) page: Option<NonZeroUsize>,
+    /// What the replica told the owner so far, which a test can also wait for.
+    pub(super) reports: watch::Sender<Vec<ReportedCopy>>,
+    /// Whether what the replica tells the owner is lost, as it is when the replica task that was to
+    /// repeat it ended first.
+    pub(super) reports_are_lost: AtomicBool,
 }
 
 impl InProcessOwner {
@@ -59,7 +74,28 @@ impl InProcessOwner {
             replica_node,
             requests: watch::Sender::new(Vec::new()),
             listing_fails: AtomicBool::new(false),
+            page: None,
+            reports: watch::Sender::new(Vec::new()),
+            reports_are_lost: AtomicBool::new(false),
         }
+    }
+
+    /// Leave with `lifecycle`, the replica's lifecycle that `list` places, the owner's offer of the
+    /// entity's changes as they are now: the lifecycle the owner tells its replicas of and how far
+    /// its catalog reached.
+    pub(super) fn offer_changes(
+        &self,
+        list: &RuntimeStatePlacement,
+        lifecycle: &ReplicatedBranchLifecycle,
+    ) {
+        let owned = self
+            .runtime
+            .branch_lifecycle(list)
+            .expect("the owner keeps the entity's lifecycle");
+        lifecycle.announce_branches_changed(
+            owned.offered().map(|offered| offered.revision()),
+            owned.catalog().cursor(),
+        );
     }
 
     /// Fail every catalog read from now on.
@@ -156,9 +192,35 @@ impl StateOwner for InProcessOwner {
                 placement: lifecycle.clone(),
             }));
         }
-        Ok(self.runtime.branch_checkpoint_listing(lifecycle, after))
+        let Some(page) = self.page else {
+            return Ok(self.runtime.branch_checkpoint_listing(lifecycle, after));
+        };
+        let owned = self
+            .runtime
+            .branch_lifecycle(lifecycle)
+            .expect("the owner keeps the entity's lifecycle");
+        Ok(OwnerCheckpointListing::Listed(
+            owned.catalog().changes_after(after, page),
+        ))
     }
 
-    /// No interconnect joins the two runtimes, so nothing carries an acknowledgement.
-    fn acknowledge(&self, _placement: &RuntimeStatePlacement, _revision: CheckpointRevision) {}
+    /// The owner hears it at once, as from the node its schedule names a replica.
+    fn acknowledge(&self, placement: &RuntimeStatePlacement, revision: CheckpointRevision) {
+        if self.reports_are_lost.load(Ordering::Relaxed) {
+            return;
+        }
+        self.runtime.handle_state_replication_ack(
+            &self.replica_node,
+            StateSyncAck {
+                placement: placement.clone(),
+                revision,
+            },
+        );
+        self.reports.send_modify(|reports| {
+            reports.push(ReportedCopy {
+                branch: placement.branch_key.clone(),
+                lsm: revision.lsm,
+            });
+        });
+    }
 }

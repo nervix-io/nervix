@@ -76,16 +76,15 @@ impl DrivenClaims<'_> {
             persisted,
         )
         .expect("the unit's regular snapshot stores its list");
-        self.moves
-            .observe_stored_lifecycle(*persisted, &self.instances);
+        self.observe_stored(*persisted);
     }
 }
 
 /// A replica drops its copy of a key's state with the first list that no longer names the key. The
-/// unit that took the key over may have no replica that holds the state yet, so that copy can be
-/// the only one left beside the new unit's. The list a holder saves to confirm its forgets
-/// therefore stays with the holder's node, and the replicas hear of it with the holder's next
-/// regular snapshot.
+/// unit that took the key over has the state on every replica of its own before it asks for the
+/// forget, so nothing waits for the holder's replicas to drop theirs. The list a holder saves to
+/// confirm its forgets therefore stays with the holder's node, and the replicas hear of it with the
+/// holder's next regular snapshot.
 #[nervix_primitives::test]
 async fn replicas_hear_of_a_forgotten_key_with_the_holders_next_regular_snapshot() {
     let unit = RepartitionedUnit::holder(SNAPSHOTS_LATER);
@@ -197,10 +196,12 @@ async fn a_list_too_large_for_its_own_save_brings_the_snapshot_forward_only_for_
     holder.store_owed();
     // The save ends before it has begun to write, and the unit learns why.
     holder.save = ClaimedLifecycleSave::default();
-    let snapshot_due =
-        holder
-            .moves
-            .lifecycle_saved(&holding.domain, oversized(), &holder.instances);
+    let snapshot_due = holder.moves.lifecycle_saved(
+        &holding.runtime,
+        &holding.domain,
+        oversized(),
+        &holder.instances,
+    );
     assert!(
         !snapshot_due,
         "a forget has the replicas hear of it before the regular snapshot is due"
@@ -216,10 +217,12 @@ async fn a_list_too_large_for_its_own_save_brings_the_snapshot_forward_only_for_
     claims.install(&beta, 4).await;
     claims.store_owed();
     claims.save = ClaimedLifecycleSave::default();
-    let snapshot_due =
-        claims
-            .moves
-            .lifecycle_saved(&claiming.domain, oversized(), &claims.instances);
+    let snapshot_due = claims.moves.lifecycle_saved(
+        &claiming.runtime,
+        &claiming.domain,
+        oversized(),
+        &claims.instances,
+    );
     assert!(
         snapshot_due,
         "the input of a claimed key waits for the regular snapshot"
@@ -295,6 +298,30 @@ async fn a_restarted_partition_tells_its_replicas_of_its_list_with_its_first_reg
     .expect("the unit restores its branches");
     assert_eq!(running, [Some(gamma.clone())]);
     unit.until_replicas_get(&[&gamma]).await;
+    processor.stop().await;
+}
+
+/// The replicas of a unit that moved to another node were told of its list by the node it left, so
+/// they are not told again. In a partition transition, that node may have gone before they
+/// confirmed the keys the unit took over, and the units those keys came from keep them until they
+/// do. So the unit tells its replicas of the list it moved with in its first regular snapshot,
+/// although nothing changed since.
+#[nervix_primitives::test]
+async fn a_unit_that_moved_during_a_transition_tells_its_replicas_of_the_list_it_moved_with() {
+    let unit = RepartitionedUnit::new(SNAPSHOTS_SOON);
+    let beta = tenant("beta");
+    unit.store_crashed_unit(&beta).await;
+    let list = unit.lifecycle_placement();
+    let moved = unit
+        .runtime
+        .stored_runtime_state_snapshot(&list)
+        .expect("the state store reads the list")
+        .expect("the unit's list is stored");
+    unit.runtime.leave_moved_copy(&list, &moved);
+
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = unit.start(&input).await;
+    unit.until_replicas_get(&[&beta]).await;
     processor.stop().await;
 }
 

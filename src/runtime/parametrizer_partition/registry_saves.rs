@@ -15,8 +15,6 @@
 )]
 
 use error_stack::ResultExt as _;
-use nervix_interconnect::{BranchPartitionSubject, RuntimeStateKind};
-use nervix_models::{ModelKind, ModelName};
 
 use super::{BranchOwnershipError, ParametrizerPartition};
 use crate::runtime::{Runtime, RuntimeStatePlacement, branch_lru_state::BranchLruSnapshotError};
@@ -34,11 +32,16 @@ pub(super) enum RegistrySave {
 
 impl Runtime {
     /// Store the registry of `owner` and offer it to the partition's replicas, unless it is stored as
-    /// it stands.
+    /// it stands. `owner` itself says which history it forms the registry in, and nothing is stored of
+    /// one that another owner on this node has gone on from.
     pub(super) fn persist_partition_registry(
         &self,
         owner: &mut ParametrizerPartition,
     ) -> error_stack::Result<RegistrySave, BranchOwnershipError> {
+        if owner.has_successor {
+            owner.last_save = Some(RegistrySave::Superseded);
+            return Ok(RegistrySave::Superseded);
+        }
         if owner.registry.version() <= owner.last_persisted_lsm {
             return Ok(RegistrySave::Stored);
         }
@@ -56,6 +59,10 @@ impl Runtime {
         &self,
         owner: &mut ParametrizerPartition,
     ) -> error_stack::Result<RegistrySave, BranchOwnershipError> {
+        if owner.has_successor {
+            owner.last_save = Some(RegistrySave::Superseded);
+            return Ok(RegistrySave::Superseded);
+        }
         let lsm = owner.registry.version();
         if lsm == 0 {
             return Ok(RegistrySave::Stored);
@@ -67,30 +74,15 @@ impl Runtime {
         self.store_partition_registry(owner, placement)
     }
 
-    /// Where the registry of the partition `subject` names is stored, in the history of the
-    /// partition's committed owner.
-    pub(super) fn partition_registry_placement(
-        &self,
-        subject: &BranchPartitionSubject,
-    ) -> error_stack::Result<RuntimeStatePlacement, BranchOwnershipError> {
-        self.owner_state_placement_for_unit(
-            &subject.domain,
-            RuntimeStateKind::BranchLru,
-            ModelKind::Parametrizer,
-            ModelName::from(&subject.parametrizer),
-            subject.unit,
-            None,
-        )
-        .change_context(BranchOwnershipError::StatePlacement)
-    }
-
     /// Where `owner` stores its registry. The published schema identity places the registry, and
     /// `owner` itself says which history it forms it in.
     fn owner_registry_placement(
         &self,
         owner: &ParametrizerPartition,
     ) -> error_stack::Result<RuntimeStatePlacement, BranchOwnershipError> {
-        let mut placement = self.partition_registry_placement(&owner.subject)?;
+        let mut placement = self
+            .partition_registry_placement(&owner.subject)
+            .change_context(BranchOwnershipError::StatePlacement)?;
         placement.checkpoint_lineage = owner.checkpoint_lineage.clone();
         Ok(placement)
     }
@@ -121,7 +113,7 @@ impl Runtime {
                 RegistrySave::Superseded
             }
         };
-        owner.last_save = saved;
+        owner.last_save = Some(saved);
         Ok(saved)
     }
 }

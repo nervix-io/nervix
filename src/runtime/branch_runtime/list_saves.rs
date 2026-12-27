@@ -167,7 +167,7 @@ fn save_last_branch_list(
                   it"
     )
 )]
-pub(in crate::runtime) fn save_restored_branch_list<V>(
+pub(in crate::runtime) fn save_restored_branch_list<V: ListedBranch>(
     runtime: &Runtime,
     domain: &DomainName,
     template: &BranchTemplate,
@@ -199,7 +199,7 @@ pub(in crate::runtime) fn save_restored_branch_list<V>(
                   explicit lifetime boundary"
     )
 )]
-pub(in crate::runtime) fn save_branch_list<V>(
+pub(in crate::runtime) fn save_branch_list<V: ListedBranch>(
     runtime: &Runtime,
     domain: &DomainName,
     template: &BranchTemplate,
@@ -216,7 +216,7 @@ pub(in crate::runtime) fn save_branch_list<V>(
         return Ok(());
     }
     let _publication = runtime.backup_publication(domain);
-    let snapshot = branch_lru_snapshot(instances)?;
+    let snapshot = branch_lru_snapshot(template, instances)?;
     runtime.persist_branch_lru_snapshot(placement, snapshot)?;
     *last_persisted_lsm = lsm;
     Ok(())

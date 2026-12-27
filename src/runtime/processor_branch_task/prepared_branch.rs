@@ -3,10 +3,10 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** Building one branch from its unit's plan: whether it goes on with a lifetime the unit
-//!   has already or begins one, and the retained state it opens. Starting the built branch's task,
-//!   which cannot fail.
-//! - **Depends on.** The planned processor template, the branch runtime, and the loop the branch's
-//!   task runs.
+//!   has already or begins one, the retained state it opens, and the claimed copy that state still
+//!   goes on from. Starting the built branch's task, which cannot fail.
+//! - **Depends on.** The planned processor template, the branch runtime, the checkpoint catalog of
+//!   the unit's branches, and the loop the branch's task runs.
 //! - **Must not know.** When a unit builds a branch, what it does with one that could not be built,
 //!   Plexus text, control-plane transactions, consensus, or connector protocols.
 
@@ -25,12 +25,41 @@
 use super::*;
 
 /// Whether a branch resumes a known lifetime or appears after the lifecycle had no such key.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub(in crate::runtime) enum ProcessorBranchLifetime {
-    Restored,
+    Restored {
+        /// The copy that a claim of the unit took the branch over with, if one did.
+        claimed_copy: Option<Arc<ClaimedCopy>>,
+    },
     Appeared,
 }
 
+impl ProcessorBranchLifetime {
+    /// The copy that a claim of the unit took the branch of `key` over with, if the state that the
+    /// branch has just opened goes on from it.
+    ///
+    /// An alteration of the processor can have its branches begin anew. The copies of such a branch
+    /// count from zero again, so the claimed one says nothing about them.
+    fn claimed_copy(
+        self,
+        context: &ProcessorRuntimeContext,
+        template: &BranchTemplate,
+        key: &Option<BranchKey>,
+    ) -> error_stack::Result<Option<Arc<ClaimedCopy>>, StateIdentityError> {
+        let Self::Restored {
+            claimed_copy: Some(claimed),
+        } = self
+        else {
+            return Ok(None);
+        };
+        let runtime = &context.runtime_handle;
+        let lifecycle = branch_lru_placement(runtime, &context.domain, template)?;
+        match runtime.branch_lifecycle(&lifecycle) {
+            Some(lifecycle) if lifecycle.catalog().goes_on_from(key, &claimed) => Ok(Some(claimed)),
+            Some(_) | None => Ok(None),
+        }
+    }
+}
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -72,6 +101,8 @@ pub(in crate::runtime) struct PreparedProcessorBranch {
     incarnation: u64,
     /// Where the unit claimed the state from that the branch was built for.
     claimed: Option<ClaimOrigin>,
+    /// See [`ProcessorBranchTask::claimed_copy`].
+    claimed_copy: Option<Arc<ClaimedCopy>>,
 }
 
 impl PreparedProcessorBranch {
@@ -160,12 +191,18 @@ impl PreparedProcessorBranch {
                     branch: BranchScope::from(&branch_key),
                 })?;
         }
+        let claimed_copy = lifetime
+            .claimed_copy(&context, template, &branch_key)
+            .change_context_lazy(|| ProcessorBranchTaskError::Instantiate {
+                branch: BranchScope::from(&branch_key),
+            })?;
         Ok(Self {
             context,
             branch,
             delivery_lifetime,
             incarnation,
             claimed: None,
+            claimed_copy,
         })
     }
 
@@ -184,6 +221,7 @@ impl PreparedProcessorBranch {
             delivery_lifetime,
             incarnation,
             claimed,
+            claimed_copy,
         } = self;
         let processor = branch.owner.node.identifier.clone();
         if let Some(node) = branch.processors.get_mut(&processor) {
@@ -215,6 +253,7 @@ impl PreparedProcessorBranch {
         let identity = ProcessorBranchRunIdentity {
             processor,
             incarnation,
+            claimed_copy: claimed_copy.clone(),
         };
         // Commands are answered beside every event the branch runs (`processor_branch_events`).
         let commands = BranchCommands::new(
@@ -240,6 +279,7 @@ impl PreparedProcessorBranch {
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_copy: awaited_listing.map(ContinuedCopy::HeldRows),
             claimed,
+            claimed_copy,
         }
     }
 }

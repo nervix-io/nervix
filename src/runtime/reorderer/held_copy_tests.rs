@@ -481,6 +481,7 @@ async fn a_branch_asked_right_after_its_move_was_given_up_publishes_its_rows() {
     let identity = ProcessorBranchRunIdentity {
         processor: by_rank(),
         incarnation: LIFETIME,
+        claimed_copy: None,
     };
     let (_input, input_rx) = mpsc::channel(1);
     let (commands, command_rx) = mpsc::channel(1);
@@ -746,7 +747,7 @@ async fn rows_whose_key_ended_leave_once_their_partition_lists_the_branch() {
         context,
         &node.template,
         key,
-        ProcessorBranchLifetime::Restored,
+        ProcessorBranchLifetime::Restored { claimed_copy: None },
         LIFETIME,
         &RetainedStateOpening::OnNodeExecutor,
     )
