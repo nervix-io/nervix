@@ -637,13 +637,10 @@ impl Runtime {
             UnitPartitionTransition::of(partition.node, partition.subject.unit)
         {
             // What this node knew of the same partition under another owner still holds.
-            let former = match &existing {
-                Some(existing) if existing.subject == partition.subject => {
-                    Some(existing.view.load_full())
-                }
-                Some(_) | None => None,
-            };
-            self.note_departures(&service, transition, former.as_deref());
+            let former = existing
+                .as_deref()
+                .filter(|existing| existing.subject == partition.subject);
+            self.note_departures(&service, transition, former);
         }
         self.install_partition_service(&service);
         if runs_here {

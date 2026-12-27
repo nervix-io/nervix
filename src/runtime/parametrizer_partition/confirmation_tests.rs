@@ -277,6 +277,63 @@ async fn a_table_stays_unanswered_until_every_unit_has_the_answer_it_needs() {
     assert_eq!(table.unanswered(), None);
 }
 
+/// A unit takes a branch over that no table tells of while the partition count changes, and another
+/// unit does so while the node looks for the first branch. The search settles only the doubt that
+/// there was as it began, also when it asked this table's owner nothing before the second.
+#[nervix_primitives::test]
+async fn a_search_settles_only_the_doubts_from_before_it_began() {
+    let table = TableConfirmation::new();
+    table.enter_change(None);
+    let doubts = table
+        .doubts()
+        .assured("the partition takes part in a change");
+    assert!(!doubts.are_open(), "no unit took a branch over");
+    let first = table.need_answer();
+    assert!(doubts.are_open());
+
+    let first_search = doubts.raised();
+    assert_eq!(table.need_answer(), first, "nothing was asked in between");
+    doubts.settle(first_search);
+    assert!(
+        doubts.are_open(),
+        "the second branch can have moved before the search came to it"
+    );
+
+    doubts.settle(doubts.raised());
+    assert!(!doubts.are_open());
+    doubts.settle(first_search);
+    assert!(
+        !doubts.are_open(),
+        "a search that ends later takes nothing back"
+    );
+}
+
+/// Another owner takes the partition over during the change. A unit that got hold of the former
+/// table before that finds out later that it lacks a branch. The next table is in doubt too, until
+/// one search settles it for both.
+#[nervix_primitives::test]
+async fn the_next_owners_table_is_in_doubt_with_the_former_one() {
+    let former = TableConfirmation::new();
+    former.enter_change(None);
+    let next = TableConfirmation::new();
+    next.enter_change(Some(&former));
+    let in_doubt = |table: &TableConfirmation| {
+        let doubts = table
+            .doubts()
+            .assured("the partition takes part in a change");
+        doubts.are_open()
+    };
+    assert!(!in_doubt(&next), "no unit here has an unknown branch");
+
+    former.need_answer();
+    assert!(in_doubt(&next));
+    let doubts = former
+        .doubts()
+        .assured("the partition takes part in a change");
+    doubts.settle(doubts.raised());
+    assert!(!in_doubt(&next));
+}
+
 /// A unit takes a branch over that only another partition's table tells of. Whoever changes the state
 /// of all branches this table names needs an answer to a question that was asked after that. Whoever
 /// only lists them goes on.

@@ -172,10 +172,16 @@ impl ReadBesideAMove {
     }
 
     /// Reads a page that begins with the unit's first branch, as soon as the node shows the tables
-    /// for it. Where they tell of the branch that moves, the page waits for nobody.
+    /// for it. Where they tell of the branch that moves, the page waits for nobody. Where the count
+    /// tells which partition gets a key, the page asks for the keys of the unit's partition alone.
     async fn read_a_page(&self) {
         let table = StateTableRef::Relay(named::<RelayName>("events"));
-        let read = self.table.read(&table, &layout(&[]));
+        let mut read = self.table.read(&table, &layout(&[]));
+        let change = self.node.change_of_next();
+        read.unit = change.unit;
+        if !change.needs_key_lookup() {
+            read.copies = StateTableCopies::PlacedIn(change.unit);
+        }
         let runtime = &self.table.runtime;
         loop {
             task::consume_budget().await;

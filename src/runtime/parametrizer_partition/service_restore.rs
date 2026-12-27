@@ -160,8 +160,9 @@ impl Runtime {
                 }
             };
             // What the owner told this node while the other service was in this one's place can be
-            // missing here, and a statement can have had the owner confirm that other one's table.
-            service.need_answer_to_change();
+            // missing here. What a unit needed meanwhile, and what a statement had the owner
+            // confirm, was about that other one's table.
+            service.need_answer();
             self.install_partition_service(&service);
             if was_staged {
                 self.inner.previous_parametrizer_partitions.remove(&staged);

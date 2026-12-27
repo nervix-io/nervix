@@ -12,11 +12,15 @@
 //! - **Must not know.** Connections, or how one partition takes a key over from another. The model
 //!   gives the news and the answers of both owners.
 //!
-//! Eight partitions become one, and the branch moves from the last of the eight to the one that is
-//! left. A look reads the views in the order of the partitions, so it reads the one the branch goes
-//! to first and the one it comes from last, and the rest of a move fits in between. The other seven
+//! Eight partitions become four, and the branch moves from the last of the eight to the last of the
+//! four. Whoever goes through the partitions in their order comes to the one the branch goes to
+//! first and to the one it comes from last, and the rest of a move fits in between. The other six
 //! never have the branch. This node owns them, so nobody has to answer for them, but a look needs
 //! their views as well.
+//!
+//! What a node ends up with depends on how far the move is as an owner answers it, and on which
+//! decisions the node missed before. So the move can get any number of steps further each time an
+//! owner comes to a question, and the node misses several decisions in a row more often than not.
 
 #![cfg_attr(
     nervix_lint,
@@ -49,11 +53,11 @@ const PCT_DEPTH: usize = 3;
 /// The partition that has the key before the count changes.
 const FORMER: Unit = Unit::partition(7);
 
-/// The other partitions of that count, which never have the key.
-const BYSTANDERS: std::ops::Range<u32> = 0..7;
-
 /// The partition that the change gives the key to.
-const NEXT: Unit = Unit::SINGLE;
+const NEXT: Unit = Unit::partition(3);
+
+/// The other partitions, which never have the key.
+const BYSTANDERS: [u32; 6] = [0, 1, 2, 4, 5, 6];
 
 /// The lifetime the key's branch keeps in whichever partition has it.
 const LIFETIME: u64 = 11;
@@ -94,7 +98,7 @@ impl Beginning {
 
     /// The change of the count, as the control plane commits it.
     pub(in crate::runtime) fn epoch(self) -> ParametrizerPartitionEpoch {
-        ParametrizerPartitionEpoch::changed(None, (self.partitions)(8), (self.partitions)(1))
+        ParametrizerPartitionEpoch::changed(None, (self.partitions)(8), (self.partitions)(4))
     }
 
     /// Whether the node knew of the branch before it moved.
@@ -131,11 +135,19 @@ pub(in crate::runtime) enum News {
 }
 
 impl News {
-    const ALL: [Self; 3] = [Self::Decision, Self::Table, Self::Nothing];
+    /// What a schedule picks from. Only a node that misses several decisions in a row can lose a
+    /// branch, so most of the picks are nothing.
+    const PICKS: [Self; 5] = [
+        Self::Decision,
+        Self::Table,
+        Self::Nothing,
+        Self::Nothing,
+        Self::Nothing,
+    ];
 
     /// Whatever the schedule picks.
     pub(in crate::runtime) fn any() -> Self {
-        picked(&Self::ALL)
+        picked(&Self::PICKS)
     }
 }
 
@@ -226,13 +238,17 @@ impl Followed {
 
     /// Answers this node's questions about the table for as long as the model lets it, by the
     /// owner's word where the node has the owner's table, and with that table otherwise. The branch
-    /// can get further on its move before the owner comes to a question.
-    async fn answer_questions(&self) {
+    /// can get further on its `moving` before the owner comes to a question.
+    async fn answer_questions(&self, moving: &BranchMove) {
         let service = &self.here.service;
         loop {
             nervix_primitives::task::consume_budget().await;
             let asked = service.confirmation.until_unanswered().await;
             let_the_raced_work_go_on().await;
+            for _ in 0..picked(&[0, 1, 2, 3]) {
+                nervix_primitives::task::consume_budget().await;
+                moving.take_a_step().await;
+            }
             let table = self.owned.lock().await;
             if service.view.load().version == table.version {
                 service.confirmation.owner_answered(asked);
@@ -243,7 +259,91 @@ impl Followed {
     }
 }
 
-/// A node that follows both partitions the key can be in, as the count shrinks from eight to one.
+/// A step of the branch's move.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MoveStep {
+    /// The former partition releases the branch.
+    Release,
+    /// The next one takes it over.
+    TakeOver,
+    /// Only then the former one forgets it.
+    Forget,
+}
+
+impl MoveStep {
+    fn following(self) -> Option<Self> {
+        match self {
+            Self::Release => Some(Self::TakeOver),
+            Self::TakeOver => Some(Self::Forget),
+            Self::Forget => None,
+        }
+    }
+}
+
+/// The step of the branch's move that comes next, and what the node gets of each.
+#[derive(Clone, Copy)]
+struct DueStep {
+    step: MoveStep,
+    news: fn() -> News,
+}
+
+/// The branch's move, which the partitions' owners go through step by step. Whoever comes first
+/// takes the next step: the one who moves the branch, or an owner on its way to a question.
+struct BranchMove {
+    runtime: Runtime,
+    former: Arc<Followed>,
+    next: Arc<Followed>,
+    /// The next step, or nothing before the move began and once it is over. Whoever takes the step
+    /// holds this until it is taken.
+    due: Mutex<Option<DueStep>>,
+}
+
+impl BranchMove {
+    /// The branch begins to move, and the node gets of each decision what `news` picks.
+    async fn begin(&self, news: fn() -> News) {
+        *self.due.lock().await = Some(DueStep {
+            step: MoveStep::Release,
+            news,
+        });
+    }
+
+    /// The owner whose turn it is takes the next step, if one is due.
+    async fn take_a_step(&self) {
+        let mut due = self.due.lock().await;
+        let Some(DueStep { step, news }) = *due else {
+            return;
+        };
+        let (partition, decision) = match step {
+            MoveStep::Release => (&self.former, BranchDecisionKind::Drain),
+            MoveStep::TakeOver => (&self.next, BranchDecisionKind::Create),
+            MoveStep::Forget => (&self.former, BranchDecisionKind::Remove),
+        };
+        partition.decide(&self.runtime, decision, news()).await;
+        *due = step.following().map(|step| DueStep { step, news });
+    }
+
+    /// Returns once the next partition has the branch.
+    async fn hand_over(&self) {
+        while self
+            .due
+            .lock()
+            .await
+            .is_some_and(|due| due.step != MoveStep::Forget)
+        {
+            nervix_primitives::task::consume_budget().await;
+            let_the_raced_work_go_on().await;
+            self.take_a_step().await;
+        }
+    }
+
+    /// Returns once the former partition has forgotten the branch, after [`Self::hand_over`].
+    async fn finish(&self) {
+        let_the_raced_work_go_on().await;
+        self.take_a_step().await;
+    }
+}
+
+/// A node that follows both partitions the key can be in, as the count shrinks from eight to four.
 pub(in crate::runtime) struct FollowingNode {
     pub(in crate::runtime) runtime: Runtime,
     domain: DomainName,
@@ -253,6 +353,7 @@ pub(in crate::runtime) struct FollowingNode {
     bystanders: Vec<TestBranchPartition>,
     former: Arc<Followed>,
     next: Arc<Followed>,
+    moving: Arc<BranchMove>,
     /// The owners' answers, which end with the node.
     _answering: [AbortOnDropHandle<()>; 2],
 }
@@ -280,7 +381,7 @@ impl FollowingNode {
         let transition = UnitPartitionTransition {
             parametrizer,
             epoch: beginning.epoch().number,
-            current: RelayPartitioning::of_partitions(partitions(1)),
+            current: RelayPartitioning::of_partitions(partitions(4)),
             previous: RelayPartitioning::of_partitions(partitions(8)),
             holding: Default::default(),
             unit: FORMER,
@@ -324,10 +425,17 @@ impl FollowingNode {
         let known = if misses_the_branch { empty } else { begun };
         let former = follow(FORMER, known, begun).await;
         let next = follow(NEXT, empty, empty).await;
+        let moving = Arc::new(BranchMove {
+            runtime: runtime.clone(),
+            former: former.clone(),
+            next: next.clone(),
+            due: Mutex::new(None),
+        });
         let answering = [&former, &next].map(|partition| {
             let partition = partition.clone();
+            let moving = moving.clone();
             AbortOnDropHandle::new(nervix_primitives::task::spawn(async move {
-                partition.answer_questions().await;
+                partition.answer_questions(&moving).await;
             }))
         });
         Self {
@@ -337,6 +445,7 @@ impl FollowingNode {
             bystanders,
             former,
             next,
+            moving,
             _answering: answering,
         }
     }
@@ -372,26 +481,12 @@ impl FollowingNode {
         }
     }
 
-    /// The former partition releases the branch, the next one takes it over, and only then the
-    /// former one forgets it. The node gets of each decision what `news` picks.
+    /// The branch moves to its next partition, and the node gets of each decision what `news`
+    /// picks.
     async fn move_branch(&self, news: fn() -> News) {
-        self.hand_over(news).await;
-        self.forget(news).await;
-    }
-
-    async fn hand_over(&self, news: fn() -> News) {
-        self.former
-            .decide(&self.runtime, BranchDecisionKind::Drain, news())
-            .await;
-        self.next
-            .decide(&self.runtime, BranchDecisionKind::Create, news())
-            .await;
-    }
-
-    async fn forget(&self, news: fn() -> News) {
-        self.former
-            .decide(&self.runtime, BranchDecisionKind::Remove, news())
-            .await;
+        self.moving.begin(news).await;
+        self.moving.hand_over().await;
+        self.moving.finish().await;
     }
 
     /// The branch moves as in [`Self::move_branch`], and the unit of its next partition, which runs
@@ -418,15 +513,16 @@ impl FollowingNode {
                 takes_over.store(true, Ordering::SeqCst);
             }
         };
+        node.moving.begin(news).await;
         let taking = if node.transition.needs_key_lookup() {
-            node.hand_over(news).await;
+            node.moving.hand_over().await;
             nervix_primitives::task::spawn(take_over)
         } else {
             let taking = nervix_primitives::task::spawn(take_over);
-            node.hand_over(news).await;
+            node.moving.hand_over().await;
             taking
         };
-        node.forget(news).await;
+        node.moving.finish().await;
         taking.await.assured(MODEL_TASK_JOINS);
     }
 

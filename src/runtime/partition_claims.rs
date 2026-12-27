@@ -164,6 +164,21 @@ impl UnitPartitionTransition {
         peers.into_iter().collect()
     }
 
+    /// This unit and every other one that a branch of its partition can come from. A branch that
+    /// belongs to another of them comes from none beyond them either.
+    pub(super) fn units_moving_here(&self) -> BTreeSet<Unit> {
+        if self.needs_key_lookup() {
+            return self.units();
+        }
+        let mut units = BTreeSet::from([self.unit]);
+        for unit in self.previous.units() {
+            if self.previous.may_move(unit, self.current, self.unit) {
+                units.insert(unit);
+            }
+        }
+        units
+    }
+
     /// Whether the current count schedules this unit, rather than keeping it only because the
     /// previous count or an earlier one placed keys in it.
     pub(super) fn is_current_unit(&self) -> bool {

@@ -1194,14 +1194,14 @@ async fn an_installed_claim_settles_only_once_a_stored_lifecycle_names_its_key()
 
 /// The unit's partition took a branch over while this node was out of reach of its owner, so no
 /// table here tells of it. Once the holder gave the branch up, this unit alone has its state. So
-/// from before the unit asks for it, nobody on the node lists the unit's branches until the owner
-/// confirmed its table.
+/// from before the unit asks for it, nobody on the node lists the unit's branches until the node
+/// has looked for the branch in every partition it can be in.
 #[nervix_primitives::test]
 async fn nobody_lists_branches_once_the_unit_claims_one_that_no_table_tells_of() {
     let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
     let partition = unit.follow_partition_of(named("node-2"));
     partition.replace(1, []);
-    let _others = unit.follow_other_partitions(&named("node-2"));
+    let others = unit.follow_other_partitions(&named("node-2"));
     let lists = || {
         unit.runtime
             .settled_branch_table(&unit.domain, &unit.transition.parametrizer, CLAIMANT)
@@ -1220,7 +1220,36 @@ async fn nobody_lists_branches_once_the_unit_claims_one_that_no_table_tells_of()
     })
     .await
     .expect("the unit asks the holder for the branch");
-    partition.receive_complete_table(2, [(beta, 4)]).await;
+    let present = [(beta.clone(), 4)];
+    partition.receive_complete_table(2, present.clone()).await;
+    assert!(
+        !lists(),
+        "the branch could have left another partition since"
+    );
+
+    let listing = unit.runtime.until_branch_table_settles(
+        &unit.domain,
+        &unit.transition.parametrizer,
+        CLAIMANT,
+    );
+    let mut listing = std::pin::pin!(listing);
+    let table = timeout(WAIT, async {
+        loop {
+            if let Some(table) = listing.as_mut().now_or_never() {
+                break table;
+            }
+            // Each owner answers as often as the node asks it.
+            nervix_primitives::task::yield_now().await;
+            partition.receive_complete_table(2, present.clone()).await;
+            for other in others.values() {
+                other.receive_complete_table(1, []).await;
+            }
+        }
+    })
+    .await
+    .expect("the owners answer")
+    .expect("the node keeps its service of the partition");
+    assert!(table.entry(&beta).is_some());
     assert!(lists());
 }
 

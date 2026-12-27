@@ -71,6 +71,8 @@ From then on `SHOW ... STATE`, `DELETE ... STATE` and `UPDATE ... STATE` of that
 the server for the owner's answer as well, so none of them leaves the record of `beta` out. A record
 that the relay takes over from another partition stays in the same way. They also wait once a relay,
 or a processor that keeps state, begins to take over a branch that no table on its server tells of.
+The server then asks the owner of every partition that the branch can be in, and asks each of them
+twice, because the branch can move from one to another between two answers.
 
 `DELETE ... STATE` and `UPDATE ... STATE` don't rely on a server noticing any of this. They tell an
 operator that every branch was reached, so each of them [asks the owner by
@@ -84,7 +86,9 @@ heard from partition 5. With inherited partitions nobody waits for a server out 
 hear only that partition 1 no longer has `beta`. It keeps the window then, and asks the owners of all
 partitions of the change where `beta` is. Their answers either show `beta` in partition 5, or show
 that it has ended, and only then does the window end. Until the server knows, a statement that reads
-or changes state also looks for `beta`, although none of the server's tables names it.
+or changes state also looks for `beta`, although none of the server's tables names it. When the
+change of the count is over, only the table of partition 5 counts for `beta`. So these statements
+then wait until the owner of partition 5 has confirmed that table to the server.
 
 While a partition count changes, a key's former partition can also be the only one whose table names
 the key's branch. That is so when the server of the key's new partition was lost for good before a

@@ -15,14 +15,19 @@
 //! A unit can also begin with a branch that no view here ever named, because this node was out of
 //! reach when the branch began. No view can note where that one went, so the unit has the owners
 //! confirm their tables before it goes by the views at all. A running unit can take such a branch
-//! over, too. Then nobody on the node lists the unit's branches before the owners confirmed.
+//! over, too. Then nobody on the node lists the unit's branches before the node has looked for it
+//! in every partition that it can be in.
+//!
+//! The notes end with the change. Every branch is in its own partition by then, but this node can
+//! know of one from its note alone, or from the outdated view of the partition that it left. So
+//! nobody lists branches by a view that was in the change before its owner confirmed it once more.
 //!
 //! Layer: data plane.
 //!
 //! - **Owns.** The look across the views of every partition of the present and the previous count,
 //!   what a view notes of the branches that left its partition, when this node asks the owners
-//!   where they went, and which tables their owners have to confirm because a unit takes over a
-//!   branch that they do not tell of.
+//!   where they went, how it looks for a branch that no view tells of, and which tables their owners
+//!   have to confirm because a unit takes over a branch that its own partition's view does not name.
 //! - **Depends on.** The partition services with their views, the change of the partition count that
 //!   a plan carries, and the owners' confirmation of their tables.
 //! - **Must not know.** What a unit keeps or ends, how one partition takes a key over from another,
@@ -117,6 +122,12 @@ impl BranchTableView {
         self.departures.is_some()
     }
 
+    /// The change of the partition count, as the partition takes part in it here.
+    pub(super) fn change(&self) -> Option<&Arc<UnitPartitionTransition>> {
+        let departures = self.departures.as_ref()?;
+        Some(&departures.transition)
+    }
+
     /// Whether the view tells of a branch of `key`: its table names one, or it notes that one left
     /// the partition and may go on in another.
     fn tells_of(&self, key: &BranchKey) -> bool {
@@ -207,28 +218,29 @@ impl DepartureSettling {
 
 impl ParametrizerPartitionService {
     /// From now on the view notes which branches leave the partition in `transition`. `former` is
-    /// the view this node had of the partition before, if any, whose notes it takes over.
-    fn enter_transition(
-        &self,
-        transition: UnitPartitionTransition,
-        former: Option<&BranchTableView>,
-    ) {
+    /// the service this node had of the partition before, if any. This one takes over what that
+    /// one's view noted, and what this node has yet to look for.
+    fn enter_transition(&self, transition: UnitPartitionTransition, former: Option<&Self>) {
         let order = self.view.load().branches.order().clone();
         // A parametrizer that was declared anew with other fields had none of its keys here.
-        let former = former.filter(|former| former.branches.order() == &order);
+        let former = former.filter(|former| former.view.load().branches.order() == &order);
+        self.confirmation
+            .enter_change(former.map(|former| &former.confirmation));
+        let known = former.map(|former| former.view.load_full());
         let departures = Departures::begin(Arc::new(transition), order);
         self.view.rcu(|view| {
             let mut next = BranchTableView::clone(view);
             next.departures = Some(departures.clone());
-            StdArc::new(match former {
-                Some(former) => next.in_place_of(former),
+            StdArc::new(match &known {
+                Some(known) => next.in_place_of(known),
                 None => next,
             })
         });
     }
 
     /// The partition count changes no more for this partition. A unit that is still in the change
-    /// learns nothing here about a branch the table does not name.
+    /// learns nothing here about a branch the table does not name. The notes end here, so every
+    /// partition's table [needs an answer](Self::need_answer) before the first one leaves.
     pub(super) fn leave_transition(&self) {
         self.settling.end();
         self.view.rcu(|view| {
@@ -390,7 +402,7 @@ impl Runtime {
         key: &BranchKey,
     ) -> bool {
         let told = || {
-            self.partitions_of_change(domain, transition)
+            self.partitions_of_change(domain, transition, &transition.units())
                 .iter()
                 .any(|service| service.view.load().tells_of(key))
         };
@@ -410,7 +422,8 @@ impl Runtime {
     ///   partitions decide where a key belongs, a statement that changes state goes by the table of
     ///   the unit's own partition alone. So it waits for that partition's owner.
     /// - Where no table tells of the branch, everybody would leave it out who lists the unit's
-    ///   branches. So nobody on this node does before the owners answered.
+    ///   branches. So nobody on this node does before it has looked for the branch in every
+    ///   partition that the branch can be in.
     pub(in crate::runtime) fn expect_taken_branch(
         &self,
         domain: &DomainName,
@@ -427,12 +440,14 @@ impl Runtime {
             return;
         }
         if !self.partition_views_tell_of(domain, transition, key) {
-            self.followed_partition_tables(
+            let services = self.partition_services_in_use(
                 domain,
                 &transition.parametrizer,
-                transition.unit,
-                Some(transition),
+                transition.units_moving_here(),
             );
+            for service in services {
+                service.need_answer();
+            }
             return;
         }
         if transition.needs_key_lookup() {
@@ -441,7 +456,7 @@ impl Runtime {
     }
 
     /// Has the view of `service` note which branches leave its partition in `transition`, and finds
-    /// out about them once a look needs to know. `former` is the view this node had of the same
+    /// out about them once a look needs to know. `former` is the service this node had of the same
     /// partition before.
     #[cfg_attr(
         nervix_lint,
@@ -455,7 +470,7 @@ impl Runtime {
         &self,
         service: &ParametrizerPartitionService,
         transition: UnitPartitionTransition,
-        former: Option<&BranchTableView>,
+        former: Option<&ParametrizerPartitionService>,
     ) {
         service.enter_transition(transition.clone(), former);
         let runtime = self.clone();
@@ -492,7 +507,8 @@ impl Runtime {
         transition: &UnitPartitionTransition,
     ) {
         let mut noted = Vec::new();
-        for service in self.partitions_of_change(domain, transition) {
+        let units = transition.units();
+        for service in self.partitions_of_change(domain, transition, &units) {
             let view = service.view.load_full();
             // Until the owner's table arrives, the notes of an earlier owner's table are all that
             // tells of a branch that is still there.
@@ -520,7 +536,7 @@ impl Runtime {
                 service.end_departures(&noted.departures);
             }
         }
-        for service in self.partitions_of_change(domain, transition) {
+        for service in self.partitions_of_change(domain, transition, &units) {
             service.announce_view();
         }
     }
@@ -529,23 +545,55 @@ impl Runtime {
     /// when the call began: a view names it or notes that it left, or it has ended. It also returns
     /// once the partitions here left the change, whose views together tell of no ended branch, and
     /// says so.
+    pub(in crate::runtime) async fn locate_branches(
+        &self,
+        domain: &DomainName,
+        transition: &UnitPartitionTransition,
+    ) -> ChangeConfirmation {
+        self.locate_branches_among(domain, transition, &transition.units())
+            .await
+    }
+
+    /// [`Self::locate_branches`] of the partitions `among`. With each of them, these are all the
+    /// partitions that its branches can come from.
     ///
     /// One answer of each owner does not suffice. A branch can move after the owner of its next
     /// partition answered and before the owner of its former one does, and then neither table names
     /// it. The next partition has it by then. So the second answers bring it here, even if it goes
     /// back to its former partition meanwhile. A branch that had yet to move at the first answers is
     /// in a view since then, which notes it when it leaves.
-    pub(in crate::runtime) async fn locate_branches(
+    ///
+    /// Whoever waits to list the branches of these partitions goes on after that.
+    pub(super) async fn locate_branches_among(
         &self,
         domain: &DomainName,
         transition: &UnitPartitionTransition,
+        among: &BTreeSet<Unit>,
     ) -> ChangeConfirmation {
-        match self.confirm_partition_tables(domain, transition).await {
+        // Read before anybody is asked. A unit here that comes to need an answer later can have a
+        // branch that this search misses.
+        let mut searched = Vec::new();
+        for service in self.partitions_of_change(domain, transition, among) {
+            if let Some(doubts) = service.confirmation.doubts() {
+                searched.push((doubts.clone(), doubts.raised()));
+            }
+        }
+        let first = self
+            .confirm_partition_tables(domain, transition, among)
+            .await;
+        let ended = match first {
             ChangeConfirmation::Confirmed => {
-                self.confirm_partition_tables(domain, transition).await
+                self.confirm_partition_tables(domain, transition, among)
+                    .await
             }
             ChangeConfirmation::Over => ChangeConfirmation::Over,
+        };
+        // Once the change is over there is nothing left to search. Each table needs an answer of its
+        // own then, which it came to need before the first partition left.
+        for (doubts, raised) in searched {
+            doubts.settle(raised);
         }
+        ended
     }
 
     /// Forgets the notes of the branches that `publication` took from the partition of `service`
@@ -608,16 +656,17 @@ impl Runtime {
         false
     }
 
-    /// This node's services of the partitions in `transition`, the same ones that a look reads. While
-    /// the node installs a later plan, some of them are set aside already, and the units that the
-    /// plan has yet to replace still look there.
+    /// This node's services of the partitions `among` in `transition`, the same ones that a look
+    /// reads. While the node installs a later plan, some of them are set aside already, and the
+    /// units that the plan has yet to replace still look there.
     fn partitions_of_change(
         &self,
         domain: &DomainName,
         transition: &UnitPartitionTransition,
+        among: &BTreeSet<Unit>,
     ) -> Vec<Arc<ParametrizerPartitionService>> {
         let mut services = Vec::new();
-        for unit in transition.units() {
+        for &unit in among {
             let subject = transition.partition_of(domain, unit);
             if let Ok(service) = self.branch_partition_service(&subject) {
                 services.push(service);

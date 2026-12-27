@@ -396,8 +396,13 @@ A relay can also keep a record of a branch that its node's table does not name. 
 lost contact with the partition's owner, and another node brings the relay the first record of
 `beta`. The relay keeps the record, and from then on a page on `node-2` waits for the owner in the
 same way. And while the partition count changes, a unit can take over a branch that no table on its
-node tells of, because the branch began and moved while the node was out of reach. A page waits for
-the owners from the moment the unit asks for the state of that branch.
+node tells of, because the branch began and moved while the node was out of reach. From the moment
+the unit asks for the state of that branch, a page waits until the node has [looked for it in every
+partition](data-plane-concurrency.md#partition-transitions-and-key-claims) that it can be in.
+
+After the change of the count, the tables of the former partitions no longer count. `node-2` may have
+known of `beta` from one of those only. So the first page of each partition waits on `node-2` until
+the partition's owner has said that the table there is current.
 
 A move can also change who owns a partition right after that wait, while the page waits for memory.
 The page then gives its memory back and waits for the new owner's branch table.
@@ -1071,7 +1076,10 @@ unit that holds it until the handover has ended, and the statement waits for it.
 Each range waits for its slowest unit. A unit that starts anew no longer knows which branches it took
 over. If the units on both sides of one branch's move start anew in the moment between the take-over
 and the old unit's forgetting, the branch can be skipped. With inherited partitions, the same can
-happen to a branch that two units have, when one of them starts anew between its two turns. Once the
+happen to a branch that two units have, when one of them starts anew between its two turns. It can
+also happen to a branch that has just moved when the node that keeps its new partition's table is
+lost for good and no replica had the branch yet. The next owner of that table takes the branch over
+again within moments, but a statement that comes to the partition before that skips it. Once the
 partition count has finished changing, a `SHOW` with the same condition lists what is left.
 
 ### Ending A Change Early

@@ -14,14 +14,20 @@
 )]
 
 use nervix_interconnect::{RuntimeState, Transport};
-use nervix_models::{CheckpointLineage, DeduplicatorName, FieldName, ModelName, SchemaFingerprint};
+use nervix_models::{
+    CheckpointLineage, DeduplicatorName, FieldName, ModelName, ResolvedParametrizerPartitions,
+    SchemaFingerprint,
+};
 use nervix_primitives::sync::mpsc;
 
 use super::*;
 use crate::{
     runtime::{
         RuntimeStatePlacement,
-        parametrizer_partition::{follower_tests::OwnerAndFollower, transition_tests::inherited},
+        parametrizer_partition::{
+            follower_tests::OwnerAndFollower,
+            transition_tests::{direct, inherited},
+        },
         test_fixtures::{
             attach_loopback_cluster, domain, install_test_domain_revision, named, place_test_units,
             test_execution_revision,
@@ -36,6 +42,40 @@ fn tenant(name: &str) -> BranchKey {
         RuntimeValue::String(name.to_string()),
     )])
     .assured("one field forms a branch key")
+}
+
+/// A key's partition is the remainder of its fingerprint's seed under each count. So a branch comes
+/// to a partition only from the ones whose number leaves the same remainder under the greatest
+/// common divisor of both counts. Where external partitions decide, it can come from any.
+#[test]
+fn a_branch_comes_to_a_unit_only_from_units_that_share_its_remainder() {
+    type Partitions = ResolvedParametrizerPartitions;
+
+    let moving_to = |unit: u32, from: u16, to: u16, count: fn(u16) -> Partitions| {
+        let change = UnitPartitionTransition {
+            parametrizer: named("by_tenant"),
+            epoch: PartitionEpochNumber::FIRST,
+            current: RelayPartitioning::of_partitions(count(to)),
+            previous: RelayPartitioning::of_partitions(count(from)),
+            holding: BTreeSet::new(),
+            unit: Unit::partition(unit),
+        };
+        change.units_moving_here()
+    };
+    let partitions = |numbers: &[u32]| {
+        let units = numbers.iter().map(|number| Unit::partition(*number));
+        units.collect::<BTreeSet<_>>()
+    };
+    assert_eq!(moving_to(5, 4, 8, direct), partitions(&[1, 5]));
+    assert_eq!(moving_to(1, 4, 8, direct), partitions(&[1]));
+    assert_eq!(moving_to(1, 8, 4, direct), partitions(&[1, 5]));
+    assert_eq!(moving_to(1, 6, 4, direct), partitions(&[1, 3, 5]));
+    assert_eq!(moving_to(2, 3, 4, direct), partitions(&[0, 1, 2]));
+    assert_eq!(
+        moving_to(5, 1, 8, direct),
+        BTreeSet::from([Unit::SINGLE, Unit::partition(5)])
+    );
+    assert_eq!(moving_to(1, 2, 4, inherited), partitions(&[0, 1, 2, 3]));
 }
 
 /// A placement holds a shared stream while its partition claims the key from another one. The
