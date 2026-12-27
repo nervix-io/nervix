@@ -809,7 +809,11 @@ connection, retry and deadline limits.
   restart, move or backup loses no state. Losing the owner loses the changes since the last copy,
   and a process crash without a replica those since the last disk write, although their sources
   were answered and send nothing again; say so when a user picks the replica count or the interval
-  of a processor that must not lose state. A failed callback, a failed save included, negatively
+  of a processor that must not lose state. Newly bootstrapped clusters default
+  `RUNTIME_STATE_REPLICA_COUNT` to `1` (`0` remains valid to disable replicas, and existing
+  clusters keep their committed value); any stateful unit assigned fewer replicas than requested
+  shows `requested_replicas=<n>` in `SHOW CLUSTER STATUS` (and in `ClusterStatus.under_replicated_units`
+  and `nervix_placement_under_replicated_units{domain}`). A failed callback, a failed save included, negatively
   acknowledges its inputs, and the guest continues from its newest save. Output leaves before that
   save, so a redelivered input can emit again: the path stays at least once, and a guest that must
   not double-count redelivered input has to recognize it.

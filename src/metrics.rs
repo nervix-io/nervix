@@ -113,6 +113,7 @@ const BRANCHES: &str = "branches";
 const ENTRYPOINT_BRANCHES: &str = "entrypoint_branches";
 const PLACEMENT_VIOLATING_UNITS: &str = "placement_violating_units";
 const PLACEMENT_WAITING_UNITS: &str = "placement_waiting_units";
+const PLACEMENT_UNDER_REPLICATED_UNITS: &str = "placement_under_replicated_units";
 /// A domain's placement gauges carry only the domain: no label names a node, a rule or a tag.
 const PLACEMENT_UNIT_LABELS: &[&str] = &["domain"];
 const BRANCH_EVICTIONS_TOTAL: &str = "branch_evictions_total";
@@ -2207,6 +2208,32 @@ impl RuntimeMetrics {
         }
     }
 
+    /// Sets how many stateful units of `domain` currently have fewer assigned replicas than the
+    /// cluster asks for.
+    pub(crate) fn set_placement_under_replicated_units(&self, domain: &DomainName, count: usize) {
+        self.series
+            .prometheus
+            .placement_under_replicated_units
+            .with_label_values(&[domain.as_str()])
+            .set(i64::try_from(count).assured("a count of scheduled units fits in i64"));
+    }
+
+    /// Removes `domain`'s under-replicated units gauge once the domain leaves the schedule.
+    pub(crate) fn remove_placement_under_replicated_units(&self, domain: &DomainName) {
+        if let Err(error) = self
+            .series
+            .prometheus
+            .placement_under_replicated_units
+            .remove_label_values(&[domain.as_str()])
+        {
+            tracing::debug!(
+                domain = domain.as_str(),
+                %error,
+                "under-replicated placement gauge had no series for the domain"
+            );
+        }
+    }
+
     /// Install the families projecting the node's storage keys and its key-source checks.
     pub(crate) fn install_storage_keys(
         &self,
@@ -2385,6 +2412,7 @@ struct PrometheusMetrics {
     entrypoint_branches: IntGaugeVec,
     placement_violating_units: IntGaugeVec,
     placement_waiting_units: IntGaugeVec,
+    placement_under_replicated_units: IntGaugeVec,
     branch_evictions_total: IntCounterVec,
     window_state_recoveries_total: IntCounterVec,
     window_lost_branches_total: IntCounterVec,
@@ -2619,6 +2647,19 @@ impl PrometheusMetrics {
                 PLACEMENT_WAITING_UNITS,
                 "Units of a domain with no live owner their node rules admit and no cluster node \
                  that satisfies them, as this Nervix node observes them.",
+            )
+            .namespace("nervix"),
+            PLACEMENT_UNIT_LABELS,
+        )
+        .assured(
+            "the metric name, help text and label names are constants that satisfy Prometheus \
+             naming rules",
+        );
+        let placement_under_replicated_units = IntGaugeVec::new(
+            Opts::new(
+                PLACEMENT_UNDER_REPLICATED_UNITS,
+                "Stateful units of a domain that currently have fewer assigned replicas than the \
+                 cluster asks for, as this Nervix node observes the committed schedule.",
             )
             .namespace("nervix"),
             PLACEMENT_UNIT_LABELS,
@@ -2922,7 +2963,11 @@ impl PrometheusMetrics {
                 "this registry is built here and each metric is registered once under a distinct \
                  name",
             );
-        for collector in [&placement_violating_units, &placement_waiting_units] {
+        for collector in [
+            &placement_violating_units,
+            &placement_waiting_units,
+            &placement_under_replicated_units,
+        ] {
             registry.register(Box::new(collector.clone())).assured(
                 "this registry is built here and each metric is registered once under a distinct \
                  name",
@@ -3269,6 +3314,7 @@ impl PrometheusMetrics {
             entrypoint_branches,
             placement_violating_units,
             placement_waiting_units,
+            placement_under_replicated_units,
             branch_evictions_total,
             window_state_recoveries_total,
             window_lost_branches_total,

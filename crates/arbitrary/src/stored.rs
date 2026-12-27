@@ -1118,8 +1118,9 @@ impl Arbitrary<'_> {
         ])
     }
 
-    /// What a cluster status says of any node: any revision loaded or none, and any newer revision
-    /// refused for any domain and reason, or none.
+    /// What a cluster status says of any node: any revision loaded or none, any newer revision
+    /// refused for any domain and reason or none, and any sorted set of under-replicated stateful
+    /// units whose assigned replica counts stay strictly below their requested counts.
     pub fn cluster_status(&mut self) -> ClusterStatus {
         let node = self.cluster_node();
         let loaded_revision = if self.entropy.flag() {
@@ -1136,12 +1137,40 @@ impl Arbitrary<'_> {
         } else {
             None
         };
+        let count = usize::from(self.entropy.byte() % 5);
+        let mut units = std::collections::BTreeMap::new();
+        for _ in 0..count {
+            let domain: nervix_models::DomainName = self.name();
+            let node_ref = NodeRef::new(self.model_kind(), self.name::<nervix_models::ModelName>());
+            let unit = self.unit();
+            let requested_replicas =
+                u32::try_from(self.entropy.boundary_biased(1..=u64::from(u32::MAX)))
+                    .assured("the generated requested replica count fits in u32");
+            let max_replicas = u64::from(
+                requested_replicas
+                    .checked_sub(1)
+                    .assured("requested_replicas is at least 1"),
+            );
+            let replicas = u32::try_from(self.entropy.boundary_biased(0..=max_replicas))
+                .assured("the generated replica count fits in u32");
+            units.insert(
+                (domain.clone(), node_ref.clone(), unit),
+                nervix_models::UnderReplicatedUnit {
+                    domain,
+                    node: node_ref,
+                    unit,
+                    replicas,
+                    requested_replicas,
+                },
+            );
+        }
         ClusterStatus {
             node,
             graphs: NodeGraphs {
                 loaded_revision,
                 refused,
             },
+            under_replicated_units: units.into_values().collect(),
         }
     }
 

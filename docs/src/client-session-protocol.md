@@ -3156,8 +3156,9 @@ Large replies use the ordinary reply-transfer and `ReplyTooLarge` contracts.
 ## Cluster Status
 
 A `SHOW CLUSTER STATUS` command returns `CommandOutcome.cluster_status`, which says what the status
-says of the node that answered: its required `node` name and its required `graphs`. What the status
-says of the cluster is in the message text only.
+says of the node that answered and of the cluster schedule: its required `node` name, its required
+`graphs`, and its required `under_replicated_units` list. The rest of what the status says of the
+cluster is in the message text.
 
 `NodeGraphs.loaded_revision` is the runtime revision whose committed graphs the node loaded last. It
 is absent while the node has loaded none since it started, and then the node runs no graph; a
@@ -3169,8 +3170,20 @@ domains of that revision too. A node with a loaded revision and a refusal still 
 the loaded one. Both revisions are unsigned 64-bit integers. [The Registry
 View](control-plane.md#the-registry-view) owns when a node loads its graphs.
 
-The JSON projection is `{"node":…,"graphs":{"loaded_revision":…,"refused":…}}`, with `null` for an
-absent revision or refusal, and `{"revision":…,"domain":…,"reason":…}` for a refusal.
+`ClusterStatus.under_replicated_units` lists every scheduled unit that keeps replicated state and
+currently has fewer assigned replicas than the committed `RUNTIME_STATE_REPLICA_COUNT`, in
+ascending `(domain, node, unit)` order with no duplicates. Each `UnderReplicatedUnit` names its
+required `domain`, its required `node` (`NodeRef`), its required `unit` (`PlacementUnit`), its
+actual assigned `replicas` count (`uint`), and the cluster's `requested_replicas` count (`uint`),
+with `replicas < requested_replicas` enforced by both encoder and decoder. Units that keep no
+replicated state (such as non-materialized relays and non-schedulable declarations) and internal
+parametrizer units omitted from `SHOW CLUSTER STATUS` are never listed.
+
+The JSON projection is
+`{"node":…,"graphs":{"loaded_revision":…,"refused":…},"under_replicated_units":[…]}`, with `null`
+for an absent revision or refusal, `{"revision":…,"domain":…,"reason":…}` for a refusal, and
+`{"domain":…,"node":{"kind":…,"identifier":…},"unit":…,"replicas":…,"requested_replicas":…}` for
+each under-replicated unit.
 
 ## Drop And Stop Reports
 
