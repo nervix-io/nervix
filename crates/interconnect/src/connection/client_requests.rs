@@ -68,7 +68,10 @@ impl ClientConnection {
     /// of them only to whoever is about to open one, so this asks as an opening does, and a refusal
     /// likewise makes the slot dial the next connection.
     pub(super) fn takes_new_streams(&self) -> bool {
-        if self.retiring.is_cancelled() || self.closed.is_cancelled() {
+        if self.retiring.is_cancelled()
+            || self.draining.is_cancelled()
+            || self.closed.is_cancelled()
+        {
             return false;
         }
         // A connection that would make an opening wait takes it once another stream ended.

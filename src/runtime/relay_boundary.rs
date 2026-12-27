@@ -2398,7 +2398,11 @@ impl RelayBoundaryServices {
         orders: &watch::Receiver<RelayOwnerOrder>,
         domain_stopping: Option<&mut watch::Receiver<DomainStopping>>,
     ) -> OwnerFanoutOutcome {
-        let executor = Executor::default();
+        let executor = self
+            .remote_dispatcher
+            .as_deref()
+            .map(|dispatcher| dispatcher.executor().clone())
+            .unwrap_or_default();
         let tenure = crate::runtime::test_fixtures::staying_unit();
         let told = hand_on::ToldOwner {
             orders,

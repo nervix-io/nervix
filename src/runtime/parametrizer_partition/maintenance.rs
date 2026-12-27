@@ -358,6 +358,28 @@ impl Runtime {
         Ok(())
     }
 
+    /// Computes any TTL expiry publication due for `owner` at `now`, deferring expiry while
+    /// cluster activation is pending and for one full TTL grace window after activation.
+    fn expire_owner_if_due(
+        owner: &mut ParametrizerPartition,
+        now: Option<Timestamp>,
+    ) -> Option<BranchTablePublication> {
+        if owner.awaiting_activation {
+            return None;
+        }
+        let now = now?;
+        if let Some(floor) = owner.activation_floor {
+            if now
+                .duration_since(floor)
+                .is_none_or(|elapsed| elapsed < owner.ttl)
+            {
+                return None;
+            }
+            owner.activation_floor = None;
+        }
+        owner.expire(now)
+    }
+
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -477,9 +499,9 @@ impl Runtime {
                 // from its state. So none is removed until the units run on, and a scan that is due
                 // waits until then.
                 let removes_branches = !lifecycle.units_rest();
+                let now = snapshot.map(|snapshot| snapshot.now());
                 if removes_branches
-                    && let Some(publication) =
-                        snapshot.and_then(|snapshot| owner.expire(snapshot.now()))
+                    && let Some(publication) = Self::expire_owner_if_due(owner, now)
                     && !runtime
                         .publish_partition_removals(
                             &service,

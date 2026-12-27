@@ -2923,3 +2923,6 @@ async fn a_partition_evicts_no_branch_once_its_registry_was_copied_for_a_move() 
         "the owner that stays enforces its lowered share: {decided:?}"
     );
 }
+
+#[path = "late_switch_tests.rs"]
+mod late_switch_tests;

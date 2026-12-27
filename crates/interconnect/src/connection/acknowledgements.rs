@@ -39,8 +39,8 @@ use http::{Response, StatusCode, Version};
 use meticulous::OptionExt as _;
 use nervix_execution::{ChargedBytes, MemoryClass};
 use nervix_models::{ClusterNodeName, RemoteAckOutcome, RemoteAckResolution};
-use nervix_primitives::sync::{Arc, StdArc, mpsc, oneshot};
-use nervix_recovery::NoReceiver as _;
+use nervix_primitives::sync::{Arc, CancellationToken, StdArc, mpsc, oneshot};
+use nervix_recovery::{Discarded as _, NoReceiver as _};
 use tracing::debug;
 
 use super::{
@@ -243,6 +243,14 @@ struct OpenStream {
     reader: FrameReader,
 }
 
+/// What one attempt to open an acknowledgement stream produced.
+enum OpenOutcome {
+    /// The stream is open and carried its first unconfirmed acknowledgement.
+    Opened(Box<OpenStream>),
+    /// The leased connection began draining before the stream finished opening; try the next one.
+    Drained,
+}
+
 /// Why an attempt to open a stream came to nothing.
 enum OpenFailure {
     /// What ends the delivery happened while the stream opened.
@@ -259,6 +267,10 @@ enum StreamEnd {
         error: Report<TransportError>,
         progressed: bool,
     },
+    /// The connection began draining or its bound relay owner ended: the lease was released
+    /// cleanly, and any unconfirmed acknowledgements go again in order on the replacement
+    /// connection.
+    Drained { progressed: bool },
     /// Nothing more can be sent: every sender is gone, or the transport stopped.
     Closed,
 }
@@ -330,7 +342,8 @@ impl LaneTask {
                 opened = self.try_open() => opened.map_err(OpenFailure::Failed),
             };
             let stream = match opened {
-                Ok(stream) => stream,
+                Ok(OpenOutcome::Opened(stream)) => *stream,
+                Ok(OpenOutcome::Drained) => continue,
                 Err(OpenFailure::Ended(end)) => {
                     if self.end_delivery(end, None) {
                         return;
@@ -366,6 +379,16 @@ impl LaneTask {
                         backoff.reset();
                     }
                     failed = Some((sent, error));
+                }
+                StreamEnd::Drained { progressed } => {
+                    debug!(
+                        peer = %self.peer,
+                        unconfirmed = self.unconfirmed.len(),
+                        "an acknowledgement stream closed as its management connection drained"
+                    );
+                    if progressed {
+                        backoff.reset();
+                    }
                 }
                 StreamEnd::Closed => {
                     self.end_delivery(RetryEnd::TransportStopped, None);
@@ -405,7 +428,7 @@ impl LaneTask {
         }
     }
 
-    async fn try_open(&self) -> Result<OpenStream, Report<TransportError>> {
+    async fn try_open(&self) -> Result<OpenOutcome, Report<TransportError>> {
         let first = self
             .unconfirmed
             .front()
@@ -416,33 +439,43 @@ impl LaneTask {
             .state
             .lease(&self.peer, class, RequestSubquota::Acknowledgements, None)
             .await?;
-        #[cfg(feature = "testing")]
-        self.state
-            .break_armed_link_for_test(&self.peer, super::ACKNOWLEDGEMENT_LINK_BREAK, &lease)
-            .await;
-        let OpenedDuplexStream { writer, body } = lease
-            .connection
-            .open_duplex_raw(
-                &self.state,
-                ACKNOWLEDGEMENTS_PATH,
-                class,
-                first.owed.frame.clone(),
-                false,
-                None,
+        let draining = lease.connection.draining.clone();
+        let opening = async {
+            #[cfg(feature = "testing")]
+            self.state
+                .break_armed_link_for_test(&self.peer, super::ACKNOWLEDGEMENT_LINK_BREAK, &lease)
+                .await;
+            let OpenedDuplexStream { writer, body } = lease
+                .connection
+                .open_duplex_raw(
+                    &self.state,
+                    ACKNOWLEDGEMENTS_PATH,
+                    class,
+                    first.owed.frame.clone(),
+                    false,
+                    None,
+                )
+                .await?;
+            let reader = FrameReader::open(
+                &self.state.executor,
+                class.charge(),
+                class.control_body_limit(&self.state.executor),
+                body,
             )
             .await?;
-        let reader = FrameReader::open(
-            &self.state.executor,
-            class.charge(),
-            class.control_body_limit(&self.state.executor),
-            body,
-        )
-        .await?;
-        Ok(OpenStream {
+            Ok::<_, Report<TransportError>>((writer, reader))
+        };
+        let opened = nervix_primitives::select! {
+            biased;
+            () = draining.cancelled() => return Ok(OpenOutcome::Drained),
+            opened = opening => opened?,
+        };
+        let (writer, reader) = opened;
+        Ok(OpenOutcome::Opened(Box::new(OpenStream {
             lease,
             writer,
             reader,
-        })
+        })))
     }
 
     /// Carries acknowledgements on `stream` until it breaks or nothing more can be sent. Its first
@@ -469,6 +502,12 @@ impl LaneTask {
         let mut reading: ReadFuture = Box::pin(read_receipt(reader));
         let mut confirmed_here = 0_u64;
         let mut owed_open = true;
+        let draining = lease.connection.draining.clone();
+        let owner_closed = lease
+            .connection
+            .relay_owner
+            .as_ref()
+            .map(|owner| owner.closed.clone());
         loop {
             nervix_primitives::task::consume_budget().await;
             if writing.is_none()
@@ -516,12 +555,30 @@ impl LaneTask {
             let turn = nervix_primitives::select! {
                 biased;
                 () = shutdown.cancelled() => Turn::Stopped,
+                () = draining.cancelled() => Turn::Drained,
+                () = wait_optional_cancellation(owner_closed.as_ref()) => Turn::OwnerClosed,
                 (reader, receipt) = &mut reading => Turn::Receipt(reader, receipt),
                 (writer, result) = write => Turn::Written(writer, result),
                 owed = owed => Turn::Owed(owed),
             };
             match turn {
                 Turn::Stopped => return StreamEnd::Closed,
+                Turn::Drained => {
+                    finish_idle_writer(idle_writer.take());
+                    return StreamEnd::Drained {
+                        progressed: confirmed_here > 0,
+                    };
+                }
+                Turn::OwnerClosed => {
+                    // The peer left live membership (possibly kept for health probes): mark the
+                    // connection for rebind once the peer returns and release this stream now so
+                    // later admissions cannot run against the retired relay owner or stall drain.
+                    lease.connection.relay_rebind.cancel();
+                    finish_idle_writer(idle_writer.take());
+                    return StreamEnd::Drained {
+                        progressed: confirmed_here > 0,
+                    };
+                }
                 Turn::Receipt(reader, receipt) => {
                     let confirmed = match receipt {
                         Ok(Some(frame)) => self.apply_receipt(frame, confirmed_here, written).await,
@@ -635,9 +692,27 @@ impl LaneTask {
 /// What one turn of a stream's loop came to.
 enum Turn {
     Stopped,
+    Drained,
+    OwnerClosed,
     Receipt(FrameReader, Result<Option<Vec<u8>>, Report<TransportError>>),
     Written(FrameWriter, Result<(), Report<TransportError>>),
     Owed(Option<OwedAcknowledgement>),
+}
+
+async fn wait_optional_cancellation(token: Option<&CancellationToken>) {
+    match token {
+        Some(token) => token.cancelled().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn finish_idle_writer(writer: Option<FrameWriter>) {
+    if let Some(mut writer) = writer {
+        writer.finish().discarded(
+            "the connection is draining or rebinding, so dropping the stream ends it if \
+             half-close fails",
+        );
+    }
 }
 
 async fn write_frame(

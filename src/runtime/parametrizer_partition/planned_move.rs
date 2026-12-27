@@ -239,7 +239,7 @@ impl Runtime {
         let Some(owner) = self.installed_partition_owner(service).await else {
             return OwnerReadiness::NotOwner;
         };
-        if service.freeze.is_copied() {
+        if service.freeze.is_copied() || owner.has_successor {
             return OwnerReadiness::Rests;
         }
         OwnerReadiness::Decides(owner)
