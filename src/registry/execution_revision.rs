@@ -595,20 +595,28 @@ impl ExecutionRevision {
     /// placement, move history and guest-state lifetime without covering unrelated graph nodes.
     pub(crate) fn forced_recovery_base(&self, unit: &NodeUnitRef) -> [u8; 32] {
         let execution_node = self.nodes.get(&unit.node);
-        let resolved_parametrization =
-            execution_node.and_then(|node| node.resolved_parametrization.as_ref());
-        let partition_epoch = execution_node.and_then(|node| {
-            let parametrizer = match node.parametrizer.as_ref() {
+        let resolved_parametrization = match execution_node {
+            Some(node) => node.resolved_parametrization.as_ref(),
+            None => None,
+        };
+        let parametrizer = match execution_node {
+            Some(node) => match node.parametrizer.as_ref() {
                 Some(parametrizer) => Some(&parametrizer.name),
-                None => node
-                    .resolved_parametrization
-                    .as_ref()
-                    .and_then(ResolvedParametrization::parametrizer),
-            }?;
-            self.partition_epochs.get(parametrizer)
-        });
-        let partition_transition =
-            execution_node.and_then(|node| node.partition_transition.as_ref());
+                None => match node.resolved_parametrization.as_ref() {
+                    Some(parametrization) => parametrization.parametrizer(),
+                    None => None,
+                },
+            },
+            None => None,
+        };
+        let partition_epoch = match parametrizer {
+            Some(parametrizer) => self.partition_epochs.get(parametrizer),
+            None => None,
+        };
+        let partition_transition = match execution_node {
+            Some(node) => node.partition_transition.as_ref(),
+            None => None,
+        };
         let scope = ForcedRecoveryScope {
             resolved_parametrization,
             partition_epoch,

@@ -553,7 +553,9 @@ from every other node the new schedule assigns the processor, and stages the new
 node that liveness ended is passed over; one that lives but has not answered when the budget passes
 fails the attempt instead, because it may hold the newest checkpoint. Two different checkpoints at the
 same highest revision are a conflict, and the branch is reset. A branch with no surviving checkpoint
-is reset. The destination restores every staged checkpoint into a guest before the schedule is
+is reset, unless it is moving between partitions: the unit it comes from [still holds
+it](./shutdown.md#when-the-former-owner-is-gone), and the new owner takes it over from there.
+The destination restores every staged checkpoint into a guest before the schedule is
 published, a promoted replica from the module it compiled while it was a replica, and activation
 publishes the staged checkpoints in the new generation. `SHOW CLUSTER STATUS` reports the transition
 with `state_recovery=reset` and `resets=wasm_processor:<cause>` when it reset branches.

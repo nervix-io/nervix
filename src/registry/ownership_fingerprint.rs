@@ -340,27 +340,34 @@ impl<'a> OwnershipFingerprints<'a> {
     /// block failover onto a lagging server.
     pub(crate) fn forced_recovery_base(&self, unit: &NodeUnitRef) -> [u8; 32] {
         let scheduled_node = self.scheduled.schedule.nodes.get(&unit.node);
-        let resolved_parametrization =
-            scheduled_node.and_then(|node| node.resolved_parametrization.as_ref());
-        let partition_epoch = scheduled_node.and_then(|node| {
-            let parametrizer = match node.config.as_ref() {
+        let resolved_parametrization = match scheduled_node {
+            Some(node) => node.resolved_parametrization.as_ref(),
+            None => None,
+        };
+        let parametrizer = match scheduled_node {
+            Some(node) => match node.config.as_ref() {
                 Model::Parametrizer(parametrizer) => Some(&parametrizer.name),
-                _ => node
-                    .resolved_parametrization
-                    .as_ref()
-                    .and_then(ResolvedParametrization::parametrizer),
-            }?;
-            self.scheduled.schedule.partition_epochs.get(parametrizer)
-        });
-        let partition_transition = scheduled_node.and_then(|node| {
-            NodePartitionTransition::of(
+                _ => match node.resolved_parametrization.as_ref() {
+                    Some(parametrization) => parametrization.parametrizer(),
+                    None => None,
+                },
+            },
+            None => None,
+        };
+        let partition_epoch = match parametrizer {
+            Some(parametrizer) => self.scheduled.schedule.partition_epochs.get(parametrizer),
+            None => None,
+        };
+        let partition_transition = match scheduled_node {
+            Some(node) => NodePartitionTransition::of(
                 PlacedNode {
                     node,
                     placement: self.scheduled.placement.of(&unit.node),
                 },
                 self.scheduled,
-            )
-        });
+            ),
+            None => None,
+        };
         let scope = ForcedRecoveryScope {
             resolved_parametrization,
             partition_epoch,

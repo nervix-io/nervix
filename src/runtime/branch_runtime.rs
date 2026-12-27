@@ -47,6 +47,11 @@ pub(in crate::runtime) enum RouteStop {
     /// snapshot and removes its branches. It asks the owner of a branch's partition for as long as
     /// that owner can still answer.
     Finish,
+    /// An in-place swap replaces this unit with a local successor on this same node. Any batch
+    /// already admitted flushes normally; any batch whose partition owner rests (for example, a
+    /// former partition epoch superseded by a new partition count) is carried in order to the
+    /// replacement route so this node can finish switching without refusing or dropping records.
+    ReplaceInPlace,
     /// The route ends because its domain leaves this node. It finishes as [`Self::Finish`] says,
     /// but asks a partition's owner once at most, and not at all when the domain's plan has already
     /// left the node: the owner can run the domain's next plan by now, or be stopping itself.
@@ -277,6 +282,11 @@ pub(super) struct IngestorRouteTask {
     pub(super) remote_ack_timing: SharedRemoteAckTiming,
     /// The node's line for route and collect buffers, resolved when the route task started.
     pub(super) held: super::held_batches::HeldBatchLine,
+    /// Set once an in-place swap wakes an owner question on a resting partition so subsequent
+    /// inputs queue directly behind the carried batch without blocking or reordering.
+    pub(super) carrying: bool,
+    /// Batches and inputs carried across an in-place swap in arrival order.
+    pub(super) carried: std::collections::VecDeque<CarriedRouteItem>,
 }
 
 #[derive(Clone, Copy)]
@@ -1399,10 +1409,13 @@ impl BranchRuntime {
     }
 }
 
+mod carried_route;
 mod entrypoint;
 mod held_memory;
 mod owner_question;
 mod table_following;
+
+pub(in crate::runtime) use carried_route::{CarriedRouteItem, CarriedRouteKey};
 use entrypoint::{refuse_batch_for_stop, refuse_unnamed_batch};
 use owner_question::{OwnerQuestion, ReportedActivity, RouteBranch};
 use table_following::{EntrypointBranchMetricGuard, wait_for_entrypoint_branch_table_change};
@@ -1444,6 +1457,48 @@ impl BranchExecutionRuntime {
         }
         .place()
         .await
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "carries waiting batches once as the branch lane stops for a local in-place \
+                      swap"
+        )
+    )]
+    fn carry_prepared_inputs(
+        runtime_handle: &Runtime,
+        domain: &DomainName,
+        template: &BranchTemplate,
+        lanes: &mut BranchDispatchLanes,
+        first: AdmittedBranchDispatch,
+        rest: std::vec::IntoIter<AdmittedBranchDispatch>,
+    ) {
+        let mut carried = std::collections::VecDeque::new();
+        for item in std::iter::once(first).chain(rest) {
+            lanes.release(item.admission);
+            carried.push_back(CarriedRouteItem::Prepared(item.batch));
+        }
+        runtime_handle.prepend_carried_route_items(
+            CarriedRouteKey {
+                domain: domain.clone(),
+                owner: template.owner.clone(),
+                root_relay: template.root_relay.clone(),
+            },
+            carried,
+        );
+    }
+
+    fn refuse_enforced_inputs(
+        lanes: &mut BranchDispatchLanes,
+        first: AdmittedBranchDispatch,
+        rest: std::vec::IntoIter<AdmittedBranchDispatch>,
+    ) {
+        for refused in std::iter::once(first).chain(rest) {
+            refuse_batch_for_stop(&refused.batch);
+            lanes.release(refused.admission);
+        }
     }
 
     #[cfg_attr(
@@ -1510,11 +1565,24 @@ impl BranchExecutionRuntime {
                             lanes.release(message.admission);
                             continue;
                         }
+                        RouteBranch::Carry => {
+                            nervix_primitives::expect_lint!(
+                                nervix::lifecycle_call,
+                                "RouteBranch::Carry runs once as the branch lane stops for a \
+                                 local in-place swap",
+                                Self::carry_prepared_inputs(
+                                    runtime_handle,
+                                    domain,
+                                    template,
+                                    lanes,
+                                    message,
+                                    inputs,
+                                )
+                            );
+                            return;
+                        }
                         RouteBranch::Enforced => {
-                            for refused in std::iter::once(message).chain(inputs) {
-                                refuse_batch_for_stop(&refused.batch);
-                                lanes.release(refused.admission);
-                            }
+                            Self::refuse_enforced_inputs(lanes, message, inputs);
                             return;
                         }
                     }
@@ -1733,7 +1801,7 @@ impl BranchExecutionRuntime {
     ) {
         input.close();
         match stop {
-            RouteStop::Finish | RouteStop::FinishWithDomain => {
+            RouteStop::Finish | RouteStop::ReplaceInPlace | RouteStop::FinishWithDomain => {
                 while let Some(message) = input.recv().await {
                     nervix_primitives::task::consume_budget().await;
                     let admitted = lanes.admit(*message);
@@ -2438,6 +2506,13 @@ impl BranchLaneRuntime {
     }
 }
 
+impl ListedBranch for BranchLaneRuntime {
+    /// An entry point keeps no state for its branches, so no claim brings it a copy.
+    fn claimed_copy(&self) -> Option<&ClaimedCopy> {
+        None
+    }
+}
+
 type EntrypointBranches = BranchRegistry<Option<BranchKey>, BranchLaneRuntime>;
 
 #[cfg_attr(
@@ -2672,7 +2747,7 @@ pub(super) async fn restore_branch_lru_snapshot(
                   explicit lifetime boundary"
     )
 )]
-fn checkpoint_branch_lru_snapshot<V>(
+fn checkpoint_branch_lru_snapshot<V: ListedBranch>(
     runtime: &Runtime,
     domain: &DomainName,
     template: &BranchTemplate,
@@ -2685,7 +2760,7 @@ fn checkpoint_branch_lru_snapshot<V>(
         }
     })?;
     let _publication = runtime.backup_publication(domain);
-    let mut snapshot = branch_lru_snapshot(instances)
+    let mut snapshot = branch_lru_snapshot(template, instances)
         .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?;
     snapshot.lineage = placement.checkpoint_lineage.current();
     runtime
@@ -2705,7 +2780,7 @@ fn checkpoint_branch_lru_snapshot<V>(
                   explicit lifetime boundary"
     )
 )]
-pub(super) fn persist_branch_lru_snapshot<V>(
+pub(super) fn persist_branch_lru_snapshot<V: ListedBranch>(
     runtime: &Runtime,
     domain: &DomainName,
     template: &BranchTemplate,
@@ -2719,14 +2794,14 @@ pub(super) fn persist_branch_lru_snapshot<V>(
     let placement = branch_lru_placement(runtime, domain, template)
         .change_context(BranchLruSnapshotError::Unplaced)?;
     let _publication = runtime.backup_publication(domain);
-    let snapshot = branch_lru_snapshot(instances)?;
+    let snapshot = branch_lru_snapshot(template, instances)?;
     runtime.persist_branch_lru_snapshot(placement, snapshot)?;
     *last_persisted_lsm = lsm;
     Ok(())
 }
 
-/// Keeps the outgoing lifecycle available for rollback and makes it readable by the successor.
-/// A unit still restoring already has its lifecycle at the previous identity.
+/// Keeps the outgoing lifecycle of `template`'s unit available for rollback and makes it readable
+/// by the successor. A unit still restoring already has its lifecycle at the previous identity.
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -2734,8 +2809,9 @@ pub(super) fn persist_branch_lru_snapshot<V>(
         reason = "an outgoing processor keeps the lifecycle for rollback and for its successor"
     )
 )]
-pub(super) fn handoff_branch_lru_snapshot<V>(
+pub(super) fn handoff_branch_lru_snapshot<V: ListedBranch>(
     runtime: &Runtime,
+    template: &BranchTemplate,
     previous: RuntimeStatePlacement,
     replacement: RuntimeStatePlacement,
     live_branches: Option<&BranchRegistry<Option<BranchKey>, V>>,
@@ -2749,18 +2825,28 @@ pub(super) fn handoff_branch_lru_snapshot<V>(
         return Ok(());
     }
     let _publication = runtime.backup_publication(&previous.domain);
-    let snapshot = branch_lru_snapshot(instances)?;
+    let snapshot = branch_lru_snapshot(template, instances)?;
     runtime.persist_branch_lru_snapshot(previous, snapshot.clone())?;
     runtime.persist_branch_lru_snapshot(replacement, snapshot)
 }
 
-fn branch_lru_snapshot<V>(
+/// The lifecycle that `instances` form in the unit that runs `template`.
+///
+/// Every copy of one revision of it has to be the same. A replica takes no second copy of a
+/// revision it has, and a recovery that finds two copies of one revision that differ trusts neither
+/// of them and goes on without any branch. So whatever changes something that the lifecycle says
+/// also gives it its next revision: a branch that comes, goes or is active does, and so does a
+/// partition transition that begins or ends, because the lifecycle names it.
+pub(super) fn branch_lru_snapshot<V: ListedBranch>(
+    template: &BranchTemplate,
     instances: &BranchRegistry<Option<BranchKey>, V>,
 ) -> error_stack::Result<PersistedRuntimeStateEntry, BranchLruSnapshotError> {
+    let transition = template.stored_transition(instances);
+    let payload = encode_branch_lru_snapshot(&instances.snapshot_entries(), transition)?;
     Ok(PersistedRuntimeStateEntry {
         lineage: nervix_models::CheckpointLineage::new(0),
         lsm: instances.version(),
-        payload: encode_branch_lru_snapshot(&instances.snapshot_entries())?,
+        payload,
     })
 }
 
@@ -2774,7 +2860,7 @@ fn branch_lru_snapshot<V>(
                   one branch lifetime begins"
     )
 )]
-pub(super) fn publish_branch_lru_snapshot<V>(
+pub(super) fn publish_branch_lru_snapshot<V: ListedBranch>(
     runtime: &Runtime,
     domain: &DomainName,
     template: &BranchTemplate,
@@ -2783,7 +2869,7 @@ pub(super) fn publish_branch_lru_snapshot<V>(
     let placement = branch_lru_placement(runtime, domain, template)
         .change_context(BranchLruSnapshotError::Unplaced)?;
     let _publication = runtime.backup_publication(domain);
-    let snapshot = branch_lru_snapshot(instances)?;
+    let snapshot = branch_lru_snapshot(template, instances)?;
     runtime.publish_branch_lru_snapshot(placement, snapshot);
     Ok(())
 }
