@@ -172,7 +172,7 @@ impl EntityGatePlan {
                 EntityHoldOrder::plan(&running.schedule, affected, &self.relays, rows)
             }
             EntityGateTargets::Units(moved) => EntityHoldOrder::plan_move(
-                &running.schedule,
+                running,
                 moved,
                 &self.relays,
                 rows,

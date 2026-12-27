@@ -183,30 +183,6 @@ impl<'schedule> RecordFlow<'schedule> {
         carried
     }
 
-    /// Every relay a row can travel on from into one of `held` through a node that `stays`, and so
-    /// can wait in that node for the relay the hold closed.
-    pub(super) fn relays_leading_through<'a>(
-        &'a self,
-        held: &'a [RelayName],
-        stays: impl Fn(&NodeRef) -> bool,
-    ) -> BTreeSet<&'a RelayName> {
-        let leading = self.relays_leading_into(held);
-        let mut through = BTreeSet::new();
-        for node in self.upstream_first().iter().rev() {
-            let access = self.access(node);
-            let passes_on = |relays: &BTreeSet<&RelayName>| {
-                access
-                    .writes
-                    .iter()
-                    .any(|write| relays.contains(write.relay))
-            };
-            if passes_on(&through) || (passes_on(&leading) && stays(node)) {
-                through.extend(access.intake());
-            }
-        }
-        through
-    }
-
     /// Where the rows `sources` write can be while `sources` still wait for their acknowledgement:
     /// the relays they travel through, and the nodes that hold a row until they answer for it or
     /// hand on a row of their own that carries its acknowledgement.
