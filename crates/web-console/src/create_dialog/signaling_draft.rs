@@ -459,6 +459,7 @@ mod tests {
         }
         let source = round_trip(&draft);
         assert!(source.contains("USING RESOURCE proto_bundle VERSION LATEST"));
+        assert!(source.contains("file = 'handshake.proto'"));
         assert!(source.contains("SEND MESSAGE 'pkg.Request' WAIT MESSAGE 'pkg.Reply'"));
         if let Some(SignalingFormatDraft::Protobuf { binding, .. }) = &mut draft.format {
             binding.select_version(RequestedResourceVersion::Number(3));

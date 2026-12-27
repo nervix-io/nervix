@@ -475,7 +475,7 @@ mod tests {
             r#"
             CREATE SIGNALING PROTOCOL proto_handshake
               FORMAT PROTOBUF USING RESOURCE proto_bundle VERSION 2
-                CONFIG {'file' = 'signaling.proto', 'include' = '.'}
+                CONFIG {file = 'signaling.proto', include = '.'}
                 SEND MESSAGE 'nervix.test.Subscribe'
                 WAIT MESSAGE 'nervix.test.Ack'
               ON CONNECT
@@ -514,7 +514,7 @@ mod tests {
             r#"
             CREATE SIGNALING PROTOCOL proto_handshake
               FORMAT PROTOBUF USING RESOURCE proto_bundle VERSION LATEST
-                CONFIG {'file' = 'signaling.proto'}
+                CONFIG {file = 'signaling.proto'}
                 SEND MESSAGE 'nervix.test.Subscribe'
                 WAIT MESSAGE 'nervix.test.Ack'
               ON CONNECT
@@ -534,7 +534,7 @@ mod tests {
     #[test]
     fn requires_a_version_for_the_protobuf_resource() {
         let input = "CREATE SIGNALING PROTOCOL proto_handshake FORMAT PROTOBUF USING RESOURCE \
-                     proto_bundle CONFIG {'file' = 'signaling.proto'} SEND MESSAGE \
+                     proto_bundle CONFIG {file = 'signaling.proto'} SEND MESSAGE \
                      'nervix.test.Subscribe' WAIT MESSAGE 'nervix.test.Ack' ON CONNECT SEND JAQ \
                      '{id: 1}' WAIT JAQ '.id == 1' TIMEOUT 5s;";
 
@@ -738,7 +738,7 @@ mod tests {
     #[test]
     fn rejects_protobuf_without_wait_message() {
         let input = "CREATE SIGNALING PROTOCOL proto_handshake FORMAT PROTOBUF USING RESOURCE \
-                     proto_bundle VERSION 1 CONFIG {'file' = 'signaling.proto'} SEND MESSAGE \
+                     proto_bundle VERSION 1 CONFIG {file = 'signaling.proto'} SEND MESSAGE \
                      'nervix.test.Subscribe' ON CONNECT SEND JAQ '{id: 1}' WAIT JAQ '.id == 1' \
                      TIMEOUT 5s;";
 
@@ -813,11 +813,73 @@ mod tests {
     #[test]
     fn suggests_send_message_after_protobuf_config() {
         let input = "CREATE SIGNALING PROTOCOL proto_handshake FORMAT PROTOBUF USING RESOURCE \
-                     proto_bundle VERSION 1 CONFIG {'file' = 'signaling.proto'} ";
+                     proto_bundle VERSION 1 CONFIG {file = 'signaling.proto'} ";
         let suggestions = suggest_create_signaling_protocol(input, input.len());
 
         assert!(suggestions.contains(&"SEND".to_string()));
         assert!(!suggestions.contains(&"WAIT".to_string()));
+    }
+
+    #[test]
+    fn suggests_declared_protobuf_config_keys_inside_block() {
+        let input = "CREATE SIGNALING PROTOCOL proto_handshake FORMAT PROTOBUF USING RESOURCE \
+                     proto_bundle VERSION 1 CONFIG { ";
+        let suggestions = suggest_create_signaling_protocol(input, input.len());
+
+        for expected in ["file", "files", "include", "includes", "}"] {
+            assert!(
+                suggestions.contains(&expected.to_string()),
+                "missing '{expected}' in {suggestions:?}"
+            );
+        }
+        assert!(!suggestions.contains(&"config_key".to_string()));
+        assert!(!suggestions.contains(&"SEND".to_string()));
+
+        let partial = "CREATE SIGNALING PROTOCOL proto_handshake FORMAT PROTOBUF USING RESOURCE \
+                       proto_bundle VERSION 1 CONFIG { inc";
+        let filtered = suggest_create_signaling_protocol(partial, partial.len());
+        assert_eq!(
+            filtered,
+            vec!["include".to_string(), "includes".to_string()]
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_protobuf_signaling_config_keys_at_the_key_span() {
+        for (written_key, expected_found) in [
+            ("inlcude", "inlcude"),
+            ("FILE", "FILE"),
+            ("Includes", "Includes"),
+            ("'file'", "\"file\""),
+        ] {
+            let input = format!(
+                "CREATE SIGNALING PROTOCOL proto_handshake FORMAT PROTOBUF USING RESOURCE \
+                 proto_bundle VERSION 1 CONFIG {{ {written_key} = 'signaling.proto' }} SEND \
+                 MESSAGE 'nervix.test.Subscribe' WAIT MESSAGE 'nervix.test.Ack' ON CONNECT SEND \
+                 JAQ '{{id: 1}}' WAIT JAQ '.id == 1' TIMEOUT 5s;"
+            );
+            let err = parse_create_signaling_protocol(&input)
+                .expect_err("invalid protobuf signaling CONFIG key must fail");
+            let diagnostics = err.current_context().diagnostics();
+            assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+            let diag = &diagnostics[0];
+            let key_start = input
+                .find(written_key)
+                .expect("written key appears in input");
+            assert_eq!(diag.span, key_start..key_start + written_key.len());
+            for expected in ["file", "files", "include", "includes"] {
+                assert!(
+                    diag.message.contains(expected),
+                    "expected '{expected}' in diagnostic: {}",
+                    diag.message
+                );
+            }
+            assert!(
+                diag.message.contains(&format!("found {expected_found}")),
+                "expected 'found {expected_found}' in diagnostic: {}",
+                diag.message
+            );
+        }
     }
 
     #[test]

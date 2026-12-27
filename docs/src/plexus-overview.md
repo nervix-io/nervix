@@ -111,7 +111,7 @@ CREATE [IF NOT EXISTS] JAQ JSON|YAML|TOML|XML|CBOR CODEC <name>
 
 CREATE [IF NOT EXISTS] PROTOBUF CODEC <name>
   USING RESOURCE <resource> VERSION <n> | LATEST
-  CONFIG {'file' = '<path.proto>', 'include' = '.'}
+  CONFIG {file = '<path.proto>', include = '.'}
   MESSAGE '<package.Message>'
   [BATCH MESSAGE '<package.BatchMessage>']
   TO SCHEMA <schema>
@@ -963,7 +963,7 @@ WebSocket clients and endpoints may also reference a signaling protocol:
 CREATE [IF NOT EXISTS] SIGNALING PROTOCOL <name>
   FORMAT JSON | YAML | TOML | XML | CBOR | RAW
        | PROTOBUF USING RESOURCE <resource> VERSION <n> | LATEST
-         CONFIG { '<key>' = '<value>' }
+         CONFIG { file = '<path.proto>', include = '.' }
          SEND MESSAGE '<message_type>' WAIT MESSAGE '<message_type>'
   ON CONNECT
   ( SEND JAQ '<program>'[, '<program>'...]
