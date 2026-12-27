@@ -123,6 +123,7 @@ async fn processor_input_for_a_branch_task_that_stopped_fails_as_an_internal_err
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_copy: None,
             claimed: None,
+            claimed_copy: None,
         }),
     );
 

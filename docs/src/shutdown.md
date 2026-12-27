@@ -1451,6 +1451,20 @@ without a surviving lifecycle the resets name `reorderer_rows:expired_branch_met
 When A Node Is Lost](processors.md#held-rows-when-a-node-is-lost) describes what a restored branch
 does.
 
+While a parametrizer's [partition count changes](partitioned-branches.md#repartitioning), the lost
+owner may have been taking a branch over from another unit. Its list then can name the branch
+although no surviving node has a copy of the branch's state. A copy from an earlier time the unit
+had the branch counts as none, because the list says [which copy the lost owner took the branch over
+with](data-plane-concurrency.md#copies-a-key-left-behind). The recovery begins no empty branch in
+that place and reports no reset for it. It leaves the branch out of the list, because the other unit
+[keeps the branch until every replica of this one has
+it](data-plane-concurrency.md#a-forget-waits-for-the-claimants-replicas). The new owner takes it
+over from there with the next record of its key, as if nobody had begun to. If no unit holds the
+branch any more, it begins anew with that record. The recovery cannot know that yet, so only the log
+tells of such a branch: the new owner's node logs at `warn` how many branches the list named and how
+many of them it recovered. A copy that exists and cannot be used, because it is damaged or because
+two copies contradict each other, is reported as a reset also for such a branch.
+
 Some state a graph node keeps lives only in its owner's memory: nothing saves it and no replica
 copies it. It is the records a correlator holds, the messages a `REQUIRED WAIT` retains, the records
 an emitter has not completed, the rows an Iceberg emitter staged for its next commit, and what an
@@ -2319,11 +2333,10 @@ An attempt that fails because what it reads has not arrived on this node yet wai
 timer: an unpublished state identity waits for the node's next published state assignment, and a
 handed-over branch whose lifecycle is missing, or older than the branch, waits for the next lifecycle
 the node installs. Each attempt subscribes to both before it reads anything, so one that arrives
-while the attempt runs starts the next attempt at once. While a partition count changes, the
-checkpoint can also name a key that the change moves to the unit, and the node cannot always tell
-whether the unit has taken the key over or only holds an outdated copy of it. Such a restore waits
-for the word of the node that owns the unit's partition, and no longer than that node is a member, as
-[Settling an installed claim](data-plane-concurrency.md#settling-an-installed-claim) describes. Every
+while the attempt runs starts the next attempt at once. An older checkpoint can also name a branch
+whose key another unit holds since the partition count changed. A restore leaves such a branch out,
+and it asks no other node for that, as [Claimed Keys And Outdated
+Copies](data-plane-concurrency.md#claimed-keys-and-outdated-copies) describes. Every
 other failure fails the same way
 however often it is tried: a checkpoint that does not decode, a window larger than the whole
 state-read pool, or an inferencer session or domain clock that cannot be bound. The task then

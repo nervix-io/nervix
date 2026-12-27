@@ -1068,13 +1068,20 @@ impl BranchTemplate {
                     opening,
                 )
                 .await?;
-            processors.insert(processor.clone(), node);
+            processors.insert(processor.clone(), Box::new(node));
         }
         let dispatcher = runtime.inner.remote_dispatcher.load();
         let physical_node_id = dispatcher.as_deref().map(RemoteDispatcher::local_node_id);
         // Unparametrized execution has no per-branch series: it records only the node's own.
         let branch = key.as_ref().map(BranchKey::fingerprint);
-        let source_metrics =
+        // Only entrypoints (ingestors and reingestors) dispatch through `BranchRuntime::dispatch`
+        // and record on `metrics.source`; processors record on `processor_inputs` and
+        // `processor_outputs`, so skipping `source_metrics` avoids four unused series per branch.
+        let source_metrics = matches!(
+            self.owner.node.kind,
+            ModelKind::Ingestor | ModelKind::Reingestor
+        )
+        .then(|| {
             runtime
                 .inner
                 .metrics
@@ -1087,7 +1094,8 @@ impl BranchTemplate {
                     physical_node_id,
                     direction: "sent",
                     branch,
-                });
+                })
+        });
         let source_input_metrics = match branch {
             Some(branch) if self.owner.node.kind == ModelKind::Ingestor => {
                 Some(runtime.inner.metrics.resolve_unit_branch_message_metrics(
@@ -1163,7 +1171,7 @@ impl BranchTemplate {
                 runtime.branch_metrics_mark(domain, processor.kind, &processor.processor),
             );
         }
-        let state = Mutex::new(BranchRuntime {
+        let mut branch_runtime = BranchRuntime {
             key,
             remote_ack_timing: runtime.remote_ack_timing().clone(),
             unit_tenure: None,
@@ -1186,7 +1194,10 @@ impl BranchTemplate {
                 processor_inputs,
                 processor_outputs,
             },
-        });
+            _held: None,
+        };
+        branch_runtime.attach_held_memory();
+        let state = Mutex::new(branch_runtime);
         Ok(BranchLaneRuntime {
             delivery_lifetime,
             state,
