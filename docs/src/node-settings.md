@@ -200,14 +200,14 @@ that slot is occupied, further excess connections close without a protocol excha
 available admission capacity remains usable. A TLS or gRPC connection is closed before protocol
 admission.
 
-HTTP endpoint bodies use the independent `intake` executor memory class. It accounts the
-transport read buffers a request holds conservatively, and its body buffer exactly, including both
-allocations while a body moves to a larger buffer. Input contention holds a request back rather
-than refusing it: the request's read scratch, with the whole copy of a body whose length it
-declared, is charged up front, a read into an allocation the charge does not cover yet waits for
-room before it reads, and the growth of an undeclared body waits the same way, each within the
-body's deadline. A request that waits gives up its place when it ends. Waiting never holds relay
-decode capacity.
+HTTP endpoint bodies reserve in [Data](execution-primitives.md#data-admission), as new work from a
+source. The reservation counts the transport read buffers a request holds conservatively, and its
+body buffer exactly, including both allocations while a body moves to a larger buffer. A full Data
+holds a request back rather than refusing it: the request's read scratch, with the whole copy of a
+body whose length it declared, is reserved up front, a read into an allocation the reservation does
+not cover yet waits for room before it reads, and the growth of an undeclared body waits the same
+way, each within the body's deadline. A request that waits gives up its place when it ends. Work the
+node accepted and batches from other nodes get room before it does.
 
 A body that arrives in a single data frame keeps the shared byte buffer it was read into, with no
 copy. From the second data frame on, the endpoint copies each frame into one body buffer as it
@@ -1532,14 +1532,14 @@ work, while it holds it ([Lookups](lookups.md)). Existing operation working-set 
 limits derive from these final limits before transport construction.
 
 Client producers and consumers have no memory budget of their own. A producer's credit is reserved
-in the `intake` pool batch by batch, and a batch prepared for a consumer is charged to the `bulk`
-pool until the application settles it; committed per-session windows keep their own policy
-([Client Session Protocol](client-session-protocol.md#producers)). The full startup total counts
-all ten executor pools and both database caches. A 1 GiB node uses 555 MiB of executor ceilings
-and 64 MiB of database caches, 619 MiB in total. These are ceilings, not eagerly allocated
-buffers; graph state, engines and thread stacks need additional headroom. Explicit totals that
-exceed known memory refuse startup. [Sizing A Node](sizing.md#what-memory-sizes) shows how the
-totals scale with memory.
+in Data batch by batch, as new work from a source, and a batch prepared for a consumer is charged to
+the `bulk` pool until the application settles it; committed per-session windows keep their own
+policy ([Client Session Protocol](client-session-protocol.md#producers)). The full startup total
+counts Data, the four extras and both database caches, and not the pools. A 1 GiB node uses
+716.8 MiB for Data and the extras and 64 MiB for the database caches, 780.8 MiB in total. These are
+ceilings, not eagerly allocated buffers; graph state, engines and thread stacks need additional
+headroom. Explicit totals that exceed known memory refuse startup. [Sizing A
+Node](sizing.md#what-memory-sizes) shows how the totals scale with memory.
 
 The native process uses `--execution-async-worker-threads` (default: resolved CPU count, or one) and
 `--execution-thread-stack-bytes` (default: 8 MiB). Async workers cannot exceed the CPU claim.
