@@ -1517,7 +1517,9 @@ impl KafkaTopicIngestor {
                         for partition in paused {
                             to_resume.add_partition(&topic, partition);
                         }
-                        let _ = consumer.resume(&to_resume);
+                        consumer.resume(&to_resume).discarded(
+                            "clearing return pause before reassigning domain partitions",
+                        );
                         consumer.context().clear_return_paused();
                     }
                     assign_offsets_for_instance(
