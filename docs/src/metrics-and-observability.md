@@ -1378,8 +1378,8 @@ branch that is moving between partitions and that no surviving node has a copy o
 new owner [takes it over again](shutdown.md#when-the-former-owner-is-gone) from the partition that
 still holds it, and logs the number of such branches. The
 components a replica keeps are `branch_aggregated`, `branch_lifecycle`, `deduplicator`,
-`kafka_offsets`, `materialized_relay`, `wasm_processor`, `window_processor`, `inferencer` and
-`reorderer_rows`. The components only an owner holds are `correlator_records`,
+`kafka_offsets`, `materialized_relay`, `wasm_processor`, `window_processor`, `inferencer`,
+`reorderer_rows` and `correlator_records`. The components only an owner holds are
 `required_wait_messages`, `emitter_uncommitted_records`, `iceberg_staged_rows` and
 `rate_limit_allowances`; [What Each Graph Node Keeps](control-plane.md#what-each-graph-node-keeps)
 lists them by kind. The causes are `missing_checkpoint`, `invalid_checkpoint`,

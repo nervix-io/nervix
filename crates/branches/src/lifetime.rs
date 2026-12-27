@@ -5,9 +5,9 @@
 //! - **Owns.** What a branch does with the state published under its branch key by a lifetime of
 //!   that key: when the branch opens its state, when its partition has just created it, and when
 //!   its partition removes it. A deduplicator's keys, a window's rows, an inferencer's carried
-//!   tensors and the rows a reorderer holds follow this one rule. Which numbers the lifetimes that
-//!   begin during a change of the partition count take, so that a number tells them from the
-//!   lifetimes that partitions hand on to each other.
+//!   tensors, the rows a reorderer holds and a correlator's waiting records follow this one rule.
+//!   Which numbers the lifetimes that begin during a change of the partition count take, so that a
+//!   number tells them from the lifetimes that partitions hand on to each other.
 //! - **Depends on.** The lifetime numbers a parametrizer partition gives its branches, in the order
 //!   they begin, and the partition epoch's number.
 //! - **Must not know.** What the state is, how it is encoded, persisted or replicated, or how a

@@ -87,9 +87,9 @@ impl RuntimeStateKind {
             OwnershipStateComponent::WasmProcessor => Self::WasmProcessor,
             OwnershipStateComponent::WindowProcessor => Self::WindowProcessor,
             OwnershipStateComponent::Inferencer => Self::Inferencer,
+            OwnershipStateComponent::CorrelatorRecords => Self::Correlator,
             OwnershipStateComponent::ReordererRows => Self::Reorderer,
-            OwnershipStateComponent::CorrelatorRecords
-            | OwnershipStateComponent::RequiredWaitMessages
+            OwnershipStateComponent::RequiredWaitMessages
             | OwnershipStateComponent::EmitterUncommittedRecords
             | OwnershipStateComponent::IcebergStagedRows
             | OwnershipStateComponent::RateLimitAllowances => return None,

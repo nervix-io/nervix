@@ -517,6 +517,8 @@ class InventoryTests(unittest.TestCase):
             "runtime-window-decimal-totals",
             "runtime-window-snapshots-malformed",
             "runtime-window-sealed-checkpoints",
+            "runtime-correlator-snapshots",
+            "runtime-correlator-snapshots-malformed",
             "runtime-arrow-bodies",
             "runtime-arrow-bodies-malformed",
             "resource-store-layout",
