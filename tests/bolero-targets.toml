@@ -3942,10 +3942,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/state_store/__fuzz__/runtime__state_store__snapshot_properties__bolero_runtime_state_snapshots_restore_every_stored_value/corpus"
-domain_version = 42
+domain_version = 43
 features = []
 id = "runtime-state-snapshots"
-invariant = "Kafka offsets and applied-start generation, branch lifecycles with activity, incarnations, the partition transition they were stored in and the copy each branch was claimed with, deduplicator keyspaces with the incarnation of their branch, bit for bit in arrival order, and branch-aggregated metrics restore every stored value through their codecs and the inline checkpoint envelope. Deduplicator checkpoints also preserve nested key parts and exact F32 bits. A branch lifecycle encoded into a buffer of its measured size stays within that measure and equals its ordinary encoding byte for byte."
+invariant = "Kafka offsets and applied-start generation, branch lifecycles with activity, incarnations, the partition transition they were stored in, the copy each branch was claimed with, and any branches the partition owner already gave away, deduplicator keyspaces with the incarnation of their branch, bit for bit in arrival order, and branch-aggregated metrics restore every stored value through their codecs and the inline checkpoint envelope. Deduplicator checkpoints also preserve nested key parts and exact F32 bits. A branch lifecycle encoded into a buffer of its measured size stays within that measure and equals its ordinary encoding byte for byte."
 manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-server"
