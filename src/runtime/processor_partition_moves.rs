@@ -54,13 +54,12 @@ use super::{
     BranchKey, BranchRegistry, BranchScope, BranchTemplate, ClaimedCopy, DomainClock, ListedBranch,
     OwnershipHandoffFreezeWatch, ProcessorBranchLifetime, ProcessorBranchTask,
     ProcessorNodeCommand, ProcessorRuntimeContext, RetainedStateOpening, Runtime, RuntimeState,
-    RuntimeStateKind, RuntimeStatePlacement, StoredTransition, WindowRecoveries,
+    RuntimeStateKind, RuntimeStatePlacement, WindowRecoveries,
     branch_listing::{ListConfirmation, ListedLifetime, UnitBranchLists},
     branch_lru_state::BranchLruSnapshotError,
-    branch_runtime::branch_lru_placement,
     capacity_attempt::CapacityAttempt,
     claimed_key_forgets::ClaimedKeyForgets,
-    claimed_lifecycle::{ClaimedLifecycle, ClaimedLifecycleSave, LifecycleSaveEnd},
+    claimed_lifecycle::ClaimedLifecycle,
     lost_owners::LOST_OWNER_REFUSAL,
     parametrizer_partition::{PartitionClaimStep, copy_home::HeldCopy},
     partition_claims::{
@@ -78,6 +77,7 @@ use super::{
 };
 
 mod key_handover;
+mod lifecycle_saves;
 mod offered_claims;
 pub(super) use offered_claims::TakenOffer;
 use offered_claims::{OfferedClaims, claim_step};
@@ -674,75 +674,6 @@ impl ProcessorPartitionMoves {
         if self.holdings.observe_replicated(revision) {
             self.publish();
         }
-    }
-
-    /// Starts storing the lifecycle `instances` form as `save`, when a claim was installed or a key
-    /// forgotten since the last save started and none runs. One save covers all of them that came
-    /// before it starts. Forgotten keys leave the published holdings after the assigned replicas
-    /// confirm the saved lifecycle.
-    pub(super) fn store_owed_lifecycle(
-        &mut self,
-        save: &mut ClaimedLifecycleSave,
-        context: &ProcessorRuntimeContext,
-        template: &BranchTemplate,
-        instances: &ProcessorBranches,
-    ) {
-        if save.runs() {
-            return;
-        }
-        let Some(mode) = self.lifecycle.take_due_save() else {
-            return;
-        };
-        let runtime = &context.runtime_handle;
-        match branch_lru_placement(runtime, &context.domain, template) {
-            Ok(placement) => {
-                let revision = instances.version();
-                let branches = instances.snapshot_entries();
-                let transition = StoredTransition::naming(self.transition.epoch, instances);
-                let transition = Some(transition);
-                save.start(runtime, placement, revision, branches, transition, mode);
-            }
-            Err(error) => {
-                let error = error.change_context(BranchLruSnapshotError::Unplaced);
-                self.report_failed_save(&context.domain, &error);
-            }
-        }
-    }
-
-    /// Takes the end of the save [`Self::store_owed_lifecycle`] started, or nothing when the
-    /// runtime ended it as it shut down. Returns whether the unit's own snapshot is due now, because
-    /// a claim waits for a lifecycle that is too large for a save beside the unit's loop. Where only
-    /// forgets wait for one, they wait until the snapshot falls due: it tells the unit's replicas
-    /// that the forgotten keys are gone, which is no sooner than they are to hear of it.
-    ///
-    /// A failed save is reported and not repeated: its claims and forgets wait for the unit's next
-    /// snapshot, or for whatever else stores the lifecycle before it.
-    pub(super) fn lifecycle_saved(
-        &mut self,
-        runtime: &Runtime,
-        domain: &DomainName,
-        saved: Option<LifecycleSaveEnd>,
-        instances: &ProcessorBranches,
-    ) -> bool {
-        match saved {
-            Some(LifecycleSaveEnd::Stored { revision }) => {
-                self.observe_stored_lifecycle(runtime, domain, revision, instances);
-            }
-            Some(LifecycleSaveEnd::Failed(error)) => self.report_failed_save(domain, &error),
-            Some(LifecycleSaveEnd::Oversized(error)) => {
-                debug!(
-                    domain = domain.as_str(),
-                    processor = self.entity.identifier.as_str(),
-                    error = %format_args!("{error:#}"),
-                    "the branch lifecycle that keys moved into or out of is too large for a save \
-                     of its own; the unit's snapshot stores it"
-                );
-                return self.lifecycle.awaits_claim();
-            }
-            // The unit ends, and its own end decides what its claims and forgets do.
-            Some(LifecycleSaveEnd::Withdrawn) | None => {}
-        }
-        false
     }
 
     fn report_failed_save(&self, domain: &DomainName, error: &Report<BranchLruSnapshotError>) {
