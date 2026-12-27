@@ -391,7 +391,7 @@ impl Runtime {
     }
 
     #[cfg(test)]
-    pub(super) async fn fanout_relay_owner_batch(
+    pub(in crate::runtime) async fn fanout_relay_owner_batch(
         &self,
         domain: &DomainName,
         relay: &RelayName,
@@ -417,7 +417,7 @@ impl Runtime {
     /// on this node holds. Reading that table never waits for the network: a table that does not
     /// hold the key makes the batch one of a removed branch, and a table this node cannot read
     /// leaves the new part to learn its incarnation at the partition's next change.
-    pub(super) fn follow_relay_owner_branch(
+    pub(in crate::runtime) fn follow_relay_owner_branch(
         &self,
         domain: &DomainName,
         relay: &RelayName,
