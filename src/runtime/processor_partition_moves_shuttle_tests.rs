@@ -57,6 +57,7 @@ use crate::{
     runtime::{
         DomainRoutingSnapshot, ExecutionRevision, NodeQuiesceWorkGuard, RelayPartitioning,
         RelayRecordBatch, ScheduledStateAssignment, ScheduledStateIdentity,
+        claimed_lifecycle::{ClaimedLifecycleSave, LifecycleSaveEnd},
         parametrizer_partition::TestBranchPartition,
         processor_branch_task::shutdown_all_processor_branches,
         state_replication::HeldBy,
