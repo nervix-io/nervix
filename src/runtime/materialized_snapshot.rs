@@ -220,7 +220,7 @@ struct MaterializedRecordLayout {
 /// Whose rows an opened container restores, which decides how many row views it may hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) enum RestoredRows {
-    /// A relay's materialized records, within the resolved relay memory budget.
+    /// A relay's materialized records, within Data.
     Relay,
     /// The rows a processor branch keeps, which its processor's own model bounds: a window's retained
     /// rows, the records a correlator keeps waiting, or the rows a reorderer holds and their order.
@@ -1142,7 +1142,7 @@ pub(in crate::runtime) struct RestoredMaterializedSnapshot {
 }
 
 impl RestoredMaterializedSnapshot {
-    /// Admit optional retention without occupying the live relay pool between reads. A full
+    /// Admit optional retention without occupying the live state-read pool between reads. A full
     /// cache leaves the snapshot's current admission intact for this one uncached read.
     pub(in crate::runtime) fn try_retain_for_reads(
         &mut self,
@@ -1363,7 +1363,7 @@ impl RestoredMaterializedSnapshot {
         let header = cursor.take_header(executor).await?;
         let identity_limit = executor.limits().snapshot_record_bytes.as_u64();
         let section_limit = executor.limits().snapshot_section_bytes.as_u64();
-        let relay_capacity = executor.memory(MemoryClass::Relay).capacity_bytes;
+        let relay_capacity = executor.data_limits().data.as_u64();
         let layout = header.metadata_layout(rows, relay_capacity)?;
         let metadata_bytes = layout.metadata_bytes.max(1);
         let mut retained = share
