@@ -243,8 +243,11 @@ SHOW CLUSTER STATUS;
 The cluster status should show one local node, two live peer nodes, and all three nodes in the Raft
 membership. The CLI follows leader redirects through the three published gRPC ports.
 
-From the same session, ask for two replicas of each piece of runtime state, so that it is
-replicated to both other nodes:
+A newly bootstrapped cluster starts with `RUNTIME_STATE_REPLICA_COUNT = 1`, so each piece of
+runtime state keeps one replica beside its owner as soon as a second node is available (on a
+single-node deployment, `SHOW CLUSTER STATUS` reports stateful units with `requested_replicas=1`
+until a second node joins, or until you explicitly set `0`). From the same session, you can raise
+the count to two replicas so that state is replicated to both other nodes:
 
 ```text
 ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 2;

@@ -15630,4 +15630,34 @@ mod tests {
             unclosed
         );
     }
+
+    #[test]
+    fn cluster_status_terminal_lines_preserve_requested_replicas() {
+        let message = "[schedule]\n- domain=orders kind=deduplicator name=ledger owner=node-1 \
+                       replicas=- requested_replicas=1";
+        let mut outcome = completed_outcome(message);
+        outcome.cluster_status = Some(Box::new(nervix_models::ClusterStatus {
+            node: nervix_models::ClusterNodeName::parse("node-1")
+                .assured("the test node name is valid"),
+            graphs: nervix_models::NodeGraphs {
+                loaded_revision: Some(1),
+                refused: None,
+            },
+            under_replicated_units: vec![nervix_models::UnderReplicatedUnit {
+                domain: domain_name("orders"),
+                node: nervix_models::NodeRef::new(
+                    nervix_models::ModelKind::Deduplicator,
+                    nervix_models::ModelName::parse("ledger")
+                        .assured("the test entity name is valid"),
+                ),
+                unit: nervix_models::Unit::SINGLE,
+                replicas: 0,
+                requested_replicas: 1,
+            }],
+        }));
+
+        let lines = command_outcome_lines(outcome, "SHOW CLUSTER STATUS;");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, message);
+    }
 }

@@ -810,6 +810,11 @@ another key never opens them, and their bulk snapshot codec validates the `NVXRE
 before it reads the route table, the rows and their order.
 A deduplicator checkpoint records the incarnation of the branch its keys belong to, which the
 deduplicator codec reads, so nodes that exchange one also agree on that shape.
+A correlator checkpoint uses branch-local runtime-state kind tag `1`. Its `NVXCORRL` frame records
+the revision, the branch incarnation, the waiting rows of both sides as sealed Arrow containers, and
+their keys, arrival times and observed materialized values as Arrow sections. A frame without a
+branch says that no record waits. The correlator codec validates the whole frame before any record
+of it waits again.
 Checkpoint descriptions, branch catalogs and announcements, fetch requests, replication
 acknowledgements, and Kafka offset stream headers carry the committed owner history with the local
 revision. Receivers compare the pair in that order and reject a fetch or acknowledgement from a
@@ -2856,20 +2861,29 @@ otherwise after the node took the complete table as above. The request makes the
 it was none. It travels on a shared command slot, because its answer can wait for what the owner
 tells its followers. For the same reason the answer shows that no round is still telling them about
 a branch the asking node's table names, so a unit asks as well before it [offers a key to another
-unit](data-plane-concurrency.md#keys-whose-records-never-arrive). While a unit that restored branches
-needs the answer, a page of a [state
+unit](data-plane-concurrency.md#keys-whose-records-never-arrive). A node also asks this way when a
+branch left its partition during a change of the partition count and [none of the node's tables shows
+where it went](data-plane-concurrency.md#partition-transitions-and-key-claims). While a unit needs
+the answer for branches that the node's table may lack, a page of a [state
 read](./state-inspection.md#when-the-schedule-changes-during-a-reply) or a [state
 change](./data-plane-concurrency.md#state-changes) that waits to list the partition's branches shares
 the same question.
 
+An owner tells its followers that a branch drains before it tells them that the branch left because
+a claimant took it over. The removal of a branch that did not drain before ends the branch. An owner
+that goes on from its stored registry during a change cannot tell which of its branches a claimant
+took over. When it ends a branch outside its place, it sends both decisions in one change.
+
 A live node may hold no part of the partition although the schedule names it, because it [could not
-build the committed graphs](control-plane.md#a-node-that-runs-no-graph) and runs none. It answers the
-owner's news, and every question about a partition, with a typed refusal that says so, for as long
-as its own progress record does. A refusal of any other node says nothing about the time to come, so
-whoever got it asks again. The owner waits for no follower that runs no graph, as for none out of
-reach. It goes on telling such a follower of every change, and looks with each expiry scan or
-snapshot whether the follower runs graphs by now. A follower that does gets the complete table then,
-unless it has read that table by itself and lacks only the change.
+build the committed graphs](control-plane.md#a-node-that-runs-no-graph) and runs none. It answers
+the owner's news, and every question about a partition, with a typed refusal that says so, for as
+long as its own progress record does. A refusal of any other node says nothing about the time to
+come, so whoever got it asks again. No answer of the owner waits for a follower that runs no graph,
+as none waits for one out of reach. Only [the forget of a moved
+key](data-plane-concurrency.md#partition-transitions-and-key-claims) can wait for either of them, if
+it may keep state of the key. The owner goes on telling such a follower of every change, and looks with
+each expiry scan or snapshot whether the follower runs graphs by now. A follower that does gets the
+complete table then, unless it has read that table by itself and lacks only the change.
 
 The owner stores its registry before it sends a complete table, because a follower gives up the state
 of every branch the table no longer names. The follower then reads bounded pages from the owner's
@@ -3467,8 +3481,8 @@ request, transaction effect, and rejected-snapshot recovery keep their provenanc
 branch, and [WASM Processor Description Operation](#wasm-processor-description-operation) counts
 them. Neither makes a save, has one offered or written, or takes ownership.
 
-A replica acknowledges a branch-state checkpoint — WASM guest state, deduplicator and window state,
-and the branch lifecycle that names the branches — only after it has written the checkpoint to its
+A replica acknowledges a branch-state checkpoint — WASM guest state, deduplicator, window and
+correlator state, and the branch lifecycle that names the branches — only after it has written the checkpoint to its
 own stable storage and synchronized it, never on receipt. A replica that already holds the announced
 revision of that state, or a newer one, synchronizes and acknowledges what it holds again. An
 acknowledgement that ended because the owner left sets out again once the owner is back, so the

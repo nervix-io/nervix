@@ -99,6 +99,7 @@ pub use nervix_models::{
     StopReport, StopRequestId, SubscriptionDeliveryBehavior, Timestamp, TransactionImpactReport,
     TransactionInspection, TransactionLifecycle, TransactionOperationAdmission,
     TransactionOperationNumber, TransactionPosition, TransactionPreviewIdentity, TransactionStatus,
+    UnderReplicatedUnit,
 };
 pub use outcome::{CommandOutcome, ResourceUploadOutcome};
 pub use producer::{

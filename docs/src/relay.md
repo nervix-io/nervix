@@ -191,10 +191,13 @@ partition applies the share of the count that schedules it: a partition of the n
 under the new count, and a partition kept only for the keys the previous count placed there its
 share under the previous count. A key that still lies outside its partition counts toward the
 partition that holds it until it moves. A key that a partition took over stays there until its former
-partition has let it go, even as the least recently used one. Until then a full partition can hold a
-few branches more than its share, and its next new key or maintenance pass brings it back. A partition
-that neither count schedules holds only keys waiting to move or expire; it takes no new key, so no
-share applies to it.
+partition has let it go, even as the least recently used one. Until then a full partition can hold
+more branches than its share: a few, or [all it took
+over](partitioned-branches.md#repartitioning) while a server that keeps their state is out of reach.
+Its next new key or maintenance pass brings it back. A partition that starts again while keys move
+does not know at once which keys it took over or gave away. It evicts no key that another partition
+may still have, and counts none that it may have given away. A partition that neither count
+schedules holds only keys waiting to move or expire; it takes no new key, so no share applies to it.
 
 ### Changing the partition count
 
@@ -218,7 +221,8 @@ A key whose partition changes keeps its state. The partition the new count place
 it the first time it receives one of the key's records: that record and the key's later records
 wait while the partition that held the key drains the key's pending work, checkpoints its state and
 hands it over, and then the key continues with its deduplicator keys, its window, its WASM guest
-state, its inferencer's declared state and its materialized row. A direct materialized relay's partition does not wait for a record: it
+state, its inferencer's declared state and its materialized row. The change itself waits until every
+record a correlator holds has paired or timed out, so none of those has to move. A direct materialized relay's partition does not wait for a record: it
 claims every row the partitions of the previous count hold for it as soon as it starts, since a row
 is read far more often than it is written. A record that a `REQUIRED WAIT` dependency held in the old partition
 when the key moved is refused, and its source sends it again to the key's new partition. A key that

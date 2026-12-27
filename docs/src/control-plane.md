@@ -172,9 +172,16 @@ loaded, and the domain that kept it from loading a newer one. `[warnings]` gives
 - node 'node-3' has loaded no graph: domain 'orders' does not build: <reason>
 ```
 
-The section describes the answering node alone, so ask the node in question. The same facts travel
-in the typed result of the command, described in [Cluster
-Status](client-session-protocol.md#cluster-status).
+The section describes the answering node alone, so ask the node in question. The `[schedule]`
+section lists each scheduled unit's owner and assigned replicas; when a unit keeps replicated state
+and the committed schedule assigns fewer replicas than the committed `RUNTIME_STATE_REPLICA_COUNT`,
+its line appends `requested_replicas=<n>` immediately after `replicas=<...>` (units that keep no
+replicated state, such as non-materialized relays, never carry `requested_replicas=`). On a
+single-node cluster with the default replica count of `1`, stateful units report
+`replicas=- requested_replicas=1` as a status fact without repeated log spam. The same facts travel
+in the typed result of the command (`ClusterStatus.under_replicated_units`), described in [Cluster
+Status](client-session-protocol.md#cluster-status), and are counted per domain by the
+`nervix_placement_under_replicated_units{domain}` gauge.
 
 #### A Node That Runs No Graph
 
@@ -1272,7 +1279,7 @@ what it keeps. A graph node keeps some states only under the configuration the t
 | WASM processor | branch-aggregated metrics, branch lifecycle, its guest's saves | messages a `REQUIRED WAIT` retains |
 | Inferencer | branch-aggregated metrics, branch lifecycle, its tensors with `STATE` | messages a `REQUIRED WAIT` retains |
 | Reorderer | branch-aggregated metrics, branch lifecycle, the rows it holds | messages a `REQUIRED WAIT` retains |
-| Correlator | branch-aggregated metrics, branch lifecycle | the records it holds, messages a `REQUIRED WAIT` retains |
+| Correlator | branch-aggregated metrics, branch lifecycle, the records it holds | messages a `REQUIRED WAIT` retains |
 | Emitter | branch-aggregated metrics | records it has not completed, rows staged for an Iceberg commit, messages a `REQUIRED WAIT` retains |
 
 Nothing saves a state only its owner holds, and no replica copies it, so a forced recovery cannot
@@ -1365,7 +1372,8 @@ holds for a retry, and the rows a reorderer or correlator holds. The save cuts t
 whose kind has no saved form yet, reports each cut by domain, entity and kind, and then stops every
 domain's execution, which writes its final checkpoints. What it cut is negatively acknowledged: an
 ingestor with external acknowledgements redelivers it after restart, and a `MODE NO ACK` ingestor
-loses it.
+loses it. The records a correlator holds are cut as well, and the final checkpoint of their branch
+is empty: its replicas keep those records for the loss of the owner, not for an ending in order.
 
 Then the node's units move. When another live, schedulable Raft voter exists, the node asks the
 leader to move them through the planned handoff above, with what remains of its shutdown timeout,

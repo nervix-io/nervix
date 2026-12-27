@@ -297,10 +297,13 @@ pub struct ModelChangeAspects {
 }
 
 impl ModelChangeAspect {
-    /// True for a change of a processor's named key, a deduplicator's keyspace or a reorderer's
-    /// ordering, which may name another key schema.
+    /// True for a change of a processor's named key, a deduplicator's keyspace, a reorderer's
+    /// ordering or a correlator's correlation, which may name another key schema.
     pub const fn replaces_processor_key(self) -> bool {
-        matches!(self, Self::DeduplicatorKeyspace | Self::ReordererOrdering)
+        matches!(
+            self,
+            Self::DeduplicatorKeyspace | Self::ReordererOrdering | Self::CorrelatorCorrelation
+        )
     }
 }
 
@@ -2010,6 +2013,7 @@ mod tests {
                 .replaces_processor_key()
         );
         assert!(ModelChangeAspect::DeduplicatorKeyspace.replaces_processor_key());
+        assert!(ModelChangeAspect::CorrelatorCorrelation.replaces_processor_key());
         assert!(!ModelChangeAspect::ReordererMaxTime.replaces_processor_key());
         assert!(!ModelChangeAspect::DeduplicatorMaxTime.replaces_processor_key());
     }

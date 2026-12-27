@@ -1268,8 +1268,9 @@ apply throughout the transition.
   branch task publishes immutable generations there, and the shared writer persists, announces and
   replicates them. The change that adds the kind also ships its fingerprinted placement identity,
   its archive section, its typed inspection, its external chaos coverage and its qualification
-  ledger. The rows a reorderer holds are the one exception: they have no archive section until
-  [Graceful Lifecycle 05](https://app.clickup.com/t/86bd1jrzn) adds it together with their
+  ledger. The rows a reorderer holds and the records a correlator holds are the two exceptions: they
+  have no archive section until [Graceful Lifecycle 05](https://app.clickup.com/t/86bd1jrzn) and
+  [Graceful Lifecycle 06](https://app.clickup.com/t/86bd1jt22) add it together with their
   acknowledgements, because a source sends a row it was never answered for again after a restore,
   and an archived copy would come out beside it. [Data-Plane
   Concurrency](docs/src/data-plane-concurrency.md#periodically-snapshotted-branch-state) owns the

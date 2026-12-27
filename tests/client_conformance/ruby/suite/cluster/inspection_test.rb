@@ -30,7 +30,16 @@ module RubySuite
         flunk "revision #{refused.revision}, domain #{refused.domain}: #{refused.reason}"
       end
       assert_kind_of Integer, status.loaded_revision
-      expected = { 'node' => status.node, 'graphs' => { 'loaded_revision' => status.loaded_revision, 'refused' => nil } }
+      status.under_replicated_units.each do |unit|
+        assert_instance_of NX::UnderReplicatedUnit, unit
+        flunk "#{unit.domain} #{unit.entity_kind} #{unit.entity} #{unit.unit_kind} #{unit.unit_index} #{unit.replicas}/#{unit.requested_replicas}"
+      end
+      assert_empty status.under_replicated_units
+      expected = {
+        'node' => status.node,
+        'graphs' => { 'loaded_revision' => status.loaded_revision, 'refused' => nil },
+        'under_replicated_units' => []
+      }
       assert_equal expected, JSON.parse(status.json)
       # ANCHOR_END: cluster_status
       assert_includes outcome.message, "- node=#{status.node} loaded_revision=#{status.loaded_revision}"

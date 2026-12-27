@@ -1768,7 +1768,7 @@ describes, defaults included.
 | `--state-inspection-max-rows`, `--state-inspection-max-sections`, `--state-inspection-read-timeout` | node capability | [state inspection](#state-inspection-capabilities) |
 | `--entity-labels-max-count`, `--entity-labels-max-key-bytes`, `--entity-labels-max-value-bytes`, `--entity-labels-max-bytes` | cluster parameter | [entity label limits](#entity-label-limits) |
 | `--node-unavailability-timeout` | cluster parameter | membership |
-| `--runtime-state-replica-count` | cluster parameter | scheduling |
+| `--runtime-state-replica-count` | cluster parameter | scheduling (first-bootstrap default `1`; `0` disables replicas; existing clusters keep their committed value) |
 | `--outward-tls-cipher-suites`, `--outward-tls-key-exchange-groups` | cluster parameter | outward TLS algorithm policy |
 | `--user-password-pbkdf2-iterations` | cluster parameter | password creation policy |
 | `--licensing-request-timeout`, `--licensing-retry-backoff-max`, `--licensing-stream-idle-timeout` | cluster parameter | licensing coordination |
