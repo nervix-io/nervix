@@ -1927,6 +1927,40 @@ pub trait WireSchemaLookup {
     ) -> Result<crate::WireSchemaRef<'_, AvroType>, Self::Error>;
 }
 
+/// The configuration keys Nervix defines for the `CONFIG { ... }` block of a `PROTOBUF CODEC`
+/// or a `SIGNALING PROTOCOL ... FORMAT PROTOBUF`.
+///
+/// Each key is written unquoted and in exact lower case in Plexus statements.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, EnumIter, EnumString, AsRefStr, IntoStaticStr,
+)]
+#[strum(serialize_all = "snake_case")]
+pub enum ProtobufConfigKey {
+    /// A single `.proto` source file path (or comma-separated list) inside the resource.
+    File,
+    /// One or more `.proto` source file paths (comma-separated) inside the resource.
+    Files,
+    /// A single `.proto` include directory path (or comma-separated list) inside the resource.
+    Include,
+    /// One or more `.proto` include directory paths (comma-separated) inside the resource.
+    Includes,
+}
+
+impl ProtobufConfigKey {
+    /// All declared protobuf `CONFIG` keys in declaration order.
+    pub const ALL: [Self; 4] = [Self::File, Self::Files, Self::Include, Self::Includes];
+
+    /// The exact lower-case key spelling written in Plexus statements.
+    pub fn as_str(self) -> &'static str {
+        self.into()
+    }
+
+    /// Matches a key written in exact lower case. Any other spelling or letter case returns `None`.
+    pub fn from_exact_name(name: &str) -> Option<Self> {
+        name.parse().ok()
+    }
+}
+
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]

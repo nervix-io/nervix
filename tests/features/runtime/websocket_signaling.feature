@@ -235,7 +235,7 @@ Feature: Websocket signaling protocols
 
       CREATE SIGNALING PROTOCOL protobuf_subscribe
         FORMAT PROTOBUF USING RESOURCE proto_bundle VERSION 1
-          CONFIG {'file' = 'signaling.proto', 'include' = '.'}
+          CONFIG {file = 'signaling.proto', include = '.'}
           SEND MESSAGE 'nervix.test.Subscribe'
           WAIT MESSAGE 'nervix.test.Ack'
         ON CONNECT
@@ -315,7 +315,7 @@ Feature: Websocket signaling protocols
 
       CREATE SIGNALING PROTOCOL protobuf_levels
         FORMAT PROTOBUF USING RESOURCE proto_bundle VERSION 1
-          CONFIG {'file' = 'levels.proto', 'include' = '.'}
+          CONFIG {file = 'levels.proto', include = '.'}
           SEND MESSAGE 'nervix.test.Offer'
           WAIT MESSAGE 'nervix.test.Accept'
         ON CONNECT
@@ -674,6 +674,133 @@ Feature: Websocket signaling protocols
       SEND {"seq":1}
       """
     Then the relay subscription does not receive a payload within "2s"
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 0             |
+
+  Scenario Outline: Protobuf signaling protocol CONFIG uses unquoted lower-case keys and rejects invalid keys
+    Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And node "node-1" has resource directory "proto_dir" containing
+      """
+      {
+        "signaling.proto": "syntax = \"proto3\";\npackage nervix.test;\n\nmessage Subscribe {\n  uint32 id = 1;\n}\n\nmessage Ack {\n  uint32 id = 1;\n}\n"
+      }
+      """
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed
+      """
+      CREATE RESOURCE proto_bundle;
+      """
+    And these Plexus commands are executed
+      """
+      UPLOAD RESOURCE proto_bundle VERSION '{{proto_dir}}';
+      """
+    And these Plexus commands are executed
+      """
+      CREATE SCHEMA notification (
+        seq I64
+      );
+
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (
+        seq integer
+      );
+
+      CREATE WIRE JSON CODEC notification_codec
+        FROM WIRE SCHEMA notification_wire
+        TO SCHEMA notification;
+
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+
+      CREATE VHOST edge ws-{{test_id}}.example.com;
+
+      CREATE SIGNALING PROTOCOL protobuf_subscribe
+        FORMAT PROTOBUF USING RESOURCE proto_bundle VERSION 1
+          CONFIG { file = 'signaling.proto', include = '.' }
+          SEND MESSAGE 'nervix.test.Subscribe'
+          WAIT MESSAGE 'nervix.test.Ack'
+        ON CONNECT
+        SEND JAQ '{id: 1}'
+        WAIT JAQ '.id == 1'
+        TIMEOUT 5s;
+
+      CREATE WEBSOCKETS ENDPOINT ws_notifications_endpoint
+        ON edge
+        PATH '/ws' WITH SIGNALING PROTOCOL protobuf_subscribe;
+
+      CREATE WEBSOCKETS ENDPOINT INGESTOR ws_notifications
+        FROM ws_notifications_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
+        TO notifications
+        INHERIT ALL
+        UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+
+      CREATE SUBSCRIPTION notifications_subscription TO notifications;
+      START;
+      """
+    And these Plexus commands are executed on the active session
+      """
+      SHOW CREATE SIGNALING PROTOCOL protobuf_subscribe;
+      """
+    Then the last command output contains
+      """
+      CONFIG {file = 'signaling.proto', include = '.'}
+      """
+    When websocket frames are exchanged with host "ws-{{test_id}}.example.com" path "/ws"
+      """
+      EXPECT BASE64 CAE=
+      SEND BASE64 CAE=
+      SEND {"seq":1}
+      """
+    Then within "5s" the relay subscription receives payloads in order
+      """
+      "seq":1
+      """
+    And the current leader node is saved as placeholder "leader"
+    When the CLI suggests for "CREATE SIGNALING PROTOCOL next_proto FORMAT PROTOBUF USING RESOURCE proto_bundle VERSION 1 CONFIG { |" on node "{{leader}}"
+    Then the CLI offers exactly "file, files, include, includes, }"
+    When these Plexus commands fail with "found inlcude"
+      """
+      CREATE SIGNALING PROTOCOL bad_unknown
+        FORMAT PROTOBUF USING RESOURCE proto_bundle VERSION 1
+          CONFIG { inlcude = '.' }
+          SEND MESSAGE 'nervix.test.Subscribe'
+          WAIT MESSAGE 'nervix.test.Ack'
+        ON CONNECT
+        SEND JAQ '{id: 1}'
+        WAIT JAQ '.id == 1'
+        TIMEOUT 5s;
+      """
+    And these Plexus commands fail with "found INCLUDE"
+      """
+      CREATE SIGNALING PROTOCOL bad_upper
+        FORMAT PROTOBUF USING RESOURCE proto_bundle VERSION 1
+          CONFIG { INCLUDE = '.' }
+          SEND MESSAGE 'nervix.test.Subscribe'
+          WAIT MESSAGE 'nervix.test.Ack'
+        ON CONNECT
+        SEND JAQ '{id: 1}'
+        WAIT JAQ '.id == 1'
+        TIMEOUT 5s;
+      """
+    And these Plexus commands fail with "found \"file\""
+      """
+      CREATE SIGNALING PROTOCOL bad_quoted
+        FORMAT PROTOBUF USING RESOURCE proto_bundle VERSION 1
+          CONFIG { 'file' = 'signaling.proto' }
+          SEND MESSAGE 'nervix.test.Subscribe'
+          WAIT MESSAGE 'nervix.test.Ack'
+        ON CONNECT
+        SEND JAQ '{id: 1}'
+        WAIT JAQ '.id == 1'
+        TIMEOUT 5s;
+      """
 
     Examples:
       | cluster_size | replica_count |

@@ -35,10 +35,10 @@ use nervix_models::{
     JunctionName, LookupName, LostInFlightAction, MaterializedStateDependency,
     MaterializedStatePolicy, ModelName, MqttQos, NameError, NodeParametrization, ParametrizerName,
     PayloadSizeLimit, PlacementName, ProcessorInputWhere, ProcessorInputs, ProcessorOutput,
-    ProcessorOutputs, ReingestorName, RelayName, ReordererName, RequestedResourceVersion,
-    ResourceName, RetryPolicy, RouteConstruction, RouteParametrization, SchemaName,
-    SignalingProtocolName, SubscriptionName, TransactionOperationNumber, UdfName, UserName,
-    VhostName, WasmProcessorName, WindowProcessorName, WireSchemaName,
+    ProcessorOutputs, ProtobufConfigKey, ReingestorName, RelayName, ReordererName,
+    RequestedResourceVersion, ResourceName, RetryPolicy, RouteConstruction, RouteParametrization,
+    SchemaName, SignalingProtocolName, SubscriptionName, TransactionOperationNumber, UdfName,
+    UserName, VhostName, WasmProcessorName, WindowProcessorName, WireSchemaName,
 };
 
 use crate::{
@@ -200,6 +200,23 @@ pub fn kw<'src>(
 ) -> impl Parser<'src, &'src [Token], (), extra::Err<ParseError<'src>>> + Clone {
     let label: &'static str = iden.into();
     unlabelled_kw(iden).labelled(label).boxed()
+}
+
+/// A Nervix-defined option-block key accepted only when written in exact lower case.
+///
+/// The shared lexer still tokenizes the word as an [`Identifier`], so it remains usable as a
+/// normal name elsewhere; this primitive additionally checks the written spelling against
+/// `literal` and labels diagnostics and completion with that lower-case spelling.
+pub(crate) fn exact_lower_kw<'src>(
+    iden: Identifier,
+    literal: &'static str,
+) -> impl Parser<'src, &'src [Token], &'static str, extra::Err<ParseError<'src>>> + Clone {
+    just(Token::Word(Word::KnownWord {
+        iden,
+        raw: literal.to_string(),
+    }))
+    .to(literal)
+    .boxed()
 }
 
 /// Reads an explicit keyword without offering it in completion before it is written.
@@ -946,16 +963,26 @@ pub fn signaling_protocol_clause<'src>()
 
 pub fn config_entries_block<'src>()
 -> impl Parser<'src, &'src [Token], Vec<ClientConfigEntry>, extra::Err<ParseError<'src>>> + Clone {
+    let key = choice(ProtobufConfigKey::ALL.map(|key| {
+        let literal = key.as_str();
+        let iden = literal
+            .parse::<Identifier>()
+            .assured("every declared protobuf CONFIG key belongs to the shared token definition");
+        exact_lower_kw(iden, literal)
+    }))
+    .boxed();
     let value = choice((
         string_lit(),
         select! { Token::NumberLiteral(v) => v },
         word_raw(),
     ));
-    let entry = string_lit()
-        .labelled("config_key")
+    let entry = key
         .then_ignore(tok(Token::Eq))
         .then(value.labelled("config_value"))
-        .map(|(key, value)| ClientConfigEntry { key, value });
+        .map(|(key, value)| ClientConfigEntry {
+            key: key.to_string(),
+            value,
+        });
     kw(Identifier::Config)
         .ignore_then(
             entry

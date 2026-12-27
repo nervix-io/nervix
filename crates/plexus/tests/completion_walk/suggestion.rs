@@ -192,21 +192,24 @@ impl SuggestionClass {
     }
 }
 
-/// Whether `label` is a lower-case emitter `PROPERTIES` or closed `VALUES` name declared through
-/// the connector contract. Such names are literal keywords rather than placeholders to synthesize.
+/// Whether `label` is a lower-case declared option-block key (protobuf `CONFIG`, emitter
+/// `PROPERTIES`, or closed `VALUES`). Such names are literal keywords rather than placeholders to
+/// synthesize.
 fn is_declared_option_name(label: &str) -> bool {
-    EmitterEntityKind::all().any(|entity| {
-        defined_names(entity.connector())
-            .property(entity, label)
-            .is_some()
-    }) || ConnectorKind::iter().any(|connector| {
-        defined_names(connector).values.iter().any(|values| {
-            values
-                .shapes
-                .iter()
-                .any(|shape| shape.fields.iter().any(|field| field.key == label))
+    nervix_models::ProtobufConfigKey::from_exact_name(label).is_some()
+        || EmitterEntityKind::all().any(|entity| {
+            defined_names(entity.connector())
+                .property(entity, label)
+                .is_some()
         })
-    })
+        || ConnectorKind::iter().any(|connector| {
+            defined_names(connector).values.iter().any(|values| {
+                values
+                    .shapes
+                    .iter()
+                    .any(|shape| shape.fields.iter().any(|field| field.key == label))
+            })
+        })
 }
 
 /// Text the walker will append for one suggestion.

@@ -1964,6 +1964,26 @@ mod tests {
             .any(|candidate| matches!(candidate, CompletionExpectation::Literal(value) if value == "schema_name")));
     }
 
+    #[test]
+    fn protobuf_config_completion_offers_declared_lower_case_keys() {
+        for source in [
+            "CREATE PROTOBUF CODEC c USING RESOURCE r VERSION 1 CONFIG { ",
+            "CREATE SIGNALING PROTOCOL s FORMAT PROTOBUF USING RESOURCE r VERSION 1 CONFIG { ",
+        ] {
+            let expectations = suggest_client_expectations(source, source.len());
+            for expected in ["file", "files", "include", "includes", "}"] {
+                assert!(
+                    expectations.contains(&CompletionExpectation::Literal(expected.to_string())),
+                    "missing '{expected}' in {expectations:?} for {source:?}"
+                );
+            }
+            assert!(
+                !expectations.contains(&CompletionExpectation::Literal("config_key".to_string())),
+                "unexpected placeholder in {expectations:?}"
+            );
+        }
+    }
+
     fn fragment_at_marker(input: &str) -> (String, Option<(String, Range<usize>)>) {
         let cursor = input
             .find('|')
