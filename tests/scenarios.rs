@@ -39302,6 +39302,230 @@ async fn then_prometheus_exposition_does_not_contain(
     }
 }
 
+async fn scrape_running_nodes_prometheus_exposition(
+    world: &ScenarioWorld,
+    host: &str,
+    path: &str,
+) -> Vec<(String, String)> {
+    let mut results = Vec::new();
+    for node in world.cluster().running_node_ids() {
+        let response = world
+            .cluster()
+            .request_endpoint(&node, reqwest::Method::GET, host, path, None)
+            .await
+            .unwrap_or_else(|error| panic!("could not scrape {node}: {error}"));
+        assert_eq!(response.status(), reqwest::StatusCode::OK, "{node}");
+        assert_eq!(
+            response.headers()[reqwest::header::CONTENT_TYPE],
+            "text/plain; version=0.0.4; charset=utf-8",
+            "{node}"
+        );
+        let body = response.text().await.expect("the scrape body is UTF-8");
+        results.push((node, body));
+    }
+    results
+}
+
+#[then(
+    expr = "node {string} serves an empty Prometheus exposition for host {string} path {string}"
+)]
+async fn then_node_serves_an_empty_prometheus_exposition(
+    world: &mut ScenarioWorld,
+    node: String,
+    host: String,
+    path: String,
+) {
+    let node = expand_placeholders(world, &node);
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let response = world
+        .cluster()
+        .request_endpoint(&node, reqwest::Method::GET, &host, &path, None)
+        .await
+        .unwrap_or_else(|error| panic!("could not scrape {node}: {error}"));
+    assert_eq!(response.status(), reqwest::StatusCode::OK, "{node}");
+    assert_eq!(
+        response.headers()[reqwest::header::CONTENT_TYPE],
+        "text/plain; version=0.0.4; charset=utf-8",
+        "{node}"
+    );
+    let body = response.bytes().await.expect("the scrape body can be read");
+    assert!(body.is_empty(), "{node} answered with {body:?}");
+}
+
+#[then(
+    expr = "within {string} node {string} serves an empty Prometheus exposition for host {string} \
+            path {string}"
+)]
+async fn then_within_node_serves_an_empty_prometheus_exposition(
+    world: &mut ScenarioWorld,
+    timeout: String,
+    node: String,
+    host: String,
+    path: String,
+) {
+    let duration = parse_duration_text(&timeout).expect("valid timeout duration");
+    let deadline = Instant::now() + duration;
+    let node = expand_placeholders(world, &node);
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let last = match world
+            .cluster()
+            .request_endpoint(&node, reqwest::Method::GET, &host, &path, None)
+            .await
+        {
+            Ok(response) => {
+                let status = response.status();
+                let content_type = response
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .map(ToOwned::to_owned);
+                let body = response.text().await.unwrap_or_default();
+                if status == reqwest::StatusCode::OK
+                    && content_type.as_deref() == Some("text/plain; version=0.0.4; charset=utf-8")
+                    && body.is_empty()
+                {
+                    return;
+                }
+                format!("status={status} content_type={content_type:?} body={body:?}")
+            }
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            Instant::now() < deadline,
+            "node '{node}' did not serve an empty Prometheus exposition for host '{host}' path \
+             '{path}' within {timeout}; last answer: {last}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[then(
+    expr = "every running node serves an empty Prometheus exposition for host {string} path \
+            {string}"
+)]
+async fn then_every_running_node_serves_an_empty_prometheus_exposition(
+    world: &mut ScenarioWorld,
+    host: String,
+    path: String,
+) {
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    for (node, body) in scrape_running_nodes_prometheus_exposition(world, &host, &path).await {
+        assert!(body.is_empty(), "{node} answered with {body:?}");
+    }
+}
+
+#[then(
+    expr = "within {string} node {string} serves Prometheus exposition lines for host {string} \
+            path {string} and all other running nodes serve empty exposition"
+)]
+async fn then_specific_node_serves_prometheus_exposition_and_others_empty(
+    world: &mut ScenarioWorld,
+    timeout: String,
+    owner: String,
+    host: String,
+    path: String,
+    #[step] step: &Step,
+) {
+    let duration = parse_duration_text(&timeout).expect("valid timeout duration");
+    let deadline = Instant::now() + duration;
+    let owner = expand_placeholders(world, &owner);
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let expected: Vec<String> = expand_placeholders(world, docstring(step))
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let scrapes = scrape_running_nodes_prometheus_exposition(world, &host, &path).await;
+        let owner_matches = scrapes.iter().any(|(node, body)| {
+            node == &owner
+                && expected
+                    .iter()
+                    .all(|line| body.lines().any(|actual| actual == line))
+        });
+        let others_empty = scrapes
+            .iter()
+            .filter(|(node, _)| node != &owner)
+            .all(|(_, body)| body.is_empty());
+        if owner_matches && others_empty {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Prometheus exposition for host '{host}' path '{path}' did not match owner '{owner}' \
+             within {timeout}; expected {expected:?}, got {scrapes:?}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[then(expr = "node {string} answers {string} for host {string} path {string} with status {int}")]
+async fn then_node_answers_an_endpoint_request_with_status(
+    world: &mut ScenarioWorld,
+    node: String,
+    method: String,
+    host: String,
+    path: String,
+    status: u16,
+) {
+    let node = expand_placeholders(world, &node);
+    let method = method
+        .parse::<reqwest::Method>()
+        .expect("valid HTTP method");
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let response = world
+        .cluster()
+        .request_endpoint(&node, method.clone(), &host, &path, None)
+        .await
+        .unwrap_or_else(|error| panic!("could not send {method} to {node}: {error}"));
+    assert_eq!(response.status().as_u16(), status, "{method} on {node}");
+}
+
+#[then(
+    expr = "within {string} DESCRIBE EMITTER {string} on the leader node reports an owner other \
+            than {string} saved as placeholder {string}"
+)]
+async fn then_describe_emitter_reports_new_owner(
+    world: &mut ScenarioWorld,
+    timeout: String,
+    emitter: String,
+    previous_owner: String,
+    placeholder: String,
+) {
+    let duration = parse_duration_text(&timeout).expect("valid timeout duration");
+    let deadline = Instant::now() + duration;
+    let emitter = expand_placeholders(world, &emitter);
+    let previous_owner = expand_placeholders(world, &previous_owner);
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let leader = running_leader_node(world).await;
+        if let Ok(output) =
+            run_plexus_commands_on_node(world, &leader, &format!("DESCRIBE EMITTER {emitter};"))
+                .await
+            && let Some(owner) = described_owner(&output)
+            && owner != previous_owner
+        {
+            world.placeholders.insert(placeholder, owner.to_string());
+            world.last_command_output = Some(output);
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "DESCRIBE EMITTER {emitter} did not move off '{previous_owner}' within {timeout}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[then(expr = "every node answers {string} for host {string} path {string} with status {int}")]
 async fn then_every_node_answers_an_endpoint_request_with_status(
     world: &mut ScenarioWorld,

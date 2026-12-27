@@ -3752,7 +3752,7 @@ The front also serves a second token endpoint, `{{kafka_unexplained_token_url}}`
 admitted clients. It issues an admitted client the same token, and refuses any other client with
 an error body whose first byte is a zero byte, so the refusal's text is empty. A scenario admits
 its client only after it has started against that endpoint, to show that a client reports a
-refusal that gives no reason and signs in by itself, without `ALTER CLIENT`, once it is admitted.
+refusal that gives no reason and signs in by itself, without `ALTER KAFKA CLIENT`, once it is admitted.
 
 The attached- and detached-window Kafka acknowledgement scenarios create their input topic before
 `START` and observe the consumer group's membership and the ingestor's readiness before injecting

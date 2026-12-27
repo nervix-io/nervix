@@ -347,7 +347,7 @@ The rest of the graph is built with:
 
 - `CREATE DOMAIN`, `CREATE UNPACED DOMAIN`, `CREATE PACED DOMAIN`
 - `CREATE USER`
-- `CREATE <CONNECTOR> CLIENT`, such as `CREATE KAFKA CLIENT`, and `ALTER CLIENT`
+- `CREATE <CONNECTOR> CLIENT`, such as `CREATE KAFKA CLIENT`, and `ALTER <CONNECTOR> CLIENT`
 - `CREATE VHOST`
 - `CREATE HTTP ENDPOINT`
 - `CREATE WEBSOCKETS ENDPOINT`
@@ -931,18 +931,20 @@ namespace goes to the driver for the block that contains it.
 name and before the optional mount. See [Database Client Connection Pools](database-client-pools.md).
 `HTTP` and `CLICKHOUSE` clients accept `MAX REQUESTS <n>` in that position to limit simultaneous
 requests per node. See [Limiting active requests](database-client-pools.md#limiting-active-requests).
-`ALTER CLIENT`, `DROP CLIENT`, `SHOW CREATE CLIENT`, and `DESCRIBE CLIENT` address the client's name
-without a connector in their head. `DESCRIBE CLIENT <name>` reports the connector and the effective
+`DROP CLIENT`, `SHOW CREATE CLIENT`, and `DESCRIBE CLIENT` address the client's name
+without a connector in their head; `ALTER <CONNECTOR> CLIENT` repeats the client's connector. `DESCRIBE CLIENT <name>` reports the connector and the effective
 settings by block, marking declared defaults supplied for omitted keys. `SHOW CREATE CLIENT <name>`
 preserves the blocks and their authored settings. Both inspection commands redact confidential values.
 
 ### Altering client settings
 
-Use `ALTER CLIENT` to change individual settings in one or more blocks. After `SET`, write the
-blocks in the same order as in `CREATE CLIENT`. Include only the blocks you need to change.
+Use `ALTER <CONNECTOR> CLIENT` to change individual settings in one or more blocks. The statement
+repeats the client's connector kind, as `CREATE` does; applying it to a client of another connector
+is refused before anything is saved. After `SET`, write the blocks in the same order as in
+`CREATE <CONNECTOR> CLIENT`. Include only the blocks you need to change.
 
 ```plexus
-ALTER CLIENT kafka_main SET CONFIG { 'client.id' = 'orders-client' }
+ALTER KAFKA CLIENT kafka_main SET CONFIG { 'client.id' = 'orders-client' }
   INGESTOR { 'fetch.max.bytes' = '20971520' };
 ```
 
@@ -955,7 +957,7 @@ definition in effect.
 Use `SET MAX REQUESTS` to set a new positive request limit for a named `HTTP` or `CLICKHOUSE` client.
 
 ```plexus
-ALTER CLIENT partner SET MAX REQUESTS 4;
+ALTER HTTP CLIENT partner SET MAX REQUESTS 4;
 ```
 
 A committed alteration of a running client's settings follows the

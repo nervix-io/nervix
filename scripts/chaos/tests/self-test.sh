@@ -1127,6 +1127,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/relocated-chain-self-test.sh"
 "${script_dir}/moved-timers-self-test.sh"
 "${script_dir}/unplaced-reader-self-test.sh"
+"${script_dir}/prometheus-exposition-self-test.sh"
 "${script_dir}/observed-handoff-self-test.sh"
 "${script_dir}/moved-partition-self-test.sh"
 "${script_dir}/moved-rows-self-test.sh"

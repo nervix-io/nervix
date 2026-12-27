@@ -1655,6 +1655,14 @@ holds it for a retry, and the save cuts it as held work rather than waiting for 
 attached upstream ingestor may replay after restart, including a batch whose application effect
 happened but whose ACK was lost. No durable consumer cursor is restored.
 
+A `PROMETHEUS EXPOSITION` emitter finishes with `NothingHeld` during node drain, stop, or domain
+teardown, because each publish updates its in-memory series and republishes its snapshot before
+returning. Closing the emitter clears its published snapshot and unregisters its collector from the
+endpoint's exposition registry before subsequent scrapes read it, so a scrape never observes a
+family of an emitter that ended. Series are not persisted across failover or restart: the new owner
+and a restarted domain start from empty (counters reset to zero), and a restarted non-owner answers
+`503` before routes install and an empty `200` exposition afterwards.
+
 An HTTP emitter force-flushes its collected records into one request per eligible record, then
 waits for each request's answer: its complete final response headers, or its whole body where an
 `ON RESPONSE` arm tests it, judged by those arms. A request on the wire runs to its outcome,

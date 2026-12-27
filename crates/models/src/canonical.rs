@@ -1825,7 +1825,11 @@ impl AlterClient {
             }
         };
         Ok(clause_statement(
-            format!("ALTER CLIENT {}", self.client.as_str()),
+            format!(
+                "ALTER {} CLIENT {}",
+                self.connector.keyword(),
+                self.client.as_str()
+            ),
             clauses,
         ))
     }
