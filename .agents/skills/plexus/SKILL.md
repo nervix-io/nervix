@@ -1460,6 +1460,9 @@ and [Cryptography → Password Credentials](../../../docs/src/cryptography.md#pa
 Use the committed cluster setting for creation cost; preserve the documented startup, replay and restore rules.
 Give `CREATE USER` and `--initial-user-password` a password of at least 15 characters and at most 128
 bytes, the [password profile](../../../docs/src/cryptography.md#the-password-profile); Nervix refuses any other.
+Prefer interactive entry over TLS rather than shell arguments, source files, or `?auth=` browser URLs;
+`nervix-cli` and the web console omit password-bearing commands from REPL history and redact passwords in
+diagnostics, previews, and autocomplete.
 
 For node CPU semaphore permits, memory ceilings, native runtime threads and derived
 watermarks, read [Node Settings → Execution Capabilities](../../../docs/src/node-settings.md#execution-capabilities)

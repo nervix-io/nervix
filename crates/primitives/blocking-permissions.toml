@@ -127,7 +127,7 @@ reason = "The CLI is not a node and has no executor; its printer blocks on the t
 bound = "One completion at a time, only while the operator waits at the prompt: each page of suggestions is one read-only request that ends by the client's retry deadline, and a continuation the server repeats ends the completion."
 items = ["task::block_in_place"]
 owner = "The CLI's completion prompt."
-path = "crates/nervix-cli/src/main.rs"
+path = "crates/nervix-cli/src/completion.rs"
 reason = "The CLI is not a node and has no executor. Its line editor asks for completions synchronously on the thread that runs the CLI's main task and reads the terminal, so the prompt leaves the runtime's context on that thread and waits there for one completion request while the runtime's workers keep the session running."
 
 [[permission]]
@@ -449,7 +449,7 @@ reason = "Test participants exercise this owner concurrently outside a node exec
 bound = "Each test or model creates its fixed finite participants for one case and joins them before it returns; modeled exploration and its watchdog use the registered runner bounds."
 items = ["thread::spawn"]
 owner = "Materialized-state publication Shuttle checks."
-path = "src/runtime/materialized_state.rs"
+path = "src/runtime/materialized_state_tests.rs"
 reason = "Test participants exercise this owner concurrently outside a node executor; model participants use the selected scheduler."
 
 [[permission]]

@@ -452,6 +452,14 @@ Plexus formatter, CLI and diagnostic report tool those cases use. The paced-driv
 Rust driver and Python package prerequisites in the full `tests-deps` path. Arguments after the
 focused recipe, including a quoted scenario name, reach the same scenario runner intact.
 
+`just test-prometheus-exposition` runs all three Prometheus exposition features together
+(`prometheus_exposition_endpoint.feature`, `prometheus_exposition_emitter.feature`, and
+`prometheus_exposition_lifecycle.feature`) through the ordinary in-process harness on one- and
+three-node clusters with zero retries, using the same build prerequisites and positional argument
+forwarding. It covers endpoint publication and TLS scrapes, counter/gauge/histogram families,
+`MAX SERIES` and label validation, and owner failover, drain, `ALTER`, `DROP`, `STOP`/`START`,
+restart, and `DESCRIBE EMITTER` series reporting.
+
 `just test-restore-codec-replies` prepares the server assets, CLI and diagnostic reporter and runs
 only the restore reply rejection feature with the ordinary scenario runner. It forwards caller
 arguments by the same quoting rule. The bounded peer forwards the original upload to a real node,

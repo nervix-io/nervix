@@ -58,6 +58,7 @@ Usage:
   just chaos run replaced-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run returned-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run restarted-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run blocked-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run replaced-state --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run wasm-replica-loss --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run wasm-reset-owner-loss --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -80,6 +81,7 @@ Usage:
   just chaos run new-keys --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run late-switch --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run grown-topic --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run second-growth --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run twice-grown-topic --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run grown-timers --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run restarted-partition --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -336,6 +338,9 @@ restarted-replica  A replica that starts without a link to the leader, tells the
                    and of a source's position that it can't take their copies yet, and is
                    restarted before it can take that back, and the loss of the owner after that,
                    judged by exact ledgers of the window and of the source (three-node)
+blocked-replica  A materialized relay with two replicas whose link to one replica is cut while the
+                 other replica still reaches both, followed by new rows and SIGKILL of the owner,
+                 judged strictly on the newest row recalled after failover (three-node)
 replaced-state  A window whose readings get a field and lose it again while the domain runs, a
                 deduplicator that gets another key, an inferencer bound to another version of its
                 model and a guest whose state is reset, whose node is killed after that, so their
@@ -419,6 +424,11 @@ grown-topic  A Kafka topic that gets more partitions, and then the orders of 64 
              former and their new partition side by side, judged strictly: Nervix still remembers the
              first order and the row of every customer, every new order is delivered exactly once and
              the change of the partition count ends (one-node, three-node by default)
+second-growth  A Kafka topic that grows twice (4 -> 8 -> 12) while 64 customers are active in both
+             their former and their new partition after the first growth, judged strictly: the third
+             partition goes on at once from the new-partitioning branch without waiting for TTL,
+             drops repeated orders, reads its materialized row, and ends the change (one-node,
+             three-node by default)
 twice-grown-topic  A Kafka topic that grows twice (4 -> 8 -> 16) while 64 customers move to a second
                    partition and a third partition overtakes them, judged strictly: the second
                    partition keeps each customer's first order and row, every new order is delivered
@@ -551,13 +561,13 @@ case "${command_name}" in
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | stopped-poll | alteration-handover | key-failures | correlator-comparison | correlator-takeover | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | twice-grown-topic | grown-timers | restarted-partition | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows | crowded-links | crowded-sender)
+            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | stopped-poll | alteration-handover | key-failures | correlator-comparison | correlator-takeover | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | second-growth | twice-grown-topic | grown-timers | restarted-partition | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows | crowded-links | crowded-sender)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             slow-replica | interrupted-copy | stale-claim | interrupted-takeover | long-catalog)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            restarted-replica)
+            restarted-replica | blocked-replica)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             hostname-handover)

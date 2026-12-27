@@ -101,6 +101,38 @@ pub struct InheritedPartitionOrigin {
     pub unit: Unit,
 }
 
+/// How a unit came to hold its copy of an inherited branch key in its origin's partition epoch.
+///
+/// After a topic grows a first time, one key can become active in both its former partition and
+/// its new partition, both carrying origins of that same epoch. After a second growth, a third
+/// partition ranks same-epoch copies by this standing (`Claimed > Begun > Retained`) so it
+/// always continues from the new-partitioning branch of the first growth:
+/// - `Claimed`: this unit took the copy over from another partition during that epoch.
+/// - `Begun`: this unit began a fresh copy during that epoch.
+/// - `Retained`: this unit already held the copy from an earlier epoch and confirmed it in place.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub enum InheritedCopyStanding {
+    #[default]
+    Retained,
+    Begun,
+    Claimed,
+}
+
 /// The complete enumerable set a broker reported. Partitioned topics name the consecutive
 /// coordinates from zero to their count; an unpartitioned topic has one external coordinate.
 #[derive(

@@ -164,7 +164,7 @@ fn token_span_to_source_span_handles_empty_and_out_of_bounds_ranges() {
 #[test]
 fn format_parse_error_preserves_custom_messages() {
     let err: ParseError<'_> = chumsky::error::Rich::custom((2..4).into(), "custom failure");
-    assert_eq!(format_parse_error(&err), "custom failure");
+    assert_eq!(format_parse_error(&err, false), "custom failure");
 }
 
 /// The filter `source` writes before its last word, when the filter's region ends right in

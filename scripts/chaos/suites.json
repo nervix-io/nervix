@@ -314,6 +314,13 @@
           "run": ["restarted-replica"]
         },
         {
+          "id": "blocked-replica",
+          "shard": 10,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of one unreachable replica stalling checkpoint offers to another healthy replica",
+          "run": ["blocked-replica"]
+        },
+        {
           "id": "moved-partition",
           "shard": 8,
           "budget_minutes": 12,
@@ -499,6 +506,13 @@
           "budget_minutes": 12,
           "note": "the chaos reproduction of Branch Ownership 24; budget estimated before the first CI measurement",
           "run": ["grown-topic", "--nodes", "3"]
+        },
+        {
+          "id": "second-growth",
+          "shard": 2,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Branch Ownership 26; budget estimated before the first CI measurement",
+          "run": ["second-growth", "--nodes", "3"]
         },
         {
           "id": "twice-grown-topic",

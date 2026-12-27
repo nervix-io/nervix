@@ -753,6 +753,16 @@ test-endpoint-heads *args: build-deps build-plexus-format build-test-cli build-d
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- --input 'tests/features/runtime/{kinded_endpoint_heads,prometheus_exposition_endpoint}.feature' {{ quote(args) }}
 
+# Qualify all three Prometheus exposition features together (endpoint, emitter, lifecycle) with zero retries.
+[positional-arguments]
+test-prometheus-exposition *args: build-deps build-plexus-format build-test-cli build-deadlock-report
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- \
+        --input {{ quote(justfile_directory() / "tests/features/{runtime/prometheus_exposition_endpoint,runtime/prometheus_exposition_emitter,cluster/prometheus_exposition_lifecycle}.feature") }} \
+        --retry 0 "$@"
+
 # Qualify live outward TLS policy without preparing unrelated paced client drivers.
 test-outward-tls-policy *args: build-deps build-plexus-format build-test-cli build-deadlock-report
     #!/usr/bin/env bash
@@ -2656,7 +2666,7 @@ test-password-scenarios build="ordinary" *args: build-deps build-plexus-format b
     ORT_DYLIB_PATH="$({{ scenario_onnxruntime_path_command(build) }})"
     export ORT_DYLIB_PATH
     cargo test --package nervix-scenarios --test scenarios {{ server_build_features(build) }} -- \
-        --input {{ quote(justfile_directory() / "tests/features/{cluster/password_credentials,cluster/password_profile,cluster/authentication,runtime/client_traffic}.feature") }} \
+        --input {{ quote(justfile_directory() / "tests/features/{cluster/password_credentials,cluster/password_profile,cluster/password_privacy,cluster/authentication,runtime/client_traffic}.feature") }} \
         {{ quote(args) }}
 
 # Run the node transport's production owners and their protocol fixtures.
@@ -6240,6 +6250,12 @@ test-chaos-returned-replica:
 test-chaos-restarted-replica:
     exec bash scripts/chaos/tests/restarted-replica-self-test.sh
 
+# Run the blocked-replica option checks, its record generator, expected recall derivation, node
+# role assignment, two-replica status matching and strict verdict without the other external
+# harness checks.
+test-chaos-blocked-replica:
+    exec bash scripts/chaos/tests/blocked-replica-self-test.sh
+
 # Run the replaced-state option checks, its record generator, the parts it gives the nodes, the
 # statements that place its graph and replace every state, its expected results and its strict verdict
 # without the other external harness checks.
@@ -6364,6 +6380,10 @@ test-chaos-late-switch:
 # external harness checks; rendering the overlay needs the Compose plugin but no daemon.
 test-chaos-grown-topic:
     exec bash scripts/chaos/tests/grown-topic-self-test.sh
+
+# Run the second-growth option checks, record generator, and strict verdict checks.
+test-chaos-second-growth:
+    exec bash scripts/chaos/tests/second-growth-self-test.sh
 
 # Run the twice-grown-topic option checks, its record generator, what it reads from a description of
 # the parametrizer across two growths and its strict verdict without the other external harness checks.
