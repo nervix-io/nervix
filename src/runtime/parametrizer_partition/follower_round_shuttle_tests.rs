@@ -476,7 +476,7 @@ fn a_takeover_while_a_node_with_state_is_out_of_reach() {
             let nodes = nodes.clone();
             async move { nodes.be_out_of_reach_for_a_moment().await }
         });
-        let claimed = owner.admit_claimed(ordered(&moving.key), at(1), 1, moving.holder);
+        let claimed = owner.admit_claimed(ordered(&moving.key), at(1), 1, vec![moving.holder]);
         nodes
             .home
             .publish_table(&mut owner, Some(&claimed), &way)
