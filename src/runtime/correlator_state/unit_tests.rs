@@ -219,8 +219,8 @@ impl TakingOver {
                 incarnation: left.incarnation,
             });
         }
-        let list =
-            encode_branch_lru_snapshot(&listed).assured("a unit's list of its branches encodes");
+        let list = encode_branch_lru_snapshot(&listed, None)
+            .assured("a unit's list of its branches encodes");
         let placement = branch_lru_placement(&self.runtime, &self.domain, &self.template)
             .assured("the unit's list has a place in the store");
         store
