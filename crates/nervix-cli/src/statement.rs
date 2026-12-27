@@ -101,10 +101,11 @@ impl OutcomeRecord {
 }
 
 /// A statement whose outcome did not arrive when the REPL last ran it, kept so that running it
-/// again repeats it rather than starting another command.
+/// again repeats it rather than starting another command. Stores only a session-keyed digest of
+/// the submitted text so plaintext credentials are not retained beside the execution handle.
 struct UncertainStatement {
-    /// The statement as it was submitted, without the whitespace around it.
-    text: String,
+    /// Session-keyed HMAC-SHA-256 tag of the submitted statement without surrounding whitespace.
+    tag: [u8; nervix_crypto::mac::TAG_LEN],
     execution: ExecutionHandle,
 }
 
@@ -112,15 +113,18 @@ struct UncertainStatement {
 pub(super) struct StatementRunner {
     source: StatementSource,
     repetition: Repetition,
+    retry_key: nervix_crypto::mac::LookupKey,
     uncertain: Option<UncertainStatement>,
 }
 
 impl StatementRunner {
     /// A runner for the statements typed at the REPL's prompt.
     pub(super) fn at_prompt() -> Self {
+        let secret = nervix_crypto::secret::SecretBytes::random();
         Self {
             source: StatementSource::Prompt,
             repetition: Repetition::default(),
+            retry_key: nervix_crypto::mac::LookupKey::new(&secret),
             uncertain: None,
         }
     }
@@ -128,11 +132,17 @@ impl StatementRunner {
     /// A runner for the one statement `--command` or a subcommand sends, repeated under
     /// `repetition` when the operator passed one back.
     pub(super) fn for_arguments(repetition: Repetition) -> Self {
+        let secret = nervix_crypto::secret::SecretBytes::random();
         Self {
             source: StatementSource::Arguments,
             repetition,
+            retry_key: nervix_crypto::mac::LookupKey::new(&secret),
             uncertain: None,
         }
+    }
+
+    fn statement_tag(&self, query: &str) -> [u8; nervix_crypto::mac::TAG_LEN] {
+        self.retry_key.tag(query.trim().as_bytes())
     }
 
     /// Runs `query`, prints its outcome, and returns how it ended. At the prompt a failed request
@@ -162,7 +172,7 @@ impl StatementRunner {
         };
         if let (RunEnd::Uncertain, OutcomeRecord::Kept) = (end, record) {
             self.uncertain = Some(UncertainStatement {
-                text: query.trim().to_string(),
+                tag: self.statement_tag(&query),
                 execution,
             });
         }
@@ -175,7 +185,11 @@ impl StatementRunner {
     async fn execution_for(&mut self, client: &Client, query: &str) -> ExecutionHandle {
         if let Some(uncertain) = self.uncertain.take() {
             let domain = client.domain().await;
-            if uncertain.text == query.trim() && uncertain.execution.domain() == domain.as_ref() {
+            if self
+                .retry_key
+                .verify(query.trim().as_bytes(), &uncertain.tag)
+                && uncertain.execution.domain() == domain.as_ref()
+            {
                 let repeated = uncertain.execution;
                 if parse_upload_resource_query(query).is_ok() {
                     emit_terminal_line(format!(
@@ -748,9 +762,20 @@ pub(super) fn human_bytes(bytes: u64) -> String {
 }
 
 pub(super) fn print_diagnostics(source_id: &str, source: &str, diagnostics: &[Diagnostic]) {
+    let redacted = nervix_plexus::user::redact_user_passwords(source);
+    let safe_source = if redacted.whole_submission_redacted() {
+        ""
+    } else {
+        redacted.text()
+    };
     let config = Config::default().with_index_type(IndexType::Byte);
     for diagnostic in diagnostics {
-        let report = match diagnostic_range(source, diagnostic.span) {
+        let range = if redacted.whole_submission_redacted() {
+            None
+        } else {
+            diagnostic_range(safe_source, diagnostic.span)
+        };
+        let report = match range {
             Some(range) => Report::build(ReportKind::Error, (source_id, range.clone()))
                 .with_config(config)
                 .with_message("server parse error")
@@ -769,7 +794,7 @@ pub(super) fn print_diagnostics(source_id: &str, source: &str, diagnostics: &[Di
                 .finish(),
         };
 
-        if let Err(err) = report.eprint((source_id, Source::from(source))) {
+        if let Err(err) = report.eprint((source_id, Source::from(safe_source))) {
             eprintln!("failed to render diagnostic: {err}");
         }
     }

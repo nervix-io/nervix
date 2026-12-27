@@ -106,8 +106,15 @@ reads credentials from that query parameter or the login form. An `Authorization
 authenticates the server's console requests, but supplying it when loading the page does not sign
 the browser app in; the page still shows its login form.
 
-The query parameter puts credentials into browser history and server access logs, so prefer the
-login form for anything but a local cluster.
+The query parameter puts the encoded login token into browser history, bookmarks, screenshots, and
+server access logs, so prefer the interactive login form over HTTPS (`--web-console-https-listen-addr`)
+for anything beyond a local cluster.
+
+In the browser REPL, commands that enter a user password position (valid, unfinished, malformed, or
+mixed) are omitted from `ArrowUp` command history, echoed in the terminal with `<redacted>` instead
+of the password, never persisted across page reloads or browser storage, and never sent raw in
+autocomplete requests. Error diagnostics redact password spans or omit the source excerpt when the
+password boundary cannot be recovered.
 
 ## Layout
 

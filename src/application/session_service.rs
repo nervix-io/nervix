@@ -331,11 +331,21 @@ pub(in crate::application) fn error_response(
 pub(in crate::application) fn rejected_source_response(
     rejection: &ParseFromSourceError,
 ) -> CommandResult {
-    match rejection {
-        ParseFromSourceError::Lex { diagnostics, .. } => error_response("lex error", diagnostics),
-        ParseFromSourceError::Parse { diagnostics, .. } => {
-            error_response("parse error", diagnostics)
-        }
+    let kind = match rejection {
+        ParseFromSourceError::Lex { .. } => "lex error",
+        ParseFromSourceError::Parse { .. } => "parse error",
+    };
+    if !rejection.source_text().is_empty() {
+        return error_response(kind, rejection.diagnostics());
+    }
+    let diagnostics = rejection
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| CommandDiagnostic::unlocated(diagnostic.message.clone()))
+        .collect();
+    CommandResult {
+        diagnostics,
+        ..CommandResult::new(CommandDisposition::Failed, kind.to_string())
     }
 }
 
@@ -448,7 +458,11 @@ pub(in crate::application) fn find_identifier_span(
     query: &str,
     identifier: &ModelName,
 ) -> Option<std::ops::Range<usize>> {
-    let tokens = lex(query).ok()?;
+    let redacted = nervix_plexus::user::redact_user_passwords(query);
+    if redacted.whole_submission_redacted() {
+        return None;
+    }
+    let tokens = lex(redacted.text()).ok()?;
     tokens.into_iter().find_map(|spanned| match spanned.token {
         Token::Word(Word::KnownWord { raw, .. }) | Token::Word(Word::UnknownWord(raw))
             if raw.eq_ignore_ascii_case(identifier.as_str()) =>
@@ -1539,6 +1553,14 @@ impl SessionServiceImpl {
         let revision_before = self.inner.consensus.current_revision().await;
         let page_basis = CompletionPageBasis::new(&req, revision_before);
         let cursor = req.cursor();
+        if nervix_plexus::user::redact_user_passwords_for_completion(req.input(), cursor).is_none()
+        {
+            return SuggestOutcome {
+                status: SuggestionStatus::Ready,
+                continuation: None,
+                suggestions: Vec::new(),
+            };
+        }
         let domain = req.domain().cloned();
         let queued = match self
             .queued_configuration(session.binding(), domain.as_ref())
