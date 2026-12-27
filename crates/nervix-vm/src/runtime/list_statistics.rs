@@ -41,11 +41,13 @@ use arrow_schema::{DataType, TimeUnit};
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::{ApproxInto as _, CheckedApproxInto as _};
+use nervix_models::DecimalType;
 use nervix_simd_kernels::{QuantileRank, RunValidity};
 
 use super::{ListColumn, collection_backing_mismatch};
 use crate::{
     batch::TypedArray,
+    conversion::ClosestFloat,
     error::{FloatOperation, RowErrors, RuntimeError, SideError, SideErrorReason},
     list_statistics::{
         FloatListStatistic, ListDispersion, ListExtremum, ListQuantile, ListStatistic,
@@ -116,20 +118,48 @@ pub(super) fn execute_list_statistic(
     match statistic {
         ListStatistic::Dispersion(dispersion) => {
             let failures = RowFailures::new(dispersion.float_statistic(), row_errors, span);
-            let output = with_numeric_element!(
-                list,
-                Element => dispersion_of::<Element>(list, dispersion, failures),
-                other => Err(non_numeric_element(operation, other))
-            )?;
+            let output = match list.element_data_type() {
+                DataType::Decimal128(_, _) => {
+                    let closest = decimal_closest(list.element_data_type());
+                    dispersion_of_mapped::<Decimal128Type>(list, dispersion, failures, |value| {
+                        closest.convert_i128(value)
+                    })
+                }
+                DataType::Decimal256(_, _) => {
+                    let closest = decimal_closest(list.element_data_type());
+                    dispersion_of_mapped::<Decimal256Type>(list, dispersion, failures, |value| {
+                        closest.convert_f64(value)
+                    })
+                }
+                _ => with_numeric_element!(
+                    list,
+                    Element => dispersion_of::<Element>(list, dispersion, failures),
+                    other => Err(non_numeric_element(operation, other))
+                ),
+            }?;
             Ok(TypedArray::Float64(output))
         }
         ListStatistic::Quantile(quantile) => {
             let failures = RowFailures::new(quantile.float_statistic(), row_errors, span);
-            let output = with_numeric_element!(
-                list,
-                Element => quantile_of::<Element>(list, quantile, failures),
-                other => Err(non_numeric_element(operation, other))
-            )?;
+            let output = match list.element_data_type() {
+                DataType::Decimal128(_, _) => {
+                    let closest = decimal_closest(list.element_data_type());
+                    quantile_of_mapped::<Decimal128Type>(list, quantile, failures, |value| {
+                        closest.convert_i128(value)
+                    })
+                }
+                DataType::Decimal256(_, _) => {
+                    let closest = decimal_closest(list.element_data_type());
+                    quantile_of_mapped::<Decimal256Type>(list, quantile, failures, |value| {
+                        closest.convert_f64(value)
+                    })
+                }
+                _ => with_numeric_element!(
+                    list,
+                    Element => quantile_of::<Element>(list, quantile, failures),
+                    other => Err(non_numeric_element(operation, other))
+                ),
+            }?;
             Ok(TypedArray::Float64(output))
         }
         ListStatistic::ExtremeIndex(extremum) => Ok(TypedArray::Int64(extreme_positions(
@@ -292,6 +322,95 @@ impl<'a> RowFailures<'a> {
         self.non_finite_result(row);
         None
     }
+}
+
+/// The `ClosestFloat` converter for a validated decimal list element type.
+fn decimal_closest(data_type: &DataType) -> ClosestFloat {
+    ClosestFloat::new(
+        DecimalType::of_arrow(data_type)
+            .verified("decimal list elements carry validated precision and scale")
+            .digits(),
+    )
+}
+
+/// A variance or standard deviation of each list whose elements convert to finite `F64` via
+/// `to_f64` (used for `DECIMAL128` and `DECIMAL256`, every valid value of which is finite).
+fn dispersion_of_mapped<T: ArrowPrimitiveType>(
+    list: ListColumn<'_>,
+    dispersion: ListDispersion,
+    mut failures: RowFailures<'_>,
+    to_f64: impl Fn(T::Native) -> f64,
+) -> error_stack::Result<Float64Array, RuntimeError> {
+    let elements = Elements::<T>::of(list)?;
+    let mut output = Vec::with_capacity(list.len());
+    for row in 0..list.len() {
+        if list.is_null(row) {
+            output.push(None);
+            continue;
+        }
+        let range = list.value_range(row);
+        let moments = nervix_simd_kernels::moments(
+            elements.slice(range.clone()),
+            elements.validity_from(range.start),
+            &to_f64,
+        );
+        let Some(variance) = moments.variance(dispersion.estimator()) else {
+            output.push(None);
+            continue;
+        };
+        output.push(failures.finite(row, dispersion.from_variance(variance)));
+    }
+    Ok(Float64Array::from(output))
+}
+
+/// The exact quantile of each list whose elements order directly by their native values and
+/// convert to finite `F64` via `to_f64` (`DECIMAL128` and `DECIMAL256`).
+fn quantile_of_mapped<T: ArrowPrimitiveType>(
+    list: ListColumn<'_>,
+    quantile: ListQuantile,
+    mut failures: RowFailures<'_>,
+    to_f64: impl Fn(T::Native) -> f64,
+) -> error_stack::Result<Float64Array, RuntimeError> {
+    let elements = Elements::<T>::of(list)?;
+    let percentile = quantile.percentile().value();
+    let mut present = Vec::new();
+    let mut output = Vec::with_capacity(list.len());
+    for row in 0..list.len() {
+        if list.is_null(row) {
+            output.push(None);
+            continue;
+        }
+        let range = list.value_range(row);
+        present.clear();
+        let validity = elements.validity_from(range.start);
+        for (offset, value) in elements.slice(range).iter().enumerate() {
+            if validity.contains(offset) {
+                present.push(*value);
+            }
+        }
+        let count: u64 = present.len().arch_into();
+        let Some(rank) = QuantileRank::new(percentile, count) else {
+            output.push(None);
+            continue;
+        };
+        let lower_rank = list_rank(rank.lower());
+        let upper_rank = list_rank(rank.upper());
+        let (_, lower, above) =
+            present.select_nth_unstable_by(lower_rank, |left, right| left.compare(*right));
+        let lower = *lower;
+        let value = if upper_rank == lower_rank {
+            to_f64(lower)
+        } else {
+            let upper = above
+                .iter()
+                .copied()
+                .min_by(|left, right| left.compare(*right))
+                .verified("an upper rank above the lower one lies inside the list");
+            rank.interpolate(to_f64(lower), to_f64(upper))
+        };
+        output.push(failures.finite(row, value));
+    }
+    Ok(Float64Array::from(output))
 }
 
 /// A variance or standard deviation of each list, from the centered moments the window statistics
