@@ -1025,7 +1025,7 @@ impl BranchRuntime {
     }
 
     fn rebind_input_origin(&mut self, key: &Option<BranchKey>) {
-        if BranchKey::same_origin(&self.key, key) {
+        if !BranchKey::replaces_origin(&self.key, key) {
             return;
         }
         self.key = key.clone();
@@ -1611,7 +1611,7 @@ impl BranchExecutionRuntime {
                     .is_some_and(|transition| transition.needs_key_lookup()))
                 && instances
                     .stored_key(&key)
-                    .is_some_and(|stored| !BranchKey::same_origin(stored, &key))
+                    .is_some_and(|stored| BranchKey::replaces_origin(stored, &key))
             {
                 instances.replace_key(key.clone());
             }
