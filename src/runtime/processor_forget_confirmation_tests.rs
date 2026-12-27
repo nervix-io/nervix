@@ -428,7 +428,8 @@ async fn a_key_confirmed_while_a_forget_waits_for_its_save_is_found_here_no_long
         epoch,
         named("node-1"),
     );
-    own_partition.replace(1, [(inherited_tenant_key("kept", 1, epoch), 4)]);
+    let kept_now = inherited_tenant_key("kept", 1, epoch);
+    own_partition.replace(1, [(kept_now.clone(), 4)]);
     let [given_away, kept] = ["given_away", "kept"]
         .map(|name| inherited_tenant_key(name, 1, PartitionEpochNumber::FIRST));
     let restored = unit
@@ -443,11 +444,11 @@ async fn a_key_confirmed_while_a_forget_waits_for_its_save_is_found_here_no_long
     );
 
     assert!(
-        holder.admit(&kept, 20).is_none(),
+        holder.admit(&kept_now, 20).is_none(),
         "the record waits until the holder knows where its key lies"
     );
     let located = holder.progress(ClaimProgress::Located {
-        key: kept.clone(),
+        key: kept_now,
         result: Ok(Some(LocatedKey::only_in(HOLDER))),
         offer: None,
     });

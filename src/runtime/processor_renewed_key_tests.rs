@@ -524,6 +524,106 @@ async fn a_claimant_whose_partition_began_the_key_anew_takes_no_branch_of_the_fo
     );
 }
 
+/// A branch that still carries its pre-growth origin can emit a timer row into a downstream
+/// processor unit after the topic grew. The row runs in the branch, and the unit keeps listing the
+/// branch for a claimant instead of confirming it in the former partition.
+#[nervix_primitives::test]
+async fn an_earlier_epoch_row_runs_in_the_former_processor_unit_without_confirming_the_key() {
+    let mut unit = RepartitionedUnit::holder(SNAPSHOTS_LATER);
+    unit.follow_grown_topic().await;
+    let epoch = unit.transition.epoch;
+    for other in RepartitionedUnit::partitions() {
+        if other != HOLDER {
+            unit.install_partition(other, None);
+        }
+    }
+    let former_key = inherited_tenant_key("beta", 1, PartitionEpochNumber::FIRST);
+    let former = unit.runtime.install_test_owned_branch_partition_of_epoch(
+        &unit.domain,
+        &unit.transition.parametrizer,
+        HOLDER,
+        epoch,
+        named("node-1"),
+    );
+    let incarnation = former
+        .place(&former_key, Timestamp::from_unix_nanos(1_000))
+        .await;
+
+    unit.own_checkpoints();
+    let held = OpenBranch {
+        key: Some(former_key.clone()),
+        incarnation,
+        latency: 10,
+    };
+    unit.fixture
+        .store_checkpoints(&unit.runtime, &unit.domain, 5, &[held])
+        .await;
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = unit.start(&input).await;
+    processor
+        .until_it_runs(&[(Some(former_key.clone()), incarnation)])
+        .await;
+
+    let done = unit.send(&input, &former_key, 20).await;
+    processor
+        .checkpoint()
+        .await
+        .expect("the processor checkpoints its branches");
+    report(
+        &processor,
+        ClaimProgress::Located {
+            key: former_key.clone(),
+            result: Ok(Some(LocatedKey::only_in(HOLDER))),
+            offer: None,
+        },
+    )
+    .await;
+    assert_eq!(
+        timeout(WAIT, done.wait())
+            .await
+            .expect("the earlier-epoch timer row runs in the branch"),
+        crate::runtime_ack::AckOutcome::Ack,
+        "the earlier-epoch timer row completes"
+    );
+
+    // The claimant's partition now takes beta over, and its processor unit claims the branch from
+    // this unit. Because the earlier-epoch row did not confirm beta here, the unit still lists and
+    // releases it.
+    let current_key = inherited_tenant_key("beta", 5, epoch);
+    unit.install_partition(CLAIMANT, [(current_key, incarnation)]);
+    former.replace(2, []);
+    let holding_unit = DomainNodeUnitRef::new(
+        unit.fixture.template.owner.node.in_domain(&unit.domain),
+        HOLDER,
+    );
+    let holdings = unit
+        .runtime
+        .unit_holdings(&holding_unit)
+        .expect("the holding unit publishes its holdings");
+    assert_eq!(
+        holdings.misplaced.len(),
+        1,
+        "an earlier-epoch row must leave the branch listed for claimants"
+    );
+    let released = unit
+        .answer_claimant(&processor, &former_key, |reply| HolderStep::Release {
+            time: PartitionReleaseTime::WorkFinished,
+            reply,
+        })
+        .await;
+    assert!(
+        matches!(
+            &released,
+            Ok(PartitionClaimOutcome::Released {
+                key: ReleasedKey::Branch(branch),
+                ..
+            }) if branch.incarnation == incarnation
+        ),
+        "the unit still releases the branch to a claimant after an earlier-epoch row: {released:?}"
+    );
+    processor.stop().await;
+}
+
 /// Across two topic growths a third partition can begin a fresh branch while the first partition
 /// still holds the branch that the second partition took over. Neither a release nor a forget from
 /// the third partition may take or delete that branch, and the first partition keeps listing it so

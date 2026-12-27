@@ -1251,7 +1251,18 @@ impl MaterializedPartitionMoves {
         };
         match self.claimant.located(key, holder) {
             CatalogResolution::Begin { key, inputs } => {
-                self.holdings.confirmed_here(&Some(key.clone()));
+                let confirms = !self.transition.needs_key_lookup()
+                    || key.is_of_epoch(self.transition.epoch)
+                    || inputs.iter().any(|parked| {
+                        parked
+                            .batch
+                            .key
+                            .as_ref()
+                            .is_some_and(|key| key.is_of_epoch(self.transition.epoch))
+                    });
+                if confirms {
+                    self.holdings.confirmed_here(&Some(key.clone()));
+                }
                 settled.batches.extend(inputs);
                 if !outdated.is_empty() {
                     let copies = LocatedKey {
@@ -2778,11 +2789,16 @@ mod tests {
             (following_a_topic(transition().unit), StateOrigin::Own),
             (transition(), StateOrigin::Unknown),
         ] {
+            let key = if transition.needs_key_lookup() {
+                crate::runtime::test_fixtures::inherited_tenant_key("beta", 1, transition.epoch)
+            } else {
+                beta.clone().assured("the test key is one branch's")
+            };
             let mut unit = Holder::in_transition(transition).await;
             assert_eq!(unit.origin_of(&beta), Some(StateOrigin::Unknown));
 
             let located = RowClaimProgress::Located {
-                key: beta.clone().assured("the test key is one branch's"),
+                key,
                 result: Ok(None),
             };
             unit.moves

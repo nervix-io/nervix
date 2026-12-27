@@ -854,6 +854,8 @@ enum FormerBranch {
     /// In unit 1, whose partition kept it for an older record. For a newer one, unit 5's partition
     /// has begun the key anew.
     Kept,
+    /// Still pending in unit 1 with its pre-growth origin; no current-epoch record has settled it.
+    Pending,
 }
 
 /// Unit 1 of a parametrizer that inherits its partitions, whose number grew from four to eight. It
@@ -906,6 +908,10 @@ async fn prepare_inherited_holder(
             FormerBranch::Kept => {
                 named_by_holder.push((here, FORMER_LIFETIME));
                 named_by_claimant.push((there, begun_anew));
+            }
+            FormerBranch::Pending => {
+                let pending = inherited_tenant_key(name, 1, PartitionEpochNumber::FIRST);
+                named_by_holder.push((pending, FORMER_LIFETIME));
             }
         }
     }
