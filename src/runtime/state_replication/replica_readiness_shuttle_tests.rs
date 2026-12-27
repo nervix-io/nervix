@@ -141,7 +141,7 @@ impl Pair {
 
     /// The owner has a newer copy, and offers it to its replica.
     fn offer(self: &StdArc<Self>, revision: u64) {
-        if let Some(announcer) = self.replication.offer(revision) {
+        for announcer in self.replication.offer(revision, || BTreeSet::from([replica()])) {
             self.announce(announcer);
         }
     }
@@ -153,11 +153,10 @@ impl Pair {
             .assured("an owner of these models is in a history from the start");
         let pair = self.clone();
         drop(self.tasks.spawn(async move {
-            while let AnnouncerStep::Offer { revision, .. } =
-                announcer.next(|| BTreeSet::from([replica()]))
-            {
+            while let AnnouncerStep::Offer { revision } = announcer.next(|| true) {
                 nervix_primitives::task::yield_now().await;
                 pair.hear_offer(CheckpointRevision::new(history, revision));
+                announcer.delivered();
             }
         }));
     }

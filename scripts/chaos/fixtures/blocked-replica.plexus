@@ -1,0 +1,80 @@
+BEGIN;
+
+// The graph of the blocked-replica scenario: a materialized relay keeps the newest order of each
+// branch on one follower, with copies on both other servers (two state replicas). Everything else
+// prefers the healthy replica (the leader). When the link between the relay's owner and the other
+// follower breaks, the healthy replica must still hear about every new order and take over with
+// them once the owner is lost.
+
+CREATE SCHEMA blocked_order (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  content STRING
+);
+CREATE SCHEMA blocked_customer (
+  branch_name STRING
+);
+
+CREATE WIRE JSON SCHEMA blocked_order_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING
+);
+CREATE WIRE JSON CODEC blocked_order_json
+  FROM WIRE SCHEMA blocked_order_wire
+  TO SCHEMA blocked_order;
+
+CREATE PARAMETRIZER by_blocked_customer SCHEMA blocked_customer TTL 1h MAX BRANCHES 1024 EVICT LRU;
+CREATE RELAY blocked_latest SCHEMA blocked_order PARAMETRIZED BY by_blocked_customer CAPACITY 16 WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+CREATE RELAY blocked_checks SCHEMA blocked_order PARAMETRIZED BY by_blocked_customer CAPACITY 16;
+CREATE RELAY blocked_recalled SCHEMA blocked_order PARAMETRIZED BY by_blocked_customer CAPACITY 16;
+
+CREATE KAFKA CLIENT blocked_source
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  };
+CREATE KAFKA CLIENT blocked_destination
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+CREATE KAFKA TOPIC INGESTOR blocked_in
+  FROM blocked_source TOPIC 'chaos_blocked_input' OFFSET BY CONSUMER GROUP 'chaos_blocked' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 10m RETRY POLICY BACKOFF 200ms MAX 1s ON QUIESCE SUSPEND
+  DECODE USING blocked_order_json
+  TO blocked_latest
+    INHERIT ALL
+    WHERE message.sequence > 0
+    PARAMETRIZED BY by_blocked_customer SET branch_name = message.branch_name
+    FLUSH IMMEDIATE
+  TO blocked_checks
+    INHERIT ALL
+    WHERE message.sequence = 0
+    PARAMETRIZED BY by_blocked_customer SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE JUNCTION blocked_recall
+  FROM blocked_checks
+  ATTACHED
+  PARAMETRIZED BY by_blocked_customer
+  USING MATERIALIZED STATE blocked_latest DEFAULT { event_id = 'forgotten', branch_name = 'forgotten', sequence = 0, content = 'forgotten' }
+  TO blocked_recalled
+    INHERIT event_id, branch_name, sequence
+    SET content = relay_state.blocked_latest.event_id
+    FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER blocked_out
+  FROM blocked_recalled
+  ATTACHED
+  TO blocked_destination TOPIC 'chaos_blocked_output'
+    MODE ACK SEQUENTIAL ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING blocked_order_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+CREATE PLACEMENT blocked_worker DOMAIN WIDE PREFER NODES WHERE node.name = '@HEALTHY@' RANK 2;
+CREATE PLACEMENT blocked_owner FOR blocked_latest PREFER NODES WHERE node.name = '@OWNER@' RANK 1;
+
+COMMIT;

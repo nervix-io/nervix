@@ -384,16 +384,28 @@ fn retained_routes_end_before_replacement_and_never_attach_to_the_successor() {
     let current = routes
         .resolve(&placement)
         .assured("the successor has its own route");
-    assert!(current.offer(first.replication(), 3).is_none());
-    assert!(current.offer(successor.replication(), 3).is_some());
+    assert!(
+        current
+            .offer(first.replication(), 3, || BTreeSet::from([peer.clone()]))
+            .is_empty()
+    );
+    assert!(
+        !current
+            .offer(successor.replication(), 3, || BTreeSet::from([peer.clone()]))
+            .is_empty()
+    );
     assert_eq!(
         current.owned_replicas(&named("node-1")),
-        Some(BTreeSet::from([peer]))
+        Some(BTreeSet::from([peer.clone()]))
     );
     assert_eq!(current.owned_replicas(&named("node-3")), None);
     routes.retire_entity(&placement.entity());
     assert!(current.state().is_none());
-    assert!(current.offer(successor.replication(), 4).is_none());
+    assert!(
+        current
+            .offer(successor.replication(), 4, || BTreeSet::from([peer]))
+            .is_empty()
+    );
     assert!(routes.assignment(&placement).is_some());
     let unheld = routes
         .assigned_request(&placement, &named("node-1"))

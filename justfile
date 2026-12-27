@@ -6217,6 +6217,12 @@ test-chaos-returned-replica:
 test-chaos-restarted-replica:
     exec bash scripts/chaos/tests/restarted-replica-self-test.sh
 
+# Run the blocked-replica option checks, its record generator, expected recall derivation, node
+# role assignment, two-replica status matching and strict verdict without the other external
+# harness checks.
+test-chaos-blocked-replica:
+    exec bash scripts/chaos/tests/blocked-replica-self-test.sh
+
 # Run the replaced-state option checks, its record generator, the parts it gives the nodes, the
 # statements that place its graph and replace every state, its expected results and its strict verdict
 # without the other external harness checks.

@@ -104,8 +104,7 @@ impl Runtime {
         let replication = state.replication();
         let announcer = match state.as_ref() {
             ReplicatedState::BranchLru(lifecycle) => {
-                let asked = BTreeSet::from([replica.clone()]);
-                if !replication.ready_replicas(&asked).is_empty() {
+                if replication.is_replica_ready(replica) {
                     self.offer_changed_branches_to(replica, route.placement(), lifecycle);
                 }
                 return;
@@ -119,10 +118,7 @@ impl Runtime {
                 // A commit that had to wait for no replica was not offered, so the newest position
                 // can be ahead of the newest offer.
                 let newest = ReplicatedKafkaOffsetState::read(positions).current_lsm();
-                let offered = replication.offer(newest);
-                let offered_again = replication.offer_again(replica);
-                // The second offer joins the announcer the first one started, if it did.
-                offered.or(offered_again)
+                replication.offer_again_at(replica, newest)
             }
             ReplicatedState::BranchAggregated(_) | ReplicatedState::MaterializedRelay(_) => {
                 replication.offer_again(replica)
@@ -134,7 +130,7 @@ impl Runtime {
         let runtime = self.clone();
         let route = route.clone();
         drop(self.inner.state_replication_tasks.spawn(async move {
-            runtime.offer_to_lagging_replicas(route, announcer).await;
+            runtime.offer_to_replica(route, announcer).await;
         }));
     }
 

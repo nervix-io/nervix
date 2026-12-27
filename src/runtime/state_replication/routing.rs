@@ -328,12 +328,14 @@ impl StateReplicationRequest {
     }
 }
 
-/// The relationship established when a state is installed. Ending it clears its intake before
-/// withdrawing the route; a retained route can never attach to a replacement, even at the same key.
+/// The relationship established when a state is installed. Ending it clears its intake and cancels
+/// its end token before withdrawing the route; a retained route can never attach to a replacement,
+/// even at the same key.
 pub(in crate::runtime) struct StateReplicationRoute {
     placement: RuntimeStatePlacement,
     assignment: SharedStateAssignment,
     state: ArcSwapOption<ReplicatedState>,
+    ended: CancellationToken,
 }
 
 /// The actual installed state, shared with its executing task rather than looked up in a registry.
@@ -396,16 +398,33 @@ impl StateReplicationRoute {
         Some(state)
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the caller supplies one synchronous read of its published assignment"
+        )
+    )]
     pub(in crate::runtime) fn offer(
         &self,
         replication: &CheckpointReplication,
         lsm: u64,
-    ) -> Option<Announcer> {
-        let state = self.current_state()?;
+        replicas: impl FnOnce() -> BTreeSet<ClusterNodeName>,
+    ) -> Vec<Announcer> {
+        let Some(state) = self.current_state() else {
+            return Vec::new();
+        };
         if !std::ptr::eq(state.replication(), replication) {
-            return None;
+            return Vec::new();
         }
-        replication.offer(lsm)
+        replication.offer(lsm, replicas)
+    }
+
+    pub(in crate::runtime) fn assignment(&self) -> SharedStateAssignment {
+        self.assignment.clone()
+    }
+
+    pub(in crate::runtime) fn ended(&self) -> CancellationToken {
+        self.ended.clone()
     }
 
     pub(in crate::runtime) fn is_current(&self) -> bool {
@@ -469,6 +488,7 @@ impl StateReplicationRoute {
     )]
     fn end(&self) {
         self.state.store(None);
+        self.ended.cancel();
     }
 }
 
@@ -847,6 +867,7 @@ impl StateReplicationRouting {
             placement: placement.clone(),
             assignment,
             state: ArcSwapOption::from(Some(state.clone())),
+            ended: CancellationToken::new(),
         });
         self.current.rcu(|current| {
             let mut next = current.as_ref().clone();
