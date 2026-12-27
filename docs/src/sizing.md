@@ -32,6 +32,9 @@ skipped and retried on `--control-plane-restore-staging-memory-retry-interval`, 
 default; a larger `bulk` class makes such skips rarer, and the interval changes only how soon a
 skipped round runs again.
 
+Planned moves send their gate and handoff requests again only when the link to their node returns,
+so an unreachable node costs no requests while it is away.
+
 ## The Two Inputs
 
 | Input | Option | Environment variable | Without the option |
