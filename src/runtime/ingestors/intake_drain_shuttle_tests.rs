@@ -45,7 +45,8 @@ use super::{
     super::*,
     composition::{BrokerLoop, IngestorComposition, PacedLoop},
     composition_fixture::{
-        ComposingNode, FakeMode, FakeStartPlan, HostedUnit, byte_allowance, message, payload,
+        ComposingNode, FakeMode, FakeStartPlan, HostedUnit, byte_allowance,
+        counting_skip_allowance, message, payload,
     },
     composition_shuttle_tests::unit_work,
     connector::RuntimeIngestorHost,
@@ -690,7 +691,9 @@ async fn take_in(host: &mut RuntimeIngestorHost, mode: FakeMode, value: u64) {
     }];
     let taken = match mode {
         FakeMode::NoAck => host.intake_unacknowledged(batch, None).await,
-        FakeMode::AckSequential => host.intake_acknowledged(batch, None).await.map(drop),
+        FakeMode::AckSequential | FakeMode::AckParallel { .. } => {
+            host.intake_acknowledged(batch, None).await.map(drop)
+        }
     };
     taken.assured("the host takes the payload in");
     host.flush()
@@ -825,6 +828,116 @@ fn shuttle_planned_operations_settle_an_excess_payload_once() {
     for operation in Operation::ALL {
         check_pct(
             move || an_operation_finishes_a_read_that_exceeds_its_allowance(operation),
+            12,
+            3,
+        );
+    }
+}
+
+/// An acknowledged parallel batch of four messages meets `operation` under a counting `SKIP`
+/// allowance of burst two: messages 1 and 2 are accepted and dispatched exactly once, messages 3
+/// and 4 are skipped as `THROTTLED`, and the whole batch `[1, 2, 3, 4]` is settled once.
+fn an_acknowledged_batch_with_skipped_messages_meets(operation: Operation) {
+    shuttle::future::block_on(async move {
+        let mut node = ComposingNode::resolving().await;
+        node.rate_limit = Some(counting_skip_allowance(2));
+        let clock = node.hold_clock();
+        let quiesce = node.quiesce(IngestQuiesceMode::Suspend);
+        node.register_quiesce(&quiesce);
+        let counters = node.runtime.inner.metrics.ingestor_rate_limit_counters(
+            &node.domain,
+            &node.ingestor().name,
+            node.ingestor().unit,
+            None,
+            nervix_models::IngestorEntityKind::Kafka(nervix_models::KafkaIngestorEntity::Topic),
+        );
+        let (transport, receiver) = mpsc::channel(4);
+        for value in 1..=4 {
+            transport.send(message(value)).await.assured(JOIN);
+        }
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let (end_decoding, decoding) = blocking::mpsc::channel();
+        let mut connector = FakeIngestor::new(receiver);
+        connector.decoding = Some(decoding);
+        let observations = connector.observations.clone();
+        let batch_size = NonZeroUsize::new(4).assured("four is positive");
+        let start = node
+            .compose(
+                broker_unit::<FakeKafkaTopic>(connector)
+                    .in_mode(FakeMode::AckParallel { max: batch_size }),
+            )
+            .await;
+        node.run(&start);
+        let HostedUnit { instance, host } = node.host::<FakeStartPlan<FakeKafkaTopic, BrokerLoop>>(
+            start,
+            quiesce.clone(),
+            shutdown_rx.clone(),
+        );
+        let planned = PlannedOperation::on(&node, operation);
+        let running = nervix_primitives::task::spawn(instance.start(host, shutdown_rx).run);
+        let unit = Arc::new(ReadingUnit {
+            quiesce,
+            observations: observations.clone(),
+            transport,
+            decoding: Mutex::new(None),
+            route: Mutex::new(UnitRoute {
+                node,
+                clock,
+                delivered: Vec::new(),
+                delivered_at_drain_end: None,
+            }),
+        });
+        unit.until(
+            "the transport gathered all four messages into one batch",
+            |unit| unit.transport.capacity() == 4,
+        )
+        .await;
+        *unit.decoding.lock() = Some(end_decoding);
+
+        let meeting = nervix_primitives::task::spawn({
+            let unit = unit.clone();
+            async move {
+                planned.begin().await;
+                planned.drain(&unit).await;
+            }
+        });
+        unit.until("the operation finishes its drain", |unit| {
+            unit.delivered_at_drain_end().is_some()
+        })
+        .await;
+        unit.until("the broker confirmed the acknowledged batch once", |_| {
+            observations.lock().acknowledged.len() == 1
+        })
+        .await;
+        shutdown.send_replace(true);
+        running.await.assured(JOIN);
+        meeting.abort();
+        assert_eq!(
+            counters.throttled.get(),
+            2,
+            "{operation:?} must count both excess messages as throttled"
+        );
+        assert_eq!(
+            unit.delivered(),
+            [1, 2],
+            "{operation:?} must dispatch every accepted message exactly once"
+        );
+        assert_eq!(
+            observations.lock().acknowledged,
+            [vec![1, 2, 3, 4]],
+            "{operation:?} must settle every skipped message once with its batch"
+        );
+    });
+}
+
+/// An acknowledged batch carrying both accepted and `SKIP`-throttled messages meets a stop, a
+/// quiesce (rebuild) and an alteration: every accepted message is dispatched exactly once and
+/// every skipped message is settled once with its batch.
+#[test]
+fn shuttle_an_acknowledged_batch_with_skipped_messages_settles_every_message_once() {
+    for operation in [Operation::Stop, Operation::Rebuild, Operation::Alteration] {
+        check_pct(
+            move || an_acknowledged_batch_with_skipped_messages_meets(operation),
             12,
             3,
         );
