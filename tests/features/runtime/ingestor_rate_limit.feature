@@ -1995,7 +1995,7 @@ Feature: Ingestor rate limits
     Examples:
       | entity         | body                                                                                                             |
       | KAFKA TOPIC    | kafka_main TOPIC 'orders' OFFSET BY DOMAIN MODE NO ACK                                                           |
-      | PULSAR TOPIC   | pulsar_main TOPIC 'orders' SUBSCRIPTION 'sub' SHARED TYPE OWNED START AT EARLIEST MODE NO ACK                    |
+      | PULSAR TOPIC   | pulsar_main TOPIC 'orders' SUBSCRIPTION 'sub' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED MODE NO ACK        |
       | RABBITMQ QUEUE | rabbit_main QUEUE 'orders' MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s                  |
       | NATS STREAM    | nats_main STREAM 'orders' CONSUMER 'reader' MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s |
       | SQS QUEUE      | sqs_main QUEUE 'orders' MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s                     |
