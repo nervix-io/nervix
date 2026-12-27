@@ -2194,44 +2194,47 @@ pub fn completion_tokens(source: &str) -> Option<Vec<Token>> {
 
 pub fn lex_input(input: &str) -> error_stack::Result<LexedInput, ParseFromSourceError> {
     let source = input.to_string();
-    let spanned_tokens = lex(input).map_err(|errs| {
-        let redacted = crate::user::redact_user_passwords(input);
-        let (text, diagnostics) = if redacted.whole_submission_redacted() {
-            let diagnostics = errs
-                .into_iter()
-                .map(|err| Diagnostic {
-                    message: sanitize_lex_error_message(&err.to_string()),
-                    span: 0..0,
-                })
-                .collect();
-            (String::new(), diagnostics)
-        } else if redacted.is_redacted() {
-            let diagnostics = errs
-                .into_iter()
-                .map(|err| {
-                    let original_span = err.span().into_range();
-                    let message = if redacted.overlaps_secret(&original_span) {
-                        sanitize_lex_error_message(&err.to_string())
-                    } else {
-                        err.to_string()
-                    };
-                    let span = redacted.map_span(original_span).unwrap_or(0..0);
-                    Diagnostic { message, span }
-                })
-                .collect();
-            (redacted.text().to_string(), diagnostics)
-        } else {
-            let diagnostics = errs
-                .into_iter()
-                .map(|err| Diagnostic {
-                    message: err.to_string(),
-                    span: err.span().into_range(),
-                })
-                .collect();
-            (source.clone(), diagnostics)
-        };
-        Report::new(ParseFromSourceError::Lex { text, diagnostics })
-    })?;
+    let spanned_tokens = match lex(input) {
+        Ok(tokens) => tokens,
+        Err(errs) => {
+            let redacted = crate::user::redact_user_passwords(input);
+            let (text, diagnostics) = if redacted.whole_submission_redacted() {
+                let diagnostics = errs
+                    .into_iter()
+                    .map(|err| Diagnostic {
+                        message: sanitize_lex_error_message(&err.to_string()),
+                        span: 0..0,
+                    })
+                    .collect();
+                (String::new(), diagnostics)
+            } else if redacted.is_redacted() {
+                let diagnostics = errs
+                    .into_iter()
+                    .map(|err| {
+                        let original_span = err.span().into_range();
+                        let message = if redacted.overlaps_secret(&original_span) {
+                            sanitize_lex_error_message(&err.to_string())
+                        } else {
+                            err.to_string()
+                        };
+                        let span = redacted.map_span(original_span).unwrap_or(0..0);
+                        Diagnostic { message, span }
+                    })
+                    .collect();
+                (redacted.text().to_string(), diagnostics)
+            } else {
+                let diagnostics = errs
+                    .into_iter()
+                    .map(|err| Diagnostic {
+                        message: err.to_string(),
+                        span: err.span().into_range(),
+                    })
+                    .collect();
+                (source, diagnostics)
+            };
+            return Err(Report::new(ParseFromSourceError::Lex { text, diagnostics }));
+        }
+    };
 
     let tokens = spanned_tokens
         .iter()

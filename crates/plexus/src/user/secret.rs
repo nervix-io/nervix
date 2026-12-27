@@ -450,26 +450,36 @@ fn has_loose_password_clause(tokens: &[SpannedToken]) -> bool {
     for (index, spanned) in tokens.iter().enumerate() {
         match spanned.token {
             Token::LBrace | Token::LBracket | Token::LParen => {
-                depth = depth.saturating_add(1);
+                depth = depth
+                    .checked_add(1)
+                    .verified("delimiter nesting depth cannot exceed token slice length");
             }
             Token::RBrace | Token::RBracket | Token::RParen => {
-                depth = depth.saturating_sub(1);
+                if let Some(next_depth) = depth.checked_sub(1) {
+                    depth = next_depth;
+                }
             }
             _ if depth == 0 && spanned.token.is_keyword(Identifier::Password) => {
-                let followed_by_eq = tokens
-                    .get(index.saturating_add(1))
-                    .is_some_and(|next| next.token == Token::Eq);
+                let next_index = index
+                    .checked_add(1)
+                    .verified("token index is strictly less than slice length");
+                let followed_by_eq = match tokens.get(next_index) {
+                    Some(next) => next.token == Token::Eq,
+                    None => false,
+                };
                 if followed_by_eq {
                     continue;
                 }
-                if index == 0 {
+                let Some(prev_index) = index.checked_sub(1) else {
                     return true;
-                }
-                let preceded_by_with_or_set =
-                    tokens.get(index.saturating_sub(1)).is_some_and(|prev| {
+                };
+                let preceded_by_with_or_set = match tokens.get(prev_index) {
+                    Some(prev) => {
                         prev.token.is_keyword(Identifier::With)
                             || prev.token.is_keyword(Identifier::Set)
-                    });
+                    }
+                    None => false,
+                };
                 if preceded_by_with_or_set {
                     return true;
                 }
@@ -485,10 +495,14 @@ fn has_top_level_password_keyword(tokens: &[SpannedToken]) -> bool {
     for spanned in tokens {
         match spanned.token {
             Token::LBrace | Token::LBracket | Token::LParen => {
-                depth = depth.saturating_add(1);
+                depth = depth
+                    .checked_add(1)
+                    .verified("delimiter nesting depth cannot exceed token slice length");
             }
             Token::RBrace | Token::RBracket | Token::RParen => {
-                depth = depth.saturating_sub(1);
+                if let Some(next_depth) = depth.checked_sub(1) {
+                    depth = next_depth;
+                }
             }
             _ if depth == 0 && spanned.token.is_keyword(Identifier::Password) => return true,
             _ => {}
