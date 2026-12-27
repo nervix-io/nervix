@@ -327,6 +327,7 @@ impl GuestSave {
     }
 
     /// The guest's own serialized state bytes inside this save, without copying.
+    #[cfg(test)]
     pub(super) fn guest_bytes(&self) -> &[u8] {
         self.state.guest_bytes()
     }
