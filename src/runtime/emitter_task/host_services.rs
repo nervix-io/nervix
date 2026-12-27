@@ -182,6 +182,18 @@ impl nervix_connector::EmitterPayloadObserver for EmitterConnectorContext {
     fn record_payload_subdivisions(&self, subdivisions: u64) {
         self.interactions.record_splits(subdivisions);
     }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "updates retained atomic exposition series counters without resolving labels"
+        )
+    )]
+    fn record_exposition_series(&self, active: u64, max_series: std::num::NonZeroU64) {
+        self.interactions
+            .record_exposition_series(active, max_series);
+    }
 }
 
 impl EmitterBoundedExecution for EmitterConnectorContext {

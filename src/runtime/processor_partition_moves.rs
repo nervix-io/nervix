@@ -235,6 +235,8 @@ fn current_guest_state(
 pub(super) struct HolderKeyRequest {
     /// The epoch the claimant claims in; a holder in another epoch is not ready for it.
     pub(super) epoch: PartitionEpochNumber,
+    /// The partition unit asking for the key.
+    pub(super) claimant: Unit,
     pub(super) key: Option<BranchKey>,
     pub(super) step: HolderStep,
 }
@@ -1574,45 +1576,6 @@ impl ProcessorPartitionMoves {
         }
     }
 
-    /// Whether the branch of `key` in `slot` stays in this unit although a claimant takes `step` for
-    /// it. A branch that runs is then the unit's own, so no further claimant finds it; one the unit
-    /// released earlier stays listed until input or an offer of the key resumes it.
-    fn keeps_branch(
-        &mut self,
-        context: &ProcessorRuntimeContext,
-        instances: &mut ProcessorBranches,
-        key: &Option<BranchKey>,
-        live: bool,
-        step: PartitionClaimStep,
-    ) -> bool {
-        let (Some(branch), Some(incarnation)) = (key, instances.incarnation_of(key)) else {
-            return false;
-        };
-        let kept = self.holdings.keeps(
-            &context.runtime_handle,
-            &context.domain,
-            &self.transition,
-            branch,
-            HeldCopy::Branch(incarnation),
-            step,
-        );
-        // Input of the key that waits here confirms it once it is located.
-        let unconfirmed = self.holdings.needs_confirmation(key) && !self.claimant.is_moving(branch);
-        if kept && unconfirmed && live {
-            let own = self.transition.unit;
-            if let Some(in_use) =
-                context
-                    .runtime_handle
-                    .key_in_use(&context.domain, &self.transition, own, branch)
-            {
-                instances.replace_key(Some(in_use.key));
-            }
-            self.holdings.confirmed_here(key);
-            self.publish();
-        }
-        kept
-    }
-
     /// Settles the claims that installed their keys' branches, for a unit that ends once its stored
     /// lifecycle names them, and returns the input they parked, in the order each key's input must
     /// be delivered.
@@ -2293,7 +2256,14 @@ pub(super) fn begin_holder_step(
         ProcessorBranchSlot::Live(_) if moves.is_replacing(&request.key) => false,
         _ => {
             let live = slot.live().is_some();
-            moves.keeps_branch(context, instances, &request.key, live, request.step.kind())
+            moves.keeps_branch(
+                context,
+                instances,
+                request.claimant,
+                &request.key,
+                live,
+                request.step.kind(),
+            )
         }
     };
     if stays {

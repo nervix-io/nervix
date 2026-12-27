@@ -20,11 +20,14 @@ mod route;
 
 use std::{num::NonZeroUsize, time::Duration};
 
+use arrow_schema::DataType;
 pub(crate) use collection_type::FixedWindowCollection;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
-use nervix_models::{AssignmentTargetScope, Expression, RouteConstruction, parse_duration_text};
+use nervix_models::{
+    AssignmentTargetScope, DecimalType, Expression, RouteConstruction, parse_duration_text,
+};
 use sorted_vec::SortedSet;
 use thiserror::Error;
 
@@ -302,6 +305,18 @@ impl WindowAggregateFunction {
             Self::PercentileLinearHistogram => WindowAggregateStorageKind::Histogram,
             Self::Sum => WindowAggregateStorageKind::Sum,
         }
+    }
+
+    /// The shared storage structure for this aggregate when its call yields `result_type`.
+    /// `AVG` returning a `DECIMAL` computes an exact total divided by the count, so it shares
+    /// exact `Sum` storage instead of floating-point `Moments`.
+    pub fn storage_for_result(self, result_type: Option<&DataType>) -> WindowAggregateStorageKind {
+        if self == Self::Avg
+            && result_type.is_some_and(|data_type| DecimalType::of_arrow(data_type).is_some())
+        {
+            return WindowAggregateStorageKind::Sum;
+        }
+        self.storage()
     }
 }
 
@@ -1084,8 +1099,13 @@ fn assign_vm_expr_demands(expr: &mut SpannedExpr, demands: &mut Vec<WindowAggreg
             } else {
                 None
             };
+            let result_type = match function {
+                FunctionName::Total(total) => Some(total.result.clone()),
+                _ => None,
+            };
             let demand = aggregate_demand_for_call(
                 aggregate_function,
+                result_type.as_ref(),
                 args,
                 linear_histogram,
                 sketch,
@@ -1101,10 +1121,6 @@ fn assign_vm_expr_demands(expr: &mut SpannedExpr, demands: &mut Vec<WindowAggreg
                 let id = demands.len();
                 demands.push(WindowAggregateDemand { id, ..demand });
                 id
-            };
-            let result_type = match function {
-                FunctionName::Total(total) => Some(total.result.clone()),
-                _ => None,
             };
             *function = FunctionName::WindowAggregate(WindowAggregateInvocation {
                 demand_id,
@@ -1146,6 +1162,7 @@ fn assign_vm_expr_demands(expr: &mut SpannedExpr, demands: &mut Vec<WindowAggreg
 
 fn aggregate_demand_for_call(
     function: WindowAggregateFunction,
+    result_type: Option<&DataType>,
     args: &[SpannedExpr],
     linear_histogram: Option<WindowLinearHistogramConfig>,
     sketch: Option<WindowSketchConfig>,
@@ -1169,7 +1186,7 @@ fn aggregate_demand_for_call(
     WindowAggregateDemand {
         id,
         functions: SortedSet::from_unsorted(vec![function]),
-        storage: function.storage(),
+        storage: function.storage_for_result(result_type),
         arguments,
         linear_histogram,
         sketch,

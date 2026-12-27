@@ -260,6 +260,12 @@ pub enum DecimalOperation {
     /// The sign of a value other than zero whose digits all come after the point.
     #[strum(to_string = "sign")]
     Sign,
+    #[strum(to_string = "sum")]
+    Sum,
+    #[strum(to_string = "mean")]
+    Mean,
+    #[strum(to_string = "dot product")]
+    Dot,
 }
 
 /// An integer operation that shifts a value's bits by a count.

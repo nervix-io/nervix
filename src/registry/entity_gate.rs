@@ -172,7 +172,7 @@ impl EntityGatePlan {
                 EntityHoldOrder::plan(&running.schedule, affected, &self.relays, rows)
             }
             EntityGateTargets::Units(moved) => EntityHoldOrder::plan_move(
-                &running.schedule,
+                running,
                 moved,
                 &self.relays,
                 rows,
@@ -2211,8 +2211,8 @@ mod tests {
                     relays: &["aside", "input"],
                     phases: &[ExpectedPhase {
                         closes: &["input"],
-                        targets: &[("changed", 2)],
-                        drain: EntityHoldDrain::EmptiedOnceHandedOn,
+                        targets: &[("onlooker", 1)],
+                        drain: EntityHoldDrain::RelaysEmptiedEverywhere,
                     }],
                     whole: EntityHoldDrain::EmptiedOnceHandedOn,
                 },
@@ -2255,18 +2255,11 @@ mod tests {
                 },
                 otherwise: ExpectedHold {
                     relays: &["arriving", "aside"],
-                    phases: &[
-                        ExpectedPhase {
-                            closes: &["arriving"],
-                            targets: &[("feeder", 2)],
-                            drain: EntityHoldDrain::EmptiedOnceHandedOn,
-                        },
-                        ExpectedPhase {
-                            closes: &[],
-                            targets: &[("changed", 2)],
-                            drain: EntityHoldDrain::EmptiedOnceHandedOn,
-                        },
-                    ],
+                    phases: &[ExpectedPhase {
+                        closes: &["arriving"],
+                        targets: &[("onlooker", 1)],
+                        drain: EntityHoldDrain::RelaysEmptiedEverywhere,
+                    }],
                     whole: EntityHoldDrain::EmptiedOnceHandedOn,
                 },
             },
