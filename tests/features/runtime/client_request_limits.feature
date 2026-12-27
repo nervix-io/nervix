@@ -79,7 +79,7 @@ Feature: Shared request limits for outbound clients
     And HTTP receiver "destination" never had more than 1 request awaiting a response
     When these Plexus commands are executed on the leader node
       """
-      ALTER CLIENT destination SET MAX REQUESTS 2;
+      ALTER <connector> CLIENT destination SET MAX REQUESTS 2;
       DESCRIBE CLIENT destination;
       """
     Then the last command output contains

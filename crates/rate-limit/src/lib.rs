@@ -356,6 +356,82 @@ impl Limiter {
         Ok(Admission::Admitted)
     }
 
+    /// Injected-time admission that evaluates clauses strictly in written order and stops at the
+    /// first clause that cannot pay, refunding every earlier clause atomically.
+    ///
+    /// A cost above any clause's burst still fails first with [`Admission::NeverAdmissible`], in
+    /// written order, because no wait can ever admit such a payload.
+    pub fn admit_in_order_at(
+        &mut self,
+        charges: &[Charge],
+        now: Instant,
+    ) -> Result<Admission, Report<AdmissionError>> {
+        let offset = self.validate(charges, now)?;
+        for (index, (allowance, charge)) in self.clauses.iter().zip(charges).enumerate() {
+            let burst = allowance.clause.quota().burst();
+            if let Some(cost) = charge.cost()
+                && cost > burst
+            {
+                return Ok(Admission::NeverAdmissible {
+                    clause: index,
+                    cost,
+                    burst,
+                });
+            }
+        }
+        self.latest = now;
+        let mut leases = Vec::with_capacity(self.clauses.len());
+        for (index, (allowance, charge)) in self.clauses.iter().zip(charges).enumerate() {
+            let Some(cost) = charge.cost() else {
+                continue;
+            };
+            let kind = match (&allowance.store, *charge) {
+                (Store::Direct(cell), Charge::Direct(_)) => LeaseKind::Direct(cell),
+                (Store::Keyed(store), Charge::Keyed { key, .. }) => {
+                    let Some(lease) = store.prepare(key, Duration::from_nanos(offset))? else {
+                        let Clause::Keyed { keys, .. } = allowance.clause else {
+                            unreachable!("the store was built from its keyed declaration")
+                        };
+                        return Ok(Admission::KeyBudgetExhausted {
+                            clause: index,
+                            limit: keys.max_keys,
+                        });
+                    };
+                    LeaseKind::Keyed(lease)
+                }
+                _ => {
+                    unreachable!("validation checked every charge's key kind before changing state")
+                }
+            };
+            let lease = Lease::new(kind);
+            let store = RelativeStore {
+                cell: lease.cell(),
+                now: offset,
+            };
+            let limiter: RateLimiter<_, _, _, governor::middleware::NoOpMiddleware<ClockPoint>> =
+                RateLimiter::new(
+                    allowance.clause.quota().governor,
+                    store,
+                    AdmissionClock(now),
+                );
+            match limiter.check_n(cost) {
+                Ok(Ok(())) => {}
+                Ok(Err(not_until)) => {
+                    return Ok(Admission::WaitUntil {
+                        clause: index,
+                        until: not_until.earliest_possible().0,
+                    });
+                }
+                Err(_) => unreachable!("the burst precheck already refused every oversized charge"),
+            }
+            leases.push(lease);
+        }
+        for lease in leases {
+            lease.commit();
+        }
+        Ok(Admission::Admitted)
+    }
+
     /// How many payloads costing one unit of each direct clause in `counting` those clauses admit
     /// at `now`, charging nothing. Admitting that many one-unit payloads at `now` succeeds, and
     /// the next one waits; when none is admissible, the instant is the one at which admission

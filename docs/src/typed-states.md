@@ -401,8 +401,8 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_793fcf08e539ee77_` keyspaces and `ClusterState`
-metadata encoding 115 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units and the Raft revision that established each unit's current owner, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
+Consensus's `raft_82719d8c0c068a77_` keyspaces and `ClusterState`
+metadata encoding 118 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units and the Raft revision that established each unit's current owner, the `PAUSE` or `SKIP` behavior on every ingestor `RATE LIMIT` clause, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,
 domain, resource and user labels, the one label edit that sets and removes keys, node selector statements, placement node rules,
@@ -416,7 +416,7 @@ the HTTP/1 header count and the WebSocket write buffer, and the partition
 count of every resolved
 parametrizer in the committed schedule, the partition epoch the schedule records for each
 parametrizer whose count changed, and the statements a transaction keeps, including per-entity
-`ALTER INGESTOR` and `ALTER EMITTER` operations, `SHOW INFERENCER ... STATE` and a `RESET WASM PROCESSOR ... STATE` that takes
+`ALTER INGESTOR`, `ALTER EMITTER` and connector-kinded `ALTER <CONNECTOR> CLIENT` operations, `SHOW INFERENCER ... STATE` and a `RESET WASM PROCESSOR ... STATE` that takes
 its domain from the transaction, a `START` command's execution with the revision of the start it committed and a durable
 transaction request's refusal of a queued `START` or `STOP`. The runtime state store's
 `transition-marked-lifecycles` format identifies the checkpoints it keeps, including the

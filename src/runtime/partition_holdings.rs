@@ -66,7 +66,7 @@ use super::{
     materialized_partition_moves::{RelayStateCommand, RowHolderRequest, RowHolderStep},
     parametrizer_partition::{
         PartitionClaimStep,
-        copy_home::{CopyHome, HeldCopy},
+        copy_home::{HeldCopy, HeldCopyDisposition},
     },
     partition_claims::{GivenKey, KeyPartitionTarget, UnitPartitionTransition},
     processor_partition_moves::{HolderKeyRequest, HolderStep},
@@ -77,6 +77,15 @@ use super::{
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "partition_holdings_shuttle_tests.rs"]
 mod shuttle_tests;
+
+/// One claimant partition's release or forget request against a key copy held by another unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HeldKeyClaim<'a> {
+    pub(super) claimant: Unit,
+    pub(super) key: &'a BranchKey,
+    pub(super) copy: HeldCopy,
+    pub(super) step: PartitionClaimStep,
+}
 
 /// The keys one unit holds outside their partition, in fingerprint order. Persistent, so a
 /// publication shares it rather than copying it.
@@ -777,13 +786,18 @@ impl HoldingsTracker {
         }
     }
 
-    /// Whether `copy`, which the unit of `transition` holds of `key`'s state, stays here although a
-    /// claimant takes `step` for it.
+    /// Whether `claim.copy`, which the unit of `transition` holds of `claim.key`'s state, stays
+    /// here for this unit, stays for another partition besides `claim.claimant`, or may be
+    /// released or forgotten for `claim.claimant` on `claim.step`.
     ///
-    /// Records of a key that inherits its partition can reach two partitions while the external
-    /// partitions change. When the one the key left reads an older record first, it goes on with the
-    /// key's branch, and its table says so before that record reaches this unit. A claimant that
-    /// asks for the state meanwhile, or tells the unit to forget it, takes nothing away.
+    /// Records of a key that inherits its partition can reach two or more partitions while the
+    /// external partitions change. When the one the key left reads an older record first, it goes
+    /// on with the key's branch, and its table says so before that record reaches this unit. When a
+    /// second partition took the branch over across two growths, its table says so before its
+    /// record reaches that partition's unit. A different claimant that asks for the state
+    /// meanwhile, or tells this unit to forget it, takes nothing away; for a copy belonging to
+    /// another partition, this unit keeps it listed so that partition can still locate and claim
+    /// it.
     ///
     /// Input can also have confirmed the key here already. A forget that arrives long after its
     /// claim, because its first request failed or a backup held it back, then no longer means what
@@ -797,24 +811,38 @@ impl HoldingsTracker {
         runtime: &Runtime,
         domain: &DomainName,
         transition: &UnitPartitionTransition,
-        key: &BranchKey,
-        copy: HeldCopy,
-        step: PartitionClaimStep,
-    ) -> bool {
+        claim: HeldKeyClaim<'_>,
+    ) -> HeldCopyDisposition {
         if !transition.needs_key_lookup() {
-            return false;
+            return HeldCopyDisposition::ForClaimant;
         }
-        if self.misplaced.contains_key(&key.fingerprint()) {
-            return runtime.copy_home(domain, transition, key, copy) == CopyHome::Here;
+        if self.misplaced.contains_key(&claim.key.fingerprint()) {
+            return runtime.copy_disposition_for_claimant(
+                domain,
+                transition,
+                claim.claimant,
+                claim.key,
+                claim.copy,
+            );
         }
-        let named = match runtime.transition_branch_incarnation(domain, transition, key) {
+        let named = match runtime.transition_branch_incarnation(domain, transition, claim.key) {
             Ok(Some(named)) => named,
-            Ok(None) => return false,
-            Err(_) => return step == PartitionClaimStep::Forget,
+            Ok(None) => return HeldCopyDisposition::ForClaimant,
+            Err(_) => {
+                return match claim.step {
+                    PartitionClaimStep::Forget => HeldCopyDisposition::KeptForAnother,
+                    PartitionClaimStep::Release => HeldCopyDisposition::ForClaimant,
+                };
+            }
         };
-        match copy {
+        let matches = match claim.copy {
             HeldCopy::Branch(incarnation) => incarnation == named,
             HeldCopy::Reached | HeldCopy::Former => true,
+        };
+        if matches {
+            HeldCopyDisposition::KeptHere
+        } else {
+            HeldCopyDisposition::ForClaimant
         }
     }
 
@@ -1437,6 +1465,7 @@ impl AskedProcessor {
         let (reply, answer) = HolderReply::channel();
         let request = HolderKeyRequest {
             epoch: subject.epoch,
+            claimant: subject.claimant,
             key,
             step: step(reply),
         };

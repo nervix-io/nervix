@@ -577,7 +577,7 @@ impl IngestorDeclaration for KafkaTopicIngestor {
         quiesce: &[DeclaredQuiesce::SUSPEND],
         // The broker keeps every record until the consumer fetches it, so the host reads only what
         // its allowance admits.
-        rate_limit: crate::RateLimitDeclaration::Held,
+        rate_limit: crate::RateLimitDeclaration::PauseAndSkip,
         locator: Some(LocatorDeclaration {
             keywords: "TOPIC",
             name: LocatorName::External(KafkaTopicName::DECLARATION),
