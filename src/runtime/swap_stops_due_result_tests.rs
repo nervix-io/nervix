@@ -715,6 +715,7 @@ fn a_planned_move_error_arm_writing_into_a_held_relay_finishes_and_delivers_once
                 &named("result"),
                 &result_services,
                 &batch,
+                runtime.executor(),
                 OwnerEntry::Produced,
             ),
         )
