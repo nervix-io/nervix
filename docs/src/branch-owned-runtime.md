@@ -66,12 +66,21 @@ branches asks the partition's owner first whether that table is current:
 A relay that keeps materialized state can meet the same problem with a single record. Suppose its
 server has lost contact with the partition's owner, and the branch `beta` begins. A third server
 that still reaches both delivers the first record of `beta`. The relay keeps the record, so nothing
-is lost while the owner is away. From then on `SHOW ... STATE`, `DELETE ... STATE` and `UPDATE ...
-STATE` of that partition wait on the server for the owner's answer as well, so none of them leaves
-the record of `beta` out.
+is lost while the owner is away, and lets it go only once the owner has answered that `beta` ended.
+From then on `SHOW ... STATE`, `DELETE ... STATE` and `UPDATE ... STATE` of that partition wait on
+the server for the owner's answer as well, so none of them leaves the record of `beta` out. A record
+that the relay takes over from another partition stays in the same way.
 
-While a partition count changes, a key's former partition can be the only one whose table names the
-key's branch. That is so when the server of the key's new partition was lost for good before a
+While a partition count changes, a server can also miss where a branch went. Say `beta` moves from
+partition 1 to partition 5 while the server that holds the window of `beta` cannot reach the owner
+of partition 5. With `PARTITIONS 8`, partition 1 keeps `beta` on its list until that server has
+heard from partition 5. With inherited partitions nobody waits for a server out of reach, so it may
+hear only that partition 1 no longer has `beta`. It keeps the window then, and asks the owners of all
+partitions of the change where `beta` is. Their answers either show `beta` in partition 5, or show
+that it has ended, and only then does the window end.
+
+While a partition count changes, a key's former partition can also be the only one whose table names
+the key's branch. That is so when the server of the key's new partition was lost for good before a
 replica had the key. The partition's next owner takes the key over again. Until then a unit that
 already has the key's state keeps it, because it ends a branch that the change brought it only once
 [no partition's table names it](data-plane-concurrency.md#branch-processor-state).
@@ -177,7 +186,9 @@ written with two offsets makes two keys, and so do `0.0` and `-0.0`. They stand 
 
 The order only says where a branch stands. Which branch a full partition evicts, and when an idle
 one expires, is still decided by the partition's registry, which keeps the branches in the order of
-their last use.
+their last use. A branch that may not leave yet, because its key is moving to another partition or
+has just come from one, can stand [outside that
+order](data-plane-concurrency.md#partition-transitions-and-key-claims) until the move is settled.
 
 A table is never changed in place. Each change makes a new version, which shares every other entry
 with the one before. So a page of a state read takes the version of that moment and walks it

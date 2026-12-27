@@ -1,0 +1,15 @@
+# Added to the deployment of the replaced-owner, returned-replica and missed-move scenarios. The
+# owner of a parametrizer's partition saves its registry, takes over the branches that sent nothing
+# since a partition count change, and tells the nodes that missed one of its changes, at every branch
+# expiration scan, or at every state snapshot when that comes first. This overlay scans once an hour,
+# so within a run the state snapshot interval alone says when that happens. replaced-owner and
+# returned-replica deploy with a snapshot interval of an hour too: a registry is then saved only when
+# a branch appears, and no node hears of a branch because a scan was due.
+x-hourly-scan: &hourly-scan
+  environment:
+    NERVIX_RUNTIME_BRANCH_EXPIRATION_SCAN: 1h
+
+services:
+  nervix-1: *hourly-scan
+  nervix-2: *hourly-scan
+  nervix-3: *hourly-scan

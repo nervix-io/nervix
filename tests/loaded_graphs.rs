@@ -146,6 +146,28 @@ fn assert_forms_agree(outcome: &CommandOutcome, status: &ClusterStatus) {
         "the text lacks '{line}': {}",
         outcome.message
     );
+    let under_replicated = status
+        .under_replicated_units
+        .iter()
+        .map(|entry| {
+            let expected_fragment = format!(
+                "domain={} kind={} name={}{} ",
+                entry.domain.as_str(),
+                entry.node.kind.as_str(),
+                entry.node.identifier.as_str(),
+                entry.unit.status_field()
+            );
+            let requested = format!(" requested_replicas={}", entry.requested_replicas);
+            assert!(
+                outcome.message.lines().any(|shown| {
+                    shown.contains(&expected_fragment) && shown.contains(&requested)
+                }),
+                "the text lacks under-replicated unit '{expected_fragment}' with '{requested}': {}",
+                outcome.message
+            );
+            serde_json::to_value(entry).assured("under-replicated unit serializes as JSON")
+        })
+        .collect::<Vec<_>>();
     let projection: serde_json::Value =
         serde_json::from_str(&nervix_client_wire::cluster_status_json(status))
             .assured("the projection of a typed status is JSON");
@@ -157,6 +179,7 @@ fn assert_forms_agree(outcome: &CommandOutcome, status: &ClusterStatus) {
                 "loaded_revision": status.graphs.loaded_revision,
                 "refused": refusal,
             },
+            "under_replicated_units": under_replicated,
         })
     );
 }

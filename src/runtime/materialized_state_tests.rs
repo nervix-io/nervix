@@ -12,7 +12,7 @@ use futures_util::FutureExt as _;
 use nervix_models::{DomainName, ModelKind, ModelName, RelayName};
 
 use super::{
-    super::{Runtime, materialized_snapshot::SealedSource},
+    super::{Runtime, branch_listing::ListConfirmations, materialized_snapshot::SealedSource},
     *,
 };
 use crate::runtime_schema::{RuntimeValue, test_runtime_row};
@@ -444,6 +444,60 @@ fn a_claimed_record_remembers_its_origin_until_exactly_that_holder_forgets_it() 
     originator.note_move(&beta, RecordMove::Released);
     originator.note_forgotten(&beta, origin.holder);
     assert_eq!(originator.record_move(&beta), Some(RecordMove::Released));
+}
+
+/// A record whose branch no list names remembers the confirmation it waits for, whatever a
+/// transition does with it, until a list names the branch or the record ends.
+#[test]
+fn a_record_of_an_unlisted_branch_remembers_the_confirmation_it_waits_for() {
+    let row = timestamped_row(1);
+    let state = Arc::new(ReplicatedMaterializedRelayState::new(
+        1,
+        test_placement("unlisted"),
+        row.arrow_schema(),
+    ));
+    let mut originator = ReplicatedMaterializedRelayState::bind(
+        &state,
+        StateReplicationRoles::owned_by(None),
+        None,
+        2,
+    )
+    .originator
+    .assured("an unplaced test relay holds its authoritative assignment");
+    let beta = super::super::string_branch_key("tenant", "beta");
+    let awaited = ListConfirmations::of_empty_unit().await_next();
+
+    // Without a record there is nothing to note.
+    originator.note_unlisted(&beta, awaited);
+    assert_eq!(originator.awaited_listing(&beta), None);
+
+    originator
+        .update_last_by_timestamp(&beta, row)
+        .assured("the assignment remains authoritative")
+        .assured("the record is the first one here");
+    assert_eq!(originator.awaited_listing(&beta), None);
+    originator.note_unlisted(&beta, awaited);
+    originator.note_move(&beta, RecordMove::Released);
+    originator
+        .update_last_by_timestamp(&beta, timestamped_row(2))
+        .assured("the assignment remains authoritative")
+        .assured("a newer record replaces the first one");
+    assert_eq!(originator.awaited_listing(&beta), Some(awaited));
+
+    originator.note_listed(&beta);
+    assert_eq!(originator.awaited_listing(&beta), None);
+    assert_eq!(originator.record_move(&beta), Some(RecordMove::Released));
+
+    originator.note_unlisted(&beta, awaited);
+    originator
+        .remove_key(&beta)
+        .assured("the assignment remains authoritative")
+        .assured("the branch has a record");
+    originator
+        .update_last_by_timestamp(&beta, timestamped_row(3))
+        .assured("the assignment remains authoritative")
+        .assured("the branch has no record before");
+    assert_eq!(originator.awaited_listing(&beta), None);
 }
 
 /// A snapshot of a later owner run may number its branches with a generation this node has

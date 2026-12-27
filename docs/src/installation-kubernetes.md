@@ -169,7 +169,9 @@ Cluster parameters, such as the replica count, are policy the whole cluster shar
 passes no cluster parameter option to any node. Restarting a pod, recreating it on its persistent
 volume, rolling the StatefulSet and scaling it therefore change no parameter. The shipped
 three-node example requests two replicas, so each piece of runtime state is replicated to both
-other nodes. Parameters left out of the request keep the server's defaults.
+other nodes. Parameters left out of the request keep the server's defaults (`RUNTIME_STATE_REPLICA_COUNT`
+defaults to `1` on newly bootstrapped clusters; existing clusters keep whatever value they already
+committed).
 
 To start a new cluster with other values, request them in `spec.initialClusterParameters`:
 

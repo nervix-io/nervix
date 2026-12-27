@@ -41,6 +41,7 @@ use nervix_primitives::{
 use super::{
     BranchKey, RuntimeStateOperationError, RuntimeStatePlacement, StateAssignmentAuthority,
     StateAssignmentToken, StateCapability, StateReplicationRoles,
+    branch_listing::ConfirmationTurn,
     lsm_sequence::LsmSequence,
     materialized_snapshot::{
         MaterializedGeneration, MaterializedGenerationRecord, MaterializedSnapshotError,
@@ -85,9 +86,19 @@ struct MaterializedBranchRecord {
     record: StdArc<ResidentMaterializedRow>,
     /// Also retained by readers and the membership publication after this owner's borrow ends.
     published: Arc<ArcSwapOption<ResidentMaterializedRow>>,
-    /// What a partition transition did with the record since this owner began, for the few records
-    /// one moved. It ends with the record or with its owner.
-    moved: Option<Box<RecordMove>>,
+    /// What the unit noted about the record since this owner began, for the few records it has to
+    /// note something about. It ends with the record or with its owner.
+    notes: Option<Box<RecordNotes>>,
+}
+
+/// What a unit noted about one record that it keeps.
+#[derive(Debug, Default)]
+struct RecordNotes {
+    /// What a partition transition did with the record, if one moved it.
+    moved: Option<RecordMove>,
+    /// The confirmation that the record's branch waits for, if no list on this node named the
+    /// branch as the unit took the record. The lists say nothing about the branch before.
+    unlisted: Option<ConfirmationTurn>,
 }
 
 /// What a partition transition did with one record that its unit still keeps.
@@ -148,7 +159,7 @@ impl MaterializedBranchRecord {
         Self {
             published: Arc::new(ArcSwapOption::from(Some(record.clone()))),
             record,
-            moved: None,
+            notes: None,
         }
     }
 
@@ -583,7 +594,7 @@ impl ReplicatedMaterializedRelayState {
                         MaterializedBranchRecord {
                             record,
                             published: published.clone(),
-                            moved: None,
+                            notes: None,
                         },
                     );
                 }
@@ -1058,6 +1069,18 @@ impl MaterializedRelayStateRead {
             .is_some_and(|published| published.load().is_some())
     }
 
+    /// Whether the unit holds the row of a branch.
+    pub(super) fn holds_branches(&self) -> bool {
+        self.with_held_keys(|held| {
+            for key in held {
+                if key.is_some() {
+                    return true;
+                }
+            }
+            false
+        })
+    }
+
     /// Calls `with` with the key of every row this unit holds, read from one immutable publication
     /// of them, so the rows can change while their keys are read.
     pub(super) fn with_held_keys<R>(
@@ -1402,14 +1425,14 @@ impl MaterializedRelayStateOriginator {
 
     /// What a partition transition did with the record this unit keeps for `key`.
     pub(super) fn record_move(&self, key: &Option<BranchKey>) -> Option<RecordMove> {
-        self.branches.get(key)?.moved.as_deref().copied()
+        self.branches.get(key)?.notes.as_deref()?.moved
     }
 
     /// Notes what a partition transition did with the record this unit keeps for `key`. A branch
     /// without a record has nothing to note.
     pub(super) fn note_move(&mut self, key: &Option<BranchKey>, moved: RecordMove) {
         if let Some(branch) = self.branches.get_mut(key) {
-            branch.moved = Some(Box::new(moved));
+            branch.notes.get_or_insert_default().moved = Some(moved);
         }
     }
 
@@ -1419,13 +1442,39 @@ impl MaterializedRelayStateOriginator {
         let Some(branch) = self.branches.get_mut(key) else {
             return;
         };
-        match branch.moved.as_deref_mut() {
+        let Some(notes) = branch.notes.as_deref_mut() else {
+            return;
+        };
+        match &mut notes.moved {
             Some(RecordMove::Claimed { origin, forgotten }) if origin.holder == holder => {
                 *forgotten = true;
             }
-            Some(RecordMove::Newest { last }) if *last == holder => branch.moved = None,
+            Some(RecordMove::Newest { last }) if *last == holder => notes.moved = None,
             Some(RecordMove::Claimed { .. } | RecordMove::Newest { .. } | RecordMove::Released)
             | None => {}
+        }
+    }
+
+    /// The confirmation that the branch of the record this unit keeps for `key` waits for, if no
+    /// list has named the branch since the unit took the record.
+    pub(super) fn awaited_listing(&self, key: &Option<BranchKey>) -> Option<ConfirmationTurn> {
+        self.branches.get(key)?.notes.as_deref()?.unlisted
+    }
+
+    /// Notes that no list on this node named the branch as the unit took the record it keeps for
+    /// `key`, so that they say something about it only from `awaited` on.
+    pub(super) fn note_unlisted(&mut self, key: &Option<BranchKey>, awaited: ConfirmationTurn) {
+        if let Some(branch) = self.branches.get_mut(key) {
+            branch.notes.get_or_insert_default().unlisted = Some(awaited);
+        }
+    }
+
+    /// Notes that a list on this node names the branch of the record this unit keeps for `key`.
+    pub(super) fn note_listed(&mut self, key: &Option<BranchKey>) {
+        if let Some(branch) = self.branches.get_mut(key)
+            && let Some(notes) = branch.notes.as_deref_mut()
+        {
+            notes.unlisted = None;
         }
     }
 }
