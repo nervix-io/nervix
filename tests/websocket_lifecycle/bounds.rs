@@ -18,13 +18,10 @@ use super::{
 #[given(expr = "a WebSocket bounds peer {word}")]
 async fn bounds_peer(world: &mut ScenarioWorld, behavior: String) {
     initialize_scenario_identity(world);
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+    let port = draw_scenario_port(world, "WebSocket bounds peer");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
         .await
-        .assured("the operating system assigns an available peer port");
-    let port = listener
-        .local_addr()
-        .assured("the peer listener is bound")
-        .port();
+        .assured("the scenario's reserved WebSocket port is available");
     world.placeholders.insert(
         "websocket_peer".to_string(),
         format!("ws://127.0.0.1:{port}"),
