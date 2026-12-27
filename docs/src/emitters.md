@@ -2219,7 +2219,7 @@ lists the exact driver codes for each declared outcome.
 | What happened | What Nervix does |
 | --- | --- |
 | Kafka rejected one record, for example with `MSG_SIZE_TOO_LARGE` or `INVALID_TIMESTAMP` | When the emitter receives that rejection, only that record follows its error arms. The broker's code name appears in `error.external_code`. Other records keep their own delivery outcomes. |
-| The topic or partition is missing, the login is refused, or Kafka denies access | `DESCRIBE EMITTER` reports `misconfigured` and names a confirmed missing topic, also one deleted while the emitter writes to it. The emitter can send its waiting records after the operator provisions the topic or corrects the client or its permissions. Use [`ALTER CLIENT`](plexus-overview.md#altering-client-settings) to change individual client settings. |
+| The topic or partition is missing, the login is refused, or Kafka denies access | `DESCRIBE EMITTER` reports `misconfigured` and names a confirmed missing topic, also one deleted while the emitter writes to it. The emitter can send its waiting records after the operator provisions the topic or corrects the client or its permissions. Use [`ALTER KAFKA CLIENT`](plexus-overview.md#altering-client-settings) to change individual client settings. |
 | Another driver failure occurred, for example the broker disconnected | The failure is transient. The host uses the emitter's `RETRY POLICY` for its next attempt at unresolved work. |
 
 In `MODE ACK`, the emitter waits for Kafka's delivery report and can act on a broker rejection of
@@ -3989,14 +3989,14 @@ Nervix splits each pair at its first `=`, trims the whitespace around the name a
 lowercases the name and percent-decodes the value once. A literal `+` remains `+`; `%2B` also
 decodes to `+`, and `%252C` decodes to the literal `%2C`. Encode a comma inside a value as `%2C`
 and a space as `%20`; encoded leading and trailing spaces belong to the value. Empty input supplies
-no headers, and a name given more than once sends only its last value. `CREATE CLIENT` and
-`ALTER CLIENT` refuse a pair without `=` or with an empty name. When the emitter opens, it refuses
+no headers, and a name given more than once sends only its last value. `CREATE OTEL CLIENT` and
+`ALTER OTEL CLIENT` refuse a pair without `=` or with an empty name. When the emitter opens, it refuses
 a name that is not a valid HTTP header name; for `grpc`, a name ending in `-bin`, which gRPC
 reserves for binary metadata; and a decoded value that holds a control character other than tab.
 Client inspection shows `headers` as `********`.
 
 The TLS file keys need an `https` endpoint on either protocol, and `tls_cert_file` and
-`tls_key_file` go together; `CREATE CLIENT` and `ALTER CLIENT` check both before reading a file or
+`tls_key_file` go together; `CREATE OTEL CLIENT` and `ALTER OTEL CLIENT` check both before reading a file or
 opening a transport. Mount the files as resources. The certificate and key are the emitter's client
 identity. `tls_ca_file` adds a trust root rather than replacing the built-in ones: `grpc` trusts the
 bundled WebPKI roots and the file, and `http/protobuf` trusts Nervix's bundled Mozilla roots, the
