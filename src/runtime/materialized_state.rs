@@ -1161,16 +1161,11 @@ impl MaterializedRelayStateOriginator {
                 let Some((previous, mut branch)) = self.branches.remove_entry(key) else {
                     return false;
                 };
-                let previous_epoch = previous
-                    .as_ref()
-                    .and_then(BranchKey::inherited_origin)
-                    .map(|origin| origin.epoch);
-                let next_epoch = key
-                    .as_ref()
-                    .and_then(BranchKey::inherited_origin)
-                    .map(|origin| origin.epoch);
-                if let (Some(previous_epoch), Some(next_epoch)) = (previous_epoch, next_epoch)
-                    && next_epoch > previous_epoch
+                if let Some(previous_key) = previous.as_ref()
+                    && let Some(next_key) = key.as_ref()
+                    && let Some(previous_origin) = previous_key.inherited_origin()
+                    && let Some(next_origin) = next_key.inherited_origin()
+                    && next_origin.epoch > previous_origin.epoch
                 {
                     branch.set_standing(
                         InheritedCopyStanding::Retained,

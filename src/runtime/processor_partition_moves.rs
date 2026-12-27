@@ -477,15 +477,13 @@ impl ProcessorPartitionMoves {
             unit,
             &transition,
             entries.iter().map(|entry| {
-                let standing = inherited_copy_standing(
-                    entry
-                        .key
-                        .as_ref()
-                        .and_then(BranchKey::inherited_origin)
-                        .map(|origin| origin.epoch),
-                    entry.incarnation,
-                    entry.claimed_in,
-                );
+                let mut epoch = None;
+                if let Some(key) = entry.key.as_ref()
+                    && let Some(origin) = key.inherited_origin()
+                {
+                    epoch = Some(origin.epoch);
+                }
+                let standing = inherited_copy_standing(epoch, entry.incarnation, entry.claimed_in);
                 (entry.key.clone(), standing)
             }),
         );
