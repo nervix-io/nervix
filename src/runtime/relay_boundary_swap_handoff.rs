@@ -548,6 +548,13 @@ impl DeferredOwnerDeliveries {
         self.state.lock().has_planned_move_handoff(unit)
     }
 
+    pub(super) fn has_active_handoff(&self, unit: Unit) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        self.state.lock().handoff_units.contains_key(&unit)
+    }
+
     pub(super) fn has_batch_for(&self, key: &Option<BranchKey>) -> bool {
         if !self.is_active() {
             return false;

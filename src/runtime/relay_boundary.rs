@@ -1917,7 +1917,13 @@ impl RelayBoundaryServices {
         let _permits = self
             .pass_owner_gates(&dispatch_gate, unit, &batch.key, entry)
             .await;
-        if entry == OwnerEntry::Produced && self.deferred_owner_deliveries.has_batch_for(&batch.key)
+        if entry == OwnerEntry::Produced
+            && self.deferred_owner_deliveries.has_batch_for(&batch.key)
+            && (!self.deferred_owner_deliveries.has_active_handoff(unit)
+                || (reroute_if_moved
+                    && self
+                        .deferred_owner_deliveries
+                        .has_planned_move_handoff(unit)))
         {
             return OwnerBatchAdmission::WaitForDeferred;
         }
