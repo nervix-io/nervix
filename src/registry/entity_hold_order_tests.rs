@@ -8,10 +8,11 @@ use nervix_arbitrary::Entropy;
 use nervix_models::{
     AckMode, Assignment, AssignmentTarget, ClusterNodeName, CreateGenerator, CreateReingestor,
     DomainSchedule, EntityGateTargets, ErrorArm, ErrorArmAction, ErrorArmBody, ErrorArms,
-    ErrorClassSelector, FlushPolicy, MaterializedRelayState, Model, ModelKind, ModelName,
-    NodeParametrization, NodeRef, NodeSchedule, NodeUnitRef, ParametrizerPartitions,
-    PlacementGroup, ProcessorInputs, ProcessorOutput, ProcessorOutputs, RelayName,
-    RouteParametrization, ScheduledDomain, SchemaFingerprint, Unit, UnitKind,
+    ErrorClassSelector, Expression, FieldReference, FieldScope, FlushPolicy,
+    MaterializedRelayState, Model, ModelKind, ModelName, NodeParametrization, NodeRef,
+    NodeSchedule, NodeUnitRef, ParametrizerPartitions, PlacementGroup, ProcessorInputs,
+    ProcessorOutput, ProcessorOutputs, RelayName, RouteConstruction, RouteParametrization,
+    ScheduledDomain, SchemaFingerprint, Unit, UnitKind,
 };
 use nonzero_ext::nonzero;
 
@@ -1831,7 +1832,7 @@ impl GeneratedPartialMove {
         }
 
         let input_value =
-            nervix_plexus::parse_expression("input.value").assured("input.value parses");
+            Expression::Field(FieldReference::scoped(FieldScope::Input, named("value")));
         let count = entropy.count(6);
         for index in 0..count {
             let name = format!("p{index}");
@@ -1847,11 +1848,18 @@ impl GeneratedPartialMove {
                     let from = base + entropy.index(nonzero!(2_usize));
                     let later = &GENERATED_RELAYS[from + 1..base + 3];
                     let into = GeneratedAlteration::pick(entropy, later);
-                    let construction = nervix_plexus::parse_route_construction(&format!(
-                        "SET value = relay_state.{}.value",
-                        GENERATED_RELAYS[from]
-                    ))
-                    .assured("generator route construction parses");
+                    let construction = RouteConstruction {
+                        assignments: vec![Assignment {
+                            target: AssignmentTarget::bare(named("value")),
+                            value: Expression::Field(FieldReference::scoped(
+                                FieldScope::RelayState {
+                                    relay: named(GENERATED_RELAYS[from]),
+                                },
+                                named("value"),
+                            )),
+                        }],
+                        ..RouteConstruction::default()
+                    };
                     Model::Generator(CreateGenerator {
                         labels: Default::default(),
                         name: named(&name),
