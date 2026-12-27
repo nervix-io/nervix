@@ -642,7 +642,6 @@ fn summary<'local>(
     struct CauseCodes {
         refusal: jint,
         defect: jint,
-        failure: jint,
         uncertainty: jint,
     }
     let mut causes = CauseCodes::default();
@@ -654,25 +653,42 @@ fn summary<'local>(
                 causes.defect = marshal::batch_defect(outcome.defect()?);
             }
         }
-        host::SubmissionResult::Completed => {}
-        host::SubmissionResult::ProcessingFailed => {
-            causes.failure = marshal::processing_failure(outcome.failure()?);
-        }
+        host::SubmissionResult::Completed | host::SubmissionResult::RowOutcomes => {}
         host::SubmissionResult::OutcomeUnknown => {
             causes.uncertainty = marshal::uncertainty(outcome.uncertainty()?);
         }
     }
+    let incomplete = if outcome.incomplete_count() == 0 {
+        JObjectArray::<JObject>::null()
+    } else {
+        let rows = marshal::objects(env, outcome.incomplete_count())?;
+        for (index, row) in outcome.incomplete().enumerate() {
+            let message = Auto::new(env.new_string(row.message)?);
+            let value = Auto::new(env.new_object(
+                jni_str!("io/nervix/client/Nervix$SubmissionRow"),
+                jni_sig!("(JILjava/lang/String;)V"),
+                &[
+                    JValue::Long(jlong::from(row.row)),
+                    JValue::Int(marshal::submission_row_result(row.result)),
+                    JValue::Object(message.as_ref()),
+                ],
+            )?);
+            marshal::put(env, &rows, index, value.as_ref())?;
+        }
+        rows
+    };
     let message = env.new_string(outcome.message())?;
     Ok(env.new_object(
         jni_str!("io/nervix/client/Nervix$SubmissionInfo"),
-        jni_sig!("(ILjava/lang/String;IIII)V"),
+        jni_sig!("(ILjava/lang/String;IIIJ[Ljava/lang/Object;)V"),
         &[
             JValue::Int(marshal::submission_result(outcome.result())),
             JValue::Object(message.as_ref()),
             JValue::Int(causes.refusal),
             JValue::Int(causes.defect),
-            JValue::Int(causes.failure),
             JValue::Int(causes.uncertainty),
+            JValue::Long(jlong::from(outcome.row_count().unwrap_or(0))),
+            JValue::Object(incomplete.as_ref()),
         ],
     )?)
 }

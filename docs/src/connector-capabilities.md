@@ -294,7 +294,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 
 | Capability | Declaration | Mirror and transport reason |
 | --- | --- | --- |
-| Entity | PROMETHEUS QUERY | No emit entity is declared. The Prometheus query API is polled for samples; no Prometheus remote-write emitter is declared. |
+| Entity | PROMETHEUS QUERY | Compare `PROMETHEUS EXPOSITION`: options, modes, reference, ingest metadata, ingest payload facts. The Prometheus query API is polled for samples; Prometheus exposition is served on a domain PROMETHEUS ENDPOINT by PROMETHEUS EXPOSITION emitters rather than remote-write. |
 | Reference | PROMETHEUS client |  |
 | Locator and validation rule | Not offered: QUERY is a PromQL expression option rather than an external entity name. |  |
 | Modes (complete bodies after MODE) | NO ACK |  |
@@ -823,6 +823,32 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | Driver limits | None declared. |  |
 | Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER connect_timeout_ms` |  |
 
+### PROMETHEUS EXPOSITION emit
+
+| Capability | Declaration | Mirror and transport reason |
+| --- | --- | --- |
+| Entity | PROMETHEUS EXPOSITION | Compare `PROMETHEUS QUERY`: options, modes, reference. PROMETHEUS EXPOSITION exposes counter, gauge, and histogram families on a domain PROMETHEUS ENDPOINT for scraping; PROMETHEUS QUERY polls an external Prometheus HTTP query API. |
+| Reference | PROMETHEUS endpoint |  |
+| Locator and validation rule | Not offered: The referenced PROMETHEUS ENDPOINT owns the host and path scraped by Prometheus, and METRIC names the exposed metric family; this body has no separate external-name locator. |  |
+| Modes (complete bodies after MODE) | None (no MODE clause) |  |
+| Options in statement order | `METRIC 'orders_total' HELP 'Completed orders' COUNTER` (composed clause); `METRIC 'queue_depth' HELP 'Queue depth' GAUGE` (composed clause); `METRIC 'latency_seconds' HELP 'Request latency' HISTOGRAM BUCKETS (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10)` (composed clause); required<br>`MAX SERIES 10000` (positive count); required<br>`LABELS {'region' = region}` (named expressions); optional; omitted when unset |  |
+| Headers | Not offered: Exposition metrics carry labeled numeric samples in Prometheus text format on a domain PROMETHEUS ENDPOINT; transport headers are not a per-record mapping. |  |
+| Connector events | None declared. |  |
+| Instancing | single: expose one metric family per emitter |  |
+| Body | VALUES { &lt;field&gt; = &lt;expression&gt;, ... } |  |
+| BATCH | unavailable: update in-memory exposition series directly |  |
+| Protocol batch maximum | No additional protocol maximum is declared; general BATCH limits still apply. |  |
+| Batch transformation required | no |  |
+| Envelope | Not offered: This implementation updates in-memory Prometheus series directly from VALUES and LABELS; it declares no per-record envelope clauses. |  |
+| PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; metric values and labels are declared in VALUES and LABELS. |  |
+| External code (`error.external_code`) | Not offered: Rows are validated and applied in memory to the endpoint's Prometheus registry; no external service answers with a code. |  |
+| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |  |
+| External outcomes | none: the peer answers nothing; every failed send or receive is transient, no answer rejects a record or reports a misconfiguration, and no external entity is verified |  |
+| Buffers | the series held for exposition (for histograms, MAX SERIES × (buckets + 3) samples): set by MAX SERIES; when full, rejects a row that would create a new series under the emitter's message-error policy; existing series keep updating |  |
+| Network waits | The connector waits on no network peer of its own. |  |
+| Driver limits | None declared. |  |
+| Stalled-peer checks | None: no client deadline key bounds a wait. |  |
+
 ### OTEL LOGS emit
 
 | Capability | Declaration | Mirror and transport reason |
@@ -835,7 +861,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | Headers | Not offered: The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity. |  |
 | Connector events | None declared. |  |
 | Instancing | INSTANCES &lt;count&gt; \| INSTANCES PER PARTITION |  |
-| Body | VALUES { '&lt;field&gt;' = &lt;expression&gt;, ... } |  |
+| Body | VALUES { &lt;field&gt; = &lt;expression&gt;, ... } |  |
 | BATCH | required |  |
 | Protocol batch maximum | No additional protocol maximum is declared; general BATCH limits still apply. |  |
 | Batch transformation required | no |  |
@@ -865,7 +891,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | Headers | Not offered: The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity. |  |
 | Connector events | None declared. |  |
 | Instancing | INSTANCES &lt;count&gt; \| INSTANCES PER PARTITION |  |
-| Body | VALUES { '&lt;field&gt;' = &lt;expression&gt;, ... } |  |
+| Body | VALUES { &lt;field&gt; = &lt;expression&gt;, ... } |  |
 | BATCH | required |  |
 | Protocol batch maximum | No additional protocol maximum is declared; general BATCH limits still apply. |  |
 | Batch transformation required | no |  |
@@ -895,7 +921,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | Headers | Not offered: The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity. |  |
 | Connector events | None declared. |  |
 | Instancing | INSTANCES &lt;count&gt; \| INSTANCES PER PARTITION |  |
-| Body | VALUES { '&lt;field&gt;' = &lt;expression&gt;, ... } |  |
+| Body | VALUES { &lt;field&gt; = &lt;expression&gt;, ... } |  |
 | BATCH | required |  |
 | Protocol batch maximum | No additional protocol maximum is declared; general BATCH limits still apply. |  |
 | Batch transformation required | no |  |

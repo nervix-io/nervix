@@ -66,7 +66,7 @@ impl KafkaControl {
             .create_native_config()
             .change_context(KafkaTopicIngestorError::Initialize)?;
         let value = native
-            .get("socket.timeout.ms")
+            .get(nervix_connector_kafka_declarations::SOCKET_TIMEOUT.name)
             .change_context(KafkaTopicIngestorError::Initialize)?;
         let milliseconds = value.parse::<u32>().assured(
             "librdkafka validates socket.timeout.ms as an integer from 10 to 300000 and renders \

@@ -24,13 +24,16 @@ fn service_of(
     subject: BranchPartitionSubject,
 ) -> Arc<ParametrizerPartitionService> {
     let freeze = OwnershipHandoffFreezeState::of_unit(runtime, partition_key(&subject));
+    let changes = runtime.parametrizer_branch_changes(&subject.domain, &subject.parametrizer);
     ParametrizerPartitionService::new(
         subject,
         None,
         ClusterNodeName::parse("node-2").expect("the check names a valid node"),
         RelayPartitioning::Whole,
+        tenant_order(),
         runtime.next_branch_place_request(),
         freeze,
+        changes,
     )
 }
 

@@ -23,7 +23,7 @@ use super::{
 
 /// The least a grant request grows with each row: its two watermarks and its acknowledgement
 /// registration.
-const DESCRIBED_ROW_BYTES: usize = 48;
+pub(super) const DESCRIBED_ROW_BYTES: usize = 48;
 
 /// Rows that take three times the 64 KiB a small node allows one message.
 const ROWS_TOO_MANY: usize = 4096;
@@ -34,8 +34,21 @@ const PART_ROWS: usize = 300;
 /// How long a wait for something that must happen may take on a loaded host.
 const HANG_GUARD: Duration = Duration::from_secs(30);
 
+/// Sends `payload` to `receiving` as a delivery does, asking with the question it writes first.
+async fn send_asking(
+    sender: &Transport,
+    receiving: &ClusterNodeName,
+    payload: RelayPayload,
+    progress: &RelaySendProgress,
+) -> Result<(), Report<TransportError>> {
+    let question = sender.relay_question_charged(&payload).await?;
+    sender
+        .send_relay(receiving, payload, &question, progress)
+        .await
+}
+
 /// The next delivery `incoming` hands to the application, by the rows it describes.
-async fn received_rows(incoming: &mut IncomingEnvelopes) -> usize {
+pub(super) async fn received_rows(incoming: &mut IncomingEnvelopes) -> usize {
     let received = timeout(HANG_GUARD, incoming.recv())
         .await
         .expect("the granted delivery should enter the application queue")
@@ -68,7 +81,8 @@ async fn a_batch_its_sender_cannot_describe_at_once_reaches_nobody_and_leaves_it
 
     let refusal = timeout(
         HANG_GUARD,
-        sender.send_relay(
+        send_asking(
+            &sender,
             &receiving,
             registered_rows(11, ROWS_TOO_MANY, 4096, &sending),
             &progress,
@@ -147,7 +161,8 @@ async fn a_batch_its_receiver_will_not_read_about_is_refused_early_and_leaves_it
         let progress = RelaySendProgress::default();
         let refusal = timeout(
             HANG_GUARD,
-            sender.send_relay(
+            send_asking(
+                &sender,
                 &receiving,
                 registered_rows(12, ROWS_TOO_MANY, 4096, &sending),
                 &progress,

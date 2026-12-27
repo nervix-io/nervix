@@ -78,7 +78,7 @@ const EVERY_REFERENCE: &str = "
         WHERE udf::supported(input.k) FLUSH IMMEDIATE
         ON ANY ERROR SEND TO refused SET k = input.k, v = input.v;
     CREATE CORRELATOR pair LEFT FROM incoming RIGHT FROM checked
-      CORRELATE WHERE left.k = right.k MATCH EARLIEST MAX TIME 30s
+      CORRELATE BY SCHEMA tenant_key LEFT INHERIT k RIGHT INHERIT k MATCH EARLIEST MAX TIME 30s
       ON CORRELATION TIMEOUT SEND TO expired, DROP
       UNPARAMETRIZED TO paired SET k = left.k, v = right.v FLUSH IMMEDIATE;
     CREATE REINGESTOR split FROM checked
@@ -199,6 +199,7 @@ fn a_model_names_exactly_what_the_graph_makes_it_depend_on() {
         (ModelKind::Deduplicator, ModelKind::Schema),
         (ModelKind::Lookup, ModelKind::Codec),
         (ModelKind::Correlator, ModelKind::Relay),
+        (ModelKind::Correlator, ModelKind::Schema),
         (ModelKind::Generator, ModelKind::Relay),
         (ModelKind::WindowProcessor, ModelKind::Relay),
         (ModelKind::Inferencer, ModelKind::Relay),

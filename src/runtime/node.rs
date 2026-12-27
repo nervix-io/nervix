@@ -56,8 +56,9 @@ impl WeakRuntime {
 /// their own have a second owner that outlives the handle's borrow, and each names that owner.
 pub(in crate::runtime) struct RuntimeInner {
     pub(in crate::runtime) data_plane: nervix_models::DataPlaneSettings,
-    /// Process-local lifetimes of materialized state, allocated once at construction.
-    pub(in crate::runtime) inspection_instances: AtomicU64,
+    /// How many materialized states this run constructed. Each takes the next number as its
+    /// instance.
+    pub(in crate::runtime) materialized_state_instances: AtomicU64,
     pub(in crate::runtime) inspection_settings: StateInspectionSettings,
     pub(in crate::runtime) state_memory: state_memory::StateMemoryObservations,
     /// Installed at node startup and shared by each connector that opens an HTTP connection.
@@ -102,6 +103,14 @@ pub(in crate::runtime) struct RuntimeInner {
     pub(in crate::runtime) parametrizer_partitions: DashMap<
         DomainNodeUnitRef,
         Arc<parametrizer_partition::ParametrizerPartitionService>,
+        RandomState,
+    >,
+    /// One parametrizer-wide branch-removal and partition-replacement signal per parametrizer on
+    /// this node, shared across every partition service of that parametrizer and every entry-point
+    /// route that follows it.
+    pub(in crate::runtime) parametrizer_branch_changes: DashMap<
+        (DomainName, ParametrizerName),
+        Arc<parametrizer_partition::ParametrizerBranchChanges>,
         RandomState,
     >,
     /// A prepared revision keeps the previous epoch's service available until the cluster
@@ -293,6 +302,9 @@ pub(in crate::runtime) struct RuntimeInner {
         DashMap<DomainNodeUnitRef, ActivatedRuntimeStateHandoff, RandomState>,
     pub(in crate::runtime) prepared_forced_runtime_state_recoveries:
         DashMap<DomainNodeUnitRef, PreparedForcedRuntimeStateRecovery, RandomState>,
+    /// Per-unit synchronization between replica confirmations and the copy selection that a
+    /// forced takeover will install. Every state of a unit shares its gate.
+    pub(in crate::runtime) replica_acknowledgement_gates: ReplicaAcknowledgementGates,
     /// The newest rejected round by leader term and coordinator sequence. The automatic scheduler
     /// prepares one round at a time. A later rejection fences delayed preparations from earlier
     /// rounds, while deletion always compares the exact preparation for a unit.
@@ -311,6 +323,9 @@ pub(in crate::runtime) struct RuntimeInner {
     /// starts and withdraws it when it ends; claimants and observers read it. No record path
     /// reaches it.
     pub(in crate::runtime) partition_holdings: super::partition_holdings::PartitionHoldingsRegistry,
+    /// The units that a swap running now ends because the cluster took them from this node. The swap
+    /// names them, and input reads it that waits in such a unit until its key has moved.
+    pub(in crate::runtime) units_taken_away: super::units_taken_away::UnitsTakenAway,
     #[cfg_attr(
         nervix_lint,
         expect(

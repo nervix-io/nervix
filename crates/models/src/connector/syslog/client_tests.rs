@@ -11,12 +11,15 @@
     nervix::layer(harness, reason = "qualifies the typed reads of a SYSLOG client")
 )]
 
+use std::str::FromStr as _;
+
+use nervix_connector_syslog_declarations::{
+    COLLECTOR_CONFIG_ENTITY, FRAMING, LISTENER_CONFIG_ENTITY, PROTOCOL, STREAM_PROTOCOLS,
+    SYSLOG_FRAMINGS, SYSLOG_PROTOCOLS,
+};
 use rstest::rstest;
 
-use super::{
-    super::{COLLECTOR_CONFIG_ENTITY, LISTENER_CONFIG_ENTITY},
-    *,
-};
+use super::*;
 use crate::{ClientConfigEntity, CreateClientSyslog};
 
 fn entries(values: &[(&str, &str)]) -> Vec<ClientConfigEntry> {
@@ -436,7 +439,7 @@ fn the_declaration_spells_every_transport_and_framing_this_module_reads() {
     let schema = CreateClientSyslog::<u64>::DECLARATION.config;
     for protocol in SYSLOG_PROTOCOLS {
         schema
-            .key(PROTOCOL_KEY)
+            .key(PROTOCOL.name)
             .assured("the client declares its protocol")
             .validate(protocol)
             .expect("every transport is a declared choice");
@@ -444,7 +447,7 @@ fn the_declaration_spells_every_transport_and_framing_this_module_reads() {
     }
     for framing in SYSLOG_FRAMINGS {
         schema
-            .key(FRAMING_KEY)
+            .key(FRAMING.name)
             .assured("the client declares its framing")
             .validate(framing)
             .expect("every framing is a declared choice");

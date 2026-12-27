@@ -23,17 +23,17 @@ use meticulous::OptionExt as _;
 use nervix_models::{
     Backup, BuiltinFunctionScope, CanonicalPlexusError, CreateSubscription, DeleteSubscription,
     DescribeBackup, DomainName, EmitterEntityKind, IngestorEntityKind, IngestorReferenceKind,
-    ModelKind, ProtobufConfigKey, RelayName, Restore, SchemaName, SemanticReference, Statement,
+    ModelKind, RelayName, Restore, SchemaName, SemanticReference, StateRowChange, Statement,
     UploadResource, WireSchemaName,
 };
 
 use crate::{
     lexer::{Identifier as Keyword, Token, Word},
     parser_support::{
-        LexedInput, ParseError, ParseFromSourceError, completion_context, completion_tokens,
-        domain_ref, filter_by_prefix, if_not_exists_clause, into_parse_error, junction_name, kw,
-        kw_phrase3, lex_input, relay_ref, schema_name, suggestions_from_errors, tok,
-        wire_schema_name,
+        ExpectedSuggestion, LexedInput, ParseError, ParseFromSourceError, completion_context,
+        completion_tokens, domain_ref, expected_suggestions_from_errors, filter_by_prefix,
+        if_not_exists_clause, into_parse_error, junction_name, kw, kw_phrase3, lex_input,
+        relay_ref, schema_name, tok, wire_schema_name,
     },
 };
 
@@ -152,6 +152,21 @@ impl ClientStatement {
                 self,
                 Self::Server(Statement::ShowTransactions(_) | Statement::ShowLabels(_))
             )
+    }
+
+    /// Whether this statement writes values into the rows of a state table.
+    ///
+    /// The server keeps no outcome of it, and a second run computes its values from the ones the
+    /// first one wrote. A client that sent it and lost the answer therefore never sends it again
+    /// by itself.
+    pub fn updates_state_rows(&self) -> bool {
+        match self {
+            Self::Server(Statement::ChangeState(change)) => match change.change {
+                StateRowChange::Update(_) => true,
+                StateRowChange::Delete => false,
+            },
+            _ => false,
+        }
     }
 }
 
@@ -299,11 +314,10 @@ impl CompletionExpectation {
                     None => None,
                 };
             }
-            _ if ProtobufConfigKey::from_exact_name(&label).is_some()
-                || label
-                    .chars()
-                    .next()
-                    .is_some_and(|first| !first.is_ascii_lowercase()) =>
+            _ if label
+                .chars()
+                .next()
+                .is_some_and(|first| !first.is_ascii_lowercase()) =>
             {
                 Self::Literal(label)
             }
@@ -562,25 +576,36 @@ impl ClientStatementGrammar {
     /// where that statement ends. Only the few parsers that read the statement's head, for the scope
     /// of its expressions and fields, are built for each completion.
     pub fn suggest_expectations(&self, input: &str, cursor: usize) -> Vec<CompletionExpectation> {
-        let (labels, tokens) = self.completion(input, cursor);
+        let (suggestions, tokens) = self.completion(input, cursor);
+        let labels: Vec<String> = suggestions
+            .iter()
+            .filter_map(|suggestion| suggestion.label().map(str::to_owned))
+            .collect();
         let schema = schema_field_context(&tokens);
         let expression = expression_completion::ExpressionCompletion::new(&tokens);
         let source = expression.ingestor_reference();
         let references = reference_completion::ReferenceCompletion::new(&tokens, &labels);
         let mut expectations = Vec::new();
-        for label in labels {
-            if let Some(offers) = expression.expectations(&label) {
-                expectations.extend(offers);
-                continue;
-            }
-            if let Some(expectation) = references.expectation(&label) {
-                expectations.push(expectation);
-                continue;
-            }
-            if let Some(expectation) =
-                CompletionExpectation::from_label(label, schema.as_ref(), source)
-            {
-                expectations.push(expectation);
+        for suggestion in suggestions {
+            match suggestion {
+                ExpectedSuggestion::Token(literal) => {
+                    expectations.push(CompletionExpectation::Literal(literal));
+                }
+                ExpectedSuggestion::Label(label) => {
+                    if let Some(offers) = expression.expectations(&label) {
+                        expectations.extend(offers);
+                        continue;
+                    }
+                    if let Some(expectation) = references.expectation(&label) {
+                        expectations.push(expectation);
+                        continue;
+                    }
+                    if let Some(expectation) =
+                        CompletionExpectation::from_label(label, schema.as_ref(), source)
+                    {
+                        expectations.push(expectation);
+                    }
+                }
             }
         }
         expectations
@@ -588,7 +613,11 @@ impl ClientStatementGrammar {
 
     /// The grammar labels completion offers at `cursor` in `input`.
     pub fn suggest_statement(&self, input: &str, cursor: usize) -> Vec<String> {
-        self.completion(input, cursor).0
+        self.completion(input, cursor)
+            .0
+            .into_iter()
+            .map(ExpectedSuggestion::into_text)
+            .collect()
     }
 
     /// Finds the local path being written at `cursor`, if this grammar expects one there.
@@ -663,9 +692,9 @@ impl ClientStatementGrammar {
             .verified("has_errors returned false above, so this parse produced output"))
     }
 
-    /// The labels completion offers at `cursor` in `input`, with the tokens of the statement up to
-    /// the cursor that they were read from.
-    fn completion(&self, input: &str, cursor: usize) -> (Vec<String>, Vec<Token>) {
+    /// The expectations completion offers at `cursor` in `input`, with the tokens of the statement
+    /// up to the cursor that they were read from.
+    fn completion(&self, input: &str, cursor: usize) -> (Vec<ExpectedSuggestion>, Vec<Token>) {
         let (source, prefix) = completion_context(input, cursor);
 
         let Some(mut tokens) = completion_tokens(&source) else {
@@ -678,10 +707,10 @@ impl ClientStatementGrammar {
         }
 
         let out = self.parser.get().parse(tokens.as_slice());
-        let labels = if out.has_errors() {
-            suggestions_from_errors(out.into_errors(), &prefix)
+        let suggestions = if out.has_errors() {
+            expected_suggestions_from_errors(out.into_errors(), &prefix)
         } else {
-            match out.into_output() {
+            let tail = match out.into_output() {
                 Some(ClientStatement::Server(Statement::Backup(backup))) => {
                     backup_tail(&backup, &source, &prefix)
                 }
@@ -695,12 +724,13 @@ impl ClientStatementGrammar {
                     describe_backup_tail(&describe, &tokens, &source, &prefix)
                 }
                 _ => Vec::new(),
-            }
+            };
+            tail.into_iter().map(ExpectedSuggestion::Label).collect()
         };
         if probed {
             let _ = tokens.pop();
         }
-        (labels, tokens)
+        (suggestions, tokens)
     }
 
     /// Whether this grammar expects a `local_path` right after `head`.
@@ -1784,6 +1814,8 @@ mod tests {
             "DELETE DEDUPLICATOR seen STATE keys WHERE state.txn_id = 21234;",
             "DELETE RELAY orders MATERIALIZED STATE record WHERE branch.tenant = 'acme' CANCEL \
              AFTER 30s;",
+            "UPDATE RELAY orders MATERIALIZED STATE record SET amount = state.amount * 2, note = \
+             concat(branch.tenant, state.note) WHERE branch.tenant = 'acme' CANCEL AFTER 30s;",
             "LOOKUP sites KEY 'edge-7';",
             "ALTER PLACEMENT scoring SET RANK 2;",
             "ALTER PLACEMENT scoring SET POLICY NEUTRAL, DROP RANK;",
@@ -2034,6 +2066,124 @@ mod tests {
     }
 
     #[test]
+    fn an_update_offers_the_fields_it_writes_and_the_scopes_its_values_read() {
+        use meticulous::ResultExt as _;
+        use nervix_models::{
+            BuiltinFunctionScope, FieldName, RelayName, SemanticReference, StateTableTarget,
+        };
+
+        let relay = RelayName::parse("events").assured("valid relay name");
+        let written = |clauses: &str| {
+            let input = format!("UPDATE RELAY events MATERIALIZED STATE record {clauses}");
+            suggest_client_expectations(&input, input.len())
+        };
+
+        for list in ["SET ", "SET amount = 1, "] {
+            assert_eq!(
+                written(list),
+                [CompletionExpectation::Semantic(
+                    SemanticReference::RelayField(relay.clone())
+                )],
+                "{list:?} names a field of the record"
+            );
+        }
+
+        for value in ["SET amount = ", "SET amount = 1, note = lower("] {
+            let offered = written(value);
+            for scope in [
+                CompletionExpectation::Literal("branch.".to_string()),
+                CompletionExpectation::Literal("state.".to_string()),
+                CompletionExpectation::Semantic(SemanticReference::BuiltinFunction(
+                    BuiltinFunctionScope::StateRowValue,
+                )),
+            ] {
+                assert!(
+                    offered.contains(&scope),
+                    "{value:?} should offer {scope:?}, got {offered:?}"
+                );
+            }
+            assert!(
+                !offered.contains(&CompletionExpectation::Literal("partition".to_string())),
+                "{value:?} reads the row and its branch, got {offered:?}"
+            );
+        }
+        let condition = written("SET amount = 1 WHERE ");
+        for offer in [
+            CompletionExpectation::Literal("partition".to_string()),
+            CompletionExpectation::Semantic(SemanticReference::BuiltinFunction(
+                BuiltinFunctionScope::Ordinary,
+            )),
+        ] {
+            assert!(
+                condition.contains(&offer),
+                "a condition also reads the partition and calls every ordinary function, got \
+                 {condition:?}"
+            );
+        }
+
+        let target = StateTableTarget::MaterializedRelay(relay);
+        assert_eq!(
+            written("SET amount = state."),
+            [CompletionExpectation::Semantic(
+                SemanticReference::StateTableColumn {
+                    target: target.clone(),
+                    table: FieldName::parse("record").assured("valid table name"),
+                }
+            )]
+        );
+        assert_eq!(
+            written("SET amount = branch."),
+            [CompletionExpectation::Semantic(
+                SemanticReference::StateTableBranchField(target)
+            )]
+        );
+
+        // An inferencer's state table accepts UPDATE and offers its state schema fields in SET,
+        // while header stays read-only.
+        let inferencer_target =
+            StateTableTarget::Processor(nervix_models::StateInspectedProcessor::Inferencer(
+                nervix_models::InferencerName::parse("running").assured("valid inferencer name"),
+            ));
+        let inferencer_table = FieldName::parse("state").assured("valid table name");
+        for list in [
+            "UPDATE INFERENCER running STATE state SET ",
+            "UPDATE INFERENCER running STATE state SET total = [0.0, 0.0], ",
+        ] {
+            assert_eq!(
+                suggest_client_expectations(list, list.len()),
+                [CompletionExpectation::Semantic(
+                    SemanticReference::StateTableColumn {
+                        target: inferencer_target.clone(),
+                        table: inferencer_table.clone(),
+                    }
+                )],
+                "{list:?} names a field of the inferencer state"
+            );
+        }
+        assert_eq!(
+            suggest_client_expectations(
+                "UPDATE INFERENCER running STATE header SET ",
+                "UPDATE INFERENCER running STATE header SET ".len()
+            ),
+            Vec::new()
+        );
+
+        // No update accepts the table, so no field of it can be named.
+        let refused = "UPDATE DEDUPLICATOR seen STATE keys SET ";
+        assert_eq!(
+            suggest_client_expectations(refused, refused.len()),
+            Vec::new()
+        );
+        assert_eq!(
+            suggest_client_statement(
+                "UPDATE RELAY events MATERIALIZED STATE record ",
+                "UPDATE RELAY events MATERIALIZED STATE record ".len()
+            ),
+            ["SET"]
+        );
+    }
+
+    #[test]
     fn state_table_completion_offers_tables_and_three_where_scopes() {
         use meticulous::ResultExt as _;
         use nervix_models::{
@@ -2110,7 +2260,13 @@ mod tests {
             ("DELETE REORDERER held STATE ", Vec::new()),
             ("DELETE CORRELATOR settle STATE ", Vec::new()),
             ("DELETE WINDOW PROCESSOR latency STATE ", Vec::new()),
-            ("DELETE INFERENCER score STATE ", Vec::new()),
+            ("DELETE INFERENCER score STATE ", vec!["state"]),
+            ("UPDATE RELAY events MATERIALIZED STATE ", vec!["record"]),
+            ("UPDATE DEDUPLICATOR seen STATE ", Vec::new()),
+            ("UPDATE REORDERER held STATE ", Vec::new()),
+            ("UPDATE CORRELATOR settle STATE ", Vec::new()),
+            ("UPDATE WINDOW PROCESSOR latency STATE ", Vec::new()),
+            ("UPDATE INFERENCER score STATE ", vec!["state"]),
         ] {
             let mut tables = Vec::new();
             for offer in offered {
@@ -2122,12 +2278,16 @@ mod tests {
                 "{input:?}"
             );
         }
-        let delete_input = "DELETE DEDUPLICATOR seen STATE keys WHERE ";
-        assert_eq!(
-            suggest_client_expectations(delete_input, delete_input.len()),
-            where_suggestions,
-            "a delete selects rows with what a read filters by"
-        );
+        for change in [
+            "DELETE DEDUPLICATOR seen STATE keys WHERE ",
+            "UPDATE RELAY events MATERIALIZED STATE record SET amount = 1 WHERE ",
+        ] {
+            assert_eq!(
+                suggest_client_expectations(change, change.len()),
+                where_suggestions,
+                "a change selects rows with what a read filters by: {change:?}"
+            );
+        }
         for (input, offered) in [
             (
                 "DELETE DEDUPLICATOR seen STATE keys ",
@@ -2205,6 +2365,42 @@ mod tests {
                 ))
             ),
             "{other_scope:?} offers the table's state columns, not the key's fields"
+        );
+
+        // A correlator's left and right tables carry the correlation_key scope, whose fields are
+        // the correlator's key fields; the reorderer's pending table offers no such scope.
+        let waiting_where = "SHOW CORRELATOR pair STATE right WHERE ";
+        let waiting_suggestions = suggest_client_expectations(waiting_where, waiting_where.len());
+        assert!(
+            waiting_suggestions.contains(&CompletionExpectation::Literal(
+                "correlation_key.".to_string()
+            )) && !waiting_suggestions
+                .contains(&CompletionExpectation::Literal("ordering_key.".to_string())),
+            "{waiting_where:?} should offer the correlation_key scope alone"
+        );
+        assert!(
+            !suggest_client_expectations(ordered_where, ordered_where.len()).contains(
+                &CompletionExpectation::Literal("correlation_key.".to_string())
+            ),
+            "{ordered_where:?} offers no correlation_key scope"
+        );
+        let correlator = || nervix_models::CorrelatorName::parse("pair").assured("valid name");
+        let correlation_key_input = "SHOW CORRELATOR pair STATE left WHERE correlation_key.";
+        assert!(
+            suggest_client_expectations(correlation_key_input, correlation_key_input.len())
+                .contains(&CompletionExpectation::Semantic(
+                    SemanticReference::StateTableCorrelationKeyField(correlator())
+                )),
+            "{correlation_key_input:?} should offer the correlator's key fields"
+        );
+        let mismatched = "SHOW CORRELATOR pair STATE left WHERE ordering_key.";
+        assert!(
+            !suggest_client_expectations(mismatched, mismatched.len()).contains(
+                &CompletionExpectation::Semantic(SemanticReference::StateTableCorrelationKeyField(
+                    correlator()
+                ))
+            ),
+            "{mismatched:?} names a scope the table does not carry"
         );
 
         let proc_state_input = "SHOW WINDOW PROCESSOR latency STATE accumulators WHERE state.";

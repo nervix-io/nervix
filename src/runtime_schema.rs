@@ -104,6 +104,7 @@ pub(crate) mod codec_properties;
 #[cfg(test)]
 pub(crate) mod crafted_streams;
 mod decimal_digits;
+pub(crate) use decimal_digits::rows_beyond_decimal_digits;
 mod duration;
 #[cfg(test)]
 mod duration_codec_properties;
@@ -121,7 +122,8 @@ mod transformation;
 mod transforming_codec_properties;
 
 pub(crate) use arrow_body::{
-    ArrowBodyError, SNAPSHOT_SECTION_KEPT_BYTES_PER_ENCODED_BYTE, SectionDecoding, SectionEncoding,
+    ArrowBodyError, RelayBodyWrite, RelayRoom, SNAPSHOT_SECTION_KEPT_BYTES_PER_ENCODED_BYTE,
+    SectionDecoding, SectionEncoding, SectionFraming,
 };
 #[cfg(test)]
 pub(crate) use arrow_body::{granted_relay_body, write_ipc_stream};
@@ -141,7 +143,7 @@ pub(crate) use payload_decoding::{
 pub use payload_decoding::{UnfoldPosition, ValueLimit};
 pub(crate) use representation_memory::{
     ARROW_BUFFER_ALIGNMENT, JSON_ESCAPED_BYTE_MAX, REMOTE_DATETIME_TEXT_CAPACITY,
-    REMOTE_DATETIME_WRITER_CAPACITY, RemoteFootprint, RowsLayout, alignment_padding,
+    REMOTE_DATETIME_WRITER_CAPACITY, RemoteFootprint, RowsLayout, alignment_padding, carried_bytes,
     grown_text_capacity, inline_conversion_bound, json_string_length,
 };
 
@@ -424,6 +426,14 @@ pub struct RuntimeRow {
     batch: Arc<RuntimeRecordBatch>,
     row: usize,
     metadata: RuntimeRecordMetadata,
+}
+
+/// Values that take the place of a column: the column's position in its batch, and the new value of
+/// each row.
+#[derive(Debug, Clone)]
+pub(crate) struct ReplacedColumn {
+    pub(crate) column: usize,
+    pub(crate) values: ArrayRef,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -867,10 +877,7 @@ impl CompiledSchema {
                 .iter()
                 .map(|field| WasmProcessorField {
                     name: field.name.clone(),
-                    ty: WasmProcessorType::try_from(&field.ty).assured(
-                        "the registry refuses a WASM processor whose schemas hold a DECIMAL \
-                         before any plan is built from its Model",
-                    ),
+                    ty: WasmProcessorType::from(&field.ty),
                     optional: field.optional,
                 })
                 .collect(),
@@ -1578,7 +1585,8 @@ fn list_builder_bytes(builder: &mut dyn ArrayBuilder, element: &ArrowField) -> u
     )
 }
 
-/// The bytes a batch's columns actually hold.
+/// The bytes a batch's columns actually hold for the batch's own rows, however much longer the
+/// batch they were cut from is.
 ///
 /// Every relay size limit is written in these terms: `MAX BATCH SIZE`, the relay metrics, and the
 /// decoded bound a peer's body is held to. Arrow's `get_array_memory_size` reports the capacity a
@@ -1593,12 +1601,7 @@ pub(crate) fn batch_payload_bytes(batch: &RecordBatch) -> u64 {
     batch
         .columns()
         .iter()
-        .map(|column| {
-            let Ok(bytes) = column.to_data().get_slice_memory_size() else {
-                return u64::MAX;
-            };
-            bytes.arch_into()
-        })
+        .map(|column| carried_bytes(column.as_ref()).unwrap_or(u64::MAX))
         .fold(0_u64, add_bytes)
 }
 
@@ -1657,13 +1660,9 @@ impl RuntimeRecordBatch {
         self.batch
             .columns()
             .iter()
-            .map(|column| {
-                let data = column.to_data();
-                let bytes = data
-                    .get_slice_memory_size()
-                    .unwrap_or_else(|_| column.get_array_memory_size());
-                let bytes: u64 = bytes.arch_into();
-                bytes
+            .map(|column| match carried_bytes(column.as_ref()) {
+                Some(bytes) => bytes,
+                None => column.get_array_memory_size().arch_into(),
             })
             .fold(0_u64, |sum, bytes| {
                 sum.checked_add(bytes)
@@ -2247,6 +2246,33 @@ impl RuntimeRow {
     pub(crate) fn one_row_batch(&self) -> RuntimeRecordBatch {
         RuntimeRecordBatch::of(self.batch.batch.slice(self.row, 1))
     }
+
+    /// This row with the one value of each of `replaced` in its column. The other columns are the
+    /// ones this row is read from, and its metadata stays as it is.
+    pub(crate) fn with_columns(
+        &self,
+        replaced: Vec<ReplacedColumn>,
+    ) -> error_stack::Result<Self, RuntimeSchemaError> {
+        let mut columns = self.batch.batch.slice(self.row, 1).columns().to_vec();
+        for ReplacedColumn { column, values } in replaced {
+            let fields = columns.len();
+            let Some(kept) = columns.get_mut(column) else {
+                return Err(Report::new(RuntimeSchemaError::ColumnOutOfBounds {
+                    column,
+                    columns: fields,
+                }));
+            };
+            *kept = values;
+        }
+        let batch = RecordBatch::try_new(self.batch.schema(), columns).map_err(|source| {
+            RuntimeSchemaError::arrow(RuntimeSchemaOperation::ReplaceColumns, source)
+        })?;
+        Ok(Self {
+            batch: Arc::new(RuntimeRecordBatch::of(batch)),
+            row: 0,
+            metadata: self.metadata.clone(),
+        })
+    }
 }
 
 impl RuntimeRecordBatchBuilder {
@@ -2511,6 +2537,8 @@ pub enum RuntimeSchemaOperation {
     BuildSelectedBatch,
     #[strum(serialize = "take Arrow rows")]
     TakeRows,
+    #[strum(serialize = "replace the Arrow columns of a row")]
+    ReplaceColumns,
     #[strum(serialize = "project Arrow columns")]
     ProjectColumns,
     #[strum(serialize = "filter Arrow rows")]
@@ -7345,6 +7373,83 @@ mod tests {
         assert_eq!(
             row.value("tenant").expect("tenant should be readable"),
             Some(RuntimeValue::String("acme".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_row_with_new_columns_keeps_its_others_and_the_row_it_was_made_of() {
+        let batch = concat_test_rows(&[record(), record_with(42, "beta")])
+            .expect("rows should concatenate as Arrow");
+        let stored = RuntimeRow::new(Arc::new(batch), 1, RuntimeRecordMetadata::test())
+            .expect("the batch contains two rows")
+            .with_ingested_at_watermarks(Timestamp::from_unix_nanos(9));
+
+        let corrected = stored
+            .with_columns(vec![
+                ReplacedColumn {
+                    column: 4,
+                    values: StdArc::new(BooleanArray::from(vec![false])),
+                },
+                ReplacedColumn {
+                    column: 0,
+                    values: StdArc::new(Int64Array::from(vec![43])),
+                },
+            ])
+            .expect("both values have the types of their fields");
+
+        let value = |row: &RuntimeRow, field| row.value(field).expect("readable value");
+        assert_eq!(value(&corrected, "user_id"), Some(RuntimeValue::I64(43)));
+        assert_eq!(value(&corrected, "active"), Some(RuntimeValue::Bool(false)));
+        for kept in ["tenant", "created_at", "latency"] {
+            assert_eq!(value(&corrected, kept), value(&stored, kept), "{kept}");
+        }
+        assert_eq!(
+            value(&corrected, "tenant"),
+            Some(RuntimeValue::String("beta".to_string()))
+        );
+        assert_eq!(
+            corrected.metadata().ingested_at_high_watermark(),
+            Timestamp::from_unix_nanos(9)
+        );
+        assert_eq!(value(&stored, "user_id"), Some(RuntimeValue::I64(42)));
+        assert_eq!(value(&stored, "active"), Some(RuntimeValue::Bool(true)));
+    }
+
+    #[test]
+    fn a_row_takes_no_value_its_schema_does_not_allow() {
+        let refused = |column, values: ArrayRef| {
+            record()
+                .with_columns(vec![ReplacedColumn { column, values }])
+                .expect_err("the row's schema does not allow the values")
+                .current_context()
+                .to_string()
+        };
+        let replacing = "replace the Arrow columns of a row";
+        let text: ArrayRef = StdArc::new(StringArray::from(vec!["43"]));
+
+        for (reason, column, values) in [
+            ("another type", 0, text),
+            (
+                "no value in a required field",
+                0,
+                StdArc::new(Int64Array::from(vec![None])),
+            ),
+            (
+                "values of two rows",
+                0,
+                StdArc::new(Int64Array::from(vec![43, 44])),
+            ),
+        ] {
+            let refusal = refused(column, values);
+            assert!(refusal.contains(replacing), "{reason}: {refusal}");
+        }
+        assert_eq!(
+            refused(5, StdArc::new(Int64Array::from(vec![43]))),
+            RuntimeSchemaError::ColumnOutOfBounds {
+                column: 5,
+                columns: 5
+            }
+            .to_string()
         );
     }
 

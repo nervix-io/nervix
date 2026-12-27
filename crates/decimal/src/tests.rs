@@ -3,7 +3,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Worked examples of the digit bounds, fitting values, canonical text, reading text,
-//!   comparison across digits, changing digits and the unscaled bytes.
+//!   comparison across digits, changing digits, arithmetic and its result digits, rounding, signs
+//!   and the unscaled bytes, and the bits no decimal holds that a null lane may.
 //! - **Depends on.** The public API of this crate.
 //! - **Must not know.** Anything in Nervix.
 
@@ -17,8 +18,9 @@ use std::cmp::Ordering;
 use meticulous::{OptionExt as _, ResultExt as _};
 
 use crate::{
-    BytesRefusal, DecimalDigits, DecimalValue, DecimalWidth, DigitsRefusal, RescaleRefusal,
-    TextRefusal, ValueRefusal, i256,
+    Addition, BytesRefusal, DecimalDigits, DecimalValue, DecimalWidth, DigitsRefusal, Division,
+    Multiplication, ProductRefusal, Remainder, RescaleRefusal, Rounding, RoundingRule, Signs,
+    TextRefusal, Unscaled, ValueRefusal, i256,
 };
 
 fn digits(precision: u64, scale: u64) -> DecimalDigits {
@@ -368,4 +370,356 @@ fn a_coefficient_reads_exactly_even_with_a_scale_outside_i64() {
             "coefficient {coefficient}, scale {scale}"
         );
     }
+}
+
+#[test]
+fn a_result_has_the_digits_its_rule_gives_up_to_the_limit_of_its_operands() {
+    for (left, right, sum) in [
+        (digits(10, 2), digits(10, 2), digits(11, 2)),
+        (digits(10, 2), digits(5, 4), digits(13, 4)),
+        (digits(38, 2), digits(38, 4), digits(38, 4)),
+        (digits(38, 2), digits(39, 2), digits(40, 2)),
+        (digits(76, 0), digits(76, 76), digits(76, 76)),
+    ] {
+        assert_eq!(DecimalDigits::of_sum(left, right), sum);
+        assert_eq!(DecimalDigits::of_sum(right, left), sum);
+    }
+    for (left, right, product) in [
+        (digits(10, 2), digits(5, 4), Ok(digits(16, 6))),
+        (digits(38, 18), digits(38, 20), Ok(digits(38, 38))),
+        (digits(38, 20), digits(39, 20), Ok(digits(76, 40))),
+        (
+            digits(38, 20),
+            digits(38, 20),
+            Err(ProductRefusal::TooManyDigitsAfterPoint {
+                scale: 40,
+                limit: 38,
+            }),
+        ),
+        (
+            digits(76, 76),
+            digits(40, 38),
+            Err(ProductRefusal::TooManyDigitsAfterPoint {
+                scale: 114,
+                limit: 76,
+            }),
+        ),
+    ] {
+        assert_eq!(DecimalDigits::of_product(left, right), product);
+        assert_eq!(DecimalDigits::of_product(right, left), product);
+    }
+    for (dividend, divisor, quotient) in [
+        (digits(10, 2), digits(10, 2), digits(16, 6)),
+        (digits(38, 36), digits(10, 0), digits(38, 38)),
+        (digits(76, 74), digits(10, 0), digits(76, 76)),
+        // A narrow dividend over a divisor of 256 bits still gives a quotient 128 bits hold.
+        (digits(10, 2), digits(40, 0), digits(14, 6)),
+    ] {
+        assert_eq!(DecimalDigits::of_quotient(dividend, divisor), quotient);
+    }
+    for (dividend, divisor, remainder) in [
+        (digits(10, 2), digits(5, 4), digits(5, 4)),
+        (digits(40, 2), digits(10, 2), digits(10, 2)),
+        (digits(76, 0), digits(76, 76), digits(76, 76)),
+    ] {
+        assert_eq!(DecimalDigits::of_remainder(dividend, divisor), remainder);
+    }
+    assert_eq!(
+        ProductRefusal::TooManyDigitsAfterPoint {
+            scale: 40,
+            limit: 38
+        }
+        .to_string(),
+        "the product has 40 digits after the point, and a result of these operands holds at most \
+         38"
+    );
+}
+
+#[test]
+fn a_price_times_a_tax_rate_is_exact_and_a_quotient_is_cut() {
+    let (price, rate) = (digits(10, 2), digits(5, 4));
+    let product = Multiplication::new(price, rate).assured("the product has six digits");
+    assert_eq!(product.product(1999_i128, 825), Some(1_649_175));
+    assert_eq!(product.product(-1999_i128, 825), Some(-1_649_175));
+
+    let quotient = Division::new(price, price);
+    assert_eq!(quotient.quotient(200_i128, 300), Some(666_666));
+    assert_eq!(quotient.quotient(-200_i128, 300), Some(-666_666));
+    assert_eq!(quotient.quotient(200_i128, 0), None);
+
+    let sum = Addition::new(price, rate);
+    assert_eq!(sum.sum(1999_i128, 825), Some(200_725));
+    assert_eq!(sum.difference(1999_i128, 825), Some(199_075));
+    assert_eq!(
+        Addition::new(rate, price).difference(825_i128, 1999),
+        Some(-199_075)
+    );
+
+    let remainder = Remainder::new(price, price);
+    for (dividend, divisor, expected) in [
+        (750_i128, 200, Some(150)),
+        (-750, 200, Some(-150)),
+        (750, -200, Some(150)),
+        (-750, -200, Some(-150)),
+        (750, 0, None),
+    ] {
+        assert_eq!(remainder.remainder(dividend, divisor), expected);
+    }
+}
+
+#[test]
+fn a_result_is_absent_exactly_when_it_has_one_digit_too_many() {
+    let narrow = digits(38, 0);
+    let most = i128::greatest(38);
+    let sum = Addition::new(narrow, narrow);
+    assert_eq!(sum.sum(most, 0), Some(most));
+    assert_eq!(sum.sum(most, 1), None);
+    assert_eq!(sum.sum(most, most), None);
+    assert_eq!(sum.difference(-most, 0), Some(-most));
+    assert_eq!(sum.difference(-most, 1), None);
+
+    let widest = digits(76, 0);
+    let most = i256::greatest(76);
+    let sum = Addition::new(widest, widest);
+    assert_eq!(sum.sum(most, i256::ZERO), Some(most));
+    assert_eq!(sum.sum(most, i256::ONE), None);
+    assert_eq!(sum.sum(most, most), None);
+    let product = Multiplication::new(widest, widest).assured("the product has no digits after it");
+    assert_eq!(product.product(most, i256::ONE), Some(most));
+    assert_eq!(product.product(most, i256::from_i128(2)), None);
+    assert_eq!(product.product(most, most), None);
+}
+
+#[test]
+fn a_step_beyond_the_integer_is_repeated_in_the_next_wider_one() {
+    // 1.8e34 at four digits after the point is 1.8e38, which 128 bits do not hold, and the other
+    // value brings the sum back to 38 digits.
+    let (coarse, fine) = (digits(38, 2), digits(38, 4));
+    let sum = Addition::new(coarse, fine);
+    let large = 18 * 10_i128.pow(35);
+    let back = -9 * 10_i128.pow(37);
+    assert_eq!(sum.sum(large, back), Some(9 * 10_i128.pow(37)));
+    assert_eq!(sum.sum(large, 0), None);
+
+    let whole = digits(38, 0);
+    let quotient = Division::new(whole, fine);
+    assert_eq!(
+        quotient.quotient(10_i128.pow(33), 10_000),
+        Some(10_i128.pow(37))
+    );
+    assert_eq!(quotient.quotient(10_i128.pow(37), 10_000), None);
+    assert_eq!(quotient.quotient(i128::greatest(38), 1), None);
+
+    let remainder = Remainder::new(whole, fine);
+    assert_eq!(
+        remainder.remainder(10_i128.pow(37) + 7, 30_000),
+        Some(20_000)
+    );
+
+    // The same steps past 256 bits: a dividend of 76 digits moved by 42, and a remainder whose
+    // dividend moves by 76.
+    let (dividend, divisor) = (digits(76, 38), digits(76, 38));
+    let quotient = Division::new(dividend, divisor);
+    let most = i256::greatest(76);
+    assert_eq!(
+        quotient.quotient(most, most),
+        i256::from_i128(10).checked_pow(42)
+    );
+    assert_eq!(quotient.quotient(most, i256::ONE), None);
+    let remainder = Remainder::new(digits(76, 0), digits(76, 76));
+    assert_eq!(
+        remainder.remainder(most, i256::from_i128(7)),
+        Some(i256::from_i128(5))
+    );
+}
+
+#[test]
+fn each_rule_picks_its_own_multiple_for_a_value_between_two() {
+    let digits = digits(10, 3);
+    let by_every_rule = |value: i128, kept: i16| {
+        let rounding = Rounding::new(digits, kept);
+        [
+            RoundingRule::Up,
+            RoundingRule::Down,
+            RoundingRule::TowardZero,
+            RoundingRule::HalfAwayFromZero,
+            RoundingRule::HalfToEven,
+        ]
+        .map(|rule| {
+            let wide = rounding_in_256_bits(digits, kept, value, rule);
+            let narrow = rounding.round(value, rule);
+            assert_eq!(wide, narrow, "{value} to {kept} digits, {rule:?}");
+            narrow.assured("every value here rounds within ten digits")
+        })
+    };
+    // 2.345 and 2.335 lie halfway between two hundredths, and 2.3451 would not.
+    assert_eq!(by_every_rule(2345, 2), [2350, 2340, 2340, 2350, 2340]);
+    assert_eq!(by_every_rule(2335, 2), [2340, 2330, 2330, 2340, 2340]);
+    assert_eq!(by_every_rule(-2345, 2), [-2340, -2350, -2340, -2350, -2340]);
+    assert_eq!(by_every_rule(-2335, 2), [-2330, -2340, -2330, -2340, -2340]);
+    assert_eq!(by_every_rule(2346, 2), [2350, 2340, 2340, 2350, 2350]);
+    assert_eq!(by_every_rule(2344, 2), [2350, 2340, 2340, 2340, 2340]);
+    assert_eq!(by_every_rule(2340, 2), [2340; 5]);
+    assert_eq!(by_every_rule(2500, 0), [3000, 2000, 2000, 3000, 2000]);
+    assert_eq!(by_every_rule(3500, 0), [4000, 3000, 3000, 4000, 4000]);
+    // Tens, hundreds, and a power of ten beyond every value.
+    assert_eq!(
+        by_every_rule(25_000, -1),
+        [30_000, 20_000, 20_000, 30_000, 20_000]
+    );
+    assert_eq!(by_every_rule(2345, 3), [2345; 5]);
+    assert_eq!(by_every_rule(2345, i16::MAX), [2345; 5]);
+    let rounding = Rounding::new(digits, i16::MIN);
+    assert_eq!(rounding.round(2345_i128, RoundingRule::HalfToEven), Some(0));
+    assert_eq!(rounding.round(2345_i128, RoundingRule::Down), Some(0));
+    assert_eq!(rounding.round(2345_i128, RoundingRule::Up), None);
+    assert_eq!(rounding.round(-2345_i128, RoundingRule::Down), None);
+}
+
+fn rounding_in_256_bits(
+    digits: DecimalDigits,
+    kept: i16,
+    value: i128,
+    rule: RoundingRule,
+) -> Option<i128> {
+    Rounding::new(digits, kept)
+        .round(i256::from_i128(value), rule)?
+        .to_i128()
+}
+
+#[test]
+fn a_rounded_value_with_one_digit_more_than_it_is_declared_with_is_absent() {
+    let digits = digits(5, 2);
+    let to_units = Rounding::new(digits, 0);
+    assert_eq!(to_units.round(99_999_i128, RoundingRule::Up), None);
+    assert_eq!(to_units.round(-99_999_i128, RoundingRule::Down), None);
+    assert_eq!(
+        to_units.round(99_950_i128, RoundingRule::HalfAwayFromZero),
+        None
+    );
+    assert_eq!(to_units.round(99_950_i128, RoundingRule::HalfToEven), None);
+    assert_eq!(
+        to_units.round(99_850_i128, RoundingRule::HalfToEven),
+        Some(99_800)
+    );
+    assert_eq!(
+        to_units.round(99_999_i128, RoundingRule::TowardZero),
+        Some(99_900)
+    );
+    // Half of the largest power of ten 256 bits hold still rounds away.
+    let widest = crate::DecimalDigits::new(76, 76).assured("76 digits after the point");
+    let half = i256::from_i128(5)
+        .checked_mul(ten_to(75))
+        .assured("5e75 fits 256 bits");
+    let rounding = Rounding::new(widest, 0);
+    assert_eq!(rounding.round(half, RoundingRule::HalfAwayFromZero), None);
+    assert_eq!(
+        rounding.round(half, RoundingRule::HalfToEven),
+        Some(i256::ZERO)
+    );
+}
+
+#[test]
+fn a_value_moves_to_fewer_digits_by_the_rule_it_is_given() {
+    let amount = value(99_999, 5, 2);
+    // The rounded number has a digit more before the point, and fits where the target holds it.
+    assert_eq!(
+        amount.rescale_rounded(digits(4, 0), RoundingRule::HalfAwayFromZero),
+        Ok(value(1000, 4, 0))
+    );
+    assert_eq!(
+        amount.rescale_rounded(digits(3, 0), RoundingRule::HalfAwayFromZero),
+        Err(ValueRefusal::TooManyDigits { precision: 3 })
+    );
+    assert_eq!(
+        amount.rescale_rounded(digits(3, 0), RoundingRule::Down),
+        Ok(value(999, 3, 0))
+    );
+    assert_eq!(
+        amount.rescale_rounded(digits(40, 4), RoundingRule::HalfToEven),
+        Ok(value(9_999_900, 40, 4))
+    );
+    assert_eq!(
+        amount.rescale_rounded(digits(5, 4), RoundingRule::HalfToEven),
+        Err(ValueRefusal::TooManyDigits { precision: 5 })
+    );
+    let smallest = value(-5, 3, 3);
+    assert_eq!(
+        smallest.rescale_rounded(digits(2, 2), RoundingRule::HalfToEven),
+        Ok(value(0, 2, 2))
+    );
+    assert_eq!(
+        smallest.rescale_rounded(digits(2, 2), RoundingRule::HalfAwayFromZero),
+        Ok(value(-1, 2, 2))
+    );
+}
+
+#[test]
+fn a_sign_is_one_in_the_digits_of_its_value() {
+    let price = Signs::new(digits(10, 2));
+    assert_eq!(
+        [1999_i128, 0, -5].map(|value| price.sign(value)),
+        [Some(100), Some(0), Some(-100)]
+    );
+    // With every digit after the point one does not fit, and zero does.
+    let fraction = Signs::new(digits(76, 76));
+    assert_eq!(
+        [i256::ONE, i256::ZERO, i256::MINUS_ONE].map(|value| fraction.sign(value)),
+        [None, Some(i256::ZERO), None]
+    );
+}
+
+/// Calculates every operation over `bits`, whose results mean nothing unless a decimal holds them.
+fn calculate_over<N: Unscaled>(bits: [N; 4], widest: DecimalDigits, finest: DecimalDigits) {
+    for (left, right) in [(widest, finest), (finest, widest), (widest, widest)] {
+        let addition = Addition::new(left, right);
+        let division = Division::new(left, right);
+        let remainder = Remainder::new(left, right);
+        let multiplication = Multiplication::new(widest, widest)
+            .assured("the widest digits have none after the point");
+        for left in bits {
+            for right in bits {
+                let results = [
+                    addition.sum(left, right),
+                    addition.difference(left, right),
+                    multiplication.product(left, right),
+                    division.quotient(left, right),
+                ];
+                for result in results.into_iter().flatten() {
+                    assert!(result.is_within(N::greatest(76)), "{left:?} and {right:?}");
+                }
+                if right == N::ZERO {
+                    assert_eq!(division.quotient(left, right), None);
+                    assert_eq!(remainder.remainder(left, right), None);
+                } else {
+                    let _ = remainder.remainder(left, right);
+                }
+            }
+        }
+    }
+    for value in bits {
+        for kept in [i16::MIN, -40, -1, 0, 1, 40, i16::MAX] {
+            for rule in [
+                RoundingRule::Up,
+                RoundingRule::Down,
+                RoundingRule::TowardZero,
+                RoundingRule::HalfAwayFromZero,
+                RoundingRule::HalfToEven,
+            ] {
+                let _ = Rounding::new(finest, kept).round(value, rule);
+            }
+        }
+        let _ = Signs::new(widest).sign(value);
+        let _ = (value.negated(), value.magnitude());
+    }
+}
+
+#[test]
+fn the_bits_of_a_null_lane_end_in_an_answer() {
+    calculate_over([i128::MIN, i128::MAX, -1, 0], digits(38, 0), digits(38, 38));
+    calculate_over(
+        [i256::MIN, i256::MAX, i256::MINUS_ONE, i256::ZERO],
+        digits(76, 0),
+        digits(76, 76),
+    );
 }

@@ -335,19 +335,26 @@ impl FrameReader {
 }
 
 /// Writes whole frames into one direction of a duplex stream.
-struct FrameWriter {
-    stream: SendStream<Bytes>,
+pub(super) struct FrameWriter {
+    pub(super) stream: SendStream<Bytes>,
     send_progress: DuplexSendProgress,
 }
 
+/// A frame stream this node opened: the direction it writes, and the peer's coming answer to the
+/// opening, which carries the other direction.
+pub(super) struct OpeningFrameStream {
+    pub(super) writer: FrameWriter,
+    pub(super) response: ResponseFuture,
+}
+
 /// The two directions of a duplex stream the peer has accepted.
-struct OpenedDuplexStream {
-    writer: FrameWriter,
-    body: RecvStream,
+pub(super) struct OpenedDuplexStream {
+    pub(super) writer: FrameWriter,
+    pub(super) body: RecvStream,
 }
 
 impl FrameWriter {
-    fn new(stream: SendStream<Bytes>) -> Self {
+    pub(super) fn new(stream: SendStream<Bytes>) -> Self {
         Self {
             stream,
             send_progress: DuplexSendProgress::new(),
@@ -358,7 +365,7 @@ impl FrameWriter {
     /// crosses in exactly one when this writer holds its only handle, so a small frame costs both
     /// nodes one DATA frame rather than two. Any other frame sends its prefix in a DATA frame of its
     /// own and its bytes, uncopied, in DATA frames of at most one body chunk.
-    async fn send_frame(
+    pub(super) async fn send_frame(
         &mut self,
         payload: ChargedBytes,
         end_stream: bool,
@@ -499,7 +506,7 @@ impl FrameWriter {
     }
 
     /// Half-close this direction. The peer sees the frame sequence end here.
-    fn finish(&mut self) -> Result<(), Report<TransportError>> {
+    pub(super) fn finish(&mut self) -> Result<(), Report<TransportError>> {
         self.stream
             .send_data(Bytes::new(), true)
             .map_err(TransportError::from)?;
@@ -580,6 +587,7 @@ impl DuplexSendProgress {
 pub struct DuplexCodec {
     executor: Executor,
     class: PoolClass,
+    frame_limit: u64,
 }
 
 /// One encoded message and the charge that covers its bytes for as long as they are held.
@@ -594,11 +602,12 @@ impl DuplexCodec {
         Self {
             executor: executor.clone(),
             class: M::CLASS,
+            frame_limit: M::frame_limit(executor),
         }
     }
 
-    /// Encodes one message of a stream, its opening, an item or an answer, within the class's
-    /// payload limit. A held permit or a full class holds the encoding back until a permit or room
+    /// Encodes one message of a stream, its opening, an item or an answer, within the stream's
+    /// frame limit. A held permit or a full class holds the encoding back until a permit or room
     /// frees, holding nothing of the class meanwhile; its owner ends the wait by dropping it, an
     /// initiator with its sender and a responder once the initiator resets the stream. An encoding
     /// that would grow past the limit fails instead of being sent.
@@ -606,8 +615,7 @@ impl DuplexCodec {
         &self,
         message: T,
     ) -> impl Future<Output = Result<EncodedMessage, Report<TransportError>>> + Send + use<T> {
-        let limit = self.class.payload_limit(&self.executor);
-        let encoding = message.encode_rkyv(self.executor.clone(), self.class, limit);
+        let encoding = message.encode_rkyv(self.executor.clone(), self.class, self.frame_limit);
         async move {
             let (bytes, charge) = encoding.await?;
             Ok(EncodedMessage { bytes, charge })
@@ -810,9 +818,46 @@ impl<T> DuplexResponses<T> {
 }
 
 impl ClientConnection {
+    /// Opens a frame stream at `path` without waiting for the peer to answer the opening.
+    pub(super) async fn open_frame_stream(
+        &self,
+        path: &str,
+    ) -> Result<OpeningFrameStream, Report<TransportError>> {
+        if self.closed.is_cancelled() {
+            return Err(Report::new(TransportError::Closed(
+                self.key.endpoint.clone(),
+            )));
+        }
+        let mut sender = self.stream_opener().await?;
+        let mut request_url = url::Url::parse("https://localhost/")
+            .assured("the fixed HTTPS request base is a valid URL");
+        request_url
+            .set_host(Some(&self.request_host))
+            .map_err(|error| {
+                Report::new(error)
+                    .change_context(TransportError::InvalidServerName(self.request_host.clone()))
+            })?;
+        request_url.set_path(path);
+        let request = Request::builder()
+            .method(Method::POST)
+            .version(Version::HTTP_2)
+            .uri(request_url.as_str())
+            .body(())
+            .map_err(|error| {
+                TransportError::with_cause(Report::new(error), TransportError::Http)
+            })?;
+        let (response, stream) = sender
+            .send_request(request, false)
+            .map_err(TransportError::from)?;
+        Ok(OpeningFrameStream {
+            writer: FrameWriter::new(stream),
+            response,
+        })
+    }
+
     /// Open one ordered bidirectional frame stream. Both directions stay open until their owner
     /// half-closes them, so an idle stream is a live stream, not a stalled request.
-    async fn open_duplex_raw(
+    pub(super) async fn open_duplex_raw(
         &self,
         state: &TransportState,
         path: &str,
@@ -821,68 +866,16 @@ impl ClientConnection {
         end_with_opening: bool,
         deadline: Option<crate::ExchangeDeadline>,
     ) -> Result<OpenedDuplexStream, Report<TransportError>> {
-        if self.closed.is_cancelled() {
-            return Err(Report::new(TransportError::Closed(
-                self.key.endpoint.clone(),
-            )));
-        }
         let operation = async {
-            let sender = self
-                .sender
-                .clone()
-                .ready()
-                .await
-                .map_err(TransportError::from)?;
-            let mut request_url = url::Url::parse("https://localhost/")
-                .assured("the fixed HTTPS request base is a valid URL");
-            request_url
-                .set_host(Some(&self.request_host))
-                .map_err(|error| {
-                    Report::new(error).change_context(TransportError::InvalidServerName(
-                        self.request_host.clone(),
-                    ))
-                })?;
-            request_url.set_path(path);
-            let request = Request::builder()
-                .method(Method::POST)
-                .version(Version::HTTP_2)
-                .uri(request_url.as_str())
-                .body(())
-                .map_err(|error| {
-                    TransportError::with_cause(Report::new(error), TransportError::Http)
-                })?;
-            let (response, stream) = {
-                let mut sender = sender;
-                sender
-                    .send_request(request, false)
-                    .map_err(TransportError::from)?
-            };
-            let mut writer = FrameWriter::new(stream);
+            let OpeningFrameStream {
+                mut writer,
+                response,
+            } = self.open_frame_stream(path).await?;
             let response = writer
                 .send_opening(opening, end_with_opening, response)
                 .await?;
-            let status = response.status();
-            if !status.is_success() {
-                let declared = declared_length(
-                    response.headers(),
-                    class.control_body_limit(&state.executor),
-                )?;
-                let message = read_body(
-                    &state.executor,
-                    class.memory_class(),
-                    declared,
-                    response.into_body(),
-                )
-                .await?;
-                return Err(Report::new(TransportError::RemoteRejected {
-                    status: status.as_u16(),
-                    message: String::from_utf8_lossy(message.as_ref()).into_owned(),
-                }));
-            }
-            Ok(OpenedDuplexStream {
-                writer,
-                body: response.into_body(),
-            })
+            let body = state.accepted_frames(class, response).await?;
+            Ok(OpenedDuplexStream { writer, body })
         };
         match crate::settings::within(deadline, operation).await {
             Ok(result) => result,
@@ -895,6 +888,31 @@ impl ClientConnection {
 }
 
 impl TransportState {
+    /// The frames a peer writes on a stream it accepted, or its refusal of the opening.
+    pub(super) async fn accepted_frames(
+        &self,
+        class: PoolClass,
+        response: Response<RecvStream>,
+    ) -> Result<RecvStream, Report<TransportError>> {
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response.into_body());
+        }
+        let declared =
+            declared_length(response.headers(), class.control_body_limit(&self.executor))?;
+        let message = read_body(
+            &self.executor,
+            class.memory_class(),
+            declared,
+            response.into_body(),
+        )
+        .await?;
+        Err(Report::new(TransportError::RemoteRejected {
+            status: status.as_u16(),
+            message: String::from_utf8_lossy(message.as_ref()).into_owned(),
+        }))
+    }
+
     pub(crate) async fn open_duplex_stream<M: InterconnectDuplexRequest>(
         &self,
         node_id: &ClusterNodeName,
@@ -926,7 +944,7 @@ impl TransportState {
             .connection
             .open_duplex_raw(self, DUPLEX_PATH, class, body, end_with_opening, deadline)
             .await?;
-        let frame_limit = class.payload_limit(&self.executor);
+        let frame_limit = M::frame_limit(&self.executor);
         let reader =
             FrameReader::open(&self.executor, class.memory_class(), frame_limit, body).await?;
         let hold = Arc::new(DuplexHold {

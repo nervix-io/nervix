@@ -1162,9 +1162,10 @@ mod tests {
     };
 
     fn kafka_declared() -> IngestorMetadataDeclaration {
-        IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic)
-            .capabilities()
-            .metadata
+        nervix_models::IngestorEntityCapabilities::of(IngestorEntityKind::Kafka(
+            KafkaIngestorEntity::Topic,
+        ))
+        .metadata
     }
 
     /// The values a Kafka record hands over, in the order KAFKA TOPIC declares them.
@@ -1197,9 +1198,10 @@ mod tests {
     #[test]
     fn http_poll_metadata_keeps_status_and_scheduled_instant_in_typed_columns() {
         let instant = Timestamp::from_unix_nanos(1_234_567_890);
-        let declared = IngestorEntityKind::Http(HttpIngestorEntity::Request)
-            .capabilities()
-            .metadata;
+        let declared = nervix_models::IngestorEntityCapabilities::of(IngestorEntityKind::Http(
+            HttpIngestorEntity::Request,
+        ))
+        .metadata;
         let mut builders = IngestMetadataBuilders::new(reading_all_metadata(declared), 1);
         let polled =
             RetainedIngestMetadata::from_values(0, vec![Value::U16(206), Value::Datetime(instant)]);

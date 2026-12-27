@@ -33,6 +33,10 @@
 # date, so beta starts from nothing once the new owner is lost. The verdict is strict: the result
 # ledger is exactly what the accepted readings produce, three at a time per branch. readings-lost
 # names the readings a window passed over, here the two that the source heard were done.
+#
+# The returned-replica scenario replaces and loses the owner of the same window in the same way, on
+# the same graph and readings, while another node owns the partition. What both do is written once
+# here. Each keeps its evidence in the directory of its own name.
 
 # shellcheck source=branch-saves.sh
 source "${script_dir}/branch-saves.sh"
@@ -56,6 +60,9 @@ replaced_owner_outage_seconds=5
 replaced_owner_follow_seconds=15
 replaced_owner_placement_bound=60
 replaced_owner_return_bound=180
+# The part of the node that owns the parametrizer's partition: former, so the partition fails over
+# together with the window, or steady, so it stays where it is.
+replaced_owner_partition_part=former
 # The nodes' parts, set by replaced_owner_choose_nodes, and the run's case directory, which the
 # steps held inside a fault read.
 replaced_owner_former=''
@@ -68,22 +75,30 @@ replaced_owner_let_replica_follow() {
     sleep "${replaced_owner_follow_seconds}"
 }
 
-# Gives every node its part: the owner of the partition is the former owner.
+# Gives every node its part. The owner of the partition gets the one replaced_owner_partition_part
+# names.
 replaced_owner_choose_nodes() {
     local case_dir="$1"
     wait_for 'the owner of the partition' "${replaced_owner_placement_bound}" \
         branch_saves_partition_owned "${case_dir}/metrics-first" \
         || recovery_fail observation 'no single node counts the live branch of the parametrizer'
-    replaced_owner_former="$(branch_saves_partition_nodes "${case_dir}/metrics-first")"
+    local partition_owner
+    partition_owner="$(branch_saves_partition_nodes "${case_dir}/metrics-first")"
     local others=()
     local node
     for node in "${node_names[@]}"; do
-        [[ "${node}" == "${replaced_owner_former}" ]] || others+=("${node}")
+        [[ "${node}" == "${partition_owner}" ]] || others+=("${node}")
     done
     ((${#others[@]} == 2)) \
         || recovery_fail observation "the cluster has ${#others[@]} nodes beside the owner of the partition"
     replaced_owner_new="${others[0]}"
-    replaced_owner_steady="${others[1]}"
+    if [[ "${replaced_owner_partition_part}" == former ]]; then
+        replaced_owner_former="${partition_owner}"
+        replaced_owner_steady="${others[1]}"
+    else
+        replaced_owner_steady="${partition_owner}"
+        replaced_owner_former="${others[1]}"
+    fi
     cli_host="$(branch_saves_host "${replaced_owner_steady}")"
     jq -n --arg former "${replaced_owner_former}" --arg new "${replaced_owner_new}" \
         --arg steady "${replaced_owner_steady}" \
@@ -118,10 +133,10 @@ replaced_owner_place() {
     wait_for "the window on ${replaced_owner_former}, copied to ${replaced_owner_new}" \
         "${replaced_owner_placement_bound}" replaced_owner_window_on "${case_dir}/placed-window.txt" \
         "${replaced_owner_former}" "${replaced_owner_new}" \
-        || recovery_fail product 'the window did not take its planned nodes; see replaced-owner/placed-window.txt'
+        || recovery_fail product "the window did not take its planned nodes; see ${branch_saves_scenario}/placed-window.txt"
     branch_saves_cli "CREATE PLACEMENT replaced_pair FOR ${branch_saves_window}, replaced_totals REQUIRE NODES WHERE node.name IN ('${replaced_owner_former}', '${replaced_owner_new}');" \
         >"${case_dir}/place-pair.txt" 2>&1 \
-        || recovery_fail product 'the node rule of the window was refused; see replaced-owner/place-pair.txt'
+        || recovery_fail product "the node rule of the window was refused; see ${branch_saves_scenario}/place-pair.txt"
 }
 
 # The batches the window has taken in on the former owner, by its metrics recorded into DIR now. A
@@ -160,7 +175,7 @@ replaced_owner_run_ahead() {
     after="$(replaced_owner_batches "${case_dir}/metrics-ahead")" \
         || recovery_fail observation 'the batches of the window could not be read after the ahead step'
     replaced_owner_leads "${before}" "${after}" "${case_dir}/metrics-ahead" \
-        || recovery_fail observation "the list of ${replaced_owner_former} does not lead: its window counted ${before} batches before the ahead step and ${after} after it; see replaced-owner/metrics-ahead"
+        || recovery_fail observation "the list of ${replaced_owner_former} does not lead: its window counted ${before} batches before the ahead step and ${after} after it; see ${branch_saves_scenario}/metrics-ahead"
     replaced_owner_let_replica_follow
 }
 
@@ -169,7 +184,7 @@ replaced_owner_while_paused() {
     branch_saves_phase 'the owner is replaced'
     wait_for "the window on ${replaced_owner_new}" "${replaced_owner_placement_bound}" \
         replaced_owner_window_on "${replaced_owner_dir}/replaced-window.txt" "${replaced_owner_new}" \
-        || recovery_fail product "the window did not fail over onto ${replaced_owner_new}; see replaced-owner/replaced-window.txt"
+        || recovery_fail product "the window did not fail over onto ${replaced_owner_new}; see ${branch_saves_scenario}/replaced-window.txt"
     branch_saves_send "${replaced_owner_dir}" beta 11
     branch_saves_observe "${replaced_owner_dir}" replaced
 }
@@ -192,7 +207,7 @@ replaced_owner_replace() {
     wait_for "the window on ${replaced_owner_new}, copied to ${replaced_owner_former}" \
         "${replaced_owner_return_bound}" replaced_owner_window_on "${case_dir}/returned-window.txt" \
         "${replaced_owner_new}" "${replaced_owner_former}" \
-        || recovery_fail product 'the former owner did not become the replica; see replaced-owner/returned-window.txt'
+        || recovery_fail product "the former owner did not become the replica; see ${branch_saves_scenario}/returned-window.txt"
     node_fault_check_events "${pause_dir}"
 }
 
@@ -202,7 +217,7 @@ replaced_owner_while_lost() {
     branch_saves_phase 'the former owner takes over'
     wait_for "the window back on ${replaced_owner_former}" "${replaced_owner_placement_bound}" \
         replaced_owner_window_on "${replaced_owner_dir}/taken-over-window.txt" "${replaced_owner_former}" \
-        || recovery_fail product "the window did not fail over onto ${replaced_owner_former}; see replaced-owner/taken-over-window.txt"
+        || recovery_fail product "the window did not fail over onto ${replaced_owner_former}; see ${branch_saves_scenario}/taken-over-window.txt"
     branch_saves_observe "${replaced_owner_dir}" taken-over
     branch_saves_complete "${replaced_owner_dir}" 14
     branch_saves_observe "${replaced_owner_dir}" completed

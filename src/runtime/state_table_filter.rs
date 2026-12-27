@@ -2,10 +2,10 @@
 //!
 //! Layer: data plane.
 //! - **Owns.** Lowering, validating and compiling state-table predicates over their scopes
-//!   (`partition`, `branch.`, `state.`, and a reorderer's `ordering_key.`), projecting only
-//!   referenced columns from existing Arrow batches,
-//!   charging projected filter batches against the node's bulk pool, and executing the VM
-//!   predicate behind the data-path semaphore.
+//!   (`partition`, `branch.`, `state.`, a reorderer's `ordering_key.` and a correlator's
+//!   `correlation_key.`), projecting only referenced columns from existing Arrow batches,
+//!   measuring what a projected batch takes, and executing the VM predicate over it while its
+//!   reader's charge holds it.
 //! - **Depends on.** Structured expressions, Arrow schemas/arrays, branch keys, UDF execution,
 //!   the expression VM and bounded execution admission.
 //! - **Must not know.** Plexus parsing, sessions, continuations, Row frames or presentation formats.
@@ -20,14 +20,17 @@ use arrow_schema::{
     DataType as ArrowDataType, Field as ArrowField, FieldRef, Schema as ArrowSchema,
 };
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::{Executor, MemoryClass};
-use nervix_models::{Expression, ORDERING_KEY_SCOPE, SchemaField, Timestamp};
+use nervix_execution::{Executor, MemoryClass, Reservation};
+use nervix_models::{
+    CORRELATION_KEY_SCOPE, Expression, ORDERING_KEY_SCOPE, ProcessorStateSection, SchemaField,
+    StateTableKeyScope, Timestamp,
+};
 use nervix_primitives::sync::StdArc;
 use nervix_vm::{
     CompileBinding, CompileError, CompileErrorCode, CompiledPredicate, ExecutionContext,
-    PredicateCompileOptions, PredicateExecutionResult, SchemaSensitivity, SemanticScopePolicy,
-    TypedArray, TypedBatch, UdfSignatures, Volatility, compile_predicate_with_options_for_bindings,
-    expr_semantics, lower_expression, program::Expr,
+    PredicateCompileOptions, PredicateExecutionResult, RowSelection, SchemaSensitivity,
+    SemanticScopePolicy, TypedArray, TypedBatch, UdfSignatures, Volatility,
+    compile_predicate_with_options_for_bindings, expr_semantics, lower_expression, program::Expr,
 };
 
 use super::{
@@ -61,8 +64,8 @@ pub(crate) const STATE_TABLE_FILTER_CHUNK_ROWS: usize = 1024;
     )
 )]
 pub(crate) enum StateTableWhereError {
-    /// A `branch.<field>`, `state.<column>` or `ordering_key.<field>` reference named a field the
-    /// table does not offer.
+    /// A `branch.<field>`, `state.<column>`, `ordering_key.<field>` or `correlation_key.<field>`
+    /// reference named a field the table does not offer.
     UnknownColumn { scope: &'static str, column: String },
     /// Any other lowering or VM compile error (unavailable scope on unparametrized node, type
     /// mismatch, out-of-range numeric literal, non-Boolean predicate, disallowed function, etc.).
@@ -76,9 +79,41 @@ pub(crate) struct StateTableScopes<'a> {
     pub(crate) parametrized: bool,
     pub(crate) branch: &'a [SchemaField],
     pub(crate) state: &'a [SchemaField],
-    /// The fields of a reorderer's ordering key, which its `pending` table offers as
-    /// `ordering_key.`; empty for every other table.
-    pub(crate) ordering_key: &'a [SchemaField],
+    /// The key the table's rows carry after their `state` columns: a reorderer's `pending` table
+    /// offers its ordering key as `ordering_key.`, and a correlator's `left` and `right` tables the
+    /// key their records wait under as `correlation_key.`; `None` for every other table.
+    pub(crate) key: Option<StateTableKey<'a>>,
+}
+
+/// The key a state table's rows carry after their `state` columns, read through the scope its
+/// role names.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StateTableKey<'a> {
+    pub(crate) scope: StateTableKeyScope,
+    pub(crate) fields: &'a [SchemaField],
+}
+
+impl<'a> StateTableKey<'a> {
+    /// The key the rows of a processor's `section` carry, whose schema declares `fields`: nothing
+    /// for a section whose rows carry none.
+    pub(crate) fn of_section(
+        section: ProcessorStateSection,
+        fields: &'a [SchemaField],
+    ) -> Option<Self> {
+        let scope = section.key_scope()?;
+        Some(Self { scope, fields })
+    }
+}
+
+impl<'a> StateTableScopes<'a> {
+    /// The key fields the table offers through `scope`: none when its rows carry no key, or a key
+    /// another scope names.
+    fn key_fields(self, scope: StateTableKeyScope) -> &'a [SchemaField] {
+        match self.key {
+            Some(key) if key.scope == scope => key.fields,
+            Some(_) | None => &[],
+        }
+    }
 }
 
 /// Why executing a compiled state-table `WHERE` predicate over an owner's rows failed.
@@ -101,9 +136,9 @@ pub(crate) struct CompiledStateTableFilter {
     reads_partition: bool,
     branch_fields: Vec<SchemaField>,
     state_columns: Vec<usize>,
-    /// The positions among the ordering key's fields of those the condition reads.
+    /// The positions among the key's fields of those the condition reads.
     key_columns: Vec<usize>,
-    /// True when the condition reads no `state.*` or `ordering_key.*` column and uses no volatile
+    /// True when the condition reads no `state.*` or key column and uses no volatile
     /// function, so one evaluation per branch decides every row of that branch.
     branch_only_invariant: bool,
 }
@@ -114,7 +149,7 @@ pub(crate) struct CompiledStateTableFilter {
 pub(crate) struct ChunkColumns {
     pub(crate) branch: Vec<TypedArray>,
     pub(crate) state: Vec<TypedArray>,
-    pub(crate) ordering_key: Vec<TypedArray>,
+    pub(crate) key: Vec<TypedArray>,
 }
 
 impl CompiledStateTableFilter {
@@ -179,10 +214,13 @@ impl CompiledStateTableFilter {
         }
         let mut key_columns = Vec::new();
         let mut projected_key_fields = Vec::new();
-        for (index, field) in scopes.ordering_key.iter().enumerate() {
-            if refs.ordering_key.contains(field.name.as_str()) {
-                key_columns.push(index);
-                projected_key_fields.push(field.clone());
+        if let Some(key) = scopes.key {
+            let read = refs.key(key.scope);
+            for (index, field) in key.fields.iter().enumerate() {
+                if read.contains(field.name.as_str()) {
+                    key_columns.push(index);
+                    projected_key_fields.push(field.clone());
+                }
             }
         }
 
@@ -207,10 +245,12 @@ impl CompiledStateTableFilter {
             let (schema, sensitivity) = arrow_schema_and_sensitivity(&projected_state_fields);
             bindings.push(CompileBinding::readonly("state", schema).with_sensitivity(sensitivity));
         }
-        if !projected_key_fields.is_empty() {
+        if let Some(key) = scopes.key
+            && !projected_key_fields.is_empty()
+        {
             let (schema, sensitivity) = arrow_schema_and_sensitivity(&projected_key_fields);
             bindings.push(
-                CompileBinding::readonly(ORDERING_KEY_SCOPE, schema).with_sensitivity(sensitivity),
+                CompileBinding::readonly(key.scope.name(), schema).with_sensitivity(sensitivity),
             );
         }
 
@@ -242,39 +282,13 @@ impl CompiledStateTableFilter {
         &self.state_columns
     }
 
-    /// The positions among the ordering key's fields of those the condition reads.
+    /// The positions among the key's fields of those the condition reads.
     pub(crate) fn key_columns(&self) -> &[usize] {
         &self.key_columns
     }
 
     pub(crate) fn is_branch_only_invariant(&self) -> bool {
         self.branch_only_invariant
-    }
-
-    /// Evaluates a branch-invariant predicate once for a single `(partition, branch)` pair.
-    pub(crate) async fn matches_branch(
-        &self,
-        executor: &Executor,
-        partition: u32,
-        branch: Option<&BranchKey>,
-        now: Timestamp,
-    ) -> error_stack::Result<bool, StateTableFilterError> {
-        debug_assert!(self.state_columns.is_empty() && self.key_columns.is_empty());
-        let branch_arrays = self.project_single_branch_columns(branch, 1)?;
-        let matched = self
-            .evaluate_chunk(
-                executor,
-                partition,
-                ChunkColumns {
-                    branch: branch_arrays,
-                    state: Vec::new(),
-                    ordering_key: Vec::new(),
-                },
-                1,
-                now,
-            )
-            .await?;
-        Ok(!matched.is_empty())
     }
 
     /// Builds constant 1-value-repeated columns for each referenced `branch.<field>` of one branch.
@@ -307,25 +321,11 @@ impl CompiledStateTableFilter {
     where
         I: IntoIterator<Item = Option<&'a BranchKey>> + Clone,
     {
-        let mut columns = Vec::with_capacity(self.branch_fields.len());
-        for field in &self.branch_fields {
-            let arrow_field = field.arrow_field();
-            let column = runtime_values_input_column(
-                branches
-                    .clone()
-                    .into_iter()
-                    .map(|branch| branch.and_then(|key| key.field_value(field.name.as_str()))),
-                row_count,
-                &arrow_field,
-            )
-            .change_context(StateTableFilterError::Projection)?;
-            columns.push(column);
-        }
-        Ok(columns)
+        project_branch_columns(&self.branch_fields, branches, row_count)
     }
 
     /// Projects the `state.` columns this condition reads from rows of a deduplicator's `keys`
-    /// table: the key's declared `fields`, in key order, then `seen_at`.
+    /// table, whose key has the declared `fields`.
     pub(in crate::runtime) fn project_deduplicator_keys<'a>(
         &self,
         fields: &[FieldRef],
@@ -335,87 +335,52 @@ impl CompiledStateTableFilter {
         let mut columns = Vec::with_capacity(self.state_columns.len());
         for &column in &self.state_columns {
             let keys = keys.clone();
-            let array = match fields.get(column) {
-                Some(field) => named_key_column(
-                    field.data_type(),
-                    keys.map(|row| &row.key.parts()[column]),
-                    row_count,
-                )
-                .change_context(StateTableFilterError::Projection)?,
-                None if column == fields.len() => timestamp_column(keys.map(|row| row.seen_at)),
-                None => return Err(Report::new(StateTableFilterError::Projection)),
-            };
-            columns.push(typed_array_from_arrow(array)?);
+            columns.push(deduplicator_key_column(fields, column, keys, row_count)?);
         }
         Ok(columns)
     }
 
     /// Projects the `state.` columns this condition reads from rows of a materialized relay's
-    /// `record` table: the record's `payload_columns` fields, then the low and the high watermark
-    /// of its ingestion.
+    /// `record` table, whose record has `payload_columns` fields.
     pub(in crate::runtime) fn project_materialized_rows(
         &self,
         payload_columns: usize,
         rows: &[&RuntimeRow],
     ) -> error_stack::Result<Vec<TypedArray>, StateTableFilterError> {
-        let mut columns = Vec::with_capacity(self.state_columns.len());
-        for &column in &self.state_columns {
-            let projected = match column.checked_sub(payload_columns) {
-                None => project_runtime_rows_column(rows, column)?,
-                Some(0) => typed_array_from_arrow(timestamp_column(
-                    rows.iter()
-                        .map(|row| row.metadata().ingested_at_low_watermark()),
-                ))?,
-                Some(1) => typed_array_from_arrow(timestamp_column(
-                    rows.iter()
-                        .map(|row| row.metadata().ingested_at_high_watermark()),
-                ))?,
-                Some(_) => return Err(Report::new(StateTableFilterError::Projection)),
-            };
-            columns.push(projected);
-        }
-        Ok(columns)
+        project_record_columns(&self.state_columns, payload_columns, rows)
     }
 
-    /// Evaluates this compiled predicate over one projected chunk of `row_count` rows and returns
-    /// the indices in `0..row_count` of rows that matched. A row the condition fails on does not
-    /// match.
-    pub(crate) async fn evaluate_chunk(
-        &self,
-        executor: &Executor,
-        partition: u32,
-        chunk: ChunkColumns,
-        row_count: usize,
-        now: Timestamp,
-    ) -> error_stack::Result<Vec<usize>, StateTableFilterError> {
-        if row_count == 0 {
-            return Ok(Vec::new());
-        }
-        let judged = self
-            .judge_chunk(executor, partition, chunk, row_count, now)
-            .await?;
-        Ok(judged.matched().collect())
-    }
-
-    /// Evaluates this compiled predicate over one projected chunk of `row_count` rows, charging
-    /// the filter batch against `MemoryClass::Bulk` and running the VM behind
-    /// `CpuSemaphore::DataPath`, and tells the rows that matched from those the condition failed
-    /// on.
+    /// Evaluates the condition over one projected chunk of `row_count` rows, waiting for the bulk
+    /// memory the chunk takes, and tells the rows it holds for from those it failed on.
     pub(in crate::runtime) async fn judge_chunk(
         &self,
         executor: &Executor,
         partition: u32,
-        chunk: ChunkColumns,
+        columns: ChunkColumns,
         row_count: usize,
         now: Timestamp,
     ) -> error_stack::Result<JudgedChunk, StateTableFilterError> {
-        let ChunkColumns {
-            branch,
-            state,
-            ordering_key,
-        } = chunk;
+        let chunk = self.chunk(partition, columns, row_count)?;
+        let charge = executor
+            .reserve(MemoryClass::Bulk, chunk.bytes())
+            .await
+            .change_context(StateTableFilterError::Admission)?;
+        let judged = chunk.judge(executor, charge, now).await?;
+        nervix_execution::yield_unit().await;
+        Ok(judged)
+    }
+
+    /// The projected columns of `row_count` rows of one unit, ready for the condition. Nothing is
+    /// charged or evaluated yet.
+    pub(in crate::runtime) fn chunk(
+        &self,
+        partition: u32,
+        columns: ChunkColumns,
+        row_count: usize,
+    ) -> error_stack::Result<FilterChunk<'_>, StateTableFilterError> {
+        let ChunkColumns { branch, state, key } = columns;
         let mut columns = Vec::with_capacity(
-            usize::from(self.reads_partition) + branch.len() + state.len() + ordering_key.len(),
+            usize::from(self.reads_partition) + branch.len() + state.len() + key.len(),
         );
         if self.reads_partition {
             columns.push(TypedArray::UInt32(UInt32Array::from_value(
@@ -424,29 +389,46 @@ impl CompiledStateTableFilter {
         }
         columns.extend(branch);
         columns.extend(state);
-        columns.extend(ordering_key);
-
+        columns.extend(key);
         let batch = TypedBatch::try_new_with_row_count(
             self.predicate.input_schema().clone(),
             columns,
             row_count,
         )
         .change_context(StateTableFilterError::Projection)?;
+        Ok(FilterChunk {
+            predicate: &self.predicate,
+            batch,
+        })
+    }
+}
 
-        let charge = batch.payload_bytes().unwrap_or(0).max(1);
-        let reservation = executor
-            .reserve(MemoryClass::Bulk, charge)
-            .await
-            .change_context(StateTableFilterError::Admission)?;
+/// Some rows of a state table, projected to the columns a condition reads.
+pub(in crate::runtime) struct FilterChunk<'a> {
+    predicate: &'a CompiledPredicate,
+    batch: TypedBatch,
+}
 
+impl FilterChunk<'_> {
+    /// The bulk memory the condition is evaluated within.
+    pub(in crate::runtime) fn bytes(&self) -> u64 {
+        self.batch.payload_bytes().unwrap_or(0).max(1)
+    }
+
+    /// Evaluates the condition while `charge` holds the chunk's bytes.
+    pub(in crate::runtime) async fn judge(
+        self,
+        executor: &Executor,
+        charge: Reservation,
+        now: Timestamp,
+    ) -> error_stack::Result<JudgedChunk, StateTableFilterError> {
         let context = ExecutionContext::new(now);
-        let result = execute_vm_predicate_in_context(executor, &self.predicate, &batch, &context)
-            .await
-            .change_context(StateTableFilterError::Execution)?;
-
-        drop(batch);
-        drop(reservation);
-        nervix_execution::yield_unit().await;
+        let result =
+            execute_vm_predicate_in_context(executor, self.predicate, &self.batch, &context)
+                .await
+                .change_context(StateTableFilterError::Execution)?;
+        drop(self);
+        drop(charge);
         Ok(JudgedChunk { result })
     }
 }
@@ -472,6 +454,14 @@ impl JudgedChunk {
         self.kept(true)
     }
 
+    /// [`Self::matched`] as a selection. The VM's own serves when the condition failed on no row.
+    pub(in crate::runtime) fn into_matched(self) -> RowSelection {
+        if self.result.errors().is_error_free() {
+            return self.result.selected_rows().clone();
+        }
+        RowSelection::Selected(self.matched().collect())
+    }
+
     fn kept(&self, failed: bool) -> impl Iterator<Item = usize> + '_ {
         let errors = self.result.errors();
         self.result
@@ -481,6 +471,88 @@ impl JudgedChunk {
             .filter(move |(position, _)| errors.row(*position).is_empty() != failed)
             .map(|(_, row)| row)
     }
+}
+
+/// Column `index` of a deduplicator's `keys` table over `row_count` `rows`: the key's declared
+/// `fields`, in key order, then `seen_at`.
+pub(in crate::runtime) fn deduplicator_key_column<'a>(
+    fields: &[FieldRef],
+    index: usize,
+    rows: impl Iterator<Item = &'a PublishedDeduplicatorKey> + Clone,
+    row_count: usize,
+) -> error_stack::Result<TypedArray, StateTableFilterError> {
+    let array = match fields.get(index) {
+        Some(field) => named_key_column(
+            field.data_type(),
+            rows.map(|row| &row.key.parts()[index]),
+            row_count,
+        )
+        .change_context(StateTableFilterError::Projection)?,
+        None if index == fields.len() => timestamp_column(rows.map(|row| row.seen_at)),
+        None => return Err(Report::new(StateTableFilterError::Projection)),
+    };
+    typed_array_from_arrow(array)
+}
+
+/// Column `index` of a materialized relay's `record` table over `rows`: the record's
+/// `payload_columns` fields, then the low and the high watermark of its ingestion.
+pub(in crate::runtime) fn materialized_record_column(
+    payload_columns: usize,
+    index: usize,
+    rows: &[&RuntimeRow],
+) -> error_stack::Result<TypedArray, StateTableFilterError> {
+    let watermarks = rows.iter().map(|row| row.metadata());
+    match index.checked_sub(payload_columns) {
+        None => project_runtime_rows_column(rows, index),
+        Some(0) => typed_array_from_arrow(timestamp_column(
+            watermarks.map(|metadata| metadata.ingested_at_low_watermark()),
+        )),
+        Some(1) => typed_array_from_arrow(timestamp_column(
+            watermarks.map(|metadata| metadata.ingested_at_high_watermark()),
+        )),
+        Some(_) => Err(Report::new(StateTableFilterError::Projection)),
+    }
+}
+
+/// Builds the `branch.` column of each of `fields` over `row_count` rows, one for each of
+/// `branches`, the branches the rows belong to.
+pub(super) fn project_branch_columns<'a, I>(
+    fields: &[SchemaField],
+    branches: I,
+    row_count: usize,
+) -> error_stack::Result<Vec<TypedArray>, StateTableFilterError>
+where
+    I: IntoIterator<Item = Option<&'a BranchKey>> + Clone,
+{
+    let mut columns = Vec::with_capacity(fields.len());
+    for field in fields {
+        let arrow_field = field.arrow_field();
+        let column = runtime_values_input_column(
+            branches
+                .clone()
+                .into_iter()
+                .map(|branch| branch.and_then(|key| key.field_value(field.name.as_str()))),
+            row_count,
+            &arrow_field,
+        )
+        .change_context(StateTableFilterError::Projection)?;
+        columns.push(column);
+    }
+    Ok(columns)
+}
+
+/// Projects `columns` of a materialized relay's `record` table from its `rows`: the record's
+/// `payload_columns` fields, then the low and the high watermark of its ingestion.
+pub(super) fn project_record_columns(
+    columns: &[usize],
+    payload_columns: usize,
+    rows: &[&RuntimeRow],
+) -> error_stack::Result<Vec<TypedArray>, StateTableFilterError> {
+    let mut projected = Vec::with_capacity(columns.len());
+    for &column in columns {
+        projected.push(materialized_record_column(payload_columns, column, rows)?);
+    }
+    Ok(projected)
 }
 
 /// Projects column `column_index` from a slice of `RuntimeRow`s without decoding any row value:
@@ -553,15 +625,27 @@ pub(crate) fn typed_array_from_arrow(
     TypedArray::try_from_array_ref(array).change_context(StateTableFilterError::Projection)
 }
 
+/// The columns the expressions over a state table read, by the scope that names them.
 #[derive(Default)]
-struct ReferencedColumns {
+pub(super) struct ReferencedColumns {
     partition: bool,
-    branch: ahash::HashSet<String>,
-    state: ahash::HashSet<String>,
+    pub(super) branch: ahash::HashSet<String>,
+    pub(super) state: ahash::HashSet<String>,
     ordering_key: ahash::HashSet<String>,
+    correlation_key: ahash::HashSet<String>,
 }
 
-fn collect_referenced_columns(expr: &Expr, out: &mut ReferencedColumns) {
+impl ReferencedColumns {
+    /// The fields the condition reads through `scope`.
+    fn key(&self, scope: StateTableKeyScope) -> &ahash::HashSet<String> {
+        match scope {
+            StateTableKeyScope::Ordering => &self.ordering_key,
+            StateTableKeyScope::Correlation => &self.correlation_key,
+        }
+    }
+}
+
+pub(super) fn collect_referenced_columns(expr: &Expr, out: &mut ReferencedColumns) {
     match expr {
         Expr::FieldRef(field) => match field.relay.as_str() {
             "partition" => out.partition = true,
@@ -573,6 +657,9 @@ fn collect_referenced_columns(expr: &Expr, out: &mut ReferencedColumns) {
             }
             ORDERING_KEY_SCOPE => {
                 out.ordering_key.insert(field.field.clone());
+            }
+            CORRELATION_KEY_SCOPE => {
+                out.correlation_key.insert(field.field.clone());
             }
             _ => {}
         },
@@ -643,7 +730,16 @@ fn check_referenced_field(
             declared_column("branch", column, scopes.branch)
         }
         "state" => declared_column("state", column, scopes.state),
-        ORDERING_KEY_SCOPE => declared_column(ORDERING_KEY_SCOPE, column, scopes.ordering_key),
+        ORDERING_KEY_SCOPE => declared_column(
+            ORDERING_KEY_SCOPE,
+            column,
+            scopes.key_fields(StateTableKeyScope::Ordering),
+        ),
+        CORRELATION_KEY_SCOPE => declared_column(
+            CORRELATION_KEY_SCOPE,
+            column,
+            scopes.key_fields(StateTableKeyScope::Correlation),
+        ),
         other => Err(StateTableWhereError::InvalidCondition {
             detail: format!("unavailable scope '{other}' in state table condition"),
         }),
@@ -744,17 +840,19 @@ fn full_bindings(scopes: StateTableScopes<'_>) -> Vec<CompileBinding> {
     let (state_schema, state_sensitivity) = arrow_schema_and_sensitivity(scopes.state);
     bindings
         .push(CompileBinding::readonly("state", state_schema).with_sensitivity(state_sensitivity));
-    if !scopes.ordering_key.is_empty() {
-        let (key_schema, key_sensitivity) = arrow_schema_and_sensitivity(scopes.ordering_key);
+    if let Some(key) = scopes.key
+        && !key.fields.is_empty()
+    {
+        let (key_schema, key_sensitivity) = arrow_schema_and_sensitivity(key.fields);
         bindings.push(
-            CompileBinding::readonly(ORDERING_KEY_SCOPE, key_schema)
+            CompileBinding::readonly(key.scope.name(), key_schema)
                 .with_sensitivity(key_sensitivity),
         );
     }
     bindings
 }
 
-fn arrow_schema_and_sensitivity(
+pub(super) fn arrow_schema_and_sensitivity(
     fields: &[SchemaField],
 ) -> (StdArc<ArrowSchema>, SchemaSensitivity) {
     let schema = StdArc::new(SchemaField::arrow_schema(fields));
@@ -863,8 +961,24 @@ mod tests {
             parametrized,
             branch,
             state,
-            ordering_key: &[],
+            key: None,
         }
+    }
+
+    /// The rows of a chunk `filter` holds for.
+    async fn matching_rows(
+        filter: &CompiledStateTableFilter,
+        partition: u32,
+        columns: ChunkColumns,
+        rows: usize,
+    ) -> Vec<usize> {
+        let executor = Executor::default();
+        let now = Timestamp::from_unix_nanos(1);
+        let judged = filter
+            .judge_chunk(&executor, partition, columns, rows, now)
+            .await
+            .assured("the fixture's bulk class has room for a few rows");
+        judged.matched().collect()
     }
 
     fn bare(name: &str) -> Expression {
@@ -1152,26 +1266,23 @@ mod tests {
             .build()
             .assured("test runtime");
         rt.block_on(async {
-            let executor = Executor::default();
-            let now = Timestamp::from_unix_nanos(100);
-            assert!(
-                !branch_only
-                    .matches_branch(&executor, 2, Some(&alpha), now)
-                    .await
-                    .assured("branch eval alpha")
-            );
-            assert!(
-                branch_only
-                    .matches_branch(&executor, 2, Some(&beta), now)
-                    .await
-                    .assured("branch eval beta")
-            );
-            assert!(
-                !branch_only
-                    .matches_branch(&executor, 1, Some(&beta), now)
-                    .await
-                    .assured("branch eval wrong partition")
-            );
+            for (partition, key, holds) in [(2, &alpha, false), (2, &beta, true), (1, &beta, false)]
+            {
+                let branch = branch_only
+                    .project_single_branch_columns(Some(key), 1)
+                    .assured("one branch's columns");
+                let columns = ChunkColumns {
+                    branch,
+                    state: Vec::new(),
+                    key: Vec::new(),
+                };
+                let matched = matching_rows(&branch_only, partition, columns, 1).await;
+                assert_eq!(
+                    !matched.is_empty(),
+                    holds,
+                    "{key:?} in partition {partition}"
+                );
+            }
 
             let branch_cols = combined
                 .project_mixed_branch_columns(
@@ -1181,20 +1292,12 @@ mod tests {
                 .assured("mixed branch columns");
             let state_col = project_runtime_rows_column(&[&r0, &r1, &r2, &r3], 0)
                 .assured("interleaved state column");
-            let matched = combined
-                .evaluate_chunk(
-                    &executor,
-                    2,
-                    ChunkColumns {
-                        branch: branch_cols,
-                        state: vec![state_col],
-                        ordering_key: Vec::new(),
-                    },
-                    4,
-                    now,
-                )
-                .await
-                .assured("combined evaluation");
+            let columns = ChunkColumns {
+                branch: branch_cols,
+                state: vec![state_col],
+                key: Vec::new(),
+            };
+            let matched = matching_rows(&combined, 2, columns, 4).await;
             // r0: beta but value=10 (<20); r1: alpha; r2: beta & value=30; r3: beta & value=40.
             assert_eq!(matched, vec![2, 3]);
         });
@@ -1224,7 +1327,7 @@ mod tests {
         .assured("the condition compiles");
         let executor = Executor::default();
         let now = Timestamp::from_unix_nanos(100);
-        let chunk = || ChunkColumns {
+        let chunk = ChunkColumns {
             branch: Vec::new(),
             state: vec![TypedArray::Int64(Int64Array::from(vec![
                 Some(5),
@@ -1233,20 +1336,16 @@ mod tests {
                 None,
                 Some(4),
             ]))],
-            ordering_key: Vec::new(),
+            key: Vec::new(),
         };
 
         let judged = filter
-            .judge_chunk(&executor, 0, chunk(), 5, now)
+            .judge_chunk(&executor, 0, chunk, 5, now)
             .await
             .assured("the chunk is evaluated");
         assert_eq!(judged.matched().collect::<Vec<_>>(), [0, 4]);
         assert_eq!(judged.failed().collect::<Vec<_>>(), [1]);
-        let shown = filter
-            .evaluate_chunk(&executor, 0, chunk(), 5, now)
-            .await
-            .assured("the chunk is evaluated");
-        assert_eq!(shown, [0, 4]);
+        assert_eq!(judged.into_matched(), RowSelection::Selected(vec![0, 4]));
     }
 
     /// A reorderer's `pending` table offers its rows' ordering key as a scope of its own: a
@@ -1261,7 +1360,10 @@ mod tests {
             parametrized: false,
             branch: &[],
             state: &state_fields,
-            ordering_key: &key_fields,
+            key: Some(StateTableKey {
+                scope: StateTableKeyScope::Ordering,
+                fields: &key_fields,
+            }),
         };
         let condition = and_all([
             bin(
@@ -1300,24 +1402,77 @@ mod tests {
             .build()
             .assured("test runtime");
         rt.block_on(async {
-            let executor = Executor::default();
             // Row 0 holds input 20 under key 1, row 1 input 5 under key 2, row 2 input 30 under
             // key 7: only row 0 reads below 3 in its key and above 10 in its own field.
-            let matched = filter
-                .evaluate_chunk(
-                    &executor,
-                    0,
-                    ChunkColumns {
-                        branch: Vec::new(),
-                        state: vec![TypedArray::Int64(Int64Array::from(vec![20, 5, 30]))],
-                        ordering_key: vec![TypedArray::Int64(Int64Array::from(vec![1, 2, 7]))],
-                    },
-                    3,
-                    Timestamp::from_unix_nanos(1),
-                )
-                .await
-                .assured("the ordering key condition evaluates");
-            assert_eq!(matched, vec![0]);
+            let columns = ChunkColumns {
+                branch: Vec::new(),
+                state: vec![TypedArray::Int64(Int64Array::from(vec![20, 5, 30]))],
+                key: vec![TypedArray::Int64(Int64Array::from(vec![1, 2, 7]))],
+            };
+            assert_eq!(matching_rows(&filter, 0, columns, 3).await, vec![0]);
+        });
+    }
+
+    /// A correlator's `left` and `right` tables offer the key their records wait under as a scope
+    /// of its own: a condition reads a key field beside a `state` column of the same name, and a
+    /// table whose rows carry an ordering key refuses the correlation key's column as unknown.
+    #[test]
+    fn the_correlation_key_scope_reads_key_fields_apart_from_state_columns() {
+        let state_fields = vec![field("order_id", ParseAsType::String, false)];
+        let key_fields = vec![field("order_id", ParseAsType::String, false)];
+        let waiting = StateTableScopes {
+            parametrized: false,
+            branch: &[],
+            state: &state_fields,
+            key: Some(StateTableKey {
+                scope: StateTableKeyScope::Correlation,
+                fields: &key_fields,
+            }),
+        };
+        let condition = bin(
+            BinaryOperator::Equal,
+            scoped(FieldScope::CorrelationKey, "order_id"),
+            scoped(FieldScope::State, "order_id"),
+        );
+        assert!(
+            CompiledStateTableFilter::validate(&condition, waiting, UdfSignatures::default())
+                .is_ok()
+        );
+        let ordered = StateTableScopes {
+            key: Some(StateTableKey {
+                scope: StateTableKeyScope::Ordering,
+                fields: &key_fields,
+            }),
+            ..waiting
+        };
+        assert_eq!(
+            CompiledStateTableFilter::validate(&condition, ordered, UdfSignatures::default()),
+            Err(StateTableWhereError::UnknownColumn {
+                scope: CORRELATION_KEY_SCOPE,
+                column: "order_id".to_string(),
+            })
+        );
+        let filter = CompiledStateTableFilter::compile(&condition, waiting, None)
+            .assured("a correlation key condition compiles");
+        assert_eq!(filter.state_columns(), &[0]);
+        assert_eq!(filter.key_columns(), &[0]);
+
+        let rt = nervix_primitives::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .assured("test runtime");
+        rt.block_on(async {
+            // Only row 1 waits under a key equal to its own order_id.
+            let columns = ChunkColumns {
+                branch: Vec::new(),
+                state: vec![TypedArray::Utf8(arrow_array::StringArray::from(vec![
+                    "A-1", "a-2",
+                ]))],
+                key: vec![TypedArray::Utf8(arrow_array::StringArray::from(vec![
+                    "a-1", "a-2",
+                ]))],
+            };
+            assert_eq!(matching_rows(&filter, 0, columns, 2).await, vec![1]);
         });
     }
 }

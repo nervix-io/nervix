@@ -175,9 +175,13 @@ impl Arbitrary<'_> {
         let mut headers = Vec::new();
         for index in 0..(self.entropy().byte() % 3) {
             let value = if self.entropy.flag() {
+                let prefix = nervix_models::defined_names(nervix_models::ConnectorKind::Http)
+                    .client_schema(nervix_models::ConnectorKind::Http)
+                    .assured("HTTP declares a client schema")
+                    .secret_key_prefix()
+                    .assured("HTTP declares a secret key prefix");
                 nervix_models::HttpRequestHeaderValue::ClientSecret(format!(
-                    "{}fixture-{}'\"\\",
-                    nervix_models::HTTP_CLIENT_SECRET_KEY_PREFIX,
+                    "{prefix}fixture-{}'\"\\",
                     self.entropy().byte()
                 ))
             } else {

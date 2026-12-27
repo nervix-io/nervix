@@ -30,9 +30,10 @@ use rkyv::{rancor::Error as RkyvError, util::AlignedVec};
 use strum::{EnumCount as _, IntoEnumIterator as _};
 
 use super::{
-    ConnectionAccepted, ConnectionAnswer, ConnectionHello, Decoded, RelayAdmissionRequest,
-    RelayAdmissionResponse, RelayGrantDisposition, RelayGrantRequest, RelayGrantResponse,
-    RelayMetadata, decode_aligned, decode_rkyv_within, encode_rkyv, validation_depth,
+    AcknowledgementReceipt, ConnectionAccepted, ConnectionAnswer, ConnectionHello, Decoded,
+    RelayAdmissionRequest, RelayAdmissionResponse, RelayGrantDisposition, RelayGrantRequest,
+    RelayGrantResponse, RelayMetadata, decode_aligned, decode_rkyv_within, encode_rkyv,
+    validation_depth,
 };
 use crate::{
     PoolClass, RelayAdmissionStatus, RelayDelivery, RelayGrantRefusal, RelayMessagePosition,
@@ -190,7 +191,7 @@ fn bolero_bulk_request_envelopes_preserve_payload_and_release_charges() {
         });
 }
 
-fn property_runtime() -> nervix_primitives::runtime::Runtime {
+pub(super) fn property_runtime() -> nervix_primitives::runtime::Runtime {
     nervix_primitives::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -280,6 +281,18 @@ impl ExactValue {
     }
 }
 
+/// Asserts that two remote branch keys match field by field, including float bit patterns.
+pub(super) fn assert_same_branch_key(
+    actual: &nervix_models::RemoteBranchKey,
+    expected: &nervix_models::RemoteBranchKey,
+) {
+    assert_eq!(
+        ExactValue::key(actual),
+        ExactValue::key(expected),
+        "the branch key is kept to the bit"
+    );
+}
+
 /// Asserts that `actual` is `expected` field by field, the branch key by its exact values.
 fn assert_same_metadata(actual: &RelayMetadata, expected: &RelayMetadata) {
     assert_eq!(
@@ -342,6 +355,7 @@ struct WireCase {
     disposition: RelayGrantDisposition,
     status: RelayAdmissionStatus,
     resolution: RemoteAckResolution,
+    receipt: AcknowledgementReceipt,
     hello: ConnectionHello,
     answer: ConnectionAnswer,
 }
@@ -459,6 +473,9 @@ impl WireCase {
             _ => RemoteAckOutcome::NoAck(reason),
         };
         let resolution = registration(arbitrary).resolution(outcome);
+        let receipt = AcknowledgementReceipt {
+            applied: arbitrary.entropy().any_u64(),
+        };
         let hello = ConnectionHello {
             class,
             slot,
@@ -473,6 +490,7 @@ impl WireCase {
                 process_epoch: arbitrary.entropy().any_u64(),
                 node_id: arbitrary.rule_name::<ClusterNodeName>(),
                 prerequisites: arbitrary.node_prerequisites(),
+                max_streams: u32::from_le_bytes(bytes(arbitrary.entropy())),
             })
         } else {
             ConnectionAnswer::Refused {
@@ -486,6 +504,7 @@ impl WireCase {
             disposition,
             status,
             resolution,
+            receipt,
             hello,
             answer,
         }
@@ -710,6 +729,10 @@ fn bolero_relay_messages_reach_the_receiver_whole() {
                     case.resolution
                 );
                 assert_eq!(
+                    management_round_trip(&executor, management_limit, case.receipt).await,
+                    case.receipt
+                );
+                assert_eq!(
                     management_round_trip(&executor, management_limit, case.hello.clone()).await,
                     case.hello
                 );
@@ -757,17 +780,19 @@ enum ReadAs {
     AdmissionRequest,
     AdmissionResponse,
     Resolution,
+    Receipt,
     Hello,
     Answer,
 }
 
 impl ReadAs {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::GrantRequest,
         Self::GrantResponse,
         Self::AdmissionRequest,
         Self::AdmissionResponse,
         Self::Resolution,
+        Self::Receipt,
         Self::Hello,
         Self::Answer,
     ];
@@ -790,7 +815,7 @@ enum MessageDamageKind {
 /// with its place as a share of the message's length, so that an input that runs out while the
 /// message is generated still damages it somewhere.
 #[derive(Debug, Clone)]
-struct MessageDamage {
+pub(super) struct MessageDamage {
     kind: MessageDamageKind,
     /// Where the damage lands, as a share of the message's bytes out of 65536.
     place: u16,
@@ -806,7 +831,7 @@ impl MessageDamage {
     /// The most bytes arbitrary damage replaces a message with.
     const ARBITRARY_BYTES: usize = 256;
 
-    fn draw(entropy: &mut Entropy<'_>) -> Self {
+    pub(super) fn draw(entropy: &mut Entropy<'_>) -> Self {
         let kind = entropy.pick([
             MessageDamageKind::Truncate,
             MessageDamageKind::FlipBit,
@@ -833,7 +858,7 @@ impl MessageDamage {
     }
 
     /// `message` with this damage applied.
-    fn apply(&self, mut message: Vec<u8>) -> Vec<u8> {
+    pub(super) fn apply(&self, mut message: Vec<u8>) -> Vec<u8> {
         let position = self.place_in(message.len());
         match self.kind {
             MessageDamageKind::Truncate => message.truncate(position),
@@ -1094,6 +1119,9 @@ fn bolero_damaged_relay_messages_fail_typed_or_decode_to_a_message() {
                         )
                         .await
                     }
+                    ReadAs::Receipt => {
+                        encode_rkyv(&executor, MemoryClass::Relay, limit, case.receipt).await
+                    }
                     ReadAs::Hello => {
                         encode_rkyv(&executor, MemoryClass::Relay, limit, case.hello.clone()).await
                     }
@@ -1158,6 +1186,16 @@ fn bolero_damaged_relay_messages_fail_typed_or_decode_to_a_message() {
                         )
                         .await;
                     }
+                    ReadAs::Receipt => {
+                        check_damaged::<AcknowledgementReceipt>(
+                            &executor,
+                            damaged,
+                            |decoded, again| {
+                                assert_eq!(again, decoded);
+                            },
+                        )
+                        .await;
+                    }
                     ReadAs::Hello => {
                         check_damaged::<ConnectionHello>(&executor, damaged, |decoded, again| {
                             assert_eq!(again, decoded);
@@ -1181,8 +1219,11 @@ fn bolero_damaged_relay_messages_fail_typed_or_decode_to_a_message() {
         });
 }
 
-async fn check_damaged<T>(executor: &Executor, damaged: ChargedBytes, same: impl Fn(&T, &T))
-where
+pub(super) async fn check_damaged<T>(
+    executor: &Executor,
+    damaged: ChargedBytes,
+    same: impl Fn(&T, &T),
+) where
     T: rkyv::Archive
         + Clone
         + Send

@@ -89,6 +89,10 @@ impl RestorableBranchLifecycle {
         self.snapshot.lsm
     }
 
+    pub(in crate::runtime) fn revision(&self) -> nervix_models::CheckpointRevision {
+        self.snapshot.revision()
+    }
+
     /// The revision of the unit's lifecycle that its replicas were told of, or nothing where this
     /// node cannot say.
     ///
@@ -138,6 +142,8 @@ pub(in crate::runtime) use preparation::{
     PreparedForcedRuntimeStateRecovery, PreparedRuntimeStateSnapshot,
 };
 pub(in crate::runtime) use published_branch_state::PublishedBranchState;
+use renewed_offers::{NamedReplicas, RenewedOffers};
+pub(in crate::runtime) use replica_acknowledgement::ReplicaAcknowledgementGates;
 use replica_acknowledgement::replica_told_to_stop;
 use replica_branch_checkpoints::{BranchStep, Held, ReplicaBranchCheckpoints, StepOutcome};
 use replica_catch_up::{CatchUpRound, RemoteStateOwner, StateOwner};
@@ -149,14 +155,14 @@ use unit_lineages::UnitHistory;
 pub(in crate::runtime) use unit_lineages::UnitLineages;
 
 impl Runtime {
-    /// One process-local lifetime per constructed state, without changing record publication.
-    fn next_materialized_inspection_instance(&self) -> u64 {
-        let instances = &self.inner.inspection_instances;
+    /// The instance of the next materialized state this run constructs.
+    fn next_materialized_state_instance(&self) -> u64 {
+        let instances = &self.inner.materialized_state_instances;
         let mut current = instances.load(Ordering::Relaxed);
         loop {
             let next = current
                 .checked_add(1)
-                .assured("one node process cannot construct 2^64 materialized state lifetimes");
+                .assured("one node process cannot construct 2^64 materialized states");
             match instances.compare_exchange_weak(
                 current,
                 next,
@@ -1515,6 +1521,9 @@ impl Runtime {
                 self.inner
                     .prepared_forced_runtime_state_recoveries
                     .remove_if(&key, |_, current| current.recovery.matches(&recovery));
+                self.inner
+                    .replica_acknowledgement_gates
+                    .installed(&recovery);
                 return Ok(());
             };
             checkpoints
@@ -1547,6 +1556,9 @@ impl Runtime {
                 }
             }
         };
+        self.inner
+            .replica_acknowledgement_gates
+            .installed(&recovery);
         self.remove_runtime_state_for_unit(&key);
         // The activation selected every recovered copy as this node's checkpoint of the
         // placement it is published under; what follows records them for the unit starting here.
@@ -2034,6 +2046,7 @@ impl Runtime {
                 placement: placement.clone(),
                 state,
                 owner: true,
+                asked_by: None,
             },
             after_lsm.map(|lsm| {
                 nervix_models::CheckpointRevision::new(placement.checkpoint_lineage.current(), lsm)
@@ -2045,7 +2058,8 @@ impl Runtime {
     /// What the live state `state` publishes for `placement` when its revision is after
     /// `after_lsm`, encoded from its current generation. Materialized state travels as a sealed
     /// stream, a guest's save is copied as the bytes the guest returned, a lifecycle is already held,
-    /// and a reorderer's held rows are read from the store, so none of them has one.
+    /// an inferencer's tensors are encoded as they are stored, and a reorderer's held rows are read
+    /// from the store, so none of them has one.
     async fn live_state_snapshot(
         &self,
         placement: &RuntimeStatePlacement,
@@ -2065,10 +2079,6 @@ impl Runtime {
                     .change_context_lazy(capture)?;
                 Ok(snapshot.after(after_lsm))
             }
-            ReplicatedState::Inferencer(state) => state
-                .snapshot_after(after_lsm, &self.inner.executor)
-                .await
-                .change_context_lazy(capture),
             ReplicatedState::WindowProcessor(state) => state
                 .snapshot_after(after_lsm, &self.inner.executor)
                 .await
@@ -2086,6 +2096,7 @@ impl Runtime {
             // Held rows can exceed what one memory class holds, so they are stored in pieces and
             // never encoded here.
             ReplicatedState::WasmProcessor(_)
+            | ReplicatedState::Inferencer(_)
             | ReplicatedState::MaterializedRelay(_)
             | ReplicatedState::Reorderer(_)
             | ReplicatedState::BranchLru(_) => Ok(None),
@@ -2542,10 +2553,7 @@ impl Runtime {
             return Ok(());
         };
         let lineage = selected.metadata.lineage;
-        let source = RelayContainerSource::Sealed(SealedSource::stored(
-            self.inner.executor.clone(),
-            selected.reader,
-        ));
+        let source = SealedSource::stored(self.inner.executor.clone(), selected.reader);
         self.install_materialized_stream_restore(placement, schema, lineage, source)
             .await
     }
@@ -2558,7 +2566,7 @@ impl Runtime {
         placement: &RuntimeStatePlacement,
         schema: &StdArc<arrow_schema::Schema>,
         lineage: nervix_models::CheckpointLineage,
-        source: RelayContainerSource<'_>,
+        source: SealedSource<'_>,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
         let opened =
             RestoredMaterializedSnapshot::open_relay(&self.inner.executor, schema, source).await;
@@ -2582,7 +2590,7 @@ impl Runtime {
             }
         };
         let state = ReplicatedMaterializedRelayState::restored_counted(
-            self.next_materialized_inspection_instance(),
+            self.next_materialized_state_instance(),
             placement.clone(),
             schema.clone(),
             restored,
@@ -2626,7 +2634,7 @@ impl Runtime {
             let state = match prepared {
                 Some((_, prepared)) => prepared,
                 None => Arc::new(ReplicatedMaterializedRelayState::counted(
-                    self.next_materialized_inspection_instance(),
+                    self.next_materialized_state_instance(),
                     placement.clone(),
                     schema,
                     self,
@@ -2711,6 +2719,7 @@ impl Runtime {
         let state = Arc::new(
             ReplicatedInferencerState::new(placement.clone(), initial, plan, executor)
                 .await?
+                .assigned(self.state_assignment_for_unit(&placement.unit_ref()))
                 .account(self, |generation, memory| {
                     if let Some(generation) = &generation.value {
                         memory.add_private(generation.generation.held_bytes());
@@ -2850,6 +2859,7 @@ mod lifecycle;
 mod lifecycle_saves;
 mod owner_requests;
 mod rehearsal;
+mod renewed_offers;
 mod replica_acknowledgement;
 mod replica_branch_checkpoints;
 mod replica_catch_up;
@@ -2891,6 +2901,9 @@ mod held_rows_handoff_tests;
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod relay_writer_tests;
+
+#[cfg(test)]
+mod replica_and_owner_fixtures;
 
 #[cfg(all(test, not(feature = "loom")))]
 mod schedule_installation_tests;

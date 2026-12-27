@@ -13,7 +13,7 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 /**
- * The typed reports of a DROP, a STOP and a DELETE of state rows: what a dropped entity discarded, how
+ * The typed reports of a DROP, a STOP and a change of state rows: what a dropped entity discarded, how
  * a stop ended and what it cut, and what each partition changed. Each test creates its own graph.
  */
 @Tag("cluster")
@@ -159,15 +159,135 @@ public final class CommandReportTests {
                 }
                 assertEquals(1, rest);
             }
+
+            String relay = "signals_" + deduplicator;
+            waitUntil(() -> recordsKept(session, relay, "state.reading >= 0") == 4, "the relay did not keep four readings");
+            // Dividing by the reading fails for the sensor whose reading is zero, which keeps its record.
+            try (var outcome = session.command(
+                    "UPDATE RELAY " + relay + " MATERIALIZED STATE record SET reading = 100 / state.reading;", cancel)) {
+                assertEquals(Nervix.Disposition.FAILED, outcome.disposition());
+                Nervix.StateChangeReport updated = outcome.stateChange();
+                assertEquals("RELAY", updated.entityKind());
+                assertEquals(relay, updated.entity());
+                assertEquals("record", updated.table());
+                assertEquals(Nervix.StateChangeOperation.UPDATE, updated.operation());
+                assertEquals(1, updated.failedBranches().size());
+                assertEquals(Nervix.StateChangeFailure.ASSIGNMENT_FAILED, updated.failedBranches().getFirst().failure());
+                assertEquals(3, updated.partitions().stream().mapToLong(Nervix.PartitionStateChange::rowsChanged).sum());
+            }
+            assertEquals(1, recordsKept(session, relay, "state.reading = 0"));
+            assertEquals(3, recordsKept(session, relay, "state.reading > 10"));
             try (var outcome = session.command("SHOW NODES;", cancel)) {
                 assertNull(outcome.stateChange());
             }
+
+            // Stateful inferencer UPDATE and DELETE in a dedicated domain so cluster.domain keeps no resources.
+            String inferDomain = cluster.domain + "_" + cluster.unique("infer");
+            completed(session, "CREATE UNPACED DOMAIN " + inferDomain + ";");
+            try (var infer = cluster.connect(cluster.server, inferDomain)) {
+                completed(infer, "CREATE RESOURCE inference;");
+                try (var upload = infer.prepare(
+                        "UPLOAD RESOURCE inference VERSION '" + cluster.onnxFixtures + "';", null);
+                        var uploaded = infer.execute(upload, cancel)) {
+                    assertEquals(Nervix.Disposition.COMPLETED, uploaded.disposition(), uploaded.message());
+                }
+                for (String statement : List.of(
+                        "CREATE SCHEMA feat ( sensor U32, x F32, y F32 );",
+                        "CREATE SCHEMA scored ( score ARRAY<F32, 1> );",
+                        "CREATE SCHEMA running_state ( total ARRAY<F32, 2> );",
+                        "CREATE SCHEMA sensor_key ( sensor U32 );",
+                        "CREATE PARAMETRIZER by_sensor SCHEMA sensor_key TTL 1h PARTITIONS 2 MAX BRANCHES 64 EVICT LRU;",
+                        "CREATE RELAY feats SCHEMA feat PARAMETRIZED BY by_sensor;",
+                        "CREATE RELAY scores SCHEMA scored PARAMETRIZED BY by_sensor;",
+                        "CREATE CLIENT PRODUCER INGESTOR feats_in FROM SCHEMA feat "
+                            + "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
+                            + "TIMESTAMP NOW TO feats INHERIT ALL PARAMETRIZED BY by_sensor "
+                            + "SET sensor = message.sensor FLUSH IMMEDIATE;",
+                        "CREATE INFERENCER running FROM feats "
+                            + "USING RESOURCE inference VERSION 1 FILE 'running_sum.onnx' WORKING MEMORY RELEASED "
+                            + "INPUTS { 'features' DENSE TENSOR<F32>[2] = [input.x, input.y], "
+                            + "'state_in' DENSE TENSOR<F32>[2] = state.total } "
+                            + "STATE SCHEMA running_state INITIALIZE { total = [1.0, 10.0] } "
+                            + "SAVE { total = 'state_out' DENSE TENSOR<F32>[2] } "
+                            + "OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] } "
+                            + "PARAMETRIZED BY by_sensor TO scores SET score = score FLUSH IMMEDIATE;",
+                        "START;")) {
+                    completed(infer, statement);
+                }
+                try (var fields = new Nervix.Fields()) {
+                    fields.add("sensor", Nervix.FieldType.U32, 0, false, false);
+                    fields.add("x", Nervix.FieldType.F32, 0, false, false);
+                    fields.add("y", Nervix.FieldType.F32, 0, false, false);
+                    try (var writing = infer.openProducer(inferDomain, "feats_in", fields, 1, BYTES, cancel);
+                            var schema = writing.schema(); var builder = new Nervix.BatchBuilder(schema, 2)) {
+                        var sensors = ByteBuffer.allocate(8).order(ByteOrder.nativeOrder());
+                        var xs = ByteBuffer.allocate(8).order(ByteOrder.nativeOrder());
+                        var ys = ByteBuffer.allocate(8).order(ByteOrder.nativeOrder());
+                        sensors.putInt(1).putInt(2);
+                        xs.putFloat(1.0f).putFloat(100.0f);
+                        ys.putFloat(10.0f).putFloat(1000.0f);
+                        builder.fixed(0, 0, sensors.array());
+                        builder.fixed(1, 0, xs.array());
+                        builder.fixed(2, 0, ys.array());
+                        try (var batch = builder.finish();
+                                var out = writing.rejoin(writing.submit(batch, cancel), cancel)) {
+                            assertEquals(Nervix.SubmissionResult.COMPLETED, out.info().result());
+                        }
+                    }
+                }
+                waitUntil(() -> inferencerStateRows(infer, "") == 2, "the inferencer carrying two branch states");
+                try (var out = infer.command(
+                        "UPDATE INFERENCER running STATE state SET total = [50.0, 500.0] WHERE branch.sensor = 1;",
+                        cancel)) {
+                    assertEquals(Nervix.Disposition.COMPLETED, out.disposition(), out.message());
+                    Nervix.StateChangeReport updatedInfer = out.stateChange();
+                    assertEquals("INFERENCER", updatedInfer.entityKind());
+                    assertEquals("running", updatedInfer.entity());
+                    assertEquals("state", updatedInfer.table());
+                    assertEquals(Nervix.StateChangeOperation.UPDATE, updatedInfer.operation());
+                    assertEquals(1, updatedInfer.partitions().stream().mapToLong(Nervix.PartitionStateChange::rowsChanged).sum());
+                }
+                assertEquals(1, inferencerStateRows(infer, "WHERE max(state.total) > 400.0 AND max(state.total) < 600.0"));
+                try (var out = infer.command(
+                        "DELETE INFERENCER running STATE state WHERE branch.sensor = 2;", cancel)) {
+                    assertEquals(Nervix.Disposition.COMPLETED, out.disposition(), out.message());
+                    Nervix.StateChangeReport deletedInfer = out.stateChange();
+                    assertEquals("INFERENCER", deletedInfer.entityKind());
+                    assertEquals("running", deletedInfer.entity());
+                    assertEquals("state", deletedInfer.table());
+                    assertEquals(Nervix.StateChangeOperation.DELETE, deletedInfer.operation());
+                    assertEquals(1, deletedInfer.partitions().stream().mapToLong(Nervix.PartitionStateChange::rowsChanged).sum());
+                }
+                assertEquals(1, inferencerStateRows(infer, ""));
+            }
+        }
+    }
+
+    private static long inferencerStateRows(Nervix.Session session, String where) {
+        try (var cancel = deadline();
+                var outcome = session.command(
+                    "SHOW INFERENCER running STATE state " + where + " FORMAT JSON;", cancel);
+                var inspection = outcome.stateInspection();
+                var table = inspection.table()) {
+            return table.rows();
+        }
+    }
+
+    /** How many of the records {@code relay} keeps satisfy {@code condition}. */
+    private static long recordsKept(Nervix.Session session, String relay, String condition) {
+        try (var cancel = deadline();
+                var outcome = session.command(
+                    "SHOW RELAY " + relay + " MATERIALIZED STATE record WHERE " + condition + " FORMAT JSON;", cancel);
+                var inspection = outcome.stateInspection();
+                var table = inspection.table()) {
+            return table.rows();
         }
     }
 
     /**
      * Has {@code deduplicator} let one reading of each of four sensors through, which it remembers in
-     * the sensor's own branch. The first sensor's reading is zero.
+     * the sensor's own branch, where relay {@code signals_<deduplicator>} keeps the reading as its
+     * record. The first sensor's reading is zero.
      */
     private static void readingsSeenByADeduplicator(Nervix.Session session, String domain, String deduplicator) {
         for (String statement : List.of(
@@ -177,7 +297,7 @@ public final class CommandReportTests {
                 "CREATE PARAMETRIZER by_sensor_" + deduplicator + " SCHEMA sensor_" + deduplicator
                     + " TTL 1h PARTITIONS 2 MAX BRANCHES 64 EVICT LRU;",
                 "CREATE RELAY signals_" + deduplicator + " SCHEMA signal_" + deduplicator
-                    + " PARAMETRIZED BY by_sensor_" + deduplicator + ";",
+                    + " PARAMETRIZED BY by_sensor_" + deduplicator + " WITH MATERIALIZED STATE LAST BY TIMESTAMP;",
                 "CREATE RELAY fresh_" + deduplicator + " SCHEMA signal_" + deduplicator
                     + " PARAMETRIZED BY by_sensor_" + deduplicator + ";",
                 "CREATE CLIENT PRODUCER INGESTOR signals_in_" + deduplicator + " FROM SCHEMA signal_" + deduplicator + " "

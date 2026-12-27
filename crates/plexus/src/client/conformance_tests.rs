@@ -30,7 +30,7 @@ const POOL: &str = "POOL SIZE MIN 1 MAX 4";
 fn every_client() -> Vec<(ConnectorKind, ClientDeclaration)> {
     let mut clients = Vec::new();
     for connector in ConnectorKind::iter() {
-        if let Some(declaration) = connector.client() {
+        if let Some(declaration) = ClientDeclaration::of(connector) {
             clients.push((connector, declaration));
         }
     }

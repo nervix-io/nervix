@@ -128,7 +128,7 @@ codes!(inspection_rejection(host::InspectionRejection) {
     OwnerUnavailable=6,NotReady=7,Deadline=8,ReplyTooLarge=9,UnknownTable=10,UnknownColumn=11,
     InvalidCondition=12,
 });
-codes!(inspection_column_scope(host::InspectionColumnScope) {Partition=1,Branch=2,State=3,OrderingKey=4});
+codes!(inspection_column_scope(host::InspectionColumnScope) {Partition=1,Branch=2,State=3,OrderingKey=4,CorrelationKey=5});
 codes!(inspection_stage(host::InspectionStage) {Live=1,Stored=2});
 codes!(inspection_unit_kind(host::InspectionUnitKind) {Single=1,Partition=2,Instance=3});
 codes!(discarded_work_kind(host::DiscardedWorkKind) {
@@ -142,13 +142,13 @@ codes!(stop_cut_kind(host::StopCutKind) {
     EmitterUndelivered=9,BranchLimitEntry=10,RelayBatches=11,NodeBatches=12,IngestorPauseBuffer=13,
 });
 codes!(stop_cut_reason(host::StopCutReason) {Enforcement=1,NotSavedYet=2,SessionEnded=3});
-codes!(state_change_operation(host::StateChangeOperation) {Delete=1});
+codes!(state_change_operation(host::StateChangeOperation) {Delete=1,Update=2});
 codes!(partition_change_outcome(host::PartitionChangeOutcome) {Applied=1,Cancelled=2,Failed=3});
 codes!(state_change_cancellation(host::StateChangeCancellation) {
     Requested=1,LimitPassed=2,TargetChanged=3,
 });
 codes!(state_change_failure(host::StateChangeFailure) {
-    ConditionFailed=1,RowsTooLarge=2,Interrupted=3,Refused=4,
+    ConditionFailed=1,RowsTooLarge=2,Interrupted=3,Refused=4,AssignmentFailed=5,
 });
 codes!(event_kind(host::EventKind) {
     Rows=1,DeliveryLost=2,RowsSkipped=3,Ended=4,Interrupted=5,ConsumerOverflow=6,RestorationFailed=7,
@@ -174,7 +174,7 @@ codes!(settlement(host::Settlement) {Confirmed=1,StaleReference=2,WrongConsumer=
 codes!(reopen_reason(host::ReopenReason) {
     DomainStopped=1,EndpointRemoved=2,SchemaChanged=3,ContractChanged=4,GenerationChanged=5,ProtocolViolated=6,Refused=7,
 });
-codes!(submission_result(host::SubmissionResult) {NotAdmitted=1,Completed=2,ProcessingFailed=3,OutcomeUnknown=4});
+codes!(submission_result(host::SubmissionResult) {NotAdmitted=1,Completed=2,RowOutcomes=3,OutcomeUnknown=4});
 
 pub(crate) fn fields<'local>(
     env: &mut Env<'local>,
@@ -236,7 +236,7 @@ pub(crate) fn fields<'local>(
 
 codes!(submission_refusal(host::SubmissionRefusal) {InvalidBatch=1,Suspended=2,Busy=3,Draining=4,ProducerEnded=5,CreditExceeded=6});
 codes!(batch_defect(host::BatchDefect) {Malformed=1,UnexpectedMessage=2,Compressed=3,SchemaMismatch=4,NotOneBatch=5,TooManyRows=6,TooLarge=7,InvalidData=8});
-codes!(processing_failure(host::ProcessingFailure) {AckTimedOut=1,Rejected=2});
-codes!(uncertainty(host::Uncertainty) {Interrupted=1,OwnerLost=2,SessionLost=3});
+codes!(submission_row_result(host::SubmissionRowResult) {AckTimedOut=1,Rejected=2,Interrupted=3});
+codes!(uncertainty(host::Uncertainty) {OwnerLost=2,SessionLost=3});
 codes!(completion_status(host::CompletionStatus) {Ready=1,MissingContext=2,StaleContext=3,LookupFailed=4});
 codes!(completion_kind(host::CompletionKind) {Text=1,LocalDirectoryLookup=2});

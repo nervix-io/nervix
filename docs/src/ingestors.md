@@ -326,8 +326,8 @@ finishes. `ACK TIMEOUT` begins when the admitted work is dispatched. A payload r
 An ingestor's `ON THROTTLED ERROR` arms may read its metadata, headers, sensitive `error.payload`
 bytes and optional `error.retry_after` duration, the time until this cost fits. No clause is
 charged for a throttled payload. Nervix counts and reports an unhandled rejection and drops that
-payload. A `CLIENT PRODUCER` that has already sent an excess batch receives `processing_failed`
-with cause `rejected`. Ordinary producer credit and quiesce admission continue to govern its
+payload. When a `CLIENT PRODUCER` sends a batch that the rate limit consumes, each row receives
+the `rejected` result. Ordinary producer credit and quiesce admission continue to govern its
 submissions.
 
 A held transport keeps what it holds within its own bounds, as under any other hold of the loop;
@@ -557,9 +557,19 @@ no longer running that instance end a buffer and discard what it still holds. Th
 and `DROP INGESTOR` name the number of payloads, a shutdown reports it among what it cut, and a node
 that gives the instance up logs it.
 
-Between two runs nothing reads the source, so what a source without a backlog, such as a NATS
-subject, sends in that moment never reaches the ingestor. An endpoint goes on taking requests and
-frames meanwhile.
+When the next copy uses the same source and transport settings on the same node, a push listener
+with `BUFFER` or `DROP` can keep reading while the graph copy is replaced if the original copy has
+no `RATE LIMIT` clauses. This applies to `NATS SUBJECT`,
+`REDIS PUBSUB`, `WEBSOCKETS CONNECTION`, `SYSLOG LISTENER`, `ZEROMQ PULL`, and `MQTT TOPIC`
+with `SESSION CLEAN` or `QOS 0`. The original pause mode handles these reads, even if the pause
+ends before the next copy starts. The next copy takes over the same transport and delivers the
+retained input before it reads from the transport again.
+
+A change that needs a new subscription or socket closes the original before starting the next
+one. A listener with a rate limit follows the same stop and start order to preserve the original
+copy's admission rules. A source without a backlog, such as a NATS subject, can lose what it
+produces between those subscriptions. An endpoint goes on taking requests and frames under its
+own intake rules.
 
 A read already in progress when an ingestor quiesces ends without losing what it took from
 the transport: under `SUSPEND` those payloads still dispatch before the ingestor suspends, and under
@@ -712,9 +722,8 @@ Kafka topic 'orders' partition 0 offset 7: codec 'order_codec' failed to parse f
 A codec or `RATE LIMIT` refusal consumes the payload before it becomes rows. The arms keep only
 what they send. In an acknowledged mode the payload's acknowledgement waits until every record the
 arms send is accepted by its relay, then settles its transport position. An endpoint request
-whose body the codec refuses receives the codec's refusal. A `CLIENT PRODUCER` batch refused
-by its rate limit receives `processing_failed` with cause `rejected`. Its error arms run
-beside that answer.
+whose body the codec refuses receives the codec's refusal. When a `CLIENT PRODUCER` rate limit
+consumes a batch, it marks every row `rejected`. Its error arms run beside that answer.
 
 The ingestor's own arms read the `error` scope, the refused payload's `metadata.<field>` values
 and, where the entity has headers, `read_header` and the other header functions. `error.payload`
@@ -1378,14 +1387,15 @@ Nothing is coerced, cast, or partially admitted.
 
 ### Outcomes
 
-One batch is one ingestor acknowledgement unit. It has exactly one terminal outcome:
+Each row of an admitted batch has its own acknowledgement. The producer receives one terminal
+outcome for the batch.
 
 | Outcome | Meaning | Cause |
 | --- | --- | --- |
 | not admitted | No row entered the graph. | `invalid batch: <defect>`, `suspended`, `busy`, `draining`, `producer ended`, `credit exceeded` |
 | completed | Every route and acknowledging emitter its rows reached confirmed them under the graph's rules. | — |
-| processing failed | The batch was admitted and its acknowledgement failed. Some of its effects may have happened. | `ack_timeout`, `rejected` |
-| unknown outcome | The batch may have been admitted and processed, but no terminal result can be established. | `interrupted`, `owner_lost`; a client whose session ended adds `session_lost` |
+| row results | The result names each row that did not complete. Other rows completed. | `ack_timeout`, `rejected`, `interrupted` |
+| unknown outcome | A connection or node loss prevented the producer from learning the batch's results. Some effects may have happened. | `owner_lost`; a client whose session ended adds `session_lost` |
 
 Transport receipt is never an outcome. A batch completes under the normal acknowledgement rules: a
 row a filter drops is resolved; a detached boundary resolves where it detaches; and an
@@ -1396,18 +1406,17 @@ emitter's `ON RESPONSE` arms call `OK`. The defects of an invalid batch are `mal
 
 A row that fails on a route of an admitted batch is handled by that route's error arms exactly as
 for any other ingestor: an arm that ends normally acknowledges it, once every record it sends is
-published to its error relay, and a row that is rethrown or that no arm handles is negatively
-acknowledged, so its batch fails processing as `rejected`. The other rows of the batch are processed
-either way.
+published to its error relay. A row that is rethrown or that no arm handles is negatively
+acknowledged and receives the `rejected` result.
 
 `suspended`, `busy`, `draining` and `producer ended` refuse a batch for the producer's sake, not for
 its own, so sending the same batch again can succeed and repeats nothing. The client libraries do it
 themselves: on the declared backoff while the producer stays attached, and otherwise once it is
 attached again, for which they reopen a lost session. An application sees `producer ended` only when
 its producer itself ended. `invalid batch` and `credit exceeded` are final for the batch. Nervix never
-replays a batch that failed or whose outcome is unknown; replaying it is the application's decision,
-and it may duplicate the batch's effects. The application therefore keeps its replayable source data
-until a batch completes.
+replays rows that failed or whose outcome is unknown. The application can use the row indexes
+to decide which records need attention. A failed or unresolved row may already have produced an
+effect, so an application keeps its source data and reconciles those effects before replaying it.
 
 ### Producers
 

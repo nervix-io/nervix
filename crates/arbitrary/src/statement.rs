@@ -12,30 +12,31 @@ use nervix_models::{
     AlterRelayOperation, AlterReorderer, AlterReordererOperation, AlterSchema,
     AlterSchemaOperation, AlterTransportIngestorOperation, AlterWireSchema,
     AlterWireSchemaOperation, Backup, BackupCapture, BackupResources, BackupScope, BinaryOperator,
-    BuiltinFunctionName, ClientIngestorEntity, CordonNode, CreateDomain, CreateResource,
-    CreateStatement, CreateUser, DeleteState, DescribeClient, DescribeCluster, DescribeCorrelator,
-    DescribeDeduplicator, DescribeDomain, DescribeEmitter, DescribeEndpoint, DescribeIngestor,
-    DescribeJunction, DescribeLicense, DescribeLookup, DescribeParametrizer, DescribePlacement,
-    DescribeReingestor, DescribeRelay, DescribeReorderer, DescribeResource, DescribeTransaction,
-    DescribeUdf, DescribeWasmProcessor, DescribeWindowProcessor, DomainConfig, DomainPace,
-    DomainTimeRate, DrainNode, DropModel, DropNode, EmitterBatchLegality, EmitterBodyForm,
-    EmitterEntityKind, EmitterEnvelopeAlteration, EmitterReferenceKind, ExistingUserPolicy,
-    Expression, FieldName, FieldReference, FieldScope, HttpIngestorEntity, IngestorAlteration,
-    IngestorEntityKind, IngestorEntityModel, IngestorReferenceKind, InspectionFormat,
-    KafkaIngestorEntity, Literal, LookupQuery, ModelKind, ModelName, MqttIngestorEntity,
-    NODE_TAG_FUNCTION, NatsIngestorEntity, NodePolicy, NodeRef, NodeSelectorField,
-    OperationResolution, PlacementPolicy, PrometheusIngestorEntity, PulsarIngestorEntity,
-    RabbitMqIngestorEntity, RebindResource, RebindResourceMembers, RebindResourceSelection,
-    RedisIngestorEntity, RelayName, RelayParametrization, Relocation, RelocationMember,
-    RelocationPreferenceOverride, RelocationPreferenceStrategy, RelocationSelection,
-    ResetWasmState, ResolveOperation, Restore, RestoreLifecycle, RestoreMode, RestoreScope,
-    RestoreState, ShowClusterStatus, ShowCreate, ShowEmitters, ShowIngestors, ShowNodes,
-    ShowOperations, ShowPlacements, ShowProcessorState, ShowRelayMaterializedState,
-    ShowTransactions, ShowUdfs, ShowWasmProcessorState, SqsIngestorEntity, StartDomain,
-    StateBranchField, StateBranchSelection, StateInspectedProcessor, Statement, StopDomain,
-    SubscriptionBinding, SubscriptionLiteral, SyslogIngestorEntity, TransactionInspectionRequest,
-    TransactionInspectionTarget, TransactionOperationNumber, UncordonNode, UploadResource,
-    WaitLimit, WasmStateInspectionFormat, WebsocketsIngestorEntity, ZeroMqIngestorEntity,
+    BuiltinFunctionName, ChangeState, ClientIngestorEntity, CordonNode, CreateDomain,
+    CreateResource, CreateStatement, CreateUser, DescribeClient, DescribeCluster,
+    DescribeCorrelator, DescribeDeduplicator, DescribeDomain, DescribeEmitter, DescribeEndpoint,
+    DescribeIngestor, DescribeJunction, DescribeLicense, DescribeLookup, DescribeParametrizer,
+    DescribePlacement, DescribeReingestor, DescribeRelay, DescribeReorderer, DescribeResource,
+    DescribeTransaction, DescribeUdf, DescribeWasmProcessor, DescribeWindowProcessor, DomainConfig,
+    DomainPace, DomainTimeRate, DrainNode, DropModel, DropNode, EmitterBatchLegality,
+    EmitterBodyForm, EmitterEntityCapabilities, EmitterEntityKind, EmitterEnvelopeAlteration,
+    EmitterReferenceKind, ExistingUserPolicy, Expression, FieldName, FieldReference, FieldScope,
+    HttpIngestorEntity, IngestorAlteration, IngestorEntityCapabilities, IngestorEntityKind,
+    IngestorEntityModel, IngestorReferenceKind, InspectionFormat, KafkaIngestorEntity, Literal,
+    LookupQuery, ModelKind, ModelName, MqttIngestorEntity, NODE_TAG_FUNCTION, NatsIngestorEntity,
+    NodePolicy, NodeRef, NodeSelectorField, OperationResolution, PlacementPolicy,
+    PrometheusIngestorEntity, PulsarIngestorEntity, RabbitMqIngestorEntity, RebindResource,
+    RebindResourceMembers, RebindResourceSelection, RedisIngestorEntity, RelayName,
+    RelayParametrization, Relocation, RelocationMember, RelocationPreferenceOverride,
+    RelocationPreferenceStrategy, RelocationSelection, ResetWasmState, ResolveOperation, Restore,
+    RestoreLifecycle, RestoreMode, RestoreScope, RestoreState, ShowClusterStatus, ShowCreate,
+    ShowEmitters, ShowIngestors, ShowNodes, ShowOperations, ShowPlacements, ShowProcessorState,
+    ShowRelayMaterializedState, ShowTransactions, ShowUdfs, ShowWasmProcessorState,
+    SqsIngestorEntity, StartDomain, StateBranchField, StateBranchSelection,
+    StateInspectedProcessor, Statement, StopDomain, SubscriptionBinding, SubscriptionLiteral,
+    SyslogIngestorEntity, TransactionInspectionRequest, TransactionInspectionTarget,
+    TransactionOperationNumber, UncordonNode, UploadResource, WaitLimit, WasmStateInspectionFormat,
+    WebsocketsIngestorEntity, ZeroMqIngestorEntity, defined_names,
 };
 use strum::IntoEnumIterator as _;
 
@@ -192,7 +193,7 @@ pub enum StatementVariant {
     ShowOperations,
     AlterClient,
     RotateContinuationSecret,
-    DeleteState,
+    ChangeState,
 }
 
 impl StatementVariant {
@@ -270,7 +271,7 @@ impl StatementVariant {
             Statement::ShowRelayMaterializedState(_) => Self::ShowRelayMaterializedState,
             Statement::ShowProcessorState(_) => Self::ShowProcessorState,
             Statement::ShowWasmProcessorState(_) => Self::ShowWasmProcessorState,
-            Statement::DeleteState(_) => Self::DeleteState,
+            Statement::ChangeState(_) => Self::ChangeState,
             Statement::ShowClusterStatus(_) => Self::ShowClusterStatus,
             Statement::ShowNodes(_) => Self::ShowNodes,
             Statement::ShowTransactions(_) => Self::ShowTransactions,
@@ -916,12 +917,13 @@ impl Arbitrary<'_> {
                     },
                 })
             }
-            StatementVariant::DeleteState => {
+            StatementVariant::ChangeState => {
                 let target = self.state_table_target();
                 let table = self.state_table_name(target.model_kind());
-                Statement::DeleteState(DeleteState {
+                Statement::ChangeState(ChangeState {
                     target,
                     table,
+                    change: self.state_row_change(),
                     where_clause: self.entropy.flag().then(|| self.state_table_condition()),
                     cancel_after: self.wait_limit().map(WaitLimit::after),
                 })
@@ -1066,7 +1068,7 @@ impl Arbitrary<'_> {
                 .assured("offered state table names are valid");
         }
         let candidate: FieldName = self.name();
-        if ["for", "where", "limit", "after", "format", "cancel"]
+        if ["for", "where", "limit", "after", "format", "cancel", "set"]
             .iter()
             .any(|reserved| candidate.as_str().eq_ignore_ascii_case(reserved))
         {
@@ -1104,10 +1106,10 @@ impl Arbitrary<'_> {
         (table, where_clause, page, format)
     }
 
-    /// A condition over the state-table scopes (`partition`, `branch.`, `state.` and a reorderer's
-    /// `ordering_key.`).
+    /// A condition over the state-table scopes (`partition`, `branch.`, `state.`, a reorderer's
+    /// `ordering_key.` and a correlator's `correlation_key.`).
     fn state_table_condition(&mut self) -> Expression {
-        match self.entropy.byte() % 5 {
+        match self.entropy.byte() % 6 {
             0 => Expression::Binary {
                 operator: BinaryOperator::Equal,
                 left: Box::new(Expression::Field(FieldReference::bare(
@@ -1146,6 +1148,16 @@ impl Arbitrary<'_> {
                 right: Box::new(Expression::Literal(Literal::I64(i64::from(
                     self.entropy.byte(),
                 )))),
+            },
+            4 => Expression::Binary {
+                operator: BinaryOperator::Equal,
+                left: Box::new(Expression::Field(FieldReference::scoped(
+                    FieldScope::CorrelationKey,
+                    self.expression_name(),
+                ))),
+                right: Box::new(Expression::Literal(Literal::String(
+                    self.non_empty_string(),
+                ))),
             },
             _ => self.expression(),
         }
@@ -1593,7 +1605,8 @@ impl Arbitrary<'_> {
             EmitterOperationForm::SetFlush,
             EmitterOperationForm::ErrorArms,
         ];
-        let capabilities = kind.capabilities();
+        let capabilities = EmitterEntityCapabilities::of(kind);
+        let properties = defined_names(kind.connector()).properties_for(kind);
         if let EmitterReferenceKind::Client(_) | EmitterReferenceKind::StorageClient(_) =
             capabilities.reference
         {
@@ -1612,7 +1625,7 @@ impl Arbitrary<'_> {
             ]);
         }
         let plexus = self.domain == Domain::Plexus;
-        if !plexus || !capabilities.envelope.is_empty() || !capabilities.properties.is_empty() {
+        if !plexus || !capabilities.envelope.is_empty() || !properties.is_empty() {
             forms.push(EmitterOperationForm::Envelope);
         }
         if !plexus || capabilities.instancing.refusal(kind).is_none() {
@@ -1632,7 +1645,9 @@ impl Arbitrary<'_> {
     /// The construction an emitter of `kind` writes, as a statement can change it in place: a
     /// filter alone where its entity writes direct values, and every part otherwise.
     fn emitter_construction_shape(&self, kind: EmitterEntityKind) -> RouteShape {
-        if self.domain == Domain::Plexus && kind.capabilities().body == EmitterBodyForm::Values {
+        if self.domain == Domain::Plexus
+            && EmitterEntityCapabilities::of(kind).body == EmitterBodyForm::Values
+        {
             RouteShape::FilterOnly
         } else {
             RouteShape::Transforming
@@ -1708,7 +1723,8 @@ impl Arbitrary<'_> {
     /// entity declares in Plexus, and any clause or property in the vocabulary.
     fn envelope_alteration(&mut self, kind: EmitterEntityKind) -> EmitterEnvelopeAlteration {
         let plexus = self.domain == Domain::Plexus;
-        let capabilities = kind.capabilities();
+        let capabilities = EmitterEntityCapabilities::of(kind);
+        let properties = defined_names(kind.connector()).properties_for(kind);
         let mut forms = Vec::new();
         if !plexus || !capabilities.envelope.is_empty() {
             forms.extend([
@@ -1716,7 +1732,7 @@ impl Arbitrary<'_> {
                 EnvelopeOperationForm::DropClause,
             ]);
         }
-        if !plexus || !capabilities.properties.is_empty() {
+        if !plexus || !properties.is_empty() {
             forms.extend([
                 EnvelopeOperationForm::SetProperties,
                 EnvelopeOperationForm::DropProperties,
@@ -1862,11 +1878,10 @@ impl Arbitrary<'_> {
         change: impl Fn(&mut Self) -> Source::Change,
     ) -> AlterIngestorOperation<Source> {
         let reads_through_client = matches!(
-            Source::KIND.capabilities().reference,
+            IngestorEntityCapabilities::of(Source::KIND).reference,
             IngestorReferenceKind::Client(_)
         );
-        let accepts_rate_limit = Source::KIND
-            .capabilities()
+        let accepts_rate_limit = IngestorEntityCapabilities::of(Source::KIND)
             .rate_limit
             .accepts_in_some_mode();
         match self.entropy.byte() % 16 {

@@ -18,6 +18,8 @@ inspection_families=(
     'wasm|SHOW WASM PROCESSOR chaos_counter STATE'
     'inferencer|SHOW INFERENCER chaos_running STATE header'
 )
+# The default row bound, for a read that has to name its limit. A continuation follows a LIMIT.
+inspection_row_bound=1024
 # The inspection graph's entities, placed with the stateful work, and its ingestor, placed with the
 # stateful ingestors.
 inspection_owned_entities=(
@@ -279,7 +281,8 @@ inspection_after_failover() {
 
 # After recovery: produces a second batch, which the graph's owner after the fault must hold, then
 # reads every family, the incarnations and the placement through HOST, and resumes the milestone's
-# continuation, which no longer names the state being read.
+# continuation. It points at the last key its page returned, so the read goes on after that key
+# although another node owns the state now and more keys have arrived.
 inspection_after_recovery() {
     local case_dir="$1"
     local host="$2"
@@ -298,8 +301,8 @@ inspection_after_recovery() {
     local continuation
     continuation="$(jq -r '.continuation // empty' "${case_dir}/inspection/milestone/reads/deduplicator-first-page.json")"
     if [[ -n "${continuation}" ]]; then
-        inspection_read deduplicator "${host}" "${dir}/reads/deduplicator-stale" stale \
-            "LIMIT 2 AFTER '${continuation}'"
+        inspection_read deduplicator "${host}" "${dir}/reads/deduplicator-resumed" resumed \
+            "LIMIT ${inspection_row_bound} AFTER '${continuation}'"
     fi
 }
 

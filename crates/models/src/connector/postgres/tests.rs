@@ -10,12 +10,16 @@
     nervix::layer(harness, reason = "qualifies the Postgres declaration boundary")
 )]
 
-use meticulous::OptionExt as _;
+use std::time::Duration;
+
+use meticulous::{OptionExt as _, ResultExt as _};
+use url::Url;
 
 use super::*;
 use crate::{
     ClientConfigEntry, ClientConfigKey, ClientConfigOwner, ClientConfigPresence,
-    ClientConfigReaders, ClientConfigValue, Expression, ExternalNameError, Literal,
+    ClientConfigReaders, ClientConfigSchemaError, ClientConfigValue, ClientDeclaration, Expression,
+    ExternalNameError, Literal,
 };
 
 fn entries(pairs: &[(&str, &str)]) -> Vec<ClientConfigEntry> {
@@ -173,8 +177,7 @@ fn the_address_selects_one_declared_tls_policy() {
 
 #[test]
 fn the_client_schema_declares_the_pool_keys_with_their_defaults() {
-    let schema = ConnectorKind::Postgres
-        .client()
+    let schema = ClientDeclaration::of(ConnectorKind::Postgres)
         .assured("Postgres declares a configured client")
         .config;
     let milliseconds = ClientConfigValue::Milliseconds;
@@ -235,8 +238,7 @@ fn the_client_schema_declares_the_pool_keys_with_their_defaults() {
 
 #[test]
 fn the_statement_deadline_is_optional_and_accepts_only_positive_whole_milliseconds() {
-    let schema = ConnectorKind::Postgres
-        .client()
+    let schema = ClientDeclaration::of(ConnectorKind::Postgres)
         .assured("Postgres declares a configured client")
         .config;
     let key = schema
@@ -261,7 +263,7 @@ fn the_statement_deadline_is_optional_and_accepts_only_positive_whole_millisecon
     assert_eq!(
         POSTGRES_BOUNDS.waits[2].bound,
         WaitBound::Key {
-            key: DeadlineKey::Timeout,
+            key: ClientConfigKey::TIMEOUT,
             omitted: OmittedDeadline::Unbounded
         },
     );
@@ -269,8 +271,7 @@ fn the_statement_deadline_is_optional_and_accepts_only_positive_whole_millisecon
 
 #[test]
 fn the_client_schema_refuses_a_pool_key_that_breaks_its_rule() {
-    let schema = ConnectorKind::Postgres
-        .client()
+    let schema = ClientDeclaration::of(ConnectorKind::Postgres)
         .assured("Postgres declares a configured client")
         .config;
     let address = ("addr", "postgres://127.0.0.1/nervix?sslmode=disable");
@@ -321,22 +322,24 @@ fn a_pool_checkout_is_bounded_by_its_key_with_the_default_the_schema_declares() 
     let declared = PostgresTableEmitter::CAPABILITIES.bounds;
     assert_eq!(
         declared.deadline_keys(),
-        vec![DeadlineKey::Timeout, DeadlineKey::PoolAcquireTimeout]
+        vec![
+            ClientConfigKey::TIMEOUT,
+            ClientConfigKey::POOL_ACQUIRE_TIMEOUT
+        ]
     );
     assert_eq!(declared.waits[0].bound, WaitBound::Unbounded);
     assert_eq!(
         declared.waits[1].bound,
         WaitBound::Key {
-            key: DeadlineKey::PoolAcquireTimeout,
+            key: ClientConfigKey::POOL_ACQUIRE_TIMEOUT,
             omitted: OmittedDeadline::Default(Duration::from_secs(30)),
         }
     );
-    let schema = ConnectorKind::Postgres
-        .client()
+    let schema = ClientDeclaration::of(ConnectorKind::Postgres)
         .assured("Postgres declares a configured client")
         .config;
     let key = schema
-        .key(DeadlineKey::PoolAcquireTimeout.key())
+        .key(ClientConfigKey::POOL_ACQUIRE_TIMEOUT.name)
         .assured("the client declares the key its emitter's wait names");
     assert_eq!(key.presence, ClientConfigPresence::Defaulted("30000"));
 }
@@ -376,15 +379,17 @@ fn the_test_of_a_returned_connection_is_declared_without_a_bound() {
     assert_eq!(returned.bound, WaitBound::Unbounded);
     assert_eq!(
         declared.deadline_keys(),
-        vec![DeadlineKey::Timeout, DeadlineKey::PoolAcquireTimeout],
+        vec![
+            ClientConfigKey::TIMEOUT,
+            ClientConfigKey::POOL_ACQUIRE_TIMEOUT
+        ],
         "no client key bounds the test of a returned connection",
     );
 }
 
 #[test]
 fn the_client_schema_owns_the_scheme_and_holds_tls_files_to_verify_full() {
-    let schema = ConnectorKind::Postgres
-        .client()
+    let schema = ClientDeclaration::of(ConnectorKind::Postgres)
         .assured("Postgres declares a configured client")
         .config;
     for accepted in [

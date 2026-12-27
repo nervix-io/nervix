@@ -52,7 +52,7 @@ Feature: State tables with WHERE filtering across all stateful kinds
       CREATE CORRELATOR match_orders
         LEFT FROM incoming
         RIGHT FROM payments
-        CORRELATE WHERE left.txn_id = right.txn_id
+        CORRELATE BY SCHEMA dedup_key LEFT INHERIT txn_id RIGHT INHERIT txn_id
         MATCH EARLIEST
         MAX TIME 10m
         ON CORRELATION TIMEOUT DROP, DROP

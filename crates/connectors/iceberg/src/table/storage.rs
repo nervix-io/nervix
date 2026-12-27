@@ -233,7 +233,7 @@ impl StorageDeadline {
         let error = operation.failure(error);
         match self.configured {
             Some(deadline) => error.with_context(
-                deadline.key().key(),
+                deadline.key().name,
                 deadline.bound().as_millis().to_string(),
             ),
             None => error,
@@ -730,11 +730,15 @@ mod tests {
     /// An S3 storage client whose store never answers, with `timeout_ms` of one second, built the
     /// way the emitter's file I/O builds it.
     fn unanswered_storage_with_a_one_second_deadline() -> StdArc<dyn Storage> {
-        let deadline = ConfiguredDeadline::timeout(&[nervix_models::ClientConfigEntry {
+        let entries = [nervix_models::ClientConfigEntry {
             key: "timeout_ms".to_string(),
             value: "1000".to_string(),
-        }])
-        .assured("one second is a valid client deadline");
+        }];
+        let deadline =
+            ConfiguredDeadline::timeout(nervix_connector::ClientConfigReader::for_client::<
+                nervix_connector_iceberg_declarations::IcebergDeclarations,
+            >(nervix_models::ConnectorKind::S3, &entries))
+            .assured("one second is a valid client deadline");
         let factory = DnsStorageFactory {
             backend: IcebergStorageBackend::S3,
             transport: HttpTransporter::new(UnansweredObjectStore),
@@ -1133,9 +1137,14 @@ mod tests {
                 .expect("the token response is writable");
         });
         let root = Url::parse("s3://bucket/").assured("the fixture root is a URL");
-        let tls = nervix_connector::RustlsClientConfigProvider::new(&[], &Default::default())
-            .build_with_default_roots()
-            .assured("a client without TLS files trusts the default roots");
+        let tls = nervix_connector::RustlsClientConfigProvider::new(
+            nervix_connector::ClientConfigReader::for_client::<
+                nervix_connector_iceberg_declarations::IcebergDeclarations,
+            >(nervix_models::ConnectorKind::S3, &[]),
+            &Default::default(),
+        )
+        .build_with_default_roots()
+        .assured("a client without TLS files trusts the default roots");
         let factory = DnsStorageFactory::new(IcebergStorageBackend::S3, &dns, &root, None, &tls)
             .expect("the object client uses the fixture resolver");
         let mut config = S3Config::default();

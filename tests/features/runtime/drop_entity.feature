@@ -348,6 +348,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       """
       CREATE SCHEMA event ( tenant STRING, id STRING );
       CREATE SCHEMA pair ( tenant STRING, id STRING, matched STRING );
+      CREATE SCHEMA pair_key ( id STRING );
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
@@ -373,7 +374,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       CREATE CORRELATOR match_pairs
         LEFT FROM left_events
         RIGHT FROM right_events
-        CORRELATE WHERE left.id = right.id
+        CORRELATE BY SCHEMA pair_key LEFT INHERIT id RIGHT INHERIT id
         MATCH EARLIEST
         MAX TIME 10m
         ON CORRELATION TIMEOUT DROP, DROP

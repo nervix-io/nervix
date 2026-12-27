@@ -330,6 +330,7 @@ impl Serialize for StateTableColumnsJson<'_> {
                 StateTableColumnScope::Branch => "branch",
                 StateTableColumnScope::State => "state",
                 StateTableColumnScope::OrderingKey => nervix_models::ORDERING_KEY_SCOPE,
+                StateTableColumnScope::CorrelationKey => nervix_models::CORRELATION_KEY_SCOPE,
             };
             seq.serialize_element(&ColumnJson {
                 scope,

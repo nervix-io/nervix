@@ -1616,16 +1616,21 @@ std::string outcome_text(const nx_submission_outcome *outcome) {
         }
         return text;
     }
-    case NX_SUBMISSION_PROCESSING_FAILED: {
-        nx_processing_failure failure = NX_FAILURE_ACK_TIMED_OUT;
-        check(nx_submission_outcome_failure(outcome, &failure));
-        return failure == NX_FAILURE_REJECTED ? "processing_failed rejected"
-                                              : "processing_failed ack_timed_out";
+    case NX_SUBMISSION_ROW_OUTCOMES: {
+        static const char *const names[] = {"", "ack_timed_out", "rejected", "interrupted"};
+        std::string text = "row_outcomes rows=" + std::to_string(nx_submission_outcome_row_count(outcome));
+        for (size_t i = 0; i < nx_submission_outcome_incomplete_count(outcome); ++i) {
+            uint32_t row = 0;
+            nx_submission_row_result result = NX_SUBMISSION_ROW_ACK_TIMED_OUT;
+            check(nx_submission_outcome_row(outcome, i, &row, &result, nullptr, nullptr));
+            text += " " + std::to_string(row) + ":" + names[result];
+        }
+        return text;
     }
     case NX_SUBMISSION_OUTCOME_UNKNOWN: {
-        nx_submission_uncertainty cause = NX_UNCERTAINTY_INTERRUPTED;
+        nx_submission_uncertainty cause = NX_UNCERTAINTY_OWNER_LOST;
         check(nx_submission_outcome_uncertainty(outcome, &cause));
-        static const char *const causes[] = {"", "interrupted", "owner_lost", "session_lost"};
+        static const char *const causes[] = {"", "", "owner_lost", "session_lost"};
         return std::string("outcome_unknown ") + causes[cause];
     }
     }
@@ -1926,16 +1931,26 @@ void Endpoints::run() {
     retained_batch.reset();
     print_outcome(producer, first);
 
-    // An application rejection finishes the batch through the emitter's error arms.
-    uint64_t second = submit(producer, build_batch(input_schema.get(), {plain_row(10, "beta")}));
+    // Settle each branch separately and check the result of their shared submission.
+    uint64_t second = submit(producer, build_batch(input_schema.get(), {plain_row(11, "acme"), plain_row(10, "beta")}));
     std::cout << "SUBMITTED second" << std::endl;
-    Delivery rejected = next(consumer);
-    const std::string reason = "application refused";
-    deadline = with_deadline(wait_millis);
-    check(nx_delivery_reject(rejected.get(), bytes(reason), reason.size(), deadline.get(),
-                             &settlement));
-    std::cout << "REJECT " << settlement_name(settlement) << std::endl;
-    rejected.reset();
+    std::string accepted_result, rejected_result;
+    for (size_t i = 0; i < 2; ++i) {
+        Delivery delivery = next(consumer);
+        const auto ids = batch_ids(batch_of(delivery.get()).get(), output);
+        if (ids == std::vector<uint32_t>{11}) {
+            accepted_result = ack(delivery.get());
+        } else if (ids == std::vector<uint32_t>{10}) {
+            const std::string reason = "application refused";
+            deadline = with_deadline(wait_millis);
+            check(nx_delivery_reject(delivery.get(), bytes(reason), reason.size(), deadline.get(),
+                                     &settlement));
+            rejected_result = settlement_name(settlement);
+        }
+    }
+    expect(!accepted_result.empty() && !rejected_result.empty(), "each branch has one delivery");
+    std::cout << "ACK " << accepted_result << std::endl;
+    std::cout << "REJECT " << rejected_result << std::endl;
     print_outcome(producer, second);
 
     // Two outstanding batches use up the producer's credit, so a third waits for an outcome.

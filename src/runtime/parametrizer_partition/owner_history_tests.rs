@@ -306,7 +306,7 @@ async fn a_partitions_registry_is_offered_again_as_its_owner_goes_on_in_a_later_
         .expect("the node offered the registry in the later history");
     assert_eq!(announcer.lineage(), Some(LATER_HISTORY));
     assert_eq!(
-        announcer.next(&BTreeSet::from([replica.clone()])),
+        announcer.next(|| BTreeSet::from([replica.clone()])),
         AnnouncerStep::Offer {
             revision: held.lsm,
             lagging: BTreeSet::from([replica]),
@@ -423,6 +423,7 @@ async fn a_replaced_partition_answers_no_claim_of_its_keys() {
                 epoch: service.subject.epoch,
                 current,
                 previous: RelayPartitioning::Whole,
+                holding: Default::default(),
                 unit: Unit::SINGLE,
             },
             &owner.registry,

@@ -686,6 +686,28 @@ impl<L: ObservedLeadership, A: ObservedAvailability> BarrierNode<'_, L, A> {
         self.wait_through_failures(revision, phase).await;
     }
 
+    /// Waits until every live node of `nodes` has prepared `revision` or a newer revision, with no
+    /// limit of its own: whoever asked for the wait gives it up. It ends early only when one of the
+    /// nodes failed to prepare the revision and has not prepared it since. A node that leaves the
+    /// live set is waited for no longer.
+    pub(in crate::application) async fn wait_until_runtime_revision_prepared_on(
+        self,
+        nodes: &BTreeSet<ClusterNodeName>,
+        revision: u64,
+    ) -> Result<(), ApplicationRevisionIncomplete> {
+        let target = RevisionTarget {
+            revision,
+            reads: ApplicationRevisionPhase::RuntimePrepared,
+            participants: ApplicationRevisionParticipants::LiveAmong(nodes),
+        };
+        // Only a deadline reports the nodes that are still pending, and this wait has none.
+        let mut pending_nodes = Vec::new();
+        let wait = RevisionWait::ReportIncomplete {
+            pending_nodes: &mut pending_nodes,
+        };
+        self.wait(target, wait).await
+    }
+
     /// Waits for every live participant to reach `revision` or a newer revision in `phase`,
     /// however many failures they report before.
     async fn wait_through_failures(self, revision: u64, phase: ApplicationRevisionPhase) {
@@ -914,12 +936,27 @@ impl SessionServiceImpl {
         revision: u64,
     ) -> Result<(), Report<CompletionError>> {
         let deadline = self.completion_deadline()?;
+        self.wait_until_revision_applied(
+            revision,
+            ApplicationRevisionParticipants::EveryLiveNode,
+            deadline,
+        )
+        .await
+    }
 
+    /// Waits until every live incarnation of `participants` applied `revision`, a revision this
+    /// node has applied, or until `deadline`.
+    pub(in crate::application) async fn wait_until_revision_applied(
+        &self,
+        revision: u64,
+        participants: ApplicationRevisionParticipants<'_>,
+        deadline: nervix_primitives::time::Instant,
+    ) -> Result<(), Report<CompletionError>> {
         let applied = wait_for_application_revision(
             self.barrier_node(),
             revision,
             ApplicationRevisionPhase::Authoritative,
-            ApplicationRevisionParticipants::EveryLiveNode,
+            participants,
             deadline,
         )
         .await;
@@ -1349,6 +1386,76 @@ mod tests {
         assert!(
             prepared.is_ok(),
             "the named node prepared the revision, so the barrier completes"
+        );
+
+        drop(service);
+        std::fs::remove_dir_all(&path).expect("the test database directory is removed");
+    }
+
+    #[nervix_primitives::test]
+    async fn a_wait_for_an_applied_revision_names_the_participants_that_are_behind() {
+        let bound = Duration::from_secs(30);
+        let TestService { service, path, .. } =
+            nervix_primitives::time::timeout(bound, build_test_service(false))
+                .await
+                .assured("the revision barrier fixture starts within its test deadline");
+        let local = service.inner.application_progress.identity();
+        let named = BTreeSet::from([local.node_id().clone()]);
+        let elsewhere = BTreeSet::from([
+            ClusterNodeName::parse("node-elsewhere").assured("the test node name is valid")
+        ]);
+        // The only live node has applied no revision this far ahead, and every wait below is already
+        // past its deadline, so a wait that covers that node ends with it still pending.
+        let revision = 1_000;
+        let elapsed = nervix_primitives::time::Instant::now();
+
+        let elsewhere_applied = service
+            .wait_until_revision_applied(
+                revision,
+                ApplicationRevisionParticipants::LiveAmong(&elsewhere),
+                elapsed,
+            )
+            .await;
+        assert!(
+            elsewhere_applied.is_ok(),
+            "a live node the wait does not name cannot hold it"
+        );
+
+        let Err(behind) = service
+            .wait_until_revision_applied(
+                revision,
+                ApplicationRevisionParticipants::LiveAmong(&named),
+                elapsed,
+            )
+            .await
+        else {
+            panic!("a named live node that has not applied the revision must hold the wait");
+        };
+        assert!(
+            matches!(
+                behind.current_context(),
+                CompletionError::Visibility {
+                    revision: 1_000,
+                    pending_nodes,
+                } if pending_nodes == &[local.node_id().clone()]
+            ),
+            "the wait names the node that is behind: {behind:#}"
+        );
+
+        service
+            .inner
+            .application_progress
+            .advance(ApplicationProgressPhase::Authoritative, revision);
+        let applied = service
+            .wait_until_revision_applied(
+                revision,
+                ApplicationRevisionParticipants::LiveAmong(&named),
+                elapsed,
+            )
+            .await;
+        assert!(
+            applied.is_ok(),
+            "the named node applied the revision, so the wait completes"
         );
 
         drop(service);

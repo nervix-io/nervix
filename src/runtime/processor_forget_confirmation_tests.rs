@@ -30,7 +30,7 @@ use crate::runtime::{
     },
     processor_unit_steps::{StepDone, UnitSteps},
     stored_revision::StoredRevision,
-    test_fixtures::{FreezingMove, inherited_tenant_key},
+    test_fixtures::inherited_tenant_key,
 };
 
 #[cfg_attr(
@@ -262,7 +262,7 @@ impl Holder {
     async fn runs(&self) -> Option<BTreeSet<String>> {
         let branches = self
             .processor
-            .inspected_branches(StateInspectionBranchSelection::All)
+            .inspected_branches()
             .await
             .expect("the holder names its branches");
         let mut named = BTreeSet::new();
@@ -420,12 +420,22 @@ async fn a_holder_confirms_a_forget_once_its_stored_list_leaves_the_key_out() {
 }
 
 /// While the holder saves its list for one forgotten key, a record can show that another key goes on
-/// here. That key is the holder's own from then on, so no other unit may find it here any more: one
-/// that did would take over the branch that runs the record. The forgotten key is still found, since
-/// a crash would bring it back.
+/// here, as the holder's partition decided before the record reached the holder. That key is the
+/// holder's own from then on, so no other unit may find it here any more: one that did would take
+/// over the branch that runs the record. The forgotten key is still found, since a crash would bring
+/// it back.
 #[nervix_primitives::test]
 async fn a_key_confirmed_while_a_forget_waits_for_its_save_is_found_here_no_longer() {
     let unit = RepartitionedUnit::holder(SNAPSHOTS_LATER).inheriting();
+    let epoch = unit.transition.epoch;
+    let own_partition = unit.runtime.install_test_branch_partition_of_epoch(
+        &unit.domain,
+        &unit.transition.parametrizer,
+        HOLDER,
+        epoch,
+        named("node-1"),
+    );
+    own_partition.replace(1, [(inherited_tenant_key("kept", 1, epoch), 4)]);
     let [given_away, kept] = ["given_away", "kept"]
         .map(|name| inherited_tenant_key(name, 1, PartitionEpochNumber::FIRST));
     let restored = unit
@@ -591,9 +601,9 @@ async fn a_holder_frozen_by_a_planned_move_forgets_no_key_until_the_move_is_give
     let holder = Holder::start(SNAPSHOTS_LATER).await;
     let [beta, zeta, gamma] = ["beta", "zeta", "gamma"].map(tenant);
     assert!(holder.release(&beta).await.is_ok());
-    let owner = &holder.unit.fixture.template.owner;
-    let moved = DomainNodeUnitRef::new(owner.node.in_domain(&holder.unit.domain), owner.unit);
-    let planned_move = FreezingMove::begin(&holder.unit.runtime, &moved)
+    let planned_move = holder
+        .unit
+        .begin_planned_move()
         .expect("an idle unit has no work its move waits for");
     let stored = holder.unit.stored_revision();
 

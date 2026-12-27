@@ -184,10 +184,9 @@ that record describes.
 
 Archives travel as streamed bulk transfers with an exact declared length, in bounded chunks under
 HTTP/2 flow control, so neither end holds a whole archive in memory. An interrupted transfer is not
-resumed; its retry fetches the archive again from the beginning. Cluster Interconnect
-defines the bulk pool, its reserved resource streams, and the resource transfer quota in
-[Traffic And Resource Isolation](./interconnect.md#traffic-and-resource-isolation), and the
-streamed response and its deadlines in [Exchange Forms](./interconnect.md#exchange-forms).
+resumed; its retry fetches the archive again from the beginning. Cluster Interconnect defines the bulk pool, its memory-derived transfer streams, and the transfer
+subquota in [Traffic And Resource Isolation](./interconnect.md#traffic-and-resource-isolation), and
+the streamed response and its deadlines in [Exchange Forms](./interconnect.md#exchange-forms).
 
 ### Completion
 
@@ -707,7 +706,7 @@ cluster. Local reports remain typed until that projection.
 | Consensus refuses the start of an upload before proposing it, such as a leader that cannot confirm its lease | Nothing is assigned. A native client receives a leader redirect and sends the upload again; the console receives `409 Conflict` and sends the same files under the same identity again for as long as its upload dialog stays open. |
 | Consensus refuses the publication of an upload's version, such as a leader that cannot confirm it still leads | The uploading client receives a leader redirect and sends the upload again. The leader's next reconciliation publishes its own installed copy, so the upload completes, and the repetition joins it or recovers its outcome. |
 | A node lacks a published version | Its reconciliation fetches the version from a live node that holds it, from the beginning of the archive. Until it holds the version, that node cannot build a domain that needs it. |
-| The storage under a node's own resource files fails an operation, such as a manifest read, a staged archive's write or sync, an extraction, or a rename into place, including a disk that fills during the write | The node ends its process at once with status `1`, as [Storage Faults In Node-Owned Files](./shutdown.md#storage-faults-in-node-owned-files) describes, and publishes no failed copy for it. An upload it was installing fails or is sent again under its identity, and the other nodes keep their copies. After a restart on healthy storage the node reclaims the versions whose manifests match and fetches the rest. A copy that is absent, or a manifest that does not decode, from a healthy disk stays an ordinary failure that reconciliation repairs. |
+| The storage under a node's own resource files fails an operation, such as a manifest read, a staged archive's write or sync, an extraction, a rename into place, or a consumer reading an installed lookup file, WASM module, protobuf source or VHOST TLS bundle, including a disk that fills during the write | The node ends its process at once with status `1`, as [Storage Faults In Node-Owned Files](./shutdown.md#storage-faults-in-node-owned-files) describes, and publishes no failed copy for it. An upload it was installing fails or is sent again under its identity, and the other nodes keep their copies. After a restart on healthy storage the node reclaims the versions whose manifests match and fetches the rest. A copy that is absent, a manifest that does not decode, or invalid content on a healthy disk stays an ordinary failure; ONNX model and weights loads keep their ordinary inferencer error because ONNX Runtime can report disk faults as model parse errors. |
 
 Pinned bindings are what make recovery reproduce the same versions. After a process restart, a
 leader failover, a cluster restart, or a relocation, every consumer is rebuilt from the stored
@@ -736,7 +735,7 @@ each kind of ending.
 | Command results | `uploaded resource version <n>`, every `resolved VERSION LATEST ...` line, and the rebinding summary with one `from`/`to` line per selected usage. |
 | Web console | The highest completed version of each resource in the sidebar and, in the resource dialog, every version's entries and the models bound to it, read from the typed resource description. See [Web Console](./client-tools-web-console.md#uploading-resources). |
 | Server log | `rebound resource usages` at `info` once the leader has applied a rebinding's step, before the step's outcome is recorded, with the domain, resource, target version, and the counts of selected and changed usages; `installed HTTPS listener TLS configuration` at `info` whenever a node's listener starts presenting a changed set of certificates. |
-| Interconnect metrics | Archive fetches in flight appear in `nervix_interconnect_pending_operations` with `operation="resource"`. Their bytes count toward `nervix_interconnect_bulk_bytes_total{class="bulk"}`. Consensus snapshot transfers share the Bulk pool but move as requests, which `nervix_interconnect_requests_total{operation="snapshot"}` counts instead. See [Metrics And Observability](./metrics-and-observability.md#interconnection-metrics). |
+| Interconnect metrics | Archive fetches in flight appear in `nervix_interconnect_pending_operations` with `operation="transfer"`. Their bytes count toward `nervix_interconnect_bulk_bytes_total{class="bulk"}`. Consensus snapshot transfers share the Bulk pool but move as requests, which `nervix_interconnect_requests_total{operation="snapshot"}` counts instead. See [Metrics And Observability](./metrics-and-observability.md#interconnection-metrics). |
 
 A version's upload outcome is not a line of its own. `latest:` names the highest completed version,
 and the per-node lines show which incarnations installed a version and why one failed; replica

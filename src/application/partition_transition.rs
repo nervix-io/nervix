@@ -32,10 +32,11 @@ use error_stack::{Report, ResultExt as _};
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use meticulous::OptionExt as _;
 use nervix_interconnect::{
-    BranchClaimRequest, PartitionHoldingsAwaitedRequest, PartitionHoldingsRequest,
-    PartitionHoldingsResponse, PartitionKeyOfferRequest, PartitionKeyOfferResponse,
-    PartitionTransitionRequest, PartitionTransitionResponse, StateClaimRequest,
-    UnitPartitionHoldings,
+    BranchClaimRequest, InterconnectRequest, PartitionHoldingsAwaitedRequest,
+    PartitionHoldingsRequest, PartitionHoldingsResponse, PartitionKeyDemandRequest,
+    PartitionKeyDemandResponse, PartitionKeyOfferRequest, PartitionKeyOfferResponse,
+    PartitionTransitionRequest, PartitionTransitionResponse, ProcessorClaimRequest,
+    ProcessorForgetRequest, StateClaimRequest, UnitPartitionHoldings,
 };
 use nervix_models::{
     BranchShares, ClusterNodeName, CreateParametrizer, DescribeParametrizer, DomainName,
@@ -528,28 +529,16 @@ impl SessionServiceImpl {
     /// Answers a peer's partition-transition requests from this node's runtime: a holder's
     /// release or forget of one key and a catalog page of the keys one unit holds for a claimant,
     /// both for a parametrizer's keys and for the state processors and relays keep for them, the
-    /// holdings of every unit of a parametrizer this node owns, and a key a holder offers a unit of
-    /// this node. A peer's held question about the holdings of units this node owns is answered once
-    /// one of them changes.
+    /// holdings of every unit of a parametrizer this node owns, a key a holder offers a unit of this
+    /// node, and a key whose holder has a unit of this node claim it. A peer's held question about
+    /// the holdings of units this node owns is answered once one of them changes.
     pub(super) fn register_partition_transition_handler(
         &self,
     ) -> error_stack::Result<(), AppError> {
-        let service = self.clone();
-        self.inner
-            .interconnect
-            .register_handler::<BranchClaimRequest, _, _>(move |_context, request| {
-                let service = service.clone();
-                async move { service.answer_partition_claim_request(request.0).await }
-            })
-            .change_context(AppError::RegisterInterconnectRequestHandler)?;
-        let service = self.clone();
-        self.inner
-            .interconnect
-            .register_handler::<StateClaimRequest, _, _>(move |_context, request| {
-                let service = service.clone();
-                async move { service.answer_partition_claim_request(request.0).await }
-            })
-            .change_context(AppError::RegisterInterconnectRequestHandler)?;
+        self.register_partition_claim_handler(|BranchClaimRequest(claim)| claim)?;
+        self.register_partition_claim_handler(|StateClaimRequest(claim)| claim)?;
+        self.register_partition_claim_handler(|ProcessorClaimRequest(claim)| claim)?;
+        self.register_partition_claim_handler(|ProcessorForgetRequest(claim)| claim)?;
         let service = self.clone();
         self.inner
             .interconnect
@@ -582,6 +571,18 @@ impl SessionServiceImpl {
                 }
             })
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
+        let service = self.clone();
+        self.inner
+            .interconnect
+            .register_handler::<PartitionKeyDemandRequest, _, _>(move |_context, request| {
+                let service = service.clone();
+                async move {
+                    PartitionKeyDemandResponse {
+                        result: service.inner.runtime.answer_partition_key_demand(request),
+                    }
+                }
+            })
+            .change_context(AppError::RegisterInterconnectRequestHandler)?;
         let holdings_awaited_service = self.clone();
         self.inner
             .interconnect
@@ -598,17 +599,32 @@ impl SessionServiceImpl {
             .change_context(AppError::RegisterInterconnectRequestHandler)
     }
 
-    async fn answer_partition_claim_request(
+    /// Registers the answer to one of the requests that carry a claim's steps, whose step `claim`
+    /// takes out of it. They differ only in the streams they travel on, so the runtime answers all
+    /// of them alike.
+    fn register_partition_claim_handler<M>(
         &self,
-        request: PartitionTransitionRequest,
-    ) -> PartitionTransitionResponse {
-        PartitionTransitionResponse {
-            result: self
-                .inner
-                .runtime
-                .answer_partition_transition(request)
-                .await,
-        }
+        claim: fn(M) -> PartitionTransitionRequest,
+    ) -> error_stack::Result<(), AppError>
+    where
+        M: InterconnectRequest<Response = PartitionTransitionResponse>,
+    {
+        let service = self.clone();
+        self.inner
+            .interconnect
+            .register_handler::<M, _, _>(move |_context, request| {
+                let service = service.clone();
+                async move {
+                    PartitionTransitionResponse {
+                        result: service
+                            .inner
+                            .runtime
+                            .answer_partition_transition(claim(request))
+                            .await,
+                    }
+                }
+            })
+            .change_context(AppError::RegisterInterconnectRequestHandler)
     }
 }
 

@@ -291,13 +291,16 @@ yet. Repeating the same request rejoins that publication rather than appending a
 
 A fresh guest's first save is runtime state: the owner holds it in memory, and its copies follow to
 the replicas and the disk like those of every later save. Live replicas install the published
-generation before the owner starts the fresh branches. Reset preparation never publishes the
-temporary absence of a selected branch through the branch-lifecycle checkpoint, and reinserting the
-branch advances that checkpoint's revision. Once the owner holds the first save of every selected
+generation before the owner starts the fresh branches. The branch-lifecycle checkpoint names a
+selected branch all the while the reset replaces its guest, and the start of the fresh branch
+advances that checkpoint's revision. Once the owner holds the first save of every selected
 branch in memory, a second consensus mutation changes the same reset to `Ready`; it waits for no
 replica and no disk, because an owner lost before the first copy leaves the new generation without
-state, which is where a fresh guest starts. Success is returned only after every live node applies
-that phase while the selected relay scope remains fenced. A follower or offline replica that skips
+state, which is where a fresh guest starts. An applied response proves the application of the leader
+alone, so after each of the two mutations the coordinator waits until the owner's node has applied it
+too, before it asks the owner to act on it. The selected relay scope remains fenced until then, at
+most until its gate's deadline. Success is returned only after every live node has applied the
+command's outcome, and `Ready` before it. A follower or offline replica that skips
 the intermediate runtime activation still catches up through the ordered unit records and cannot
 accept a checkpoint from the replaced generation. Thus a pre-publication failure leaves the old
 schedule authoritative, while a post-publication failure is recovered as committed but not yet
@@ -721,19 +724,20 @@ waiter one extra read. Callers subscribe before reading, and a burst coalesces i
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. A deduplicator Model carries its named key schema and
-construction, an inferencer Model its state schema, `INITIALIZE` and `SAVE` records and the
+construction, a correlator Model its named key schema and each side's construction, an inferencer
+Model its state schema, `INITIALIZE` and `SAVE` records and the
 `INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` and a
 `JSON_VALUE` or `TRY_JSON_VALUE` read the result type it wrote, if any. The dedicated database
-owns exactly four current keyspaces: `raft_3b7ded2945efcab9_logs`,
-`raft_3b7ded2945efcab9_meta`, `raft_3b7ded2945efcab9_state` and
-`raft_3b7ded2945efcab9_snapshots`, named by the stored-shape marker `3b7ded2945efcab9` ([Keyspace
+owns exactly four current keyspaces: `raft_793fcf08e539ee77_logs`,
+`raft_793fcf08e539ee77_meta`, `raft_793fcf08e539ee77_state` and
+`raft_793fcf08e539ee77_snapshots`, named by the stored-shape marker `793fcf08e539ee77` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
 validates their complete pair before returning the record. The parameters also carry the coherent remote acknowledgement
 group, payload unfold policy and UDF compile budget. Their durations use validated, lossless seconds
 and nanoseconds projections so ordinary Raft records keep their inline footprint bound. Admitted node
-capabilities carry runtime capacities, the local relay and replica cadences and the threshold at
+capabilities carry runtime capacities, the local branch expiration and replica cadences and the threshold at
 which a stop still under way is reported. They also carry the control-plane cadences and the UDF watchdog among the engine capabilities, local shutdown budgets, listener bounds and the
 size of the volume that holds the node's database directory.
 This namespace also includes durable cluster identity rotation and activation release operations.
@@ -772,7 +776,7 @@ the record of each of its units](#domain-schedule-records). Record-family tag `M
 MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
 generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming
 that generation clears. Its state metadata
-requires the current `ClusterState` encoding, 112. It retains the ordered `ON RESPONSE` arms of HTTP
+requires the current `ClusterState` encoding, 115. It retains the ordered `ON RESPONSE` arms of HTTP
 poll ingestors and emitters, each with its `WHERE JAQ` condition and `CODE JAQ` program, the
 `RESPONSE FORMAT` and `MAX RESPONSE SIZE` they read a body in, and the required `ANY` action. Stored
 expressions carry the conversion function

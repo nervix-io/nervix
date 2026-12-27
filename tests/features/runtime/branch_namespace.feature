@@ -111,13 +111,16 @@ Feature: Branch namespace
         id STRING,
         total I64
       );
+      CREATE SCHEMA correlation_key (
+        id STRING
+      );
       CREATE RELAY left_records SCHEMA correlation_side UNPARAMETRIZED;
       CREATE RELAY right_records SCHEMA correlation_side UNPARAMETRIZED;
       CREATE RELAY correlated_records SCHEMA correlation_result UNPARAMETRIZED;
       CREATE CORRELATOR explicit_scopes
         LEFT FROM left_records
         RIGHT FROM right_records
-        CORRELATE WHERE left.id = right.id
+        CORRELATE BY SCHEMA correlation_key LEFT SET id = left.id RIGHT SET id = right.id
         MATCH EARLIEST
         MAX TIME 5s
         ON CORRELATION TIMEOUT DROP, DROP
@@ -128,12 +131,12 @@ Feature: Branch namespace
           WHERE output.total > 0
           FLUSH IMMEDIATE;
       """
-    And these Plexus commands fail with "bare field reads are unavailable in this expression context"
+    And these Plexus commands fail with "is unavailable in the LEFT side of a correlator key. Use left or output"
       """
       CREATE CORRELATOR ambiguous_scope
         LEFT FROM left_records
         RIGHT FROM right_records
-        CORRELATE WHERE id = right.id
+        CORRELATE BY SCHEMA correlation_key LEFT SET id = id RIGHT SET id = right.id
         MATCH EARLIEST
         MAX TIME 5s
         ON CORRELATION TIMEOUT DROP, DROP

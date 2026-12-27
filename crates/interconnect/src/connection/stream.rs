@@ -2,8 +2,9 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** Opening typed response streams, response-length enforcement, flow-control release,
-//!   progress deadlines, and per-chunk memory admission.
+//! - **Owns.** Opening typed response streams, how long a request may wait at its receiver,
+//!   response-length enforcement, flow-control release, progress deadlines, and per-chunk memory
+//!   admission.
 //! - **Depends on.** The authenticated connection lease and bounded execution admission.
 //! - **Must not know.** Resource contents, snapshot formats, or runtime graph behavior.
 
@@ -15,7 +16,7 @@
     )
 )]
 
-use std::future::poll_fn;
+use std::{future::poll_fn, time::Duration};
 
 use bytes::Bytes;
 use error_stack::Report;
@@ -25,30 +26,48 @@ use http::{Request, Response, StatusCode, Version};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{BudgetedBuffer, ChargedBytes, Executor};
 use nervix_models::ClusterNodeName;
-use nervix_primitives::sync::{Semaphore, StdArc};
 
 use super::{
-    BODY_CHUNK_BYTES, InboundPeer, RawRequest, STREAM_PATH, StreamLease, TransportState,
-    WAITING_STREAM_PATH, declared_length, read_body_to_decode, send_decode_refusal,
-    send_static_error, until_reset,
+    BODY_CHUNK_BYTES, RawRequest, STREAM_PATH, StreamLease, TransportState, declared_length,
+    exchange_reset, read_body_to_decode, send_decode_refusal, send_response, send_static_error,
 };
 use crate::{
-    PoolClass, RequestError, TransportError,
+    ExchangeDeadline, PoolClass, RequestError, StreamRequestWait, TransportError,
     observation::TransferDirection,
     request::{
         RequestAdmission, StreamOpeningFailure, StreamPreconditionRefusal, StreamRequestEnvelope,
         StreamingResponse,
     },
+    settings::within,
     wire,
 };
 
-#[cfg(all(
-    test,
-    not(any(feature = "shuttle", feature = "loom", feature = "turmoil"))
-))]
-mod admission_tests;
+#[cfg(test)]
+mod ended_stream_tests;
 #[cfg(test)]
 mod send_progress_tests;
+
+/// How long, in nanoseconds, the sender of a stream request still lets it wait for others. A request
+/// without this header waits as long as its sender lives.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "this header names a field of the current interconnect wire contract"
+    )
+)]
+pub(super) const STREAM_WAIT_HEADER: &str = "x-nervix-stream-wait-nanos";
+
+/// Answers a stream request whose time to wait is over before there is anything to answer it with.
+/// The status alone says so, so neither node needs memory for the answer.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "this status is an answer of the current interconnect wire contract"
+    )
+)]
+pub(super) const WAIT_OVER_STATUS: StatusCode = StatusCode::REQUEST_TIMEOUT;
 
 /// A bounded, flow-controlled response body. Dropping it cancels the HTTP/2 stream and releases
 /// its bulk slot; each returned chunk holds its own memory charge until the caller drops it.
@@ -80,12 +99,11 @@ pub(crate) struct OutboundByteStreamRequest {
     pub(crate) class: PoolClass,
     pub(crate) name: &'static str,
     pub(crate) body: ChargedBytes,
-    /// What may end the opening besides the liveness of the peer: only a deadline its caller named.
-    pub(crate) deadline: Option<crate::ExchangeDeadline>,
     pub(crate) admission: RequestAdmission,
     /// The stream the request leased before it encoded its payload.
     pub(crate) lease: StreamLease,
-    pub(crate) wait_for_inbound_slot: bool,
+    /// Until when the request may wait for others at its receiver, when its caller names a time.
+    pub(crate) waits_until: Option<ExchangeDeadline>,
 }
 
 impl IncomingByteStream {
@@ -204,6 +222,14 @@ impl IncomingByteStream {
         }
     }
 
+    /// Closes the connection the stream arrives over, as a link that breaks while the stream is on
+    /// its way does, and returns once it has closed. What the receive window already holds is
+    /// still read, so only a stream longer than that is cut.
+    #[cfg(feature = "testing")]
+    pub async fn break_link_for_test(&self) {
+        self.lease.break_link_for_test().await;
+    }
+
     /// Gives `bytes` of the stream's receive window back once they are consumed.
     fn release(&mut self, bytes: usize) -> Result<(), Report<RequestError>> {
         self.body
@@ -234,20 +260,17 @@ impl IncomingByteStream {
             }
             return Ok(None);
         };
-        let chunk = {
-            let mapping_input = next;
-            match mapping_input {
-                Ok(mapped_value) => Ok(mapped_value),
-                Err(error) => Err({
-                    self.finished = true;
-                    RequestError::stream_with_cause(
-                        Report::new(error),
-                        self.node.clone(),
-                        self.request,
-                    )
-                }),
+        let chunk = match next {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                self.finished = true;
+                return Err(RequestError::one_way_stream_with_cause(
+                    Report::new(TransportError::from(error)),
+                    self.node.clone(),
+                    self.request,
+                ));
             }
-        }?;
+        };
         if chunk.is_empty() {
             self.finished = true;
             if !self.body.is_end_stream() {
@@ -307,28 +330,6 @@ impl IncomingByteStream {
 }
 
 impl TransportState {
-    pub(super) async fn handle_waiting_byte_stream(
-        self,
-        peer: InboundPeer,
-        request: Request<RecvStream>,
-        mut response: server::SendResponse<Bytes>,
-        slots: StdArc<Semaphore>,
-    ) -> Result<(), Report<TransportError>> {
-        // The connection's HTTP/2 stream limit bounds pending openings. Leaving the body unread
-        // keeps its receive window bounded, and a peer reset drops the slot waiter.
-        let Some(_slot) = until_reset(&mut response, async {
-            Ok(slots
-                .acquire_owned()
-                .await
-                .assured("the connection never closes its slot semaphore"))
-        })
-        .await?
-        else {
-            return Ok(());
-        };
-        self.handle_stream(peer, request, response).await
-    }
-
     pub(super) async fn handle_stream_request(
         &self,
         peer_node_id: ClusterNodeName,
@@ -338,38 +339,26 @@ impl TransportState {
         request: Request<RecvStream>,
         mut respond: server::SendResponse<Bytes>,
     ) -> Result<(), Report<TransportError>> {
+        // The time its sender gives the request runs from here, so a request that waits for room to
+        // be read uses it up as one that waits in its handler does.
+        let wait = named_wait(&request)?;
         let declared =
             declared_length(request.headers(), class.control_body_limit(&self.executor))?;
-        let reading = read_body_to_decode(
-            &self.executor,
-            class.memory_class(),
-            declared,
-            request.into_body(),
-        );
-        let received = match until_reset(&mut respond, reading).await {
-            Ok(Some(received)) => received,
-            Ok(None) => return Ok(()),
-            Err(error) => {
-                send_decode_refusal(&mut respond, class, error).await?;
-                return Ok(());
-            }
+        let reading = self.read_stream_request(class, declared, request.into_body());
+        let reading = within(wait.map(StreamRequestWait::deadline), reading);
+        let read = nervix_primitives::select! {
+            read = reading => read,
+            reset = exchange_reset(&mut respond) => return reset,
         };
-        let decoded = until_reset(
-            &mut respond,
-            wire::decode_rkyv_within::<StreamRequestEnvelope>(
-                &self.executor,
-                received.bytes,
-                received.decoding,
-            ),
-        )
-        .await;
-        let decoded = match decoded {
-            Ok(Some(decoded)) => decoded,
-            Ok(None) => return Ok(()),
-            Err(error) => {
+        let decoded = match read {
+            Ok(Ok(decoded)) => decoded,
+            Ok(Err(error)) => {
                 send_decode_refusal(&mut respond, class, error).await?;
                 return Ok(());
             }
+            // The rest of the request is dropped unread, which its sender expects of an answer
+            // that comes before all of it is sent.
+            Err(_) => return send_response(respond, WAIT_OVER_STATUS, None).await,
         };
         // The handler owns the request from here, and its own work takes charges of this class, so
         // the request's charge is given back before it runs: no handler waits for room behind the
@@ -394,6 +383,7 @@ impl TransportState {
                 peer_node_id,
                 peer_advertised_host,
                 peer_process_epoch,
+                wait,
                 request,
             ) => handled,
             reset = poll_fn(|context| respond.poll_reset(context)) => {
@@ -412,10 +402,25 @@ impl TransportState {
                 send_static_error(&mut respond, error.status(), &error.to_string()).await?;
                 return Ok(());
             }
+            Err(StreamOpeningFailure::WaitOver) => {
+                return send_response(respond, WAIT_OVER_STATUS, None).await;
+            }
         };
         let (response, _admission) = handled.into_parts();
         self.send_streaming_response(class, respond, response, receive.bulk_chunk_bytes)
             .await
+    }
+
+    /// Read one stream request of `declared` bytes and decode it, under one charge of `class`.
+    async fn read_stream_request(
+        &self,
+        class: PoolClass,
+        declared: u64,
+        body: RecvStream,
+    ) -> Result<wire::Decoded<StreamRequestEnvelope>, Report<TransportError>> {
+        let received =
+            read_body_to_decode(&self.executor, class.memory_class(), declared, body).await?;
+        wire::decode_rkyv_within(&self.executor, received.bytes, received.decoding).await
     }
 
     pub(crate) async fn open_byte_stream(
@@ -427,27 +432,26 @@ impl TransportState {
             class,
             name,
             body,
-            deadline,
             admission,
             lease,
-            wait_for_inbound_slot,
+            waits_until,
         } = request;
         let (body, content_length) = lease
             .connection
             .request_stream_raw(
                 self,
                 RawRequest {
-                    path: if wait_for_inbound_slot {
-                        WAITING_STREAM_PATH
-                    } else {
-                        STREAM_PATH
-                    },
+                    path: STREAM_PATH,
                     body: Some(body),
                     response_class: class,
                     response_limit: class.control_body_limit(&self.executor),
-                    deadline,
+                    // Only the liveness of the peer and its connection ends an opening that has
+                    // been sent. A receiver that has nothing to answer with when the request's time
+                    // to wait is over says so itself.
+                    deadline: None,
                     headers: &[],
                 },
+                waits_until,
             )
             .await
             .map_err(StreamPreconditionRefusal::attach)?;
@@ -465,6 +469,35 @@ impl TransportState {
             pending: None,
         })
     }
+}
+
+/// How long the sender of `request` lets it wait for others here, counted from now, when it names a
+/// time.
+fn named_wait(
+    request: &Request<RecvStream>,
+) -> Result<Option<StreamRequestWait>, Report<TransportError>> {
+    let Some(value) = request.headers().get(STREAM_WAIT_HEADER) else {
+        return Ok(None);
+    };
+    let nanos = value
+        .to_str()
+        .map_err(|error| TransportError::with_cause(Report::new(error), TransportError::Decode))?
+        .parse::<u64>()
+        .map_err(|error| TransportError::with_cause(Report::new(error), TransportError::Decode))?;
+    let wait = StreamRequestWait::beginning(Duration::from_nanos(nanos)).ok_or_else(|| {
+        Report::new(TransportError::Decode(
+            "the request may wait longer than the clock can tell".to_string(),
+        ))
+    })?;
+    Ok(Some(wait))
+}
+
+/// What is left until `waits_until`, as [`STREAM_WAIT_HEADER`] names it.
+pub(super) fn named_wait_nanos(
+    waits_until: ExchangeDeadline,
+) -> Result<u64, Report<TransportError>> {
+    u64::try_from(waits_until.remaining().as_nanos())
+        .map_err(|error| TransportError::with_cause(Report::new(error), TransportError::Encode))
 }
 
 /// Writes one streamed chunk as the reader's flow-control window admits it.

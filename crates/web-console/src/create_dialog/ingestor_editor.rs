@@ -14,8 +14,8 @@
 use leptos::prelude::*;
 use nervix_models::{
     HTTP_RESPONSE_ARM_CLAUSE, HttpIngestorEntity, IngestDeliveryKind, IngestQuiesceKind,
-    IngestQuiesceOverflow, IngestorEntityKind, OptionDeclaration, OptionForm, OptionPresence,
-    WebsocketsIngestorEntity, WebsocketsUpgradeHeader,
+    IngestQuiesceOverflow, IngestorEntityCapabilities, IngestorEntityKind, OptionDeclaration,
+    OptionForm, OptionPresence, WebsocketsIngestorEntity, WebsocketsUpgradeHeader,
 };
 
 use super::{
@@ -494,7 +494,7 @@ fn IngestorSourceEditor(
                 session_generation=session_generation show_detail=true />
         </Show>
         <For each={move || match entity_kind() {
-                Some(kind) => kind.locators(),
+                Some(kind) => IngestorEntityCapabilities::locators_of(kind),
                 None => Vec::new(),
             }}
             key={move |locator| (entity_kind(), locator.keywords)}
@@ -502,7 +502,7 @@ fn IngestorSourceEditor(
                 <EntityValueEditor signals=signals keywords=locator.keywords default=None />
             } />
         <For each={move || match entity_kind() {
-                Some(kind) => kind.capabilities().options.to_vec(),
+                Some(kind) => IngestorEntityCapabilities::of(kind).options.to_vec(),
                 None => Vec::new(),
             }}
             key={move |option| (entity_kind(), option.keywords)}
@@ -774,15 +774,15 @@ mod tests {
     //! - **Depends on.** Current entity declarations and the editor's field adapters.
     //! - **Must not know.** Browser sessions, connector drivers or registry state.
 
-    use nervix_models::{IngestorEntityKind, OptionForm};
+    use nervix_models::{IngestorEntityCapabilities, IngestorEntityKind, OptionForm};
 
     use super::EntityOptionField;
 
     #[test]
     fn every_declared_transport_value_has_an_editor_binding() {
         for kind in IngestorEntityKind::modeled() {
-            let declaration = kind.capabilities();
-            for locator in kind.locators() {
+            let declaration = IngestorEntityCapabilities::of(kind);
+            for locator in IngestorEntityCapabilities::locators_of(kind) {
                 assert!(
                     EntityOptionField::from_keywords(Some(kind), locator.keywords).is_some(),
                     "{} {}",

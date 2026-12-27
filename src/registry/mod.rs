@@ -49,7 +49,7 @@ mod node_capacity;
 mod node_rules;
 pub(crate) mod node_selector;
 mod ownership_fingerprint;
-mod partition_epochs;
+pub(crate) mod partition_epochs;
 mod partition_topology;
 mod placement;
 mod processor_plan;
@@ -64,6 +64,7 @@ mod resource_plan;
 mod restore_plan;
 mod schedule_delta;
 mod scheduler;
+mod state_left_behind;
 mod swap_stop_order;
 #[cfg(test)]
 pub(crate) use scheduler::uniform_records;
@@ -99,6 +100,8 @@ pub(crate) use entrypoint_plan::{
 /// `pub(in crate::registry)` or narrower, so the control plane reaches the registry only through
 /// the names below.
 pub(crate) use error::RegistryError;
+#[cfg(test)]
+pub(crate) use execution_revision::NodePartitionTransition;
 pub(crate) use execution_revision::{
     CommittedRevision, DynamicExecutionUpdate, EntitySwapExecution, ExecutionDelta, ExecutionNode,
     ExecutionRevision, ExecutionRevisionError, ExecutionUnit, InstalledSchedule,
@@ -141,7 +144,7 @@ pub(crate) use placement::{
     placement_members,
 };
 pub(crate) use processor_plan::{
-    InferencerMessageInputPlan, InferencerStatePlan, InferencerStatePortPlan,
+    CorrelationKeyPlan, InferencerMessageInputPlan, InferencerStatePlan, InferencerStatePortPlan,
     ParametrizedProcessorNodeSpec, ParametrizedProcessorOperationSpec,
     ParametrizedProcessorOutputSpec, ParametrizedProcessorOutputsSpec, ParametrizedProcessorSpec,
     ProcessorKeyPlan,
@@ -167,7 +170,8 @@ pub(crate) use restore_plan::{ArchiveToRestore, ExistingState, PlannedDomain, Re
 pub(crate) use schedule_delta::ScheduleDelta;
 #[cfg(feature = "testing")]
 pub use scheduler::SchedulerMode;
-pub(crate) use swap_stop_order::SwapStopOrder;
+pub(crate) use state_left_behind::StateLeftBehind;
+pub(crate) use swap_stop_order::{SwapStopOrder, SwapStopStage};
 pub(crate) use transaction::{
     PlannedTransaction, PlannedTransactionStep, PlannedTransactionStepKind,
     TransactionPlanningError, TransactionPlanningSnapshot, TransactionScheduleDecision,

@@ -479,3 +479,71 @@ Feature: Entity-pause model alterations
       | cluster_size |
       | 1            |
       | 3            |
+
+  Scenario Outline: Altering a generator together with the sole writer of its sampled relay succeeds
+    Given entity gate deadline is configured as "10s"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, seq I64, label STRING OPTIONAL );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer, label string OPTIONAL );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY incoming SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY sampled SCHEMA event UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY results SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge http-{{test_id}}-alter-gen.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO incoming INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE JUNCTION feeder FROM incoming UNPARAMETRIZED
+        TO sampled INHERIT ALL SET label = 'v1' FLUSH IMMEDIATE;
+      CREATE GENERATOR sampler USING MATERIALIZED STATE sampled EACH 200ms UNPARAMETRIZED
+        TO results SET tenant = relay_state.sampled.tenant, seq = relay_state.sampled.seq, label = relay_state.sampled.label
+        FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observed TO results;
+      START;
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}-alter-gen.example.com" path "/events"
+      """
+      {"tenant":"acme","seq":1}
+      """
+    Then within "10s" the relay subscription receives payloads containing all fragments
+      """
+      "tenant":"acme" | "seq":1 | "label":"v1"
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      BEGIN;
+      ALTER JUNCTION feeder
+        REPLACE ROUTE TO sampled INHERIT ALL SET label = 'v2' FLUSH IMMEDIATE;
+      ALTER GENERATOR sampler
+        SET EACH 250ms,
+        REPLACE ROUTE TO results
+          SET tenant = relay_state.sampled.tenant, seq = relay_state.sampled.seq + 100, label = relay_state.sampled.label
+          FLUSH IMMEDIATE;
+      COMMIT;
+      """
+    Then the last command output contains
+      """
+      quiesce level: ENTITY_PAUSE
+      """
+    When http payload is posted to node "node-1" with host "http-{{test_id}}-alter-gen.example.com" path "/events"
+      """
+      {"tenant":"acme","seq":2}
+      """
+    Then within "10s" the relay subscription receives payloads containing all fragments
+      """
+      "tenant":"acme" | "seq":102 | "label":"v2"
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |

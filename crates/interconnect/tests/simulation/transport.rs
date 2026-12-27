@@ -65,6 +65,8 @@ mod capabilities;
 mod client_endpoints;
 #[path = "connection_replacement.rs"]
 mod connection_replacement;
+#[path = "delayed_link.rs"]
+mod delayed_link;
 #[path = "entity_drop.rs"]
 mod entity_drop;
 #[path = "handoff_releases.rs"]
@@ -83,6 +85,8 @@ mod parameters;
 mod partition_claims;
 #[path = "process_target.rs"]
 mod process_target;
+#[path = "processor_claims.rs"]
+mod processor_claims;
 #[path = "progress.rs"]
 mod progress;
 #[path = "stop.rs"]

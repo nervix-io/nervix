@@ -3,7 +3,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** The publication invariants of the handler table and the lost-wakeup invariant of the
-//!   membership waits, for a target that leaves and for one that returns.
+//!   membership waits, for a target that leaves, for one that returns and for whoever subscribed to
+//!   the members that return.
 //! - **Depends on.** The production request state and the interconnect Shuttle runner.
 //! - **Must not know.** Sockets, peers, or what a registered handler answers.
 
@@ -222,4 +223,52 @@ fn membership_return_before_the_wait_ends_it() {
 #[test]
 fn a_return_between_a_callers_check_and_its_wait_is_never_lost() {
     check_random_and_pct(membership_return_before_the_wait_ends_it);
+}
+
+/// An owner subscribes to the members that return and then looks for its follower, which is gone,
+/// while discovery publishes a membership that still leaves the follower out and then one that
+/// lists it again. A return that lands between the owner's look and its wait must still wake it,
+/// and the follower must be live by then: the owner looks once for each return, so if it found the
+/// follower gone, nothing would make it look again.
+fn member_return_after_the_look_wakes_the_subscriber() {
+    shuttle::future::block_on(async {
+        let requests = request_state();
+        let peer = node("node-a");
+        let follower = node("node-b");
+        requests.replace_live_nodes(&BTreeSet::from([peer.clone()]));
+
+        let owner = nervix_primitives::task::spawn({
+            let requests = Arc::clone(&requests);
+            let follower = follower.clone();
+            async move {
+                let mut returns = requests.subscribe_member_returns();
+                if !requests.target_is_live(&follower) {
+                    returns.returned().await;
+                    assert!(
+                        requests.target_is_live(&follower),
+                        "a return was announced before the membership listed the member"
+                    );
+                }
+            }
+        });
+        let discovery = nervix_primitives::task::spawn({
+            let requests = Arc::clone(&requests);
+            async move {
+                requests.replace_live_nodes(&BTreeSet::from([peer.clone()]));
+                requests.replace_live_nodes(&BTreeSet::from([peer, follower]));
+            }
+        });
+
+        discovery
+            .await
+            .assured("publishing membership never panics");
+        owner
+            .await
+            .assured("the owner panics only on a violated invariant, which fails the check");
+    });
+}
+
+#[test]
+fn a_member_that_returns_after_a_subscribers_look_is_live_when_it_wakes() {
+    check_random_and_pct(member_return_after_the_look_wakes_the_subscriber);
 }

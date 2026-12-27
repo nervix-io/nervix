@@ -12,6 +12,8 @@
     nervix::layer(decisions, reason = "owns the decisions boundary declared above")
 )]
 
+use std::collections::BTreeSet;
+
 use ahash::{HashMap, HashSet};
 use meticulous::ResultExt as _;
 use nervix_models::{
@@ -436,6 +438,46 @@ impl PlannedMutations {
         &self.domain_state.graph
     }
 
+    /// The processors whose state ends with the change although something is still to come out of
+    /// it, each named once. What is left in them leaves before the change applies, because no unit
+    /// goes on from it.
+    ///
+    /// A reorderer is one of them when the change replaces its ordering key, by `ALTER REORDERER …
+    /// SET BY` or by an edit of its key schema's fields: the rows it holds were admitted under the
+    /// key that ends, so they leave in that key's order. A window and a WASM processor, which start
+    /// results as time passes, are when the change drops them or gives their state another meaning.
+    pub(crate) fn ending_processors(&self) -> Vec<NodeRef> {
+        let mut ending = BTreeSet::new();
+        for change in self.quiesce.changed() {
+            let ends = match change.node.kind {
+                ModelKind::Reorderer => change.state_resets.contains(&StatePurge::ReordererBuffer),
+                kind => kind.starts_results_in_time() && !change.state_resets.is_empty(),
+            };
+            if ends {
+                ending.insert(change.node.clone());
+            }
+        }
+        for (processor, base) in &self.base_graph.indices {
+            if !processor.kind.starts_results_in_time() {
+                continue;
+            }
+            let goes_on = match self.domain_state.graph.indices.get(processor) {
+                Some(candidate) => {
+                    self.base_graph.schema_fingerprint_for_index(*base)
+                        == self
+                            .domain_state
+                            .graph
+                            .schema_fingerprint_for_index(*candidate)
+                }
+                None => false,
+            };
+            if !goes_on {
+                ending.insert(processor.clone());
+            }
+        }
+        ending.into_iter().collect()
+    }
+
     /// Every model the batch would create or replace, ordered by kind and identifier so boundary
     /// validation reports the same model first for the same batch.
     pub(crate) fn changed_models(&self) -> Vec<&Model> {
@@ -547,21 +589,6 @@ impl QuiescePlan {
     pub(crate) fn changed(&self) -> &[ChangedModelImpact] {
         &self.changed
     }
-
-    /// The reorderers whose ordering key the change replaces, by `ALTER REORDERER … SET BY` or by
-    /// an edit of their key schema's fields, each named once: the rows each holds were admitted
-    /// under a key that ends with the change, so they leave in that key's order before it applies.
-    pub(crate) fn ending_orderings(&self) -> Vec<nervix_models::ReordererName> {
-        let mut ending = Vec::new();
-        for change in &self.changed {
-            if change.node.kind == ModelKind::Reorderer
-                && change.state_resets.contains(&StatePurge::ReordererBuffer)
-            {
-                ending.push(nervix_models::ReordererName::from(&change.node.identifier));
-            }
-        }
-        ending
-    }
 }
 
 pub(in crate::registry) fn classify_quiesce(
@@ -661,32 +688,38 @@ pub(in crate::registry) fn classify_quiesce(
 }
 
 /// The state a processor keeps under its named key that an edit of the key schema's fields
-/// invalidates, when `before` and `after` are one deduplicator or one reorderer whose key schema's
-/// fields differ between `base` and `candidate`.
+/// invalidates, when `before` and `after` are one deduplicator, one reorderer or one correlator
+/// whose key schema's fields differ between `base` and `candidate`.
 fn key_schema_change_purge(
     base: &ModelIndex,
     candidate: &ModelIndex,
     before: &Model,
     after: &Model,
 ) -> Option<StatePurge> {
-    let (before_key, after_key, purge) = match (before, after) {
+    let (before_schema, after_schema, purge) = match (before, after) {
         (Model::Deduplicator(before), Model::Deduplicator(after)) => (
-            &before.deduplicate_on,
-            &after.deduplicate_on,
+            &before.deduplicate_on.schema,
+            &after.deduplicate_on.schema,
             StatePurge::DeduplicatorKeyspace,
         ),
         (Model::Reorderer(before), Model::Reorderer(after)) => (
-            &before.order_by,
-            &after.order_by,
+            &before.order_by.schema,
+            &after.order_by.schema,
             StatePurge::ReordererBuffer,
+        ),
+        // A changed key schema changes what every waiting record's key means.
+        (Model::Correlator(before), Model::Correlator(after)) => (
+            &before.correlate_by.schema,
+            &after.correlate_by.schema,
+            StatePurge::CorrelationBuffer,
         ),
         _ => return None,
     };
     let before_fields = base
-        .configured::<nervix_models::CreateSchema>(&before_key.schema)
+        .configured::<nervix_models::CreateSchema>(before_schema)
         .map(|schema| &schema.fields);
     let after_fields = candidate
-        .configured::<nervix_models::CreateSchema>(&after_key.schema)
+        .configured::<nervix_models::CreateSchema>(after_schema)
         .map(|schema| &schema.fields);
     (before_fields != after_fields).then_some(purge)
 }

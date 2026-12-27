@@ -62,6 +62,9 @@ impl SharedRemoteAckTiming {
     /// `future` still pending. Unlike [`Self::keep_alive_while`] it reports nothing up front, so
     /// work that ends within one interval, as a relay delivery ordinarily does, reports nothing at
     /// all.
+    ///
+    /// Large work is best handed over pinned. Handed over by value it is kept twice, as this
+    /// call's argument and where the call awaits it.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -152,27 +155,15 @@ impl AcknowledgementKeepalive for [RelayMessage] {
     }
 }
 
-impl AcknowledgementKeepalive for [CorrelatorPendingMessage] {
-    fn needs_keepalive(&self) -> bool {
-        self.iter().any(|pending| !pending.message.acks.is_empty())
-    }
-
-    fn keep_alive(&self) {
-        for pending in self {
-            pending.message.acks.ack_alive();
-        }
-    }
-}
-
 impl AcknowledgementKeepalive for CorrelatorBranchState {
     fn needs_keepalive(&self) -> bool {
         self.waiting_records() != 0
     }
 
     fn keep_alive(&self) {
-        let (left, right) = self.waiting();
-        left.keep_alive();
-        right.keep_alive();
+        for pending in self.every_waiting() {
+            pending.message.acks.ack_alive();
+        }
     }
 }
 

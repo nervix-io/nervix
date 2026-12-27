@@ -261,10 +261,7 @@ pub(in crate::registry) fn validate_producers(
             Model::Ingestor(ingestor) => (
                 &ingestor.output_routes,
                 matches!(
-                    ingestor
-                        .input
-                        .entity_kind()
-                        .capabilities()
+                    nervix_models::IngestorEntityCapabilities::of(ingestor.input.entity_kind())
                         .external_partitions,
                     IngestorExternalPartitions::Enumerated(_)
                 ),

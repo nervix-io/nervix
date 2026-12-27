@@ -10,8 +10,10 @@
 //!   registry claimants and observers read them through, the announcement of every change to it,
 //!   the catalog pages and holdings answers built from them, the wait of a leader's question until
 //!   the units it names settle, the way a claimant's release or forget takes to the unit that
-//!   holds the key and back, and whether a holder takes a forget while a planned move may have
-//!   captured its state.
+//!   holds the key and back, the turn such steps and the demands of holders take for a place among
+//!   a processor unit's commands, whether a holder keeps what a claimant asks for because its own
+//!   partition goes on with it, and whether it takes a forget while a planned move may have captured
+//!   its state.
 //! - **Depends on.** Branch-key fingerprints, units, epochs, the interconnect answer shapes, the
 //!   commands of the holding units, their counted work and their ownership freeze, and the wait
 //!   for a stored revision of their state.
@@ -49,7 +51,7 @@ use nervix_primitives::{
     collections::DashMap,
     publication::ArcSwap,
     sync::{
-        Arc, StdArc,
+        Arc, Mutex, StdArc,
         atomic::{AtomicU64, Ordering},
         mpsc, oneshot, watch,
     },
@@ -59,10 +61,12 @@ use tracing::debug;
 
 use super::{
     BranchKey, NodeQuiesceCounters, NodeQuiesceWorkGuard, OwnershipHandoffFreezeWatch,
-    ProcessorNodeCommand, RelayUnitRef, Runtime, WeakRuntime,
-    local_save::NodeSave,
+    ProcessorNodeCommand, RelayUnitRef, Runtime, ScheduledNodeTask, WeakRuntime,
     materialized_partition_moves::{RelayStateCommand, RowHolderRequest, RowHolderStep},
-    parametrizer_partition::PartitionClaimStep,
+    parametrizer_partition::{
+        PartitionClaimStep,
+        copy_home::{CopyHome, HeldCopy},
+    },
     partition_claims::{KeyPartitionTarget, UnitPartitionTransition},
     processor_partition_moves::{HolderKeyRequest, HolderStep},
     remote_unit_watch::{RemoteUnitQuestion, RemoteUnitWatches},
@@ -360,6 +364,15 @@ impl PartitionHoldingsRegistry {
         }
     }
 
+    /// Whether `unit` takes part in the transition of `epoch` on this node, which it does from the
+    /// first holdings it publishes in that epoch.
+    pub(super) fn takes_part(&self, unit: &DomainNodeUnitRef, epoch: PartitionEpochNumber) -> bool {
+        match self.get(unit) {
+            Some(holdings) => holdings.epoch == epoch,
+            None => false,
+        }
+    }
+
     /// The holdings every unit of `parametrizer`'s entities in `domain` publishes in `epoch`.
     fn holdings_in(
         &self,
@@ -514,6 +527,12 @@ impl Drop for UnitHoldingsPublication {
 }
 
 impl Runtime {
+    /// What `unit` holds while its parametrizer's keys move, once a task of the unit on this node
+    /// has published it.
+    pub(super) fn unit_holdings(&self, unit: &DomainNodeUnitRef) -> Option<StdArc<UnitHoldings>> {
+        self.inner.partition_holdings.get(unit)
+    }
+
     /// Moves this node's keys-pending gauge of `branch` from a unit's `before` to its `after`.
     fn observe_partition_keys_pending(
         &self,
@@ -696,35 +715,44 @@ impl HoldingsTracker {
         }
     }
 
-    /// Whether the unit in `transition` whose holdings these are took `key` back since a claimant
-    /// took it over, so that the claimant's forget no longer means what the unit holds.
+    /// Whether `copy`, which the unit of `transition` holds of `key`'s state, stays here although a
+    /// claimant takes `step` for it.
     ///
-    /// A forget can arrive long after the claim: its first request failed, or a backup held it back.
-    /// The external partition an inherited key left may have given out an older record of it
-    /// meanwhile, and that record brought the key back. Input has confirmed the key here then, and
-    /// the unit's own partition names it again; its table shows a branch it gave away as draining,
-    /// or not at all. The branch that runs here also has to be the named one, in the lifetime
-    /// `running`: a timer's record can have resumed the one the claimant took over. A row has no
-    /// lifetime. A table this node does not know decides nothing, so the unit keeps the key.
-    pub(super) fn took_back(
+    /// Records of a key that inherits its partition can reach two partitions while the external
+    /// partitions change. When the one the key left reads an older record first, it goes on with the
+    /// key's branch, and its table says so before that record reaches this unit. A claimant that
+    /// asks for the state meanwhile, or tells the unit to forget it, takes nothing away.
+    ///
+    /// Input can also have confirmed the key here already. A forget that arrives long after its
+    /// claim, because its first request failed or a backup held it back, then no longer means what
+    /// the unit holds: an older record brought the key back. The unit's own partition names the key
+    /// again; its table shows a branch it gave away as draining, or not at all. The branch that runs
+    /// here also has to be the named one: a timer's record can have resumed the one the claimant
+    /// took over. A row has no lifetime. A table this node does not know decides nothing, so the
+    /// unit forgets nothing by it, and a claimant that asks for the state looks at the table itself.
+    pub(super) fn keeps(
         &self,
         runtime: &Runtime,
         domain: &DomainName,
         transition: &UnitPartitionTransition,
         key: &BranchKey,
-        running: Option<u64>,
+        copy: HeldCopy,
+        step: PartitionClaimStep,
     ) -> bool {
-        if !transition.needs_key_lookup() || self.misplaced.contains_key(&key.fingerprint()) {
+        if !transition.needs_key_lookup() {
             return false;
+        }
+        if self.misplaced.contains_key(&key.fingerprint()) {
+            return runtime.copy_home(domain, transition, key, copy) == CopyHome::Here;
         }
         let named = match runtime.transition_branch_incarnation(domain, transition, key) {
             Ok(Some(named)) => named,
             Ok(None) => return false,
-            Err(_) => return true,
+            Err(_) => return step == PartitionClaimStep::Forget,
         };
-        match running {
-            Some(incarnation) => incarnation == named,
-            None => true,
+        match copy {
+            HeldCopy::Branch(incarnation) => incarnation == named,
+            HeldCopy::Reached | HeldCopy::Former => true,
         }
     }
 
@@ -1005,15 +1033,10 @@ impl Runtime {
                     .await?
             }
             _ => {
-                let commands = self.processor_holder(subject)?;
-                ask_holder(&commands, subject, |reply| {
-                    ProcessorNodeCommand::PartitionKey(HolderKeyRequest {
-                        epoch: subject.epoch,
-                        key,
-                        step: HolderStep::Release { time, reply },
-                    })
-                })
-                .await?
+                let holder = self.asked_processor(subject, subject.holder)?;
+                holder
+                    .ask(subject, key, |reply| HolderStep::Release { time, reply })
+                    .await?
             }
         };
         Ok(PartitionTransitionAnswer::Claim(outcome))
@@ -1058,20 +1081,12 @@ impl Runtime {
                 }
             }
             _ => {
-                let commands = self.processor_holder(subject)?;
+                let holder = self.asked_processor(subject, subject.holder)?;
                 let mut forgotten = Vec::with_capacity(keys.len());
                 for named in keys {
                     nervix_primitives::task::consume_budget().await;
                     let key = claimed_key(subject, named.key)?;
-                    let stored = ask_holder(&commands, subject, |reply| {
-                        ProcessorNodeCommand::PartitionKey(HolderKeyRequest {
-                            epoch: subject.epoch,
-                            key,
-                            step: HolderStep::Forget(reply),
-                        })
-                    })
-                    .await?;
-                    forgotten.push(stored);
+                    forgotten.push(holder.ask(subject, key, HolderStep::Forget).await?);
                 }
                 // The unit can end and begin anew between two keys, and what it then stores does
                 // not show that it forgot the first, so each key's own wait counts.
@@ -1086,12 +1101,17 @@ impl Runtime {
         Ok(PartitionTransitionAnswer::Forgotten)
     }
 
-    /// The commands of the processor unit that `subject` names as the holder.
-    fn processor_holder(
+    /// `unit`, one of the two processor units that `subject` names, as the other one asks it for a
+    /// step, while this node runs it.
+    pub(super) fn asked_processor(
         &self,
         subject: &PartitionClaimSubject,
-    ) -> Result<mpsc::Sender<ProcessorNodeCommand>, RemoteOperationFailure> {
-        self.processor_unit_commands(subject, subject.holder)
+        unit: Unit,
+    ) -> Result<AskedProcessor, RemoteOperationFailure> {
+        self.processor_unit(subject, unit, |task| AskedProcessor {
+            commands: task.commands.clone(),
+            claim_turn: task.claim_turn.clone(),
+        })
     }
 
     /// The commands of `unit`, one of the two processor units that `subject` names, while this node
@@ -1101,12 +1121,23 @@ impl Runtime {
         subject: &PartitionClaimSubject,
         unit: Unit,
     ) -> Result<mpsc::Sender<ProcessorNodeCommand>, RemoteOperationFailure> {
+        self.processor_unit(subject, unit, |task| task.commands.clone())
+    }
+
+    /// What `reach` takes from the task of `unit`, one of the two processor units that `subject`
+    /// names, while this node runs it.
+    fn processor_unit<T>(
+        &self,
+        subject: &PartitionClaimSubject,
+        unit: Unit,
+        reach: impl FnOnce(&ScheduledNodeTask) -> T,
+    ) -> Result<T, RemoteOperationFailure> {
         let Some(execution) = self.inner.executions.get(&subject.domain) else {
             return Err(RemoteOperationFailure::unavailable(subject.operation()));
         };
         let unit = NodeUnitRef::new(subject.entity.clone(), unit);
         match execution.node_tasks.get(&unit) {
-            Some(task) => Ok(task.commands.clone()),
+            Some(task) => Ok(reach(task)),
             None => Err(RemoteOperationFailure::not_ready(subject.operation())),
         }
     }
@@ -1116,10 +1147,20 @@ impl Runtime {
         &self,
         subject: &PartitionClaimSubject,
     ) -> Result<mpsc::Sender<RelayStateCommand>, RemoteOperationFailure> {
+        self.materialized_unit_commands(subject, subject.holder)
+    }
+
+    /// The commands of `unit`, one of the two materialized relay units that `subject` names, while
+    /// this node runs it.
+    pub(super) fn materialized_unit_commands(
+        &self,
+        subject: &PartitionClaimSubject,
+        unit: Unit,
+    ) -> Result<mpsc::Sender<RelayStateCommand>, RemoteOperationFailure> {
         let Some(execution) = self.inner.executions.get(&subject.domain) else {
             return Err(RemoteOperationFailure::unavailable(subject.operation()));
         };
-        let unit = RelayUnitRef::new(RelayName::from(&subject.entity.identifier), subject.holder);
+        let unit = RelayUnitRef::new(RelayName::from(&subject.entity.identifier), unit);
         match execution.relay_state_tasks.get(&unit) {
             Some(task) => Ok(task.commands.clone()),
             None => Err(RemoteOperationFailure::not_ready(subject.operation())),
@@ -1151,12 +1192,69 @@ pub(super) async fn ask_holder<C, T>(
     ask: impl FnOnce(HolderReply<T>) -> C,
 ) -> Result<T, RemoteOperationFailure> {
     let (reply, answer) = HolderReply::channel();
-    if commands.send(ask(reply)).await.is_err() {
-        return Err(RemoteOperationFailure::not_ready(subject.operation()));
-    }
+    commands
+        .send(ask(reply))
+        .await
+        .means_shutdown("unit asked for a claim step");
+    holder_answer(answer, subject).await
+}
+
+/// Waits for the `answer` a holding unit owes for a step. A unit that ended drops the step with its
+/// command, taken or not, and was not ready for it.
+async fn holder_answer<T>(
+    answer: oneshot::Receiver<Result<T, RemoteOperationFailure>>,
+    subject: &PartitionClaimSubject,
+) -> Result<T, RemoteOperationFailure> {
     match answer.await {
         Ok(answer) => answer,
         Err(_) => Err(RemoteOperationFailure::not_ready(subject.operation())),
+    }
+}
+
+/// Where the units that move keys with one processor unit take turns for a place among its commands:
+/// the claimants of the keys it holds, and the holders that wait for it to take a key over.
+///
+/// A unit takes one command at a time, in the order they came, and any number of units can ask it
+/// for a step at once. Were they all to wait among its commands, a checkpoint, or the report of a
+/// claim of the unit's own, would wait behind every one of them. So only the one whose turn it is
+/// waits there. Of the steps the unit has yet to take, another command then waits for two at most:
+/// the one the channel holds, and the one whose turn it is.
+#[derive(Clone, Default)]
+pub(super) struct ClaimStepTurn(Arc<Mutex<()>>);
+
+/// A processor unit, as the units that move keys with it ask it for their steps.
+pub(super) struct AskedProcessor {
+    commands: mpsc::Sender<ProcessorNodeCommand>,
+    claim_turn: ClaimStepTurn,
+}
+
+impl AskedProcessor {
+    /// Waits for the turn, and then until the unit's channel holds `step`. What the unit then does
+    /// about it keeps nobody else from asking.
+    pub(super) async fn hand(&self, step: ProcessorNodeCommand) {
+        let _turn = self.claim_turn.0.lock().await;
+        self.commands
+            .send(step)
+            .await
+            .means_shutdown("processor unit asked for a claim step");
+    }
+
+    /// Asks the unit for the step on `key` that `step` builds around the unit's reply, and waits for
+    /// its answer.
+    async fn ask<T>(
+        &self,
+        subject: &PartitionClaimSubject,
+        key: Option<BranchKey>,
+        step: impl FnOnce(HolderReply<T>) -> HolderStep,
+    ) -> Result<T, RemoteOperationFailure> {
+        let (reply, answer) = HolderReply::channel();
+        let request = HolderKeyRequest {
+            epoch: subject.epoch,
+            key,
+            step: step(reply),
+        };
+        self.hand(ProcessorNodeCommand::PartitionKey(request)).await;
+        holder_answer(answer, subject).await
     }
 }
 
@@ -1208,8 +1306,8 @@ impl ForgetAdmission {
     }
 }
 
-/// The key a claimant of `subject` names to its holder.
-fn claimed_key(
+/// The key that one of the two units `subject` names tells the other.
+pub(super) fn claimed_key(
     subject: &PartitionClaimSubject,
     key: nervix_models::RemoteBranchKey,
 ) -> Result<Option<BranchKey>, RemoteOperationFailure> {
@@ -1264,20 +1362,24 @@ impl RemoteUnitQuestion for PartitionHoldingsQuestion {
 
 impl Runtime {
     /// Answers another node's `partition_holdings_awaited` request: once what one of its units
-    /// publishes here differs from what it names, at once when it does now. A request answered
-    /// while this node stops names no unit, so the asking node asks this node's next run instead.
+    /// publishes here differs from what it names, at once when it does now.
+    ///
+    /// A node that saves what it holds to stop goes on answering. Its save waits for input that a
+    /// unit on the asking node can hold up until that unit hears of the change. A request answered
+    /// once every unit here has ended names no unit, so the asking node asks this node's next run
+    /// instead, and no question that is still open holds up the end of this one.
     pub(crate) async fn partition_holdings_changed(
         &self,
         request: PartitionHoldingsAwaitedRequest,
     ) -> PartitionHoldingsAwaitedResponse {
         let registry = &self.inner.partition_holdings;
         let mut changes = registry.subscribe();
-        let mut saves = self.inner.node_save.subscribe();
+        let mut stop_steps = self.stop_steps();
         loop {
             nervix_primitives::task::consume_budget().await;
             // Marked seen before the units are read, so a change after the read wakes the wait.
             changes.mark_unchanged();
-            if *saves.borrow_and_update() != NodeSave::Serving {
+            if stop_steps.borrow_and_update().every_unit_has_ended() {
                 return PartitionHoldingsAwaitedResponse {
                     changed: Vec::new(),
                 };
@@ -1308,13 +1410,10 @@ impl Runtime {
                     "the waiting question borrows the registry, which keeps the sender it \
                      subscribed to",
                 ),
-                save = saves.changed() => {
-                    if save.is_err() {
-                        // The runtime that announces is gone with its node, whose stop ends the
-                        // request that waits here.
-                        std::future::pending::<()>().await;
-                    }
-                }
+                step = stop_steps.changed() => step.verified(
+                    "the waiting question borrows the runtime, which keeps the sender it \
+                     subscribed to",
+                ),
             }
         }
     }
@@ -1324,35 +1423,49 @@ impl Runtime {
 mod tests {
     use std::collections::BTreeMap;
 
-    use meticulous::ResultExt as _;
+    use futures_util::FutureExt as _;
+    use meticulous::{OptionExt as _, ResultExt as _};
+    use nervix_interconnect::{
+        AwaitedUnitHoldings, PartitionClaimOutcome, PartitionClaimSubject,
+        PartitionHoldingsAwaitedRequest, PartitionReleaseTime, UnitHoldingsRevision,
+    };
     use nervix_models::{
         CheckpointLineage, ClusterSchedule, DomainName, DomainNodeRef, DomainNodeUnitRef,
-        ModelKind, ModelName, ParametrizerName, PartitionEpochNumber, Unit,
+        ModelKind, ModelName, NodeRef, ParametrizerName, PartitionEpochNumber, Unit,
     };
+    use nervix_primitives::sync::mpsc;
+    use nervix_recovery::NoReceiver as _;
 
-    use super::{HolderStart, MisplacedKeys, Runtime, UnitHoldings, UnitHoldingsPublication};
+    use super::{
+        AskedProcessor, ClaimStepTurn, HolderStart, HolderStep, MisplacedKeys,
+        ProcessorNodeCommand, Runtime, UnitHoldings, UnitHoldingsPublication,
+    };
     use crate::{
         registry::PlannedClusterRevision,
-        runtime::test_fixtures::{named, scheduled_single_partition},
+        runtime::{
+            DomainsElsewhere,
+            relay_interaction::RELAY_INTERACTION_COMMAND_CAPACITY,
+            test_fixtures::{named, scheduled_single_partition},
+        },
     };
 
-    /// A parametrizer partition's owner in transition keeps its unit's holdings publication in the
-    /// node's own state, so the publication must not keep that state alive: the node's runtime, and
-    /// the database it holds, end with the node's last handle, as a crashed node's do.
-    #[test]
-    fn a_holdings_publication_does_not_keep_its_node_state_alive() {
-        let runtime = Runtime::new();
-        let state = runtime.downgrade();
-        let publication = UnitHoldingsPublication::register(
-            &runtime,
-            DomainNodeUnitRef::new(
-                DomainNodeRef::node_in(
-                    DomainName::parse("payments").assured("the test domain name is valid"),
-                    ModelKind::Deduplicator,
-                    ModelName::parse("distinct_events").assured("the test entity name is valid"),
-                ),
-                Unit::partition(1),
+    /// The unit that holds a key outside its partition, as another node names it.
+    fn holding_unit() -> DomainNodeUnitRef {
+        DomainNodeUnitRef::new(
+            DomainNodeRef::node_in(
+                DomainName::parse("payments").assured("the test domain name is valid"),
+                ModelKind::Deduplicator,
+                ModelName::parse("distinct_events").assured("the test entity name is valid"),
             ),
+            Unit::partition(1),
+        )
+    }
+
+    /// Publishes that [`holding_unit`] takes part in a change on the node of `runtime`.
+    fn publish_holding_unit(runtime: &Runtime) -> UnitHoldingsPublication {
+        UnitHoldingsPublication::register(
+            runtime,
+            holding_unit(),
             UnitHoldings {
                 parametrizer: ParametrizerName::parse("by_tenant")
                     .assured("the test parametrizer name is valid"),
@@ -1367,7 +1480,102 @@ mod tests {
                 waiting: 0,
                 revision: 0,
             },
-        );
+        )
+    }
+
+    /// What another node asks that knows that [`holding_unit`] publishes nothing, and waits until
+    /// that changes.
+    fn await_holding_unit() -> PartitionHoldingsAwaitedRequest {
+        let unit = holding_unit();
+        PartitionHoldingsAwaitedRequest {
+            units: vec![AwaitedUnitHoldings {
+                domain: unit.entity.domain,
+                entity: unit.entity.node,
+                unit: unit.unit,
+                known: Some(UnitHoldingsRevision::Unpublished),
+            }],
+        }
+    }
+
+    /// Any number of claimants can ask a unit for a step at once, and a command that comes after all
+    /// of them is taken third at the latest. Every claimant still gets its answer.
+    #[nervix_primitives::test]
+    async fn a_command_goes_before_all_but_two_of_the_claimants_that_ask_the_unit_for_a_step() {
+        const CLAIMANTS: usize = 8;
+        let (commands, mut unit) = mpsc::channel(RELAY_INTERACTION_COMMAND_CAPACITY);
+        let holder = AskedProcessor {
+            commands: commands.clone(),
+            claim_turn: ClaimStepTurn::default(),
+        };
+        let subject = PartitionClaimSubject {
+            domain: named("payments"),
+            entity: NodeRef::new(
+                ModelKind::Deduplicator,
+                named::<ModelName>("distinct_events"),
+            ),
+            epoch: PartitionEpochNumber::FIRST.next(),
+            holder: Unit::SINGLE,
+            claimant: Unit::partition(1),
+        };
+
+        let mut claimants = Vec::with_capacity(CLAIMANTS);
+        for _ in 0..CLAIMANTS {
+            let mut claimant = Box::pin(holder.ask(&subject, None, |reply| HolderStep::Release {
+                time: PartitionReleaseTime::WorkFinished,
+                reply,
+            }));
+            assert!(futures_util::poll!(claimant.as_mut()).is_pending());
+            claimants.push(claimant);
+        }
+        let mut retiring =
+            Box::pin(commands.send(ProcessorNodeCommand::PartitionTransitionRetired));
+        assert!(futures_util::poll!(retiring.as_mut()).is_pending());
+
+        let taking = async {
+            let mut steps_before_command = None;
+            let mut steps = 0_usize;
+            while steps < CLAIMANTS || steps_before_command.is_none() {
+                nervix_primitives::task::consume_budget().await;
+                match unit
+                    .recv()
+                    .await
+                    .assured("the test holds a sender of the unit's commands")
+                {
+                    ProcessorNodeCommand::PartitionKey(request) => {
+                        let HolderStep::Release { reply, .. } = request.step else {
+                            panic!("the claimants only ask for a release");
+                        };
+                        reply.answer(Ok(PartitionClaimOutcome::NotHeld));
+                        steps = steps
+                            .checked_add(1)
+                            .assured("each of a few claimants asks for one step");
+                    }
+                    ProcessorNodeCommand::PartitionTransitionRetired => {
+                        steps_before_command = Some(steps);
+                    }
+                    _ => panic!("the test sends the unit no other command"),
+                }
+            }
+            steps_before_command
+        };
+        let (answers, retired, steps_before_command) =
+            futures_util::join!(futures_util::future::join_all(claimants), retiring, taking);
+        retired.means_shutdown("the unit of the test");
+        for answer in answers {
+            let outcome = answer.expect("the unit answers every claimant");
+            assert_eq!(outcome, PartitionClaimOutcome::NotHeld);
+        }
+        assert_eq!(steps_before_command, Some(2));
+    }
+
+    /// A parametrizer partition's owner in transition keeps its unit's holdings publication in the
+    /// node's own state, so the publication must not keep that state alive: the node's runtime, and
+    /// the database it holds, end with the node's last handle, as a crashed node's do.
+    #[test]
+    fn a_holdings_publication_does_not_keep_its_node_state_alive() {
+        let runtime = Runtime::new();
+        let state = runtime.downgrade();
+        let publication = publish_holding_unit(&runtime);
         drop(runtime);
         assert!(
             state.upgrade().is_none(),
@@ -1375,6 +1583,51 @@ mod tests {
         );
         // Ending after its node's state, the publication finds nothing left to withdraw.
         drop(publication);
+    }
+
+    /// A claim on another node can wait for what a unit here publishes, while the save of this
+    /// node waits for input that this claim holds up. So a node that saves what it holds goes on
+    /// telling what its units publish.
+    #[nervix_primitives::test]
+    async fn a_node_that_saves_what_it_holds_still_tells_what_its_units_publish() {
+        let runtime = Runtime::default();
+        runtime.mark_node_saving(DomainsElsewhere::NONE);
+        let mut waiting = std::pin::pin!(runtime.partition_holdings_changed(await_holding_unit()));
+        assert!(
+            waiting.as_mut().now_or_never().is_none(),
+            "the unit published nothing yet"
+        );
+
+        let _publication = publish_holding_unit(&runtime);
+        let answer = waiting
+            .now_or_never()
+            .expect("the change answers the question at once");
+        let [change] = answer.changed.as_slice() else {
+            panic!("the answer names the one unit that changed, found {answer:?}");
+        };
+        assert_eq!(change.unit, holding_unit().unit);
+        assert_ne!(change.holdings, UnitHoldingsRevision::Unpublished);
+    }
+
+    /// Nothing a question waits for happens on a node whose units have all ended. The question then
+    /// ends without naming a unit, so the node closes its connections without waiting for it.
+    #[nervix_primitives::test]
+    async fn a_question_about_a_units_holdings_ends_with_the_units_of_the_node_it_asks() {
+        let runtime = Runtime::default();
+        let mut waiting = std::pin::pin!(runtime.partition_holdings_changed(await_holding_unit()));
+        assert!(
+            waiting.as_mut().now_or_never().is_none(),
+            "the unit published nothing yet"
+        );
+
+        runtime.shutdown().await;
+        let answer = waiting
+            .now_or_never()
+            .expect("the end of the node's units ends the question at once");
+        assert!(
+            answer.changed.is_empty(),
+            "an ended unit tells nothing new, found {answer:?}"
+        );
     }
 
     /// A node learns that another one owns its unit before it stops its own run of it. A part the

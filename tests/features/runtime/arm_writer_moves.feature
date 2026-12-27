@@ -227,6 +227,7 @@ Feature: Planned moves and repartitions count every relay a graph node writes in
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA rec ( k STRING, v I64 );
+      CREATE SCHEMA rec_key ( k STRING );
       CREATE WIRE JSON SCHEMA rec_wire MODE STRICT ( k string, v integer );
       CREATE WIRE JSON CODEC rec_codec FROM WIRE SCHEMA rec_wire TO SCHEMA rec;
       CREATE RELAY orders SCHEMA rec UNPARAMETRIZED;
@@ -246,7 +247,7 @@ Feature: Planned moves and repartitions count every relay a graph node writes in
       CREATE CORRELATOR pairing
         LEFT FROM orders
         RIGHT FROM payments
-        CORRELATE WHERE left.k = right.k
+        CORRELATE BY SCHEMA rec_key LEFT INHERIT k RIGHT INHERIT k
         MATCH EARLIEST
         MAX TIME 5s
         ON CORRELATION TIMEOUT SEND TO aside, DROP
@@ -327,7 +328,7 @@ Feature: Planned moves and repartitions count every relay a graph node writes in
       CREATE CORRELATOR pairing
         LEFT FROM orders
         RIGHT FROM payments
-        CORRELATE WHERE left.k = right.k
+        CORRELATE BY SCHEMA rec_key LEFT INHERIT k RIGHT INHERIT k
         MATCH EARLIEST
         MAX TIME 5s
         ON CORRELATION TIMEOUT SEND TO aside, DROP

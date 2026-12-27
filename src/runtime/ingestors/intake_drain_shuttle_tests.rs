@@ -31,7 +31,9 @@ use nervix_connector_fake::{
     FakeHttpRequest, FakeIngestor, FakeIngestorEntity, FakeKafkaTopic, FakeMessage, FakeMqttTopic,
     FakeNatsSubject, IngestorObservations,
 };
-use nervix_interconnect::{EntityDrainRequest, EntityDrainStep, EntityGatePurpose};
+use nervix_interconnect::{
+    EntityDrainRequest, EntityDrainStep, EntityGatePurpose, PausedDrainStep,
+};
 use nervix_model_harness::shuttle::{check_pct, check_random};
 use nervix_models::{
     CoordinationIdentity, DomainClockPeriod, EntityGateTargets, IngestQuiesceMode,
@@ -217,9 +219,15 @@ impl PlannedOperation {
             Operation::Rebuild => {
                 match self
                     .runtime
-                    .drain_paused_domain(domain, PAUSING_REVISION, &[], |status| {
-                        unit.drain_answered(status.is_drained());
-                    })
+                    .drain_paused_domain(
+                        domain,
+                        PAUSING_REVISION,
+                        PausedDrainStep::Release,
+                        &[],
+                        |status| {
+                            unit.drain_answered(status.is_drained());
+                        },
+                    )
                     .await {}
             }
             Operation::Backup => {

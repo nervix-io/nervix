@@ -16,10 +16,7 @@ use nervix_models::{
 
 use super::*;
 use crate::{
-    runtime::{
-        RetainedStateOpening, RuntimeState,
-        materialized_snapshot::{RelayContainerSource, SealedSource},
-    },
+    runtime::{RetainedStateOpening, RuntimeState, materialized_snapshot::SealedSource},
     runtime_schema::{RuntimeRecordMetadata, RuntimeValue, compile_schema},
 };
 
@@ -525,11 +522,9 @@ fn bolero_materialized_sequences_preserve_selection_lifetimes_and_complete_snaps
                         RestoredMaterializedSnapshot::open_relay(
                             &executor,
                             &first.arrow_schema(),
-                            RelayContainerSource::Sealed(
-                                SealedSource::artifact(sealed.artifact)
-                                    .await
-                                    .assured("the retained sealed artifact opens"),
-                            ),
+                            SealedSource::artifact(sealed.artifact)
+                                .await
+                                .assured("the retained sealed artifact opens"),
                         )
                         .await
                     })
@@ -813,7 +808,7 @@ mod shuttle_checks {
 }
 
 #[test]
-fn inspection_and_backup_capture_share_carriers_within_the_resolved_metadata_budget() {
+fn an_inspection_and_a_backup_capture_share_carriers_within_the_metadata_budget() {
     let executor = nervix_execution::Executor::default();
     let record = row(1, 1, 1);
     let state = Arc::new(ReplicatedMaterializedRelayState::new(
@@ -843,28 +838,19 @@ fn inspection_and_backup_capture_share_carriers_within_the_resolved_metadata_bud
             .assured("each branch is new");
     }
     let read = ReplicatedMaterializedRelayState::read(&state);
-    // Inspection admits the row views it counted before it captures them.
-    let views = executor
-        .try_reserve(
-            nervix_execution::MemoryClass::Bulk,
-            u64::try_from(
-                read.inspection_records() * std::mem::size_of::<MaterializedGenerationRecord>(),
-            )
-            .assured("a bounded fixture's views fit u64"),
-        )
-        .assured("the bulk budget admits the counted row views");
-    let captured = read
-        .capture_for_inspection(views)
-        .assured("inspection admits row views independently of backup grouping metadata");
-    let generation = &captured.0;
-    assert_eq!(generation.records().len(), count);
-    assert!(
-        generation
-            .records()
-            .iter()
-            .all(|captured| { Arc::ptr_eq(captured.row.batch(), record.batch()) }),
-        "the capture shares every original Arrow carrier"
-    );
+    let inspected = read.with_rows(|most, rows| {
+        assert_eq!(most, count, "every branch of the publication has its row");
+        let mut inspected = 0;
+        for (_branch, row) in rows {
+            assert!(
+                Arc::ptr_eq(row.batch(), record.batch()),
+                "an inspection shares every original Arrow carrier"
+            );
+            inspected += 1;
+        }
+        inspected
+    });
+    assert_eq!(inspected, count);
     let (backup, _charge) = read
         .capture_for_backup(&executor)
         .expect("the relay and state-read budgets admit the shared row views");
