@@ -589,7 +589,8 @@ impl SyncedServer {
                 state.placement.checkpoint_lineage.current(),
                 state.generations.load().revision,
             )),
-            ReplicatedState::Inferencer(_)
+            ReplicatedState::Correlator(_)
+            | ReplicatedState::Inferencer(_)
             | ReplicatedState::WasmProcessor(_)
             | ReplicatedState::WindowProcessor(_) => {
                 panic!("the graph has no node that keeps this state")

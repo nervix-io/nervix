@@ -33,8 +33,16 @@ impl Cluster {
             .await;
         probe.shutdown().await;
         listed?;
-        self.wait_for_branch_replica_checkpoints(owner, replica, lifecycle, kind)
-            .await
+        self.wait_for_branch_replica_checkpoints(
+            owner,
+            replica,
+            ExpectedBranchCheckpoints {
+                lifecycle,
+                kind,
+                branches: 2,
+            },
+        )
+        .await
     }
 
     /// Wait until `replica` holds revision `revision` of the state at `placement`, or a later one.
