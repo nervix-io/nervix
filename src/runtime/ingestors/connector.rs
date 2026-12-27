@@ -2006,23 +2006,20 @@ impl IngestorLoopServices for RuntimeIngestorHost {
 
     fn read_budget(&mut self, window: NonZeroUsize) -> IngestorReadBudget {
         match &self.allowance {
-            Some(allowance) if allowance.handling() == nervix_models::RateLimitHandling::Hold => {
-                allowance.read_budget(window)
-            }
-            Some(_) => IngestorReadBudget::Take(window),
+            Some(allowance) => allowance.read_budget(window),
             None => IngestorReadBudget::Take(window),
         }
     }
 
     fn record_rate_limit_hold_started(&self) {
         if let Some(allowance) = &self.allowance {
-            allowance.record_hold_started();
+            allowance.record_pause_started();
         }
     }
 
     fn record_rate_limit_hold_ended(&self, held: Duration) {
         if let Some(allowance) = &self.allowance {
-            allowance.record_hold_ended(held);
+            allowance.record_pause_ended(held);
         }
     }
 
