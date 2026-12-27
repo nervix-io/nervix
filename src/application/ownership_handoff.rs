@@ -1258,10 +1258,13 @@ pub(in crate::application) fn departing_ingestor_units(
             PlannedOwnershipInput::IngestorUnits(layout) => {
                 let planned_node = planned.node(&moved.entity);
                 for (unit, old_owner) in &layout.sources {
-                    let stays_on_same_node = planned_node
-                        .and_then(|node| node.placement.unit(*unit))
-                        .and_then(|placement| placement.primary_node.as_ref())
-                        == Some(old_owner);
+                    let stays_on_same_node = match planned_node {
+                        Some(node) => match node.placement.unit(*unit) {
+                            Some(placement) => placement.primary_node.as_ref() == Some(old_owner),
+                            None => false,
+                        },
+                        None => false,
+                    };
                     if !stays_on_same_node {
                         departing.insert(NodeUnitRef::new(moved.entity.clone(), *unit));
                     }
