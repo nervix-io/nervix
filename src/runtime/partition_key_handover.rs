@@ -168,6 +168,110 @@ impl KeyHandover {
         EndedHandover { key: self.key, end }
     }
 
+    /// Prompts the new partition's unit to claim this moved branch right away, even when no record
+    /// arrives to drive the claim. Unlike [`Self::finished`], this also waits through the brief
+    /// window while the former partition marks the key draining (`GivenAway`) before the new
+    /// partition publishes `Placed`, and refreshes peer tables once if cached views still look
+    /// empty after the former partition drops the key.
+    pub(super) async fn hand_over_moved_branch(self) -> EndedHandover {
+        let unit = self.held_unit();
+        let end = nervix_primitives::select! {
+            biased;
+            end = self.settled_moved_branch() => end,
+            () = self.runtime.inner.units_taken_away.until_named(&unit) => HandoverEnd::TakenAway,
+        };
+        EndedHandover { key: self.key, end }
+    }
+
+    async fn settled_moved_branch(&self) -> HandoverEnd {
+        let mut holdings = self.runtime.inner.partition_holdings.subscribe();
+        let mut revisions = self.runtime.installed_revisions(&self.unit.domain);
+        let mut own_table = self.runtime.branch_partition_changes(
+            &self.unit.domain,
+            &self.unit.transition.parametrizer,
+            self.unit.transition.unit,
+        );
+        let mut refreshed_others = false;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            holdings.mark_unchanged();
+            if let Some(revisions) = revisions.as_mut() {
+                revisions.mark_unchanged();
+            }
+            if let Some(table) = own_table.as_mut() {
+                table.mark_unchanged();
+            }
+            if !self.is_held() {
+                return HandoverEnd::GoesOn;
+            }
+            match self.home() {
+                CopyHome::Here => return HandoverEnd::GoesOn,
+                CopyHome::Unplaced => {
+                    if let HeldCopy::Branch(incarnation) = self.copy
+                        && self.runtime.own_partition_is_giving_away(
+                            &self.unit.domain,
+                            &self.unit.transition,
+                            &self.key,
+                            incarnation,
+                        )
+                    {
+                        // The former partition is mid-transfer (`draining = true`); wait for its
+                        // table or our holdings to advance rather than giving up prematurely.
+                        if let Some(table) = own_table.as_mut() {
+                            nervix_primitives::select! {
+                                biased;
+                                _ = table.changed() => {}
+                                _ = holdings.changed() => {}
+                                () = revision_changed(&mut revisions) => {}
+                            }
+                            continue;
+                        }
+                    }
+                    if !refreshed_others {
+                        refreshed_others = true;
+                        let _turn = self.unit.table_reads.lock().await;
+                        self.runtime
+                            .refresh_other_tables(
+                                &self.unit.domain,
+                                &self.unit.transition,
+                                &self.key,
+                            )
+                            .await;
+                        continue;
+                    }
+                    return HandoverEnd::GoesOn;
+                }
+                CopyHome::Unread(unit) => {
+                    if self.read_tables().await {
+                        continue;
+                    }
+                    let KeyHandovers {
+                        domain, transition, ..
+                    } = self.unit.as_ref();
+                    if self.runtime.table_is_lost(domain, transition, unit) {
+                        return HandoverEnd::Abandoned;
+                    }
+                    self.runtime.until_table_is_read_again().await;
+                }
+                CopyHome::Elsewhere(used) => {
+                    refreshed_others = false;
+                    let KeyHandovers { domain, entity, .. } = self.unit.as_ref();
+                    let owners = || self.runtime.partition_unit_owners(domain, entity, |_| true);
+                    let flow = nervix_primitives::select! {
+                        biased;
+                        flow = self.until_changed(used, &mut holdings, &mut revisions) => flow,
+                        () = self.runtime.until_owner_is_lost(owners) => {
+                            ControlFlow::Break(HandoverEnd::Abandoned)
+                        }
+                    };
+                    if let ControlFlow::Break(end) = flow {
+                        return end;
+                    }
+                }
+            }
+        }
+    }
+
     /// The unit that has the copy.
     fn held_unit(&self) -> DomainNodeUnitRef {
         let KeyHandovers {

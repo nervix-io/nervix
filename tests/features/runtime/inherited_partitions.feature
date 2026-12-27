@@ -1737,3 +1737,190 @@ Feature: Parametrizers inherit their external producers' partitions
       | cluster_size | replicas |
       | 1            | 0        |
       | 3            | 1        |
+
+  # Order 1 opens a 20-second window in partition 7. After the Kafka topic grows to 16 partitions,
+  # order 2 moves "alpha" to partition 13 in the parametrizer while waiting in the junction, and no
+  # further order arrives. The owed total must arrive once on partition 13 promptly (well before the
+  # 60-second expiration scan), and the partition-count change must still end.
+  Scenario Outline: A window that closes after its customer moved to a new partition still delivers its total on <cluster_size> nodes
+    Given Kafka is running
+    And runtime replication is configured with replica count <replicas> and snapshot interval "100ms"
+    And branch expiration scan interval is configured as "60s"
+    And the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "moved_timer_input_{{test_id}}" exists with 12 partitions
+    And Kafka topic "moved_timer_output_{{test_id}}" exists with 16 partitions
+    And Kafka topic "moved_timer_output_{{test_id}}" is observed
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, seq I64, note STRING );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer, note string );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY collected SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY totals SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY unique_totals SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR inherited_reader
+        FROM broker TOPIC 'moved_timer_input_{{test_id}}'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE JUNCTION collector FROM events PARAMETRIZED BY by_tenant
+        TO collected INHERIT ALL FLUSH EACH 10m MAX BATCH SIZE 128B;
+      CREATE WINDOW PROCESSOR summing FROM collected
+        WIDTH 20s DURATION STEP 20s DURATION MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant
+        TO totals SET tenant = FIRST(input.tenant), seq = LAST(input.seq) + 1000, note = 'total';
+      CREATE SCHEMA distinct_key (seq I64);
+      CREATE DEDUPLICATOR distinct_totals FROM totals
+        DEDUPLICATE ON SCHEMA distinct_key INHERIT seq MAX TIME 10m PARAMETRIZED BY by_tenant
+        TO unique_totals INHERIT ALL FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC EMITTER total_writer FROM unique_totals INSTANCES PER PARTITION
+        TO broker TOPIC 'moved_timer_output_{{test_id}}'
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ENCODE USING event_codec PARTITION FROM BRANCH INHERIT ALL
+        FLUSH IMMEDIATE;
+      START;
+      """
+    Then within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
+    And within "60s" every instance of emitter "total_writer" reports running on its scheduled owner
+    And the current leader node is saved as placeholder "topology_reader"
+    When Kafka message is published to topic "moved_timer_input_{{test_id}}" partition 7
+      """
+      {"tenant":"alpha","seq":1,"note":"this note is longer than the batch the junction collects, so the junction passes the order on at once and never holds it back"}
+      """
+    And Kafka topic "moved_timer_input_{{test_id}}" partition count is changed to 16
+    Then within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{topology_reader}}" contains
+      """
+      external partitions: 16
+      partition epoch: 2
+      previous partitions: 12
+      """
+    And within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
+    And within "60s" every instance of emitter "total_writer" reports running on its scheduled owner
+    # Partition 13 takes "alpha" over while order 2 waits in the junction. No further order arrives.
+    # Prompt handover moves the open window to partition 13 right away, so the partition-count
+    # change can end even before the 20-second window closes, and the owed total arrives once on
+    # partition 13 (with seq 1001, proving order 2 stayed held in the junction).
+    When Kafka message is published to topic "moved_timer_input_{{test_id}}" partition 13
+      """
+      {"tenant":"alpha","seq":2,"note":"short"}
+      """
+    Then within "45s" the observed broker receives exactly these partitioned messages
+      | payload                                      | key base64 | partition |
+      | {"tenant":"alpha","seq":1001,"note":"total"} | none       | 13        |
+    And the observed broker does not receive a payload within "5s"
+    And within "90s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{topology_reader}}" reports no partition transition
+
+    Examples:
+      | cluster_size | replicas |
+      | 1            | 0        |
+      | 3            | 1        |
+
+  # Order 1 opens a 20-second WASM guest period in partition 7. After the Kafka topic grows to 16
+  # partitions, order 2 moves "alpha" to partition 13 in the parametrizer while waiting in the
+  # junction, and no further order arrives. Host-scheduled WASM timeouts move with the branch's
+  # state, so the owed period total must arrive once on partition 13 promptly (well before the
+  # 60-second expiration scan), and the partition-count change must still end.
+  Scenario Outline: A WASM guest timeout that falls due after its customer moved to a new partition still delivers its total on <cluster_size> nodes
+    Given Kafka is running
+    And runtime replication is configured with replica count <replicas> and snapshot interval "100ms"
+    And branch expiration scan interval is configured as "60s"
+    And the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And node "node-1" has WASM processor fixture resource directory "wasm_processor"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "moved_wasm_input_{{test_id}}" exists with 12 partitions
+    And Kafka topic "moved_wasm_output_{{test_id}}" exists with 16 partitions
+    And Kafka topic "moved_wasm_output_{{test_id}}" is observed
+    When these Plexus commands are executed through the client on the leader node
+      """
+      CREATE RESOURCE wasm_summary;
+      UPLOAD RESOURCE wasm_summary VERSION '{{wasm_processor}}';
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA purchase ( tenant STRING, amount I64, period_secs I64, note STRING );
+      CREATE WIRE JSON SCHEMA purchase_wire MODE STRICT ( tenant string, amount integer, period_secs integer, note string );
+      CREATE WIRE JSON CODEC purchase_codec FROM WIRE SCHEMA purchase_wire TO SCHEMA purchase;
+      CREATE SCHEMA summary ( period_total I64 );
+      CREATE WIRE JSON SCHEMA summary_wire MODE STRICT ( period_total integer );
+      CREATE WIRE JSON CODEC summary_codec FROM WIRE SCHEMA summary_wire TO SCHEMA summary;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY purchases SCHEMA purchase PARAMETRIZED BY by_tenant;
+      CREATE RELAY collected SCHEMA purchase PARAMETRIZED BY by_tenant;
+      CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
+      CREATE RELAY unique_summaries SCHEMA summary PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR inherited_reader
+        FROM broker TOPIC 'moved_wasm_input_{{test_id}}'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE NO ACK ON QUIESCE SUSPEND DECODE USING purchase_codec
+        TO purchases INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE JUNCTION collector FROM purchases PARAMETRIZED BY by_tenant
+        TO collected INHERIT ALL FLUSH EACH 10m MAX BATCH SIZE 128B;
+      CREATE WASM PROCESSOR summarizing FROM collected
+        USING RESOURCE wasm_summary VERSION 1
+        FILE 'processors/filter_even.wasm'
+        MAX FUEL 1000000000
+        MAX MEMORY 64MiB
+        MAX TABLE ELEMENTS 4096
+        PARAMETRIZED BY by_tenant
+        TO summaries SET period_total = period_total;
+      CREATE SCHEMA distinct_total ( period_total I64 );
+      CREATE DEDUPLICATOR distinct_summaries FROM summaries
+        DEDUPLICATE ON SCHEMA distinct_total INHERIT period_total MAX TIME 10m PARAMETRIZED BY by_tenant
+        TO unique_summaries INHERIT ALL FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC EMITTER summary_writer FROM unique_summaries INSTANCES PER PARTITION
+        TO broker TOPIC 'moved_wasm_output_{{test_id}}'
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ENCODE USING summary_codec PARTITION FROM BRANCH INHERIT ALL
+        FLUSH IMMEDIATE;
+      START;
+      """
+    Then within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
+    And within "60s" every instance of emitter "summary_writer" reports running on its scheduled owner
+    And the current leader node is saved as placeholder "topology_reader"
+    When Kafka message is published to topic "moved_wasm_input_{{test_id}}" partition 7
+      """
+      {"tenant":"alpha","amount":42,"period_secs":20,"note":"this note is longer than the batch the junction collects, so the junction passes the purchase on at once and never holds it back"}
+      """
+    And Kafka topic "moved_wasm_input_{{test_id}}" partition count is changed to 16
+    Then within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{topology_reader}}" contains
+      """
+      external partitions: 16
+      partition epoch: 2
+      previous partitions: 12
+      """
+    And within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
+    And within "60s" every instance of emitter "summary_writer" reports running on its scheduled owner
+    # Partition 13 takes "alpha" over while purchase 2 waits in the junction. No further purchase
+    # arrives. Prompt handover moves the branch and its persisted host-scheduled timeout to
+    # partition 13 right away, so the partition-count change can end even before the 20-second
+    # period elapses, and the owed period total (42, not 42+99) arrives once on partition 13.
+    When Kafka message is published to topic "moved_wasm_input_{{test_id}}" partition 13
+      """
+      {"tenant":"alpha","amount":99,"period_secs":20,"note":"short"}
+      """
+    Then within "45s" the observed broker receives exactly these partitioned messages
+      | payload             | key base64 | partition |
+      | {"period_total":42} | none       | 13        |
+    And the observed broker does not receive a payload within "5s"
+    And within "90s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{topology_reader}}" reports no partition transition
+
+    Examples:
+      | cluster_size | replicas |
+      | 1            | 0        |
+      | 3            | 1        |

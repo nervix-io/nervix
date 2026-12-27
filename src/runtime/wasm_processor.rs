@@ -405,19 +405,22 @@ impl WasmCompiledBranchProcessor {
         saved: Option<RestorableGuestState<'_>>,
     ) -> error_stack::Result<WasmLiveInstance, WasmInstanceError> {
         let mut restored_bytes = None;
+        let mut restored_timeouts = nervix_wasm::WasmScheduledTimeouts::default();
         let mut restored_revision = None;
         if let Some(saved) = saved {
-            restored_bytes = Some(saved.bytes);
+            restored_bytes = saved.bytes;
+            restored_timeouts = saved.timeouts;
             restored_revision = Some(saved.revision);
         }
         let instantiation = self
             .compiled
-            .instantiate_branch(
+            .instantiate_branch_restored(
                 executor,
                 limits,
                 init,
                 nervix_wasm::WasmExecutionContext::new(execution_now),
                 restored_bytes,
+                restored_timeouts,
             )
             .await;
         match instantiation {

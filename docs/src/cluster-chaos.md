@@ -287,6 +287,7 @@ reference to one repository digest before shards start. A run builds and install
 | `fixtures/paused-subscriber.plexus`, `fixtures/generate-paused-subscriber.jq` | The [paused-subscriber](#paused-subscriber) domain's graph, a Kafka reader, the relay a client follows and an emitter of the same records, and its numbered records |
 | `fixtures/traded-keys.plexus`, `fixtures/generate-traded-keys.jq` | The graph and the burst readings of [traded-keys](#traded-keys) and [new-keys](#new-keys): a window over two readings of each customer under a parametrizer of four partitions, an emitter that delivers each reading to the topic partition numbered like the parametrizer partition its key lies in, and 192 customers for each source whose keys take every way between four and six partitions and lie evenly in twelve, a quarter of them early and the others late |
 | `fixtures/grown-topic.plexus`, `fixtures/generate-grown-topic.jq` | The [grown-topic](#grown-topic) domain's graph and its orders: a parametrizer whose partitions follow a Kafka topic, a junction where a short order waits and a long one passes, a deduplicator that remembers every order of each customer, a row for each customer, and five rounds of orders from 64 customers, each with the partition of the topic it is written to |
+| `fixtures/grown-topic-timers.plexus`, `fixtures/generate-grown-topic-timers.jq` | The [grown-topic-timers](#grown-topic-timers) domain's graph and its orders: a parametrizer whose partitions follow a Kafka topic, a junction holding short orders back, a 30-second window processor, a downstream deduplicator, and two rounds of orders from 64 customers |
 | `fixtures/reset-moving-keys.plexus` | The graph of [reset-moving-keys](#reset-moving-keys): a WASM processor that counts the readings of each customer under a parametrizer of four partitions, fed by an acknowledged and an unacknowledged Kafka source, and a relay beside it for greetings of the same customers |
 | `fixtures/backup-moving-keys.plexus`, `fixtures/generate-backup-moving-keys.jq` | The [backup-moving-keys](#backup-moving-keys) domain's graph and its orders: a materialized relay that remembers the first order of each of 1,536 customers and a deduplicator that remembers every order of the 256 watched ones, under a parametrizer of four partitions, and three rounds of orders, of which the second repeats the first orders of the watched customers |
 | `fixtures/state-defaults.plexus`, `state-defaults-expected.jq` | The [state-defaults](#state-defaults) domain's graph, whose two junctions take the defaults of a materialized state no record reaches, and the two results each accepted reading must make |
@@ -5912,6 +5913,32 @@ round 2 in `waiting.txt` and at the end in `ended.txt`, how long the window took
 accepted and delivered orders with their partitions, and the counter evidence. `just
 test-chaos-grown-topic` checks the option rules, the record generator, the placed bursts, the
 descriptions and the verdict without Docker.
+
+### Grown Topic Timers
+
+```bash
+just chaos run grown-topic-timers --image nervix:al2023
+just chaos run grown-topic-timers --image nervix:al2023 --nodes 1
+just chaos run grown-topic-timers --image <image of the base revision> \
+    --expect-failure lost-window-totals
+```
+
+This is the chaos reproduction of [Branch Ownership
+27](https://app.clickup.com/t/1k5v1m79bcc): a window processor holds open 30-second windows for 64
+customers when a Kafka topic grows from 4 to 8 partitions, and a short waiting order moves half of
+the customers (`placed_first: "newer"`) to their new partitions before their windows close, with no
+further customer orders sent.
+
+**The graph.** `fixtures/grown-topic-timers.plexus` runs in domain `chaos_grown_timers`. It reuses
+`compose.grown-topic.yaml` (`NERVIX_RUNTIME_BRANCH_EXPIRATION_SCAN=60s`, twice the 30-second window
+width), puts a 512-byte junction in front of a 30-second `WINDOW PROCESSOR`, feeds its totals into a
+downstream `DEDUPLICATOR`, and emits with `PARTITION FROM BRANCH` to an 8-partition output topic.
+
+**The verdict** (`verify-grown-topic-timers.jq`) is strict: every one of the 64 customers' exact
+window totals must arrive once from its expected partition before the 60-second expiration scan
+(`lost-window-totals`, `late-window-totals`, `misplaced-records`, `records-stalled`,
+`change-not-ended`, plus all strict delivery symptoms), and the partition-count change must end.
+`just test-chaos-grown-topic-timers` checks the option rules, generator, and verdict without Docker.
 
 ### Reset Moving Keys
 

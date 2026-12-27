@@ -437,7 +437,8 @@ impl WasmRenderJob {
             }
         };
         if let Some(restored) = restored
-            && let Err(failure) = guest.load_state_in_context(restored.bytes, context).await
+            && let Some(bytes) = restored.bytes
+            && let Err(failure) = guest.load_state_in_context(bytes, context).await
         {
             let stage = match failure.current_context().saved_state_rejection() {
                 Some(SavedStateRejection::SnapshotEnvelope) => {
@@ -702,8 +703,13 @@ impl Runtime {
             && let Some(restored) = save.restorable()
         {
             restored_revision = Some(restored.revision);
-            restored_bytes = u64::try_from(restored.bytes.len())
-                .assured("a save held in memory has a length that fits u64");
+            let byte_len = match restored.bytes {
+                Some(bytes) => bytes.len(),
+                None => 0,
+            };
+            restored_bytes = u64::try_from(byte_len)
+                .assured("a save held in memory has a length that fits u64")
+                .max(1);
         }
         let instantiation_failure = |report: Report<WasmInstanceError>| WasmRenderFailure {
             stage: WasmGuestStateRenderStage::Instantiation,
@@ -1174,7 +1180,7 @@ mod tests {
         let compiled = Arc::new(compiled);
         let mut restored_bytes = 1;
         if let Some(save) = &save {
-            restored_bytes = u64::try_from(save.bytes().len())
+            restored_bytes = u64::try_from(save.guest_bytes().len())
                 .assured("a fixture save's length fits u64")
                 .max(1);
         }

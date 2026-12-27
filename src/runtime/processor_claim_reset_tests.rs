@@ -238,7 +238,7 @@ impl CountingUnit {
             .newest_save()
             .expect("the key's branch has not left the unit")?;
         let batches = saved
-            .bytes()
+            .guest_bytes()
             .try_into()
             .expect("the counting guest saves one 64-bit count");
         Some(u64::from_le_bytes(batches))

@@ -8333,3 +8333,18 @@ random_iterations = 256
 source = "src/runtime/emitter_connectors/plan_properties.rs"
 test = "runtime::emitter_connectors::plan_properties::bolero_prometheus_exposition_emitter_plan"
 test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/__fuzz__/runtime__wasm_state__tests__bolero_wasm_state_envelope_roundtrip/corpus"
+domain_version = 1
+features = []
+id = "wasm-state-envelope-roundtrip"
+invariant = "Encoding and decoding a WASM save envelope preserves exact guest bytes, next timeout handle, and every host-scheduled timeout request, and arbitrary untrusted bytes never panic on decode."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/wasm_state.rs"
+test = "runtime::wasm_state::tests::bolero_wasm_state_envelope_roundtrip"
+test_target = "lib"

@@ -373,6 +373,7 @@ fn branch_channels() -> (ProcessorBranchTask, mpsc::Receiver<ProcessorBranchComm
         task: Mutex::new(None),
         continued_copy: None,
         claimed: None,
+        rest_tx: None,
     };
     (branch, received)
 }

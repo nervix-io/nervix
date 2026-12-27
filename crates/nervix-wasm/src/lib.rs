@@ -1597,6 +1597,10 @@ impl WasmExecutionContext {
 pub struct WasmTimeoutHandle(i64);
 
 impl WasmTimeoutHandle {
+    pub const fn from_raw(raw: i64) -> Self {
+        Self(raw)
+    }
+
     pub const fn raw(self) -> i64 {
         self.0
     }
@@ -1607,6 +1611,50 @@ pub struct WasmTimeoutRequest {
     pub handle: WasmTimeoutHandle,
     pub requested_at: Timestamp,
     pub delay: Duration,
+}
+
+impl WasmTimeoutRequest {
+    /// The domain timestamp at which this timeout falls due, or `None` when the delay runs past
+    /// the representable timestamp range.
+    pub fn deadline(&self) -> Option<Timestamp> {
+        let delay = i64::try_from(self.delay.as_nanos()).ok()?;
+        self.requested_at
+            .unix_nanos()
+            .checked_add(delay)
+            .map(Timestamp::from_unix_nanos)
+    }
+}
+
+/// Host-scheduled timeouts owed to one WASM branch guest, persisted alongside its saved state so
+/// that restored or moved branches fire their pending timeouts on the domain clock without
+/// requiring another customer input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmScheduledTimeouts {
+    pub next_handle: i64,
+    pub requests: Vec<WasmTimeoutRequest>,
+}
+
+impl Default for WasmScheduledTimeouts {
+    fn default() -> Self {
+        Self {
+            next_handle: 1,
+            requests: Vec::new(),
+        }
+    }
+}
+
+impl WasmScheduledTimeouts {
+    pub fn is_empty(&self) -> bool {
+        self.requests.is_empty()
+    }
+
+    /// The earliest representable deadline among pending timeout requests, if any.
+    pub fn next_deadline(&self) -> Option<Timestamp> {
+        self.requests
+            .iter()
+            .filter_map(WasmTimeoutRequest::deadline)
+            .min()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2173,6 +2221,7 @@ struct BranchStore {
     resource_limiter: GuestResourceLimiter,
     timeout_requests: Vec<WasmTimeoutRequest>,
     next_timeout_handle: i64,
+    timeouts_dirty: bool,
     emitted_batch_sender: Option<mpsc::UnboundedSender<WasmEnvelope>>,
     state_reset_requests: GuestStateResetRequests,
 }
@@ -2187,9 +2236,22 @@ impl BranchStore {
             resource_limiter: GuestResourceLimiter::new(limits, executor),
             timeout_requests: Vec::new(),
             next_timeout_handle: 1,
+            timeouts_dirty: false,
             emitted_batch_sender,
             state_reset_requests: GuestStateResetRequests::Refused,
         }
+    }
+
+    fn restore_scheduled_timeouts(&mut self, timeouts: WasmScheduledTimeouts) {
+        let mut next_handle = timeouts.next_handle.max(1);
+        for request in &timeouts.requests {
+            if let Some(after) = request.handle.raw().checked_add(1) {
+                next_handle = next_handle.max(after);
+            }
+        }
+        self.next_timeout_handle = next_handle;
+        self.timeout_requests = timeouts.requests;
+        self.timeouts_dirty = false;
     }
 
     fn admit_state_reset_requests(&mut self) {
@@ -2244,6 +2306,7 @@ impl BranchStore {
             requested_at: self.now(),
             delay: Duration::from_nanos(delay_nanos),
         });
+        self.timeouts_dirty = true;
         handle.raw()
     }
 }
@@ -2274,6 +2337,30 @@ impl CompiledWasmProcessor {
             .await
     }
 
+    /// Instantiates and initializes the guest for a branch, restoring both its saved guest bytes
+    /// (when present) and its persisted host-scheduled timeouts so pending timeouts follow the
+    /// domain clock across moves and restarts.
+    pub async fn instantiate_branch_restored(
+        &self,
+        executor: &Executor,
+        limits: WasmProcessorLimits,
+        init: WasmBranchInit,
+        context: WasmExecutionContext,
+        restored_state: Option<&[u8]>,
+        restored_timeouts: WasmScheduledTimeouts,
+    ) -> StackResult<BranchWasmGuest, WasmGuestError> {
+        self.instantiate_branch_with_emitter_and_timeouts(
+            executor,
+            limits,
+            init,
+            context,
+            restored_state,
+            restored_timeouts,
+            None,
+        )
+        .await
+    }
+
     pub async fn instantiate_branch_with_emitter(
         &self,
         executor: &Executor,
@@ -2281,6 +2368,28 @@ impl CompiledWasmProcessor {
         init: WasmBranchInit,
         context: WasmExecutionContext,
         restored_state: Option<&[u8]>,
+        emitted_batch_sender: Option<mpsc::UnboundedSender<WasmEnvelope>>,
+    ) -> StackResult<BranchWasmGuest, WasmGuestError> {
+        self.instantiate_branch_with_emitter_and_timeouts(
+            executor,
+            limits,
+            init,
+            context,
+            restored_state,
+            WasmScheduledTimeouts::default(),
+            emitted_batch_sender,
+        )
+        .await
+    }
+
+    async fn instantiate_branch_with_emitter_and_timeouts(
+        &self,
+        executor: &Executor,
+        limits: WasmProcessorLimits,
+        init: WasmBranchInit,
+        context: WasmExecutionContext,
+        restored_state: Option<&[u8]>,
+        restored_timeouts: WasmScheduledTimeouts,
         emitted_batch_sender: Option<mpsc::UnboundedSender<WasmEnvelope>>,
     ) -> StackResult<BranchWasmGuest, WasmGuestError> {
         let instantiation = INVOCATION_NOW
@@ -2299,6 +2408,7 @@ impl CompiledWasmProcessor {
             }
         };
         branch.init(init, context).await?;
+        branch.restore_scheduled_timeouts(restored_timeouts);
         if let Some(restored_state) = restored_state {
             branch.load_state(restored_state, context).await?;
         }
@@ -2826,8 +2936,32 @@ impl BranchWasmGuest {
         &self.store.data().timeout_requests
     }
 
+    pub fn scheduled_timeouts(&self) -> WasmScheduledTimeouts {
+        let store = self.store.data();
+        WasmScheduledTimeouts {
+            next_handle: store.next_timeout_handle,
+            requests: store.timeout_requests.clone(),
+        }
+    }
+
+    pub fn restore_scheduled_timeouts(&mut self, timeouts: WasmScheduledTimeouts) {
+        self.store.data_mut().restore_scheduled_timeouts(timeouts);
+    }
+
+    pub fn timeouts_changed_since_save(&self) -> bool {
+        self.store.data().timeouts_dirty
+    }
+
+    pub fn mark_timeouts_saved(&mut self) {
+        self.store.data_mut().timeouts_dirty = false;
+    }
+
     pub fn take_timeout_requests(&mut self) -> Vec<WasmTimeoutRequest> {
-        std::mem::take(&mut self.store.data_mut().timeout_requests)
+        let taken = std::mem::take(&mut self.store.data_mut().timeout_requests);
+        if !taken.is_empty() {
+            self.store.data_mut().timeouts_dirty = true;
+        }
+        taken
     }
 
     pub fn take_due_timeout_requests(&mut self, now: Timestamp) -> Vec<WasmTimeoutRequest> {
@@ -2837,16 +2971,17 @@ impl BranchWasmGuest {
             // A guest may ask for a delay that runs past the representable timestamp range. Such
             // a request has no deadline this clock can reach, so it stays pending forever rather
             // than becoming due immediately.
-            let deadline = i64::try_from(request.delay.as_nanos())
-                .ok()
-                .and_then(|delay| request.requested_at.unix_nanos().checked_add(delay));
-            if deadline.is_some_and(|deadline| deadline <= now.unix_nanos()) {
+            if request.deadline().is_some_and(|deadline| deadline <= now) {
                 due.push(request);
             } else {
                 pending.push(request);
             }
         }
-        self.store.data_mut().timeout_requests = pending;
+        let store = self.store.data_mut();
+        store.timeout_requests = pending;
+        if !due.is_empty() {
+            store.timeouts_dirty = true;
+        }
         due
     }
 
@@ -5398,6 +5533,123 @@ mod tests {
                 .is_empty(),
             "a timeout that fires after the host already drained the guest must not duplicate the \
              flushed output"
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn instantiate_branch_restored_restores_pending_timeouts_and_advances_handles() {
+        let runtime = runtime();
+        let compiled = runtime
+            .compile_processor(&Executor::default(), read_guest(&rust_guest_path()))
+            .await
+            .expect("guest module must compile");
+        let base_time = Timestamp::from_unix_nanos(10_000_000_000);
+        let mut original = compiled
+            .instantiate_branch(
+                &Executor::default(),
+                limits(),
+                init(),
+                WasmExecutionContext::new(base_time),
+                None,
+            )
+            .await
+            .expect("guest branch must instantiate");
+        original
+            .process_envelope(
+                &WasmEnvelope::input(
+                    sample_arrow_ipc(&[2]),
+                    WasmAckSidecar {
+                        rows: vec![output_row(10)],
+                        ..WasmAckSidecar::default()
+                    },
+                ),
+                WasmExecutionContext::new(base_time),
+            )
+            .await
+            .expect("input must process");
+        let saved_bytes = original
+            .save_state(WasmExecutionContext::new(base_time))
+            .await
+            .expect("guest state must save");
+        let saved_timeouts = original.scheduled_timeouts();
+        assert_eq!(
+            saved_timeouts.requests.len(),
+            1,
+            "the guest scheduled one pending timeout"
+        );
+        let original_handle = saved_timeouts.requests[0].handle;
+        let original_deadline = saved_timeouts.requests[0]
+            .deadline()
+            .expect("the scheduled timeout must have a finite deadline");
+        let next_handle = saved_timeouts.next_handle;
+        assert!(next_handle > original_handle.raw());
+
+        let mut restored = compiled
+            .instantiate_branch_restored(
+                &Executor::default(),
+                limits(),
+                init(),
+                WasmExecutionContext::new(base_time),
+                Some(&saved_bytes),
+                saved_timeouts,
+            )
+            .await
+            .expect("restored guest must instantiate with saved timeouts");
+        assert_eq!(restored.timeout_requests().len(), 1);
+        assert_eq!(restored.timeout_requests()[0].handle, original_handle);
+        assert_eq!(
+            restored.timeout_requests()[0].deadline(),
+            Some(original_deadline)
+        );
+        assert!(!restored.timeouts_changed_since_save());
+
+        // Scheduling another timeout allocates a fresh handle strictly above the restored one.
+        restored
+            .process_envelope(
+                &WasmEnvelope::input(
+                    sample_arrow_ipc(&[3]),
+                    WasmAckSidecar {
+                        rows: vec![output_row(11)],
+                        ..WasmAckSidecar::default()
+                    },
+                ),
+                WasmExecutionContext::new(base_time),
+            )
+            .await
+            .expect("second input must process");
+        assert!(
+            restored
+                .timeout_requests()
+                .iter()
+                .all(|request| request.handle == original_handle
+                    || request.handle.raw() >= next_handle),
+            "new timeout handles must not collide with restored handles"
+        );
+
+        let due = restored.take_due_timeout_requests(original_deadline);
+        assert!(
+            due.iter().any(|request| request.handle == original_handle),
+            "take_due_timeout_requests must return the restored handle at its deadline"
+        );
+        assert!(restored.timeouts_changed_since_save());
+        assert!(
+            restored
+                .timeout_requests()
+                .iter()
+                .all(|request| request.handle != original_handle),
+            "taking due timeouts removes the fired handle"
+        );
+
+        let due_outputs = restored
+            .on_timeout(
+                original_handle,
+                WasmExecutionContext::new(original_deadline),
+            )
+            .await
+            .expect("restored timeout must fire cleanly");
+        assert!(
+            !due_outputs.is_empty(),
+            "firing the restored timeout emits the guest's deferred output"
         );
     }
 

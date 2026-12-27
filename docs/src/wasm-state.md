@@ -168,15 +168,16 @@ instance uses to execute belongs to that instance.
 | Save revisions | With each save and each checkpoint; the owner's next revision is derived from the one it restored | With the save |
 | Input the guest buffers, with its ACK tokens, row sidecars, and input-column references | The instance | Nothing; the branch's end answers each such input as not processed |
 | Output groups the guest has not emitted, and output already dispatched to relays | The instance and the relays | Nothing |
-| Timeout handles | The instance's host store | Nothing |
+| Host-scheduled timeouts (`nervix_timeout_after_nanos`) and next timeout handle | Persisted with the guest's save envelope in memory, on disk, on replicas, and in backups | Same as guest computation state; restored on the domain clock without requiring new input |
 | A guest's latched error state | The instance | Nothing |
 | Acknowledgements held back for a save | The branch task | Nothing |
 | Guest reset requests not yet coordinated, and raised rejected-state recoveries | The owner's memory | Nothing |
 | What each replica reported holding, and whether the latest save failed | The owner's memory | Nothing |
 | Compiled modules | Each assigned node's memory | Nothing; recompiled from the pinned version |
 
-A recreated instance therefore starts without buffered input, pending output, pending timeouts, or
-error state. The host discards the instance of every failed callback and saves nothing of it.
+A recreated instance therefore starts without buffered input, pending output, or latched error
+state, while Nervix restores any pending host-scheduled timeouts saved in the branch's checkpoint
+envelope so they follow the domain clock. The host discards the instance of every failed callback and saves nothing of it.
 Whatever that callback changed goes with the instance, whole or half done, and the next instance
 continues from the state after the last callback that succeeded, so nothing an answered input did is
 undone. A Rust SDK guest that latched into error state starts again without it. Acknowledgement

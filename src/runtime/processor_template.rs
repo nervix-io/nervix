@@ -226,13 +226,22 @@ impl RelayProcessorOperationNode {
                     ..
                 },
             ) => {
-                if width_messages != desired_width_messages
-                    || step_messages != desired_step_messages
-                    || width_duration != desired_width_duration
-                    || step_duration != desired_step_duration
-                    || aggregate != desired_aggregate
-                    || plan != desired_plan
-                {
+                let same_shape = (
+                    &*width_messages,
+                    &*step_messages,
+                    &*width_duration,
+                    &*step_duration,
+                    &*aggregate,
+                    &*plan,
+                ) == (
+                    desired_width_messages,
+                    desired_step_messages,
+                    desired_width_duration,
+                    desired_step_duration,
+                    desired_aggregate,
+                    desired_plan,
+                );
+                if !same_shape {
                     return Err(Report::new(ProcessorTemplateError::WindowStateShape));
                 }
                 output_routes.apply_template(desired_outputs)?;
@@ -368,17 +377,20 @@ impl RelayProcessorOperationNode {
                     rejected_state_policy: desired_rejected_state_policy,
                     ..
                 },
-            ) if resource == desired_resource
-                && resource_version == desired_resource_version
-                && file == desired_file
-                && limits == desired_limits =>
-            {
+            ) => {
+                let same_binding = (&*resource, &*resource_version, &*file, &*limits)
+                    == (
+                        desired_resource,
+                        desired_resource_version,
+                        desired_file,
+                        desired_limits,
+                    );
+                if !same_binding {
+                    return Err(Report::new(ProcessorTemplateError::WasmRefresh));
+                }
                 output_routes.apply_template(desired_outputs)?;
                 *rejected_state_policy = *desired_rejected_state_policy;
                 Ok(())
-            }
-            (Self::WasmProcessor { .. }, RelayProcessorOperationTemplate::WasmProcessor { .. }) => {
-                Err(Report::new(ProcessorTemplateError::WasmRefresh))
             }
             _ => Err(Report::new(ProcessorTemplateError::OperationKind)),
         }
@@ -927,6 +939,7 @@ impl RelayProcessorTemplate {
                         // roots once, here.
                         result_roots: NewRowRoots::new(runtime.domain_ack_root_tracker(domain)),
                         state_reset: WasmGuestStateResetFence::Open,
+                        failed_timeout_revision: None,
                     }
                 }
             },

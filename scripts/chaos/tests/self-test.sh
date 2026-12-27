@@ -1128,6 +1128,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/traded-keys-self-test.sh"
 "${script_dir}/new-keys-self-test.sh"
 "${script_dir}/grown-topic-self-test.sh"
+"${script_dir}/grown-topic-timers-self-test.sh"
 "${script_dir}/reset-moving-keys-self-test.sh"
 "${script_dir}/backup-moving-keys-self-test.sh"
 "${script_dir}/paused-endpoint-self-test.sh"

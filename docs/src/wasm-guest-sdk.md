@@ -245,14 +245,16 @@ in its snapshot together with the branch configuration the guest was
 initialized with, and `restore` receives the application bytes back.
 
 Save computation state, never execution state. The input a processor still
-buffers, its ACK tokens and row sidecars, output envelopes it has not emitted,
-and timeout handles belong to the live instance and mean nothing to one created
-later. Release buffered input from `flush`; ACK tokens are host-local runtime
-capabilities that are never persisted or replicated, and when ACK state is lost
-with a processor owner, the upstream ingestor reacts according to its delivery
-mode and retry policy. The SDK keeps its own execution state out of the
-snapshot as well: a recreated instance starts without error state, with an
-empty emit queue, and without pending timeouts.
+buffers, its ACK tokens and row sidecars, and output envelopes it has not emitted
+belong to the live instance and mean nothing to one created later. Release
+buffered input from `flush`; ACK tokens are host-local runtime capabilities that
+are never persisted or replicated, and when ACK state is lost with a processor
+owner, the upstream ingestor reacts according to its delivery mode and retry
+policy. The SDK keeps its own execution state out of the snapshot as well: a
+recreated instance starts without error state and with an empty emit queue.
+Host-scheduled timeouts requested through `GuestContext::request_timeout` are
+persisted and restored by Nervix alongside the saved snapshot so pending timers
+continue to follow the domain clock across moves and restarts.
 
 `save_state` is fallible. Return an error when the state cannot be serialized:
 Nervix reports a `state snapshot`
@@ -369,10 +371,12 @@ timeout callback is routed exactly like batch output. WASM processors have no
 `FLUSH` clause — guest-requested timeouts and emitted envelopes own the output
 cadence.
 
-Timeouts belong to the branch that requested them and are never part
-of its saved state. A recreated instance starts without pending timeouts, so a
-processor whose restored state needs a timer requests it again from its next
-`process_batch` or `on_timeout` call.
+Host-scheduled timeouts belong to the branch that requested them and are
+persisted by Nervix alongside the branch's saved state. A recreated or moved
+instance restores its pending timeouts on the domain clock and receives
+`on_timeout` when they fall due even if no new input arrives, while a
+guest-requested or operator-triggered state reset clears them with the ended
+lifetime.
 
 ## Deploying A Guest
 

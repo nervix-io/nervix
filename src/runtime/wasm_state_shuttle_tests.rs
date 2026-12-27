@@ -21,7 +21,6 @@
 use std::{collections::BTreeSet, time::Duration};
 
 use fjall::Database;
-use meticulous::ResultExt as _;
 use nervix_interconnect::{StateCheckpointRead, StateSnapshotEnvelope};
 use nervix_model_harness::shuttle::{check_interleavings, check_random_and_pct};
 use nervix_models::{
@@ -77,12 +76,20 @@ fn guest_bytes(saved: u8) -> Vec<u8> {
     vec![saved; SAVE_BYTES]
 }
 
+/// The stored envelope bytes corresponding to [`guest_bytes(saved)`] with no scheduled timeouts.
+fn stored_save_bytes(saved: u8) -> Vec<u8> {
+    encode_wasm_state_payload(
+        &guest_bytes(saved),
+        &nervix_wasm::WasmScheduledTimeouts::default(),
+    )
+}
+
 /// Check that `copy` is the whole save of its own revision.
 ///
 /// Non-security BLAKE3: compares a checkpoint's description with the save it must describe.
 fn assert_describes_its_save(copy: &StateSnapshotEnvelope) {
     let saved = u8::try_from(copy.lsm).assured("a check saves a handful of times");
-    let bytes = guest_bytes(saved);
+    let bytes = stored_save_bytes(saved);
     assert_eq!(
         usize::try_from(copy.length),
         Ok(bytes.len()),
@@ -185,7 +192,10 @@ impl OwnedBranch {
             .report()
             .bytes_of(HeldMemoryHolder::State)
             .assured("a node reports every kind of holder");
-        let save = u64::try_from(SAVE_BYTES).assured("one save's length fits u64");
+        let save = u64::try_from(crate::runtime::state_memory::slots::<u8>(
+            stored_save_bytes(1).capacity(),
+        ))
+        .assured("one save's length fits u64");
         assert_eq!(held % save, 0, "the node counts a part of a save");
         held / save
     }
@@ -235,8 +245,12 @@ impl OwnedBranch {
             .latest_snapshot(&self.placement)
             .assured("a stored checkpoint reads back whole")?;
         let saved = u8::try_from(stored.lsm).assured("a check saves a handful of times");
+        let expected = encode_wasm_state_payload(
+            &guest_bytes(saved),
+            &nervix_wasm::WasmScheduledTimeouts::default(),
+        );
         assert!(
-            stored.payload == guest_bytes(saved),
+            stored.payload == expected,
             "the disk holds other bytes at revision {saved}"
         );
         Some(saved)
@@ -249,10 +263,10 @@ impl OwnedBranch {
             .newest_save()
             .assured("the branch runs, so its newest save is in memory")?;
         let first = *newest
-            .bytes()
+            .guest_bytes()
             .first()
             .assured("no save of the checks is empty");
-        assert!(newest.bytes() == guest_bytes(first));
+        assert!(newest.guest_bytes() == guest_bytes(first));
         Some((newest.revision().get(), first))
     }
 }
@@ -657,8 +671,12 @@ async fn a_reset_beside_the_lifetime_it_ends(former: OwnedBranch) {
         .assured("a stored checkpoint reads back whole")
         .assured("the new lifetime's task wrote its first save as it stopped");
     assert_eq!(stored.lsm, 1);
+    let expected = encode_wasm_state_payload(
+        &guest_bytes(FRESH),
+        &nervix_wasm::WasmScheduledTimeouts::default(),
+    );
     assert!(
-        stored.payload == guest_bytes(FRESH),
+        stored.payload == expected,
         "the disk holds an ended lifetime's save as the new one's"
     );
     assert_eq!(

@@ -109,8 +109,18 @@ async fn a_cut_takes_each_guests_newest_save_from_memory_or_the_store() {
             .assured("lifecycle encodes"),
         )
         .assured("lifecycle persists");
+    let encoded = |bytes: &[u8]| {
+        crate::runtime::wasm_state::encode_wasm_state_payload(
+            bytes,
+            &nervix_wasm::WasmScheduledTimeouts::default(),
+        )
+    };
     store
-        .publish_sealed_snapshot(&guest_of(&lifecycle, "ahead"), 1, b"stored earlier")
+        .publish_sealed_snapshot(
+            &guest_of(&lifecycle, "ahead"),
+            1,
+            &encoded(b"stored earlier"),
+        )
         .assured("the earlier save persists");
     let guest = |tenant: &str| {
         runtime
@@ -136,7 +146,7 @@ async fn a_cut_takes_each_guests_newest_save_from_memory_or_the_store() {
                 ..guest_of(&lifecycle, "moved")
             },
             1,
-            b"from a later owner",
+            &encoded(b"from a later owner"),
         )
         .assured("the later owner's copy persists");
     let evicted = guest("evicted");
@@ -173,7 +183,7 @@ async fn a_cut_takes_each_guests_newest_save_from_memory_or_the_store() {
             "only a stored save of '{}' takes memory to read",
             expected.tenant
         );
-        assert_eq!(save.payload, expected.payload);
+        assert_eq!(save.payload, encoded(expected.payload));
         assert_eq!(save.revision, expected.revision);
     }
     runtime.shutdown().await;
@@ -252,7 +262,13 @@ async fn a_quiesced_cut_waits_for_a_guest_that_is_saving() {
         save.revision, 2,
         "the archive holds the save the cut waited for"
     );
-    assert_eq!(save.payload, [7]);
+    assert_eq!(
+        save.payload,
+        crate::runtime::wasm_state::encode_wasm_state_payload(
+            &[7],
+            &nervix_wasm::WasmScheduledTimeouts::default(),
+        )
+    );
     runtime.shutdown().await;
 }
 
@@ -404,7 +420,11 @@ async fn a_live_cut_reads_every_guests_save_after_the_offsets() {
     ] {
         let save = archived_save(&runtime, &mut captured, tenant).await;
         assert_eq!(
-            save.payload, payload,
+            save.payload,
+            crate::runtime::wasm_state::encode_wasm_state_payload(
+                payload,
+                &nervix_wasm::WasmScheduledTimeouts::default(),
+            ),
             "the archive holds the newest save of '{tenant}'"
         );
     }

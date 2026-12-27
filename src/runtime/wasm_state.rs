@@ -14,25 +14,32 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use std::{fmt, num::NonZeroU64};
+use std::{fmt, num::NonZeroU64, ops::Range, time::Duration};
 
 use error_stack::{Report, ResultExt as _};
-use meticulous::OptionExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_checkpoint_replication::CheckpointReplication;
 use nervix_execution::{Executor, HeldBytes, HeldLine};
 use nervix_interconnect::RuntimeState;
 use nervix_models::{
-    CheckpointRevision, ClusterNodeName, WasmCheckpointInspection, WasmCheckpointState,
+    CheckpointRevision, ClusterNodeName, Timestamp, WasmCheckpointInspection, WasmCheckpointState,
     WasmReplicaProgress, WasmStateGeneration,
 };
 use nervix_primitives::sync::{
     Arc, Mutex, OwnedMutexGuard, StdArc,
     atomic::{AtomicBool, Ordering},
 };
+use nervix_wasm::{WasmScheduledTimeouts, WasmTimeoutHandle, WasmTimeoutRequest};
+use rkyv::{
+    Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize,
+    api::access_with_context,
+    rancor::Error as ArchiveError,
+    validation::{Validator, archive::ArchiveValidator, shared::SharedValidator},
+};
 
 use super::{
-    PersistedRuntimeStateEntry, Runtime, RuntimeStateOperationError, RuntimeStatePlacement,
-    RuntimeStateResult, RuntimeStateStore, SharedStateAssignment,
+    PersistedRuntimeStateEntry, Runtime, RuntimePersistenceError, RuntimeStateOperationError,
+    RuntimeStatePlacement, RuntimeStateResult, RuntimeStateStore, SharedStateAssignment,
     branch_checkpoint_catalog::BranchCheckpointCatalog,
     published_generation::{Generation, PublishedGenerations},
     replicated_branch_state::{BranchSnapshotCodec, ReplicatedBranchState},
@@ -40,6 +47,146 @@ use super::{
     state_memory,
     state_replication::StateReplicationError,
 };
+
+/// Identifies a stored WASM processor branch save (guest bytes + host-scheduled timeouts).
+/// Its 16-byte length preserves alignment for the rkyv archive that follows.
+const WASM_STATE_HEADER: &[u8; 16] = b"NERVIX WASM SAVE";
+
+/// Maximum nesting depth for the flat WASM save envelope archive.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the WASM save envelope has a fixed shallow struct-and-vec layout"
+    )
+)]
+const WASM_STATE_ARCHIVE_DEPTH: std::num::NonZeroUsize = nonzero_ext::nonzero!(8_usize);
+
+#[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+struct WasmStateEnvelope {
+    guest_bytes: Vec<u8>,
+    next_timeout_handle: i64,
+    timeouts: Vec<StoredWasmTimeout>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+struct StoredWasmTimeout {
+    handle: i64,
+    requested_at: Timestamp,
+    delay_secs: u64,
+    delay_subsec_nanos: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+enum WasmStateEnvelopeIssue {
+    #[error("missing WASM save envelope header")]
+    InvalidHeader,
+    #[error("invalid WASM timeout handle {0}")]
+    InvalidTimeoutHandle(i64),
+    #[error("invalid WASM timeout subsecond nanoseconds {0}")]
+    InvalidSubsecNanos(u32),
+}
+
+/// Encodes one WASM branch's guest bytes and host-scheduled timeouts into the stored payload shape.
+pub(super) fn encode_wasm_state_payload(
+    guest_bytes: &[u8],
+    timeouts: &WasmScheduledTimeouts,
+) -> Vec<u8> {
+    let envelope = WasmStateEnvelope {
+        guest_bytes: guest_bytes.to_vec(),
+        next_timeout_handle: timeouts.next_handle.max(1),
+        timeouts: timeouts
+            .requests
+            .iter()
+            .map(|request| StoredWasmTimeout {
+                handle: request.handle.raw(),
+                requested_at: request.requested_at,
+                delay_secs: request.delay.as_secs(),
+                delay_subsec_nanos: request.delay.subsec_nanos(),
+            })
+            .collect(),
+    };
+    let archive = rkyv::to_bytes::<ArchiveError>(&envelope)
+        .assured("encoding a flat WASM state envelope into memory always succeeds");
+    let capacity = WASM_STATE_HEADER
+        .len()
+        .checked_add(archive.len())
+        .assured("a Vec payload is bounded by isize::MAX and its 16-byte header fits in usize");
+    let mut payload = Vec::with_capacity(capacity);
+    payload.extend_from_slice(WASM_STATE_HEADER);
+    payload.extend_from_slice(&archive);
+    payload
+}
+
+struct DecodedWasmEnvelope {
+    guest_range: Range<usize>,
+    timeouts: WasmScheduledTimeouts,
+}
+
+fn decode_wasm_state_payload(
+    payload: &[u8],
+) -> error_stack::Result<DecodedWasmEnvelope, RuntimePersistenceError> {
+    let archive = payload.strip_prefix(WASM_STATE_HEADER).ok_or_else(|| {
+        Report::new(WasmStateEnvelopeIssue::InvalidHeader)
+            .change_context(RuntimePersistenceError::DecodeState)
+    })?;
+    let mut validator = Validator::new(
+        ArchiveValidator::with_max_depth(archive, Some(WASM_STATE_ARCHIVE_DEPTH)),
+        SharedValidator::new(),
+    );
+    let archived =
+        access_with_context::<ArchivedWasmStateEnvelope, _, ArchiveError>(archive, &mut validator)
+            .change_context(RuntimePersistenceError::DecodeState)?;
+    let next_handle: i64 = archived.next_timeout_handle.into();
+    if next_handle < 1 {
+        return Err(
+            Report::new(WasmStateEnvelopeIssue::InvalidTimeoutHandle(next_handle))
+                .change_context(RuntimePersistenceError::DecodeState),
+        );
+    }
+    let mut requests = Vec::with_capacity(archived.timeouts.len());
+    for stored in archived.timeouts.iter() {
+        let handle: i64 = stored.handle.into();
+        if handle < 1 {
+            return Err(
+                Report::new(WasmStateEnvelopeIssue::InvalidTimeoutHandle(handle))
+                    .change_context(RuntimePersistenceError::DecodeState),
+            );
+        }
+        let subsec_nanos: u32 = stored.delay_subsec_nanos.into();
+        if subsec_nanos >= 1_000_000_000 {
+            return Err(
+                Report::new(WasmStateEnvelopeIssue::InvalidSubsecNanos(subsec_nanos))
+                    .change_context(RuntimePersistenceError::DecodeState),
+            );
+        }
+        let requested_at: Timestamp =
+            rkyv::deserialize::<Timestamp, ArchiveError>(&stored.requested_at)
+                .change_context(RuntimePersistenceError::DecodeState)?;
+        let delay_secs: u64 = stored.delay_secs.into();
+        requests.push(WasmTimeoutRequest {
+            handle: WasmTimeoutHandle::from_raw(handle),
+            requested_at,
+            delay: Duration::new(delay_secs, subsec_nanos),
+        });
+    }
+    let guest_slice = archived.guest_bytes.as_slice();
+    let offset = guest_slice
+        .as_ptr()
+        .addr()
+        .checked_sub(payload.as_ptr().addr())
+        .assured("validated archived guest bytes lie inside the payload buffer");
+    let end = offset
+        .checked_add(guest_slice.len())
+        .assured("validated archived guest bytes end inside the payload buffer");
+    Ok(DecodedWasmEnvelope {
+        guest_range: offset..end,
+        timeouts: WasmScheduledTimeouts {
+            next_handle,
+            requests,
+        },
+    })
+}
 
 /// One branch's guest state on the node that runs the branch.
 ///
@@ -66,11 +213,15 @@ pub(super) enum WasmGuestSave {
     Released,
 }
 
-/// The bytes a guest returned when it saved its state. Everything that reads the save shares them:
-/// a new guest instance, the write to the disk, a description and a backup.
+/// The stored save of one WASM branch: its guest bytes and any host-scheduled timeouts encoded as
+/// one archive. Everything that reads the save shares it: a new guest instance, the write to the
+/// disk, a description and a backup.
 pub(super) struct SavedGuestState {
-    bytes: Vec<u8>,
-    /// The bytes' count in the node's state memory, which ends with the last reader of the save.
+    payload: Vec<u8>,
+    guest_range: Range<usize>,
+    next_timeout_deadline: Option<Timestamp>,
+    has_timeouts: bool,
+    /// The save's count in the node's state memory, which ends with the last reader of the save.
     /// Absent for a state that has no node around it, as a benchmark builds one.
     _counted: Option<HeldBytes>,
 }
@@ -83,10 +234,12 @@ pub(super) struct GuestSave {
     state: Arc<SavedGuestState>,
 }
 
-/// Saved guest state a new guest instance restores, and the revision it was saved at.
+/// Saved guest state and host-scheduled timeouts a new guest instance restores, and the revision
+/// they were saved at.
 pub(super) struct RestorableGuestState<'a> {
     pub(super) revision: u64,
-    pub(super) bytes: &'a [u8],
+    pub(super) bytes: Option<&'a [u8]>,
+    pub(super) timeouts: WasmScheduledTimeouts,
 }
 
 /// One read of a branch's guest state for a state inspection.
@@ -123,23 +276,48 @@ impl fmt::Debug for SavedGuestState {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("SavedGuestState")
-            .field("bytes", &self.bytes.len())
+            .field("payload_bytes", &self.payload.len())
+            .field("guest_bytes", &self.guest_range.len())
+            .field("next_timeout_deadline", &self.next_timeout_deadline)
             .finish_non_exhaustive()
     }
 }
 
 impl SavedGuestState {
-    fn new(bytes: Vec<u8>, line: Option<&HeldLine>) -> Self {
-        let counted = line.map(|line| line.hold(state_memory::slots::<u8>(bytes.capacity())));
-        Self {
-            bytes,
+    fn from_parts(
+        guest_bytes: &[u8],
+        timeouts: &WasmScheduledTimeouts,
+        line: Option<&HeldLine>,
+    ) -> Self {
+        let payload = encode_wasm_state_payload(guest_bytes, timeouts);
+        Self::from_stored(payload, line)
+            .assured("an envelope encoded in memory always decodes cleanly")
+    }
+
+    fn from_stored(
+        payload: Vec<u8>,
+        line: Option<&HeldLine>,
+    ) -> error_stack::Result<Self, RuntimePersistenceError> {
+        let decoded = decode_wasm_state_payload(&payload)?;
+        let next_timeout_deadline = decoded.timeouts.next_deadline();
+        let has_timeouts = !decoded.timeouts.is_empty();
+        let counted = line.map(|line| line.hold(state_memory::slots::<u8>(payload.capacity())));
+        Ok(Self {
+            payload,
+            guest_range: decoded.guest_range,
+            next_timeout_deadline,
+            has_timeouts,
             _counted: counted,
-        }
+        })
+    }
+
+    fn guest_bytes(&self) -> &[u8] {
+        &self.payload[self.guest_range.clone()]
     }
 
     /// The allocation the save keeps in memory.
     fn allocated_bytes(&self) -> u64 {
-        state_memory::slots::<u8>(self.bytes.capacity())
+        state_memory::slots::<u8>(self.payload.capacity())
     }
 }
 
@@ -148,50 +326,75 @@ impl GuestSave {
         self.revision
     }
 
-    pub(super) fn bytes(&self) -> &[u8] {
-        &self.state.bytes
+    /// The guest's own serialized state bytes inside this save, without copying.
+    pub(super) fn guest_bytes(&self) -> &[u8] {
+        self.state.guest_bytes()
     }
 
-    /// The state a new guest instance restores, or `None` when the guest saved no bytes, which
-    /// leaves a new instance nothing to restore.
+    /// The full stored envelope bytes (header, guest bytes, and host-scheduled timeouts) for
+    /// writing to disk or archiving in a backup.
+    pub(super) fn stored_bytes(&self) -> &[u8] {
+        &self.state.payload
+    }
+
+    /// The state and host-scheduled timeouts a new guest instance restores, or `None` when the
+    /// guest saved neither bytes nor pending timeouts.
     pub(super) fn restorable(&self) -> Option<RestorableGuestState<'_>> {
-        if self.state.bytes.is_empty() {
+        let guest_bytes = self.state.guest_bytes();
+        if guest_bytes.is_empty() && !self.state.has_timeouts {
             return None;
         }
+        let decoded = decode_wasm_state_payload(&self.state.payload)
+            .assured("a save held in memory was already validated");
         Some(RestorableGuestState {
             revision: self.revision.get(),
-            bytes: &self.state.bytes,
+            bytes: (!guest_bytes.is_empty()).then_some(guest_bytes),
+            timeouts: decoded.timeouts,
         })
     }
 }
 
 #[cfg(test)]
 impl GuestSave {
-    /// The save of `bytes` at `revision`, which an owner test reads without a branch around it.
+    /// The save of `bytes` at `revision` with no pending timeouts, which an owner test reads
+    /// without a branch around it.
     pub(super) fn saved_at(revision: NonZeroU64, bytes: Vec<u8>) -> Self {
         Self {
             revision,
-            state: Arc::new(SavedGuestState::new(bytes, None)),
+            state: Arc::new(SavedGuestState::from_parts(
+                &bytes,
+                &WasmScheduledTimeouts::default(),
+                None,
+            )),
         }
     }
 }
 
 impl<'a> RestorableGuestState<'a> {
-    /// The guest state a transferred snapshot carries, or `None` when the guest had saved nothing.
-    pub(super) fn of_snapshot(snapshot: &'a PersistedRuntimeStateEntry) -> Option<Self> {
+    /// The guest state and host-scheduled timeouts a transferred snapshot carries, or `None` when
+    /// the guest had saved neither.
+    pub(super) fn of_snapshot(
+        snapshot: &'a PersistedRuntimeStateEntry,
+    ) -> error_stack::Result<Option<Self>, RuntimePersistenceError> {
         if snapshot.payload.is_empty() {
-            return None;
+            return Ok(None);
         }
-        Some(Self {
+        let decoded = decode_wasm_state_payload(&snapshot.payload)?;
+        let guest_bytes = &snapshot.payload[decoded.guest_range];
+        if guest_bytes.is_empty() && decoded.timeouts.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
             revision: snapshot.lsm,
-            bytes: &snapshot.payload,
-        })
+            bytes: (!guest_bytes.is_empty()).then_some(guest_bytes),
+            timeouts: decoded.timeouts,
+        }))
     }
 }
 
 impl AsRef<[u8]> for WritingSave {
     fn as_ref(&self) -> &[u8] {
-        &self.state.bytes
+        &self.state.payload
     }
 }
 
@@ -273,6 +476,7 @@ impl ReplicatedWasmProcessorState {
         assignment: SharedStateAssignment,
     ) -> Self {
         Self::from_checkpoint(placement, initial, assignment, None)
+            .assured("test and benchmark WASM snapshots use the current envelope shape")
     }
 
     /// The guest state of a branch this node starts, as [`Self::from_checkpoint`] reads it from
@@ -282,21 +486,21 @@ impl ReplicatedWasmProcessorState {
         initial: Option<PersistedRuntimeStateEntry>,
         assignment: SharedStateAssignment,
         runtime: &Runtime,
-    ) -> Self {
+    ) -> error_stack::Result<Self, RuntimePersistenceError> {
         let line = state_memory::line(runtime.executor());
         let Self {
             saves,
             latest_save_failed,
-        } = Self::from_checkpoint(placement, initial, assignment, Some(&line));
+        } = Self::from_checkpoint(placement, initial, assignment, Some(&line))?;
         let saves = saves.account(runtime, |generation, memory| {
             if let WasmGuestSave::Held(saved) = &generation.value {
                 memory.add_private(saved.allocated_bytes());
             }
         });
-        Self {
+        Ok(Self {
             saves,
             latest_save_failed,
-        }
+        })
     }
 
     /// A copy at revision zero stands for a guest that has saved nothing: a transfer hands one
@@ -306,11 +510,11 @@ impl ReplicatedWasmProcessorState {
         initial: Option<PersistedRuntimeStateEntry>,
         assignment: SharedStateAssignment,
         line: Option<&HeldLine>,
-    ) -> Self {
+    ) -> error_stack::Result<Self, RuntimePersistenceError> {
         let generations = match initial {
             Some(saved) if saved.lsm > 0 => PublishedGenerations::restored(
                 saved.lsm,
-                WasmGuestSave::Held(Arc::new(SavedGuestState::new(saved.payload, line))),
+                WasmGuestSave::Held(Arc::new(SavedGuestState::from_stored(saved.payload, line)?)),
             ),
             Some(_) | None => PublishedGenerations::restored(0, WasmGuestSave::Nothing),
         };
@@ -318,10 +522,10 @@ impl ReplicatedWasmProcessorState {
             writing: StdArc::new(Mutex::new(())),
             assignment,
         };
-        Self {
+        Ok(Self {
             saves: ReplicatedBranchState::with_codec(placement, generations, codec),
             latest_save_failed: AtomicBool::new(false),
-        }
+        })
     }
 
     /// This state as that of a branch this node owns, with every offered save recorded in
@@ -357,16 +561,41 @@ impl ReplicatedWasmProcessorState {
         self.saves.replication()
     }
 
-    /// Make `bytes`, what the guest returned from a save, the branch's newest save, and return the
-    /// revision it is stamped with. Keeping it is one pointer, not a copy of the guest's buffer.
+    /// Make `bytes`, what the guest returned from a save, the branch's newest save with no
+    /// host-scheduled timeouts, and return the revision it is stamped with.
     pub(super) fn save(&self, bytes: Vec<u8>) -> u64 {
-        let saved = Arc::new(SavedGuestState::new(bytes, self.saves.held_state.as_ref()));
+        self.save_with_timeouts(bytes, &WasmScheduledTimeouts::default())
+    }
+
+    /// Make `bytes` and `timeouts`, the guest's state and pending host-scheduled timeouts after a
+    /// callback, the branch's newest save, and return the revision it is stamped with.
+    pub(super) fn save_with_timeouts(
+        &self,
+        bytes: Vec<u8>,
+        timeouts: &WasmScheduledTimeouts,
+    ) -> u64 {
+        let saved = Arc::new(SavedGuestState::from_parts(
+            &bytes,
+            timeouts,
+            self.saves.held_state.as_ref(),
+        ));
         let revision = self
             .saves
             .generations
             .publish_ahead(WasmGuestSave::Held(saved));
         self.latest_save_failed.store(false, Ordering::Release);
         revision
+    }
+
+    /// The earliest deadline among pending host-scheduled timeouts in the newest save held in
+    /// memory, so a restored branch can wait for a due timeout without instantiating Wasmtime
+    /// until the timeout falls due.
+    pub(super) fn next_timeout_deadline(&self) -> Option<Timestamp> {
+        let newest = self.saves.generations.load();
+        match &newest.value {
+            WasmGuestSave::Held(saved) => saved.next_timeout_deadline,
+            WasmGuestSave::Nothing | WasmGuestSave::Released => None,
+        }
     }
 
     /// Make the newest save of `former`, the state this node kept from when it owned the branch's
@@ -570,7 +799,6 @@ impl ReplicatedWasmProcessorState {
 mod tests {
     use std::time::Duration;
 
-    use meticulous::ResultExt as _;
     use nervix_models::{
         CheckpointLineage, HeldMemoryHolder, ModelKind, ModelName, SchemaFingerprint, Unit,
         WasmStateGenerations, WasmStateResetScope,
@@ -626,7 +854,20 @@ mod tests {
         ReplicatedWasmProcessorState::new(placement(), None, unassigned())
     }
 
-    fn stored_copy(lsm: u64, payload: Vec<u8>) -> PersistedRuntimeStateEntry {
+    fn stored_copy(lsm: u64, guest_bytes: Vec<u8>) -> PersistedRuntimeStateEntry {
+        stored_copy_with_timeouts(lsm, guest_bytes, &WasmScheduledTimeouts::default())
+    }
+
+    fn stored_copy_with_timeouts(
+        lsm: u64,
+        guest_bytes: Vec<u8>,
+        timeouts: &WasmScheduledTimeouts,
+    ) -> PersistedRuntimeStateEntry {
+        let payload = if lsm == 0 && guest_bytes.is_empty() && timeouts.is_empty() {
+            Vec::new()
+        } else {
+            encode_wasm_state_payload(&guest_bytes, timeouts)
+        };
         PersistedRuntimeStateEntry {
             lineage: CheckpointLineage::new(0),
             lsm,
@@ -706,8 +947,9 @@ mod tests {
 
         let saved = newest(&state).assured("a stored copy is the branch's newest save");
         let restorable = saved.restorable().assured("the guest saved three bytes");
-        assert_eq!(restorable.bytes, [9_u8, 8, 7].as_slice());
+        assert_eq!(restorable.bytes, Some([9_u8, 8, 7].as_slice()));
         assert_eq!(restorable.revision, 7);
+        assert!(restorable.timeouts.is_empty());
         assert!(
             !state.saves.generations.holds_unsaved_publication(),
             "the disk already holds what was read from it"
@@ -719,37 +961,86 @@ mod tests {
         );
     }
 
+    /// Host-scheduled timeouts survive a checkpoint round-trip alongside guest bytes, and also
+    /// when a guest saved empty bytes while keeping pending timeouts.
+    #[test]
+    fn host_scheduled_timeouts_survive_checkpoint_roundtrip() {
+        let timeouts = WasmScheduledTimeouts {
+            next_handle: 5,
+            requests: vec![
+                WasmTimeoutRequest {
+                    handle: WasmTimeoutHandle::from_raw(2),
+                    requested_at: Timestamp::from_unix_nanos(1_000_000_000),
+                    delay: Duration::from_secs(20),
+                },
+                WasmTimeoutRequest {
+                    handle: WasmTimeoutHandle::from_raw(4),
+                    requested_at: Timestamp::from_unix_nanos(500_000_000),
+                    delay: Duration::from_secs(10),
+                },
+            ],
+        };
+        let state = fresh();
+        assert_eq!(state.save_with_timeouts(Vec::new(), &timeouts), 1);
+        assert_eq!(
+            state.next_timeout_deadline(),
+            Some(Timestamp::from_unix_nanos(10_500_000_000))
+        );
+        let saved = newest(&state).assured("a timeout-only save is held");
+        let restorable = saved
+            .restorable()
+            .assured("pending host timeouts make an empty-byte save restorable");
+        assert_eq!(restorable.bytes, None);
+        assert_eq!(restorable.timeouts, timeouts);
+
+        let restored = ReplicatedWasmProcessorState::new(
+            placement(),
+            Some(stored_copy_with_timeouts(9, vec![42], &timeouts)),
+            unassigned(),
+        );
+        assert_eq!(
+            restored.next_timeout_deadline(),
+            Some(Timestamp::from_unix_nanos(10_500_000_000))
+        );
+        let restored_save = newest(&restored).assured("restored save is held");
+        let restorable = restored_save
+            .restorable()
+            .assured("restored save has bytes and timeouts");
+        assert_eq!(restorable.bytes, Some([42_u8].as_slice()));
+        assert_eq!(restorable.timeouts, timeouts);
+    }
+
     /// The guest is saved after every callback. Keeping the save for the next guest instance, the
-    /// replicas, an inspection and the disk must not copy the guest's whole buffer each time.
+    /// replicas, an inspection and the disk must not copy the save's buffer each time.
     #[nervix_primitives::test]
     async fn every_reader_of_a_save_shares_the_guests_buffer() {
         let state = fresh();
         let bytes = vec![7_u8; 4_096];
-        let buffer = bytes.as_ptr();
         assert_eq!(state.save(bytes), 1);
 
         let restored = newest(&state).assured("the guest saved once");
-        assert_eq!(restored.bytes().as_ptr(), buffer);
+        let guest_buffer = restored.guest_bytes().as_ptr();
+        let stored_buffer = restored.stored_bytes().as_ptr();
         let inspected = state
             .observe(&[])
             .assured("the branch has not left its unit")
             .newest
             .assured("the guest saved once");
-        assert_eq!(inspected.bytes().as_ptr(), buffer);
+        assert_eq!(inspected.guest_bytes().as_ptr(), guest_buffer);
         let archived = state
             .held_beyond(None)
             .assured("the store holds no copy of the save");
-        assert_eq!(archived.bytes().as_ptr(), buffer);
+        assert_eq!(archived.stored_bytes().as_ptr(), stored_buffer);
         let writing = WritingSave {
             state: restored.state.clone(),
             _permit: state.saves.codec.write_permit().await,
         };
-        assert_eq!(writing.as_ref().as_ptr(), buffer);
+        assert_eq!(writing.as_ref().as_ptr(), stored_buffer);
 
         let next = fresh();
         next.carry_over(&state);
         let carried = newest(&next).assured("the former state held a save");
-        assert_eq!(carried.bytes().as_ptr(), buffer);
+        assert_eq!(carried.guest_bytes().as_ptr(), guest_buffer);
     }
 
     /// A guest that could not save goes on from the save before it, and the failure shows until the
@@ -770,7 +1061,7 @@ mod tests {
         assert!(failed.latest_save_failed);
         assert_eq!(failed.published_revision, NonZeroU64::new(1));
         let kept = newest(&state).assured("the save before the failed one stays");
-        assert_eq!(kept.bytes(), [1_u8].as_slice());
+        assert_eq!(kept.guest_bytes(), [1_u8].as_slice());
 
         assert_eq!(state.save(vec![2]), 2);
         let saved = observed(&state, &[]);
@@ -930,7 +1221,7 @@ mod tests {
         state.leave_memory();
         assert_eq!(state.held_revision(), Some(revision(0, 2)));
         let kept = newest(&state).assured("the disk holds an older save");
-        assert_eq!(kept.bytes(), [2_u8].as_slice());
+        assert_eq!(kept.guest_bytes(), [2_u8].as_slice());
 
         state.saves.generations.record_persisted(2);
         state.leave_memory();
@@ -1007,30 +1298,44 @@ mod tests {
                 .bytes_of(HeldMemoryHolder::State)
         };
         assert_eq!(counted(), Some(0));
+        let capacity_of = |len: usize| {
+            let encoded =
+                encode_wasm_state_payload(&vec![0; len], &WasmScheduledTimeouts::default());
+            state_memory::slots::<u8>(encoded.capacity())
+        };
+        let medium = capacity_of(100);
+        let large = capacity_of(1_000);
+        let small = capacity_of(10);
         let state = ReplicatedWasmProcessorState::counted(
             placement(),
             Some(stored_copy(1, vec![0; 100])),
             unassigned(),
             &runtime,
-        );
-        assert_eq!(counted(), Some(100), "a restored save counts too");
+        )
+        .assured("encoded snapshot decodes");
+        assert_eq!(counted(), Some(medium), "a restored save counts too");
         state.save(vec![0; 1_000]);
-        assert_eq!(counted(), Some(1_000));
+        assert_eq!(counted(), Some(large));
 
         let reading = newest(&state).assured("the guest saved");
         state.save(vec![0; 10]);
-        assert_eq!(counted(), Some(1_010), "the save being read still counts");
-        let next = ReplicatedWasmProcessorState::counted(placement(), None, unassigned(), &runtime);
+        assert_eq!(
+            counted(),
+            Some(large + small),
+            "the save being read still counts"
+        );
+        let next = ReplicatedWasmProcessorState::counted(placement(), None, unassigned(), &runtime)
+            .assured("empty state opens");
         next.carry_over(&state);
         assert_eq!(
             counted(),
-            Some(1_010),
+            Some(large + small),
             "two states that share a save count it once"
         );
         drop(reading);
-        assert_eq!(counted(), Some(10));
+        assert_eq!(counted(), Some(small));
         drop(state);
-        assert_eq!(counted(), Some(10));
+        assert_eq!(counted(), Some(small));
         drop(next);
         assert_eq!(counted(), Some(0));
     }
@@ -1051,7 +1356,7 @@ mod tests {
         next.carry_over(&former);
         assert_eq!(next.held_revision(), Some(revision(1, 1)));
         let kept = newest(&next).assured("the former state held a save");
-        assert_eq!(kept.bytes(), [5_u8].as_slice());
+        assert_eq!(kept.guest_bytes(), [5_u8].as_slice());
         assert!(
             next.saves.generations.is_live_dirty(),
             "the replicas of the new history are owed the save"
@@ -1090,6 +1395,50 @@ mod tests {
         for covering in [revision(1, 2), revision(2, 1)] {
             assert!(state.held_beyond(Some(covering)).is_none());
         }
+    }
+
+    #[test]
+    fn bolero_wasm_state_envelope_roundtrip() {
+        bolero::check!().for_each(|input: &[u8]| {
+            let mut arbitrary =
+                nervix_arbitrary::Arbitrary::new(input, nervix_arbitrary::Domain::Vocabulary);
+            let guest_len = usize::from(arbitrary.entropy().byte() % 64);
+            let mut guest_bytes = Vec::with_capacity(guest_len);
+            for _ in 0..guest_len {
+                guest_bytes.push(arbitrary.entropy().byte());
+            }
+            let timeout_count = usize::from(arbitrary.entropy().byte() % 8);
+            let mut requests = Vec::with_capacity(timeout_count);
+            let mut max_handle = 0_i64;
+            for _ in 0..timeout_count {
+                let raw = i64::from(arbitrary.entropy().byte()).saturating_add(1);
+                max_handle = max_handle.max(raw);
+                let requested_at = Timestamp::from_unix_nanos(arbitrary.entropy().any_i64());
+                let delay_secs = u64::from(arbitrary.entropy().byte());
+                let delay_subsec_nanos = u32::from(arbitrary.entropy().byte()) * 1_000_000;
+                requests.push(WasmTimeoutRequest {
+                    handle: WasmTimeoutHandle::from_raw(raw),
+                    requested_at,
+                    delay: Duration::new(delay_secs, delay_subsec_nanos),
+                });
+            }
+            let next_handle = max_handle
+                .saturating_add(1)
+                .max(i64::from(arbitrary.entropy().byte()).saturating_add(1));
+            let timeouts = WasmScheduledTimeouts {
+                next_handle,
+                requests,
+            };
+            let encoded = encode_wasm_state_payload(&guest_bytes, &timeouts);
+            let decoded =
+                decode_wasm_state_payload(&encoded).assured("encoded envelope must decode");
+            assert_eq!(&encoded[decoded.guest_range], guest_bytes.as_slice());
+            assert_eq!(decoded.timeouts, timeouts);
+            // Arbitrary untrusted bytes must never panic on decode.
+            if let Ok(decoded) = decode_wasm_state_payload(input) {
+                assert!(decoded.guest_range.end <= input.len());
+            }
+        });
     }
 }
 

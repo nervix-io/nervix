@@ -357,7 +357,9 @@ async fn save_wasm_instance(
             return Err(live.module.guest_failure(error, None));
         }
     };
-    state.save(bytes);
+    let timeouts = live.guest.scheduled_timeouts();
+    state.save_with_timeouts(bytes, &timeouts);
+    live.guest.mark_timeouts_saved();
     Ok(())
 }
 

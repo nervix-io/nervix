@@ -601,18 +601,20 @@ as a `state snapshot` failure. Nervix never replaces the newest save with the re
 one, so a recreated instance restores the last save that succeeded. A save is bounded by the host's
 64 MiB guest buffer limit; a larger state fails the save the same way.
 
-Guest state holds computation state only. Everything an instance uses to execute belongs to that
-instance and is never saved:
+Guest state holds computation state only. Execution state that belongs only to one live instance is
+never saved:
 
 - input the guest still buffers, together with its ACK tokens, row sidecars, and input-column
   references;
 - output groups the guest has not emitted yet;
-- timeout handles, which the host issues per instance;
 - error state the guest latched.
 
-A recreated instance therefore starts without buffered input, pending output, error state, or
-pending timeouts. A guest releases buffered input from `nervix_flush` before a handoff, and a guest
-whose restored state needs a timer requests it again from its next input or timeout callback.
+Host-scheduled timeouts requested through `nervix_timeout_after_nanos` are persisted by Nervix
+alongside the guest's saved bytes in the branch's save envelope. A recreated or moved instance
+therefore starts without buffered input, pending output, or latched error state, while its pending
+host-scheduled timeouts and next handle counter are restored by the host and follow the domain clock
+without requiring another input. A guest releases buffered input from `nervix_flush` before a
+handoff.
 
 Keep `nervix_load_state` strict about what it restores. Save what a restore needs to validate the
 state, such as the branch configuration it was taken under, and reject state that does not match
@@ -996,11 +998,12 @@ After any successful timeout callback, the host repeatedly calls
 columns work identically in timeout output. Input-column references remain
 valid while their source token is live.
 
-Timeout handles belong to the branch that requested them. A recreated
-instance starts without pending timeouts and never receives a handle issued to
-an earlier instance. A [guest-requested reset](#guest-requested-reset) drops the instance that
-asked together with every timeout it had requested, so no old handle survives into the new
-lifetime.
+Timeout handles belong to the branch that requested them. Nervix persists pending host-scheduled
+timeouts and the branch's next timeout handle counter alongside the guest's saved state, so a
+recreated or moved branch restores its pending timeouts on the domain clock and fires each due
+timeout once without waiting for another input. A [guest-requested reset](#guest-requested-reset)
+drops the instance that asked together with every timeout it had requested, so no old handle
+survives into the new lifetime.
 
 ## Quiesce Flush
 

@@ -66,6 +66,8 @@ const WAIT_FIELD: &str = "wait";
 const TOTAL_WAIT_FIELD: &str = "total_wait";
 /// The input field whose amounts a summarizing guest totals.
 const AMOUNT_FIELD: &str = "amount";
+/// Optional input field overriding the period length in seconds for period summaries.
+const PERIOD_SECS_FIELD: &str = "period_secs";
 /// The destination field of the summary row that reports a summarizing guest's total.
 const TOTAL_FIELD: &str = "total";
 /// The destination field of the summary row that reports the total of one period.
@@ -171,10 +173,11 @@ impl EvenRowFilter {
             .as_mut()
             .ok_or_else(|| Report::new(GuestError::NotInitialized))?;
         summary.total = add_amounts(summary.total, &input, amount_column)?;
+        let period = period_duration(&input, ctx.branch().input_schema())?;
         let timeout = match summary.reports {
             SummaryReports::WhileRunning => Some(FLUSH_TIMEOUT),
             SummaryReports::AtPeriodEnd if summary.unreported => None,
-            SummaryReports::AtPeriodEnd => Some(PERIOD),
+            SummaryReports::AtPeriodEnd => Some(period),
         };
         summary.unreported = true;
         self.processed_rows = self
@@ -528,13 +531,47 @@ fn summary_for(branch: &BranchContext, total: i64) -> Option<Summary> {
         .any(|field| field.name == PERIOD_TOTAL_FIELD);
     Some(Summary {
         total,
-        unreported: false,
+        unreported: reports_periods && total != 0,
         reports: if reports_periods {
             SummaryReports::AtPeriodEnd
         } else {
             SummaryReports::WhileRunning
         },
     })
+}
+
+/// The period duration for an `AtPeriodEnd` summary, overridden by an optional positive
+/// `period_secs` (`I64`) input column when present, otherwise [`PERIOD`].
+fn period_duration(
+    input: &InputBatch,
+    input_schema: &ProcessorSchema,
+) -> Result<Duration, GuestError> {
+    let Some(column) = input_schema
+        .fields
+        .iter()
+        .position(|field| field.name == PERIOD_SECS_FIELD && field.ty == ProcessorType::I64)
+    else {
+        return Ok(PERIOD);
+    };
+    for batch in input.batches() {
+        let secs = batch
+            .column(column)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| {
+                Report::new(GuestError::ArrowIpc(ArrowError::SchemaError(format!(
+                    "input field '{PERIOD_SECS_FIELD}' is not an I64 column"
+                ))))
+            })?;
+        for value in secs.iter().flatten() {
+            if let Ok(positive) = u64::try_from(value)
+                && positive > 0
+            {
+                return Ok(Duration::from_secs(positive));
+            }
+        }
+    }
+    Ok(PERIOD)
 }
 
 /// `total` plus the amount of every row of `input`; a row without an amount adds nothing.

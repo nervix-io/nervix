@@ -20,6 +20,7 @@
     nervix::layer(data_plane, reason = "carries a unit's course to its branches")
 )]
 
+use meticulous::OptionExt as _;
 use nervix_models::ModelKind;
 use nervix_primitives::sync::watch;
 
@@ -179,14 +180,37 @@ impl OwedResults {
     }
 }
 
+/// Per-branch rest state for a timed processor (`WindowProcessor` or `WasmProcessor`) during a
+/// partition transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum BranchMoveRest {
+    /// The transition is active and this branch still belongs to its unit's partition.
+    Active,
+    /// The branch's own partition gave the key away or its release is in flight, so timed results
+    /// stay in state (`UnitCourse::HandedOver`) for the new partition's unit.
+    Resting,
+    /// The partition transition retired; this branch runs normally and no longer watches rest
+    /// updates or re-checks its partition table before timers.
+    Retired,
+}
+
 /// The course of its unit, as one branch follows it.
 ///
 /// A reorderer releases the rows it holds as soon as their key ends, so its branch waits for every
 /// change. Any other branch reads the course as it acts, and waits for a change only while its unit
-/// does not run on, when results it leaves can become its own again.
+/// does not run on, when results it leaves can become its own again, or while a partition
+/// transition can rest this individual branch after its partition gives it away.
 pub(in crate::runtime) struct BranchCourse {
     unit: watch::Receiver<UnitCourse>,
-    /// The course the branch read last.
+    /// Optional per-branch rest signal published by the unit supervisor when this branch's
+    /// partition gives it away during a partition transition. While resting on a running unit,
+    /// the effective course is [`UnitCourse::HandedOver`] so timed results stay in state for the
+    /// new partition's unit.
+    branch_rests: Option<watch::Receiver<BranchMoveRest>>,
+    /// Whether this branch is currently resting (either from `branch_rests` or set locally right
+    /// before a due timer saw that its own partition no longer holds it).
+    resting: bool,
+    /// The effective course the branch read last.
     latest: UnitCourse,
     /// Whether the unit's handle can still publish a change. A context without a unit, as a test
     /// builds, has no publisher, and its course never changes.
@@ -195,18 +219,64 @@ pub(in crate::runtime) struct BranchCourse {
 }
 
 impl BranchCourse {
+    fn effective(unit: UnitCourse, resting: bool) -> UnitCourse {
+        if resting && unit == UnitCourse::RunsOn {
+            UnitCourse::HandedOver
+        } else {
+            unit
+        }
+    }
+
     /// The course a branch of a unit of `kind` follows, whose handle publishes it to `unit`.
-    pub(in crate::runtime) fn follow(
+    #[cfg(test)]
+    pub(in crate::runtime) fn follow(unit: watch::Receiver<UnitCourse>, kind: ModelKind) -> Self {
+        Self::follow_with_rest(unit, kind, None)
+    }
+
+    /// The course a branch of a unit of `kind` follows, combining the unit course `unit` with an
+    /// optional per-branch `branch_rests` signal during a partition transition.
+    pub(in crate::runtime) fn follow_with_rest(
         mut unit: watch::Receiver<UnitCourse>,
         kind: ModelKind,
+        mut branch_rests: Option<watch::Receiver<BranchMoveRest>>,
     ) -> Self {
-        let latest = UnitCourse::observe(&mut unit);
+        let unit_course = UnitCourse::observe(&mut unit);
+        let resting = match branch_rests.as_mut() {
+            Some(rest) => {
+                let state = *rest.borrow_and_update();
+                match state {
+                    BranchMoveRest::Active => false,
+                    BranchMoveRest::Resting => true,
+                    BranchMoveRest::Retired => {
+                        branch_rests = None;
+                        false
+                    }
+                }
+            }
+            None => false,
+        };
+        let latest = Self::effective(unit_course, resting);
         Self {
             unit,
+            branch_rests,
+            resting,
             latest,
             is_published: true,
             waits_for_every_change: kind == ModelKind::Reorderer,
         }
+    }
+
+    /// Whether this branch still participates in an active partition transition rest watch.
+    pub(in crate::runtime) fn has_move_rest(&self) -> bool {
+        self.branch_rests.is_some()
+    }
+
+    /// Marks this branch as resting locally until its unit supervisor publishes an update (for
+    /// example, right before a due timer when a fresh read of the own partition table shows the
+    /// partition already gave the branch away).
+    pub(in crate::runtime) fn rest_locally(&mut self) {
+        self.resting = true;
+        self.latest = Self::effective(UnitCourse::current(&self.unit), true);
     }
 
     /// The course the branch read last.
@@ -217,23 +287,90 @@ impl BranchCourse {
     /// Reads the course the unit is on now, as the branch does when it acts. A change it finds still
     /// wakes a branch that waits for one.
     pub(in crate::runtime) fn read(&mut self) -> UnitCourse {
-        self.latest = UnitCourse::current(&self.unit);
+        let unit_course = UnitCourse::current(&self.unit);
+        let resting = match self.branch_rests.as_ref() {
+            Some(rest) => {
+                let current = rest.borrow();
+                match *current {
+                    BranchMoveRest::Resting => true,
+                    BranchMoveRest::Active => {
+                        if current.has_changed() {
+                            false
+                        } else {
+                            self.resting
+                        }
+                    }
+                    BranchMoveRest::Retired => false,
+                }
+            }
+            None => self.resting,
+        };
+        self.resting = resting;
+        self.latest = Self::effective(unit_course, resting);
         self.latest
     }
 
     /// Whether the branch waits for the next change beside its other events.
     pub(in crate::runtime) fn awaits_change(&self) -> bool {
-        self.is_published && (self.waits_for_every_change || self.latest != UnitCourse::RunsOn)
+        (self.is_published && (self.waits_for_every_change || self.latest != UnitCourse::RunsOn))
+            || self.branch_rests.is_some()
+    }
+
+    fn observe_move_rest(&mut self) {
+        let state = match self.branch_rests.as_mut() {
+            Some(rest) => *rest.borrow_and_update(),
+            None => return,
+        };
+        match state {
+            BranchMoveRest::Active => self.resting = false,
+            BranchMoveRest::Resting => self.resting = true,
+            BranchMoveRest::Retired => {
+                self.resting = false;
+                self.branch_rests = None;
+            }
+        }
     }
 
     /// Waits for the next change and reads it, or answers nothing once no change can come any more.
     pub(in crate::runtime) async fn changed(&mut self) -> Option<UnitCourse> {
-        if self.unit.changed().await.is_err() {
-            self.is_published = false;
+        let unit_open = self.is_published;
+        let rest_open = self.branch_rests.is_some();
+        if !unit_open && !rest_open {
             return None;
         }
-        self.latest = UnitCourse::observe(&mut self.unit);
-        Some(self.latest)
+        nervix_primitives::select! {
+            result = self.unit.changed(), if unit_open => {
+                if result.is_err() {
+                    self.is_published = false;
+                    if self.branch_rests.is_none() {
+                        return None;
+                    }
+                    return Some(self.latest);
+                }
+                let unit_course = UnitCourse::observe(&mut self.unit);
+                self.observe_move_rest();
+                self.latest = Self::effective(unit_course, self.resting);
+                Some(self.latest)
+            }
+            result = async {
+                self.branch_rests
+                    .as_mut()
+                    .assured("this select arm only runs while branch_rests is present")
+                    .changed()
+                    .await
+            }, if rest_open => {
+                if result.is_err() {
+                    self.branch_rests = None;
+                    if !self.is_published {
+                        return None;
+                    }
+                    return Some(self.latest);
+                }
+                self.observe_move_rest();
+                self.latest = Self::effective(UnitCourse::current(&self.unit), self.resting);
+                Some(self.latest)
+            }
+        }
     }
 }
 
@@ -244,7 +381,6 @@ impl BranchCourse {
 )]
 mod tests {
     use futures_util::FutureExt as _;
-    use meticulous::OptionExt as _;
 
     use super::*;
 
@@ -387,5 +523,64 @@ mod tests {
         assert_eq!(course.changed().await, None);
         assert!(!course.awaits_change());
         assert_eq!(course.latest(), UnitCourse::Ends);
+    }
+
+    /// A branch with a per-branch rest signal maps `RunsOn` to `HandedOver` while resting, wakes
+    /// immediately on rest and un-rest transitions, preserves non-`RunsOn` unit courses, and drops
+    /// its transition watch once the transition retires.
+    #[nervix_primitives::test]
+    async fn a_resting_branch_behaves_as_handed_over_until_it_resumes() {
+        let (unit_tx, unit_rx) = watch::channel(UnitCourse::RunsOn);
+        let (rest_tx, rest_rx) = watch::channel(BranchMoveRest::Active);
+        let mut course =
+            BranchCourse::follow_with_rest(unit_rx, ModelKind::WindowProcessor, Some(rest_rx));
+        assert_eq!(course.latest(), UnitCourse::RunsOn);
+        assert!(course.has_move_rest());
+        assert!(course.awaits_change());
+
+        rest_tx.send_replace(BranchMoveRest::Resting);
+        assert_eq!(
+            course
+                .changed()
+                .now_or_never()
+                .assured("resting wakes the branch immediately"),
+            Some(UnitCourse::HandedOver)
+        );
+        assert_eq!(course.read(), UnitCourse::HandedOver);
+
+        UnitCourse::Dropped.publish(&unit_tx);
+        assert_eq!(
+            course
+                .changed()
+                .now_or_never()
+                .assured("unit drop still overrides resting"),
+            Some(UnitCourse::Dropped)
+        );
+
+        UnitCourse::RunsOn.publish(&unit_tx);
+        assert_eq!(course.read(), UnitCourse::HandedOver);
+
+        rest_tx.send_replace(BranchMoveRest::Active);
+        assert_eq!(
+            course
+                .changed()
+                .now_or_never()
+                .assured("un-resting wakes the branch immediately"),
+            Some(UnitCourse::RunsOn)
+        );
+
+        course.rest_locally();
+        assert_eq!(course.read(), UnitCourse::HandedOver);
+
+        rest_tx.send_replace(BranchMoveRest::Retired);
+        assert_eq!(
+            course
+                .changed()
+                .now_or_never()
+                .assured("transition retirement wakes the branch and ends its rest"),
+            Some(UnitCourse::RunsOn)
+        );
+        assert!(!course.has_move_rest());
+        assert!(!course.awaits_change());
     }
 }

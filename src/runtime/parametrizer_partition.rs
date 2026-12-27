@@ -169,6 +169,23 @@ enum FormerPartitionForget {
     Withheld,
 }
 
+/// Whether `incoming` should replace `stored` as the branch's recorded inherited origin.
+///
+/// An older-epoch record (for example a window or WASM timer result produced by a pre-growth
+/// branch) must never downgrade a branch's recorded origin from a newer partition epoch back to an
+/// earlier epoch, which would make `table_word` treat a confirmed branch as still pending and keep
+/// the partition transition from retiring.
+fn updates_inherited_origin(
+    stored: Option<nervix_models::InheritedPartitionOrigin>,
+    incoming: Option<nervix_models::InheritedPartitionOrigin>,
+) -> bool {
+    match (stored, incoming) {
+        (Some(stored), Some(incoming)) => stored != incoming && incoming.epoch >= stored.epoch,
+        (None, Some(_)) => true,
+        (_, None) => false,
+    }
+}
+
 impl ParametrizerPartition {
     fn refresh_activity(&mut self, key: &BranchKey, at: Timestamp) {
         if self
@@ -444,10 +461,9 @@ impl ParametrizerPartition {
         let key = ordered.key().clone();
         let present = self.registry.contains_key(&key);
         let origin_changed = present
-            && self
-                .registry
-                .stored_key(&key)
-                .is_some_and(|stored| stored.inherited_origin() != key.inherited_origin());
+            && self.registry.stored_key(&key).is_some_and(|stored| {
+                updates_inherited_origin(stored.inherited_origin(), key.inherited_origin())
+            });
         if origin_changed {
             // An inherited key may arrive from a new external shard without changing its
             // branch identity. Its current origin must survive a checkpoint and handoff.
@@ -579,10 +595,9 @@ impl ParametrizerPartition {
             .registry
             .last_activity_of(key)
             .is_some_and(|last| last <= at)
-            && self
-                .registry
-                .stored_key(key)
-                .is_some_and(|stored| stored.inherited_origin() != key.inherited_origin());
+            && self.registry.stored_key(key).is_some_and(|stored| {
+                updates_inherited_origin(stored.inherited_origin(), key.inherited_origin())
+            });
         if origin_changed {
             self.registry.replace_key(key.clone());
             let ordered = self

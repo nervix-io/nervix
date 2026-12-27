@@ -56,9 +56,10 @@ pub trait Processor: Sized {
     /// needs to continue, such as counters, aggregates, or open windows. The SDK stores the bytes
     /// in the guest snapshot and hands them back to [`Processor::restore`].
     ///
-    /// Never serialize execution state. Buffered [`InputBatch`]es with their ACK sidecars, output
-    /// envelopes the processor has not emitted, and [`TimeoutHandle`]s belong to the live instance
-    /// and mean nothing to one created later.
+    /// Never serialize execution state. Buffered [`InputBatch`]es with their ACK sidecars and output
+    /// envelopes the processor has not emitted belong to the live instance and mean nothing to one
+    /// created later. Pending host-scheduled timeouts (`ctx.timeout_after`) are persisted and
+    /// restored by Nervix automatically alongside the guest state bytes.
     ///
     /// Return an error when the state cannot be serialized: the host reports the failed save,
     /// refuses the inputs the callback decided, and starts the branch's next instance from the
@@ -74,8 +75,9 @@ pub trait Processor: Sized {
     /// default restores only stateless processors and rejects non-empty state instead of silently
     /// dropping it.
     ///
-    /// The restored instance starts without error state and without pending timeouts. Request any
-    /// timeout the restored state needs from the next callback that receives a [`GuestContext`].
+    /// The restored instance starts without error state. Pending host-scheduled timeouts from the
+    /// saved branch state are restored automatically by Nervix with their original handles and
+    /// deadlines and continue following the domain clock without waiting for another input record.
     ///
     /// Returning an error is the processor's verdict that the saved application
     /// state cannot be restored: the SDK reports it to the host as a rejected

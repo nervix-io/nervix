@@ -79,7 +79,8 @@ impl WasmRestoreProof<'_> {
                 .await
                 .change_context_lazy(restore)?;
             let (snapshot, _charge) = read_copy().await.change_context_lazy(restore)?;
-            let saved = RestorableGuestState::of_snapshot(&snapshot);
+            let saved =
+                RestorableGuestState::of_snapshot(&snapshot).change_context_lazy(restore)?;
             let proved = compiled
                 .instantiate_branch(
                     &allowance,
@@ -410,7 +411,7 @@ impl Runtime {
         let catalog = self.branch_checkpoint_catalog(&placement);
         let assignment = self.state_assignment_for_unit(&placement.unit_ref());
         let state = Arc::new(
-            ReplicatedWasmProcessorState::counted(placement.clone(), initial, assignment, self)
+            ReplicatedWasmProcessorState::counted(placement.clone(), initial, assignment, self)?
                 .cataloged(&catalog),
         );
         if let Some(former) = &resident {
@@ -453,7 +454,10 @@ mod tests {
         PersistedRuntimeStateEntry {
             lineage: nervix_models::CheckpointLineage::new(0),
             lsm: 3,
-            payload: b"saved counters".to_vec(),
+            payload: crate::runtime::wasm_state::encode_wasm_state_payload(
+                b"saved counters",
+                &nervix_wasm::WasmScheduledTimeouts::default(),
+            ),
         }
     }
 

@@ -179,6 +179,57 @@ fn refuse_unsettled_input(input: ProcessorBranchInput) {
     input.return_to_source("the processor unit stopped before its key's claim settled");
 }
 
+/// Rests timed branches (`WindowProcessor` / `WasmProcessor`) whose own partition gave their key
+/// away during a partition transition, prompts the new partition's unit to claim them right away,
+/// and un-rests any branch whose own partition holds its incarnation again.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        lifecycle,
+        reason = "updates per-branch rest and starts at most one deduplicated prompt handover per \
+                  moved timed branch when the own partition table updates during a partition \
+                  transition"
+    )
+)]
+fn sync_moved_timed_branches(
+    context: &ProcessorRuntimeContext,
+    template: &BranchTemplate,
+    instances: &ProcessorBranches,
+    mut moves: Option<&mut ProcessorPartitionMoves>,
+) {
+    if !template.owner.node.kind.starts_results_in_time() {
+        return;
+    }
+    let Some(transition) = template.partition_transition.as_ref() else {
+        return;
+    };
+    for (key, slot) in instances.branches() {
+        let (Some(key), Some(branch)) = (key.as_ref(), slot.live()) else {
+            continue;
+        };
+        let Some(incarnation) = instances.incarnation_of(&Some(key.clone())) else {
+            continue;
+        };
+        match context.runtime_handle.own_partition_holds_branch(
+            &context.domain,
+            transition,
+            key,
+            incarnation,
+        ) {
+            Some(true) => branch.set_resting(false),
+            Some(false) => {
+                branch.set_resting(true);
+                if let Some(moves) = moves.as_deref_mut()
+                    && branch.try_begin_prompt_handover()
+                {
+                    moves.prompt_handover_timed_branch(context, key.clone(), incarnation);
+                }
+            }
+            None => {}
+        }
+    }
+}
+
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -498,7 +549,10 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         // The holder of a key the unit had claimed may not have heard that it can
                         // forget the key. The unit tells it once its partition's table names the
                         // branch here, which this comparison finds out.
-                        if begun.may_owe_forgets() {
+                        if begun.may_owe_forgets()
+                            || (template.owner.node.kind.starts_results_in_time()
+                                && begun.holds_misplaced())
+                        {
                             owner_removal_due = true;
                         }
                         if begun.holds_misplaced() {
@@ -555,6 +609,20 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             if let Some(parametrizer) = template.parametrizer.as_ref()
                 && confirmation.own_list_decides()
             {
+                // For timed processors in a partition transition, rest any branch whose own
+                // partition already gave it away and prompt the new partition to claim it right
+                // away, before comparing stale entries.
+                nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "a moved timed branch is rested and prompted for handover once per partition \
+                     transition when the own partition table updates",
+                    sync_moved_timed_branches(
+                        &restore_context,
+                        &template,
+                        &instances,
+                        moves.as_mut()
+                    )
+                );
                 // The lifecycle snapshot keeps incarnation metadata beside each key. Consume it
                 // while stops mutate the live registry; no second branch-key list is needed.
                 let entries = instances.snapshot_entries();
@@ -578,12 +646,10 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         ListedLifetime::Unnamed => {}
                     }
                     // While a claim waits for its stored lifecycle, none of its key's input ran
-                    // yet, and ending its branch would lose the state it brought. A table that
-                    // does not name the key can have missed a publication: the key's first input
-                    // reads it again from the partition's owner, and the unit then compares the
-                    // branch once more.
-                    if let Some(moves) = moves.as_ref()
-                        && moves.holds_input_of(&key)
+                    // yet, and ending its branch would lose the state it brought.
+                    if moves
+                        .as_ref()
+                        .is_some_and(|moves| moves.holds_input_of(&key))
                     {
                         return None;
                     }
@@ -1351,6 +1417,11 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     // parked begins its key here, in arrival order. A claimant still in the
                     // transition elsewhere is told this unit is not ready until it retires too.
                     Arc::make_mut(&mut template).partition_transition = None;
+                    for (_, slot) in instances.branches() {
+                        if let Some(branch) = slot.live() {
+                            branch.retire_transition_rest();
+                        }
+                    }
                     // Without claims the supervisor keeps no sender of its own commands, so they
                     // close with its handle as any supervisor's do.
                     claim_reports = None;
@@ -1452,6 +1523,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     let Some(moves_in_progress) = moves.as_mut() else {
                         continue;
                     };
+                    if matches!(claim, ClaimProgress::PromptHandoverEnded { .. }) {
+                        owner_removal_due = true;
+                    }
                     // This unit cannot tell any more where the state of the branch is that a
                     // statement looks for. The statement sees its lookup dropped and waits for the
                     // unit's end.

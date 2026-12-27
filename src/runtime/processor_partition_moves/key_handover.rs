@@ -98,6 +98,38 @@ impl ProcessorPartitionMoves {
         nervix_primitives::task::spawn(wait);
     }
 
+    /// Prompts the new partition's unit to claim a timed branch (`WindowProcessor` or
+    /// `WasmProcessor`) as soon as this unit's own partition gives `key` away, without waiting for
+    /// the next branch expiration scan or for another customer record. The caller deduplicates per
+    /// branch via [`ProcessorBranchTask::try_begin_prompt_handover`].
+    pub(in crate::runtime) fn prompt_handover_timed_branch(
+        &mut self,
+        context: &ProcessorRuntimeContext,
+        key: BranchKey,
+        incarnation: u64,
+    ) {
+        let handover = KeyHandover::new(
+            context.runtime_handle.clone(),
+            Arc::clone(&self.handovers),
+            key.clone(),
+            HeldCopy::Branch(incarnation),
+        );
+        let commands = self.commands.clone();
+        let wait = self
+            .builds
+            .child_token()
+            .run_until_cancelled_owned(async move {
+                drop(handover.hand_over_moved_branch().await);
+                commands
+                    .send(ProcessorNodeCommand::PartitionClaim(
+                        ClaimProgress::PromptHandoverEnded { key },
+                    ))
+                    .await
+                    .means_shutdown("processor unit awaiting prompt hand-over of a timed branch");
+            });
+        nervix_primitives::task::spawn(wait);
+    }
+
     /// Takes over a key whose holder keeps the key's further input waiting until this unit has the
     /// branch and the holder has forgotten its copy. The claim is one that input waits for, so it
     /// goes on until it settles, and the forget that follows it is one that input waits for too.

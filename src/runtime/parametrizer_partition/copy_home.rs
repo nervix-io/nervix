@@ -441,6 +441,119 @@ impl Runtime {
             TableWord::Pending(entry.incarnation)
         }
     }
+
+    /// Whether this unit's own partition table still holds `key` at `incarnation` without draining
+    /// it (`Placed` or `Pending`). Returns `None` while the own partition's table is unread.
+    pub(in crate::runtime) fn own_partition_holds_branch(
+        &self,
+        domain: &DomainName,
+        transition: &UnitPartitionTransition,
+        key: &BranchKey,
+        incarnation: u64,
+    ) -> Option<bool> {
+        match self.table_word(domain, transition, transition.unit, key) {
+            TableWord::Unread => None,
+            TableWord::Placed(held) | TableWord::Pending(held) => Some(held == incarnation),
+            TableWord::GivenAway(_) | TableWord::Nothing => Some(false),
+        }
+    }
+
+    /// Whether this unit's own partition is currently giving away `key` at `incarnation`
+    /// (`draining = true`) while the claimant partition has not yet finished claiming and having
+    /// it forgotten.
+    pub(in crate::runtime) fn own_partition_is_giving_away(
+        &self,
+        domain: &DomainName,
+        transition: &UnitPartitionTransition,
+        key: &BranchKey,
+        incarnation: u64,
+    ) -> bool {
+        self.table_word(domain, transition, transition.unit, key)
+            == TableWord::GivenAway(incarnation)
+    }
+
+    /// Refreshes this unit's own partition branch table from its owner (read-only, never reporting
+    /// activity) before firing a due timer during a partition transition.
+    pub(in crate::runtime) async fn refresh_own_partition_table(
+        &self,
+        domain: &DomainName,
+        transition: &UnitPartitionTransition,
+    ) -> error_stack::Result<(), BranchOwnershipError> {
+        let service =
+            self.branch_partition_service(&transition.partition_of(domain, transition.unit))?;
+        if self.inner.remote_dispatcher.load_full().is_none() {
+            return Ok(());
+        }
+        self.refresh_view_of(&service).await
+    }
+
+    /// Refreshes every other partition's branch table in `transition` from its owner so a stale
+    /// cached view on a follower node cannot hide a recently placed moved branch.
+    pub(in crate::runtime) async fn refresh_other_tables(
+        &self,
+        domain: &DomainName,
+        transition: &UnitPartitionTransition,
+        key: &BranchKey,
+    ) {
+        let mut others = transition.partitions_for(key);
+        others.retain(|unit| *unit != transition.unit);
+        for unit in others {
+            nervix_primitives::task::consume_budget().await;
+            if let Err(error) = self.read_table(domain, transition, unit).await {
+                debug!(
+                    domain = domain.as_str(),
+                    parametrizer = transition.parametrizer.as_str(),
+                    ?unit,
+                    error = %format_args!("{error:#}"),
+                    "a peer partition's branch table could not be refreshed"
+                );
+            }
+        }
+    }
+
+    /// Resolves a moved pre-transition branch for an in-flight batch that left a former partition
+    /// right before its key moved to another partition. Returns the moved branch's current key
+    /// (carrying the new partition's origin) and live branch info when another partition of
+    /// `transition` holds a pre-transition incarnation of `key`.
+    pub(in crate::runtime) async fn moved_branch_for_former_origin(
+        &self,
+        domain: &DomainName,
+        transition: &UnitPartitionTransition,
+        key: &BranchKey,
+    ) -> Option<(BranchKey, LiveBranch)> {
+        let begun_now = EpochLifetimes::of(transition.epoch);
+        if let Some(found) = self.find_placed_former_branch(domain, transition, key, begun_now) {
+            return Some(found);
+        }
+        self.refresh_other_tables(domain, transition, key).await;
+        self.find_placed_former_branch(domain, transition, key, begun_now)
+    }
+
+    fn find_placed_former_branch(
+        &self,
+        domain: &DomainName,
+        transition: &UnitPartitionTransition,
+        key: &BranchKey,
+        begun_now: EpochLifetimes,
+    ) -> Option<(BranchKey, LiveBranch)> {
+        let mut others = transition.partitions_for(key);
+        others.retain(|unit| *unit != transition.unit);
+        let mut found = None;
+        for unit in others {
+            if let TableWord::Placed(incarnation) = self.table_word(domain, transition, unit, key)
+                && !begun_now.include(incarnation)
+            {
+                if found.is_some() {
+                    return None;
+                }
+                let in_use = self.key_in_use(domain, transition, unit, key)?;
+                let subject = transition.partition_of(domain, unit);
+                let live = self.viewed_live_branch(&subject, &in_use.key).ok()??;
+                found = Some((in_use.key, live));
+            }
+        }
+        found
+    }
 }
 
 impl UnitPartitionTransition {
@@ -661,5 +774,80 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[nervix_primitives::test]
+    async fn own_partition_holds_and_moved_branch_for_former_origin_track_takeover() {
+        let runtime = Runtime::default();
+        let domain = DomainName::parse("default").expect("valid domain");
+        let parametrizer = ParametrizerName::parse("by_tenant").expect("valid parametrizer");
+        let owner = ClusterNodeName::parse("node-1").expect("valid owner");
+        let epoch1 = PartitionEpochNumber::FIRST;
+        let epoch2 = epoch1.next();
+        let inherited = |count| {
+            RelayPartitioning::of_partitions(
+                nervix_models::ResolvedParametrizerPartitions::Inherited(
+                    std::num::NonZeroU16::new(count).expect("positive partition count"),
+                ),
+            )
+        };
+        let transition = UnitPartitionTransition {
+            parametrizer: parametrizer.clone(),
+            epoch: epoch2,
+            current: inherited(2),
+            previous: inherited(1),
+            holding: Default::default(),
+            unit: Unit::partition(0),
+        };
+        let key_old = crate::runtime::test_fixtures::inherited_tenant_key("alpha", 0, epoch1);
+        let key_new = crate::runtime::test_fixtures::inherited_tenant_key("alpha", 1, epoch2);
+
+        let own = runtime.install_test_branch_partition_of_epoch(
+            &domain,
+            &parametrizer,
+            Unit::partition(0),
+            epoch2,
+            owner.clone(),
+        );
+        let peer = runtime.install_test_branch_partition_of_epoch(
+            &domain,
+            &parametrizer,
+            Unit::partition(1),
+            epoch2,
+            owner,
+        );
+        own.replace(1, Some((key_old.clone(), 5)));
+        peer.replace(1, None);
+
+        assert_eq!(
+            runtime.own_partition_holds_branch(&domain, &transition, &key_old, 5),
+            Some(true)
+        );
+        assert!(!runtime.own_partition_is_giving_away(&domain, &transition, &key_old, 5));
+
+        own.publish(2, [(key_old.clone(), 5, BranchDecisionKind::Drain)]);
+        assert_eq!(
+            runtime.own_partition_holds_branch(&domain, &transition, &key_old, 5),
+            Some(false)
+        );
+        assert!(runtime.own_partition_is_giving_away(&domain, &transition, &key_old, 5));
+
+        peer.replace(2, Some((key_new.clone(), 5)));
+        own.publish(3, [(key_old.clone(), 5, BranchDecisionKind::Remove)]);
+        assert!(!runtime.own_partition_is_giving_away(&domain, &transition, &key_old, 5));
+
+        let (resolved_key, live) = runtime
+            .moved_branch_for_former_origin(&domain, &transition, &key_old)
+            .await
+            .expect("moved pre-transition incarnation must resolve in peer partition");
+        assert_eq!(
+            resolved_key.inherited_origin().map(|o| o.unit),
+            Some(Unit::partition(1))
+        );
+        assert_eq!(
+            resolved_key.inherited_origin().map(|o| o.epoch),
+            Some(epoch2)
+        );
+        assert_eq!(live.incarnation, 5);
     }
 }

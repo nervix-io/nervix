@@ -639,10 +639,11 @@ impl RelayProcessorNode {
     /// what is due, so a window that ends or rests sends nothing itself: sent by both, the result
     /// would arrive twice, and sent into relays that end too, never.
     ///
-    /// A guest keeps its totals in its state, but never a timeout it requested: the guest that goes
-    /// on requests it again. After a move copied the state, nothing that another callback did would
-    /// reach that guest. While its domain rests, a guest is still called at its timeouts as long as a
-    /// source waits for an input it has not decided, because the domain's drain waits for it too.
+    /// A guest keeps its totals and pending host-scheduled timeouts (`nervix_timeout_after_nanos`)
+    /// in its saved state envelope. During a handoff (`UnitCourse::HandedOver`), due timeouts stay
+    /// in the saved state so the next unit restores and fires them once on the domain clock. While
+    /// its domain rests, a guest is still called at its timeouts as long as a source waits for an
+    /// input it has not decided, because the domain's drain waits for it too.
     ///
     /// No state of a reorderer or a correlator carries the rows it holds on together with what their
     /// sources still wait for, so only the unit that holds them can send them. The other kinds start
@@ -1886,7 +1887,9 @@ impl RelayProcessorNode {
                     pending,
                     result_roots,
                     state_reset,
+                    failed_timeout_revision,
                 } => {
+                    *failed_timeout_revision = None;
                     pending.push(batch);
                     flush_branch_wasm_processor(
                         WasmFlushContext {
@@ -1952,6 +1955,13 @@ impl RelayProcessorNode {
                 .await;
             }
             if self.leaves_due_results(course) {
+                return;
+            }
+            if matches!(
+                self.operation,
+                RelayProcessorOperationNode::WasmProcessor { .. }
+            ) && !self.ensure_wasm_instance_for_due_timeout(branch, now).await
+            {
                 return;
             }
             let domain_clock = branch.domain_clock.clone();
@@ -2100,6 +2110,9 @@ impl RelayProcessorNode {
                     state_reset,
                     ..
                 } => {
+                    if !matches!(state_reset, WasmGuestStateResetFence::Open) {
+                        return;
+                    }
                     let Some(live) = instance.as_mut() else {
                         return;
                     };
@@ -2313,11 +2326,13 @@ impl RelayProcessorNode {
                 );
                 return;
             }
-            // A flush that emits nothing decides no input, so no acknowledgement waits for a save of
-            // it. Draining asks every branch to flush again and again, and saving after each empty
-            // flush would copy and write the unchanged state of every idle branch for nothing.
+            // A flush that emits nothing and leaves scheduled timeouts unchanged decides no input,
+            // so no acknowledgement waits for a save of it. Draining asks every branch to flush
+            // again and again, and saving after each empty flush would copy and write the unchanged
+            // state of every idle branch for nothing.
             if let Ok(outputs) = &flush_result
                 && outputs.is_empty()
+                && !live.guest.timeouts_changed_since_save()
             {
                 return;
             }
@@ -2679,8 +2694,27 @@ impl RelayProcessorNode {
                 max_time, state, ..
             } => state.next_timeout(*max_time),
             RelayProcessorOperationNode::Inferencer { .. } => None,
-            RelayProcessorOperationNode::WasmProcessor { instance, .. } => {
-                wasm_instance_next_deadline(instance.as_deref())
+            RelayProcessorOperationNode::WasmProcessor {
+                instance,
+                replicated_state,
+                state_reset,
+                failed_timeout_revision,
+                ..
+            } => {
+                if !matches!(state_reset, WasmGuestStateResetFence::Open) {
+                    return None;
+                }
+                match instance.as_deref() {
+                    Some(live) => wasm_instance_next_deadline(Some(live)),
+                    None => {
+                        let held = replicated_state.held_revision();
+                        if held.is_some() && *failed_timeout_revision == held {
+                            None
+                        } else {
+                            replicated_state.next_timeout_deadline()
+                        }
+                    }
+                }
             }
         }
     }
@@ -2718,6 +2752,93 @@ impl RelayProcessorNode {
             }
         }
         Ok(false)
+    }
+
+    async fn ensure_wasm_instance_for_due_timeout(
+        &mut self,
+        branch: &BranchRuntime,
+        now: Timestamp,
+    ) -> bool {
+        let RelayProcessorOperationNode::WasmProcessor {
+            output_routes,
+            resource,
+            resource_version,
+            file,
+            limits,
+            rejected_state_policy,
+            compiled,
+            instance,
+            replicated_state,
+            ack_map,
+            state_reset,
+            failed_timeout_revision,
+            ..
+        } = &mut self.operation
+        else {
+            return false;
+        };
+        if !matches!(state_reset, WasmGuestStateResetFence::Open) {
+            return false;
+        }
+        if instance.is_some() {
+            return true;
+        }
+        let due = replicated_state
+            .next_timeout_deadline()
+            .is_some_and(|deadline| deadline <= now);
+        let held = replicated_state.held_revision();
+        if !due || (*failed_timeout_revision == held && held.is_some()) {
+            return false;
+        }
+        if output_routes.routes.is_empty() {
+            return false;
+        }
+        let Some(guest_input_relay) = self.input_relays.first() else {
+            *failed_timeout_revision = held;
+            return false;
+        };
+        let Some(schemas) = wasm_guest_call_schemas(
+            branch,
+            &self.processor,
+            &self.input_relays,
+            output_routes,
+            ack_map,
+        ) else {
+            *failed_timeout_revision = held;
+            return false;
+        };
+        if let Err(error) = super::wasm_processor::ensure_wasm_processor_instance(
+            super::wasm_processor::WasmInstanceContext {
+                branch,
+                processor: &self.processor,
+                resource,
+                resource_version: *resource_version,
+                file,
+                limits: *limits,
+                rejected_state_policy: *rejected_state_policy,
+                guest_input_relay,
+                input_schema: &schemas.input,
+                output_schemas: &schemas.outputs,
+                replicated_state,
+                execution_now: now,
+            },
+            compiled,
+            instance,
+        )
+        .await
+        {
+            *failed_timeout_revision = held;
+            branch.runtime.handle_internal_processor_error_for_acks(
+                &branch.domain,
+                self.kind,
+                &self.processor,
+                std::iter::empty(),
+                &error,
+            );
+            return false;
+        }
+        *failed_timeout_revision = None;
+        true
     }
 }
 

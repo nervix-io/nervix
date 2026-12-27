@@ -181,6 +181,13 @@ pub(super) enum ProcessorBranchCommand {
     Stop(ProcessorBranchStopMode),
 }
 
+/// Per-branch rest and prompt-handover state owned by a timed branch (`WindowProcessor` /
+/// `WasmProcessor`) during a partition transition.
+pub(super) struct BranchMoveRestSender {
+    sender: watch::Sender<super::unit_course::BranchMoveRest>,
+    prompt_handover: nervix_primitives::sync::atomic::AtomicBool,
+}
+
 pub(super) struct ProcessorBranchTask {
     pub(super) input: mpsc::Sender<BranchTaskInput>,
     pub(super) commands: mpsc::Sender<ProcessorBranchCommand>,
@@ -198,9 +205,78 @@ pub(super) struct ProcessorBranchTask {
     /// Where the branch's unit claimed its state from, when the branch came here with one key's
     /// claim. A branch the unit restored or began itself has none.
     pub(super) claimed: Option<ClaimOrigin>,
+    /// Per-branch rest signal and prompt-handover state for timed processors (`WindowProcessor` /
+    /// `WasmProcessor`) during a partition transition: set to `Resting` as soon as the branch's
+    /// own partition gives the key away or a release begins so timers stop and due results remain
+    /// in state for the new partition's unit.
+    pub(super) rest_tx: Option<BranchMoveRestSender>,
 }
 
 impl ProcessorBranchTask {
+    /// Whether this branch is currently marked resting for a partition move or release.
+    pub(super) fn is_resting(&self) -> bool {
+        self.rest_tx.as_ref().is_some_and(|rest| {
+            *rest.sender.borrow() == super::unit_course::BranchMoveRest::Resting
+        })
+    }
+
+    /// Updates whether this branch rests because its own partition gave its key away or a release
+    /// is in progress during a partition transition. No-op for branches without a rest signal.
+    pub(super) fn set_resting(&self, resting: bool) {
+        let target = if resting {
+            super::unit_course::BranchMoveRest::Resting
+        } else {
+            super::unit_course::BranchMoveRest::Active
+        };
+        if let Some(rest) = &self.rest_tx {
+            rest.sender.send_if_modified(|current| {
+                let changed = *current != target;
+                *current = target;
+                changed
+            });
+        }
+    }
+
+    /// Ends the per-branch transition rest watch once the partition transition has retired.
+    pub(super) fn retire_transition_rest(&self) {
+        if let Some(rest) = &self.rest_tx {
+            rest.prompt_handover
+                .store(false, nervix_primitives::sync::atomic::Ordering::Relaxed);
+            rest.sender.send_if_modified(|current| {
+                let changed = *current != super::unit_course::BranchMoveRest::Retired;
+                *current = super::unit_course::BranchMoveRest::Retired;
+                changed
+            });
+        }
+    }
+
+    /// Attempts to claim the branch's single in-flight prompt-handover slot. Returns `true` if
+    /// this caller should start a prompt handover task, or `false` if one is already running or
+    /// the branch has no transition rest state.
+    pub(super) fn try_begin_prompt_handover(&self) -> bool {
+        let Some(rest) = &self.rest_tx else {
+            return false;
+        };
+        !rest
+            .prompt_handover
+            .swap(true, nervix_primitives::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether a prompt handover task for this moved timed branch is currently running.
+    pub(super) fn has_prompt_handover(&self) -> bool {
+        self.rest_tx.as_ref().is_some_and(|rest| {
+            rest.prompt_handover
+                .load(nervix_primitives::sync::atomic::Ordering::Relaxed)
+        })
+    }
+
+    /// Clears this branch's in-flight prompt-handover marker once its handover task ends.
+    pub(super) fn end_prompt_handover(&self) {
+        if let Some(rest) = &self.rest_tx {
+            rest.prompt_handover
+                .store(false, nervix_primitives::sync::atomic::Ordering::Relaxed);
+        }
+    }
     /// Whether a restore continued the branch from a copy, and no list of branches is known to have
     /// named the branch since.
     pub(super) fn is_an_unlisted_copy(&self) -> bool {
@@ -1536,6 +1612,9 @@ pub(super) struct PreparedProcessorBranch {
     incarnation: u64,
     /// Where the unit claimed the state from that the branch was built for.
     claimed: Option<ClaimOrigin>,
+    /// Active partition transition of the unit, when present, so timed branches can check their
+    /// own partition before emitting results on a due timer.
+    partition_transition: Option<crate::runtime::partition_claims::UnitPartitionTransition>,
 }
 
 impl PreparedProcessorBranch {
@@ -1627,6 +1706,7 @@ impl PreparedProcessorBranch {
             delivery_lifetime,
             incarnation,
             claimed: None,
+            partition_transition: template.partition_transition.clone(),
         })
     }
 
@@ -1645,6 +1725,7 @@ impl PreparedProcessorBranch {
             delivery_lifetime,
             incarnation,
             claimed,
+            partition_transition,
         } = self;
         let processor = branch.owner.node.identifier.clone();
         if let Some(node) = branch.processors.get_mut(&processor) {
@@ -1681,6 +1762,22 @@ impl PreparedProcessorBranch {
             command_rx,
             delivery_lifetime.clone(),
         );
+        let (rest_tx, move_control) = match partition_transition {
+            Some(transition) if branch.owner.node.kind.starts_results_in_time() => {
+                let (tx, rx) = watch::channel(super::unit_course::BranchMoveRest::Active);
+                (
+                    Some(BranchMoveRestSender {
+                        sender: tx,
+                        prompt_handover: nervix_primitives::sync::atomic::AtomicBool::new(false),
+                    }),
+                    Some(TimedBranchMoveControl {
+                        transition,
+                        rests: rx,
+                    }),
+                )
+            }
+            Some(_) | None => (None, None),
+        };
         let task = nervix_primitives::task::spawn(run_processor_branch_task(
             context,
             identity,
@@ -1689,6 +1786,7 @@ impl PreparedProcessorBranch {
             commands,
             quiesce_counters,
             snapshot_task,
+            move_control,
         ));
         ProcessorBranchTask {
             input: input_tx,
@@ -1697,6 +1795,7 @@ impl PreparedProcessorBranch {
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_copy: awaited_listing.map(ContinuedCopy::HeldRows),
             claimed,
+            rest_tx,
         }
     }
 }
@@ -1752,6 +1851,64 @@ pub(super) async fn stop_processor_snapshot_task(
     }
 }
 
+/// Checks whether a timed branch (`WindowProcessor` or `WasmProcessor`) in an active partition
+/// transition is still held non-draining by its own partition before firing a due timer.
+///
+/// Uses a read-only branch-table refresh (never an activity report) so cross-node propagation lag
+/// cannot let a former partition emit a timed result after another partition already took the key
+/// over, without ever confirming the key in the former partition.
+async fn confirm_own_partition_before_timer(
+    runtime_handle: &Runtime,
+    domain: &DomainName,
+    transition: &crate::runtime::partition_claims::UnitPartitionTransition,
+    key: &BranchKey,
+    incarnation: u64,
+    course: &mut BranchCourse,
+) -> bool {
+    if runtime_handle.own_partition_holds_branch(domain, transition, key, incarnation)
+        == Some(false)
+    {
+        course.rest_locally();
+        return false;
+    }
+    match runtime_handle
+        .refresh_own_partition_table(domain, transition)
+        .await
+    {
+        Ok(()) => {
+            if runtime_handle.own_partition_holds_branch(domain, transition, key, incarnation)
+                == Some(false)
+            {
+                course.rest_locally();
+                return false;
+            }
+            true
+        }
+        Err(_) => {
+            if runtime_handle.own_partition_holds_branch(domain, transition, key, incarnation)
+                == Some(false)
+            {
+                course.rest_locally();
+                return false;
+            }
+            nervix_primitives::declare_timer!(
+                retry,
+                "Wait briefly before retrying own-partition check for a due timed branch",
+                setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(
+                    runtime_handle.branch_follow_retry_interval()
+                )
+            )
+            .await;
+            false
+        }
+    }
+}
+
+struct TimedBranchMoveControl {
+    transition: crate::runtime::partition_claims::UnitPartitionTransition,
+    rests: watch::Receiver<super::unit_course::BranchMoveRest>,
+}
+
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -1767,6 +1924,7 @@ async fn run_processor_branch_task(
     mut commands: BranchCommands,
     quiesce_counters: Arc<NodeQuiesceCounters>,
     mut snapshot: ProcessorSnapshotTask,
+    move_control: Option<TimedBranchMoveControl>,
 ) {
     let ProcessorBranchRunIdentity {
         processor,
@@ -1778,8 +1936,12 @@ async fn run_processor_branch_task(
         course,
         tenure,
     } = context;
+    let (partition_transition, branch_rests) = match move_control {
+        Some(TimedBranchMoveControl { transition, rests }) => (Some(transition), Some(rests)),
+        None => (None, None),
+    };
     branch.unit_tenure = Some(tenure);
-    let mut course = BranchCourse::follow(course, branch.owner.node.kind);
+    let mut course = BranchCourse::follow_with_rest(course, branch.owner.node.kind, branch_rests);
     let mut force_flush = nervix_primitives::expect_lint!(
         nervix::lifecycle_call,
         "branch task startup registers and retains its exact force-flush participant before \
@@ -1851,12 +2013,27 @@ async fn run_processor_branch_task(
                 break;
             }
         };
-        if !ownership_frozen
-            && (buffer_deadline_due
-                || branch
-                    .next_deadline(course.latest())
-                    .is_some_and(|deadline| deadline <= now))
-        {
+        let processor_timer_due = branch
+            .next_deadline(course.latest())
+            .is_some_and(|deadline| deadline <= now);
+        if !ownership_frozen && (buffer_deadline_due || processor_timer_due) {
+            if processor_timer_due
+                && course.has_move_rest()
+                && branch.owner.node.kind.starts_results_in_time()
+                && let Some(transition) = partition_transition.as_ref()
+                && let Some(key) = branch.key.as_ref()
+                && !confirm_own_partition_before_timer(
+                    &runtime_handle,
+                    &domain,
+                    transition,
+                    key,
+                    incarnation,
+                    &mut course,
+                )
+                .await
+            {
+                continue;
+            }
             // What a timer releases is the unit's work from here on, unless the unit froze since the
             // freeze was read above. Its next owner then runs the timer.
             let Some(work) = ownership_freeze.begin_own_work(&quiesce_counters) else {

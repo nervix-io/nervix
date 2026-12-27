@@ -505,6 +505,9 @@ pub(super) enum RelayProcessorOperationNode {
         /// Closed once this branch's guest asks for a new state lifetime, and open for as long as
         /// the branch runs in the one it has.
         state_reset: WasmGuestStateResetFence,
+        /// The saved revision whose lazy guest instantiation failed when a restored timeout fell
+        /// due, preventing a tight retry loop until a newer save or input arrives.
+        failed_timeout_revision: Option<nervix_models::CheckpointRevision>,
     },
 }
 

@@ -557,9 +557,16 @@ fn begin_branch_stops(
         let Some(slot) = instances.get(&key) else {
             continue;
         };
-        // The step or the reset that changes a branch decides about its slot. The unit compares its
-        // branches with their partition's table again afterwards.
-        if slot.is_changing() {
+        // The step or the reset that changes a branch decides about its slot. Likewise, while a
+        // prompt handover for a moved timed branch is actively locating and handing it off to its
+        // new partition (possibly refreshing stale follower tables), keep the branch alive. The
+        // unit compares its branches with their partition's table again afterwards.
+        if slot.is_changing()
+            || (matches!(cause, LeaveCause::OwnerRemoved)
+                && slot
+                    .live()
+                    .is_some_and(ProcessorBranchTask::has_prompt_handover))
+        {
             continue;
         }
         nervix_primitives::expect_lint!(

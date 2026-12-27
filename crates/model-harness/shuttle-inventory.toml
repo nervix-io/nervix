@@ -561,6 +561,7 @@ checks = [
   "runtime::processor_branch_restore::tests::handover::shuttle_checks::shuttle_a_result_due_during_the_move_of_its_unit_leaves_once",
   "runtime::processor_branch_restore::tests::handover::shuttle_checks::shuttle_a_result_due_while_a_saving_node_confirms_and_stops_leaves_once",
   "runtime::processor_branch_restore::tests::handover::shuttle_checks::shuttle_a_result_due_while_a_stop_confirms_and_ends_the_domain_leaves_once",
+  "runtime::processor_branch_restore::tests::handover::shuttle_checks::shuttle_a_result_due_while_its_branch_is_released_for_a_partition_move_leaves_once",
   "runtime::processor_branch_restore::tests::handover::shuttle_checks::shuttle_a_result_due_while_its_domain_is_drained_and_rebuilt_in_place_leaves_once",
   "runtime::processor_branch_restore::tests::shuttle_checks::shuttle_a_handed_over_restore_waits_for_a_lifecycle_installed_beside_its_attempt",
   "runtime::processor_branch_task::tests::accepted_work_shuttle::shuttle_accepted_branch_wait_cancellation_races_worker_room_and_eviction",

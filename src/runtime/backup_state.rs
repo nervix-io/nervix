@@ -122,7 +122,7 @@ impl CapturedGuestSave {
     pub(crate) fn staged_bytes(&self) -> u64 {
         match &self.source {
             GuestSaveSource::Stored { stored_bytes, .. } => *stored_bytes,
-            GuestSaveSource::Memory(save) => save.bytes().len().arch_into(),
+            GuestSaveSource::Memory(save) => save.stored_bytes().len().arch_into(),
         }
     }
 
@@ -152,7 +152,9 @@ impl CapturedGuestSave {
                     .change_context(BackupStateCaptureError::Storage)?;
                 Ok((revision, Box::new(reader)))
             }
-            GuestSaveSource::Memory(save) => Ok((save.revision().get(), Box::new(save.bytes()))),
+            GuestSaveSource::Memory(save) => {
+                Ok((save.revision().get(), Box::new(save.stored_bytes())))
+            }
         }
     }
 

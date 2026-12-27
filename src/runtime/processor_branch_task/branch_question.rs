@@ -366,7 +366,7 @@ impl ProcessorNodeDispatchContext<'_> {
         accepted_at: Timestamp,
         held: Option<u64>,
     ) -> BatchBranch {
-        let Some(followed) = self.follow_owner(parametrizer, key).await else {
+        let Some((effective_key, followed)) = self.follow_owner(parametrizer, key).await else {
             // A complete current-owner table says this branch was removed while its input was in
             // flight.
             return BatchBranch::Ended(Report::new(ProcessorBranchTaskError::OwnerDecision {
@@ -376,8 +376,8 @@ impl ProcessorNodeDispatchContext<'_> {
         let activity = ProcessorInputActivity {
             domain: self.domain,
             parametrizer,
-            key,
-            scope: BranchScope::from(key),
+            key: &effective_key,
+            scope: BranchScope::from(&effective_key),
             incarnation: followed.incarnation,
             accepted_at,
         };
@@ -409,18 +409,23 @@ impl ProcessorNodeDispatchContext<'_> {
 
     /// The live branch of `key` in the current owner's table, read from that owner when this
     /// node's copy does not name the branch, or nothing when the owner does not hold it either.
+    ///
+    /// During a partition transition, a result that left a former partition right before its key
+    /// moved to another partition still carries the former epoch's origin. If the former partition
+    /// no longer names the key, fall back to the partition that now holds the moved pre-transition
+    /// incarnation so the in-flight result is not lost.
     async fn follow_owner(
         &self,
         parametrizer: &ParametrizerName,
         key: &BranchKey,
-    ) -> Option<LiveBranch> {
+    ) -> Option<(BranchKey, LiveBranch)> {
         loop {
             nervix_primitives::task::consume_budget().await;
             if let Ok(Some(followed)) =
                 self.runtime_handle
                     .live_branch(self.domain, parametrizer, key)
             {
-                return Some(followed);
+                return Some((key.clone(), followed));
             }
             match self
                 .runtime_handle
@@ -432,7 +437,21 @@ impl ProcessorNodeDispatchContext<'_> {
                         self.runtime_handle
                             .live_branch(self.domain, parametrizer, key)
                     {
-                        return decision;
+                        if let Some(followed) = decision {
+                            return Some((key.clone(), followed));
+                        }
+                        if let Some(transition) = self.template.partition_transition.as_ref()
+                            && key
+                                .inherited_origin()
+                                .is_some_and(|origin| origin.epoch < transition.epoch)
+                            && let Some(moved) = self
+                                .runtime_handle
+                                .moved_branch_for_former_origin(self.domain, transition, key)
+                                .await
+                        {
+                            return Some(moved);
+                        }
+                        return None;
                     }
                 }
                 // A stopping unit does not ask again.

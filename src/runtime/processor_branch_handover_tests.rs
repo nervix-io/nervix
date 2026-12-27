@@ -21,17 +21,23 @@ use std::pin::pin;
 
 use futures_util::FutureExt as _;
 use nervix_interconnect::{
-    EntityDrainRequest, EntityDrainStep, EntityGatePurpose, PausedDrainStep,
+    BranchDecisionKind, EntityDrainRequest, EntityDrainStep, EntityGatePurpose,
+    PartitionReleaseTime, PausedDrainStep,
 };
 use nervix_models::{
     AckMode, CheckpointLineage, CoordinationIdentity, DomainNodeRef, EntityGateTargets,
+    ParametrizerName, PartitionEpochNumber, ResolvedParametrizerPartitions,
 };
 
 use super::*;
 use crate::{
     registry::ExecutionRevision,
     runtime::{
+        RelayPartitioning,
         entity_gate::DomainDrainStatus,
+        parametrizer_partition::TestBranchPartition,
+        partition_claims::UnitPartitionTransition,
+        processor_branch_task::hand_off_processor_branch,
         processor_unit_steps::{ChangingBranch, LeaveCause, StepDone, stop_branches},
         test_fixtures::{install_committed_test_domain_revision, place_test_units},
     },
@@ -262,10 +268,71 @@ struct ChangedWindow {
 
 impl ChangedWindow {
     async fn open() -> Self {
+        Self::open_with_transition(None).await.0
+    }
+
+    /// Opens the window in a unit whose parametrizer is growing from four inherited partitions to
+    /// eight, with its own partition table initially holding the key at `INCARNATION`.
+    async fn open_in_partition_transition() -> (Self, TestBranchPartition) {
+        let inherited = |count| {
+            RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Inherited(
+                std::num::NonZeroU16::new(count)
+                    .assured("the fixture partition counts are positive"),
+            ))
+        };
+        let transition = UnitPartitionTransition {
+            parametrizer: named::<ParametrizerName>("by_tenant"),
+            epoch: PartitionEpochNumber::FIRST.next(),
+            current: inherited(8),
+            previous: inherited(4),
+            holding: Default::default(),
+            unit: Unit::partition(0),
+        };
+        let (window, partition) = Self::open_with_transition(Some(transition)).await;
+        (
+            window,
+            partition.assured("an open transition installs its partition table"),
+        )
+    }
+
+    async fn open_with_transition(
+        transition: Option<UnitPartitionTransition>,
+    ) -> (Self, Option<TestBranchPartition>) {
         let mut fixture = OpenWindowFixture::timed(TWO_YEARS);
         let domain = domain("changed");
-        let acme = string_branch_key("tenant", "acme");
+        let acme = if transition.is_some() {
+            Some(crate::runtime::test_fixtures::inherited_tenant_key(
+                "acme",
+                0,
+                PartitionEpochNumber::FIRST,
+            ))
+        } else {
+            string_branch_key("tenant", "acme")
+        };
+        if let Some(transition) = transition.clone() {
+            fixture.template.owner =
+                NodeUnitRef::new(fixture.template.owner.node.clone(), transition.unit);
+            fixture.template.parametrizer = Some(transition.parametrizer.clone());
+            fixture.template.partition_transition = Some(transition);
+        }
         let node = Self::node_at(&fixture, &domain, opened_at());
+        let partition = transition.map(|transition| {
+            let table = node.install_test_branch_partition_of_epoch(
+                &domain,
+                &transition.parametrizer,
+                transition.unit,
+                transition.epoch,
+                source(),
+            );
+            table.replace(
+                1,
+                Some((
+                    acme.clone().assured("the fixture branch has a key"),
+                    INCARNATION,
+                )),
+            );
+            table
+        });
         let output = fixture.build_output(&node, &domain);
         let payload = fixture
             .open_window(
@@ -295,15 +362,18 @@ impl ChangedWindow {
             opened_at(),
             "the window's unit reads the clock the check holds"
         );
-        Self {
-            fixture,
-            domain,
-            acme,
-            node,
-            slot,
-            output,
-            counts: Vec::new(),
-        }
+        (
+            Self {
+                fixture,
+                domain,
+                acme,
+                node,
+                slot,
+                output,
+                counts: Vec::new(),
+            },
+            partition,
+        )
     }
 
     /// A node with the domain and its processor, whose domain clock stands at `now` until the check
@@ -311,11 +381,16 @@ impl ChangedWindow {
     fn node_at(fixture: &OpenWindowFixture, domain: &DomainName, now: Timestamp) -> Runtime {
         let node = Runtime::default();
         install_unpaced_test_domain(&node, domain);
-        publish_state_identity(
+        crate::runtime::test_fixtures::publish_unit_state_identity(
             &node,
-            domain,
-            ModelKind::WindowProcessor,
-            fixture.processor.clone(),
+            DomainNodeUnitRef::new(
+                DomainNodeRef::node_in(
+                    domain.clone(),
+                    ModelKind::WindowProcessor,
+                    fixture.processor.clone(),
+                ),
+                fixture.template.owner.unit,
+            ),
         );
         node.domain_clock_lifecycle(domain)
             .assured("the node installed the domain above")
@@ -1173,6 +1248,47 @@ async fn a_saved_window_keeps_a_result_due_after_confirmation_for_restart() {
     assert_eq!(window.results().await, one_result());
 }
 
+/// A window resting for a partition-move release keeps a result that falls due until the claimant
+/// unit continues from its state and emits it once.
+#[nervix_primitives::test]
+async fn a_window_released_for_a_partition_move_leaves_once() {
+    let (mut window, partition) = ChangedWindow::open_in_partition_transition().await;
+    let key = window.acme.clone().assured("the released branch has a key");
+    partition.publish(2, [(key, INCARNATION, BranchDecisionKind::Drain)]);
+    window.branch().set_resting(true);
+    window.fall_due().await;
+    assert_eq!(
+        window.counts,
+        Vec::new(),
+        "a resting moved branch emits nothing while its unit still runs on"
+    );
+    let handoff = hand_off_processor_branch(
+        &window.domain,
+        window.fixture.processor.clone(),
+        &window.acme,
+        window.branch(),
+        PartitionReleaseTime::WorkFinished,
+        window.node.graceful_task_stop(),
+    )
+    .await
+    .assured("releasing a branch hands off its lifetime");
+    assert_eq!(handoff.incarnation, INCARNATION);
+    let copy = window
+        .node
+        .replicated_window_processor_state(window.fixture.window_placement(
+            &window.node,
+            &window.domain,
+            &window.acme,
+        ))
+        .assured("the node places the window it ran")
+        .latest_snapshot(window.node.executor())
+        .await
+        .assured("the released window encodes");
+    window.fixture.template.partition_transition = None;
+    window.continue_elsewhere(copy).await;
+    assert_eq!(window.results().await, one_result());
+}
+
 #[cfg(feature = "shuttle")]
 mod shuttle_checks {
     use nervix_model_harness::shuttle::check_spinning_interleavings;
@@ -1208,6 +1324,10 @@ mod shuttle_checks {
         /// An orderly node save confirms that nothing moves, tears the domain down, and restart
         /// restores it.
         LocalSave,
+        /// The branch's own partition gives the key away during a partition-count change while the
+        /// unit itself stays on `RunsOn`, the branch rests and hands off via
+        /// `hand_off_processor_branch`, and the new partition's unit continues from its state.
+        PartitionRelease,
     }
 
     /// Invariant: the window's result reaches its relay exactly once. The domain's clock reaches the
@@ -1220,7 +1340,13 @@ mod shuttle_checks {
     }
 
     async fn one_result_leaves(change: Change) {
-        let mut window = ChangedWindow::open().await;
+        let (mut window, partition) = match change {
+            Change::PartitionRelease => {
+                let (window, partition) = ChangedWindow::open_in_partition_transition().await;
+                (window, Some(partition))
+            }
+            _ => (ChangedWindow::open().await, None),
+        };
         match change {
             Change::Stop | Change::CancelledStop => window.enter_stopping(STOPPING_AT),
             Change::LocalSave => {
@@ -1234,7 +1360,8 @@ mod shuttle_checks {
             | Change::ReplacementInAMove
             | Change::Replacement
             | Change::Rebuild
-            | Change::RemovalAfterARest => {}
+            | Change::RemovalAfterARest
+            | Change::PartitionRelease => {}
         }
         let clock = window.clock();
         let time = nervix_primitives::task::spawn(async move { clock.hold(due_at()) });
@@ -1309,6 +1436,38 @@ mod shuttle_checks {
                 time.await.assured(MODEL_TASK_JOINS);
                 window.continue_here().await;
             }
+            Change::PartitionRelease => {
+                let partition =
+                    partition.assured("partition release opens inside a partition transition");
+                let key = window.acme.clone().assured("the released branch has a key");
+                partition.publish(2, [(key, INCARNATION, BranchDecisionKind::Drain)]);
+                window.branch().set_resting(true);
+                let handoff = hand_off_processor_branch(
+                    &window.domain,
+                    window.fixture.processor.clone(),
+                    &window.acme,
+                    window.branch(),
+                    PartitionReleaseTime::WorkFinished,
+                    window.node.graceful_task_stop(),
+                )
+                .await
+                .assured("releasing a branch hands off its lifetime");
+                assert_eq!(handoff.incarnation, INCARNATION);
+                let copy = window
+                    .node
+                    .replicated_window_processor_state(window.fixture.window_placement(
+                        &window.node,
+                        &window.domain,
+                        &window.acme,
+                    ))
+                    .assured("the node places the window it ran")
+                    .latest_snapshot(window.node.executor())
+                    .await
+                    .assured("the released window encodes");
+                window.fixture.template.partition_transition = None;
+                time.await.assured(MODEL_TASK_JOINS);
+                window.continue_elsewhere(copy).await;
+            }
         }
         assert_eq!(
             window.results().await,
@@ -1365,5 +1524,10 @@ mod shuttle_checks {
     #[test]
     fn shuttle_a_result_due_while_a_saving_node_confirms_and_stops_leaves_once() {
         one_result_leaves_whenever_the_window_falls_due(Change::LocalSave);
+    }
+
+    #[test]
+    fn shuttle_a_result_due_while_its_branch_is_released_for_a_partition_move_leaves_once() {
+        one_result_leaves_whenever_the_window_falls_due(Change::PartitionRelease);
     }
 }
