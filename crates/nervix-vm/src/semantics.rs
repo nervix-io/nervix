@@ -1776,7 +1776,7 @@ fn builtin_output_type(
         BuiltinLowering::ListArithmetic(operation) => {
             operation.output_type(function, arg_types, span)
         }
-        BuiltinLowering::Overlap | BuiltinLowering::Dot | BuiltinLowering::Distance => {
+        BuiltinLowering::Overlap => {
             require_builtin_arity_exact(function, arg_types, 2, span.clone())?;
             let element =
                 list_element_type(function, &arg_types[0], ListElements::Scalar, span.clone())?;
@@ -1794,16 +1794,15 @@ fn builtin_output_type(
                     span: span.into(),
                 }));
             }
-            if let BuiltinLowering::Overlap = lowering {
-                return Ok(DataType::Boolean);
-            }
-            let input = require_supported_register_type(function, &element, span.clone())?;
-            require_numeric_arg(function, input, span)?;
-            if let BuiltinLowering::Dot = lowering {
-                Ok(element)
-            } else {
-                Ok(DataType::Float64)
-            }
+            Ok(DataType::Boolean)
+        }
+        BuiltinLowering::Dot | BuiltinLowering::Distance => {
+            list_arithmetic::dot_or_distance_output_type(
+                function,
+                arg_types,
+                matches!(lowering, BuiltinLowering::Dot),
+                span,
+            )
         }
         BuiltinLowering::ListRange => {
             require_builtin_arity_exact(function, arg_types, 3, span.clone())?;
@@ -2069,16 +2068,6 @@ pub fn binary_output_type(
     Some(output)
 }
 
-/// Whether a value of `data_type` is or holds a `DECIMAL`: the type itself, or the element beneath
-/// every list level.
-pub(crate) fn holds_decimal(data_type: &DataType) -> bool {
-    let mut current = data_type;
-    while let DataType::List(field) | DataType::FixedSizeList(field, _) = current {
-        current = field.data_type();
-    }
-    DecimalType::of_arrow(current).is_some()
-}
-
 fn is_supported_type(data_type: &DataType) -> bool {
     RegisterType::from_data_type(data_type).is_some()
 }
@@ -2310,7 +2299,8 @@ fn require_numeric_arg(
         | RegisterType::UInt64
         | RegisterType::Int64
         | RegisterType::Float32
-        | RegisterType::Float64 => Ok(()),
+        | RegisterType::Float64
+        | RegisterType::Decimal(_) => Ok(()),
         _ => Err(Report::new(CompileError {
             code: CompileErrorCode::UnsupportedFunction,
             message: format!(

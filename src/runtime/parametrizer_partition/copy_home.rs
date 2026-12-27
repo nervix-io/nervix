@@ -37,6 +37,26 @@ pub(in crate::runtime) enum HeldCopy {
     Former,
 }
 
+/// Whether a copy a holding unit keeps belongs to its own partition, to a partition other than the
+/// claimant asking for it, or may be given to or forgotten for that claimant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum HeldCopyDisposition {
+    /// The holder's own partition goes on with the copy's branch.
+    KeptHere,
+    /// Another partition besides the claimant goes on with the copy's branch, so the holder refuses
+    /// this claimant without confirming the copy locally.
+    KeptForAnother,
+    /// No other partition's table claims the copy over the claimant.
+    ForClaimant,
+}
+
+impl HeldCopyDisposition {
+    /// Whether the holder keeps the copy rather than releasing or forgetting it for the claimant.
+    pub(in crate::runtime) fn is_kept(self) -> bool {
+        !matches!(self, Self::ForClaimant)
+    }
+}
+
 /// Where a copy that a unit holds belongs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) enum CopyHome {
@@ -59,6 +79,18 @@ pub(in crate::runtime) struct KeyInUse {
     pub(in crate::runtime) key: BranchKey,
     /// The lifetime the table names the key in.
     pub(super) incarnation: u64,
+}
+
+/// One candidate materialized row examined during an origin-selected read for a record in
+/// `reader_unit` at `reader_epoch`.
+pub(in crate::runtime) struct MaterializedRowCandidate<'a> {
+    pub(in crate::runtime) domain: &'a DomainName,
+    pub(in crate::runtime) parametrizer: &'a ParametrizerName,
+    pub(in crate::runtime) reader_unit: Unit,
+    pub(in crate::runtime) reader_epoch: PartitionEpochNumber,
+    pub(in crate::runtime) key: &'a BranchKey,
+    pub(in crate::runtime) candidate_unit: Unit,
+    pub(in crate::runtime) candidate_origin: Option<nervix_models::InheritedPartitionOrigin>,
 }
 
 /// A key's branch that goes on in a partition.
@@ -101,6 +133,23 @@ enum SoughtBranch {
     /// Any branch from before the change, as long as only one partition goes on with one. The branch
     /// a holder's partition begins anew during the change is another one.
     BeforeChange,
+}
+
+impl SoughtBranch {
+    /// Whether `word` says that a partition goes on with the branch sought.
+    fn matches(self, word: TableWord, begun_now: EpochLifetimes) -> bool {
+        match (self, word) {
+            (Self::Lifetime(sought), TableWord::Placed(incarnation)) => incarnation == sought,
+            (Self::BeforeChange, TableWord::Placed(incarnation)) => !begun_now.include(incarnation),
+            (
+                _,
+                TableWord::Unread
+                | TableWord::Nothing
+                | TableWord::Pending(_)
+                | TableWord::GivenAway(_),
+            ) => false,
+        }
+    }
 }
 
 impl HeldCopy {
@@ -224,6 +273,51 @@ impl HeldCopy {
             None => CopyHome::Unplaced,
         }
     }
+
+    /// Whether `self`, held by `own.unit`, stays for `own.unit`, stays for another partition
+    /// besides `claimant`, or may be given to or forgotten for `claimant`.
+    fn disposition_for_claimant(
+        self,
+        begun_now: EpochLifetimes,
+        own: PartitionWord,
+        claimant: Unit,
+        others: &[PartitionWord],
+    ) -> HeldCopyDisposition {
+        match self.home(begun_now, own, others.iter().copied()) {
+            CopyHome::Here => HeldCopyDisposition::KeptHere,
+            CopyHome::Elsewhere(used) if used.unit != claimant => {
+                HeldCopyDisposition::KeptForAnother
+            }
+            CopyHome::Elsewhere(_) => HeldCopyDisposition::ForClaimant,
+            CopyHome::Unread(_) | CopyHome::Unplaced => {
+                // For a branch copy or a row whose holder's table names a given-away lifetime,
+                // `home` already returned `Elsewhere` as soon as any other table named that
+                // lifetime. For a former row without a given-away lifetime, `home` can still return
+                // `Unplaced` (two partitions go on with a branch from before the change) or
+                // `Unread` (one goes on with one while a third table is unread). If another
+                // partition besides `claimant` goes on with a branch from before the change and
+                // `claimant` does not, `claimant` cannot take or forget it.
+                if self != Self::Former || matches!(own.word, TableWord::GivenAway(_)) {
+                    return HeldCopyDisposition::ForClaimant;
+                }
+                let claimant_word = match others.iter().find(|other| other.unit == claimant) {
+                    Some(other) => other.word,
+                    None => TableWord::Nothing,
+                };
+                if SoughtBranch::BeforeChange.matches(claimant_word, begun_now) {
+                    return HeldCopyDisposition::ForClaimant;
+                }
+                if others.iter().any(|other| {
+                    other.unit != claimant
+                        && SoughtBranch::BeforeChange.matches(other.word, begun_now)
+                }) {
+                    HeldCopyDisposition::KeptForAnother
+                } else {
+                    HeldCopyDisposition::ForClaimant
+                }
+            }
+        }
+    }
 }
 
 impl CopyHome {
@@ -256,6 +350,32 @@ impl Runtime {
             EpochLifetimes::of(transition.epoch),
             word_of(transition.unit),
             others.into_iter().map(word_of),
+        )
+    }
+
+    /// Whether the `copy` of `key`'s state that the unit of `transition` holds stays here for its
+    /// own partition, stays for another partition besides `claimant`, or may be released or
+    /// forgotten for `claimant`, by the tables this node sees.
+    pub(in crate::runtime) fn copy_disposition_for_claimant(
+        &self,
+        domain: &DomainName,
+        transition: &UnitPartitionTransition,
+        claimant: Unit,
+        key: &BranchKey,
+        copy: HeldCopy,
+    ) -> HeldCopyDisposition {
+        let mut others = transition.partitions_for(key);
+        others.retain(|unit| *unit != transition.unit);
+        let word_of = |unit: Unit| PartitionWord {
+            unit,
+            word: self.table_word(domain, transition, unit, key),
+        };
+        let other_words: Vec<PartitionWord> = others.into_iter().map(word_of).collect();
+        copy.disposition_for_claimant(
+            EpochLifetimes::of(transition.epoch),
+            word_of(transition.unit),
+            claimant,
+            &other_words,
         )
     }
 
@@ -339,12 +459,14 @@ impl Runtime {
     }
 
     /// Whether the `copy` of `key`'s state that `holder` gave out to the unit of `transition` stays
-    /// with `holder` after all, because the holder's partition goes on with the copy's branch.
+    /// with `holder` after all, because either `holder`'s own partition or another partition
+    /// besides `transition.unit` goes on with the copy's branch.
     ///
-    /// The holder looks at that before it gives anything out, by the table its own node sees. Its
-    /// partition may have kept the key a moment ago, so that table can be behind. Unless this unit's
-    /// own partition names the branch, the owner of the holder's partition is therefore asked for the
-    /// table it has now.
+    /// The holder looks at that before it gives anything out, by the tables its own node sees. One
+    /// of those tables can be behind. Unless this unit's own partition names the branch, the owner
+    /// of `holder`'s partition — and, if `holder` did not keep it, the owners of the remaining
+    /// partitions — are therefore asked for the tables they have now. When a table cannot be read,
+    /// the error names the partition whose table failed.
     pub(in crate::runtime) async fn copy_stays_with(
         &self,
         domain: &DomainName,
@@ -352,22 +474,101 @@ impl Runtime {
         holder: Unit,
         key: &BranchKey,
         copy: HeldCopy,
-    ) -> error_stack::Result<bool, BranchOwnershipError> {
+    ) -> Result<bool, (Unit, Report<BranchOwnershipError>)> {
         if !transition.needs_key_lookup() {
             return Ok(false);
         }
         let begun_now = EpochLifetimes::of(transition.epoch);
-        let own = self.table_word(domain, transition, transition.unit, key);
+        let mut own = self.table_word(domain, transition, transition.unit, key);
+        if own == TableWord::Unread {
+            self.read_table(domain, transition, transition.unit)
+                .await
+                .map_err(|error| (transition.unit, error))?;
+            own = self.table_word(domain, transition, transition.unit, key);
+        }
         if copy.went_on_as(own, begun_now) {
             return Ok(false);
         }
-        self.read_table(domain, transition, holder).await?;
-        match self.table_word(domain, transition, holder, key) {
-            TableWord::Placed(lifetime) => Ok(copy.is_of(lifetime, begun_now)),
-            TableWord::Nothing | TableWord::Pending(_) | TableWord::GivenAway(_) => Ok(false),
+        self.read_table(domain, transition, holder)
+            .await
+            .map_err(|error| (holder, error))?;
+        let holder_word = self.table_word(domain, transition, holder, key);
+        let sought = match (copy, holder_word) {
             // Another owner took the partition over while its former one answered.
-            TableWord::Unread => Err(Report::new(BranchOwnershipError::Unavailable)),
+            (_, TableWord::Unread) => {
+                return Err((holder, Report::new(BranchOwnershipError::Unavailable)));
+            }
+            (_, TableWord::Placed(lifetime)) if copy.is_of(lifetime, begun_now) => {
+                return Ok(true);
+            }
+            // The holder's own partition still keeps the pending branch from before the change.
+            (HeldCopy::Reached | HeldCopy::Former, TableWord::Pending(_)) => {
+                return Ok(false);
+            }
+            (HeldCopy::Branch(held), _) => SoughtBranch::Lifetime(held),
+            (HeldCopy::Reached | HeldCopy::Former, TableWord::GivenAway(lifetime)) => {
+                SoughtBranch::Lifetime(lifetime)
+            }
+            (HeldCopy::Reached | HeldCopy::Former, TableWord::Placed(_) | TableWord::Nothing) => {
+                SoughtBranch::BeforeChange
+            }
+        };
+        for other in transition.partitions_for(key) {
+            nervix_primitives::task::consume_budget().await;
+            if other == transition.unit || other == holder {
+                continue;
+            }
+            if sought.matches(self.table_word(domain, transition, other, key), begun_now) {
+                return Ok(true);
+            }
+            self.read_table(domain, transition, other)
+                .await
+                .map_err(|error| (other, error))?;
+            match self.table_word(domain, transition, other, key) {
+                TableWord::Unread => {
+                    return Err((other, Report::new(BranchOwnershipError::Unavailable)));
+                }
+                word if sought.matches(word, begun_now) => return Ok(true),
+                _ => {}
+            }
         }
+        Ok(false)
+    }
+
+    /// Whether another partition besides `transition.unit` is known to go on with a branch of
+    /// `key` from before the change.
+    ///
+    /// Lookup ranking uses this before recording lower-epoch copies as outdated copies to forget:
+    /// after two topic growths, a lower-epoch copy may still belong to another partition's ongoing
+    /// branch even when a different partition holds a newer-epoch copy.
+    pub(in crate::runtime) async fn another_partition_holds_former_branch(
+        &self,
+        domain: &DomainName,
+        transition: &UnitPartitionTransition,
+        key: &BranchKey,
+    ) -> bool {
+        if !transition.needs_key_lookup() {
+            return false;
+        }
+        let begun_now = EpochLifetimes::of(transition.epoch);
+        for other in transition.partitions_for(key) {
+            nervix_primitives::task::consume_budget().await;
+            if other == transition.unit {
+                continue;
+            }
+            if SoughtBranch::BeforeChange
+                .matches(self.table_word(domain, transition, other, key), begun_now)
+            {
+                return true;
+            }
+            if self.read_table(domain, transition, other).await.is_ok()
+                && SoughtBranch::BeforeChange
+                    .matches(self.table_word(domain, transition, other, key), begun_now)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Reads the table of the partition `unit` from its owner.
@@ -414,6 +615,103 @@ impl Runtime {
             key: stored.clone(),
             incarnation: entry.incarnation,
         })
+    }
+
+    /// Whether the materialized row described by `candidate` provably belongs to a different branch
+    /// than the reading record's branch, according to the published partition tables this node
+    /// sees.
+    ///
+    /// - When `reader_unit`'s own partition began a fresh branch in `reader_epoch`, only a row in
+    ///   `reader_unit` written in `reader_epoch` belongs to that branch.
+    /// - When `candidate_unit != reader_unit` and `reader_unit`'s partition has a placed branch in
+    ///   `reader_epoch`, a row in `candidate_unit` written in `reader_epoch` belongs to
+    ///   `candidate_unit`, never to `reader_unit`.
+    /// - When `candidate_unit != reader_unit` and `candidate_unit`'s partition began a fresh branch
+    ///   in `reader_epoch`, a row in `candidate_unit` written in `reader_epoch` belongs only to
+    ///   `candidate_unit`, never to `reader_unit`.
+    /// - When both `reader_unit` and `candidate_unit` (`candidate_unit != reader_unit`) have placed
+    ///   branches in `reader_epoch`, those are distinct branches, so a row in `candidate_unit`
+    ///   belongs to `candidate_unit` rather than `reader_unit`.
+    pub(in crate::runtime) fn row_belongs_to_another_branch(
+        &self,
+        candidate: MaterializedRowCandidate<'_>,
+    ) -> bool {
+        let MaterializedRowCandidate {
+            domain,
+            parametrizer,
+            reader_unit,
+            reader_epoch,
+            key,
+            candidate_unit,
+            candidate_origin,
+        } = candidate;
+        let begun_now = EpochLifetimes::of(reader_epoch);
+        let reader_word =
+            self.inherited_table_word(domain, parametrizer, reader_unit, reader_epoch, key);
+        if let TableWord::Placed(reader_inc) = reader_word
+            && begun_now.include(reader_inc)
+        {
+            return candidate_unit != reader_unit
+                || candidate_origin.map(|origin| origin.epoch) != Some(reader_epoch);
+        }
+        if candidate_unit == reader_unit {
+            return false;
+        }
+        if matches!(reader_word, TableWord::Placed(_))
+            && candidate_origin.map(|origin| origin.epoch) == Some(reader_epoch)
+        {
+            return true;
+        }
+        let candidate_word =
+            self.inherited_table_word(domain, parametrizer, candidate_unit, reader_epoch, key);
+        match candidate_word {
+            TableWord::Placed(candidate_inc)
+                if begun_now.include(candidate_inc)
+                    && candidate_origin.map(|origin| origin.epoch) == Some(reader_epoch) =>
+            {
+                true
+            }
+            TableWord::Placed(_) if matches!(reader_word, TableWord::Placed(_)) => true,
+            _ => false,
+        }
+    }
+
+    /// What the table of the inherited partition `unit` says about `key` in `epoch`.
+    fn inherited_table_word(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        unit: Unit,
+        epoch: PartitionEpochNumber,
+        key: &BranchKey,
+    ) -> TableWord {
+        let subject = BranchPartitionSubject {
+            domain: domain.clone(),
+            parametrizer: parametrizer.clone(),
+            unit,
+            epoch,
+        };
+        let Ok(service) = self.branch_partition_service(&subject) else {
+            return TableWord::Unread;
+        };
+        let view = service.view.load();
+        if view.owner.as_ref() != Some(&service.scheduled_owner) {
+            return TableWord::Unread;
+        }
+        let Some((stored, entry)) = view.branches.get_key_value(key) else {
+            return TableWord::Nothing;
+        };
+        if entry.draining {
+            return TableWord::GivenAway(entry.incarnation);
+        }
+        let placed = stored
+            .inherited_origin()
+            .is_some_and(|origin| origin.epoch == epoch);
+        if placed {
+            TableWord::Placed(entry.incarnation)
+        } else {
+            TableWord::Pending(entry.incarnation)
+        }
     }
 
     /// What the table of the partition `unit` says about `key` in the epoch of `transition`.
@@ -668,6 +966,98 @@ mod tests {
                     ([used], None) => CopyHome::Elsewhere(*used),
                     (_, None) => CopyHome::Unplaced,
                 }
+            }
+        }
+    }
+
+    fn disposition(
+        copy: HeldCopy,
+        own: TableWord,
+        claimant: Unit,
+        others: [TableWord; 2],
+    ) -> HeldCopyDisposition {
+        let other_words: Vec<PartitionWord> = OTHERS
+            .into_iter()
+            .zip(others)
+            .map(|(unit, word)| PartitionWord { unit, word })
+            .collect();
+        copy.disposition_for_claimant(
+            begun_now(),
+            PartitionWord {
+                unit: OWN,
+                word: own,
+            },
+            claimant,
+            &other_words,
+        )
+    }
+
+    /// A holder keeps a branch for its own partition (`KeptHere`), keeps it for another partition
+    /// besides the claimant (`KeptForAnother`) without confirming it locally, and releases or
+    /// forgets it only for the claimant whose partition goes on with the branch or when no other
+    /// partition claims it.
+    #[test]
+    fn a_holder_keeps_a_branch_that_belongs_to_another_partition_than_the_claimant() {
+        for held in [FORMER[0], FORMER[1], renewed()] {
+            for claimant in OTHERS {
+                for (own, others) in combinations() {
+                    let expected = match home(HeldCopy::Branch(held), own, others) {
+                        CopyHome::Here => HeldCopyDisposition::KeptHere,
+                        CopyHome::Elsewhere(used) if used.unit != claimant => {
+                            HeldCopyDisposition::KeptForAnother
+                        }
+                        CopyHome::Elsewhere(_) | CopyHome::Unread(_) | CopyHome::Unplaced => {
+                            HeldCopyDisposition::ForClaimant
+                        }
+                    };
+                    assert_eq!(
+                        disposition(HeldCopy::Branch(held), own, claimant, others),
+                        expected,
+                        "lifetime {held}, claimant {claimant:?}, own {own:?}, others {others:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A holder keeps a former row for another partition whenever that partition (and not the
+    /// claimant) goes on with a branch from before the change, including when two other partitions
+    /// hold former branches or a third table is still unread.
+    #[test]
+    fn a_holder_keeps_a_former_row_that_belongs_to_another_partition_than_the_claimant() {
+        for claimant in OTHERS {
+            let other_unit = if claimant == OTHERS[0] {
+                OTHERS[1]
+            } else {
+                OTHERS[0]
+            };
+            for (own, others) in combinations() {
+                let expected = match home(HeldCopy::Former, own, others) {
+                    CopyHome::Here => HeldCopyDisposition::KeptHere,
+                    CopyHome::Elsewhere(used) if used.unit != claimant => {
+                        HeldCopyDisposition::KeptForAnother
+                    }
+                    CopyHome::Elsewhere(_) => HeldCopyDisposition::ForClaimant,
+                    CopyHome::Unread(_) | CopyHome::Unplaced => {
+                        if matches!(own, TableWord::GivenAway(_)) {
+                            HeldCopyDisposition::ForClaimant
+                        } else {
+                            let former = used_where(others, |lifetime| lifetime != renewed());
+                            let claimant_goes_on = former.iter().any(|used| used.unit == claimant);
+                            let another_goes_on = former.iter().any(|used| used.unit == other_unit);
+                            if !claimant_goes_on && another_goes_on {
+                                HeldCopyDisposition::KeptForAnother
+                            } else {
+                                HeldCopyDisposition::ForClaimant
+                            }
+                        }
+                    }
+                };
+                assert_eq!(
+                    disposition(HeldCopy::Former, own, claimant, others),
+                    expected,
+                    "claimant {claimant:?}, own {own:?}, others {others:?}"
+                );
             }
         }
     }
