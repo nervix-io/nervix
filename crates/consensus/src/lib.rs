@@ -7010,6 +7010,7 @@ where
 #[derive(Debug, Default)]
 struct StateMachineChanges {
     schedule_changed: bool,
+    moves_changed: bool,
     domains_changed: bool,
     resources_changed: bool,
     transactions_changed: bool,
@@ -7020,6 +7021,7 @@ struct StateMachineChanges {
 struct AppliedConsensusCommand {
     response: ConsensusResponse,
     schedule_changed: bool,
+    moves_changed: bool,
     domains_changed: bool,
     resources_changed: bool,
     transactions_changed: bool,
@@ -7036,6 +7038,7 @@ impl AppliedConsensusCommand {
         Self {
             response: ConsensusResponse::Applied,
             schedule_changed: changes.schedule_changed,
+            moves_changed: changes.moves_changed,
             domains_changed: changes.domains_changed,
             resources_changed: changes.resources_changed,
             transactions_changed: changes.transactions_changed,
@@ -7047,6 +7050,7 @@ impl AppliedConsensusCommand {
         Self {
             response: ConsensusResponse::Conflict(reason.into()),
             schedule_changed: false,
+            moves_changed: false,
             domains_changed: false,
             resources_changed: false,
             transactions_changed: false,
@@ -7063,6 +7067,7 @@ impl AppliedConsensusCommand {
                 result,
             })),
             schedule_changed: changes.schedule_changed,
+            moves_changed: changes.moves_changed,
             domains_changed: changes.domains_changed,
             resources_changed: changes.resources_changed,
             transactions_changed: changes.transactions_changed,
@@ -7501,7 +7506,11 @@ fn apply_consensus_command_at(
             if let Err(refusal) = state.apply_domain_change(change) {
                 return AppliedConsensusCommand::conflict(refusal.current_context().clone());
             }
-            changes.schedule_changed = true;
+            if change.records_move_begin_only() {
+                changes.moves_changed = true;
+            } else {
+                changes.schedule_changed = true;
+            }
         }
         ConsensusCommand::UpdatePartitionTopology { tenure, change } => {
             return partition_topology::apply(state, tenure, change, context);
@@ -7520,7 +7529,11 @@ fn apply_consensus_command_at(
             if let Err(refusal) = state.apply_domain_change(change) {
                 return AppliedConsensusCommand::conflict(refusal.current_context().clone());
             }
-            changes.schedule_changed = true;
+            if change.records_move_begin_only() {
+                changes.moves_changed = true;
+            } else {
+                changes.schedule_changed = true;
+            }
         }
         ConsensusCommand::RecordMoveStep { tenure, change } => {
             if context.leader_term != tenure.term {
@@ -11995,7 +12008,20 @@ mod tests {
         state.record_runtime_revision(42, &user_change, false);
         assert_eq!(state.runtime_revision, 41);
 
-        let change = schedule_change(&state, "tenant", Some(&scheduled_domain("tenant")));
+        let first = mqtt_domain("tenant", "orders");
+        let moved_unit = first
+            .nodes()
+            .next()
+            .and_then(|placed| {
+                placed
+                    .placement
+                    .units
+                    .keys()
+                    .next()
+                    .map(|unit| nervix_models::NodeUnitRef::new(placed.identity(), *unit))
+            })
+            .assured("mqtt_domain places one ingestor unit");
+        let change = schedule_change(&state, "tenant", Some(&first));
         let changed = apply_consensus_command(
             &mut state,
             &ConsensusCommand::ChangeDomainSchedule {
@@ -12020,6 +12046,78 @@ mod tests {
         assert_eq!(
             state.runtime_revision, 45,
             "an owner's new checkpoint history wakes the runtime installer"
+        );
+
+        let move_id = nervix_models::MoveId::from_u128(1);
+        let begin_inputs = state.domain_planning_inputs(&domain("tenant"));
+        let unit_move = nervix_models::UnitMove {
+            id: move_id,
+            kind: nervix_models::MoveKind::Planned,
+            source: nervix_models::NodeRun {
+                node: mqtt_owner(),
+                incarnation: ClusterNodeIncarnation::new(1),
+            },
+            destination: Some(nervix_models::NodeRun {
+                node: ClusterNodeName::parse("node-2").assured("a valid node name"),
+                incarnation: ClusterNodeIncarnation::new(2),
+            }),
+            planned_against: begin_inputs.unit_generation(&moved_unit),
+            origin: None,
+        };
+        let mut begin_moves = BTreeMap::new();
+        begin_moves.insert(
+            moved_unit.clone(),
+            nervix_models::MoveWrite::Begin(Box::new(unit_move)),
+        );
+        let begin_change = begin_inputs.move_step_change(nervix_models::DomainWrites {
+            models: nervix_models::ModelsWrite::Keep,
+            units: BTreeMap::new(),
+            moves: begin_moves,
+        });
+        let begun = apply_consensus_command(
+            &mut state,
+            &ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
+                change: Box::new(begin_change),
+                mutation: None,
+            },
+        );
+        assert!(matches!(begun.response, ConsensusResponse::Applied));
+        assert!(begun.moves_changed);
+        assert!(!begun.schedule_changed);
+        state.record_runtime_revision(46, &begun, false);
+        assert_eq!(
+            state.runtime_revision, 45,
+            "recording a move's beginning alters nothing the runtime installs"
+        );
+
+        let end_inputs = state.domain_planning_inputs(&domain("tenant"));
+        let mut end_moves = BTreeMap::new();
+        end_moves.insert(
+            moved_unit,
+            nervix_models::MoveWrite::End {
+                id: move_id,
+                from: nervix_models::MovePhase::Preparing,
+            },
+        );
+        let end_change = end_inputs.move_step_change(nervix_models::DomainWrites {
+            models: nervix_models::ModelsWrite::Keep,
+            units: BTreeMap::new(),
+            moves: end_moves,
+        });
+        let ended = apply_consensus_command(
+            &mut state,
+            &ConsensusCommand::RecordMoveStep {
+                tenure: LeaderTenure::new(mqtt_owner(), 0),
+                change: Box::new(end_change),
+            },
+        );
+        assert!(matches!(ended.response, ConsensusResponse::Applied));
+        assert!(ended.schedule_changed);
+        state.record_runtime_revision(47, &ended, false);
+        assert_eq!(
+            state.runtime_revision, 47,
+            "ending a move wakes the runtime installer to discard any prepared copy"
         );
     }
 

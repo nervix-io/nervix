@@ -40,10 +40,17 @@ pub(super) fn apply(
     if let Err(refusal) = state.apply_domain_change(change) {
         return AppliedConsensusCommand::conflict(refusal.current_context().clone());
     }
-    AppliedConsensusCommand::applied(StateMachineChanges {
-        schedule_changed: true,
-        ..StateMachineChanges::default()
-    })
+    if change.records_move_begin_only() {
+        AppliedConsensusCommand::applied(StateMachineChanges {
+            moves_changed: true,
+            ..StateMachineChanges::default()
+        })
+    } else {
+        AppliedConsensusCommand::applied(StateMachineChanges {
+            schedule_changed: true,
+            ..StateMachineChanges::default()
+        })
+    }
 }
 
 impl Observer {

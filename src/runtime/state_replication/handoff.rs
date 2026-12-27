@@ -225,12 +225,13 @@ impl Runtime {
         &self,
         recorded: &RecordedMoves,
     ) -> OwnershipHandoffResult<usize> {
-        let preparations = self
+        let mut preparations = self
             .inner
             .prepared_runtime_state_handoffs
             .iter()
             .map(|entry| (entry.key().clone(), entry.value().move_id))
             .collect::<Vec<_>>();
+        preparations.sort_by(|(left, _), (right, _)| left.cmp(right));
         let mut discarded = 0_usize;
         for (entity, move_id) in preparations {
             if recorded.contains(move_id) {
@@ -254,12 +255,13 @@ impl Runtime {
                 "discarded the prepared copy of a move that is no longer recorded"
             );
         }
-        let activations = self
+        let mut activations = self
             .inner
             .activated_runtime_state_handoffs
             .iter()
             .map(|entry| (entry.key().clone(), entry.value().move_id))
             .collect::<Vec<_>>();
+        activations.sort_by(|(left, _), (right, _)| left.cmp(right));
         for (entity, move_id) in activations {
             if recorded.contains(move_id) {
                 continue;

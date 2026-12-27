@@ -107,7 +107,10 @@ use self::{
     outbound::{LaneClosed, SessionOutbound},
     outcome::{attach_outcome, command_outcome, leader_redirect, wire_diagnostics},
     producers::SessionProducers,
-    refused_opens::{RefusalWatch, RefusedOpens, RegisteredOpen, SubscriptionRefusalPassing},
+    refused_opens::{
+        RefusalWatch, RefusedOpens, RegisteredOpen, SubscriptionRefusalCause,
+        SubscriptionRefusalPassing,
+    },
 };
 use super::{
     client_traffic::{ClientTraffic, ReplyEnding},
@@ -1653,6 +1656,14 @@ async fn open_subscription(
             "a subscribe request carries exactly one CREATE SUBSCRIPTION statement".to_string(),
         ));
     };
+    if let Err(error) = shared.service.available_cluster_parameters() {
+        return Err(RefusedSubscription::passing(
+            SubscriptionRefusal::Unavailable,
+            format!("{error:#}"),
+            &subscription.name,
+            SubscriptionRefusalCause::NodeNotReady,
+        ));
+    }
     let existing = shared.service.inner.consensus.current_domain(&domain).await;
     if existing.is_none() {
         return Err(shared.service.committed_state_refusal(

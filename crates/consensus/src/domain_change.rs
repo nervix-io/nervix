@@ -410,6 +410,20 @@ impl DomainChange {
             ModelsWrite::Keep | ModelsWrite::Replace(_) => false,
         }
     }
+
+    /// Whether the change only records the beginning of planned moves, without changing Models,
+    /// unit placements or ending any move. Recording a move's beginning alters nothing the runtime
+    /// installs or discards, so it notifies move observers without advancing `runtime_revision`.
+    pub(crate) fn records_move_begin_only(&self) -> bool {
+        matches!(self.writes.models, ModelsWrite::Keep)
+            && self.writes.units.is_empty()
+            && !self.writes.moves.is_empty()
+            && self
+                .writes
+                .moves
+                .values()
+                .all(|write| matches!(write, MoveWrite::Begin(_)))
+    }
 }
 
 impl DomainReads {

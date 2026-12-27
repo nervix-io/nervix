@@ -486,6 +486,7 @@ impl SessionServiceImpl {
         let mut schedule = self.inner.consensus.subscribe_schedule();
         let mut topology = self.inner.consensus.subscribe_topology();
         let mut commands = self.inner.consensus.subscribe_command_executions();
+        let mut admission_stopped = self.inner.admission_shutdown.is_cancelled();
         loop {
             nervix_primitives::task::consume_budget().await;
             if self.inner.drain_support_shutdown.is_cancelled() {
@@ -513,19 +514,27 @@ impl SessionServiceImpl {
                     let id = *id;
                     let domain = record.domain.clone();
                     let phase = record.phase;
-                    self.inner.service_tasks.spawn(async move {
-                        service.take_over_move(run, tenure, domain, id, phase).await;
-                    });
+                    // Ending an unswitched move lifts the holds that keep records waiting on its
+                    // participants, which this node's own save can wait for after service work ends.
+                    self.inner
+                        .hold_endings
+                        .spawn(&self.inner.drain_support_shutdown, async move {
+                            service.take_over_move(run, tenure, domain, id, phase).await;
+                        });
                 }
             }
             nervix_primitives::select! {
+                biased;
                 _ = self.inner.drain_support_shutdown.cancelled() => return,
+                _ = self.inner.admission_shutdown.cancelled(), if !admission_stopped => {
+                    admission_stopped = true;
+                }
+                () = run_ended => {}
                 changed = schedule.changed() => {
                     if changed.is_err() {
                         return;
                     }
                 }
-                () = run_ended => {}
                 changed = topology.changed() => {
                     if !changed {
                         return;
@@ -543,9 +552,10 @@ impl SessionServiceImpl {
     /// Whether `record` is a move the command that asked for it continues: one that has not
     /// switched, of a command that still applies. The leader resumes such a command, and its run
     /// takes the move up under the leader's own leadership, so no lagging node holds up an end and
-    /// a new begin. A move whose command ended is ended by the executor.
+    /// a new begin. A move whose command ended, or whose leader is turning off and will not resume
+    /// commands any more, is ended by the executor.
     async fn continued_by_its_command(&self, record: &nervix_models::MoveRecord) -> bool {
-        if record.phase != MovePhase::Preparing {
+        if record.phase != MovePhase::Preparing || self.inner.admission_shutdown.is_cancelled() {
             return false;
         }
         let Some(origin) = record.origin() else {

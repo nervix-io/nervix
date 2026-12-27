@@ -310,6 +310,7 @@ impl SessionServiceImpl {
                 }
             }
             nervix_primitives::select! {
+                biased;
                 _ = self.inner.drain_support_shutdown.cancelled() => return,
                 changed = applied.changed() => changed.assured(
                     "the consensus observer retains its applied-revision sender for the server \
@@ -360,6 +361,7 @@ impl SessionServiceImpl {
             // schedule without recording progress, which the poll observes.
             let poll = self.cluster_parameters().ownership_handoff_poll_interval();
             nervix_primitives::select! {
+                biased;
                 _ = self.inner.drain_support_shutdown.cancelled() => return,
                 changed = applied.changed() => changed.assured(
                     "the consensus observer retains its applied-revision sender for the server \

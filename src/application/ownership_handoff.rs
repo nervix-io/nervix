@@ -1945,34 +1945,7 @@ impl SessionServiceImpl {
             .verified("the empty ownership move set returned before planning a handoff");
         let move_id = Self::planned_move_id(domain, planned, first_move, &moves)?;
         let node_incarnations = self.available_node_incarnations().await;
-        if let Some(source) = moves
-            .iter()
-            .flat_map(PlannedOwnershipMove::source_nodes)
-            .find(|source| !node_incarnations.contains_key(*source))
-        {
-            return Err(Report::new(DomainAlterError::EntityGate {
-                domain: domain.clone(),
-                operation: EntityGatePurpose::OwnershipHandoff.operation_name(),
-                reason: format!(
-                    "former owner '{}' is unavailable before ownership handoff",
-                    source
-                ),
-            }));
-        }
-        if let Some(destination) = moves
-            .iter()
-            .flat_map(PlannedOwnershipMove::preparation_nodes)
-            .find(|destination| !node_incarnations.contains_key(*destination))
-        {
-            return Err(Report::new(DomainAlterError::EntityGate {
-                domain: domain.clone(),
-                operation: EntityGatePurpose::OwnershipHandoff.operation_name(),
-                reason: format!(
-                    "destination node '{}' is unavailable before ownership handoff",
-                    destination
-                ),
-            }));
-        }
+        Self::require_planned_move_participants(domain, &moves, &node_incarnations)?;
         let origin = plan.origin();
         let Some(parts) = Self::move_parts(
             move_id,
@@ -2204,27 +2177,14 @@ impl SessionServiceImpl {
             .await;
             return Err(error);
         }
-        let scope = PlannedHandoffRequestScope {
-            step: &handoff.step,
-            domain,
-            node_incarnations: &handoff.node_incarnations,
-            preparation_deadline,
-        };
-        let mut attempts = BTreeMap::new();
-        let prepared = self
-            .prepare_planned_ownership_moves(&scope, &mut attempts, &handoff.moves)
-            .await;
-        handoff.attempts = attempts;
-        if let Err(error) = prepared {
-            if let (Some((impact, _)), Some(attempt)) =
-                (impact.as_ref(), handoff.gate.impact_attempt())
-            {
-                impact.fail(
-                    attempt,
-                    nervix_models::ImpactDiagnosticKind::Ownership,
-                    error.to_string(),
-                );
-            }
+        if let Err(error) = self
+            .prepare_and_confirm_planned_handoff(
+                domain,
+                &mut handoff,
+                impact.as_ref().map(|(impact, _)| *impact),
+            )
+            .await
+        {
             self.abort_planned_ownership_handoff(
                 handoff,
                 impact.as_ref().map(|(impact, _)| *impact),
@@ -2236,49 +2196,108 @@ impl SessionServiceImpl {
         #[cfg(feature = "testing")]
         self.inner
             .runtime
+            .pause_ownership_handoff_commit_if_armed(domain)
+            .await;
+        Ok(Some(handoff))
+    }
+
+    /// Refuses a planned move whose source or preparation nodes are unavailable before its hold
+    /// begins.
+    fn require_planned_move_participants(
+        domain: &DomainName,
+        moves: &[PlannedOwnershipMove],
+        node_incarnations: &BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
+    ) -> Result<(), Report<DomainAlterError>> {
+        if let Some(source) = moves
+            .iter()
+            .flat_map(PlannedOwnershipMove::source_nodes)
+            .find(|source| !node_incarnations.contains_key(*source))
+        {
+            return Err(Report::new(DomainAlterError::EntityGate {
+                domain: domain.clone(),
+                operation: EntityGatePurpose::OwnershipHandoff.operation_name(),
+                reason: format!(
+                    "former owner '{}' is unavailable before ownership handoff",
+                    source
+                ),
+            }));
+        }
+        if let Some(destination) = moves
+            .iter()
+            .flat_map(PlannedOwnershipMove::preparation_nodes)
+            .find(|destination| !node_incarnations.contains_key(*destination))
+        {
+            return Err(Report::new(DomainAlterError::EntityGate {
+                domain: domain.clone(),
+                operation: EntityGatePurpose::OwnershipHandoff.operation_name(),
+                reason: format!(
+                    "destination node '{}' is unavailable before ownership handoff",
+                    destination
+                ),
+            }));
+        }
+        Ok(())
+    }
+
+    /// Prepares, verifies incarnations for, and confirms every move of `handoff`. Aborts the
+    /// unswitched handoff and records its failure when any of those steps fails.
+    async fn prepare_and_confirm_planned_handoff(
+        &self,
+        domain: &DomainName,
+        handoff: &mut PlannedOwnershipHandoff,
+        impact: Option<&TransactionStepImpactRecorder>,
+    ) -> Result<(), Report<DomainAlterError>> {
+        let scope = PlannedHandoffRequestScope {
+            step: &handoff.step,
+            domain,
+            node_incarnations: &handoff.node_incarnations,
+            preparation_deadline: handoff.preparation_deadline,
+        };
+        let mut attempts = BTreeMap::new();
+        let prepared = self
+            .prepare_planned_ownership_moves(&scope, &mut attempts, &handoff.moves)
+            .await;
+        handoff.attempts = attempts;
+        if let Err(error) = prepared {
+            if let (Some(impact), Some(attempt)) = (impact, handoff.gate.impact_attempt()) {
+                impact.fail(
+                    attempt,
+                    nervix_models::ImpactDiagnosticKind::Ownership,
+                    error.to_string(),
+                );
+            }
+            return Err(error);
+        }
+        #[cfg(feature = "testing")]
+        self.inner
+            .runtime
             .pause_ownership_handoff_after_preparation_if_armed(domain)
             .await;
         if let Err(reason) = self
-            .verify_planned_ownership_handoff_incarnations(&handoff)
+            .verify_planned_ownership_handoff_incarnations(handoff)
             .await
         {
-            if let (Some((impact, _)), Some(attempt)) =
-                (impact.as_ref(), handoff.gate.impact_attempt())
-            {
+            if let (Some(impact), Some(attempt)) = (impact, handoff.gate.impact_attempt()) {
                 impact.fail(
                     attempt,
                     nervix_models::ImpactDiagnosticKind::Ownership,
                     reason.to_string(),
                 );
             }
-            self.abort_planned_ownership_handoff(
-                handoff,
-                impact.as_ref().map(|(impact, _)| *impact),
-                PlannedMoveCommit::NotRecorded,
-            )
-            .await;
             return Err(Report::new(DomainAlterError::EntityGate {
                 domain: domain.clone(),
                 operation: EntityGatePurpose::OwnershipHandoff.operation_name(),
                 reason: reason.to_string(),
             }));
         }
-        if let Err(reason) = self.confirm_planned_ownership_handoff(&handoff).await {
-            if let (Some((impact, _)), Some(attempt)) =
-                (impact.as_ref(), handoff.gate.impact_attempt())
-            {
+        if let Err(reason) = self.confirm_planned_ownership_handoff(handoff).await {
+            if let (Some(impact), Some(attempt)) = (impact, handoff.gate.impact_attempt()) {
                 impact.fail(
                     attempt,
                     nervix_models::ImpactDiagnosticKind::Ownership,
                     reason.to_string(),
                 );
             }
-            self.abort_planned_ownership_handoff(
-                handoff,
-                impact.as_ref().map(|(impact, _)| *impact),
-                PlannedMoveCommit::NotRecorded,
-            )
-            .await;
             // The typed cause stays beneath the gate failure, so a coordinator that plans the
             // move again can read a destination's terminating refusal from it.
             let message = reason.to_string();
@@ -2288,12 +2307,7 @@ impl SessionServiceImpl {
                 reason: message,
             }));
         }
-        #[cfg(feature = "testing")]
-        self.inner
-            .runtime
-            .pause_ownership_handoff_commit_if_armed(domain)
-            .await;
-        Ok(Some(handoff))
+        Ok(())
     }
 
     /// Refuses to become a new placement destination once this process incarnation advertised that

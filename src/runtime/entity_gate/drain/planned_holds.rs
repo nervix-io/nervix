@@ -48,10 +48,11 @@ impl Runtime {
             }
             let held = scope.targets.entities();
             if held.iter().any(|node| graph_nodes.contains(node)) {
-                holds.push(hold.clone());
+                holds.push((entry.key().clone(), hold.clone()));
             }
         }
-        for hold in holds {
+        holds.sort_by(|(left, _), (right, _)| left.cmp(right));
+        for (_, hold) in holds {
             nervix_primitives::task::consume_budget().await;
             hold.wait_until_let_go().await;
         }
