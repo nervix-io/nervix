@@ -1559,7 +1559,7 @@ mod tests {
     use futures_util::FutureExt as _;
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_interconnect::{
-        AwaitedUnitHoldings, PartitionClaimOutcome, PartitionClaimSubject,
+        AwaitedUnitHoldings, InheritedCopyStanding, PartitionClaimOutcome, PartitionClaimSubject,
         PartitionHoldingsAwaitedRequest, PartitionReleaseTime, UnitHoldingsRevision,
     };
     use nervix_models::{
