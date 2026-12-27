@@ -1020,7 +1020,12 @@ pub(in crate::runtime) async fn run_processor_unit(
             UnitEvent::BranchTable => {
                 owner_removal_due |= steps.reset_scope().is_some()
                     || prepared_reset.is_some()
-                    || reset_fence.is_some();
+                    || reset_fence.is_some()
+                    || copies_await_list
+                    || !confirmation.is_settled()
+                    || moves
+                        .as_ref()
+                        .is_some_and(ProcessorPartitionMoves::may_owe_forgets);
                 continue;
             }
             UnitEvent::ListsConfirmed => {

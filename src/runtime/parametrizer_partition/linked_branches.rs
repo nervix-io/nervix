@@ -119,6 +119,12 @@ impl LinkedBranches {
         self.decided
     }
 
+    /// Whether this node still holds parts of at least one branch that the owner's table does not
+    /// currently decide about.
+    pub(in crate::runtime) fn has_undecided(&self) -> bool {
+        self.decided < self.entries.len()
+    }
+
     /// What the table decided for the branch of `key`.
     pub(super) fn get(&self, key: &BranchKey) -> Option<&BranchTableEntry> {
         self.entries.get(key)?.decision.as_ref()

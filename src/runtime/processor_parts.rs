@@ -436,21 +436,26 @@ impl ProcessorParts {
         }
     }
 
-    /// The parts of `owner` over a partition of this test node that no owner has published a table
-    /// for, so a test installs each branch it needs itself.
+    /// The parts of `owner` over the test partition of this node, installing one without a table
+    /// when the test has not installed one for the unit already.
     pub(super) fn over_test_partition(
         runtime: &Runtime,
         domain: &DomainName,
         owner: &NodeUnitRef,
     ) -> Self {
         let parametrizer = named::<ParametrizerName>("by_tenant");
-        let node = named::<ClusterNodeName>("node-1");
-        runtime.install_test_branch_partition_without_table(
-            domain,
-            &parametrizer,
-            owner.unit,
-            node,
-        );
+        if runtime
+            .branch_partition_changes(domain, &parametrizer, owner.unit)
+            .is_none()
+        {
+            let node = named::<ClusterNodeName>("node-1");
+            runtime.install_test_branch_partition_without_table(
+                domain,
+                &parametrizer,
+                owner.unit,
+                node,
+            );
+        }
         Self::over_named_partition(runtime, domain, &parametrizer, owner)
     }
 

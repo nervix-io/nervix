@@ -270,6 +270,12 @@ impl BranchTableView {
         self.branches.parts(key)
     }
 
+    /// Whether this view still holds parts of at least one branch that the owner's table does not
+    /// currently decide about.
+    pub(in crate::runtime) fn has_undecided(&self) -> bool {
+        self.branches.has_undecided()
+    }
+
     /// This complete table, holding the parts `previous` held: a branch of the same incarnation
     /// keeps its container, a new incarnation links the earlier one's parts, and a branch this
     /// table no longer names stays, without a decision, while a part of it remains.
