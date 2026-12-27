@@ -379,8 +379,21 @@ impl ParametrizerPartition {
             })
             .collect::<Vec<_>>();
         // A claim takes a key over into the registry, which is one state of the whole partition,
-        // and stores no copy for the key alone.
-        let transition = self.transition_epoch().map(StoredTransition::during);
+        // and stores no copy for the key alone. Draining branches still waiting to be forgotten
+        // record whom they were given to so a restart, move, or failover keeps them draining.
+        let transition = self.transition.as_ref().map(|transition| {
+            StoredTransition::with_given(
+                transition.unit.epoch,
+                entries.iter().map(|entry| {
+                    entry.key.as_ref().and_then(|key| {
+                        self.table
+                            .is_draining(key)
+                            .then(|| transition.given_for_checkpoint(key))
+                            .flatten()
+                    })
+                }),
+            )
+        });
         let payload = encode_branch_lru_snapshot(&entries, transition)
             .change_context(BranchOwnershipError::Encode)?;
         Ok(PersistedRuntimeStateEntry {
@@ -745,10 +758,14 @@ impl ParametrizerPartition {
             start,
         };
         self.owes_no_forget_to(claimant, key);
-        if let Some(transition) = self.transition.as_mut() {
-            transition.give_to(claimant, key);
-        }
+        let gave_news = self
+            .transition
+            .as_mut()
+            .is_some_and(|transition| transition.give_to(claimant, key));
         if decision == BranchLifetimeDecision::Keep {
+            if gave_news {
+                self.renew_registry();
+            }
             return (outcome, None);
         }
         self.table.drain(key);

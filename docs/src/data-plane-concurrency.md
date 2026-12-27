@@ -4522,11 +4522,22 @@ it in. Its key is `(domain, entity, epoch, branch key)`.
 
 Release and forget are idempotent, and the holder keeps a released key's state until it is told to
 forget it, so a failure of either side between the steps loses nothing: a claimant whose step fails
-takes it again, a claimant that restarted without the key claims it again, and a holder that
-restarted before it was asked to forget the key restores the released key as a live branch and
-releases it again. A holder that restarts between that request and its save brings the key back as
-well. It has confirmed nothing, so the claimant asks again. A released slot or row leaves without a
-forget only once no partition of the parametrizer holds the key's branch any more. Claim results
+takes it again, and a claimant that restarted without the key claims it again. A processor or
+materialized-relay holder that restarted before it was asked to forget the key restores the released
+key as a live branch and releases it again; a parametrizer partition stores in its lifecycle
+checkpoint whom it gave each draining branch to (and with which inherited origin the claimant asked),
+so a restart, planned move, or failover keeps that branch draining and refuses to confirm it as the
+former partition's own or hand it to a third partition until the claimant has it forgotten.
+Likewise, when a partition owner, processor unit, or materialized-relay unit starts anew inside an
+inherited partition transition—after a restart, planned move, or failover—any key whose stored
+origin already names that unit in the current partition epoch is settled there: it is not published
+as held outside its place, `DESCRIBE PARAMETRIZER` does not count it as pending, and an older record
+in another partition cannot claim it back. A restarted claimant of an inherited partition still
+reads its peers' catalogs so any former copy left behind by a restart between storing the key and
+sending `Forget` is still forgotten. A holder that restarts between a forget request and its save
+brings the key back as well; it has confirmed nothing, so the claimant asks again. A released slot
+or row leaves without a forget only once no partition of the parametrizer holds the key's branch any
+more. Claim results
 reach the claimant's supervisor or state task through its own command channel, so a unit keeps
 answering its holders' requests while its own claims are in flight and two units claiming from each
 other cannot deadlock. A claimed branch's build that waits for capacity reports the same way, and
@@ -5074,9 +5085,10 @@ A record of the same key can also arrive in a third partition, when a producer s
 several external partitions. That partition would take the branch over from the former one, and the
 branch would then go on in two places. So a partition that gave a key to one partition names that
 one to every other that asks. The asker puts the question above to it, and once the answer is yes,
-it begins a branch of its own. The former partition keeps in memory alone whom it gave a key to. If
-its server crashes and starts again before the forget, it takes the branch for its own again, and a
-third partition can get it.
+it begins a branch of its own. The former partition persists whom it gave each draining key to in its
+lifecycle checkpoint before answering `Release`, so even if its server restarts, moves, or fails
+over before the forget arrives, the key stays draining and given to that claimant: neither an older
+record nor a third partition can take the moved lifetime back.
 
 The units of processors and relays give a key's state to whichever partition's unit asks. When
 records of one key arrive in several external partitions side by side, its state can therefore reach

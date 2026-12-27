@@ -42,8 +42,7 @@ use super::{
         partition_holdings::HeldKeyClaim,
         partition_key_handover::{DemandedKey, KeyHandover},
     },
-    ClaimProgress, ProcessorBranchInput, ProcessorBranchSlot, ProcessorBranches,
-    ProcessorPartitionMoves, TakenOffer,
+    ClaimProgress, ProcessorBranchInput, ProcessorBranches, ProcessorPartitionMoves, TakenOffer,
 };
 
 impl ProcessorPartitionMoves {
@@ -186,10 +185,10 @@ impl ProcessorPartitionMoves {
     pub(super) fn keeps_branch(
         &mut self,
         context: &ProcessorRuntimeContext,
-        instances: &ProcessorBranches,
+        instances: &mut ProcessorBranches,
         claimant: Unit,
         key: &Option<BranchKey>,
-        slot: &ProcessorBranchSlot,
+        live: bool,
         step: PartitionClaimStep,
     ) -> bool {
         let (Some(branch), Some(incarnation)) = (key, instances.incarnation_of(key)) else {
@@ -210,7 +209,15 @@ impl ProcessorPartitionMoves {
         // belongs to this unit's own partition is confirmed here; one kept for another partition
         // remains misplaced for that partition to claim.
         let unconfirmed = self.holdings.needs_confirmation(key) && !self.claimant.is_moving(branch);
-        if disposition == HeldCopyDisposition::KeptHere && unconfirmed && slot.live().is_some() {
+        if disposition == HeldCopyDisposition::KeptHere && unconfirmed && live {
+            let own = self.transition.unit;
+            if let Some(in_use) =
+                context
+                    .runtime_handle
+                    .key_in_use(&context.domain, &self.transition, own, branch)
+            {
+                instances.replace_key(Some(in_use.key));
+            }
             self.holdings.confirmed_here(key);
             self.publish();
         }
