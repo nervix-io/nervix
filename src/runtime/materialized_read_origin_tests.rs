@@ -132,13 +132,9 @@ impl GrownRelay {
                             .assured("the unit takes the row of its partition");
                     }
                     nervix_models::InheritedCopyStanding::Claimed => {
-                        runtime
-                            .apply_materialized_stream_records(&mut state, &key, [row])
-                            .await
-                            .assured("the unit takes the row of its partition");
                         state
-                            .note_claimed_standing(&key)
-                            .assured("marking a claimed row promotes its standing");
+                            .install_claimed_row(&key, row)
+                            .assured("installing a claimed row marks it Claimed");
                     }
                 }
             }

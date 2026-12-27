@@ -607,24 +607,12 @@ impl RelayStateRun {
             let branch = Some(claimed.key.clone());
             // The unit can hold a row of the key from before another unit took the key over.
             self.take_origin(&branch)?;
-            if let Err(error) = self
-                .state
-                .update_last_by_timestamp(&branch, claimed.row.clone())
-            {
+            if let Err(error) = self.state.install_claimed_row(&branch, claimed.row.clone()) {
                 warn!(
                     domain = self.domain.as_str(),
                     relay = self.relay.as_str(),
                     error = %format_args!("{error:#}"),
                     "materialized relay assignment changed while installing a claimed row"
-                );
-                return ControlFlow::Break(());
-            }
-            if let Err(error) = self.state.note_claimed_standing(&branch) {
-                warn!(
-                    domain = self.domain.as_str(),
-                    relay = self.relay.as_str(),
-                    error = %format_args!("{error:#}"),
-                    "materialized relay assignment changed while marking a claimed row's standing"
                 );
                 return ControlFlow::Break(());
             }
