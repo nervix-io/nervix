@@ -40,7 +40,7 @@ use super::{
         partition_holdings::HeldKeyClaim,
         partition_key_handover::{DemandedKey, KeyHandover},
     },
-    ClaimProgress, ProcessorBranchSlot, ProcessorBranches, ProcessorPartitionMoves, TakenOffer,
+    ClaimProgress, ProcessorBranches, ProcessorPartitionMoves, TakenOffer,
 };
 
 impl ProcessorPartitionMoves {
