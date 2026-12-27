@@ -2085,7 +2085,7 @@ pub(super) fn schedule_parametrizer(runtime: &Runtime, domain: &DomainName) {
 }
 
 /// What a handoff of the single unit of `node` is planned against while `scheduled` is committed.
-#[cfg(not(feature = "loom"))]
+#[cfg(all(not(feature = "loom"), not(feature = "shuttle")))]
 pub(super) fn single_unit_base(scheduled: &ScheduledDomain, node: &NodeRef) -> [u8; 32] {
     crate::registry::OwnershipFingerprints::of(scheduled)
         .assured("the fixture schedule has ownership fingerprints")

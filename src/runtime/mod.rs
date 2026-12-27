@@ -796,7 +796,7 @@ pub(in crate::runtime) use state_store::{
 };
 #[cfg(test)]
 pub(in crate::runtime) use test_fixtures::STUPID_CHANNEL_CAPACITY_REMOVE_ME;
-#[cfg(all(test, not(feature = "loom")))]
+#[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
 use test_fixtures::single_unit_base;
 #[cfg(test)]
 use test_fixtures::{

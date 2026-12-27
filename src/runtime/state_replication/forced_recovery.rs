@@ -84,7 +84,7 @@ impl Runtime {
     /// After the new leader's barrier, an old leader cannot commit an unpublished preparation.
     /// Keep an exact committed move until this node applies it, and keep this leader's own
     /// preparation only while its original schedule is still current.
-    #[cfg(all(test, not(feature = "loom")))]
+    #[cfg(all(test, not(feature = "loom"), not(feature = "shuttle")))]
     pub(crate) async fn reconcile_forced_recovery_acknowledgement_holds(
         &self,
         authority: &CoordinationIdentity,

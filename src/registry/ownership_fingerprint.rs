@@ -330,6 +330,7 @@ impl<'a> OwnershipFingerprints<'a> {
 
     /// What a handoff of `unit` is planned against when this schedule is committed. The unit may be
     /// one this schedule does not have yet.
+    #[cfg(test)]
     pub(crate) fn base(&self, unit: &NodeUnitRef) -> [u8; 32] {
         self.models.base(&unit.node, &self.owned_units(unit))
     }
