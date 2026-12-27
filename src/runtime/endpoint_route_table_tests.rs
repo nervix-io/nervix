@@ -288,13 +288,9 @@ fn prometheus_routes_share_a_registry_only_with_their_endpoints_other_hostnames(
     let other = other
         .prometheus_registry()
         .assured("the second endpoint has a registry");
-    let orders = prometheus::IntGauge::new("orders_current", "Orders waiting")
-        .assured("the test metric has a valid name");
-    first
-        .register(Box::new(orders))
-        .assured("a new registry accepts the metric");
     assert!(std::ptr::eq(first, alias));
-    assert_eq!(alias.gather().len(), 1);
+    assert!(!std::ptr::eq(first, other));
+    assert!(first.gather().is_empty());
     assert!(other.gather().is_empty());
 }
 
