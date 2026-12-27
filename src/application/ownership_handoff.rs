@@ -1343,6 +1343,21 @@ pub(in crate::application) fn planned_move_change(
     inputs.depending_on(change, &handoff)
 }
 
+fn planned_ownership_handoff_gate_purpose(moves: &[PlannedOwnershipMove]) -> EntityGatePurpose {
+    // An ALTER that changes an ingestor's INSTANCES freezes unit state without overriding
+    // surviving instances' ON QUIESCE mode; departing instances are already suspended by the
+    // departing-units drain before surviving instances pause. Real node-to-node moves keep
+    // EntityGatePurpose::OwnershipHandoff and ignore ON QUIESCE.
+    if moves
+        .iter()
+        .any(|moved| matches!(moved.input, PlannedOwnershipInput::IngestorUnits(_)))
+    {
+        EntityGatePurpose::IngestorLayoutChange
+    } else {
+        EntityGatePurpose::OwnershipHandoff
+    }
+}
+
 impl SessionServiceImpl {
     pub(super) async fn discard_local_forced_ownership_recovery(
         &self,
@@ -1814,18 +1829,7 @@ impl SessionServiceImpl {
         // A node that hands batches to the owner of a relay the hold fences engages before that
         // owner, so that the batches it still sends enter the relay.
         let engagement_order = gate_plan.engagement_order(Some(current));
-        // An ALTER that changes an ingestor's INSTANCES freezes unit state without overriding
-        // surviving instances' ON QUIESCE mode; departing instances are already suspended by the
-        // departing-units drain before surviving instances pause. Real node-to-node moves keep
-        // EntityGatePurpose::OwnershipHandoff and ignore ON QUIESCE.
-        let handoff_purpose = if moves
-            .iter()
-            .any(|moved| matches!(moved.input, PlannedOwnershipInput::IngestorUnits(_)))
-        {
-            EntityGatePurpose::IngestorLayoutChange
-        } else {
-            EntityGatePurpose::OwnershipHandoff
-        };
+        let handoff_purpose = planned_ownership_handoff_gate_purpose(&moves);
         let engagement = nervix_primitives::declare_timer!(
             deadline,
             "Bounds the wait by the operation's deadline",
