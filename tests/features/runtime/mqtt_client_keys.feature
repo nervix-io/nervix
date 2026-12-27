@@ -20,16 +20,16 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_in CONFIG {
-        'addr' = '{{mqtt_auth_addr}}',
-        'client_id' = 'nervix-auth-in-{{test_id}}',
-        'username' = '{{mqtt_auth_username}}',
-        'password' = '{{mqtt_auth_password}}'
+        addr = '{{mqtt_auth_addr}}',
+        client_id = 'nervix-auth-in-{{test_id}}',
+        username = '{{mqtt_auth_username}}',
+        password = '{{mqtt_auth_password}}'
       };
       CREATE MQTT CLIENT mqtt_out CONFIG {
-        'addr' = '{{mqtt_auth_addr}}',
-        'client_id' = 'nervix-auth-out-{{test_id}}',
-        'username' = '{{mqtt_auth_username}}',
-        'password' = '{{mqtt_auth_password}}'
+        addr = '{{mqtt_auth_addr}}',
+        client_id = 'nervix-auth-out-{{test_id}}',
+        username = '{{mqtt_auth_username}}',
+        password = '{{mqtt_auth_password}}'
       };
       CREATE MQTT TOPIC INGESTOR mqtt_in
       FROM mqtt_in TOPIC 'auth_in_{{test_id}}' SESSION PERSISTENT QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
@@ -80,7 +80,7 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT refused_login CONFIG {
-        'addr' = '{{mqtt_auth_addr}}'<credentials>
+        addr = '{{mqtt_auth_addr}}'<credentials>
       };
       CREATE MQTT TOPIC INGESTOR mqtt_in
       FROM refused_login TOPIC 'refused_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -130,9 +130,9 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
 
     @mqtt_client_password_refused
     Examples: Wrong password
-      | cluster_size | authentication   | credentials                                                   |
-      | 1            | a wrong password | , 'username' = '{{mqtt_auth_username}}', 'password' = 'wrong' |
-      | 3            | a wrong password | , 'username' = '{{mqtt_auth_username}}', 'password' = 'wrong' |
+      | cluster_size | authentication   | credentials                                               |
+      | 1            | a wrong password | , username = '{{mqtt_auth_username}}', password = 'wrong' |
+      | 3            | a wrong password | , username = '{{mqtt_auth_username}}', password = 'wrong' |
 
   @mqtt_shared_subscriptions_unsupported
   Scenario Outline: An MQTT ingestor reports a broker without shared subscriptions as misconfigured
@@ -149,7 +149,7 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
-      CREATE MQTT CLIENT broker CONFIG { 'addr' = '{{mqtt_shared_subscription_addr}}' };
+      CREATE MQTT CLIENT broker CONFIG { addr = '{{mqtt_shared_subscription_addr}}' };
       CREATE MQTT TOPIC INGESTOR mqtt_in
       FROM broker TOPIC 'shared_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
       ON QUIESCE DROP DECODE USING notification_codec
@@ -184,9 +184,9 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       CREATE WIRE JSON CODEC padded_codec FROM WIRE SCHEMA padded_wire TO SCHEMA padded;
       CREATE RELAY padded_records SCHEMA padded UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_main CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-packet-size-{{test_id}}'
-      } INGESTOR { 'max_packet_size' = '32768' };
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-packet-size-{{test_id}}'
+      } INGESTOR { max_packet_size = '32768' };
       CREATE MQTT TOPIC INGESTOR mqtt_padded
       FROM mqtt_main TOPIC 'padded_{{test_id}}' SESSION PERSISTENT QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 200ms
       ON QUIESCE DROP DECODE USING padded_codec
@@ -227,12 +227,12 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_in CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-identity-in-{{test_id}}-{{ instance }}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-identity-in-{{test_id}}-{{ instance }}'
       };
       CREATE MQTT CLIENT mqtt_out CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-identity-out-{{test_id}}-{{instance}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-identity-out-{{test_id}}-{{instance}}'
       };
       CREATE MQTT TOPIC INGESTOR mqtt_in
       FROM mqtt_in TOPIC 'identity_in_{{test_id}}' INSTANCES 2 SESSION PERSISTENT QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
@@ -280,7 +280,7 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_main CONFIG {
-        'addr' = '{{mqtt_addr}}'
+        addr = '{{mqtt_addr}}'
       };
       CREATE MQTT TOPIC INGESTOR mqtt_in
       FROM mqtt_main TOPIC 'default_identity_in_{{test_id}}' INSTANCES 2 SESSION CLEAN QOS 0 MODE NO ACK
@@ -320,13 +320,13 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_in CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-keep-alive-in-{{test_id}}',
-        'keep_alive_ms' = '7000'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-keep-alive-in-{{test_id}}',
+        keep_alive_ms = '7000'
       };
       CREATE MQTT CLIENT mqtt_out CONFIG {
-        'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-keep-alive-out-{{test_id}}'
+        addr = '{{mqtt_addr}}',
+        client_id = 'nervix-keep-alive-out-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR mqtt_in
       FROM mqtt_in TOPIC 'keep_alive_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK

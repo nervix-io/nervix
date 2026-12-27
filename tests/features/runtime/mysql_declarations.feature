@@ -12,24 +12,24 @@ Feature: MySQL declarations describe the table and client Nervix can execute
       """
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 2
         CONFIG {
-          'addr' = 'mysql://127.0.0.1:3306/nervix?require_ssl=true',
-          'timeout_ms' = '1500',
-          'tls_cert_file' = '{{dev_tls}}/node.pem',
-          'tls_key_file' = '{{dev_tls}}/node-key.pem'
+          addr = 'mysql://127.0.0.1:3306/nervix?require_ssl=true',
+          timeout_ms = '1500',
+          tls_cert_file = '{{dev_tls}}/node.pem',
+          tls_key_file = '{{dev_tls}}/node-key.pem'
         };
       SHOW CREATE CLIENT db;
       """
     Then the last command output contains
       """
-      'timeout_ms' = '1500'
+      timeout_ms = '1500'
       """
     And the last command output contains
       """
-      'tls_cert_file' = '{{dev_tls}}/node.pem'
+      tls_cert_file = '{{dev_tls}}/node.pem'
       """
     And the last command output contains
       """
-      'tls_key_file' = '{{dev_tls}}/node-key.pem'
+      tls_key_file = '{{dev_tls}}/node-key.pem'
       """
 
     Examples:
@@ -45,7 +45,7 @@ Feature: MySQL declarations describe the table and client Nervix can execute
       CREATE SCHEMA event ( seq I64 );
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 2
-        CONFIG { 'addr' = 'mysql://127.0.0.1:3306/nervix' };
+        CONFIG { addr = 'mysql://127.0.0.1:3306/nervix' };
       """
     When these Plexus statements fail with "<reason>"
       """
@@ -74,7 +74,7 @@ Feature: MySQL declarations describe the table and client Nervix can execute
       CREATE SCHEMA event ( seq I64 );
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 2
-        CONFIG { 'addr' = 'mysql://127.0.0.1:3306/nervix' };
+        CONFIG { addr = 'mysql://127.0.0.1:3306/nervix' };
       """
     When these Plexus statements fail with "duplicate"
       """
@@ -112,7 +112,7 @@ Feature: MySQL declarations describe the table and client Nervix can execute
     When these Plexus statements fail with "<reason>"
       """
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 2
-        CONFIG { 'addr' = 'mysql://127.0.0.1:3306/nervix', '<key>' = '<value>' };
+        CONFIG { addr = 'mysql://127.0.0.1:3306/nervix', '<key>' = '<value>' };
       """
 
     Examples:
@@ -135,7 +135,7 @@ Feature: MySQL declarations describe the table and client Nervix can execute
     When these Plexus statements fail with "POOL SIZE"
       """
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 2
-        CONFIG { 'addr' = 'mysql://user:private-pool-credential@127.0.0.1:3306/nervix?<key>=1' };
+        CONFIG { addr = 'mysql://user:private-pool-credential@127.0.0.1:3306/nervix?<key>=1' };
       """
     Then the last command error does not contain
       """
@@ -157,7 +157,7 @@ Feature: MySQL declarations describe the table and client Nervix can execute
       CREATE SCHEMA event ( seq I64 );
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 2
-        CONFIG { 'addr' = 'mysql://127.0.0.1:3306/nervix' };
+        CONFIG { addr = 'mysql://127.0.0.1:3306/nervix' };
       """
     When these Plexus statements fail with "<reason>"
       """
@@ -184,7 +184,7 @@ Feature: MySQL declarations describe the table and client Nervix can execute
       CREATE SCHEMA event ( seq I64, data BYTES );
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 2
-        CONFIG { 'addr' = 'mysql://127.0.0.1:3306/nervix?require_ssl=true' };
+        CONFIG { addr = 'mysql://127.0.0.1:3306/nervix?require_ssl=true' };
       """
     When these Plexus statements are executed on the leader node
       """

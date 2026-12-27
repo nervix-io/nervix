@@ -404,7 +404,7 @@ Feature: Creating a graph node that brings running ones together moves them and 
       CREATE RELAY orders SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY audits SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
-      CREATE PULSAR CLIENT pulsar_broker CONFIG { 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 };
+      CREATE PULSAR CLIENT pulsar_broker CONFIG { addr = '{{pulsar_addr}}', max_message_size = 1048576 };
       <start>
       RELOCATE RELAY orders ONTO NODE <orders_node> IGNORE PREFERENCES;
       RELOCATE RELAY audits ONTO NODE <audits_node> IGNORE PREFERENCES;

@@ -24,8 +24,8 @@ Feature: Prometheus ingestion
         CREATE RELAY samples SCHEMA sample PARAMETRIZED BY by_prom_samples;
         CREATE PROMETHEUS CLIENT prom_main
         CONFIG {
-          'addr' = '{{prometheus_dns_addr}}',
-          'timeout_ms' = 5000
+          addr = '{{prometheus_dns_addr}}',
+          timeout_ms = 5000
         };
         CREATE PROMETHEUS QUERY INGESTOR prom_samples
         FROM prom_main QUERY 'label_replace(vector(42.5), "source", "local", "", "")' EVERY 1s
@@ -75,8 +75,8 @@ Feature: Prometheus ingestion
         CREATE RELAY samples SCHEMA sample PARAMETRIZED BY by_prom_samples;
         CREATE PROMETHEUS CLIENT prom_main
         CONFIG {
-          'addr' = '{{prometheus_addr}}',
-          'timeout_ms' = 5000
+          addr = '{{prometheus_addr}}',
+          timeout_ms = 5000
         };
         CREATE PROMETHEUS QUERY INGESTOR prom_samples
         FROM prom_main QUERY 'label_replace(vector(43.5), "source", "recover", "", "")' EVERY 1s
@@ -131,8 +131,8 @@ Feature: Prometheus ingestion
         CREATE RELAY samples SCHEMA sample PARAMETRIZED BY by_prom_samples;
         CREATE PROMETHEUS CLIENT prom_main
         CONFIG {
-          'addr' = '{{prometheus_addr}}',
-          'timeout_ms' = 5000
+          addr = '{{prometheus_addr}}',
+          timeout_ms = 5000
         };
         CREATE PROMETHEUS QUERY INGESTOR prom_samples
         FROM prom_main QUERY 'label_replace(vector(time()), "source", "local", "", "")' EVERY 1s
@@ -172,51 +172,51 @@ Feature: Prometheus ingestion
     When these Plexus statements fail with "invalid PROMETHEUS client config key 'addr': the URL has a query string"
       """
       CREATE PROMETHEUS CLIENT prom_main CONFIG {
-        'addr' = 'http://prometheus.nervix.test:9090/?stale=true',
-        'timeout_ms' = 5000
+        addr = 'http://prometheus.nervix.test:9090/?stale=true',
+        timeout_ms = 5000
       };
       """
     When these Plexus statements fail with "invalid PROMETHEUS client config key 'addr': the URL has a fragment"
       """
       CREATE PROMETHEUS CLIENT prom_main CONFIG {
-        'addr' = 'http://prometheus.nervix.test:9090/#graph',
-        'timeout_ms' = 5000
+        addr = 'http://prometheus.nervix.test:9090/#graph',
+        timeout_ms = 5000
       };
       """
     When these Plexus statements fail with "invalid client config key 'addr': expected URL"
       """
       CREATE PROMETHEUS CLIENT prom_main CONFIG {
-        'addr' = 'prometheus.nervix.test:9090',
-        'timeout_ms' = 5000
+        addr = 'prometheus.nervix.test:9090',
+        timeout_ms = 5000
       };
       """
     When these Plexus statements fail with "missing required client config key 'timeout_ms'"
       """
       CREATE PROMETHEUS CLIENT prom_main CONFIG {
-        'addr' = 'http://prometheus.nervix.test:9090'
+        addr = 'http://prometheus.nervix.test:9090'
       };
       """
     When these Plexus statements fail with "invalid client config key 'timeout_ms': expected positive, schedulable whole milliseconds"
       """
       CREATE PROMETHEUS CLIENT prom_main CONFIG {
-        'addr' = 'http://prometheus.nervix.test:9090',
-        'timeout_ms' = 0
+        addr = 'http://prometheus.nervix.test:9090',
+        timeout_ms = 0
       };
       """
     When these Plexus statements fail with "unknown client config key 'timeout'"
       """
       CREATE PROMETHEUS CLIENT prom_main CONFIG {
-        'addr' = 'http://prometheus.nervix.test:9090',
-        'timeout_ms' = 5000,
+        addr = 'http://prometheus.nervix.test:9090',
+        timeout_ms = 5000,
         'timeout' = 5000
       };
       """
     When these Plexus statements fail with "client config key 'tls_cert_file' requires 'tls_key_file'"
       """
       CREATE PROMETHEUS CLIENT prom_main CONFIG {
-        'addr' = 'https://prometheus.nervix.test:9090',
-        'timeout_ms' = 5000,
-        'tls_cert_file' = '/etc/nervix/tls/client.pem'
+        addr = 'https://prometheus.nervix.test:9090',
+        timeout_ms = 5000,
+        tls_cert_file = '/etc/nervix/tls/client.pem'
       };
       """
     Given the leader node is configured with these Plexus commands
@@ -234,17 +234,17 @@ Feature: Prometheus ingestion
     And these Plexus statements are executed on the leader node
       """
       CREATE PROMETHEUS CLIENT prom_main MOUNT trust_files VERSION 1 CONFIG {
-        'addr' = 'https://prometheus.nervix.test:9090/monitoring/',
-        'timeout_ms' = 5000,
-        'tls_ca_file' = '{{ trust_files }}/ca.pem',
-        'tls_cert_file' = '{{ trust_files }}/client.pem',
-        'tls_key_file' = '{{ trust_files }}/client-key.pem'
+        addr = 'https://prometheus.nervix.test:9090/monitoring/',
+        timeout_ms = 5000,
+        tls_ca_file = '{{ trust_files }}/ca.pem',
+        tls_cert_file = '{{ trust_files }}/client.pem',
+        tls_key_file = '{{ trust_files }}/client-key.pem'
       };
       SHOW CREATE CLIENT prom_main;
       """
     Then the last command output contains
       """
-      'addr' = 'https://prometheus.nervix.test:9090/monitoring/'
+      addr = 'https://prometheus.nervix.test:9090/monitoring/'
       """
 
     Examples:
@@ -266,8 +266,8 @@ Feature: Prometheus ingestion
         WITH JAQ TRANSFORMATIONS ON INGESTION '{source: .metric.source, value, timestamp}';
       CREATE RELAY samples SCHEMA sample UNPARAMETRIZED;
       CREATE PROMETHEUS CLIENT prom_main CONFIG {
-        'addr' = 'http://prometheus.nervix.test:9090',
-        'timeout_ms' = 5000
+        addr = 'http://prometheus.nervix.test:9090',
+        timeout_ms = 5000
       };
       """
     When these Plexus statements fail with "expected NO ACK"
@@ -332,8 +332,8 @@ Feature: Prometheus ingestion
       CREATE WIRE JSON CODEC bulk_sample_codec FROM WIRE SCHEMA bulk_sample_wire TO SCHEMA bulk_sample;
       CREATE RELAY samples SCHEMA bulk_sample UNPARAMETRIZED;
       CREATE PROMETHEUS CLIENT prom_main CONFIG {
-        'addr' = '{{mock_http_addr}}/prometheus-vector/{{test_id}}/100/always',
-        'timeout_ms' = 5000
+        addr = '{{mock_http_addr}}/prometheus-vector/{{test_id}}/100/always',
+        timeout_ms = 5000
       };
       """
     When these Plexus statements fail with "MAX BODY SIZE must be greater than zero"
@@ -392,8 +392,8 @@ Feature: Prometheus ingestion
       CREATE WIRE JSON CODEC bulk_sample_codec FROM WIRE SCHEMA bulk_sample_wire TO SCHEMA bulk_sample;
       CREATE RELAY samples SCHEMA bulk_sample UNPARAMETRIZED;
       CREATE PROMETHEUS CLIENT prom_main CONFIG {
-        'addr' = '{{mock_http_addr}}/prometheus-vector/{{test_id}}/50000/once',
-        'timeout_ms' = 5000
+        addr = '{{mock_http_addr}}/prometheus-vector/{{test_id}}/50000/once',
+        timeout_ms = 5000
       };
       CREATE PROMETHEUS QUERY INGESTOR prom_samples
         FROM prom_main QUERY 'bulk' EVERY 1s
@@ -435,7 +435,7 @@ Feature: Prometheus ingestion
       CREATE WIRE JSON CODEC sample_codec FROM WIRE SCHEMA sample_wire TO SCHEMA sample;
       CREATE RELAY samples SCHEMA evaluated_sample UNPARAMETRIZED;
       CREATE PROMETHEUS CLIENT prom_main CONFIG {
-        'addr' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        addr = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE PROMETHEUS QUERY INGESTOR prom_samples
         FROM prom_main QUERY 'up' EVERY 3s
@@ -475,7 +475,7 @@ Feature: Prometheus ingestion
       CREATE WIRE JSON CODEC sample_codec FROM WIRE SCHEMA sample_wire TO SCHEMA sample;
       CREATE RELAY samples SCHEMA sample UNPARAMETRIZED;
       CREATE PROMETHEUS CLIENT prom_main CONFIG {
-        'addr' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        addr = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE PROMETHEUS QUERY INGESTOR prom_samples
         FROM prom_main QUERY 'up' EVERY 1s
@@ -540,7 +540,7 @@ Feature: Prometheus ingestion
       CREATE WIRE JSON CODEC sample_codec FROM WIRE SCHEMA sample_wire TO SCHEMA sample;
       CREATE RELAY samples SCHEMA sample UNPARAMETRIZED;
       CREATE PROMETHEUS CLIENT prom_main CONFIG {
-        'addr' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+        addr = '{{http_receiver.api}}', timeout_ms = 5000
       };
       CREATE PROMETHEUS QUERY INGESTOR prom_samples
         FROM prom_main QUERY 'up' EVERY 1s

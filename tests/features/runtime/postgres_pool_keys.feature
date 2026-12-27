@@ -25,7 +25,7 @@ Feature: Postgres connection pool keys
         TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 1 CONFIG {
-        'addr' = '{{postgres_addr}}&application_name=nervix_lifetime_{{test_id}}',
+        addr = '{{postgres_addr}}&application_name=nervix_lifetime_{{test_id}}',
         '<key>' = '1000'
       };
       CREATE POSTGRES TABLE EMITTER outgoing FROM notifications
@@ -81,7 +81,7 @@ Feature: Postgres connection pool keys
         TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 1 CONFIG {
-        'addr' = '{{postgres_addr}}&application_name=nervix_tested_{{test_id}}'<tested>
+        addr = '{{postgres_addr}}&application_name=nervix_tested_{{test_id}}'<tested>
       };
       CREATE POSTGRES TABLE EMITTER outgoing FROM notifications
         TO db TABLE 'pool_tested_{{test_id}}'
@@ -116,11 +116,11 @@ Feature: Postgres connection pool keys
       """
 
     Examples:
-      | nodes | tested                                |
-      | 1     |                                       |
-      | 3     |                                       |
-      | 1     | , 'pool_test_before_acquire' = 'true' |
-      | 3     | , 'pool_test_before_acquire' = 'true' |
+      | nodes | tested                              |
+      | 1     |                                     |
+      | 3     |                                     |
+      | 1     | , pool_test_before_acquire = 'true' |
+      | 3     | , pool_test_before_acquire = 'true' |
 
   Scenario Outline: A Postgres client that skips the borrow test finds a closed connection at its write on <nodes> nodes
     Given Postgres is running
@@ -144,8 +144,8 @@ Feature: Postgres connection pool keys
         TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 1 CONFIG {
-        'addr' = '{{postgres_addr}}&application_name=nervix_untested_{{test_id}}',
-        'pool_test_before_acquire' = 'false'
+        addr = '{{postgres_addr}}&application_name=nervix_untested_{{test_id}}',
+        pool_test_before_acquire = 'false'
       };
       CREATE POSTGRES TABLE EMITTER outgoing FROM notifications
         TO db TABLE 'pool_untested_{{test_id}}'
@@ -210,8 +210,8 @@ Feature: Postgres connection pool keys
         TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 1 CONFIG {
-        'addr' = '{{postgres_addr}}',
-        'pool_acquire_timeout_ms' = '1000'
+        addr = '{{postgres_addr}}',
+        pool_acquire_timeout_ms = '1000'
       };
       CREATE POSTGRES TABLE EMITTER writer_one FROM notifications
         TO db TABLE 'pool_deadline_{{test_id}}'

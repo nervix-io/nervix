@@ -140,7 +140,8 @@ ownership. State the target contract and name any contradiction and the layer it
 - Define keywords and type literals as shared case-insensitive tokens. Original spelling may
   survive for diagnostics. Prohibit undeclared words and grammar-local string matches.
   Compose multi-word logical keywords as single parsing and completion units. Exception: names
-  Nervix defines inside option blocks (`CONFIG`, `PROPERTIES`, closed `VALUES`) are still
+  Nervix defines inside option blocks (client `CONFIG`/`INGESTOR`/`EMITTER`/`QUERY`, protobuf
+  `CONFIG`, emitter `PROPERTIES`, closed `VALUES`) are still
   declared tokens, but match and complete in lower case only, in their exact declared spelling;
   other letter cases are syntax errors at the word.
 - Use underscore grammar labels (`field_name`, `string_literal`) and space-separated,

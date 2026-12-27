@@ -1817,8 +1817,9 @@ pub fn alter_avro_wire_schema_to_canonical_plexus(
 
 impl AlterClient {
     fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
+        let schema = crate::ClientDeclaration::of(self.connector).map(|decl| decl.config);
         let clauses = match &self.operation {
-            AlterClientOperation::SetConfig(config) => client_config_clauses(config, true)?,
+            AlterClientOperation::SetConfig(config) => client_config_clauses(schema, config, true)?,
             AlterClientOperation::SetMaxRequests(maximum) => {
                 vec![Clause::line(format!("SET MAX REQUESTS {maximum}"))]
             }
@@ -1872,7 +1873,11 @@ macro_rules! impl_standard_client_canonical {
                             mount.version,
                         )));
                     }
-                    clauses.extend(client_config_clauses(&self.config, false)?);
+                    clauses.extend(client_config_clauses(
+                        Some(Self::DECLARATION.config),
+                        &self.config,
+                        false,
+                    )?);
 
                     Ok(clause_statement(
                         format!("CREATE {} CLIENT {}", Self::CONNECTOR.keyword(), self.name.as_str()),
@@ -1918,7 +1923,8 @@ impl<Version: Display> CreateClientS3<Version> {
     pub(crate) fn configuration_to_canonical_plexus(
         &self,
     ) -> error_stack::Result<String, CanonicalPlexusError> {
-        let config = config_entry_items(&self.config.global)?.join(", ");
+        let schema = Some(Self::DECLARATION.config);
+        let config = config_entry_items(schema, &self.config.global)?.join(", ");
 
         let mut statement = format!(
             "CREATE {} CLIENT {}{} CONFIG {{{}}}",
@@ -1929,7 +1935,7 @@ impl<Version: Display> CreateClientS3<Version> {
         );
         for (block, entries) in self.config.blocks() {
             if block != crate::ClientConfigBlock::Global {
-                let items = config_entry_items(entries)?.join(", ");
+                let items = config_entry_items(schema, entries)?.join(", ");
                 statement.push_str(&format!(" {block} {{{items}}}"));
             }
         }
@@ -1963,7 +1969,11 @@ impl<Version: Display> CreateClientWebsockets<Version> {
                 mount.version,
             )));
         }
-        clauses.extend(client_config_clauses(&self.config, false)?);
+        clauses.extend(client_config_clauses(
+            Some(Self::DECLARATION.config),
+            &self.config,
+            false,
+        )?);
         Ok(clause_statement(
             format!(
                 "CREATE {} CLIENT {}",
@@ -2236,9 +2246,13 @@ impl<Version: Display> CreateCodec<Version> {
 
 /// Renders configuration entries as the items of a `CONFIG` block, in declaration order.
 fn config_entry_items(
+    schema: Option<crate::ClientConfigSchema>,
     entries: &[ClientConfigEntry],
 ) -> error_stack::Result<Vec<String>, CanonicalPlexusError> {
-    entries.iter().map(client_config_entry_to_plexus).collect()
+    entries
+        .iter()
+        .map(|entry| client_config_entry_to_plexus(schema, entry))
+        .collect()
 }
 
 fn protobuf_config_entry_items(
@@ -2257,6 +2271,7 @@ fn protobuf_config_entry_items(
 }
 
 fn client_config_clauses(
+    schema: Option<crate::ClientConfigSchema>,
     config: &crate::ClientConfig,
     patch: bool,
 ) -> error_stack::Result<Vec<Clause>, CanonicalPlexusError> {
@@ -2270,7 +2285,7 @@ fn client_config_clauses(
         } else {
             block.keyword().to_string()
         };
-        clauses.push(Clause::braced(head, config_entry_items(entries)?));
+        clauses.push(Clause::braced(head, config_entry_items(schema, entries)?));
     }
     Ok(clauses)
 }
@@ -3708,9 +3723,13 @@ fn optional_suffix(optional: bool) -> &'static str {
 }
 
 fn client_config_entry_to_plexus(
+    schema: Option<crate::ClientConfigSchema>,
     entry: &ClientConfigEntry,
 ) -> error_stack::Result<String, CanonicalPlexusError> {
-    let key = string_literal(&entry.key);
+    let key = match schema.map(|schema| schema.key_written_form(&entry.key)) {
+        Some(crate::ClientConfigKeyWrittenForm::Keyword) => entry.key.clone(),
+        Some(crate::ClientConfigKeyWrittenForm::Quoted) | None => string_literal(&entry.key),
+    };
     let value = string_literal(&entry.value);
     Ok(format!("{key} = {value}"))
 }
@@ -4680,7 +4699,7 @@ mod tests {
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
-                "CREATE HTTP CLIENT http_main\n  CONFIG {\n    'endpoint' = 'https://example.com',\n    'timeout_ms' = '5000'\n  };",
+                "CREATE HTTP CLIENT http_main\n  CONFIG {\n    endpoint = 'https://example.com',\n    timeout_ms = '5000'\n  };",
             ),
             (
                 CreateClientSentry::<u64> {
@@ -4695,7 +4714,7 @@ mod tests {
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
-                "CREATE SENTRY CLIENT sentry_main\n  CONFIG {\n    'dsn' = 'https://key@sentry.example/42'\n  };",
+                "CREATE SENTRY CLIENT sentry_main\n  CONFIG {\n    dsn = 'https://key@sentry.example/42'\n  };",
             ),
             (
                 CreateClientMqtt::<u64> {
@@ -4777,7 +4796,7 @@ mod tests {
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
-                "CREATE POSTGRES CLIENT postgres_tls\n  POOL SIZE MIN 0 MAX 1\n  MOUNT dev_tls VERSION 3\n  CONFIG {\n    'addr' = 'postgresql://db.example.com/nervix?sslmode=verify-full',\n    'tls_ca_file' = '{{ dev_tls }}/ca.pem'\n  };",
+                "CREATE POSTGRES CLIENT postgres_tls\n  POOL SIZE MIN 0 MAX 1\n  MOUNT dev_tls VERSION 3\n  CONFIG {\n    addr = 'postgresql://db.example.com/nervix?sslmode=verify-full',\n    tls_ca_file = '{{ dev_tls }}/ca.pem'\n  };",
             ),
             (
                 CreateClientZeroMq::<u64> {
@@ -4788,7 +4807,7 @@ mod tests {
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
-                "CREATE ZEROMQ CLIENT zmq_main\n  CONFIG {\n    'bind' = 'tcp://*:5555'\n  };",
+                "CREATE ZEROMQ CLIENT zmq_main\n  CONFIG {\n    bind = 'tcp://*:5555'\n  };",
             ),
             (
                 CreateClientSyslog::<u64> {
@@ -4807,7 +4826,7 @@ mod tests {
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
-                "CREATE SYSLOG CLIENT syslog_main\n  MOUNT syslog_tls VERSION 2\n  CONFIG {\n    'protocol' = 'tls',\n    'addr' = 'logs.example.com:6514',\n    'tls_ca_file' = '{{ syslog_tls }}/ca.pem'\n  };",
+                "CREATE SYSLOG CLIENT syslog_main\n  MOUNT syslog_tls VERSION 2\n  CONFIG {\n    protocol = 'tls',\n    addr = 'logs.example.com:6514',\n    tls_ca_file = '{{ syslog_tls }}/ca.pem'\n  };",
             ),
             (
                 CreateClientSqs::<u64> {
@@ -4818,7 +4837,7 @@ mod tests {
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
-                "CREATE SQS CLIENT sqs_main\n  CONFIG {\n    'region' = 'us-east-1'\n  };",
+                "CREATE SQS CLIENT sqs_main\n  CONFIG {\n    region = 'us-east-1'\n  };",
             ),
             (
                 CreateClientWebsockets::<u64> {

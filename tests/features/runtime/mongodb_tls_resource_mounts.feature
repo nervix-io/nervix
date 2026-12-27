@@ -38,8 +38,8 @@ Feature: MongoDB TLS resource mounts
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
-          'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-mongodb-tls-{{test_id}}'
+          addr = '{{mqtt_addr}}',
+          client_id = 'nervix-cucumber-mongodb-tls-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_ingress TOPIC 'mongodb_tls_notifications_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
@@ -53,11 +53,11 @@ Feature: MongoDB TLS resource mounts
         POOL SIZE MIN 2 MAX 8
         MOUNT dev_tls VERSION 1
         CONFIG {
-          'addr' = '{{mongodb_mtls_addr}}',
-          'database' = 'nervix',
-          'tls_ca_file' = '{{dev_tls}}/ca.pem',
-          'tls_cert_file' = '{{dev_tls}}/node.pem',
-          'tls_key_file' = '{{dev_tls}}/node-key.pem'
+          addr = '{{mongodb_mtls_addr}}',
+          database = 'nervix',
+          tls_ca_file = '{{dev_tls}}/ca.pem',
+          tls_cert_file = '{{dev_tls}}/node.pem',
+          tls_key_file = '{{dev_tls}}/node-key.pem'
         };
         CREATE MONGODB COLLECTION EMITTER to_mongodb FROM notifications TO mongodb_client COLLECTION 'tls_notifications_mongodb_out_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "mongodb_user_id" = input.user_id, "mongodb_now" = CAST::< STRING >(NOW()), "mongodb_action" = LOWER(input.action) } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;

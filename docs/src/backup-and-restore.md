@@ -3,9 +3,11 @@
 *Plexus, the Nervix graph definition language.*
 
 A backup writes a whole cluster, or one domain, into one archive file on the
-machine of the client that ran it. The archive holds each domain's committed models as Plexus, each
-domain's lifecycle and clock, its resource catalog with the original bytes of every resource
-version, and, for a cluster backup, every user. The archive is a public format: a tar stream whose
+machine of the client that ran it. The archive holds each domain's committed models as canonical
+Plexus, each domain's lifecycle and clock, its resource catalog with the original bytes of every
+resource version, and, for a cluster backup, every user. Because client Nervix settings are now
+written without quotes, create a fresh backup archive rather than restoring an archive produced
+before that syntax change. The archive is a public format: a tar stream whose
 sections standard tools can list and extract, and whose records every reader validates before
 using them.
 

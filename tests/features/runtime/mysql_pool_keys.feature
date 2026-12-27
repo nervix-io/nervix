@@ -9,11 +9,11 @@ Feature: MySQL client pool keys
     When these Plexus statements are executed on the leader node
       """
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 2 CONFIG {
-        'addr' = 'mysql://127.0.0.1:3306/nervix',
-        'pool_acquire_timeout_ms' = '250',
-        'pool_idle_timeout_ms' = '1000',
-        'pool_max_lifetime_ms' = '1000',
-        'pool_maintenance_interval_ms' = '1000'
+        addr = 'mysql://127.0.0.1:3306/nervix',
+        pool_acquire_timeout_ms = '250',
+        pool_idle_timeout_ms = '1000',
+        pool_max_lifetime_ms = '1000',
+        pool_maintenance_interval_ms = '1000'
       };
       DESCRIBE CLIENT db;
       """
@@ -45,9 +45,9 @@ Feature: MySQL client pool keys
       CREATE SCHEMA notification (user_id I64, action STRING);
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 1 CONFIG {
-        'addr' = '{{mysql_counted}}',
-        'pool_max_lifetime_ms' = '1000',
-        'pool_maintenance_interval_ms' = '100'
+        addr = '{{mysql_counted}}',
+        pool_max_lifetime_ms = '1000',
+        pool_maintenance_interval_ms = '100'
       };
       CREATE MYSQL TABLE EMITTER outgoing FROM notifications
         TO db TABLE 'nervix.Pool_age_{{test_id}}'
@@ -72,7 +72,7 @@ Feature: MySQL client pool keys
     When these Plexus statements fail with "pool_acquire_typo_ms"
       """
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = 'mysql://127.0.0.1/nervix', 'pool_acquire_typo_ms' = '1000'
+        addr = 'mysql://127.0.0.1/nervix', 'pool_acquire_typo_ms' = '1000'
       };
       """
 
@@ -101,7 +101,7 @@ Feature: MySQL client pool keys
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = '{{mysql_addr}}', 'pool_acquire_timeout_ms' = '1000'
+        addr = '{{mysql_addr}}', pool_acquire_timeout_ms = '1000'
       };
       CREATE MYSQL TABLE EMITTER outgoing FROM notifications
         TO db TABLE 'deadline_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
@@ -165,7 +165,7 @@ Feature: MySQL client pool keys
     When these Plexus statements are executed on the leader node
       """
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 1
-        CONFIG { 'addr' = 'mysql://127.0.0.1/nervix' };
+        CONFIG { addr = 'mysql://127.0.0.1/nervix' };
       DESCRIBE CLIENT db;
       """
     Then the last command output contains
@@ -195,7 +195,7 @@ Feature: MySQL client pool keys
     When these Plexus statements fail with "<key>"
       """
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = 'mysql://127.0.0.1/nervix', '<key>' = '<value>'
+        addr = 'mysql://127.0.0.1/nervix', '<key>' = '<value>'
       };
       """
 

@@ -769,7 +769,7 @@ Feature: A result that falls due while its graph node moves to another server le
       CREATE RELAY reviewed SCHEMA rec PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/records';
-      CREATE HTTP CLIENT archive_api CONFIG { 'endpoint' = 'http://127.0.0.1:1', 'timeout_ms' = 5000 };
+      CREATE HTTP CLIENT archive_api CONFIG { endpoint = 'http://127.0.0.1:1', timeout_ms = 5000 };
       CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING rec_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;

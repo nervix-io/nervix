@@ -3428,7 +3428,7 @@ none ends the draw in about a second.
 A scenario draws its ZeroMQ ingest address, `{{zeromq_ingest_addr}}`, and its syslog ingest address,
 `{{syslog_ingest_addr}}`, with its identity, but a node binds them only once the ingestor that uses
 them starts after `START`, seconds later: a ZeroMQ PULL socket whose client declares
-`'bind' = 'true'`, and a syslog listener, which every node binds on its own loopback address. Until
+`bind = 'true'`, and a syslog listener, which every node binds on its own loopback address. Until
 then the port is free at the operating system, and a socket that took it would fail every bind the
 ingestor retries, while the ingestor's reconnect delay doubles from 250 milliseconds to 30 seconds
 and soon outgrows the step that waits for it. Two measures keep these addresses bindable.

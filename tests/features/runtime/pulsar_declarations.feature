@@ -13,7 +13,7 @@ Feature: Pulsar topic declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = 'pulsar://127.0.0.1:1', 'max_message_size' = 1048576 };
+      CREATE PULSAR CLIENT pulsar_main CONFIG { addr = 'pulsar://127.0.0.1:1', max_message_size = 1048576 };
       """
     When these Plexus commands are executed on the leader node
       """
@@ -71,7 +71,7 @@ Feature: Pulsar topic declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = 'pulsar://127.0.0.1:1', 'max_message_size' = 1048576 };
+      CREATE PULSAR CLIENT pulsar_main CONFIG { addr = 'pulsar://127.0.0.1:1', max_message_size = 1048576 };
       """
     When these Plexus commands fail
       """
@@ -109,7 +109,7 @@ Feature: Pulsar topic declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = 'pulsar://127.0.0.1:1', 'max_message_size' = 1048576 };
+      CREATE PULSAR CLIENT pulsar_main CONFIG { addr = 'pulsar://127.0.0.1:1', max_message_size = 1048576 };
       """
     When these Plexus commands fail
       """
@@ -152,16 +152,16 @@ Feature: Pulsar topic declarations
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
-      CREATE PULSAR CLIENT plain CONFIG { 'addr' = 'pulsar://127.0.0.1:6650', 'max_message_size' = 1048576 };
+      CREATE PULSAR CLIENT plain CONFIG { addr = 'pulsar://127.0.0.1:6650', max_message_size = 1048576 };
       CREATE PULSAR CLIENT tenanted CONFIG {
-        'addr' = 'pulsar://127.0.0.1:6650', 'namespace' = 'tenant-a/orders',
-        'max_message_size' = 1048576
+        addr = 'pulsar://127.0.0.1:6650', namespace = 'tenant-a/orders',
+        max_message_size = 1048576
       };
       CREATE PULSAR CLIENT secured CONFIG {
-        'addr' = 'pulsar+ssl://127.0.0.1:6651',
-        'tls_allow_insecure_connection' = 'false',
-        'tls_hostname_verification_enabled' = 'true',
-        'max_message_size' = 1048576
+        addr = 'pulsar+ssl://127.0.0.1:6651',
+        tls_allow_insecure_connection = 'false',
+        tls_hostname_verification_enabled = 'true',
+        max_message_size = 1048576
       };
       """
     When these Plexus commands are executed
@@ -208,8 +208,8 @@ Feature: Pulsar topic declarations
     When these Plexus commands fail
       """
       CREATE PULSAR CLIENT refused CONFIG {
-        'addr' = 'pulsar://127.0.0.1:6650', '<key>' = '<value>',
-        'max_message_size' = 1048576
+        addr = 'pulsar://127.0.0.1:6650', '<key>' = '<value>',
+        max_message_size = 1048576
       };
       """
     Then the last command error contains
@@ -235,8 +235,8 @@ Feature: Pulsar topic declarations
     When these Plexus commands fail with "client config key '<present>' requires '<missing>'"
       """
       CREATE PULSAR CLIENT refused CONFIG {
-        'addr' = 'pulsar+ssl://127.0.0.1:6651', '<present>' = '/mounted/identity.pem',
-        'max_message_size' = 1048576
+        addr = 'pulsar+ssl://127.0.0.1:6651', '<present>' = '/mounted/identity.pem',
+        max_message_size = 1048576
       };
       """
 
@@ -256,10 +256,10 @@ Feature: Pulsar topic declarations
     When these Plexus commands fail
       """
       CREATE PULSAR CLIENT refused CONFIG {
-        'addr' = 'pulsar://127.0.0.1:6650',
-        'tls_cert_file' = '/mounted/client.pem',
-        'tls_key_file' = '/mounted/client-key.pem',
-        'max_message_size' = 1048576
+        addr = 'pulsar://127.0.0.1:6650',
+        tls_cert_file = '/mounted/client.pem',
+        tls_key_file = '/mounted/client-key.pem',
+        max_message_size = 1048576
       };
       """
     Then the last command error contains
@@ -278,8 +278,8 @@ Feature: Pulsar topic declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE PULSAR CLIENT authenticated CONFIG {
-        'addr' = 'pulsar://127.0.0.1:6650', 'auth_token' = 'scenario-pulsar-credential',
-        'max_message_size' = 1048576
+        addr = 'pulsar://127.0.0.1:6650', auth_token = 'scenario-pulsar-credential',
+        max_message_size = 1048576
       };
       """
     When these Plexus commands are executed
@@ -300,7 +300,7 @@ Feature: Pulsar topic declarations
       """
     Then the last command output contains
       """
-      'auth_token' = '********'
+      auth_token = '********'
       """
     And the last command output does not contain
       """
@@ -321,8 +321,8 @@ Feature: Pulsar topic declarations
     When these Plexus commands fail
       """
       CREATE PULSAR CLIENT refused CONFIG {
-        'addr' = 'pulsar://127.0.0.1:6650', 'namespace' = '<namespace>',
-        'max_message_size' = 1048576
+        addr = 'pulsar://127.0.0.1:6650', namespace = '<namespace>',
+        max_message_size = 1048576
       };
       """
     Then the last command error contains
@@ -351,7 +351,7 @@ Feature: Pulsar topic declarations
       """
     When these Plexus commands fail
       """
-      CREATE PULSAR CLIENT unsized CONFIG { 'addr' = 'pulsar://127.0.0.1:6650'<receive_limit> };
+      CREATE PULSAR CLIENT unsized CONFIG { addr = 'pulsar://127.0.0.1:6650'<receive_limit> };
       """
     Then the last command error contains
       """
@@ -359,13 +359,13 @@ Feature: Pulsar topic declarations
       """
 
     Examples:
-      | cluster_size | receive_limit                     | expected                                              |
-      | 1            |                                   | missing required client config key 'max_message_size' |
-      | 3            |                                   | missing required client config key 'max_message_size' |
-      | 1            | , 'max_message_size' = 0          | client config key 'max_message_size'                  |
-      | 3            | , 'max_message_size' = 0          | client config key 'max_message_size'                  |
-      | 1            | , 'max_message_size' = 4294967296 | client config key 'max_message_size'                  |
-      | 3            | , 'max_message_size' = 4294967296 | client config key 'max_message_size'                  |
+      | cluster_size | receive_limit                   | expected                                              |
+      | 1            |                                 | missing required client config key 'max_message_size' |
+      | 3            |                                 | missing required client config key 'max_message_size' |
+      | 1            | , max_message_size = 0          | client config key 'max_message_size'                  |
+      | 3            | , max_message_size = 0          | client config key 'max_message_size'                  |
+      | 1            | , max_message_size = 4294967296 | client config key 'max_message_size'                  |
+      | 3            | , max_message_size = 4294967296 | client config key 'max_message_size'                  |
 
   Scenario Outline: Pulsar clients refuse configuration no Pulsar connection reads
     Given a <cluster_size> node nervix cluster is started
@@ -375,7 +375,7 @@ Feature: Pulsar topic declarations
       """
     When these Plexus commands fail
       """
-      CREATE PULSAR CLIENT refused CONFIG { <config>, 'max_message_size' = 1048576 };
+      CREATE PULSAR CLIENT refused CONFIG { <config>, max_message_size = 1048576 };
       """
     Then the last command error contains
       """
@@ -383,12 +383,12 @@ Feature: Pulsar topic declarations
       """
 
     Examples:
-      | cluster_size | config                                                                                                                                    | expected                                                      |
-      | 1            | 'addr' = 'pulsar+ssl://127.0.0.1:6651', 'tls_cert_file' = '/nervix-missing/client.pem', 'tls_key_file' = '/nervix-missing/client-key.pem' | client config file key 'tls_cert_file' is not a readable file |
-      | 3            | 'addr' = 'pulsar+ssl://127.0.0.1:6651', 'tls_cert_file' = '/nervix-missing/client.pem', 'tls_key_file' = '/nervix-missing/client-key.pem' | client config file key 'tls_cert_file' is not a readable file |
-      | 1            | 'addr' = 'pulsar://127.0.0.1:6650', 'namespcae' = 'public/default'                                                                        | unknown client config key 'namespcae'                         |
-      | 3            | 'addr' = 'pulsar://127.0.0.1:6650', 'namespcae' = 'public/default'                                                                        | unknown client config key 'namespcae'                         |
-      | 1            | 'addr' = 'http://127.0.0.1:6650'                                                                                                          | invalid client config key 'addr': expected URL                |
-      | 3            | 'addr' = 'http://127.0.0.1:6650'                                                                                                          | invalid client config key 'addr': expected URL                |
-      | 1            | 'namespace' = 'public/default'                                                                                                            | missing required client config key 'addr'                     |
-      | 3            | 'namespace' = 'public/default'                                                                                                            | missing required client config key 'addr'                     |
+      | cluster_size | config                                                                                                                              | expected                                                      |
+      | 1            | addr = 'pulsar+ssl://127.0.0.1:6651', tls_cert_file = '/nervix-missing/client.pem', tls_key_file = '/nervix-missing/client-key.pem' | client config file key 'tls_cert_file' is not a readable file |
+      | 3            | addr = 'pulsar+ssl://127.0.0.1:6651', tls_cert_file = '/nervix-missing/client.pem', tls_key_file = '/nervix-missing/client-key.pem' | client config file key 'tls_cert_file' is not a readable file |
+      | 1            | addr = 'pulsar://127.0.0.1:6650', 'namespcae' = 'public/default'                                                                    | unknown client config key 'namespcae'                         |
+      | 3            | addr = 'pulsar://127.0.0.1:6650', 'namespcae' = 'public/default'                                                                    | unknown client config key 'namespcae'                         |
+      | 1            | addr = 'http://127.0.0.1:6650'                                                                                                      | invalid client config key 'addr': expected URL                |
+      | 3            | addr = 'http://127.0.0.1:6650'                                                                                                      | invalid client config key 'addr': expected URL                |
+      | 1            | namespace = 'public/default'                                                                                                        | missing required client config key 'addr'                     |
+      | 3            | namespace = 'public/default'                                                                                                        | missing required client config key 'addr'                     |

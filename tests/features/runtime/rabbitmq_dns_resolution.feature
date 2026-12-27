@@ -34,8 +34,8 @@ Feature: RabbitMQ name resolution
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT rabbit_main MOUNT dev_tls VERSION 1 CONFIG {
-        'addr' = '{{<address>}}'<tls_config>
-      } INGESTOR { 'max_message_size' = 1048576 };
+        addr = '{{<address>}}'<tls_config>
+      } INGESTOR { max_message_size = 1048576 };
       CREATE RABBITMQ QUEUE INGESTOR rabbit_in
       FROM rabbit_main QUEUE 'dns_in_{{test_id}}' MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
       ON QUIESCE SUSPEND DECODE USING notification_codec
@@ -63,11 +63,11 @@ Feature: RabbitMQ name resolution
     And the DNS fixture eventually receives a question for "rabbitmq.nervix.test"
 
     Examples:
-      | scheme | address               | tls_config                                                                                                                    | cluster_size |
-      | AMQP   | rabbitmq_dns_addr     |                                                                                                                               | 1            |
-      | AMQP   | rabbitmq_dns_addr     |                                                                                                                               | 3            |
-      | AMQPS  | rabbitmq_tls_dns_addr | , 'tls_ca_file' = '{{dev_tls}}/ca.pem', 'tls_cert_file' = '{{dev_tls}}/node.pem', 'tls_key_file' = '{{dev_tls}}/node-key.pem' | 1            |
-      | AMQPS  | rabbitmq_tls_dns_addr | , 'tls_ca_file' = '{{dev_tls}}/ca.pem', 'tls_cert_file' = '{{dev_tls}}/node.pem', 'tls_key_file' = '{{dev_tls}}/node-key.pem' | 3            |
+      | scheme | address               | tls_config                                                                                                              | cluster_size |
+      | AMQP   | rabbitmq_dns_addr     |                                                                                                                         | 1            |
+      | AMQP   | rabbitmq_dns_addr     |                                                                                                                         | 3            |
+      | AMQPS  | rabbitmq_tls_dns_addr | , tls_ca_file = '{{dev_tls}}/ca.pem', tls_cert_file = '{{dev_tls}}/node.pem', tls_key_file = '{{dev_tls}}/node-key.pem' | 1            |
+      | AMQPS  | rabbitmq_tls_dns_addr | , tls_ca_file = '{{dev_tls}}/ca.pem', tls_cert_file = '{{dev_tls}}/node.pem', tls_key_file = '{{dev_tls}}/node-key.pem' | 3            |
 
   Scenario Outline: An AMQPS client rejects a broker certificate that does not name the host it resolved
     Given RabbitMQ is running
@@ -95,11 +95,11 @@ Feature: RabbitMQ name resolution
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT rabbit_main MOUNT dev_tls VERSION 1 CONFIG {
-        'addr' = '{{rabbitmq_tls_dns_addr}}',
-        'tls_ca_file' = '{{dev_tls}}/ca.pem',
-        'tls_cert_file' = '{{dev_tls}}/node.pem',
-        'tls_key_file' = '{{dev_tls}}/node-key.pem'
-      } INGESTOR { 'max_message_size' = 1048576 };
+        addr = '{{rabbitmq_tls_dns_addr}}',
+        tls_ca_file = '{{dev_tls}}/ca.pem',
+        tls_cert_file = '{{dev_tls}}/node.pem',
+        tls_key_file = '{{dev_tls}}/node-key.pem'
+      } INGESTOR { max_message_size = 1048576 };
       CREATE RABBITMQ QUEUE INGESTOR rabbit_in
       FROM rabbit_main QUEUE 'dns_in_{{test_id}}' MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
       ON QUIESCE SUSPEND DECODE USING notification_codec
@@ -139,8 +139,8 @@ Feature: RabbitMQ name resolution
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT rabbit_main CONFIG {
-        'addr' = '{{rabbitmq_forwarded_addr}}'
-      } INGESTOR { 'max_message_size' = 1048576 };
+        addr = '{{rabbitmq_forwarded_addr}}'
+      } INGESTOR { max_message_size = 1048576 };
       CREATE RABBITMQ QUEUE INGESTOR rabbit_in
       FROM rabbit_main QUEUE 'dns_in_{{test_id}}' INSTANCES 2 MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
       ON QUIESCE SUSPEND DECODE USING notification_codec
@@ -218,7 +218,7 @@ Feature: RabbitMQ name resolution
           UNPARAMETRIZED
           FLUSH IMMEDIATE;
       CREATE RABBITMQ CLIENT rabbitmq_sink CONFIG {
-        'addr' = '{{rabbitmq_forwarded_addr}}'
+        addr = '{{rabbitmq_forwarded_addr}}'
       };
       CREATE RABBITMQ QUEUE EMITTER rabbitmq_boundary FROM notifications
         ATTACHED
@@ -274,8 +274,8 @@ Feature: RabbitMQ name resolution
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT rabbit_main CONFIG {
-        'addr' = '{{rabbitmq_forwarded_addr}}'
-      } INGESTOR { 'max_message_size' = 1048576 };
+        addr = '{{rabbitmq_forwarded_addr}}'
+      } INGESTOR { max_message_size = 1048576 };
       CREATE RABBITMQ QUEUE INGESTOR rabbit_in
       FROM rabbit_main QUEUE 'dns_in_{{test_id}}' MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
       ON QUIESCE SUSPEND DECODE USING notification_codec
