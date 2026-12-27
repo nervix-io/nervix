@@ -49,7 +49,7 @@ jq -nc --arg run_id self --arg batch recovered -f "${chaos_dir}/fixtures/generat
     || fail 'the inspection batches did not hold eight and four records'
 
 # The state each family holds at a stage of a passing run: exact at the milestone, durable state and
-# the reorderer's rows kept after the fault, and the correlator holding what its owner was sent.
+# the rows of the reorderer and the correlator kept after the fault.
 rows_for() {
     local family="$1"
     local stage="$2"
@@ -71,8 +71,7 @@ rows_for() {
         elif $family == "reorderer" then
             held_rows("pending"; if $stage == "recovered" then $held + $recovered else $held end)
         elif $family == "correlator" then
-            if $stage == "milestone" then held_rows("left"; $held)
-            elif $stage == "failover" then [] else held_rows("left"; $recovered) end
+            held_rows("left"; if $stage == "recovered" then $held + $recovered else $held end)
         elif $family == "inferencer" then
             [branches as $branch | {section: "header", branch: $branch, fields: {branch_name: $branch}}]
         else [] end'
@@ -274,6 +273,11 @@ new_rows="$(spec_for reorderer recovered node-2 12 '["node-3"]' | jq -c '.units[
 expect_failure 'a reorderer that lost the rows of the milestone after the failover' \
     'the recovered read of reorderer does not hold alpha/1, alpha/2, alpha/3, alpha/4, beta/1' recovered \
     "${new_rows}" "${evidence}/recovered/reads/reorderer"
+
+waiting="$(spec_for correlator failover node-2 12 '["node-1"]' | jq -c '.units[0].rows = []')"
+expect_failure 'a correlator whose records were lost with the killed owner' \
+    'the failover read of correlator does not hold alpha/1, alpha/2, alpha/3, alpha/4, beta/1' failover \
+    "${waiting}" "${evidence}/failover/reads/correlator-2"
 
 # A planned move after the failover cuts the rows a reorderer holds, so they are not required of the
 # owner it moved to.

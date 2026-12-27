@@ -2364,7 +2364,7 @@ mod tests {
 
     #[cfg(feature = "shuttle")]
     mod shuttle_checks {
-        use nervix_execution::{CpuSemaphore, MemoryClass};
+        use nervix_execution::CpuSemaphore;
         use nervix_model_harness::shuttle::check_interleavings;
         use nervix_primitives::{sync::blocking::mpsc, thread};
 
@@ -2527,8 +2527,8 @@ mod tests {
                 let (release, released) = nervix_primitives::sync::oneshot::channel::<()>();
                 let holder = executor.clone();
                 let holding_charge = executor
-                    .try_reserve(MemoryClass::Relay, 1)
-                    .assured("the untouched relay class has room for one byte");
+                    .try_reserve(nervix_execution::DataKind::Completion, 1)
+                    .assured("the untouched total has room for one byte");
                 let running = nervix_primitives::task::spawn(async move {
                     holder
                         .run_behind(
@@ -2554,8 +2554,8 @@ mod tests {
                 let (queued_in, is_queued) = nervix_primitives::sync::oneshot::channel::<()>();
                 let waiter = executor.clone();
                 let queued_charge = executor
-                    .try_reserve(MemoryClass::Relay, 1)
-                    .assured("the relay class has room for one more byte");
+                    .try_reserve(nervix_execution::DataKind::Completion, 1)
+                    .assured("the node's total has room for one more byte");
                 let queued = nervix_primitives::task::spawn(async move {
                     announce_once_pending(
                         waiter.run_behind(
@@ -2653,8 +2653,8 @@ mod tests {
                 });
 
                 let charge = executor
-                    .try_reserve(MemoryClass::Relay, 1)
-                    .assured("the relay class has room for one more byte");
+                    .try_reserve(nervix_execution::DataKind::Completion, 1)
+                    .assured("the node's total has room for one more byte");
                 let unfolding = executor.run_behind(
                     CpuSemaphore::DataPath,
                     charge,
@@ -2770,8 +2770,8 @@ mod tests {
                 });
 
                 let charge = executor
-                    .try_reserve(MemoryClass::Relay, 1)
-                    .assured("the relay class has room for one more byte");
+                    .try_reserve(nervix_execution::DataKind::Completion, 1)
+                    .assured("the node's total has room for one more byte");
                 let unfolding = executor.run_behind(
                     CpuSemaphore::DataPath,
                     charge,

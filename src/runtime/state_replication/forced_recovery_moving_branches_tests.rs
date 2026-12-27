@@ -281,6 +281,7 @@ impl TakeOver {
                     wasm: nervix_models::BranchWasmStates::none(),
                 },
                 claimed_copy: claimed_copy.map(Arc::new),
+                given: None,
             });
         }
         let list = StoredLifecycle {

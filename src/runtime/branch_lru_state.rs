@@ -25,8 +25,9 @@ use meticulous::ResultExt as _;
 use nervix_branches::BranchRegistry;
 use nervix_execution::Cancellation;
 use nervix_models::{
-    BranchWasmState, BranchWasmStates, CheckpointRevision, ModelName, PartitionEpochNumber,
-    RemoteRuntimeElementValue, RemoteRuntimeField, RemoteRuntimeValue, Timestamp,
+    BranchWasmState, BranchWasmStates, CheckpointRevision, InheritedPartitionOrigin, ModelName,
+    PartitionEpochNumber, RemoteRuntimeElementValue, RemoteRuntimeField, RemoteRuntimeValue,
+    Timestamp, Unit,
 };
 use nervix_primitives::sync::Arc;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -37,6 +38,7 @@ use super::{
     native_checkpoint_encoding::{
         CancellableEntry, CancellableIterator, IteratorAsVec, scratch_bytes,
     },
+    partition_claims::GivenKey,
 };
 use crate::runtime_schema::{RemoteFootprint, alignment_padding};
 
@@ -101,6 +103,19 @@ pub(super) struct StoredTransition {
     /// the branches in. Those of one state that follow each other share a run, because the identity
     /// of a state takes several times the room of a revision.
     claimed: Vec<ClaimedRun>,
+    /// The branches that a partition owner already gave away to a claimant and still keeps only
+    /// until the claimant has them forgotten, in the order the lifecycle names the branches in.
+    given: Vec<StoredGivenBranch>,
+}
+
+/// One branch that its partition owner gave away during the transition and still keeps only until
+/// the claimant has it forgotten.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+struct StoredGivenBranch {
+    /// The place in the lifecycle of the branch that was given away.
+    branch: u64,
+    claimant: Unit,
+    asked_for: Option<InheritedPartitionOrigin>,
 }
 
 /// Claimed copies of one state.
@@ -137,12 +152,14 @@ impl ClaimedRun {
 }
 
 impl StoredTransition {
-    /// The transition `epoch` in a lifecycle whose unit keeps no state per branch, so that none of
-    /// its claims stored a copy.
+    /// The transition `epoch` in a lifecycle whose unit keeps no state per branch and has given no
+    /// branch away.
+    #[cfg(test)]
     pub(super) fn during(epoch: PartitionEpochNumber) -> Self {
         Self {
             epoch,
             claimed: Vec::new(),
+            given: Vec::new(),
         }
     }
 
@@ -164,6 +181,21 @@ impl StoredTransition {
         Self::with_claimed(epoch, branches.map(|(_, branch)| branch.claimed_copy()))
     }
 
+    /// The transition `epoch` in a lifecycle with one branch for each of `given`, in their order.
+    /// Each entry is the claimant that took the branch over, while the partition still keeps it
+    /// draining until forgotten.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "each caller's iterator reads the branches of one partition \
+                                   it already holds; it waits for nothing and acquires nothing")
+    )]
+    pub(super) fn with_given(
+        epoch: PartitionEpochNumber,
+        given: impl Iterator<Item = Option<GivenKey>>,
+    ) -> Self {
+        Self::with_parts(epoch, std::iter::empty(), given)
+    }
+
     /// The transition `epoch` in a lifecycle with one branch for each of `copies`, in their order.
     /// Each of them is the copy that a claim took the branch over with, if one did.
     #[cfg_attr(
@@ -174,6 +206,19 @@ impl StoredTransition {
     pub(super) fn with_claimed<'a>(
         epoch: PartitionEpochNumber,
         copies: impl Iterator<Item = Option<&'a ClaimedCopy>>,
+    ) -> Self {
+        Self::with_parts(epoch, copies, std::iter::empty())
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "each caller's iterators read the branches of one unit it \
+                                   already holds; it waits for nothing and acquires nothing")
+    )]
+    fn with_parts<'a>(
+        epoch: PartitionEpochNumber,
+        copies: impl Iterator<Item = Option<&'a ClaimedCopy>>,
+        given_entries: impl Iterator<Item = Option<GivenKey>>,
     ) -> Self {
         let mut claimed: Vec<ClaimedRun> = Vec::new();
         for (branch, copy) in copies.enumerate() {
@@ -192,7 +237,26 @@ impl StoredTransition {
                 }),
             }
         }
-        Self { epoch, claimed }
+        let mut given = Vec::new();
+        for (branch, entry) in given_entries.enumerate() {
+            let Some(GivenKey {
+                claimant,
+                asked_for,
+            }) = entry
+            else {
+                continue;
+            };
+            given.push(StoredGivenBranch {
+                branch: branch.arch_into(),
+                claimant,
+                asked_for,
+            });
+        }
+        Self {
+            epoch,
+            claimed,
+            given,
+        }
     }
 
     /// The heap this takes. Nothing when that does not fit the address space.
@@ -208,7 +272,11 @@ impl StoredTransition {
                 .checked_mul(size_of::<ClaimedRevision>())?;
             held = held.checked_add(copies)?;
         }
-        Some(held)
+        let given = self
+            .given
+            .capacity()
+            .checked_mul(size_of::<StoredGivenBranch>())?;
+        held.checked_add(given)
     }
 }
 
@@ -235,6 +303,9 @@ pub(super) struct StoredBranch {
     /// was stored outside a transition: no other unit can have the branch then, so nothing depends
     /// on it.
     pub(super) claimed_copy: Option<Arc<ClaimedCopy>>,
+    /// Whom a partition owner already gave this branch to while it keeps it draining until
+    /// forgotten. None outside a transition or for a branch still owned here.
+    pub(super) given: Option<GivenKey>,
 }
 
 impl StoredLifecycle {
@@ -245,26 +316,42 @@ impl StoredLifecycle {
             &snapshot.transition,
         )
         .map_err(|error| Report::new(BranchLruSnapshotError::Decode).attach_printable(error))?;
-        let (transition, claimed) = match transition {
-            Some(StoredTransition { epoch, claimed }) => (Some(epoch), claimed),
-            None => (None, Vec::new()),
+        let (transition, claimed, given) = match transition {
+            Some(StoredTransition {
+                epoch,
+                claimed,
+                given,
+            }) => (Some(epoch), claimed, given),
+            None => (None, Vec::new(), Vec::new()),
         };
         let copies = claimed.into_iter().flat_map(ClaimedRun::into_copies);
         let mut copies = copies.peekable();
+        let mut given = given.into_iter().peekable();
         let mut branches = Vec::with_capacity(snapshot.entries.len());
         for (index, lifetime) in snapshot.lifetimes().enumerate() {
             let place: u64 = index.arch_into();
             let claimed_copy = copies
                 .next_if(|placed| placed.branch == place)
                 .map(|placed| Arc::new(placed.copy));
+            let given = given
+                .next_if(|entry| entry.branch == place)
+                .map(|entry| GivenKey {
+                    claimant: entry.claimant,
+                    asked_for: entry.asked_for,
+                });
             branches.push(StoredBranch {
                 lifetime: lifetime?,
                 claimed_copy,
+                given,
             });
         }
-        // The copies come in the order of the branches, so one that is left belongs to none.
+        // The copies and given marks come in the order of the branches, so one that is left
+        // belongs to none.
         if let Some(PlacedCopy { branch, .. }) = copies.next() {
             return Err(Report::new(BranchLruSnapshotError::ClaimedCopy { branch }));
+        }
+        if let Some(StoredGivenBranch { branch, .. }) = given.next() {
+            return Err(Report::new(BranchLruSnapshotError::GivenBranch { branch }));
         }
         Ok(Self {
             branches,
@@ -285,9 +372,12 @@ impl StoredLifecycle {
 
     fn stored_transition(&self) -> Option<StoredTransition> {
         let epoch = self.transition?;
-        let copies = self.branches.iter();
-        let copies = copies.map(|branch| branch.claimed_copy.as_deref());
-        Some(StoredTransition::with_claimed(epoch, copies))
+        let copies = self
+            .branches
+            .iter()
+            .map(|branch| branch.claimed_copy.as_deref());
+        let given = self.branches.iter().map(|branch| branch.given);
+        Some(StoredTransition::with_parts(epoch, copies, given))
     }
 }
 
@@ -450,7 +540,19 @@ impl LifecycleFootprint {
                 .checked_add(alignment_padding::<rkyv::Archived<ClaimedRevision>>())?;
             archived = archived.checked_add(copies)?;
         }
-        let resolvers = runs.checked_mul(size_of::<<ClaimedRun as Archive>::Resolver>())?;
+        let given = transition
+            .given
+            .len()
+            .checked_mul(size_of::<rkyv::Archived<StoredGivenBranch>>())?
+            .checked_add(alignment_padding::<rkyv::Archived<StoredGivenBranch>>())?;
+        archived = archived.checked_add(given)?;
+        let given_resolvers = transition
+            .given
+            .len()
+            .checked_mul(size_of::<<StoredGivenBranch as Archive>::Resolver>())?;
+        let resolvers = runs
+            .checked_mul(size_of::<<ClaimedRun as Archive>::Resolver>())?
+            .checked_add(given_resolvers)?;
         self.archived = self.archived.checked_add(archived.arch_into())?;
         self.nested = self.nested.max(resolvers.arch_into());
         Some(())
@@ -656,6 +758,11 @@ pub(super) enum BranchLruSnapshotError {
          in that order"
     )]
     ClaimedCopy { branch: u64 },
+    #[error(
+        "the branch-LRU snapshot marks branch {branch} as given away, which it does not name in \
+         that order"
+    )]
+    GivenBranch { branch: u64 },
     #[error("the branch lifecycle has no placement under the committed schedule")]
     Unplaced,
     #[error("failed to read the restorable branch-LRU snapshot")]
@@ -884,14 +991,16 @@ fn assert_same_lifecycle(restored: &StoredLifecycle, expected: &StoredLifecycle)
     assert_same_entries(&lifetimes(restored), &lifetimes(expected));
     for (restored, expected) in restored.branches.iter().zip(&expected.branches) {
         assert_eq!(restored.claimed_copy, expected.claimed_copy);
+        assert_eq!(restored.given, expected.given);
     }
     assert_eq!(restored.transition, expected.transition);
 }
 
 /// A generated lifecycle snapshot stores through `stored`, the checkpoint envelope a node keeps it
 /// in, and restores every branch's typed key, last activity, incarnation and WASM record in order,
-/// beside the partition transition its unit stored it in and the copies the unit's claims took
-/// branches over with, which are copies of the states that `state` draws.
+/// beside the partition transition its unit stored it in, the copies the unit's claims took
+/// branches over with (copies of the states that `state` draws), and any branches the partition
+/// owner already gave away.
 #[cfg(test)]
 pub(in crate::runtime) fn assert_generated_lifecycle_survives(
     arbitrary: &mut nervix_arbitrary::Arbitrary<'_>,
@@ -899,7 +1008,7 @@ pub(in crate::runtime) fn assert_generated_lifecycle_survives(
     stored: impl FnOnce(Vec<u8>) -> Vec<u8>,
 ) {
     use meticulous::ResultExt as _;
-    use nervix_models::CheckpointLineage;
+    use nervix_models::{CheckpointLineage, ExternalPartition};
 
     let transition = if arbitrary.entropy().flag() {
         Some(PartitionEpochNumber::new(arbitrary.positive_u64()))
@@ -927,9 +1036,31 @@ pub(in crate::runtime) fn assert_generated_lifecycle_survives(
         } else {
             None
         };
+        let given = if transition.is_some() && arbitrary.entropy().flag() {
+            let claimant = arbitrary.unit();
+            let asked_for = if arbitrary.entropy().flag() {
+                let shard =
+                    u32::try_from(arbitrary.entropy().boundary_biased(0..=u64::from(u32::MAX)))
+                        .assured("a u32-bounded sample fits u32");
+                Some(InheritedPartitionOrigin {
+                    partition: ExternalPartition::new(shard),
+                    epoch: PartitionEpochNumber::new(arbitrary.positive_u64()),
+                    unit: arbitrary.unit(),
+                })
+            } else {
+                None
+            };
+            Some(GivenKey {
+                claimant,
+                asked_for,
+            })
+        } else {
+            None
+        };
         StoredBranch {
             lifetime,
             claimed_copy,
+            given,
         }
     });
     let lifecycle = StoredLifecycle {
@@ -1017,6 +1148,7 @@ pub(in crate::runtime) fn assert_lifecycle_payload_decodes_typed(payload: &[u8])
                     | BranchLruSnapshotError::BranchKey { .. }
                     | BranchLruSnapshotError::Incarnation { .. }
                     | BranchLruSnapshotError::ClaimedCopy { .. }
+                    | BranchLruSnapshotError::GivenBranch { .. }
             ),
             "{report:?}"
         ),
@@ -1102,6 +1234,7 @@ mod tests {
                 wasm: BranchWasmStates::none(),
             },
             claimed_copy,
+            given: None,
         });
         StoredLifecycle {
             branches: branches.collect(),
@@ -1161,6 +1294,7 @@ mod tests {
                         state: state(1),
                         copies: copies.collect(),
                     }],
+                    given: Vec::new(),
                 }),
             };
             let payload = snapshot.encode().assured("the malformed snapshot encodes");
@@ -1168,6 +1302,78 @@ mod tests {
                 .expect_err("a claimed copy out of the lifecycle's order must not restore");
             match error.current_context() {
                 BranchLruSnapshotError::ClaimedCopy { branch } => assert_eq!(*branch, refused),
+                other => panic!("unexpected classification {other:?}"),
+            }
+        }
+    }
+
+    /// A lifecycle preserves which branches its partition owner already gave away and with which
+    /// inherited origin each claimant asked for them.
+    #[test]
+    fn lifecycle_snapshot_preserves_the_given_branches() {
+        let epoch = PartitionEpochNumber::FIRST.next();
+        let origin = InheritedPartitionOrigin {
+            partition: nervix_models::ExternalPartition::new(13),
+            epoch,
+            unit: Unit::partition(13),
+        };
+        let given = vec![
+            None,
+            Some(GivenKey {
+                claimant: Unit::partition(13),
+                asked_for: Some(origin),
+            }),
+            None,
+            Some(GivenKey {
+                claimant: Unit::partition(4),
+                asked_for: None,
+            }),
+        ];
+        let mut lifecycle = lifecycle_with(vec![None; given.len()]);
+        for (branch, entry) in lifecycle.branches.iter_mut().zip(&given) {
+            branch.given = *entry;
+        }
+        let encoded = lifecycle.encode().assured("the lifecycle encodes");
+        let decoded = StoredLifecycle::decode(&encoded).assured("the lifecycle decodes");
+        assert_same_lifecycle(&decoded, &lifecycle);
+        let restored = decoded
+            .branches
+            .into_iter()
+            .map(|branch| branch.given)
+            .collect::<Vec<_>>();
+        assert_eq!(restored, given);
+    }
+
+    /// A given-branch mark that belongs to no branch of the lifecycle, or that comes before the
+    /// mark of an earlier branch, is refused with a typed error.
+    #[test]
+    fn lifecycle_snapshot_refuses_given_branches_out_of_its_order() {
+        let lifecycle = lifecycle_with(vec![None, None, None]);
+        for (places, refused) in [(vec![3], 3), (vec![2, 1], 1), (vec![1, 1], 1)] {
+            let given = places
+                .into_iter()
+                .map(|branch| StoredGivenBranch {
+                    branch,
+                    claimant: Unit::partition(5),
+                    asked_for: None,
+                })
+                .collect();
+            let snapshot = BranchLruSnapshot {
+                entries: lifetimes(&lifecycle)
+                    .iter()
+                    .map(BranchLruSnapshotEntry::from)
+                    .collect(),
+                transition: Some(StoredTransition {
+                    epoch: PartitionEpochNumber::FIRST.next(),
+                    claimed: Vec::new(),
+                    given,
+                }),
+            };
+            let payload = snapshot.encode().assured("the malformed snapshot encodes");
+            let error = StoredLifecycle::decode(&payload)
+                .expect_err("a given-branch mark out of the lifecycle's order must not restore");
+            match error.current_context() {
+                BranchLruSnapshotError::GivenBranch { branch } => assert_eq!(*branch, refused),
                 other => panic!("unexpected classification {other:?}"),
             }
         }
@@ -1306,11 +1512,26 @@ mod tests {
                 copies.iter().map(Some),
             ))
         };
+        let given_all = {
+            let origin = InheritedPartitionOrigin {
+                partition: nervix_models::ExternalPartition::new(13),
+                epoch,
+                unit: Unit::partition(13),
+            };
+            let entries = (0..branches).map(|index| {
+                Some(GivenKey {
+                    claimant: Unit::partition(u32::try_from(index % 16).unwrap_or(0)),
+                    asked_for: (index % 2 == 0).then_some(origin),
+                })
+            });
+            Some(StoredTransition::with_given(epoch, entries))
+        };
         vec![
             None,
             Some(StoredTransition::during(epoch)),
             of_states(&[state(1)]),
             of_states(&[state(1), state(2)]),
+            given_all,
         ]
     }
 

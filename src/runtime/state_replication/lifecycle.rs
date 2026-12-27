@@ -168,9 +168,10 @@ impl Runtime {
 
     /// Drop the published state of a branch that has left its unit: its entry on this node, its
     /// replication route and its registration in the checkpoint catalog. A deduplicator, inferencer,
-    /// window or reorderer branch's task wrote an empty last checkpoint before it ended; that
-    /// checkpoint stays, so a later appearance of the same key publishes after it, while the
-    /// departed branch no longer occupies the owner's in-memory state map. A WASM branch ends its
+    /// window, reorderer or correlator branch's task wrote an empty last checkpoint before it ended;
+    /// that checkpoint stays, so a later appearance of the same key publishes after it, while the
+    /// departed branch no longer occupies the owner's in-memory state map. An inferencer, reorderer
+    /// or correlator branch has no entry, and its task retired its route. A WASM branch ends its
     /// guest state with the branch, so any remaining in-memory save is ended and withdrawn here.
     #[cfg_attr(
         nervix_lint,
@@ -192,7 +193,7 @@ impl Runtime {
                     .replicated_window_processor_states
                     .remove(placement);
             }
-            ModelKind::Inferencer | ModelKind::Reorderer => {}
+            ModelKind::Inferencer | ModelKind::Reorderer | ModelKind::Correlator => {}
             ModelKind::WasmProcessor => {
                 if let Some((_, state)) = self
                     .inner
@@ -241,6 +242,11 @@ impl Runtime {
                 .state_replication_routing
                 .reorderer(placement)
                 .map(PublishedBranchState::Reorderer),
+            ModelKind::Correlator => self
+                .inner
+                .state_replication_routing
+                .correlator(placement)
+                .map(PublishedBranchState::Correlator),
             ModelKind::WindowProcessor => self
                 .inner
                 .replicated_window_processor_states
@@ -440,6 +446,9 @@ impl ReplicatedState {
             ))
         };
         match self {
+            Self::Correlator(state) => {
+                published(&state.placement, state.generations.load().revision)
+            }
             Self::Deduplicator(state) => {
                 published(&state.placement, state.generations.load().revision)
             }

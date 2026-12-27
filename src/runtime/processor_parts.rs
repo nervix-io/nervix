@@ -310,10 +310,11 @@ impl ProcessorParts {
         Some(slot)
     }
 
-    /// Keep the inherited origin the branch's latest batch carried with its key.
+    /// Keep the inherited origin the branch's latest batch carried with its key, unless the
+    /// stored key already carries a newer partition epoch's origin.
     pub(super) fn follow_origin(&mut self, key: &Option<BranchKey>) {
         let changed = self.with_held(key, |_, part| {
-            let changed = !BranchKey::same_origin(&part.key, key);
+            let changed = BranchKey::replaces_origin(&part.key, key);
             if changed {
                 part.key = key.clone();
             }

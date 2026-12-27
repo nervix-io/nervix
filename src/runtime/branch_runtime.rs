@@ -131,6 +131,9 @@ pub(super) enum BranchEntrypointError {
 pub(super) struct BranchRuntime {
     pub(super) key: Option<BranchKey>,
     pub(super) runtime: Runtime,
+    /// The executor the branch's work runs through: the node's, within its unit's quiesce scope,
+    /// so the work a quiesce of the unit waits for may go on into the Quiesce Extra.
+    pub(super) executor: Executor,
     pub(super) domain: DomainName,
     pub(super) routing: Option<DomainRoutingCache>,
     pub(super) routing_snapshot: Option<StdArc<DomainRoutingSnapshot>>,
@@ -262,6 +265,9 @@ pub(super) struct PendingIngestorRouteBatch {
 
 pub(super) struct IngestorRouteTask {
     pub(super) runtime_handle: Runtime,
+    /// The executor the route's work runs through: the node's, within the ingestor unit's quiesce
+    /// scope, so the work a quiesce of the unit waits for may go on into the Quiesce Extra.
+    pub(super) executor: Executor,
     pub(super) domain: DomainName,
     pub(super) ingestor: IngestorName,
     pub(super) template: IngestorRouteTemplate,
@@ -644,6 +650,7 @@ impl BranchRuntime {
             processor.evict_inferencer_state();
             processor.evict_reorderer_state();
             processor.evict_wasm_state();
+            processor.evict_correlator_state();
         }
     }
 
@@ -1026,7 +1033,7 @@ impl BranchRuntime {
     }
 
     fn rebind_input_origin(&mut self, key: &Option<BranchKey>) {
-        if BranchKey::same_origin(&self.key, key) {
+        if !BranchKey::replaces_origin(&self.key, key) {
             return;
         }
         self.key = key.clone();
@@ -1612,7 +1619,7 @@ impl BranchExecutionRuntime {
                     .is_some_and(|transition| transition.needs_key_lookup()))
                 && instances
                     .stored_key(&key)
-                    .is_some_and(|stored| !BranchKey::same_origin(stored, &key))
+                    .is_some_and(|stored| BranchKey::replaces_origin(stored, &key))
             {
                 instances.replace_key(key.clone());
             }

@@ -798,6 +798,7 @@ impl Runtime {
                     .await
                     .change_context(OwnershipHandoffError::Persistence)
             }
+            RuntimeStateKind::Correlator => self.empty_ownership_handoff_snapshot(placement),
             RuntimeStateKind::Inferencer => {
                 let entry = crate::inferencer_state_snapshot::Snapshot {
                     revision: 0,

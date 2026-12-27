@@ -1079,14 +1079,14 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
         ],
     );
     let mut instances = holder.parts();
-    for (name, incarnation) in [
-        ("renewed", begun_anew),
-        ("resumed", 1),
-        ("replaced", 1),
-        ("unlocated", 1),
+    for (name, incarnation, origin) in [
+        ("renewed", begun_anew, epoch),
+        ("resumed", 1, before),
+        ("replaced", 1, before),
+        ("unlocated", 1, before),
     ] {
         instances.restored(
-            Some(key(name)),
+            Some(inherited_tenant_key(name, 1, origin)),
             just_now(),
             incarnation,
             ProcessorBranchSlot::Live(held_branch().task),
@@ -1198,8 +1198,10 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
 /// there, for a record that has yet to reach the unit. The branch goes on for that record.
 #[nervix_primitives::test]
 async fn a_forget_leaves_the_branch_its_own_partition_keeps_before_a_record_of_it_arrives() {
-    let epoch = PartitionEpochNumber::FIRST.next();
+    let before = PartitionEpochNumber::FIRST;
+    let epoch = before.next();
     let unit = Unit::partition(1);
+    let restored = inherited_tenant_key("kept", 1, before);
     let kept = inherited_tenant_key("kept", 1, epoch);
     let holder = Holder::of(unit, ResolvedParametrizerPartitions::Inherited);
     let partition = holder
@@ -1215,7 +1217,7 @@ async fn a_forget_leaves_the_branch_its_own_partition_keeps_before_a_record_of_i
     partition.replace(1, [(kept.clone(), 1)]);
     let mut instances = holder.parts();
     instances.restored(
-        Some(kept.clone()),
+        Some(restored),
         just_now(),
         1,
         ProcessorBranchSlot::Live(held_branch().task),
@@ -1279,7 +1281,7 @@ async fn a_branch_its_own_partition_keeps_is_released_to_no_claimant() {
     for name in ["kept", "given_away", "renewed", "unplaced"] {
         let branch = held_branch();
         instances.restored(
-            Some(key(name)),
+            Some(inherited_tenant_key(name, 1, before)),
             just_now(),
             1,
             ProcessorBranchSlot::Live(branch.task),
@@ -1351,8 +1353,10 @@ async fn a_branch_its_own_partition_keeps_is_released_to_no_claimant() {
 /// that comes later.
 #[nervix_primitives::test]
 async fn input_that_waits_runs_first_in_a_branch_a_claimant_did_not_get() {
-    let epoch = PartitionEpochNumber::FIRST.next();
+    let before = PartitionEpochNumber::FIRST;
+    let epoch = before.next();
     let unit = Unit::partition(1);
+    let restored = inherited_tenant_key("kept", 1, before);
     let kept = inherited_tenant_key("kept", 1, epoch);
     let holder = Holder::of(unit, ResolvedParametrizerPartitions::Inherited);
     let runtime = &holder.context.runtime_handle;
@@ -1367,7 +1371,7 @@ async fn input_that_waits_runs_first_in_a_branch_a_claimant_did_not_get() {
     partition.replace(1, [(kept.clone(), 1)]);
     let mut instances = holder.parts();
     instances.restored(
-        Some(kept.clone()),
+        Some(restored),
         just_now(),
         1,
         ProcessorBranchSlot::Live(held_branch().task),

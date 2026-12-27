@@ -262,6 +262,7 @@ impl Partition {
             let placed = partition.owner.place(ordered(key), at(partition.now));
             partition.publish(placed.publication);
         }
+        partition.owner.subject.epoch = partition.epoch.number;
         begin_transition(
             &partition._node,
             &mut partition.owner,

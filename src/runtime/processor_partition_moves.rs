@@ -1694,7 +1694,9 @@ impl ProcessorPartitionMoves {
         let mut released = Vec::new();
         match self.claimant.located(key, holder) {
             CatalogResolution::Begin { key, inputs } => {
-                self.holdings.confirmed_here(&Some(key.clone()));
+                if self.confirms_located(&key, &inputs) {
+                    self.holdings.confirmed_here(&Some(key.clone()));
+                }
                 released.extend(inputs);
                 self.spawn_outdated_forgets(runtime, domain, parts, key, outdated);
                 TakenOffer::keep(offer);
@@ -2309,14 +2311,17 @@ pub(super) fn begin_holder_step(
     let stays = match slot.as_ref() {
         ProcessorBranchSlot::Changing { .. } => false,
         ProcessorBranchSlot::Live(_) if moves.is_replacing(&request.key) => false,
-        _ => moves.keeps_branch(
-            context,
-            parts,
-            request.claimant,
-            &request.key,
-            slot.as_ref(),
-            request.step.kind(),
-        ),
+        _ => {
+            let live = slot.live().is_some();
+            moves.keeps_branch(
+                context,
+                parts,
+                request.claimant,
+                &request.key,
+                live,
+                request.step.kind(),
+            )
+        }
     };
     if stays {
         return nothing_to_take(moves, parts, request.step);

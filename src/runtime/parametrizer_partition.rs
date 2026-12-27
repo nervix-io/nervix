@@ -391,8 +391,21 @@ impl ParametrizerPartition {
             })
             .collect::<Vec<_>>();
         // A claim takes a key over into the registry, which is one state of the whole partition,
-        // and stores no copy for the key alone.
-        let transition = self.transition_epoch().map(StoredTransition::during);
+        // and stores no copy for the key alone. Draining branches still waiting to be forgotten
+        // record whom they were given to so a restart, move, or failover keeps them draining.
+        let transition = self.transition.as_ref().map(|transition| {
+            StoredTransition::with_given(
+                transition.unit.epoch,
+                entries.iter().map(|entry| {
+                    entry.key.as_ref().and_then(|key| {
+                        self.table
+                            .is_draining(key)
+                            .then(|| transition.given_for_checkpoint(key))
+                            .flatten()
+                    })
+                }),
+            )
+        });
         let payload = encode_branch_lru_snapshot(&entries, transition)
             .change_context(BranchOwnershipError::Encode)?;
         Ok(PersistedRuntimeStateEntry {
@@ -539,7 +552,7 @@ impl ParametrizerPartition {
             && self
                 .registry
                 .stored_key(&key)
-                .is_some_and(|stored| stored.inherited_origin() != key.inherited_origin());
+                .is_some_and(|stored| stored.origin_replaced_by(&key));
         if origin_changed {
             // An inherited key may arrive from a new external shard without changing its
             // branch identity. Its current origin must survive a checkpoint and handoff.
@@ -689,14 +702,17 @@ impl ParametrizerPartition {
         if self.table.is_draining(key) || self.registry.incarnation_of(key) != Some(incarnation) {
             return (false, None);
         }
-        let origin_changed = self
-            .registry
-            .last_activity_of(key)
-            .is_some_and(|last| last <= at)
-            && self
-                .registry
-                .stored_key(key)
-                .is_some_and(|stored| stored.inherited_origin() != key.inherited_origin());
+        let origin_changed = self.registry.stored_key(key).is_some_and(|stored| {
+            match (stored.inherited_origin(), key.inherited_origin()) {
+                (Some(stored), Some(incoming)) if incoming.epoch > stored.epoch => true,
+                (Some(stored), Some(incoming)) if incoming.epoch < stored.epoch => false,
+                (stored, incoming) if stored != incoming => self
+                    .registry
+                    .last_activity_of(key)
+                    .is_some_and(|last| last <= at),
+                _ => false,
+            }
+        });
         if origin_changed {
             self.registry.replace_key(key.clone());
             let ordered = self
@@ -780,10 +796,14 @@ impl ParametrizerPartition {
             start,
         };
         self.owes_no_forget_to(claimant, key);
-        if let Some(transition) = self.transition.as_mut() {
-            transition.give_to(claimant, key);
-        }
+        let gave_news = self
+            .transition
+            .as_mut()
+            .is_some_and(|transition| transition.give_to(claimant, key));
         if decision == BranchLifetimeDecision::Keep {
+            if gave_news {
+                self.renew_registry();
+            }
             return (outcome, None);
         }
         self.table.drain(key);

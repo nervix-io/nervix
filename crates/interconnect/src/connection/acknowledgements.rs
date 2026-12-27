@@ -458,7 +458,7 @@ impl LaneTask {
                 .await?;
             let reader = FrameReader::open(
                 &self.state.executor,
-                class.memory_class(),
+                class.charge(),
                 class.control_body_limit(&self.state.executor),
                 body,
             )
@@ -660,7 +660,7 @@ impl LaneTask {
     ) -> Result<(u64, usize), Report<TransportError>> {
         let decoded = wire::decode_rkyv_payload::<AcknowledgementReceipt>(
             &self.state.executor,
-            MemoryClass::Management,
+            MemoryClass::Management.into(),
             frame,
         )
         .await?;
@@ -770,7 +770,7 @@ impl TransportState {
         // nothing presents again if it is lost. A full class therefore holds the encoding back.
         let frame = wire::encode_rkyv(
             &self.executor,
-            class.memory_class(),
+            class.charge(),
             class.control_body_limit(&self.executor),
             ack,
         )
@@ -829,7 +829,7 @@ impl TransportState {
         let frame_limit = class.control_body_limit(&self.executor);
         let Some(mut reader) = until_reset(
             &mut respond,
-            FrameReader::open(&self.executor, class.memory_class(), frame_limit, body),
+            FrameReader::open(&self.executor, class.charge(), frame_limit, body),
         )
         .await?
         else {
@@ -856,7 +856,7 @@ impl TransportState {
                 };
                 let decoded = wire::decode_rkyv_payload::<RemoteAckResolution>(
                     &self.executor,
-                    class.memory_class(),
+                    class.charge(),
                     frame,
                 )
                 .await?;
@@ -889,7 +889,7 @@ impl TransportState {
                 .assured("a stream carries fewer than u64::MAX frames");
             let receipt = wire::encode_rkyv(
                 &self.executor,
-                class.memory_class(),
+                class.charge(),
                 class.control_body_limit(&self.executor),
                 AcknowledgementReceipt { applied },
             )

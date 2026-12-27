@@ -855,8 +855,8 @@ impl Runtime {
     }
 
     /// Spawn the replica task that keeps one branch-keyed entity current on this node: the
-    /// entity's branch lifecycle and, for a deduplicator, window, reorderer or WASM processor or
-    /// an inferencer that declares state, the state of each of its branches.
+    /// entity's branch lifecycle and, for a deduplicator, window, reorderer, correlator or WASM
+    /// processor or an inferencer that declares state, the state of each of its branches.
     ///
     /// The task retains the entity's lifecycle handle. [`Self::follow_branch_state_owner`] says
     /// when it asks the owner, and for what.
@@ -1265,16 +1265,31 @@ impl Runtime {
 
     /// Install the checkpoint histories read with the committed schedule. Existing assignments
     /// are republished when only an owner's admitted run changed and the placement stayed put.
+    #[cfg(test)]
     pub(crate) fn install_checkpoint_lineages(
         &self,
         lineages: &std::collections::BTreeMap<DomainNodeUnitRef, CheckpointLineage>,
         revision_plan: &PlannedClusterRevision,
         local_node_id: &ClusterNodeName,
     ) {
+        self.install_checkpoint_lineages_for_domains(lineages, revision_plan, None, local_node_id);
+    }
+
+    /// Install the checkpoint histories read with the committed schedule, using the committed
+    /// domain states in `domains` when available so a materialized relay whose domain restarted is
+    /// recognized as starting anew rather than continuing. Existing assignments are republished
+    /// when only an owner's admitted run changed and the placement stayed put.
+    pub(in crate::runtime) fn install_checkpoint_lineages_for_domains(
+        &self,
+        lineages: &std::collections::BTreeMap<DomainNodeUnitRef, CheckpointLineage>,
+        revision_plan: &PlannedClusterRevision,
+        domains: Option<&std::collections::BTreeMap<DomainName, nervix_models::DomainState>>,
+        local_node_id: &ClusterNodeName,
+    ) {
         // Only a continuing local owner may carry its live state into the new history. The run of a
         // former owner goes on in its own history until it has stopped, so nothing it still
         // captures or saves is stamped with the new owner's.
-        let locally_continued = self
+        let continuing_units = self
             .inner
             .state_identities
             .iter()
@@ -1289,41 +1304,56 @@ impl Runtime {
                     owners.primary.as_ref() == Some(local_node_id)
                         || (owners.primary.is_none() && owners.executors.contains(local_node_id))
                 });
-                let desired = revision_plan
+                let desired_node = revision_plan
                     .domains
                     .get(&unit.entity.domain)?
                     .revision
                     .nodes
-                    .get(&unit.entity.node)?
-                    .units
-                    .get(&unit.unit)?;
+                    .get(&unit.entity.node)?;
+                let desired = desired_node.units.get(&unit.unit)?;
                 let new_owner = desired.primary_node.as_ref() == Some(local_node_id)
                     || (desired.primary_node.is_none()
                         && desired.assigned_nodes.contains(local_node_id));
-                (old_owner && new_owner).then(|| unit.clone())
+                if !(old_owner && new_owner) {
+                    return None;
+                }
+                let start_version = if let Some(committed) = domains
+                    && let Some(state) = committed.get(&unit.entity.domain)
+                {
+                    state.start_version
+                } else {
+                    self.identity_start_version(&unit.entity.domain)
+                };
+                let identity = ScheduledStateIdentity {
+                    schema_fingerprint: Self::state_schema_fingerprint(desired_node, start_version),
+                    inferencer_model: desired_node.inferencer_model,
+                    wasm_state_generations: desired.wasm_state_generations.clone(),
+                };
+                Some((
+                    unit.clone(),
+                    routing::ContinuingUnitHistory {
+                        lineage,
+                        identity: Some(identity),
+                    },
+                ))
             })
-            .collect::<std::collections::BTreeSet<_>>();
-        let continuing_lineages = locally_continued
-            .iter()
-            .filter_map(|unit| lineages.get(unit).map(|lineage| (unit.clone(), *lineage)))
             .collect::<std::collections::BTreeMap<_, _>>();
         // The assignments of the units that continue go first. An owner offers a checkpoint only in
         // the history its assignment names, and drops an offer made in another one. So whatever
         // reads the later history from a placement below finds the assignment in it.
         let mut changed = false;
-        for unit in &locally_continued {
+        for (unit, continuing) in &continuing_units {
             let Some(entry) = self.inner.state_identities.get(unit) else {
                 continue;
             };
             let Some(current) = entry.value().load_full() else {
                 continue;
             };
-            let lineage = continuing_lineages[unit];
-            if current.checkpoint_lineage == lineage {
+            if current.checkpoint_lineage == continuing.lineage {
                 continue;
             }
             let mut assignment = (*current).clone();
-            assignment.checkpoint_lineage = lineage;
+            assignment.checkpoint_lineage = continuing.lineage;
             entry.value().store(Some(StdArc::new(assignment)));
             changed = true;
         }
@@ -1338,7 +1368,7 @@ impl Runtime {
             self.inner.checkpoint_lineages.remove(&unit);
         }
         for (unit, lineage) in lineages {
-            let run = if locally_continued.contains(unit) {
+            let run = if continuing_units.contains_key(unit) {
                 UnitRun::Continues
             } else if revision_plan.executes_on(unit, local_node_id) {
                 UnitRun::Begins
@@ -1353,13 +1383,15 @@ impl Runtime {
                 .checkpoint_lineages
                 .insert(unit.clone(), (*lineage).into());
         }
-        self.inner
+        let continuing_offers = self
+            .inner
             .state_replication_routing
-            .set_checkpoint_lineages(&continuing_lineages);
+            .continue_checkpoint_lineages(&continuing_units);
         if changed {
             self.announce_state_assignments();
         }
-        self.continue_held_lifecycles(&continuing_lineages);
+        self.continue_held_lifecycles(&continuing_units);
+        self.spawn_continuing_offers(continuing_offers);
         // An owner that goes on into a later history keeps on record that this node refused its
         // offers for good in the one before. Where the placement stayed put, nothing but this has
         // this node look at that refusal again.

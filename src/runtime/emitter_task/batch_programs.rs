@@ -40,7 +40,7 @@ impl EmitterBatchContext<'_> {
     /// How a program runs over a batch the emitter admitted at `execution_now`.
     fn program_run(&self, execution_now: Timestamp) -> ProgramRun<'_> {
         ProgramRun {
-            executor: self.runtime.executor(),
+            executor: self.executor,
             now: execution_now,
             ack_timing: self.remote_ack_timing,
         }
@@ -131,7 +131,7 @@ impl EmitterBatchContext<'_> {
         };
         let evaluated = {
             let evaluation = std::pin::pin!(ordering_group.evaluate(
-                self.runtime.executor(),
+                self.executor,
                 self.remote_ack_timing,
                 input_relay,
                 &batch,

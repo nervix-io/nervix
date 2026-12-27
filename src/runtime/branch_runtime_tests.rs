@@ -648,6 +648,7 @@ async fn ownership_handoff_flushes_the_route_before_freezing_its_state() {
     let (_route_sender, route_input) = mpsc::channel(TWO_ITEM_TEST_CHANNEL_CAPACITY);
     let (ending, ending_rx) = watch::channel(RouteEnding::Running);
     let mut route_task = IngestorRouteTask {
+        executor: runtime.executor().clone(),
         remote_ack_timing: runtime.remote_ack_timing().clone(),
         held: super::held_batches::HeldBatchLine::detached(
             nervix_models::HeldMemoryHolder::Buffers,
@@ -822,6 +823,7 @@ async fn a_frozen_ingestor_route_answers_a_force_flush_at_once_only_while_it_hol
     let (route_sender, route_input) = mpsc::channel(TWO_ITEM_TEST_CHANNEL_CAPACITY);
     let (ending, ending_rx) = watch::channel(RouteEnding::Running);
     let route_task = IngestorRouteTask {
+        executor: runtime.executor().clone(),
         remote_ack_timing: runtime.remote_ack_timing().clone(),
         held: super::held_batches::HeldBatchLine::detached(
             nervix_models::HeldMemoryHolder::Buffers,
@@ -947,6 +949,7 @@ async fn force_flush_releases_held_ingestor_route_buffers() {
     let (route_sender, route_input) = mpsc::channel(TWO_ITEM_TEST_CHANNEL_CAPACITY);
     let (ending, ending_rx) = watch::channel(RouteEnding::Running);
     let route_task = IngestorRouteTask {
+        executor: runtime.executor().clone(),
         remote_ack_timing: runtime.remote_ack_timing().clone(),
         held: super::held_batches::HeldBatchLine::detached(
             nervix_models::HeldMemoryHolder::Buffers,

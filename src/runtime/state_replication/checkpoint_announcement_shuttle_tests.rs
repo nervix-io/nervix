@@ -422,3 +422,96 @@ fn former_round_racing_restarted_owner_offer() {
 fn shuttle_a_replica_round_racing_an_owner_restart_keeps_the_new_offer() {
     check_interleavings(former_round_racing_restarted_owner_offer);
 }
+
+/// Drive `announcer` in the history it was created for, confirming every offered revision in that
+/// history to `replication`.
+async fn announce_in_lineage(replication: StdArc<CheckpointReplication>, mut announcer: Announcer) {
+    let replicas = BTreeSet::from([replica()]);
+    let Some(lineage) = announcer.lineage() else {
+        return;
+    };
+    loop {
+        let step = announcer.next(|| replicas.clone());
+        let AnnouncerStep::Offer { revision, .. } = step else {
+            return;
+        };
+        nervix_primitives::task::yield_now().await;
+        replication.record_in_line(&replica(), CheckpointRevision::new(lineage, revision));
+    }
+}
+
+/// An owner offers a revision while a stale confirmation of the earlier history arrives, the
+/// replica switches not-ready and ready again, and the owner continues into a later history. In
+/// every interleaving, the replica ends up confirming the revision in the later history (so any
+/// waiter on that revision completes), never leaving the revision unoffered after the history
+/// change.
+fn offer_confirmation_ready_and_later_history() {
+    shuttle::future::block_on(async {
+        let replication = StdArc::new(CheckpointReplication::new());
+        let former = CheckpointLineage::new(10);
+        let later = CheckpointLineage::new(11);
+        let peer = replica();
+        replication.set_lineage(former);
+        replication.replica_not_ready(&peer, switch(1), || Some(REPLICA_RUN));
+
+        let offering = nervix_primitives::task::spawn({
+            let replication = replication.clone();
+            async move {
+                if let Some(announcer) = replication.offer(5) {
+                    announce_in_lineage(replication, announcer).await;
+                }
+            }
+        });
+        let stale_ack = nervix_primitives::task::spawn({
+            let replication = replication.clone();
+            let peer = peer.clone();
+            async move {
+                replication.record_in_line(&peer, CheckpointRevision::new(former, 5));
+            }
+        });
+        let ready_again = nervix_primitives::task::spawn({
+            let replication = replication.clone();
+            let peer = peer.clone();
+            async move {
+                if replication.replica_ready(&peer, switch(2))
+                    && let Some(announcer) = replication.offer_again(&peer)
+                {
+                    announce_in_lineage(replication, announcer).await;
+                }
+            }
+        });
+        let continuing = nervix_primitives::task::spawn({
+            let replication = replication.clone();
+            async move {
+                if let Some(announcer) = replication.continue_lineage(later, None) {
+                    announce_in_lineage(replication, announcer).await;
+                }
+            }
+        });
+
+        offering.await.assured(MODEL_TASK_JOINS);
+        stale_ack.await.assured(MODEL_TASK_JOINS);
+        ready_again.await.assured(MODEL_TASK_JOINS);
+        continuing.await.assured(MODEL_TASK_JOINS);
+
+        assert_eq!(
+            replication.with_progress(|progress| progress.held(&peer)),
+            Some(5),
+            "the replica must confirm revision 5 in the later history in every interleaving"
+        );
+        let mut settled = replication
+            .offer_again(&peer)
+            .assured("the newest revision stays on record in the later history");
+        assert_eq!(settled.lineage(), Some(later));
+        assert_eq!(
+            settled.next(|| BTreeSet::from([peer])),
+            AnnouncerStep::Finished,
+            "the replica already holds revision 5 in the later history"
+        );
+    });
+}
+
+#[test]
+fn shuttle_an_offer_confirmation_ready_switch_and_later_history_converge_in_any_order() {
+    check_interleavings(offer_confirmation_ready_and_later_history);
+}

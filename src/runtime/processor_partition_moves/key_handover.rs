@@ -25,6 +25,8 @@
     )
 )]
 
+use std::collections::VecDeque;
+
 use nervix_models::Unit;
 use nervix_primitives::sync::Arc;
 use nervix_recovery::NoReceiver as _;
@@ -41,7 +43,7 @@ use super::{
         partition_key_handover::{DemandedKey, KeyHandover},
         processor_parts::ProcessorParts,
     },
-    ClaimProgress, ProcessorBranchSlot, ProcessorPartitionMoves, TakenOffer,
+    ClaimProgress, ProcessorBranchInput, ProcessorPartitionMoves, TakenOffer,
 };
 
 impl ProcessorPartitionMoves {
@@ -158,6 +160,24 @@ impl ProcessorPartitionMoves {
         }
     }
 
+    /// Whether `key` or any parked input in `inputs` confirms an inherited key in this unit's
+    /// current epoch.
+    pub(super) fn confirms_located(
+        &self,
+        key: &BranchKey,
+        inputs: &VecDeque<ProcessorBranchInput>,
+    ) -> bool {
+        !self.transition.needs_key_lookup()
+            || key.is_of_epoch(self.transition.epoch)
+            || inputs.iter().any(|input| {
+                input
+                    .batch
+                    .key
+                    .as_ref()
+                    .is_some_and(|key| key.is_of_epoch(self.transition.epoch))
+            })
+    }
+
     /// Whether the branch of `key` in `slot` stays in this unit although `claimant` takes `step`
     /// for it. A branch that runs for this unit's own partition is confirmed here so no further
     /// claimant finds it; one kept for another partition stays listed so that partition can still
@@ -166,10 +186,10 @@ impl ProcessorPartitionMoves {
     pub(super) fn keeps_branch(
         &mut self,
         context: &ProcessorRuntimeContext,
-        parts: &ProcessorParts,
+        parts: &mut ProcessorParts,
         claimant: Unit,
         key: &Option<BranchKey>,
-        slot: &ProcessorBranchSlot,
+        live: bool,
         step: PartitionClaimStep,
     ) -> bool {
         let (Some(branch), Some(incarnation)) = (key, parts.incarnation_of(key)) else {
@@ -190,7 +210,15 @@ impl ProcessorPartitionMoves {
         // belongs to this unit's own partition is confirmed here; one kept for another partition
         // remains misplaced for that partition to claim.
         let unconfirmed = self.holdings.needs_confirmation(key) && !self.claimant.is_moving(branch);
-        if disposition == HeldCopyDisposition::KeptHere && unconfirmed && slot.live().is_some() {
+        if disposition == HeldCopyDisposition::KeptHere && unconfirmed && live {
+            let own = self.transition.unit;
+            if let Some(in_use) =
+                context
+                    .runtime_handle
+                    .key_in_use(&context.domain, &self.transition, own, branch)
+            {
+                parts.follow_origin(&Some(in_use.key));
+            }
             self.holdings.confirmed_here(key);
             self.publish();
         }
