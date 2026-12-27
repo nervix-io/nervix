@@ -486,7 +486,7 @@ impl UnitAllowance {
         &mut self,
         costs: Vec<PayloadCost>,
         metadata: &[IngestMetadataRow<'_>],
-        mut occurred_at: impl FnMut() -> chrono::DateTime<chrono::Utc>,
+        mut occurred_at: impl FnMut() -> Timestamp,
     ) -> Result<SplitRead<RateLimitRejection, Instant>, Report<AllowanceError>> {
         let mut costs = costs.into_iter();
         split_read(metadata.len(), |index| {

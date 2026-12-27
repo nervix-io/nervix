@@ -315,21 +315,11 @@ mod tests {
                 "f825eadb6abd59e4c3ff60bc9f5d36d8f30c05e978977953b58a3fce5a2aa6b41931514cdf423276b21d121875ae3b2c4d34e2560bc62f075844a7e41f6a18d7",
             ),
         ] {
-            let digest = derive(
-                iterations(Iterations::MINIMUM),
-                Salt::from(SALT),
-                password(bytes),
-            )
-            .assured("the boundary inputs are inside the module's bounds");
+            let digest = derive(iterations(Iterations::MINIMUM), Salt::from(SALT), password(bytes))
+                .assured("the boundary inputs are inside the module's bounds");
             assert_eq!(faster_hex::hex_string(&digest), expected);
             assert_eq!(
-                verify(
-                    iterations(Iterations::MINIMUM),
-                    Salt::from(SALT),
-                    password(bytes),
-                    &digest
-                )
-                .ok(),
+                verify(iterations(Iterations::MINIMUM), Salt::from(SALT), password(bytes), &digest).ok(),
                 Some(true)
             );
         }
