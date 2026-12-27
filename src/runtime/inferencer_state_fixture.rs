@@ -499,9 +499,15 @@ impl OwnedInference {
         };
         let checkpoint =
             StoredBranchCheckpoint::new(checkpoint).assured("the listed copy has a size");
+        let room = self
+            .runtime
+            .snapshot_staging()
+            .reserve(checkpoint.stored_bytes())
+            .await
+            .assured("the staging area holds the stored copy");
         CapturedInferencer::stored(
             checkpoint,
-            &self.runtime,
+            room,
             self.runtime.executor(),
             self.generations.0.snapshot_bytes,
         )
