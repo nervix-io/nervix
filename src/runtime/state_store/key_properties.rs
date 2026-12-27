@@ -25,7 +25,7 @@ use super::{
 
 /// One runtime state of any kind, with the schema fingerprint and guest-state generation its kind
 /// names.
-fn runtime_state(arbitrary: &mut Arbitrary<'_>) -> RuntimeState {
+pub(super) fn generated_state(arbitrary: &mut Arbitrary<'_>) -> RuntimeState {
     let schema = arbitrary.schema_fingerprint();
     match arbitrary.entropy().byte() % 10 {
         0 => RuntimeState::BranchAggregated,
@@ -56,7 +56,7 @@ pub(super) fn generated_placement(arbitrary: &mut Arbitrary<'_>) -> RuntimeState
     RuntimeStatePlacement {
         checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: arbitrary.rule_name(),
-        state: runtime_state(arbitrary),
+        state: generated_state(arbitrary),
         kind: arbitrary.model_kind(),
         identifier: arbitrary.rule_name(),
         unit: generated_unit(arbitrary),

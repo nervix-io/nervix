@@ -43,6 +43,7 @@ fn a_lifecycle_installed_beside_a_running_attempt() {
             key: string_branch_key("tenant", "alpha"),
             restored_at: Timestamp::from_unix_nanos(2_000),
             incarnation: 6,
+            claimed_copy: None,
             pending_materialized: VecDeque::new(),
         }]);
         loop {

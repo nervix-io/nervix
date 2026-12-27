@@ -737,7 +737,7 @@ message NotificationBatch { repeated Notification notifications = 1; }
 ```plexus,ignore
 CREATE PROTOBUF CODEC notification_proto
   USING RESOURCE proto_bundle VERSION 1
-  CONFIG {'file' = 'notification.proto', 'include' = '.'}
+  CONFIG {file = 'notification.proto', include = '.'}
   MESSAGE 'nervix.test.Notification'
   BATCH MESSAGE 'nervix.test.NotificationBatch'
   TO SCHEMA notification

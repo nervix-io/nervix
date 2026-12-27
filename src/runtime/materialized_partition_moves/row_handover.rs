@@ -25,6 +25,7 @@
 )]
 
 use error_stack::Report;
+use nervix_models::Unit;
 use nervix_primitives::sync::Arc;
 use nervix_recovery::NoReceiver as _;
 
@@ -32,18 +33,39 @@ use super::{
     super::{
         BranchKey, MaterializedRelayStateOriginator, MaterializedRelayStateRead, Runtime,
         StateAuthorityError,
-        parametrizer_partition::{PartitionClaimStep, copy_home::HeldCopy},
+        parametrizer_partition::{
+            PartitionClaimStep,
+            copy_home::{CopyHome, HeldCopy},
+        },
+        partition_claims::LocatedKey,
         partition_key_handover::{DemandedKey, KeyHandover},
+        partition_key_offers::HeldBranchQuestion,
     },
     MaterializedPartitionMoves, RelayStateCommand, RowClaimProgress, UnofferedClaim,
 };
 
 impl MaterializedPartitionMoves {
     /// What the row this unit has for `key` tells about its branch, when the unit has one.
-    fn held_copy(&self, state: &MaterializedRelayStateRead, key: &BranchKey) -> Option<HeldCopy> {
+    pub(super) fn held_copy(
+        &self,
+        state: &MaterializedRelayStateRead,
+        key: &BranchKey,
+    ) -> Option<HeldCopy> {
         let published = state.published_record(&Some(key.clone()))?;
         let stored = published.branch().as_ref()?;
         Some(HeldCopy::under(stored, &self.transition))
+    }
+
+    /// Finds where the branch of a saved row goes on using the origin of the row we hold.
+    pub(in crate::runtime) fn answer_held_row(
+        &self,
+        runtime: &Runtime,
+        state: &MaterializedRelayStateRead,
+        question: HeldBranchQuestion,
+    ) {
+        if let Some(copy) = self.held_copy(state, question.key()) {
+            question.answer_copy(runtime, &self.domain, &self.transition, copy);
+        }
     }
 
     /// The row this unit has for `key`, when it belongs to another unit, or may as far as this node
@@ -100,6 +122,7 @@ impl MaterializedPartitionMoves {
             && !self.holdings.needs_confirmation(&branch)
             && !self.claimant.is_moving(&key);
         if !has_row {
+            self.note_offer_demand(&key);
             self.holder_waits = true;
             self.demand(runtime, &key);
             return;
@@ -107,10 +130,12 @@ impl MaterializedPartitionMoves {
         // The row is here, and its holder has yet to hear of that, or missed it, or restored an
         // earlier copy since. Asking it to forget a key twice changes nothing.
         let revision = state.read().current_lsm();
+        self.holder_waits = true;
         self.unoffered.push(UnofferedClaim {
             key,
-            holder,
+            copies: LocatedKey::only_in(holder),
             revision,
+            offer_end: None,
         });
         state.request_offer(revision);
         // A revision that was offered before, or that no node stores, is followed by no save that
@@ -118,31 +143,36 @@ impl MaterializedPartitionMoves {
         self.saved(runtime, state.read()).await;
     }
 
-    /// Whether the row this unit has for `key` stays here although a claimant asks for `step`,
-    /// because the unit's own partition goes on with the row's branch.
-    ///
-    /// The unit then has the row for good, without waiting for a record of the key to show it: under
-    /// the origin that the key has in the partition's table, by which readers tell it from the row
-    /// of another partition. While the unit looks the key up itself, that lookup settles it.
+    /// Whether the row stays here when a claimant asks for a step. If the holder's partition
+    /// owns the branch, the row adopts its current origin. A row of a different claimant stays
+    /// with this holder until its own claimant asks for it.
     pub(super) fn keeps_row(
         &mut self,
         runtime: &Runtime,
         state: &mut MaterializedRelayStateOriginator,
         key: &BranchKey,
+        claimant: Unit,
         step: PartitionClaimStep,
     ) -> Result<bool, Report<StateAuthorityError>> {
         let Some(copy) = self.held_copy(state.read(), key) else {
             return Ok(false);
         };
-        if !self
+        let branch = Some(key.clone());
+        let own = self.transition.unit;
+        let needs_confirmation = self.holdings.needs_confirmation(&branch);
+        if self.transition.needs_key_lookup() && needs_confirmation {
+            match runtime.copy_home(&self.domain, &self.transition, key, copy) {
+                CopyHome::Here => {}
+                CopyHome::Elsewhere(used) => return Ok(used.unit != claimant),
+                CopyHome::Unread(_) | CopyHome::Unplaced => return Ok(false),
+            }
+        } else if !self
             .holdings
             .keeps(runtime, &self.domain, &self.transition, key, copy, step)
         {
             return Ok(false);
         }
-        let branch = Some(key.clone());
-        let own = self.transition.unit;
-        if self.holdings.needs_confirmation(&branch)
+        if needs_confirmation
             && !self.claimant.is_moving(key)
             && let Some(in_use) = runtime.key_in_use(&self.domain, &self.transition, own, key)
         {
