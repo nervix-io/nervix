@@ -181,5 +181,11 @@ impl BranchExecutionRuntime {
         state.delivery_lifetime.cancel();
         let mut branch = state.lock().await;
         branch.evict().await;
+        nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "ending a retired entrypoint branch withdraws the exact per-branch metric series it \
+             installed",
+            branch.retire_branch_metrics()
+        );
     }
 }

@@ -398,6 +398,7 @@ impl ModelBranch {
             continued_copy: None,
             claimed: None,
             rest_tx: None,
+            claimed_copy: None,
         });
         let (batches, batch_requests) = mpsc::channel(1);
         let (course, unit_course) = watch::channel(UnitCourse::RunsOn);

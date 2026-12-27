@@ -111,7 +111,7 @@ CREATE [IF NOT EXISTS] JAQ JSON|YAML|TOML|XML|CBOR CODEC <name>
 
 CREATE [IF NOT EXISTS] PROTOBUF CODEC <name>
   USING RESOURCE <resource> VERSION <n> | LATEST
-  CONFIG {'file' = '<path.proto>', 'include' = '.'}
+  CONFIG {file = '<path.proto>', include = '.'}
   MESSAGE '<package.Message>'
   [BATCH MESSAGE '<package.BatchMessage>']
   TO SCHEMA <schema>
@@ -364,10 +364,9 @@ reference, locator and options; for example a `KAFKA TOPIC` body names its clien
 The generated [Connector Capabilities](./connector-capabilities.md) catalog lists the current pairs,
 and the [Ingestors](./ingestors.md) and [Emitters](./emitters.md) manuals give each complete body.
 Completion offers each composed head as one item. Inspection and addressing use the named Model
-kind: `DESCRIBE INGESTOR`, `SHOW CREATE EMITTER` and `DROP CLIENT`. An ingestor body whose entity
-holds its source back or throttles excess payloads may write repeatable
-`RATE LIMIT <count> [OF <measure>] PER <duration> BURST <count>` clauses between its `MODE` and `ON QUIESCE`; see
-[Rate Limits](./ingestors.md#rate-limits).
+kind: `DESCRIBE INGESTOR`, `SHOW CREATE EMITTER` and `DROP CLIENT`. An ingestor body whose entity accepts rate limits may write repeatable
+`RATE LIMIT <count> [OF <measure>] PER <duration> BURST <count> PAUSE | SKIP` clauses between its
+`MODE` and `ON QUIESCE`; see [Rate Limits](./ingestors.md#rate-limits).
 
 An endpoint ingestor's pause buffer writes when to respond after its size, using
 `RESPOND IMMEDIATE` or `RESPOND AFTER RESUME` where its delivery mode supports that choice.
@@ -963,7 +962,7 @@ WebSocket clients and endpoints may also reference a signaling protocol:
 CREATE [IF NOT EXISTS] SIGNALING PROTOCOL <name>
   FORMAT JSON | YAML | TOML | XML | CBOR | RAW
        | PROTOBUF USING RESOURCE <resource> VERSION <n> | LATEST
-         CONFIG { '<key>' = '<value>' }
+         CONFIG { file = '<path.proto>', include = '.' }
          SEND MESSAGE '<message_type>' WAIT MESSAGE '<message_type>'
   ON CONNECT
   ( SEND JAQ '<program>'[, '<program>'...]

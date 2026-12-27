@@ -54,11 +54,11 @@ use crate::{
     MaterializedStatePolicy, MembershipOperator, Model, ModelName, MongoDbConflictAction,
     MySqlConflictAction, NamePosition, NodeParametrization, ParametrizerName,
     ParametrizerPartitions, ParseAsType, PostgresConflictAction, ProcessorInputWhere,
-    ProcessorInputs, ProcessorOutputs, RangeOperator, RelayName, RelayParametrization, Restore,
-    RestoreLifecycle, RestoreMode, RestoreScope, RestoreState, RetryPolicy, RouteConstruction,
-    RouteParametrization, SchemaField, SignalingProtocolName, SignalingStep, SignalingWaitStep,
-    SignalingWireFormat, Statement, SubscriptionLiteral, TransactionInspectionTarget,
-    UnaryOperator, WindowBound, WindowStateLimit, WireSchemaField,
+    ProcessorInputs, ProcessorOutputs, ProtobufConfigKey, RangeOperator, RelayName,
+    RelayParametrization, Restore, RestoreLifecycle, RestoreMode, RestoreScope, RestoreState,
+    RetryPolicy, RouteConstruction, RouteParametrization, SchemaField, SignalingProtocolName,
+    SignalingStep, SignalingWaitStep, SignalingWireFormat, Statement, SubscriptionLiteral,
+    TransactionInspectionTarget, UnaryOperator, WindowBound, WindowStateLimit, WireSchemaField,
 };
 
 /// The Plexus release canonical rendering writes.
@@ -2088,7 +2088,7 @@ impl<Version: Display> SignalingWireFormat<Version> {
         let Self::Protobuf(config) = self else {
             return Ok(self.as_ref().to_string());
         };
-        let protobuf_config = config_entry_items(&config.config)?.join(", ");
+        let protobuf_config = protobuf_config_entry_items(&config.config)?.join(", ");
         Ok(format!(
             "PROTOBUF USING RESOURCE {} VERSION {} CONFIG {{{}}} SEND MESSAGE {} WAIT MESSAGE {}",
             config.resource.as_str(),
@@ -2188,7 +2188,7 @@ impl<Version: Display> CreateCodec<Version> {
                 )));
                 clauses.push(Clause::braced(
                     "CONFIG",
-                    config_entry_items(&config.config)?,
+                    protobuf_config_entry_items(&config.config)?,
                 ));
                 let batch_message = match &config.batch_message {
                     Some(message) => format!(" BATCH MESSAGE {}", string_literal(message)),
@@ -2235,6 +2235,21 @@ fn config_entry_items(
     entries: &[ClientConfigEntry],
 ) -> error_stack::Result<Vec<String>, CanonicalPlexusError> {
     entries.iter().map(client_config_entry_to_plexus).collect()
+}
+
+fn protobuf_config_entry_items(
+    entries: &[ClientConfigEntry],
+) -> error_stack::Result<Vec<String>, CanonicalPlexusError> {
+    entries
+        .iter()
+        .map(|entry| {
+            let value = string_literal(&entry.value);
+            match ProtobufConfigKey::from_exact_name(&entry.key) {
+                Some(key) => Ok(format!("{} = {value}", key.as_str())),
+                None => Ok(format!("{} = {value}", entry.key)),
+            }
+        })
+        .collect()
 }
 
 fn client_config_clauses(
@@ -3752,6 +3767,8 @@ impl crate::RateLimit {
         clause.push_str(&self.period);
         clause.push_str(" BURST ");
         clause.push_str(self.burst.as_str());
+        clause.push(' ');
+        clause.push_str(self.behavior.keyword());
         Ok(clause)
     }
 }
@@ -4943,7 +4960,7 @@ mod tests {
                 .to_canonical_plexus()
                 .expect("must render"),
             "CREATE SIGNALING PROTOCOL orders_ws FORMAT PROTOBUF USING RESOURCE proto_bundle \
-             VERSION 2 CONFIG {'file' = 'signaling.proto'} SEND MESSAGE 'nervix.test.Subscribe' \
+             VERSION 2 CONFIG {file = 'signaling.proto'} SEND MESSAGE 'nervix.test.Subscribe' \
              WAIT MESSAGE 'nervix.test.Ack' FAIL JAQ '.error' ON CONNECT SEND JAQ '{id: 1}' WAIT \
              JAQ '.authed' FAIL JAQ '.denied' CAPTURE '{token: .token}' ACCEPT DATA SEND JAQ \
              '{id: 2, token: $state.token}' WAIT JAQ '.id == 2' TIMEOUT 5s;"
@@ -5080,9 +5097,9 @@ mod tests {
         assert_eq!(
             protobuf_codec.to_canonical_plexus().expect("must render"),
             "CREATE PROTOBUF CODEC orders_proto\n  USING RESOURCE proto_bundle VERSION 3\n  \
-             CONFIG {\n    'file' = 'order.proto'\n  }\n  MESSAGE 'nervix.test.Order'\n  TO \
-             SCHEMA orders\n  WITH JAQ TRANSFORMATIONS ON INGESTION '.payload' ON EMITTING \
-             '{payload: .}';"
+             CONFIG {\n    file = 'order.proto'\n  }\n  MESSAGE 'nervix.test.Order'\n  TO SCHEMA \
+             orders\n  WITH JAQ TRANSFORMATIONS ON INGESTION '.payload' ON EMITTING '{payload: \
+             .}';"
         );
 
         let batching_protobuf_codec: CreateCodec = CreateCodec {

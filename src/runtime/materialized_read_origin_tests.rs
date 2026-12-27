@@ -17,6 +17,7 @@ use nervix_models::{ParseAsType, PartitionEpochNumber, ResolvedParametrization};
 
 use super::*;
 use crate::{
+    registry::NodePartitionTransition,
     runtime::{
         materialized_state::MaterializedRelayStateOriginator, test_fixtures::inherited_tenant_key,
     },
@@ -128,11 +129,20 @@ impl GrownRelay {
         )]
         .into_iter()
         .collect();
+        let parametrizer = parametrization
+            .parametrizer()
+            .cloned()
+            .assured("the fixture declares a parametrizer");
         let routing = DomainRoutingSnapshot {
             relay_parametrizations: [(relay.clone(), parametrization)].into_iter().collect(),
             relay_transitions: [(
                 relay.clone(),
-                RelayPartitioning::of_partitions(inherited(4)),
+                NodePartitionTransition {
+                    parametrizer,
+                    epoch: FORMER.next(),
+                    previous: inherited(4),
+                    holding: Vec::new(),
+                },
             )]
             .into_iter()
             .collect(),

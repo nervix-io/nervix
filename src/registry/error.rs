@@ -1076,6 +1076,18 @@ pub(crate) enum RegistryError {
         scope: &'static str,
         class: MessageErrorClass,
     },
+    /// An ingestor writes an `ON THROTTLED ERROR` arm without any `RATE LIMIT ... SKIP` clause
+    /// that could raise a `THROTTLED` error.
+    #[error(
+        "ingestor '{node}'{list} in domain '{domain}' error arm {arm} handles THROTTLED errors, \
+         which only a RATE LIMIT ... SKIP clause raises"
+    )]
+    ThrottledErrorArmRequiresSkip {
+        domain: DomainName,
+        node: ModelName,
+        list: ErrorArmList,
+        arm: ErrorArmPosition,
+    },
     #[error(
         "emitter '{emitter}' in domain '{domain}' VALUES target '{target}' for {connector} would \
          emit sensitive data; use leak_sensitive(...) explicitly"

@@ -1,0 +1,325 @@
+//! The copies of branches that a partition took over and still has to have forgotten.
+//!
+//! Layer: data plane.
+//!
+//! - **Owns.** Which partitions still have a copy of a branch an owner took over, in the order they
+//!   are asked to forget it; that none of them is asked while a replica of the owner's partition
+//!   lacks the branch or this node's capture holds the domain; how an owner that does not know any
+//!   more what it owes learns it from a catalog; and when the partition's maintenance goes on with
+//!   what the replicas held back.
+//! - **Depends on.** The partition's registry and table, the store-then-offer path of the registry,
+//!   what the partition's replicas confirmed and the forget request of a claimant.
+//! - **Must not know.** How a key is located or released, how a registry reaches a replica, or
+//!   Plexus text.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
+)]
+
+use super::*;
+use crate::runtime::{
+    partition_claims::{CatalogedKey, ForgetAwaitedBy, ForgetPage},
+    state_replication::{TakenOver, WhileMissing},
+};
+
+/// The copies of one branch that its partition took over and still has to have forgotten.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct OwedForget {
+    /// The partitions that have a copy, in the order they are asked. The one the branch was taken
+    /// over from comes last: its copy is the newest.
+    pub(super) holders: Vec<Unit>,
+    /// The first revision of this partition's registry that names the branch.
+    pub(super) since: u64,
+}
+
+/// What became of the copies of a branch that its partition owes the forget of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FormerPartitionForget {
+    /// Every partition that had a copy forgot the branch.
+    Confirmed,
+    /// Whoever still has a copy keeps it for now and was not asked: a replica of this partition
+    /// lacks the branch, or this node's capture holds the domain.
+    Withheld,
+}
+
+/// What an owner does about a key that the catalog of another partition names for it.
+enum CatalogedStep {
+    /// The owner lacks the key, so it takes the key over.
+    TakeOver,
+    /// The owner has the key, so the other partition is to forget it.
+    Forget(Arc<OwedForget>),
+    /// The owner still has a copy of the key that it gave to yet another partition. That one has it
+    /// forgotten, and only then does the owner lack the key.
+    AwaitForget,
+}
+
+/// What came of a key that the catalog of another partition named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CatalogedOutcome {
+    /// This partition took the key over, and knows every copy it has to have forgotten.
+    TakenOver,
+    /// This partition had the key before. A further partition may have a copy of it as well, which
+    /// only another read of the catalogs shows.
+    HeldBefore,
+}
+
+impl ParametrizerPartition {
+    /// What to do about `cataloged`, a key that another partition holds for this one. Remembers that
+    /// the other partition has to forget a key this owner has, in case the owner did not know.
+    ///
+    /// An owner that restarted knows which branches it has, and not where they came from. Nor did
+    /// its replicas confirm anything to it. So it stores the registry it restored once more, as a
+    /// new revision that they can confirm.
+    fn step_for(&mut self, cataloged: &CatalogedKey) -> CatalogedStep {
+        let CatalogedKey { key, holder } = cataloged;
+        if !self.registry.contains_key(key) {
+            return CatalogedStep::TakeOver;
+        }
+        if self.table.is_draining(key) {
+            return CatalogedStep::AwaitForget;
+        }
+        let known = self.table.owed_forget(key).cloned();
+        let owed = match known {
+            Some(owed) if owed.holders.contains(holder) => return CatalogedStep::Forget(owed),
+            Some(owed) => {
+                let mut holders = vec![*holder];
+                holders.extend(&owed.holders);
+                OwedForget {
+                    holders,
+                    since: owed.since,
+                }
+            }
+            None => {
+                if self.last_save.is_none() && self.registry.version() <= self.last_persisted_lsm {
+                    self.renew_registry();
+                }
+                OwedForget {
+                    holders: vec![*holder],
+                    since: self.registry.version(),
+                }
+            }
+        };
+        let owed = Arc::new(owed);
+        self.table.owe_forget(key, Some(owed.clone()));
+        CatalogedStep::Forget(owed)
+    }
+
+    /// Notes that the partition `claimant` asks for the branch of `key`. Whoever asks for a branch
+    /// has no copy of it, so this owner no longer has to have an older one forgotten there. What
+    /// the claimant gets now is the newest copy, which must stay.
+    pub(super) fn owes_no_forget_to(&mut self, claimant: Unit, key: &BranchKey) {
+        let Some(owed) = self.table.owed_forget(key) else {
+            return;
+        };
+        let mut holders = owed.holders.clone();
+        holders.retain(|holder| *holder != claimant);
+        if holders.len() == owed.holders.len() {
+            return;
+        }
+        let since = owed.since;
+        let still_owed = if holders.is_empty() {
+            None
+        } else {
+            Some(Arc::new(OwedForget { holders, since }))
+        };
+        self.table.owe_forget(key, still_owed);
+    }
+}
+
+impl ParametrizerPartitionService {
+    /// Has the partition's maintenance go on with the forgets it owes once every replica of the
+    /// partition confirmed revision `since` of the registry.
+    fn await_replicas(&self, since: u64) {
+        self.withheld
+            .send_modify(|awaited| *awaited = since.max(*awaited));
+    }
+}
+
+impl Runtime {
+    /// Has the partitions `owed` names forget `key`, which this partition took over, one after
+    /// another, and then withdraws the owner's mark that they still have to.
+    ///
+    /// Until each replica of this partition has stored a registry that names the key, a copy in
+    /// another partition can be the only one on another server. And while this node's capture holds
+    /// the domain, the other partition keeps its copy for its own capture. It is not asked then,
+    /// and the owner keeps its mark, so its maintenance asks as soon as nothing speaks against it.
+    /// Nothing waits here for that: the caller can hold a record that needs no replica, and this
+    /// node's capture of the partition needs the caller's `turn`.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "repartition forgets a moved key after its new owner and that owner's \
+                      replicas persisted it"
+        )
+    )]
+    pub(super) async fn forget_claimed_partition_key(
+        &self,
+        service: &ParametrizerPartitionService,
+        _turn: &MutexGuard<'_, ()>,
+        key: &BranchKey,
+        owed: &Arc<OwedForget>,
+    ) -> error_stack::Result<FormerPartitionForget, PartitionClaimError> {
+        for holder in owed.holders.iter().copied() {
+            nervix_primitives::task::consume_budget().await;
+            if self.is_domain_held_for_capture(&service.subject.domain) {
+                return Ok(FormerPartitionForget::Withheld);
+            }
+            // The schedule can give the partition another replica while a holder answers, so each
+            // holder is asked on a look of its own.
+            if !self.replicas_have_registry(&service.subject, owed.since) {
+                service.await_replicas(owed.since);
+                return Ok(FormerPartitionForget::Withheld);
+            }
+            let claim = service.claim_from(holder);
+            let page = ForgetPage::of(key, holder);
+            self.request_partition_forget(&claim, &page, ForgetAwaitedBy::Transition)
+                .await?;
+        }
+        if let Some(owner) = service.owner.lock().await.as_mut() {
+            owner.table.confirm_forgotten(key, owed);
+        }
+        Ok(FormerPartitionForget::Confirmed)
+    }
+
+    /// Settles what the catalog of another partition says about one key: claims the key, or has the
+    /// other partition forget it where this one has it already.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a moved key is claimed once per repartition epoch"
+        )
+    )]
+    pub(super) async fn settle_cataloged_key(
+        &self,
+        service: &ParametrizerPartitionService,
+        turn: &MutexGuard<'_, ()>,
+        cataloged: &CatalogedKey,
+    ) -> Result<CatalogedOutcome, RemoteOperationFailure> {
+        let key = &cataloged.key;
+        let step = {
+            let mut guard = service.owner.lock().await;
+            let owner = guard.as_mut().ok_or_else(|| {
+                RemoteOperationFailure::not_ready(subject_failure(&service.subject))
+            })?;
+            let step = owner.step_for(cataloged);
+            if let CatalogedStep::Forget(_) = &step {
+                let _backup_publication = self.backup_publication(&service.subject.domain);
+                self.settle_claim_step(service, owner, None).await?;
+            }
+            step
+        };
+        let (owed, outcome) = match step {
+            CatalogedStep::AwaitForget => return Ok(CatalogedOutcome::HeldBefore),
+            CatalogedStep::Forget(owed) => (Some(owed), CatalogedOutcome::HeldBefore),
+            CatalogedStep::TakeOver => {
+                let Some(ordered) = service.ordered(key.clone()) else {
+                    // The other partition still runs the schedule of another key schema, and
+                    // lists only keys of this one once it does not.
+                    return Err(RemoteOperationFailure::not_ready(subject_failure(
+                        &service.subject,
+                    )));
+                };
+                let owed = self
+                    .claim_partition_key(service, turn, &ordered, None)
+                    .await?;
+                (owed, CatalogedOutcome::TakenOver)
+            }
+        };
+        if let Some(owed) = owed {
+            // The owner keeps its mark until every copy is gone, so the maintenance asks again.
+            self.forget_claimed_partition_key(service, turn, key, &owed)
+                .await
+                .reported("have a claimed key's former partition forget it");
+        }
+        Ok(outcome)
+    }
+
+    /// Whether every replica of the partition `subject`, which this node owns, confirmed revision
+    /// `since` of its registry or a later one. A partition without replicas has none that lacks it.
+    fn replicas_have_registry(&self, subject: &BranchPartitionSubject, since: u64) -> bool {
+        // Nobody knows the partition's replicas while the identity of its registry is unpublished.
+        let Ok(registry) = self.partition_registry_placement(subject) else {
+            return false;
+        };
+        self.replicas_holding(&TakenOver::within(registry, since))
+            .is_some()
+    }
+}
+
+/// When a partition's maintenance goes on with the forgets that its replicas held back.
+pub(super) struct WithheldForgets {
+    runtime: Runtime,
+    subject: BranchPartitionSubject,
+    /// The newest registry revision that a withheld forget needs.
+    asked: watch::Receiver<u64>,
+    /// The revision the replicas are waited for, as long as they are.
+    awaited: Option<u64>,
+    /// The wait has no end of its own: it ends with the maintenance task that polls it.
+    unended: CancellationToken,
+}
+
+impl WithheldForgets {
+    /// The withheld forgets of the partition that `service` holds.
+    pub(super) fn of(runtime: &Runtime, service: &ParametrizerPartitionService) -> Self {
+        Self {
+            runtime: runtime.clone(),
+            subject: service.subject.clone(),
+            asked: service.withheld.subscribe(),
+            awaited: None,
+            unended: CancellationToken::new(),
+        }
+    }
+
+    /// Waits until every replica of the partition confirmed the registry that a forget was withheld
+    /// for. A wait that was cut off goes on with the next call.
+    ///
+    /// One wait serves every key the registry named by then. A forget withheld since needs a later
+    /// revision, which the next wait is for. So keys that keep being taken over never hold back
+    /// the forget of an earlier one.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "each wake of a partition's maintenance goes on with one wait for the \
+                      partition's replicas"
+        )
+    )]
+    pub(super) async fn released(&mut self) {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let since = match self.awaited {
+                Some(since) => since,
+                None => {
+                    if self.asked.changed().await.is_err() {
+                        // The partition's service is gone, and nobody withholds anything for it.
+                        std::future::pending::<()>().await;
+                    }
+                    *self.awaited.insert(*self.asked.borrow_and_update())
+                }
+            };
+            let Ok(registry) = self.runtime.partition_registry_placement(&self.subject) else {
+                // The next maintenance tick looks at the owed forgets again.
+                self.awaited = None;
+                continue;
+            };
+            let taken = TakenOver::within(registry, since);
+            let confirmed = self
+                .runtime
+                .until_replicas_hold(&taken, WhileMissing::Wait, &self.unended)
+                .await;
+            if confirmed.is_none() {
+                // The runtime publishes no schedule any more.
+                std::future::pending::<()>().await;
+            }
+            self.awaited = None;
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "owed_forgets_tests.rs"]
+mod tests;

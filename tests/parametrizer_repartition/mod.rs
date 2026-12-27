@@ -435,6 +435,37 @@ async fn then_describe_parametrizer_reports_no_transition_while_publishing(
     .await;
 }
 
+/// The node that runs one partition of a parametrizer, as the parametrizer's last description names
+/// it. The cluster status lists no parametrizer.
+#[then(
+    expr = "the owner of partition {int} of parametrizer {string} in the last command output is \
+            saved as placeholder {string}"
+)]
+async fn then_parametrizer_partition_owner_is_saved(
+    world: &mut ScenarioWorld,
+    partition: u64,
+    parametrizer: String,
+    placeholder: String,
+) {
+    let parametrizer = expand_placeholders(world, &parametrizer);
+    let output = world
+        .last_command_output
+        .as_deref()
+        .assured("a preceding step described the parametrizer");
+    let prefix = format!("parametrizer {parametrizer} partition {partition}: owner=");
+    let mut owner = None;
+    for line in output.lines() {
+        if let Some(rest) = line.trim().strip_prefix(&prefix) {
+            owner = rest.split_whitespace().next();
+        }
+    }
+    let Some(owner) = owner else {
+        panic!("the description names who owns partition {partition} of {parametrizer}: {output}");
+    };
+    let owner = owner.to_string();
+    world.placeholders.insert(placeholder, owner);
+}
+
 /// Lines of the description the leader of a real-process cluster gives, each with the owner it names.
 #[then(
     expr = "within {string} DESCRIBE PARAMETRIZER {string} on the server process cluster contains"

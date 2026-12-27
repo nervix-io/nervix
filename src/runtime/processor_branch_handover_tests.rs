@@ -183,7 +183,7 @@ impl OpenWindowFixture {
             context,
             &self.template,
             key.clone(),
-            ProcessorBranchLifetime::Restored,
+            ProcessorBranchLifetime::Restored { claimed_copy: None },
             INCARNATION,
             &RetainedStateOpening::OnNodeExecutor,
         )
@@ -334,9 +334,11 @@ impl ChangedWindow {
             table
         });
         let output = fixture.build_output(&node, &domain);
+        let lsm = 1;
         let payload = fixture
             .open_window(
                 node.executor(),
+                lsm,
                 &OpenBranch {
                     key: acme.clone(),
                     incarnation: INCARNATION,
@@ -346,7 +348,7 @@ impl ChangedWindow {
             .await;
         let opened = PersistedRuntimeStateEntry {
             lineage: CheckpointLineage::new(0),
-            lsm: 1,
+            lsm,
             payload,
         };
         node.resumed_window_processor_state(
@@ -702,7 +704,7 @@ impl ChangedWindow {
                 node,
                 &self.domain,
                 &self.acme,
-                ProcessorBranchLifetime::Restored,
+                ProcessorBranchLifetime::Restored { claimed_copy: None },
                 INCARNATION,
             )
             .await;

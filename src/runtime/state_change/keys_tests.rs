@@ -103,6 +103,7 @@ impl PlayedSupervisor {
             continued_copy: None,
             claimed: None,
             rest_tx: None,
+            claimed_copy: None,
         };
         self.instances.insert_restored(
             Some(key.clone()),

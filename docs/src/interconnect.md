@@ -841,14 +841,16 @@ receives with that limit, and the dataflow node status that says whether an emit
 failure is a misconfiguration and how long remains before it gives up its oldest retried unit,
 the partition-transition holdings question and its answer with each unit's held, claiming, waiting
 and claimed key counts, the four claim requests of a partition transition with the release of one
-key and the forget of several, the [joint streams](#joint-streams) that two of them travel on, with
-their numbered requests, withdrawals and answers, the `branch_publication` request with the revision
-a change follows and its answer with the revision a follower holds, the question by which a follower
-has its branch table confirmed, with the revision it holds, and the [drain
-exchange](#drain-exchange)'s questions of every kind, each step of an entity gate's drain with the
-hold it asks about, each step of a paused domain's with the revision that paused it, the processors
-whose state its change ends and what a node also reads while the domain's units rest, each step of a
-domain stop's with the revision at which the stop began, each step of a
+key, whose answer can name the partition that key was given to before, the forget of several, and
+the question whether a partition has got a key that was given to it, the
+[joint streams](#joint-streams) that two of those requests travel on, with their numbered requests,
+withdrawals and answers, the mark of a listed branch checkpoint that its owner waits for, the
+`branch_publication` request with the revision a change follows and its answer with the revision a
+follower holds, the question by which a follower has its branch table confirmed, with the revision it
+holds, and the [drain exchange](#drain-exchange)'s questions of every kind, each step of an entity
+gate's drain with the hold it asks about, each step of a paused domain's with the revision that
+paused it, the processors whose state its change ends and what a node also reads while the domain's
+units rest, each step of a domain stop's with the revision at which the stop began, each step of a
 backup cut's, a drop's report and the delivery of the records an ingestor's hold waits for, with
 their readings and answers. It also covers the states a forced recovery reports it reset, among them
 those [no replica keeps](./control-plane.md#what-each-graph-node-keeps), with the `no_replica` cause,
@@ -1013,7 +1015,7 @@ Commands connection therefore isolates each dependency tier in its own joint-str
 | Claims on a processor's or a relay's state | `state_claim` | 2 | For a processor's release, the branch's last work: its activity reports, and room in the next relay for its output |
 | Forgets after a claim | `state_forget` | 2 | A save on the node that answers |
 | Shared commands, among them branch placements, activity reports and a follower's question about its branch table | `shared` | 2 | A claim of the partition's owner on another partition, and what the owner tells its followers |
-| Claims of one partition's owner on another partition | `branch_claim` | 2 | What the other partition's owner tells its followers |
+| Claims of one partition's owner on another partition, and its question whether that one has got a key | `branch_claim` | 2 | What the other partition's owner tells its followers |
 | What a partition's owner tells its followers | `branch_publication` | 2 | The pages of the owner's complete table |
 | Branch-table pages | `branch_table` | 2 | Nothing |
 
@@ -2020,8 +2022,12 @@ A node returns everything it owes another node for that node's deliveries on one
 each delivery's admission outcome, and the progress reports and terminal outcome of every record
 acknowledgement. The stream is a long-lived duplex stream on the management connection, separate
 from every relay body. The node opens it the first time it owes the other node an acknowledgement,
-and keeps it while the other node's target lives. Each acknowledgement is one frame, the encoded
-resolution, charged to the management class until the other node confirms it.
+and keeps it while the management connection and the other node's target live. When that management
+connection begins draining—because a kept peer returned and the relay binding is refreshed,
+credentials rotated, the slot retired, or the transport is stopping—or when the connection's bound
+relay owner ends, the stream closes cleanly and releases its slot immediately so the connection
+finishes draining rather than waiting on an idle stream. Each acknowledgement is one frame, the
+encoded resolution, charged to the management class until the other node confirms it.
 
 The node that receives the stream applies its frames in order. It hands each to its application's
 incoming queue, and for a terminal admission outcome retires the delivery's outbound admission, as
@@ -3374,14 +3380,22 @@ Checkpoint descriptions, replication requests and acknowledgements carry that un
 placement envelope. Ownership-handoff and forced-recovery requests carry the unit separately as
 part of their transition identity; a destination may prepare and activate one unit without
 replacing a sibling unit's checkpoints.
-A handoff or forced recovery of one unit is bound to two fingerprints of the unit's ownership. The
-base fingerprint covers the domain's Models with those schema fingerprints and the topology the
-leader observed for them, and that unit's committed placement and generations, so nothing is
-prepared against another schedule than the move was planned from. The target fingerprint covers what
-the unit's node is declared as with its schema fingerprint, and the unit's placement and generations
-as the move commits them, so a preparation staged against an earlier schema or generation cannot
-activate after a later one is committed, and a committed change of another unit or of another node's
-definition leaves it valid. So does a [topology the leader
+A handoff or forced recovery of one unit is bound to two fingerprints of the unit's ownership. For
+a planned handoff, the base fingerprint covers the domain's Models with those schema fingerprints
+and the topology the leader observed for them, and that unit's committed placement and generations,
+so nothing is prepared against another schedule than the move was planned from. For a forced
+recovery, the base fingerprint is scoped to the failing-over unit itself: its node definition with
+its schema fingerprint, its resolved parametrization (including an observed inherited partition
+count), its own parametrizer's partition epoch and node partition transition, and its committed
+placement, move history (`OwnershipTransition`) and guest-state generations — without covering
+unrelated graph nodes, placement groups or parametrizers. A destination or live source replica that
+lags behind an unrelated graph change can therefore still prepare the failover without stalling,
+while any change to the failing-over unit's own definition, replica set, move history,
+parametrization or partition transition still fails validation and retries. The target fingerprint
+covers what the unit's node is declared as with its schema fingerprint, and the unit's placement
+and generations as the move commits them, so a preparation staged against an earlier schema or
+generation cannot activate after a later one is committed, and a committed change of another unit
+or of another node's definition leaves it valid. So does a [topology the leader
 observes](partitioned-branches.md#topology-changes-and-state) after the move committed, whether the
 destination installs it after the move or together with it. An ingestor's units hand over one state,
 so each carries the fingerprints of all of them. Nodes that exchange a preparation compute the same
@@ -3390,8 +3404,8 @@ the fingerprints of the committed Models before runtime installation and carries
 complete typed execution revision used for activation and reconciliation; a node does not
 reconstruct them from a second schedule view.
 Before forced-recovery checkpoint selection, the destination waits for its local execution schedule
-to finish installing within the recovery's budget. It still validates the request's base
-ownership fingerprint and unit against that installed revision. A startup installation wait does not
+to finish installing within the recovery's budget. It still validates the request's unit-scoped
+forced-recovery base fingerprint and unit against that installed revision. A startup installation wait does not
 classify the replica's checkpoints as absent; expiry is an installation deadline failure carrying
 the domain and entity. The required request carries the coordinator's captured
 `ownership-forced-recovery-budget`; the destination validates it and uses that budget while waiting for
@@ -3541,7 +3555,8 @@ without logging checkpoint bytes. A branch checkpoint listing request names the 
 lifecycle placement and the cursor the replica's previous listing
 returned. The owner answers with the next changes of its catalog of the entity's branch
 checkpoints, in the order they happened, bounded by the replication frame limit and each branch key's charge: each branch whose checkpoint
-changed, with the state that checkpoint belongs to and its newest revision, and each branch whose
+changed or whose replicas the owner began to wait for, with the state that checkpoint belongs to,
+its newest revision and whether the owner waits for it now, and each branch whose
 state went away, followed by the cursor after them and whether more changes follow. The listing
 restarts from the catalog's beginning when the replica has no cursor, when its cursor belongs to
 another catalog, such as one a replaced or restarted owner kept, and when it is older than the
@@ -3625,14 +3640,19 @@ start of its next round and fetches or acknowledges each announced revision then
 offers `BranchCheckpointsChanged`, the revision of the lifecycle it tells its replicas of and how
 far its catalog of the entity's branch checkpoints reached, to each replica that takes the entity's
 offers, at most once every `--runtime-state-publication-interval` while the entity's branches
-change; a round it alone starts asks for the lifecycle or reads the catalog only when the replica
+change or it begins to wait for its replicas to have one; a round it alone starts asks for the
+lifecycle or reads the catalog only when the replica
 lacks what the offer names. The branch states of an entity share the readiness of its lifecycle
 placement.
 
 A replica tells the owner which copy it holds in a `StateReplicationAck`, for every kind of state
-through `Runtime::acknowledge_replica_copy`. The dispatcher sends it until the owner takes it or
+through `Runtime::acknowledge_replica_copy`. It sends one for a copy it has just stored, for one
+that is offered to it although it has it, and for one that [the owner may not know
+of](./data-plane-concurrency.md#what-a-replica-already-holds), as when a unit waits until its
+replicas have a key it took over. The dispatcher sends it until the owner takes it or
 membership drops the owner. An owner that was dropped still needs it: the owner offers a revision
-once, and a Kafka offset commit waits for this very answer before the owner has a newer revision to
+once, and a Kafka offset commit or the forget of a claimed key can wait for this very answer before
+the owner has a newer revision to
 offer. So the replica acknowledges again once membership lists the owner as live, and names the
 newest revision it holds then instead of the one the owner missed. Membership wakes that wait, and no
 timer runs. It ends when the replica's task is told to stop or ends, as it does when the schedule

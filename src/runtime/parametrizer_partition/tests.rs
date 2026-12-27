@@ -305,15 +305,20 @@ fn a_claimed_branch_keeps_its_incarnation_and_evicts_only_this_partitions_lru() 
     let c = tenant("C");
     owner.place(ordered(&a), at(1));
     owner.place(ordered(&b), at(2));
-    let publication = owner.admit_claimed(ordered(&c), at(3), 100, Unit::SINGLE);
+    let publication = owner.admit_claimed(ordered(&c), at(3), 100, vec![Unit::SINGLE]);
     assert_eq!(publication.changes[0].kind, BranchDecisionKind::Remove);
     assert_eq!(publication.changes[1].kind, BranchDecisionKind::Create);
     assert!(!owner.registry.contains_key(&a));
     assert!(owner.registry.contains_key(&b));
     assert_eq!(owner.registry.incarnation_of(&c), Some(100));
+    let owed = owner.table.owed_forget(&c);
     assert_eq!(
-        owner.table.entry(&c).and_then(|entry| entry.pending_forget),
-        Some(Unit::SINGLE)
+        owed.map(|owed| owed.as_ref()),
+        Some(&OwedForget {
+            holders: vec![Unit::SINGLE],
+            since: owner.registry.version(),
+        }),
+        "the partition it came from forgets it once this registry is on every replica"
     );
 }
 

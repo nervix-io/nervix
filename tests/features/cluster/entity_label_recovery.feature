@@ -701,7 +701,7 @@ Feature: Entity labels through faults and recovery
         FROM kafka_main TOPIC 'labelled_rate_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'labelled_rate_{{test_id}}' START AT EARLIEST
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
-        RATE LIMIT 2 PER 1s BURST 2
+        RATE LIMIT 2 PER 1s BURST 2 PAUSE
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
           FLUSH IMMEDIATE;
