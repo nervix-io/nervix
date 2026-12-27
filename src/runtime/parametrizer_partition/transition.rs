@@ -63,6 +63,7 @@ impl AnnouncedTable {
 impl OwnerTransition {
     /// Begins the part partition `subject` has in the transition of `unit`, and publishes which of
     /// the branches in `registry` it holds outside their partition.
+    #[cfg(test)]
     pub(super) fn begin(
         runtime: &Runtime,
         subject: &BranchPartitionSubject,

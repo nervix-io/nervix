@@ -148,6 +148,7 @@ impl ClaimedRun {
 impl StoredTransition {
     /// The transition `epoch` in a lifecycle whose unit keeps no state per branch and has given no
     /// branch away.
+    #[cfg(test)]
     pub(super) fn during(epoch: PartitionEpochNumber) -> Self {
         Self {
             epoch,
