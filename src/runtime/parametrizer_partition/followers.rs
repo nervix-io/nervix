@@ -5,9 +5,11 @@
 //!
 //! - **Owns.** The table revision each follower last confirmed, which followers run no graph and
 //!   need no table, what a follower is told next, the round that tells every follower within reach,
-//!   and the answer to a follower that asks whether its table is still the owner's.
-//! - **Depends on.** The owner's table revisions, and a carrier that knows whom it reaches, stores
-//!   the registry and takes one message to a follower.
+//!   whether each node with state of a moved key has the table that names it, and the answer to a
+//!   follower that asks whether its table is still the owner's.
+//! - **Depends on.** The owner's table revisions, the nodes its transition says may keep state of a
+//!   key, and a carrier that knows whom it reaches, stores the registry and takes one message to a
+//!   follower.
 //! - **Must not know.** Branch keys, eviction, the transport or how a follower applies a change.
 
 #![cfg_attr(
@@ -124,6 +126,12 @@ impl PartitionFollowers {
     fn answered(&mut self, follower: ClusterNodeName, table: FollowerTable) {
         self.tables.insert(follower, table);
     }
+
+    /// Whether the follower on `node` confirmed the table at `version`. One that ran no graph when
+    /// it was told last confirmed none.
+    fn confirmed(&self, node: &ClusterNodeName, version: u64) -> bool {
+        self.tables.get(node) == Some(&FollowerTable::Confirmed(version))
+    }
 }
 
 /// How the news of a partition's owner leaves its node.
@@ -178,6 +186,29 @@ impl ParametrizerPartition {
             };
             current || !news.reaches(follower)
         })
+    }
+
+    /// A node that may keep state of a key this owner took over from `holder`, and has not confirmed
+    /// the owner's table, which names the key. None once every such node has, and none outside a
+    /// transition, where no key is left to move.
+    ///
+    /// The nodes of both units count. The former one keeps a key's state until the new one claims
+    /// it, and a materialized relay's new unit can have the key's row before this partition has the
+    /// key. It makes no difference whether a node is within reach or runs graphs. One that is not,
+    /// or does not, holds back no answer of the owner, but it still has its state.
+    pub(super) fn keeper_without_table(&self, holder: Unit) -> Option<&ClusterNodeName> {
+        let transition = self.transition.as_ref()?;
+        for unit in [holder, transition.unit.unit] {
+            let Some(keepers) = transition.keepers_of(unit) else {
+                continue;
+            };
+            for keeper in keepers {
+                if !self.followers.confirmed(keeper, self.table.version) {
+                    return Some(keeper);
+                }
+            }
+        }
+        None
     }
 
     /// Whether a follower `news` reaches ran no graph when it was told last.

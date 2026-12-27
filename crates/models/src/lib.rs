@@ -154,7 +154,10 @@ pub use client_producer::{
 };
 pub use cluster_node::{ClusterNodeIdentity, ClusterNodeIncarnation, CoordinationIdentity};
 pub use cluster_parameters::*;
-pub use cluster_status::{ClusterStatus, NodeGraphs, RefusedGraphs};
+pub use cluster_status::{
+    ClusterStatus, NodeGraphs, RefusedGraphs, UnderReplicatedUnit, domain_under_replicated_units,
+    under_replicated_units,
+};
 pub use command::{
     CommandExecutionReference, CommandExecutionReferenceError,
     CommandExecutionReferenceTimestampError,
@@ -441,8 +444,9 @@ pub use partition_epoch::{
 };
 pub use partition_topology::{
     ExternalPartition, ExternalPartitionAssignment, ExternalPartitionRead, ExternalPartitionSet,
-    InheritedPartitionLayout, InheritedPartitionOrigin, PartitionSourceFingerprint,
-    PartitionTopology, PartitionTopologySnapshot, SourcePartitionObservation,
+    InheritedCopyStanding, InheritedPartitionLayout, InheritedPartitionOrigin,
+    PartitionSourceFingerprint, PartitionTopology, PartitionTopologySnapshot,
+    SourcePartitionObservation,
 };
 pub use placement::{
     AlterPlacement, AlterPlacementError, AlterPlacementOperation, CreatePlacement, NodePolicy,

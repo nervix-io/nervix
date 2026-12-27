@@ -501,6 +501,13 @@
           "run": ["grown-topic", "--nodes", "3"]
         },
         {
+          "id": "second-growth",
+          "shard": 2,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Branch Ownership 26; budget estimated before the first CI measurement",
+          "run": ["second-growth", "--nodes", "3"]
+        },
+        {
           "id": "twice-grown-topic",
           "shard": 2,
           "budget_minutes": 12,
@@ -1167,6 +1174,20 @@
           "budget_minutes": 15,
           "note": "the chaos reproduction of the partitions that confirmed a forget before they saved it; budget estimated before the first CI measurement",
           "run": ["moved-branch", "--nodes", "3", "--fault", "holder-crash"]
+        },
+        {
+          "id": "missed-move",
+          "shard": 9,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of the new partitions that asked a former one to forget a branch while the node with the branch's state was out of reach",
+          "run": ["missed-move"]
+        },
+        {
+          "id": "missed-inherited-move",
+          "shard": 7,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of a node that deleted the state of branches which had moved, with their producer's records, to partitions it could not hear of yet",
+          "run": ["missed-inherited-move"]
         },
         {
           "id": "moved-branch-claimant-loss",
