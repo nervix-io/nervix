@@ -392,7 +392,7 @@ impl RelayStateRun {
             .as_ref()
             .is_some_and(|key| key.external_partition().is_some())
             || self.moves.is_some())
-            && !BranchKey::same_origin(&stored, key)
+            && BranchKey::replaces_origin(&stored, key)
             && let Err(error) = self.state.rebind_key(key)
         {
             self.runtime.events().report_error(format!("{error:#}"));

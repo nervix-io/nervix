@@ -501,6 +501,20 @@
           "run": ["twice-grown-topic", "--nodes", "3"]
         },
         {
+          "id": "grown-timers",
+          "shard": 2,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Branch Ownership 25; budget estimated before the first CI measurement",
+          "run": ["grown-timers", "--nodes", "3"]
+        },
+        {
+          "id": "restarted-partition",
+          "shard": 2,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Branch Ownership 28; budget estimated before the first CI measurement",
+          "run": ["restarted-partition", "--nodes", "3"]
+        },
+        {
           "id": "mixed-rotating-temporary",
           "shard": 5,
           "budget_minutes": 60,

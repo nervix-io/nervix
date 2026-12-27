@@ -810,7 +810,7 @@ impl ProcessorNodeDispatchContext<'_> {
                 .is_some_and(|transition| transition.needs_key_lookup()))
             && instances
                 .stored_key(key)
-                .is_some_and(|stored| !BranchKey::same_origin(stored, key))
+                .is_some_and(|stored| BranchKey::replaces_origin(stored, key))
         {
             instances.replace_key(key.clone());
         }

@@ -456,7 +456,7 @@ impl NextAsk {
         };
         wire::encode_rkyv(
             executor,
-            class.memory_class(),
+            class.charge(),
             class.control_body_limit(executor),
             ask,
         )
@@ -714,7 +714,7 @@ async fn deliver_relay_admission(
     let outcome = match result {
         Ok(payload) => match wire::decode_rkyv_payload::<RelayAdmissionResponse>(
             &executor,
-            MemoryClass::Management,
+            MemoryClass::Management.into(),
             payload,
         )
         .await
@@ -791,12 +791,9 @@ impl<Answers: FrameSource> AnswerReader<Answers> {
         let Some(frame) = self.answers.next().await? else {
             return Ok(None);
         };
-        let decoded = wire::decode_rkyv_payload::<JointAnswer>(
-            &self.executor,
-            self.class.memory_class(),
-            frame,
-        )
-        .await?;
+        let decoded =
+            wire::decode_rkyv_payload::<JointAnswer>(&self.executor, self.class.charge(), frame)
+                .await?;
         // The typed answer's decoding copies the payload this frame carries, so the frame's charge
         // is given back before that decoding waits for its own. The stream decodes one answer at a
         // time, which bounds the copy.

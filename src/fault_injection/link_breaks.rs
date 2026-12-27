@@ -31,6 +31,12 @@ pub enum LinkBreakRequest {
     RecordAcknowledgement,
     /// A node's report of its application progress to the leader it observes.
     ApplicationProgressReport,
+    /// A planned move's request that a participant close its entity gate.
+    EntityGateEngagement,
+    /// The request that a participant end its hold of an entity gate.
+    EntityGateRelease,
+    /// A planned move's request that a participant confirm the state it prepared or still holds.
+    OwnershipHandoffConfirmation,
     /// The fetch of a copy a node keeps of what a graph node remembers, as a replica does.
     StateCopy,
     /// The fetch of what a graph node remembers of a key that moves to another partition.

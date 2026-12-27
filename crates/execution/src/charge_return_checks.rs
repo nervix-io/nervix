@@ -16,10 +16,10 @@
     nervix::context(outside, reason = "Shuttle owner check harness")
 )]
 
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_model_harness::shuttle::check_random_and_pct;
 
-use crate::{ChargedBytes, Executor, MemoryClass};
+use crate::{ChargedBytes, DataKind, Executor};
 
 /// The room the owner's bytes are charged for, more than the bytes themselves.
 const ROOM_BYTES: u64 = 64;
@@ -27,32 +27,39 @@ const ROOM_BYTES: u64 = 64;
 /// The bytes written into the room.
 const WRITTEN: usize = 16;
 
-fn relay_reserved(executor: &Executor) -> u64 {
-    executor.memory(MemoryClass::Relay).reserved_bytes
+fn data_total(executor: &Executor) -> u64 {
+    executor.snapshot().data.total_bytes
 }
 
-/// An executor whose relay class other work fills, but for `ROOM_BYTES` the owner takes.
-fn full_relay_class(executor: &Executor) -> crate::Reservation {
-    let capacity = executor.memory(MemoryClass::Relay).capacity_bytes;
+fn transfer_ceiling(executor: &Executor) -> u64 {
     executor
-        .try_reserve(MemoryClass::Relay, capacity - ROOM_BYTES)
-        .assured("an idle class takes all but the owner's room")
+        .data_limits()
+        .ceiling(DataKind::Transfer)
+        .assured("the default data limits fit in u64")
+}
+
+/// An executor whose transfer room other work fills, but for `ROOM_BYTES` the owner takes.
+fn full_transfer_room(executor: &Executor) -> crate::Reservation {
+    let capacity = transfer_ceiling(executor);
+    executor
+        .try_reserve(DataKind::Transfer, capacity - ROOM_BYTES)
+        .assured("an idle total takes all but the owner's room")
 }
 
 fn room_comes_back_to_its_owner_invariant() {
     shuttle::future::block_on(async {
         let executor = Executor::default();
-        let others = full_relay_class(&executor);
+        let others = full_transfer_room(&executor);
         let room = executor
-            .try_reserve(MemoryClass::Relay, ROOM_BYTES)
-            .assured("the class keeps the owner's room free");
+            .try_reserve(DataKind::Transfer, ROOM_BYTES)
+            .assured("the total keeps the owner's room free");
         let (bytes, returning) = ChargedBytes::from_owned_returning(vec![7; WRITTEN], room);
 
-        // Another waiter of the class would take every byte the class frees.
+        // Another waiter of the same kind would take the room if it returned to the total.
         let waiter_executor = executor.clone();
         let waiter = nervix_primitives::task::spawn(async move {
             waiter_executor
-                .reserve(MemoryClass::Relay, ROOM_BYTES)
+                .reserve(DataKind::Transfer, ROOM_BYTES)
                 .await
         });
         // The transport lets go of the bytes it sent on its own task.
@@ -69,9 +76,9 @@ fn room_comes_back_to_its_owner_invariant() {
         );
         transport.await.assured("the transport's task is joined");
         assert_eq!(
-            relay_reserved(&executor),
-            executor.memory(MemoryClass::Relay).capacity_bytes,
-            "the class never got the room back while its owner waited for it"
+            data_total(&executor),
+            transfer_ceiling(&executor),
+            "the total never got the room back while its owner waited for it"
         );
         drop(room);
         let taken = waiter
@@ -81,12 +88,12 @@ fn room_comes_back_to_its_owner_invariant() {
         assert_eq!(taken.bytes(), ROOM_BYTES);
         drop(taken);
         drop(others);
-        assert_eq!(relay_reserved(&executor), 0, "every charge returned once");
+        assert_eq!(data_total(&executor), 0, "every charge returned once");
     });
 }
 
 /// Bytes whose charge has an owner hand all of it back to the owner once their last handle drops,
-/// whichever task drops it and whenever the owner starts waiting, and the class gives none of it
+/// whichever task drops it and whenever the owner starts waiting, and the total gives none of it
 /// to another waiter meanwhile.
 #[test]
 fn shuttle_a_room_comes_back_to_its_owner_and_never_to_another_waiter_of_its_class() {
@@ -96,16 +103,16 @@ fn shuttle_a_room_comes_back_to_its_owner_and_never_to_another_waiter_of_its_cla
 fn abandoned_room_goes_back_to_the_class_invariant() {
     shuttle::future::block_on(async {
         let executor = Executor::default();
-        let others = full_relay_class(&executor);
+        let others = full_transfer_room(&executor);
         let room = executor
-            .try_reserve(MemoryClass::Relay, ROOM_BYTES)
-            .assured("the class keeps the owner's room free");
+            .try_reserve(DataKind::Transfer, ROOM_BYTES)
+            .assured("the total keeps the owner's room free");
         let (bytes, returning) = ChargedBytes::from_owned_returning(vec![7; WRITTEN], room);
 
         let waiter_executor = executor.clone();
         let waiter = nervix_primitives::task::spawn(async move {
             waiter_executor
-                .reserve(MemoryClass::Relay, ROOM_BYTES)
+                .reserve(DataKind::Transfer, ROOM_BYTES)
                 .await
         });
         // The owner gives up its wait while the transport drops the last handle.
@@ -117,11 +124,11 @@ fn abandoned_room_goes_back_to_the_class_invariant() {
         let taken = waiter
             .await
             .assured("the waiter's task is joined")
-            .assured("the class gets the room once nothing holds the bytes and no owner waits");
+            .assured("the total gets the room once nothing holds the bytes and no owner waits");
         assert_eq!(taken.bytes(), ROOM_BYTES);
         drop(taken);
         drop(others);
-        assert_eq!(relay_reserved(&executor), 0, "every charge returned once");
+        assert_eq!(data_total(&executor), 0, "every charge returned once");
     });
 }
 

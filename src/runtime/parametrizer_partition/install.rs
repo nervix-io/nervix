@@ -19,7 +19,8 @@ use nervix_recovery::Discarded as _;
 
 use super::{
     super::{
-        ExecutionBuildError, RuntimeError, branch_lru_state::StoredLifecycle,
+        ExecutionBuildError, RuntimeError,
+        branch_lru_state::{StoredBranch, StoredLifecycle},
         schedule_apply::StandingExecution,
     },
     transition::BranchStateKeepers,
@@ -408,21 +409,54 @@ impl Runtime {
             let moved_away = named
                 .checked_sub(branches.len())
                 .assured("retaining some of the branches leaves no more than there were");
-            for branch in branches {
+            let mut dropped_given = false;
+            for branch in &branches {
                 let BranchSnapshotEntry {
                     key,
                     last_ingestion,
                     incarnation,
-                } = branch.lifetime;
-                let key = key.ok_or_else(|| Report::new(BranchOwnershipError::Restore))?;
+                } = &branch.lifetime;
+                let key = key
+                    .clone()
+                    .ok_or_else(|| Report::new(BranchOwnershipError::Restore))?;
                 let Some(key) = owner.table.ordered(key) else {
                     return Err(Report::new(BranchOwnershipError::Restore));
                 };
-                owner.restore_entry(key, last_ingestion, incarnation);
+                owner.restore_entry(key, *last_ingestion, *incarnation);
             }
             owner.registry.set_version(lsm);
             owner.last_persisted_lsm = lsm;
-            if moved_away > 0 || stored_during != transition {
+            if let Some(unit) = partition.transition.as_ref() {
+                let current_units = unit.current.units();
+                let mut valid_given = |branch: StoredBranch| {
+                    let entry = branch.given?;
+                    let key = branch.lifetime.key?;
+                    let valid = current_units.contains(&entry.claimant)
+                        && unit.misplaces(&Some(key.clone()))
+                        && !(unit.current.is_inherited() && unit.shows_place_here(&key));
+                    if valid {
+                        owner.table.drain(&key);
+                        Some((key, entry))
+                    } else {
+                        dropped_given = true;
+                        None
+                    }
+                };
+                let begun = OwnerTransition::begin_with_given(
+                    self,
+                    subject,
+                    unit.clone(),
+                    followers.keepers_of(&subject.parametrizer),
+                    &owner.registry,
+                    branches.into_iter().filter_map(&mut valid_given),
+                );
+                owner.transition = Some(if saw_change_begin {
+                    begun
+                } else {
+                    begun.resumed()
+                });
+            }
+            if moved_away > 0 || stored_during != transition || dropped_given {
                 // The owner's next save stores what its registry says now.
                 owner.renew_registry();
             }
@@ -438,13 +472,16 @@ impl Runtime {
             owner.table.version = owner.registry.version();
             self.release_restored_branch_lru_snapshot(restored);
         }
-        if let Some(unit) = partition.transition.clone() {
-            let begun = OwnerTransition::begin(
+        if owner.transition.is_none()
+            && let Some(unit) = partition.transition.clone()
+        {
+            let begun = OwnerTransition::begin_with_given(
                 self,
                 subject,
                 unit,
                 followers.keepers_of(&subject.parametrizer),
                 &owner.registry,
+                std::iter::empty(),
             );
             owner.transition = Some(if saw_change_begin {
                 begun
