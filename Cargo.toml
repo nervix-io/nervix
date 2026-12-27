@@ -666,6 +666,8 @@ futures-channel = "0.3"
 futures-util = "0.3"
 globwalk = "0.9.1"
 gloo-net = "0.8.0"
+# Generated Storage Write API client and messages for the BigQuery test dependency.
+googleapis-tonic-google-cloud-bigquery-storage-v1 = "0.34.0"
 # The generated Cloud KMS gRPC messages and client, for the storage keys' Google Cloud KMS
 # authority. It enables tonic's code generation only, so the channel's TLS stays the workspace's.
 googleapis-tonic-google-cloud-kms-v1 = "0.46.0"

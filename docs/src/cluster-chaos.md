@@ -468,6 +468,22 @@ between them. A CLI read whose typed answer the run parses therefore keeps the t
 and `.stderr`, and parses stdout alone, so a report on stderr cannot land inside the answer. The
 request still fails when either stream reports an error.
 
+### BigQuery Fixture
+
+Packaged-image runs that need a BigQuery service can source `scripts/chaos/fixtures/bigquery.sh`,
+call `prepare_bigquery_fixture` with the run's artifact directory, and add
+`scripts/chaos/compose.bigquery.yaml` with the `bigquery` profile. The helper reads the same image
+pins as the [Rust test dependency](./integration-test-lifecycle.md#bigquery) and creates a disposable
+authority for the proxy. The proxy presents a certificate for `bigquery` and `127.0.0.1`. Nodes on
+the run network use `https://bigquery:9050` for REST and `https://bigquery:9060` for Storage Write.
+Host probes get the loopback ports from Compose and use `bigquery-tls/ca.pem` to verify the proxy.
+Only the proxy can reach the emulator on its private network.
+
+The scenario provisions and removes its own datasets in `nervix-test`. Its setup checks an
+authenticated datasets read, `SELECT 1`, and `GetWriteStream` for the prepared table before appending
+to `_default`. The fixture self-test validates the rendered images, network and port bindings, and
+certificate names with `bash scripts/chaos/tests/bigquery-fixture-self-test.sh`.
+
 ### Node Settings
 
 Every node listens for:
