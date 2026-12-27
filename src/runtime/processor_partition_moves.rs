@@ -62,15 +62,12 @@ use super::{
     claimed_key_forgets::ClaimedKeyForgets,
     claimed_lifecycle::{ClaimedLifecycle, ClaimedLifecycleSave, LifecycleSaveEnd},
     lost_owners::LOST_OWNER_REFUSAL,
-    parametrizer_partition::{
-        PartitionClaimStep,
-        copy_home::{HeldCopy, HeldCopyDisposition},
-    },
+    parametrizer_partition::{PartitionClaimStep, copy_home::HeldCopy},
     partition_claims::{
         CatalogResolution, CatalogedKey, ClaimAdmission, ClaimStart, ForgetAwaitedBy, ForgetPage,
         LocatedKey, PartitionClaimError, PartitionClaimant, ReadCatalog, UnitPartitionTransition,
     },
-    partition_holdings::{ForgetAdmission, HeldKeyClaim, HolderReply, HoldingsTracker},
+    partition_holdings::{ForgetAdmission, HolderReply, HoldingsTracker},
     partition_key_handover::{EndedHandover, KeyHandovers},
     processor_branch_task::{
         PreparedProcessorBranch, ProcessorBranchInput, ProcessorBranchStopMode,
@@ -1577,45 +1574,6 @@ impl ProcessorPartitionMoves {
             Ok(Some(named)) => instances.incarnation_of(&Some(key.clone())) == Some(named),
             Ok(None) | Err(_) => false,
         }
-    }
-
-    /// Whether the branch of `key` in `slot` stays in this unit although `claimant` takes `step`
-    /// for it. A branch that runs for this unit's own partition is confirmed here so no further
-    /// claimant finds it; one kept for another partition stays listed so that partition can still
-    /// locate and claim it; one the unit released earlier stays listed until input or an offer of
-    /// the key resumes it.
-    fn keeps_branch(
-        &mut self,
-        context: &ProcessorRuntimeContext,
-        instances: &ProcessorBranches,
-        claimant: Unit,
-        key: &Option<BranchKey>,
-        slot: &ProcessorBranchSlot,
-        step: PartitionClaimStep,
-    ) -> bool {
-        let (Some(branch), Some(incarnation)) = (key, instances.incarnation_of(key)) else {
-            return false;
-        };
-        let disposition = self.holdings.keeps(
-            &context.runtime_handle,
-            &context.domain,
-            &self.transition,
-            HeldKeyClaim {
-                claimant,
-                key: branch,
-                copy: HeldCopy::Branch(incarnation),
-                step,
-            },
-        );
-        // Input of the key that waits here confirms it once it is located. Only a branch that
-        // belongs to this unit's own partition is confirmed here; one kept for another partition
-        // remains misplaced for that partition to claim.
-        let unconfirmed = self.holdings.needs_confirmation(key) && !self.claimant.is_moving(branch);
-        if disposition == HeldCopyDisposition::KeptHere && unconfirmed && slot.live().is_some() {
-            self.holdings.confirmed_here(key);
-            self.publish();
-        }
-        disposition.is_kept()
     }
 
     /// Settles the claims that installed their keys' branches, for a unit that ends once its stored
