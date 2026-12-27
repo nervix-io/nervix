@@ -55,7 +55,7 @@ use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
 use nervix_execution::{Cancellation, CpuSemaphore, DataKind, ExecutionError, Executor};
-use nervix_models::{DecimalWidth, Timestamp};
+use nervix_models::{DecimalType, DecimalWidth, Timestamp};
 use nervix_primitives::sync::StdArc;
 use nervix_recovery::Reported as _;
 use uuid::{NoContext, Timestamp as UuidTimestamp, Uuid};
@@ -100,6 +100,7 @@ use crate::{
     url_component::{self, UrlComponent},
 };
 
+mod list_decimal;
 mod list_statistics;
 #[cfg(test)]
 mod list_total_tests;
@@ -3995,14 +3996,53 @@ where
     Ok(Float64Array::from(output))
 }
 
-/// `mean` of each list in `result`, the `F32` or `F64` its call chose: the `F64` mean, rounded to
-/// the closest `F32` for an `F32` result. A mean that is not finite in `result` fails its row.
+/// `mean` of each list in `result`, the `DECIMAL`, `F32` or `F64` its call chose: exact total
+/// divided by count with digits past the target scale cut toward zero for a `DECIMAL` result, or
+/// the closest `F64`/`F32` for a floating-point result. An overflow or non-finite result fails its
+/// row.
 fn execute_list_mean(
     input: &TypedArray,
     result: &DataType,
     row_errors: &mut RowErrors,
     span: Span,
 ) -> error_stack::Result<TypedArray, RuntimeError> {
+    if let Some(target) = DecimalType::of_arrow(result) {
+        let list = ListColumn::from_typed(input)?;
+        return match list.element_data_type() {
+            DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => {
+                list_decimal::decimal_list_mean_into_decimal(list, target, row_errors, span)
+            }
+            DataType::UInt8 => list_decimal::integer_list_mean_into_decimal::<UInt8Type>(
+                list, target, row_errors, span,
+            ),
+            DataType::Int8 => list_decimal::integer_list_mean_into_decimal::<Int8Type>(
+                list, target, row_errors, span,
+            ),
+            DataType::UInt16 => list_decimal::integer_list_mean_into_decimal::<UInt16Type>(
+                list, target, row_errors, span,
+            ),
+            DataType::Int16 => list_decimal::integer_list_mean_into_decimal::<Int16Type>(
+                list, target, row_errors, span,
+            ),
+            DataType::UInt32 => list_decimal::integer_list_mean_into_decimal::<UInt32Type>(
+                list, target, row_errors, span,
+            ),
+            DataType::Int32 => list_decimal::integer_list_mean_into_decimal::<Int32Type>(
+                list, target, row_errors, span,
+            ),
+            DataType::UInt64 => list_decimal::integer_list_mean_into_decimal::<UInt64Type>(
+                list, target, row_errors, span,
+            ),
+            DataType::Int64 => list_decimal::integer_list_mean_into_decimal::<Int64Type>(
+                list, target, row_errors, span,
+            ),
+            other => Err(Report::new(RuntimeError::CollectionResultType {
+                operation: "mean",
+                element: other.clone(),
+                result: result.clone(),
+            })),
+        };
+    }
     let means = execute_list_mean_f64(input, row_errors, span)?;
     match result {
         DataType::Float64 => Ok(TypedArray::Float64(means)),
@@ -4078,6 +4118,9 @@ fn execute_list_mean_f64(
         }
         DataType::Float64 => {
             execute_list_mean_numeric::<Float64Type>(list, |value| value, row_errors, span)
+        }
+        DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => {
+            list_decimal::decimal_list_mean_f64(list, row_errors, span)
         }
         other => Err(Report::new(RuntimeError::CollectionNonNumericElement {
             operation: "mean",
@@ -4265,6 +4308,11 @@ fn execute_list_dot(
 ) -> error_stack::Result<TypedArray, RuntimeError> {
     let left = ListColumn::from_typed(left)?;
     let right = ListColumn::from_typed(right)?;
+    if list_decimal::is_decimal(left.element_data_type())
+        && list_decimal::is_decimal(right.element_data_type())
+    {
+        return list_decimal::list_dot(left, right, row_errors, span);
+    }
     left.require_compatible(right, "dot")?;
     match left.element_data_type() {
         DataType::UInt8 => execute_list_dot_integer::<UInt8Type>(left, right, row_errors, span)
@@ -4356,6 +4404,11 @@ fn execute_list_distance(
 ) -> error_stack::Result<TypedArray, RuntimeError> {
     let left = ListColumn::from_typed(left)?;
     let right = ListColumn::from_typed(right)?;
+    if list_decimal::is_decimal(left.element_data_type())
+        && list_decimal::is_decimal(right.element_data_type())
+    {
+        return list_decimal::list_distance(left, right, row_errors, span);
+    }
     left.require_compatible(right, "distance")?;
     let output = match left.element_data_type() {
         DataType::UInt8 => {
@@ -4541,6 +4594,9 @@ fn execute_list_sum(
                 element: list.element_data_type().clone(),
                 result: other.clone(),
             }))
+        }
+        (DataType::Decimal128(_, _) | DataType::Decimal256(_, _), _) => {
+            list_decimal::list_sum(list, result, row_errors, span)
         }
         (other, _) => Err(Report::new(RuntimeError::InvalidBatch {
             message: format!("sum requires numeric ARRAY or VEC elements, found {other:?}"),

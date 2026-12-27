@@ -1121,3 +1121,148 @@ fn a_lingering_holding_unit_joins_the_transitions_units_and_peers() {
     assert!(claimant.units().contains(&Unit::SINGLE));
     assert!(claimant.catalog_peers().contains(&Unit::SINGLE));
 }
+
+/// Across two topic growths, a third partition's lookup can find a newer copy in one unit and an
+/// older copy in the first partition whose branch belongs to the second partition. The lookup must
+/// not tell the first partition to forget that copy while another partition goes on with a branch
+/// from before the change.
+#[nervix_primitives::test]
+async fn a_third_partitions_lookup_does_not_forget_a_lower_epoch_copy_belonging_to_another_partition()
+ {
+    use nervix_interconnect::PartitionKeyLocation;
+    use nervix_models::{
+        InheritedPartitionOrigin, ParametrizerPartitionEpoch, ResolvedParametrizerPartitions,
+    };
+
+    let nodes = OwnerAndFollower::start().await;
+    let owner_id = nodes.owner.transport.node_id().clone();
+    let follower_id = nodes.follower.transport.node_id().clone();
+    let domain_name = domain("default");
+    let entity = NodeRef::new(
+        ModelKind::Deduplicator,
+        named::<ModelName>("distinct_events"),
+    );
+    let inherited = |count: u16| {
+        ResolvedParametrizerPartitions::Inherited(
+            std::num::NonZeroU16::new(count).assured("the test uses positive partition counts"),
+        )
+    };
+    let epoch_1 = PartitionEpochNumber::FIRST;
+    let epoch_2 = epoch_1.next();
+    let epoch_3 = epoch_2.next();
+    let first_growth = ParametrizerPartitionEpoch::changed(None, inherited(4), inherited(8));
+    let grown =
+        ParametrizerPartitionEpoch::changed(Some(&first_growth), inherited(8), inherited(16));
+    let mut revision =
+        crate::runtime::test_fixtures::test_repartitioning_revision(&domain_name, &grown, []);
+    let units: Vec<Unit> = (0..16).map(Unit::partition).collect();
+    place_test_units(&mut revision, &entity, units.iter().copied(), &follower_id);
+    crate::runtime::test_fixtures::install_test_domain_revision(
+        &nodes.owner.runtime,
+        &domain_name,
+        revision,
+        crate::runtime::DomainRoutingSnapshot::default(),
+    );
+
+    let parametrizer = ParametrizerName::parse("by_tenant").assured("valid test name");
+    let second = Unit::partition(5);
+    let third = Unit::partition(13);
+    let holder_old = Unit::partition(1);
+    let holder_newer = Unit::partition(4);
+    let key = crate::runtime::test_fixtures::inherited_tenant_key("acme", 13, epoch_3);
+    let key_second = crate::runtime::test_fixtures::inherited_tenant_key("acme", 5, epoch_3);
+    let begun_anew = nervix_branches::EpochLifetimes::of(epoch_3).first();
+
+    for unit in units {
+        let table = nodes.owner.runtime.install_test_branch_partition_of_epoch(
+            &domain_name,
+            &parametrizer,
+            unit,
+            epoch_3,
+            owner_id.clone(),
+        );
+        if unit == second {
+            table.replace(1, [(key_second.clone(), 4)]);
+        } else if unit == third {
+            table.replace(1, [(key.clone(), begun_anew)]);
+        } else {
+            table.replace(1, []);
+        }
+    }
+
+    let (forgotten_tx, mut forgotten_rx) = mpsc::channel(4);
+    nodes
+        .follower
+        .transport
+        .register_handler::<StateClaimRequest, _, _>(move |_context, request| async move {
+            let answer = match request.0 {
+                PartitionTransitionRequest::Locate { subject, .. }
+                    if subject.holder == holder_old =>
+                {
+                    PartitionTransitionAnswer::Located(Some(PartitionKeyLocation {
+                        origin: Some(InheritedPartitionOrigin {
+                            partition: nervix_models::ExternalPartition::new(1),
+                            epoch: epoch_1,
+                            unit: holder_old,
+                        }),
+                    }))
+                }
+                PartitionTransitionRequest::Locate { subject, .. }
+                    if subject.holder == holder_newer =>
+                {
+                    PartitionTransitionAnswer::Located(Some(PartitionKeyLocation {
+                        origin: Some(InheritedPartitionOrigin {
+                            partition: nervix_models::ExternalPartition::new(4),
+                            epoch: epoch_2,
+                            unit: holder_newer,
+                        }),
+                    }))
+                }
+                PartitionTransitionRequest::Locate { .. } => {
+                    PartitionTransitionAnswer::Located(None)
+                }
+                _ => PartitionTransitionAnswer::Forgotten,
+            };
+            PartitionTransitionResponse { result: Ok(answer) }
+        })
+        .assured("the fixture registers no StateClaimRequest handler");
+    nodes
+        .follower
+        .transport
+        .register_handler::<ProcessorClaimRequest, _, _>(move |_context, request| {
+            let forgotten_tx = forgotten_tx.clone();
+            async move {
+                if let PartitionTransitionRequest::Forget { subject, .. } = request.0 {
+                    forgotten_tx
+                        .send(subject.holder)
+                        .await
+                        .assured("the test reads every forget");
+                }
+                PartitionTransitionResponse {
+                    result: Ok(PartitionTransitionAnswer::Forgotten),
+                }
+            }
+        })
+        .assured("the fixture registers no ProcessorClaimRequest handler");
+
+    let transition = UnitPartitionTransition {
+        parametrizer,
+        epoch: epoch_3,
+        current: RelayPartitioning::of_partitions(inherited(16)),
+        previous: RelayPartitioning::of_partitions(inherited(8)),
+        holding: BTreeSet::new(),
+        unit: third,
+    };
+    let winner = nodes
+        .owner
+        .runtime
+        .locate_partition_key(&domain_name, &entity, &transition, &key)
+        .await
+        .expect("lookup succeeds");
+    assert_eq!(winner, Some(LocatedKey::only_in(holder_newer)));
+    assert!(
+        forgotten_rx.try_recv().is_err(),
+        "lookup must not tell the first partition to forget a copy while another partition goes \
+         on with a former branch"
+    );
+}
