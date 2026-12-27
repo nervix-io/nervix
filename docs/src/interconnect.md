@@ -3819,8 +3819,11 @@ which holds keep such reads back. The reader may observe the committed destinati
 node activates its prepared state, or the previous destination just after it leaves the assignment.
 A rejected, absent, or not-ready snapshot description in this handoff window means the dependency
 has no available record for that read. The dependency policy then waits, skips, or supplies its
-declared default; `REQUIRED WAIT` retains the batch and retries after routing, state, or bounded
-poll progress. Execution failures and transport failures remain errors.
+declared default; `REQUIRED WAIT` retains the batch and wakes on routing, state, or remote-owner
+progress. When a connection to a live owner breaks while describing or streaming a snapshot, the
+read asks again over a replacement connection (and yields as handoff absence if an installed
+routing revision moves the unit to another owner meanwhile); execution failures, departed owners,
+and unrecoverable transfer errors remain errors.
 
 Generator scans describe their selected source owner on every occurrence. They retain one
 verified decoded generation and fetch bytes only when the owner, placement or complete sealed

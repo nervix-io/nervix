@@ -4676,13 +4676,21 @@ and defaults apply only once all three reads miss.
 
 When a topic gets more partitions, a key's newer records go to one of its partitions while older ones
 still wait in another. Both partitions of the parametrizer then read records of the key. The first
-record that one of them reads after the change decides where the key's branch goes on, with everything
-Nervix remembers in it:
+record that one of them reads after the change — carrying the partition's current epoch — decides
+where the key's branch goes on, with everything Nervix remembers in it:
 
 - **A newer record is first.** The new partition takes the branch over. An older record begins a
   branch of its own in the former partition, from nothing.
 - **An older record is first.** The former partition keeps the branch. A newer record begins a branch
   of its own in the new partition, from nothing.
+
+Output that a branch sends on its own timer after the change — such as a closing time window or a
+WASM guest timeout — still carries the origin from the earlier epoch under which the branch last ran.
+That output still runs in the former unit and still counts as branch activity, but only an origin of
+the partition's current epoch confirms a key in the partition or in a processor or materialized relay
+unit, and no activity report or late row replaces a stored origin with one from an earlier epoch.
+Until a current-epoch record arrives, the former partition and its processor and materialized units
+keep listing the branch for claimants, and the transition still ends once such a key expires.
 
 A unit of a processor or a materialized relay cannot tell which case it is from the records it gets,
 since one of them can overtake another on the way: a junction keeps a short record back until its
@@ -4692,7 +4700,8 @@ the copy it holds belongs.
 
 **Which branch a copy is of.** The tables name each branch by its lifetime, and a processor's state
 belongs to one. A materialized row names no lifetime. It is of the branch from before the change
-unless a record of the current epoch has reached it, which the origin of its key shows. For both,
+unless a record of the current epoch has reached it, which the origin of its key shows; a late row
+from an earlier epoch never downgrades that stored origin. For both,
 [the number of a lifetime](#the-lifetimes-of-a-branch-key) tells whether it began during the change.
 
 **Input waits for the branch that moved on.** A unit has one place for the state of a key, so a new
