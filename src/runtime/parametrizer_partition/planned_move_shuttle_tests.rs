@@ -428,7 +428,12 @@ impl SwitchingPartition {
         };
         let mut next = Self::owner(&epoch_2);
         for entry in entries {
-            next.restore_entry(ordered(&entry.key), entry.last_ingestion, entry.incarnation);
+            next.restore_entry(
+                ordered(&entry.key),
+                entry.last_ingestion,
+                entry.incarnation,
+                entry.claimed_in,
+            );
         }
         next.registry.set_version(version);
         next.table.version = version;

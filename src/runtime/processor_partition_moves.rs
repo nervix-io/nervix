@@ -1761,9 +1761,11 @@ impl ProcessorPartitionMoves {
                             template,
                             instances,
                             &key,
-                            incarnation,
-                            last_activity,
-                            claimed_in,
+                            InstalledBranchMetadata {
+                                incarnation,
+                                last_activity,
+                                claimed_in,
+                            },
                             prepared,
                         );
                         return self.locate(context, template, instances, key, copies, offer);
@@ -1783,9 +1785,11 @@ impl ProcessorPartitionMoves {
                         template,
                         instances,
                         &key,
-                        incarnation,
-                        last_activity,
-                        key.inherited_origin().map(|origin| origin.epoch),
+                        InstalledBranchMetadata {
+                            incarnation,
+                            last_activity,
+                            claimed_in: key.inherited_origin().map(|origin| origin.epoch),
+                        },
                         prepared.claimed_from(origin),
                     );
                     self.claimant.claim_installed(&key);
@@ -1965,6 +1969,13 @@ fn processor_state_kind(kind: ModelKind) -> RuntimeStateKind {
     }
 }
 
+/// Lifecycle metadata recorded when starting an installed processor branch.
+struct InstalledBranchMetadata {
+    incarnation: u64,
+    last_activity: Timestamp,
+    claimed_in: Option<PartitionEpochNumber>,
+}
+
 /// Start the branch an install attempt built for `key` and record it in `instances` under the
 /// lifetime its holder handed over, which changes the unit's lifecycle.
 fn install_built_branch(
@@ -1972,11 +1983,14 @@ fn install_built_branch(
     template: &BranchTemplate,
     instances: &mut ProcessorBranches,
     key: &BranchKey,
-    incarnation: u64,
-    last_activity: Timestamp,
-    claimed_in: Option<PartitionEpochNumber>,
+    metadata: InstalledBranchMetadata,
     mut prepared: PreparedProcessorBranch,
 ) {
+    let InstalledBranchMetadata {
+        incarnation,
+        last_activity,
+        claimed_in,
+    } = metadata;
     let branch = Some(key.clone());
     let mut recoveries = WindowRecoveries::default();
     if let Some(published_at) = prepared.take_window_recovery(template) {
