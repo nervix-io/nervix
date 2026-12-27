@@ -236,6 +236,14 @@ one key of the domain at a time, and a key whose record already waits does not q
 With an inherited count nobody knows a key's new partition before a record shows it, so there the
 key is handed over from the first scan after such a record on, without the wait for the `TTL`.
 
+A materialized relay also hands over its saved row once a record shows where the row's branch goes
+on under an inherited count. For example, a customer's orders can arrive on a new Kafka partition
+while the customer's saved profile receives no updates. The profile follows its branch, and the
+partition change can end without a profile write. If the branch stays in the same numbered
+partition, that partition keeps the row and records that it belongs to the new layout.
+During this background move, the old unit keeps a copy until the new unit and its assigned
+replicas have the saved row.
+
 A materialized read of a
 key that may still lie in its old partition reads the old partition when the new one has no row, so
 `REQUIRED SKIP` and defaults apply only to a row that exists in neither. The rows a reorderer holds

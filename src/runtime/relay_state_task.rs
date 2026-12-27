@@ -37,6 +37,7 @@ use super::{
     materialized_state::RecordMove,
     parametrizer_partition::FollowedBranch,
     partition_claims::UnitPartitionTransition,
+    partition_key_offers::OfferedKey,
     relay_boundary::{RelayTaskKind, RelayTaskStopError, until_branch_partition_change},
     relay_interaction::RELAY_INTERACTION_COMMAND_CAPACITY,
     state_change::{
@@ -401,9 +402,7 @@ impl RelayStateRun {
         ControlFlow::Continue(())
     }
 
-    /// Handles one claim step another unit asks of this one, one row another unit waits for this one
-    /// to take over, one claim of this unit's progress, or one change a statement asks of the unit's
-    /// records.
+    /// Handles a question or step in a row move, or a statement's change to the unit's records.
     async fn command(&mut self, command: RelayStateCommand) -> ControlFlow<()> {
         match command {
             RelayStateCommand::PartitionKey(request) => {
@@ -433,6 +432,13 @@ impl RelayStateRun {
                 }
                 ControlFlow::Continue(())
             }
+            RelayStateCommand::PartitionOfHeldRow(question) => {
+                if let Some(moves) = self.moves.as_ref() {
+                    moves.answer_held_row(&self.runtime, self.state.read(), question);
+                }
+                ControlFlow::Continue(())
+            }
+            RelayStateCommand::PartitionOffer(offered) => self.take_offer(offered).await,
             RelayStateCommand::TransitionRetired => self.retire().await,
             RelayStateCommand::ChangeRecords(change) => self.change_records(change).await,
         }
@@ -449,6 +455,24 @@ impl RelayStateRun {
         // statement sees its lookup dropped and waits for the unit's end.
         if progress.is_given_up() {
             self.sought = None;
+        }
+        // The offer's work guard was admitted before any freeze. The freeze waits for that
+        // guard, so the offer must finish without waiting for the freeze to end.
+        if moves.progress_for_offer(&progress) {
+            let settled =
+                match moves.settle_offer_progress(&self.runtime, &mut self.state, progress) {
+                    Ok(settled) => settled,
+                    Err(error) => {
+                        warn!(
+                            domain = self.domain.as_str(),
+                            relay = self.relay.as_str(),
+                            error = %format_args!("{error:#}"),
+                            "materialized relay assignment changed while confirming an offered row"
+                        );
+                        return ControlFlow::Break(());
+                    }
+                };
+            return self.settle(settled).await;
         }
         let install = if progress.installs_claimed_row() {
             let Some(work) = self.freeze.begin_own_work(&self.counters) else {
@@ -506,6 +530,46 @@ impl RelayStateRun {
         ControlFlow::Continue(())
     }
 
+    /// Counts an offered row as work before reading the holds that prevent starting it.
+    async fn take_offer(&mut self, offered: OfferedKey) -> ControlFlow<()> {
+        let Some(moves) = self.moves.as_mut() else {
+            return ControlFlow::Continue(());
+        };
+        let Some(work) = self.freeze.begin_own_work(&self.counters) else {
+            return ControlFlow::Continue(());
+        };
+        let Ok(clock) = self.runtime.bind_passive_domain_clock(&self.domain) else {
+            return ControlFlow::Continue(());
+        };
+        let unit = NodeUnitRef::new(NodeRef::new(ModelKind::Relay, &self.relay), self.unit);
+        if clock.holds_intake()
+            || clock.is_stopping()
+            || self.runtime.gates_unit(&self.domain, &unit)
+        {
+            return ControlFlow::Continue(());
+        }
+        let Ok(Some(incarnation)) = self.runtime.transition_branch_incarnation(
+            &self.domain,
+            moves.transition(),
+            &offered.key,
+        ) else {
+            return ControlFlow::Continue(());
+        };
+        if let Err(error) = moves
+            .take_offer(&self.runtime, &mut self.state, offered, incarnation, work)
+            .await
+        {
+            warn!(
+                domain = self.domain.as_str(),
+                relay = self.relay.as_str(),
+                error = %format_args!("{error:#}"),
+                "materialized relay assignment changed while confirming an offered row"
+            );
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
     /// Ends the unit's part in its parametrizer's partition transition, which retired. The leader
     /// retires a transition once no unit holds or claims a row outside its partition, so a claim
     /// still in flight finds no row: the batches it parked apply here, in arrival order. A
@@ -544,9 +608,8 @@ impl RelayStateRun {
             // The unit can hold a row of the key from before another unit took the key over.
             self.take_origin(&branch)?;
             if let Err(error) = self
-                .runtime
-                .apply_materialized_stream_records(&mut self.state, &branch, [claimed.row.clone()])
-                .await
+                .state
+                .update_last_by_timestamp(&branch, claimed.row.clone())
             {
                 warn!(
                     domain = self.domain.as_str(),
@@ -767,6 +830,9 @@ impl Runtime {
                 if !frozen && rechecks_holdings && Instant::now() >= next_holdings_recheck {
                     if run.follow_partition(&confirmation).is_break() {
                         break 'state_task;
+                    }
+                    if let Some(moves) = &run.moves {
+                        moves.offer_after_scan();
                     }
                     next_holdings_recheck = Instant::now() + holdings_recheck_interval;
                     continue;

@@ -515,7 +515,7 @@ async fn stopped_wasm_ownership_recovery_preserves_the_complete_checkpoint_inven
     let entity = processor.identity();
     nodes.push(processor);
     let schedule = ScheduledDomain::new(domain.clone(), nodes, Vec::new());
-    let base_schedule_fingerprint = single_unit_base(&schedule, &entity);
+    let base_schedule_fingerprint = single_unit_forced_recovery_base(&schedule, &entity);
     let target_schedule_fingerprint = single_unit_target(&schedule, &entity);
     runtime
         .rebuild_domain_from_schedule(&destination, &domain, Some(schedule), false)
