@@ -7,7 +7,7 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** Each replica's highest reported revision, which never falls; the revision the owner
-//!   offers and the one announcer offering it; waiting for replicas to hold a revision without
+//!   offers and one announcer per replica offering it; waiting for replicas to hold a revision without
 //!   missing a report, also from beside the replicated state; the revision under which a unit keeps
 //!   state taken over from another; waking a replica's synchronization when its owner announces;
 //!   and asking the writers of a node's checkpoints to save at once, with how many of them have not
@@ -28,7 +28,8 @@ mod takeover;
 
 pub use progress::ReplicaProgress;
 pub use replication::{
-    Announcer, AnnouncerStep, CheckpointReplication, ReadinessSwitch, ReplicaConfirmations,
+    Announcer, AnnouncerEnd, AnnouncerStep, CheckpointReplication, ReadinessSwitch,
+    ReplicaConfirmations,
 };
 pub use save_requests::{AskedSave, SaveAnswer, SaveDue, SaveRequests, SaveShare};
 pub use takeover::taken_over_revision;
