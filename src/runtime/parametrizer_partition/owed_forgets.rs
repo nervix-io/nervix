@@ -310,12 +310,6 @@ impl Runtime {
         held_here
     }
 
-    /// Whether every replica of the partition `subject`, which this node owns, confirmed revision
-    /// `since` of its registry or a later one. A partition without replicas has none that lacks it.
-    fn replicas_have_registry(&self, subject: &BranchPartitionSubject, since: u64) -> bool {
-        self.registry_replicas_holding(subject, since).is_some()
-    }
-
     /// Which assigned replicas of partition `subject` confirmed revision `since` of its registry.
     /// A partition without replicas has none left to wait for.
     pub(super) fn registry_replicas_holding(

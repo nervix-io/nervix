@@ -571,10 +571,12 @@ impl Runtime {
     /// once its domain's stop has ended the relay's state task, which applies what the relay still
     /// delivers as it stops, and every other task that changes the records.
     ///
-    /// The unit asks for a save and offer to confirm that it forgot rows it gave away. A row's
-    /// new unit has it on every assigned replica of its own before it asks for that, so this
-    /// unit's replicas can drop their copy. It also asks for a save and offer when the former
-    /// unit of a row it took over holds back further records of the row's key.
+    /// The unit asks for a save to confirm that it forgot rows it gave away. A row's new unit has
+    /// it on every replica of its own before it asks for that, so nothing waits for this unit's
+    /// replicas to drop their copy. So this save only stores the records and tells the replicas
+    /// nothing. The unit also asks for one when the former unit of a row it took over holds back
+    /// further records of the row's key until it may forget its copy. That save offers the
+    /// replicas what it stored, unless they would hear of a row given away with it.
     ///
     /// Whatever the unit asks for, the regular saves fall due as if it had not. The next of those,
     /// or the last write, offers the replicas what is stored by then. A save the unit waits for

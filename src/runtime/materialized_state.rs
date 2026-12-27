@@ -294,6 +294,15 @@ impl SaveProgress {
     }
 }
 
+/// How a branch's row leaves its unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowRemoval {
+    /// The branch or its row ended.
+    Ended,
+    /// Another unit took the row over.
+    GivenAway,
+}
+
 /// Read-only access to materialized records and snapshots.
 #[derive(Debug, Clone)]
 pub struct MaterializedRelayStateRead {
@@ -1090,7 +1099,6 @@ struct UsableSealedSnapshot {
 impl MaterializedRelayStateOriginator {
     /// Asks this state's checkpoint writer to save `revision` now, because something waits to see
     /// it persisted. Everything asked for before a save starts shares that save.
-    #[cfg(test)]
     pub(super) fn request_save(&self, revision: u64) {
         let awaited = CheckpointRevision::new(self.read.rows_lineage(), revision);
         self.read
@@ -1100,7 +1108,8 @@ impl MaterializedRelayStateOriginator {
     }
 
     /// Asks this state's checkpoint writer to save `revision` now and to offer the state's replicas
-    /// what it stored, because something waits for that offer.
+    /// what it stored, because something waits for that offer. While the replicas have yet to hear
+    /// that the unit gave a row away, the next regular save makes the offer.
     pub(super) fn request_offer(&self, revision: u64) {
         let awaited = CheckpointRevision::new(self.read.rows_lineage(), revision);
         self.read
@@ -1249,16 +1258,16 @@ impl MaterializedRelayStateOriginator {
         &mut self,
         key: &Option<BranchKey>,
     ) -> Result<Option<u64>, Report<super::StateAuthorityError>> {
-        self.remove(key)
+        self.remove(key, RowRemoval::Ended)
     }
 
-    /// Removes the row of `key`, which another unit took over. The claimant's replicas already
-    /// hold the row before its holder may be asked to forget it.
+    /// Removes the row of `key`, which another unit took over. A save that something waits for never
+    /// tells the state's replicas of that; the next regular one does.
     pub(super) fn forget_key(
         &mut self,
         key: &Option<BranchKey>,
     ) -> Result<Option<u64>, Report<super::StateAuthorityError>> {
-        self.remove(key)
+        self.remove(key, RowRemoval::GivenAway)
     }
 
     #[cfg_attr(
@@ -1272,6 +1281,7 @@ impl MaterializedRelayStateOriginator {
     fn remove(
         &mut self,
         key: &Option<BranchKey>,
+        removal: RowRemoval,
     ) -> Result<Option<u64>, Report<super::StateAuthorityError>> {
         let state = &self.read.state;
         let removed = state.assignment.authorize_exclusive(
@@ -1286,6 +1296,12 @@ impl MaterializedRelayStateOriginator {
                 state.publications.entries.store(StdArc::new(entries));
                 state.advance_branch_generation();
                 let removed_at = state.advance_revision();
+                if removal == RowRemoval::GivenAway {
+                    state.note_given_away(CheckpointRevision::new(
+                        self.read.rows_lineage(),
+                        removed_at,
+                    ));
+                }
                 Some(removed_at)
             },
         )?;
@@ -1373,6 +1389,16 @@ impl ReplicatedMaterializedRelayState {
     fn advance_branch_generation(&self) {
         self.branch_generation
             .checked_advance("one process cannot apply 2^64 branch lifecycle changes to one relay");
+    }
+
+    /// Notes that `revision` removed a row the unit gave away. The removal notes it before any
+    /// capture can hold that revision, so the writer reads the note once it stored the capture. The
+    /// note asks for no save, so it wakes nobody.
+    fn note_given_away(&self, revision: CheckpointRevision) {
+        self.requested_saves.send_if_modified(|requested| {
+            requested.gave_away = Some(revision);
+            false
+        });
     }
 
     /// Counts a change of which branches hold a row here and wakes its waiters. It is called once
@@ -1585,7 +1611,8 @@ impl MaterializedRelayStatePersistence {
         }
     }
 
-    /// Whether something waits for the state's replicas to be offered what this node stored.
+    /// Whether something waits for the state's replicas to be offered what this node stored, and
+    /// they would hear of no row the unit gave away with it.
     pub(super) fn offer_is_requested(&self) -> bool {
         let state = &self.read.state;
         let requested = *state.requested_saves.borrow();
@@ -1627,6 +1654,10 @@ struct RequestedRevisions {
     stored: CheckpointRevision,
     /// The newest revision something waits to see offered to the state's replicas.
     offered: CheckpointRevision,
+    /// The newest revision that removed a row the unit gave away, once one did. The state's
+    /// replicas hear of it with a regular save only: the copy they keep of such a row can be the
+    /// last one beside the row's new unit, whose own replicas may still be catching up.
+    gave_away: Option<CheckpointRevision>,
 }
 
 impl RequestedRevisions {
@@ -1635,6 +1666,7 @@ impl RequestedRevisions {
         Self {
             stored: revision,
             offered: revision,
+            gave_away: None,
         }
     }
 
@@ -1644,9 +1676,16 @@ impl RequestedRevisions {
         !saved.stored.covers(self.stored) || self.wants_offer_beyond(saved)
     }
 
-    /// Whether something waits for the replicas to be offered more than `saved` says they were.
+    /// Whether something waits for the replicas to be offered more than `saved` says they were, and
+    /// they would hear of no row the unit gave away with it.
     fn wants_offer_beyond(self, saved: SaveProgress) -> bool {
-        !saved.offered.covers(self.offered)
+        if saved.offered.covers(self.offered) {
+            return false;
+        }
+        match self.gave_away {
+            Some(removed) => saved.offered.covers(removed),
+            None => true,
+        }
     }
 }
 
@@ -2591,11 +2630,11 @@ mod tests {
         assert!(is_asked_for(), "a change since is not");
     }
 
-    /// The replicas are offered a row or removal ahead of the regular save when a claim or
-    /// forget waits for it. A holder is asked to forget only after the claimant's replicas hold
-    /// the row.
+    /// The replicas are offered a row ahead of the regular save when its former unit waits for
+    /// that. They never hear that way that this unit gave a row away: their copy of it can be the
+    /// last one beside its new unit.
     #[nervix_primitives::test]
-    async fn an_offer_is_asked_for_after_a_row_was_given_away() {
+    async fn an_offer_is_asked_for_unless_it_would_tell_of_a_row_given_away() {
         let placement = test_placement("tenant_state");
         let state = Arc::new(ReplicatedMaterializedRelayState::new(
             1,
@@ -2658,9 +2697,18 @@ mod tests {
         );
         assert!(!is_asked_for(), "a removal alone asks for no save");
         originator.request_offer(5);
-        assert!(is_asked_for(), "this node saves the removal at once");
+        assert!(
+            !is_asked_for(),
+            "the regular save offers a row together with a row given away"
+        );
+        originator.request_save(5);
+        assert!(is_asked_for(), "this node stores the removal at once");
         store(5);
-        assert!(persistence.offer_is_requested());
+        assert!(
+            !persistence.offer_is_requested(),
+            "the save that stored the removal tells the replicas nothing"
+        );
+
         persistence.record_offered();
         originator.request_offer(6);
         assert!(

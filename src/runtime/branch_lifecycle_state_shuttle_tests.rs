@@ -140,13 +140,13 @@ enum OwnSave {
     OfTheLoop,
     /// A save beside the loop stores the branches that waiting claims need.
     ForClaims,
-    /// A forget's save has installed its lifecycle in memory but has not stored it yet, so the
-    /// replicas must still be offered the preceding one if they ask now.
-    BeforeForgetStored,
+    /// A save beside the loop stores the branches without the keys other units took over, because
+    /// only their forgets wait for it.
+    ForForgets,
 }
 
 impl OwnSave {
-    const ALL: [Self; 3] = [Self::OfTheLoop, Self::ForClaims, Self::BeforeForgetStored];
+    const ALL: [Self; 3] = [Self::OfTheLoop, Self::ForClaims, Self::ForForgets];
 
     fn hold(
         self,
@@ -166,7 +166,7 @@ impl OwnSave {
             Self::ForClaims => {
                 lifecycle.install_own(&saved, history, LifecycleReach::Replicas);
             }
-            Self::BeforeForgetStored => {
+            Self::ForForgets => {
                 lifecycle.install_own(&saved, history, LifecycleReach::Node);
             }
         }
@@ -177,7 +177,7 @@ impl OwnSave {
     fn offered(self, saved: u64, before: Option<u64>) -> Option<u64> {
         match self {
             Self::OfTheLoop | Self::ForClaims => Some(saved),
-            Self::BeforeForgetStored => before,
+            Self::ForForgets => before,
         }
     }
 }
@@ -187,9 +187,9 @@ impl OwnSave {
 /// so far into it. `held_before` numbers that one, if the node held one. Whichever comes first, the
 /// node ends up holding the saved lifecycle in the later history. Were it left with the one before,
 /// a unit started again in this process would go on without the keys whose holders the save lets
-/// forget them. Were the saved one left in the earlier history, the replicas would skip it. Before
-/// a forget's save is stored, the lifecycle offered to replicas still names the old branches;
-/// that offered lifecycle goes on into the later history as well.
+/// forget them. Were the saved one left in the earlier history, the replicas would skip it. A save
+/// that only forgets wait for leaves the lifecycle the replicas were told of in its place, which
+/// goes on into the later history as well.
 fn a_saved_lifecycle_held_as_a_later_owner_history_begins(save: OwnSave, held_before: Option<u64>) {
     shuttle::future::block_on(async {
         let first = CheckpointLineage::new(1);
@@ -294,7 +294,7 @@ fn a_lost_units_last_lifecycle_saved_as_the_new_owners_is_installed(save: OwnSav
                             assert_eq!(newest.revision(), new_owners);
                         }
                     }
-                    OwnSave::ForClaims | OwnSave::BeforeForgetStored => {
+                    OwnSave::ForClaims | OwnSave::ForForgets => {
                         save.hold(&lifecycle, saved, &history);
                     }
                 }

@@ -600,7 +600,8 @@ Keys then move one at a time, when they are needed:
   the key over again from its former partition. An older record waiting at the holder can continue
   once that holder stores the removal locally. Settling the claim waits until the holder and its
   assigned replicas have stored it, so a promoted replica never resumes an outdated copy that
-  nobody asks for any more. The holder offers that removal promptly, before its next regular save.
+  nobody asks for any more. Processor and relay replicas learn the removal at the holder's next
+  regular snapshot; a parametrizer partition publishes its saved branch list.
   A holder that is itself being moved to another node forgets no key until that move is over.
   If the claimant already has an outdated copy of the key, it first saves the removal of that copy
   on its own node, then installs the newer copy without waiting for its replica. The former holder
@@ -614,9 +615,10 @@ Keys then move one at a time, when they are needed:
   step is taken once the server is back, or once its units run on another server that knows where
   the key is. No time limit ends the wait. Nobody waits for a server that only brings records in,
   runs graph nodes without such state or keeps replicas.
-- With inherited partitions this last step waits only for the servers within reach (and for the
-  claimant's replicas). Older records of a key can still be unread in the Kafka or Pulsar partition
-  it came from, and its former partition takes them after its local removal is stored, when they
+- With inherited partitions the table-confirmation part of this last step waits only for servers
+  within reach. The claim still waits for its claimant and holder replicas. Older records of a key
+  can still be unread in the Kafka or Pulsar partition it came from, and its former partition takes
+  them after its local removal is stored, when they
   begin a new branch there. Until then everything the same ingestor instance reads after them waits
   too, which is the whole topic with one instance, the default. So nobody waits there for a server
   out of reach. When that server is back, it can hear that the key left its former partition before

@@ -3793,7 +3793,8 @@ allocator measures on the step's thread. Periodic writers select their namespace
 admission, write one 64 KiB database chunk per batch, synchronize the chunks, then synchronize the
 replacement checkpoint header. A relay's writer also saves between its intervals when the relay's
 unit waits to see a revision stored, as after it gave rows away. Such a save moves no regular one and
-offers the stored revision to the assigned replicas ([Confirming a forget](#confirming-a-forget)). A queued writer whose
+does not offer the revision to replicas before its regular snapshot
+([Confirming a forget](#confirming-a-forget)). A queued writer whose
 namespace was replaced is inert, and a pinned reader continues through the same database snapshot.
 Replica installation rejects a lower revision
 before clearing its current entries. An incoming materialized snapshot releases its response stream
@@ -5574,11 +5575,16 @@ moment, and that one still names the claimed copy. So the unit offers them the r
 
 ### Confirming a forget
 
-A holder that is asked to forget keys drops them in memory at once. It confirms the request only
-after its own node stores a state without them **and every replica assigned by the committed
-schedule confirms that state**. Until then a crash or promotion can bring the unit back with the
-keys, as live branches or as rows, and the claimant asks again, since nobody answered it. After the
-confirmation the claimant never asks again. A copy that came back then would keep the transition
+A holder that is asked to forget keys drops them in memory at once. A request that settles the
+claim is confirmed only after its own node stores a state without them **and every replica assigned
+by the committed schedule confirms that state**. An older record waiting at the holder may resume
+after the local save, before the replica confirmation, while the removed key stays published as
+held. That local-only request does not bring forward a processor or relay removal offer to the
+holder's replicas. Their periodic snapshots offer the saved removal, and the later settlement
+request waits for those replicas to confirm it. Until the replica confirmation a crash or
+promotion can bring the unit back with the keys as live branches or as rows, and the claimant asks
+again to settle the claim. After confirmation the claimant never asks again. A copy that came back
+then would keep the transition
 open for as long as the key lives. The assigned replicas must therefore be current before the
 holder reports the forget settled. The wait follows assignment changes: a newly assigned replica
 confirms the state for itself, and a node that no longer owns the unit cannot settle its old wait.
@@ -5587,13 +5593,12 @@ Every forget waits for a stored state that leaves its keys out:
 
 - **A processor** waits for the next lifecycle its unit stores, through the same save that
   [installed claims](#settling-an-installed-claim) wait for. The unit's loop starts it right after
-  the forget and offers it to its replicas once stored. Forgets that arrive while a save runs share
-  the next one. The unit's periodic snapshot and a paced offer may also cover the forget.
+  the forget. Forgets that arrive while a save runs share the next one. The unit's periodic
+  snapshot offers the removal to its replicas.
 - **A materialized relay** waits until the revision of its state without the rows is persisted, and
-  asks the checkpoint writer to save and offer it at once instead of at its next interval. The
-  writer saves one checkpoint at a time, so all the forgets that arrive during a save share the
-  next one, however many rows move. A revision that is persisted already can be offered without a
-  new write.
+  asks the checkpoint writer to save it at once instead of at its next interval. The writer saves
+  one checkpoint at a time, so all the forgets that arrive during a save share the next one,
+  however many rows move. The periodic snapshot offers the saved removal to its replicas.
 - **A parametrizer partition** stores its registry without the branch and offers that revision to
   its replicas. Its registry is the branch list from which a promoted partition restores.
 
@@ -5615,9 +5620,9 @@ This holds for the forgotten keys only. When a record shows during such a wait t
 inherited key goes on in the holder, that key leaves the published holdings at once. A unit that
 still found it there would take over the branch that runs the record.
 
-A holder offers the revision without its forgotten keys at once. A processor's save publishes that
-lifecycle to the replication route after it is stored; the materialized relay's writer saves and
-offers the requested revision; the parametrizer partition offers its stored registry. A replica
+A holder saves the revision without its forgotten keys at once. A processor or materialized relay
+offers that revision through its regular snapshot; the parametrizer partition offers its stored
+registry. A replica
 may keep older state bytes to support a later claim, but its current branch list or rows must not
 restore a key the holder already gave away. A holder that also claims other keys in the same
 revision still uses the usual claim rule: its own replicas must confirm the claimed copy before
@@ -8230,7 +8235,7 @@ A family of names means each member runs independently through the recipe.
 | Stops that find an open branch question (`src/runtime/processor_unit_steps_tests.rs`, `src/runtime/route_teardown_tests.rs`, `src/runtime/branch_runtime/owner_question/shuttle_tests.rs`, `src/runtime/processor_branch_task_tests.rs`) | `shuttle_a_stop_ends_a_units_question_about_a_branch_wherever_it_waits` and `shuttle_a_stop_ends_a_routes_question_about_a_branch_wherever_it_waits` race a domain's teardown, which takes the domain's plan from the node and then tells the unit or the route to stop, with a batch whose branch the unit or the route still asks the partition's owner about. The model has no owner to ask, so every question fails and is asked again at once, and one that missed the stop would run into the check's step limit. Wherever the stop finds the question, it ends: a batch whose branch the node's table names runs, any other goes back to its source, and a route that ends no longer holds up the task that feeds it. `shuttle_a_stop_ends_a_question_the_owner_never_answers` races the same teardown, and an enforced stop, with a route's question that stays open: only the stop can end that one, so a missed stop is a deadlock. `shuttle_a_stop_ends_a_routes_wait_for_a_planned_move` races the stop of a domain whose plan is still on the node, and an enforced stop, with a route whose question every answer refuses because the partition's owner rests for a planned move. No move ends in the model, so here too only the stop can end the wait. `shuttle_a_units_end_takes_back_a_batch_that_waits_for_a_move` races the stop of a domain, and a handover or a drop, with a processor unit that set a batch aside for such a move: the unit takes the batch back once it is told to stop or to end, and not before. |
 | Removed deduplicator branch (`src/runtime/deduplicator_branch_removal_tests.rs`) | `shuttle_a_branch_keys_next_lifetime_never_sees_the_removed_branchs_keys` drives the production unit steps, dispatch and deduplicator branch task: the partition removes a branch while its key's next record arrives and a reader keeps resolving the state the node holds for the key. Whenever the removed branch ends, the next record waits for that end, the node holds neither an entry nor a route of the removed branch once the unit applied the removal, the next branch remembers its own record alone, and no publication shows one lifetime's keys as another's. |
 | Copies of held rows (`src/runtime/reorderer/held_copy.rs`, `src/runtime/reorderer/held_copy_shuttle_tests.rs`) | `shuttle_a_stored_copy_of_held_rows_shows_the_end_of_one_event` lets a reorderer branch of two routes take and release batches while the checkpoint writer asks for its copies and reads each one batch at a time: every stored copy holds exactly what both routes held at the end of one event, no copy shows an earlier event than the copy before it, and the writer ends having stored the last event. A missed wake would leave it waiting for a changed branch, which Shuttle reports as a deadlock. `shuttle_no_copy_holds_a_row_a_graceful_end_refused` ends a branch gracefully, through the production end of its snapshot task, while the writer asks for, reads or stores a copy: the source hears that its row was refused only once the last stored copy holds no row, and nothing is stored after that. |
-| Replica catch-up announcements and the held lifecycle (`src/runtime/branch_lifecycle_state_shuttle_tests.rs`) | `shuttle_an_announced_branch_racing_the_replica_round_is_never_missed` races an owner's announcement of a branch checkpoint against the replica task taking the pending announcements and waiting for the next: the task takes it whether it lands before the take, between the take and the wait, or during the wait. `shuttle_announcements_of_one_branch_keep_the_newest_pending` delivers two announcements of one branch in either order while the task takes them: an older one never replaces a newer one still pending. `shuttle_a_saved_lifecycle_is_held_as_a_later_owner_history_begins` races a unit's save, which holds the lifecycle it formed, against the installation of a later history of the same owner, which carries the lifecycles held so far into it: the node ends up holding the saved lifecycle in the later history, never the one before it. A forget save still offers the preceding lifecycle before its write completes, and offers the new one after it is stored. |
+| Replica catch-up announcements and the held lifecycle (`src/runtime/branch_lifecycle_state_shuttle_tests.rs`) | `shuttle_an_announced_branch_racing_the_replica_round_is_never_missed` races an owner's announcement of a branch checkpoint against the replica task taking the pending announcements and waiting for the next: the task takes it whether it lands before the take, between the take and the wait, or during the wait. `shuttle_announcements_of_one_branch_keep_the_newest_pending` delivers two announcements of one branch in either order while the task takes them: an older one never replaces a newer one still pending. `shuttle_a_saved_lifecycle_is_held_as_a_later_owner_history_begins` races a unit's save, which holds the lifecycle it formed, against the installation of a later history of the same owner, which carries the lifecycles held so far into it: the node ends up holding the saved lifecycle in the later history, never the one before it. Its replicas are told of the saved one, or still of the one before it where the save was made for forgets alone. |
 | A replica's wait for its node's next schedule (`src/runtime/state_replication/assignment_watch_shuttle_tests.rs`) | `shuttle_a_schedule_racing_a_replicas_round_is_never_missed` installs the schedule of a reset while the replica task runs the round that reads of the reset's new state, through the production wait and the production record of the entity's branch checkpoints. Whether the schedule lands before the task looks at its unit's assignment, while the round runs, before the wait or during it, the task fetches the checkpoint its owner catalogued once. A missed schedule would leave the task waiting, which Shuttle reports as a deadlock. The unit test `a_schedule_installed_while_a_round_runs_starts_the_next_one` holds the production task to the order the check relies on: it looks at the assignment before each round. |
 | A claiming unit's wait for its replicas (`src/runtime/state_replication/replica_confirmation.rs`, `replica_confirmation_shuttle_tests.rs`) | `shuttle_a_replica_that_has_a_claimed_branch_already_ends_the_wait_for_it` races the wait for a claimed branch against a replica that has the branch already and reads the unit's catalog whenever it changes: whether it reads before the wait begins, meanwhile or later, it is asked for its copy and its report ends the wait. `shuttle_a_replica_in_the_place_of_a_lost_one_ends_the_wait_for_a_claimed_branch` races the wait against a schedule that replaces a lost replica: what the lost one reported does not count, and what the new one reports is never missed. `shuttle_a_branch_given_another_state_ends_the_wait_for_its_replicas` races it against a step of the unit that gives the branch another state, after which nobody reports the former one: the report about the unit's next lifecycle has the wait look for the new state in time. `shuttle_a_look_at_the_replicas_never_takes_back_what_a_wait_asks_them` races it against the answer to an offer of the same key while the schedule replaces the replica that had the branch: the answer can still find the former replica and take the mark back that the wait has just set for the new one, and then sets it again. A missed report would leave the unit waiting, which Shuttle reports as a deadlock. |
 | A unit's lifecycle in a later history of its owner (`src/runtime/state_replication/lifecycle_saves_shuttle_tests.rs`) | `shuttle_a_first_lifecycle_saved_as_a_later_owner_history_begins_is_held_and_offered_in_it` and `shuttle_a_lifecycle_saved_as_a_later_owner_history_begins_is_held_and_offered_in_it` race the production save against the production installation of a later history of the same owner, before the node holds any lifecycle of the unit and after it held one: the node ends up holding the saved lifecycle in the later history, and a replica that asks is offered it there. `shuttle_a_lifecycle_stored_as_a_later_owner_history_begins_is_the_one_the_store_keeps` races a save of the unit's loop and one beside it against the same installation and against a replica's question, which has the lifecycle held before stored in the later history: once the save has ended, the store keeps the saved lifecycle, whatever it is asked to keep after that. `shuttle_an_offer_made_as_a_later_owner_history_begins_finds_its_assignment_in_it` races an offer against the same installation: an offer made in the later history finds the unit's assignment in it, so its announcer does not drop it. `shuttle_a_lifecycle_is_announced_to_a_waiting_restore_once_it_can_be_read` races the production save against a restore that waits for a lifecycle: the save announces the lifecycle only once the restore can read it. |

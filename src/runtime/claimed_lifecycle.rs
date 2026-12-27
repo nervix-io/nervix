@@ -68,10 +68,10 @@ mod tests;
 /// the square of what they need. They all settle together with the first save that names the newest
 /// of them.
 ///
-/// Its replicas go on from a save that a claim or forget waits for. They take the claimed key's
-/// state only once a lifecycle names the key. A forget is reported as settled only after those
-/// replicas confirm the saved lifecycle no longer names it, so promotion cannot restore a moved
-/// key and leave the partition transition open.
+/// Its replicas go on from a save that a claim waits for: they take the claimed key's state only
+/// once a lifecycle names the key. They do not go on from one that only forgets wait for. The units
+/// that took the keys over have them on every replica of their own before they ask, so nothing
+/// waits for this unit's replicas to drop them, and they do so with its periodic snapshot.
 pub(super) struct ClaimedLifecycle {
     stored: StoredRevisions,
     /// Whether a claim or a forget began to wait since the last save for them started, so the unit
@@ -79,9 +79,6 @@ pub(super) struct ClaimedLifecycle {
     save_due: bool,
     /// The newest revision a claim waits for, until a stored lifecycle covers it.
     claimed: Option<u64>,
-    /// The newest revision a forget waits for. Unlike a claim alone, it needs an immediate offer
-    /// of the saved lifecycle so the holder's replicas can confirm the key is gone.
-    forgotten: Option<u64>,
     /// The revision that names the newest installed key no input waits for, until a stored one
     /// covers it.
     unawaited: Option<u64>,
@@ -94,7 +91,6 @@ impl ClaimedLifecycle {
             stored: StoredRevisions::new(),
             save_due: false,
             claimed: None,
-            forgotten: None,
             unawaited: None,
         }
     }
@@ -129,10 +125,6 @@ impl ClaimedLifecycle {
     /// Makes a forget, whose key the unit's lifecycle no longer names since `revision`, wait until a
     /// lifecycle of that revision or a newer one is stored.
     pub(super) fn await_forget(&mut self, revision: u64) -> StoredRevision {
-        self.forgotten = Some(match self.forgotten {
-            Some(previous) => previous.max(revision),
-            None => revision,
-        });
         self.await_stored(revision)
     }
 
@@ -162,12 +154,6 @@ impl ClaimedLifecycle {
         if self.claimed.is_some_and(|claimed| claimed <= revision) {
             self.claimed = None;
         }
-        if self
-            .forgotten
-            .is_some_and(|forgotten| forgotten <= revision)
-        {
-            self.forgotten = None;
-        }
         if !self.stored.is_awaited() {
             self.save_due = false;
         }
@@ -175,27 +161,15 @@ impl ClaimedLifecycle {
 
     /// The save the unit starts now, because a claim or a forget began to wait since the last one
     /// started, and who goes on from it. The caller starts it, for all of them.
-    pub(super) fn take_due_save(&mut self) -> Option<LifecycleSaveMode> {
+    pub(super) fn take_due_save(&mut self) -> Option<LifecycleReach> {
         if !std::mem::take(&mut self.save_due) {
             return None;
         }
-        if self.forgotten.is_some() {
-            return Some(LifecycleSaveMode::Forget);
-        }
         if self.awaits_claim() {
-            return Some(LifecycleSaveMode::Replicas);
+            return Some(LifecycleReach::Replicas);
         }
-        Some(LifecycleSaveMode::Node)
+        Some(LifecycleReach::Node)
     }
-}
-
-/// Who receives a lifecycle save, and whether a forget requires its replicas to receive the
-/// stored revision immediately.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum LifecycleSaveMode {
-    Node,
-    Replicas,
-    Forget,
 }
 
 /// The save of a unit's lifecycle that runs beside its loop for its claims and forgets, at most one
@@ -203,8 +177,10 @@ pub(super) enum LifecycleSaveMode {
 ///
 /// It stores the lifecycle, which is what they wait for, and first makes it the lifecycle this node
 /// holds in memory: a unit restarted in the same process continues from that one, and one older
-/// than the store's would keep the store from taking the unit's next lifecycles. A save that settles
-/// a forget is offered as soon as it is stored. Other saves retain their existing offer cadence.
+/// than the store's would keep the store from taking the unit's next lifecycles. It announces
+/// nothing to the unit's replicas: the unit's periodic snapshot and its paced offers do, on their
+/// own cadence. Until then a replica that asks gets the lifecycle this node held for the replicas
+/// before, unless a claim waits for the save.
 #[derive(Default)]
 pub(super) struct ClaimedLifecycleSave {
     running: Option<RunningSave>,
@@ -249,7 +225,7 @@ impl ClaimedLifecycleSave {
 
     /// Starts storing `branches`, the lifecycle of `revision` that the unit has, under `placement`,
     /// with what `transition` says about the partition transition the unit takes part in, for
-    /// whoever `mode` names to go on from. The caller starts one save at a time.
+    /// whoever `reach` names to go on from. The caller starts one save at a time.
     pub(super) fn start(
         &mut self,
         runtime: &Runtime,
@@ -257,7 +233,7 @@ impl ClaimedLifecycleSave {
         revision: u64,
         branches: Vec<BranchSnapshotEntry<Option<BranchKey>>>,
         transition: Option<StoredTransition>,
-        mode: LifecycleSaveMode,
+        reach: LifecycleReach,
     ) {
         debug_assert!(self.running.is_none(), "one save of a lifecycle at a time");
         let waits = CancellationToken::new();
@@ -267,7 +243,7 @@ impl ClaimedLifecycleSave {
             revision,
             branches,
             transition,
-            mode,
+            reach,
             waits.clone(),
         );
         self.running = Some(RunningSave {
@@ -298,7 +274,7 @@ impl ClaimedLifecycleSave {
 }
 
 /// Stores `branches` as the lifecycle that the unit of `placement` has at `revision`, with what
-/// `transition` says about the partition transition the unit takes part in, for whoever `mode`
+/// `transition` says about the partition transition the unit takes part in, for whoever `reach`
 /// names to go on from, until `waits` ends it before it has begun to write.
 ///
 /// The node holds the lifecycle in memory before the store does. A task ended while it waits for
@@ -321,7 +297,7 @@ async fn store_lifecycle(
     revision: u64,
     branches: Vec<BranchSnapshotEntry<Option<BranchKey>>>,
     transition: Option<StoredTransition>,
-    mode: LifecycleSaveMode,
+    reach: LifecycleReach,
     waits: CancellationToken,
 ) -> LifecycleSaveEnd {
     let Some(store) = runtime.inner.state_store.as_deref() else {
@@ -353,11 +329,7 @@ async fn store_lifecycle(
          does not invoke it",
         runtime.replicated_branch_lifecycle(&placement)
     );
-    let held_before_store = match mode {
-        LifecycleSaveMode::Node | LifecycleSaveMode::Forget => LifecycleReach::Node,
-        LifecycleSaveMode::Replicas => LifecycleReach::Replicas,
-    };
-    lifecycle.install_own(&held, &placement.checkpoint_lineage, held_before_store);
+    lifecycle.install_own(&held, &placement.checkpoint_lineage, reach);
     let written = store
         .persist_owned_snapshot(&placement, snapshot, charge)
         .await
@@ -369,20 +341,7 @@ async fn store_lifecycle(
         Err(error) => Err(error),
     };
     match stored {
-        Ok(()) => {
-            if mode == LifecycleSaveMode::Forget {
-                lifecycle.install_own(
-                    &held,
-                    &placement.checkpoint_lineage,
-                    LifecycleReach::Replicas,
-                );
-                runtime.announce_branch_lifecycles();
-                if let Some(offered) = lifecycle.offered() {
-                    runtime.announce_checkpoint(&placement, lifecycle.replication(), offered.lsm());
-                }
-            }
-            LifecycleSaveEnd::Stored { revision }
-        }
+        Ok(()) => LifecycleSaveEnd::Stored { revision },
         Err(error) => LifecycleSaveEnd::Failed(error),
     }
 }

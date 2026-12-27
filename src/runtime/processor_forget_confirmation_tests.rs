@@ -227,6 +227,18 @@ impl Holder {
 
     /// Asks the holder to forget `keys` in one request.
     fn forget(&self, keys: &[&BranchKey]) -> JoinHandle<HolderAnswer> {
+        self.forget_with_confirmation(
+            keys,
+            nervix_interconnect::PartitionForgetConfirmation::Replicated,
+        )
+    }
+
+    /// Asks for a local save while older input waits, or a replica-confirmed settlement.
+    fn forget_with_confirmation(
+        &self,
+        keys: &[&BranchKey],
+        confirmation: nervix_interconnect::PartitionForgetConfirmation,
+    ) -> JoinHandle<HolderAnswer> {
         let mut named = Vec::with_capacity(keys.len());
         for key in keys {
             named.push(PartitionCatalogKey::from(*key));
@@ -234,7 +246,7 @@ impl Holder {
         self.ask(PartitionTransitionRequest::Forget {
             subject: self.unit.subject(),
             keys: named,
-            confirmation: nervix_interconnect::PartitionForgetConfirmation::Replicated,
+            confirmation,
         })
     }
 

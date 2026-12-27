@@ -1392,8 +1392,8 @@ impl MaterializedPartitionMoves {
     }
 
     /// Deletes the rows of `keys` and answers with the wait for a stored revision of the unit's
-    /// state without them, which this node then saves and offers at once. The holder's node waits
-    /// for the assigned replicas before answering the claimant.
+    /// state without them, which this node saves at once. The ordinary snapshot offers the removal
+    /// to replicas; a settling request waits for their confirmation before answering the claimant.
     ///
     /// The wait counts from the revision the state is at now, also when every row had left it
     /// before or came back since: until that is stored too, a crash could bring back a row that was
@@ -1417,7 +1417,7 @@ impl MaterializedPartitionMoves {
         self.holdings
             .leave_once_replicated(revision, |key| state.read().holds_row(&Some(key.clone())));
         let stored = self.stored.wait_for(revision);
-        state.request_offer(revision);
+        state.request_save(revision);
         self.saved(runtime, state.read()).await;
         deleted.map(|()| stored)
     }

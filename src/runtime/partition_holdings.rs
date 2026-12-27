@@ -909,11 +909,23 @@ impl HoldingsTracker {
 
     /// Drops `keys`, which this unit no longer holds, and reports whether it counted any of them.
     pub(super) fn withdraw(&mut self, keys: &[BranchKey]) -> bool {
+        let mut published: Option<UnitHoldings> = None;
         let mut counted = false;
         for key in keys {
-            if self.misplaced.remove(&key.fingerprint()).is_some() {
+            let fingerprint = key.fingerprint();
+            if self.misplaced.remove(&fingerprint).is_some() {
                 counted = true;
+                if self.unreplicated.is_some() {
+                    let holdings = published.get_or_insert_with(|| {
+                        UnitHoldings::clone(&self.publication.published.load())
+                    });
+                    holdings.misplaced.remove(&fingerprint);
+                }
             }
+        }
+        if let Some(holdings) = published {
+            self.publication.publish(holdings);
+            return false;
         }
         counted
     }
@@ -1927,7 +1939,7 @@ mod tests {
     /// Ending another key while a forget waits for replicas removes that key from the published
     /// holdings immediately, without making the forgotten key disappear before replication.
     #[test]
-    fn an_ordinary_removal_stays_visible_during_a_pending_forget() {
+    fn an_ordinary_removal_is_withdrawn_during_a_pending_forget() {
         let runtime = Runtime::new();
         let publication = publish_holding_unit(&runtime);
         let mut tracker = HoldingsTracker {
