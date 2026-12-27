@@ -443,6 +443,7 @@ impl SyncedServer {
                     &relay,
                     &services,
                     &batch,
+                    self.runtime.executor(),
                     OwnerEntry::Produced,
                 )
                 .await
