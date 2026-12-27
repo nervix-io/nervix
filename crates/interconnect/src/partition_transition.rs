@@ -306,11 +306,13 @@ pub enum KeyTakeover {
     Pending,
 }
 
-/// The admitted origin of a retained copy, used to select the newest installed claimant when
-/// several topology changes occur before a previous holder has forgotten its copy.
+/// The admitted origin and same-epoch standing of a retained copy, used to select the newest
+/// installed claimant when several topology changes occur before a previous holder has forgotten
+/// its copy or when a key became active in two partitions during the same epoch.
 #[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PartitionKeyLocation {
     pub origin: Option<nervix_models::InheritedPartitionOrigin>,
+    pub standing: nervix_models::InheritedCopyStanding,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
@@ -745,6 +747,19 @@ mod properties {
                 Ok(PartitionTransitionAnswer::Located(Some(
                     PartitionKeyLocation {
                         origin: self.origin(),
+                        standing: nervix_models::InheritedCopyStanding::Retained,
+                    },
+                ))),
+                Ok(PartitionTransitionAnswer::Located(Some(
+                    PartitionKeyLocation {
+                        origin: self.origin(),
+                        standing: nervix_models::InheritedCopyStanding::Begun,
+                    },
+                ))),
+                Ok(PartitionTransitionAnswer::Located(Some(
+                    PartitionKeyLocation {
+                        origin: self.origin(),
+                        standing: nervix_models::InheritedCopyStanding::Claimed,
                     },
                 ))),
                 Ok(PartitionTransitionAnswer::Claim(

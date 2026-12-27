@@ -25,7 +25,8 @@
 
 use std::collections::BTreeMap;
 
-use nervix_branches::EpochLifetimes;
+use nervix_branches::{EpochLifetimes, inherited_copy_standing};
+use nervix_models::InheritedCopyStanding;
 
 use super::{confirmation::OwnersWord, copy_home::KeyInUse, *};
 use crate::runtime::partition_claims::{GivenKey, KeyPartitionTarget};
@@ -205,7 +206,14 @@ impl OwnerTransition {
             runtime,
             partition_key(subject),
             &unit,
-            registry.branches().map(|(key, _)| Some(key.clone())),
+            registry.snapshot_entries().into_iter().map(|entry| {
+                let standing = inherited_copy_standing(
+                    entry.key.inherited_origin().map(|origin| origin.epoch),
+                    entry.incarnation,
+                    entry.claimed_in,
+                );
+                (Some(entry.key), standing)
+            }),
             given,
         );
         let mut catalogs = BTreeMap::new();
@@ -433,7 +441,8 @@ impl OwnerTransition {
     /// finds the branch here.
     pub(super) fn claimed_from_catalog(&mut self, key: &BranchKey) {
         if !self.unit.shows_place_here(key) {
-            self.holdings.hold_unplaced(key);
+            self.holdings
+                .hold_unplaced(key, InheritedCopyStanding::Claimed);
             self.holdings.publish(0, 0);
         }
     }
