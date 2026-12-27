@@ -366,7 +366,7 @@ Feature: Statements finish while the leader observes a topic their graph nodes f
     When these Plexus commands begin executing in the background
       """
       BEGIN;
-      ALTER CLIENT source SET CONFIG { 'client.id' = 'replaced' };
+      ALTER KAFKA CLIENT source SET CONFIG { 'client.id' = 'replaced' };
       CREATE KAFKA TOPIC EMITTER copies FROM orders INSTANCES PER PARTITION
         TO destination TOPIC 'copies_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
