@@ -44,8 +44,9 @@ use nervix_interconnect::{
     RemoteOperationSubject, UnitHoldingsRevision, UnitPartitionHoldings,
 };
 use nervix_models::{
-    BranchKeyFingerprint, DomainName, DomainNodeUnitRef, HolderStart, ModelKind, NodeUnitRef,
-    ParametrizerName, PartitionEpochNumber, RelayName, RemoteBranchKey, Unit, UnitPartitionCounts,
+    BranchKeyFingerprint, DomainName, DomainNodeUnitRef, HolderStart, InheritedCopyStanding,
+    ModelKind, NodeUnitRef, ParametrizerName, PartitionEpochNumber, RelayName, RemoteBranchKey,
+    Unit, UnitPartitionCounts,
 };
 use nervix_primitives::{
     collections::DashMap,
@@ -96,6 +97,8 @@ pub(super) type MisplacedKeys = GenericOrdMap<BranchKeyFingerprint, MisplacedKey
 pub(super) struct MisplacedKey {
     /// The key as the unit has it, with the origin of the last record the unit had of it.
     pub(super) key: BranchKey,
+    /// How this unit came to hold the copy in its origin's partition epoch.
+    pub(super) standing: InheritedCopyStanding,
     pub(super) target: KeyPartitionTarget,
 }
 
@@ -664,7 +667,7 @@ impl HoldingsTracker {
         runtime: &Runtime,
         unit: DomainNodeUnitRef,
         transition: &UnitPartitionTransition,
-        held: impl IntoIterator<Item = Option<BranchKey>>,
+        held: impl IntoIterator<Item = (Option<BranchKey>, InheritedCopyStanding)>,
     ) -> Self {
         Self::begin_with_given(runtime, unit, transition, held, std::iter::empty())
     }
@@ -685,11 +688,11 @@ impl HoldingsTracker {
         runtime: &Runtime,
         unit: DomainNodeUnitRef,
         transition: &UnitPartitionTransition,
-        held: impl IntoIterator<Item = Option<BranchKey>>,
+        held: impl IntoIterator<Item = (Option<BranchKey>, InheritedCopyStanding)>,
         given: impl IntoIterator<Item = (BranchKey, GivenKey)>,
     ) -> Self {
         let mut misplaced = MisplacedKeys::new();
-        for key in held {
+        for (key, standing) in held {
             if !transition.misplaces(&key) {
                 continue;
             }
@@ -704,6 +707,7 @@ impl HoldingsTracker {
                     concrete.fingerprint(),
                     MisplacedKey {
                         key: concrete.clone(),
+                        standing,
                         target,
                     },
                 );
@@ -782,11 +786,12 @@ impl HoldingsTracker {
 
     /// Notes that the unit holds `key` for whichever unit gets the next input of it. That can be
     /// this one, whose input then confirms the key here.
-    pub(super) fn hold_unplaced(&mut self, key: &BranchKey) {
+    pub(super) fn hold_unplaced(&mut self, key: &BranchKey, standing: InheritedCopyStanding) {
         self.misplaced.insert(
             key.fingerprint(),
             MisplacedKey {
                 key: key.clone(),
+                standing,
                 target: KeyPartitionTarget::Unknown,
             },
         );
@@ -1214,6 +1219,7 @@ impl Runtime {
                     holdings.misplaced.get(&fingerprint).map(|held| {
                         nervix_interconnect::PartitionKeyLocation {
                             origin: held.key.inherited_origin(),
+                            standing: held.standing,
                         }
                     }),
                 ))
@@ -1814,7 +1820,8 @@ mod tests {
     };
     use nervix_models::{
         CheckpointLineage, ClusterSchedule, DomainName, DomainNodeRef, DomainNodeUnitRef,
-        FieldName, ModelKind, ModelName, NodeRef, ParametrizerName, PartitionEpochNumber, Unit,
+        FieldName, InheritedCopyStanding, ModelKind, ModelName, NodeRef, ParametrizerName,
+        PartitionEpochNumber, Unit,
     };
     use nervix_primitives::sync::mpsc;
     use nervix_recovery::NoReceiver as _;
@@ -1899,7 +1906,7 @@ mod tests {
         let first = branch_key("first");
         let second = branch_key("second");
         for key in [&forgotten, &first, &second] {
-            tracker.hold_unplaced(key);
+            tracker.hold_unplaced(key, InheritedCopyStanding::Begun);
         }
         tracker.publish(0, 0);
         tracker.leave_once_replicated(12, |key| key != &forgotten);
@@ -1956,8 +1963,8 @@ mod tests {
         };
         let forgotten = branch_key("forgotten");
         let ordinary = branch_key("ordinary");
-        tracker.hold_unplaced(&forgotten);
-        tracker.hold_unplaced(&ordinary);
+        tracker.hold_unplaced(&forgotten, InheritedCopyStanding::Begun);
+        tracker.hold_unplaced(&ordinary, InheritedCopyStanding::Begun);
         tracker.publish(0, 0);
         tracker.leave_once_replicated(12, |key| key != &forgotten);
 
@@ -2244,9 +2251,15 @@ mod tests {
             unit,
             &transition,
             [
-                Some(settled_here.clone()),
-                Some(from_previous_epoch.clone()),
-                Some(settled_elsewhere.clone()),
+                (Some(settled_here.clone()), InheritedCopyStanding::Retained),
+                (
+                    Some(from_previous_epoch.clone()),
+                    InheritedCopyStanding::Retained,
+                ),
+                (
+                    Some(settled_elsewhere.clone()),
+                    InheritedCopyStanding::Retained,
+                ),
             ],
             [(from_previous_epoch.clone(), given)],
         );

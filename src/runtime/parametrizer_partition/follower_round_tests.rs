@@ -357,9 +357,10 @@ pub(super) fn owner_from(
         key,
         last_ingestion,
         incarnation,
+        claimed_in,
     } in stored.entries
     {
-        owner.restore_entry(ordered(&key), last_ingestion, incarnation);
+        owner.restore_entry(ordered(&key), last_ingestion, incarnation, claimed_in);
     }
     owner.registry.set_version(stored.version);
     owner.table.version = stored.version;

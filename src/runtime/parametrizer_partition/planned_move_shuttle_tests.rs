@@ -217,7 +217,12 @@ impl MovingPartition {
         let mut next = Self::owner();
         for entry in decode_branch_lru_snapshot(&copied.payload).expect("the copy decodes") {
             let key = entry.key.expect("a partition's branches have keys");
-            next.restore_entry(ordered(&key), entry.last_ingestion, entry.incarnation);
+            next.restore_entry(
+                ordered(&key),
+                entry.last_ingestion,
+                entry.incarnation,
+                entry.claimed_in,
+            );
         }
         next.registry.set_version(copied.lsm);
         next.table.version = copied.lsm;
@@ -423,7 +428,12 @@ impl SwitchingPartition {
         };
         let mut next = Self::owner(&epoch_2);
         for entry in entries {
-            next.restore_entry(ordered(&entry.key), entry.last_ingestion, entry.incarnation);
+            next.restore_entry(
+                ordered(&entry.key),
+                entry.last_ingestion,
+                entry.incarnation,
+                entry.claimed_in,
+            );
         }
         next.registry.set_version(version);
         next.table.version = version;

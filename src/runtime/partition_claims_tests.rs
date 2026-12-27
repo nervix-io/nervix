@@ -1206,6 +1206,7 @@ async fn a_third_partitions_lookup_does_not_forget_a_lower_epoch_copy_belonging_
                             epoch: epoch_1,
                             unit: holder_old,
                         }),
+                        standing: nervix_models::InheritedCopyStanding::Retained,
                     }))
                 }
                 PartitionTransitionRequest::Locate { subject, .. }
@@ -1217,6 +1218,7 @@ async fn a_third_partitions_lookup_does_not_forget_a_lower_epoch_copy_belonging_
                             epoch: epoch_2,
                             unit: holder_newer,
                         }),
+                        standing: nervix_models::InheritedCopyStanding::Retained,
                     }))
                 }
                 PartitionTransitionRequest::Locate { .. } => {

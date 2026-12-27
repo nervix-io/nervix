@@ -1040,11 +1040,6 @@ pub(super) enum PartitionClaimError {
     TopologyChanged { entity: NodeRef },
     #[error("locating a retained key of {entity:?} could not obtain bounded memory")]
     LookupAdmission { entity: NodeRef },
-    #[error("units of {entity:?} hold indistinguishable copies of key {fingerprint}")]
-    AmbiguousHolders {
-        entity: NodeRef,
-        fingerprint: BranchKeyFingerprint,
-    },
     #[error("unit {unit:?} of {entity:?} has no owner in the installed schedule")]
     UnitUnowned { entity: NodeRef, unit: Unit },
     #[error("the owner of unit {unit:?} of {entity:?} did not answer")]
@@ -1803,18 +1798,6 @@ impl Runtime {
                 }
                 RemoteOperationFailure::Failed { .. } => ClaimStepWait::Never,
             },
-            PartitionClaimError::AmbiguousHolders { .. } => {
-                // Any unit of the entity may hold a copy of the key, so the step waits for what
-                // any of them publishes.
-                let Some(execution) = self.inner.executions.get(domain) else {
-                    // No revision of the domain is installed here: the next one names the units.
-                    return ClaimStepWait::Revision;
-                };
-                let Some(node) = execution.revision.nodes.get(entity) else {
-                    return ClaimStepWait::Revision;
-                };
-                ClaimStepWait::Holders(node.units.keys().copied().collect())
-            }
             PartitionClaimError::HolderTable { .. } => ClaimStepWait::Table,
             PartitionClaimError::OwnerLost { .. }
             | PartitionClaimError::LookupAdmission { .. }

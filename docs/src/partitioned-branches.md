@@ -661,8 +661,24 @@ Keys then move one at a time, when they are needed:
   topology changes (including a lingering unit such as the original single partition after a topic
   grows from 1 to 4 to 8 partitions), keep their existing keys without accepting new placements or
   requiring a branch-limit share, remain included in key lookup, branch-listing checks, state
-  table reads and transition retirement, and a claim takes the newest copy of the key. The outdated
-  copies in other units are forgotten with it, the oldest first.
+  table reads and transition retirement, and a claim takes the newest copy of the key.
+- When a topic grows a second time while a key is active in both its former and its new partition
+  from the first growth, both copies carry the same partition epoch. Rather than waiting for one
+  copy to expire, the lookup ranks same-epoch copies by their **standing** in that epoch —
+  **claimed** ahead of **begun** ahead of **retained** — with the higher partition number as a
+  final deterministic tie-breaker:
+  - A copy that its unit **claimed** from another partition during that epoch outranks one that
+    **begun** afresh in that epoch (the case where a newer record moved the branch after the first
+    growth and an older record later began a fresh branch in the former partition).
+  - A copy that **begun** afresh in that epoch outranks one that its unit **retained** in place from
+    an earlier epoch (the case where an older record confirmed the former partition first and a
+    newer record began a fresh branch in the new partition).
+  In both cases the third partition continues immediately from the new-partitioning branch of the
+  first growth, and the parametrizer partition, every processor and every materialized relay apply
+  this same rule. The outdated copy (and any older copies in other units) stays in its holder until
+  the third partition and its replicas hold the chosen copy, and is then forgotten in oldest-first
+  order — unless an older record has already confirmed that copy in the new epoch, in which case
+  the holder keeps it. No record is refused, lost or emitted again because of the other copy.
 - When a topic grew, the external partition that a key has left can still hold older records of it.
   Such a record waits until the key's new partition has the branch. Then it begins a branch of its
   own in the former partition. See [Older Records Of A Moved

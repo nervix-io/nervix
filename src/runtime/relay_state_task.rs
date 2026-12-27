@@ -718,10 +718,7 @@ impl RelayStateRun {
             let branch = Some(claimed.key.clone());
             // The unit can hold a row of the key from before another unit took the key over.
             self.take_origin(&branch)?;
-            if let Err(error) = self
-                .state
-                .update_last_by_timestamp(&branch, claimed.row.clone())
-            {
+            if let Err(error) = self.state.install_claimed_row(&branch, claimed.row.clone()) {
                 warn!(
                     domain = self.domain.as_str(),
                     relay = self.relay.as_str(),
@@ -899,7 +896,7 @@ impl Runtime {
                         transition,
                         saves: runtime.relay_saves(state.read()),
                     };
-                    Some(state.read().with_held_keys(|held| {
+                    Some(state.read().with_held_standings(|held| {
                         MaterializedPartitionMoves::begin(
                             &runtime,
                             moving,

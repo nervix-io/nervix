@@ -508,6 +508,13 @@
           "run": ["grown-topic", "--nodes", "3"]
         },
         {
+          "id": "second-growth",
+          "shard": 2,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Branch Ownership 26; budget estimated before the first CI measurement",
+          "run": ["second-growth", "--nodes", "3"]
+        },
+        {
           "id": "twice-grown-topic",
           "shard": 2,
           "budget_minutes": 12,

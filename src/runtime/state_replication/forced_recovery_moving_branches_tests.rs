@@ -278,6 +278,7 @@ impl TakeOver {
                     key: Some((*tenant).clone()),
                     last_ingestion: Timestamp::from_unix_nanos(1),
                     incarnation: 1,
+                    claimed_in: None,
                 },
                 claimed_copy: claimed_copy.map(Arc::new),
                 given: None,

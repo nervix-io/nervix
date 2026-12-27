@@ -194,6 +194,7 @@ impl ChangingRelay {
                 _identity: None,
                 branch: Some(key),
                 row,
+                standing: Default::default(),
             });
         }
         let container =
