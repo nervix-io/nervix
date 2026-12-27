@@ -250,6 +250,8 @@ pub(super) struct ProcessorBranchHandoff {
     pub(super) key: Option<BranchKey>,
     pub(super) restored_at: Timestamp,
     pub(super) incarnation: u64,
+    /// The partition epoch in which the unit last took this branch over from another unit, if any.
+    pub(super) claimed_in: Option<nervix_models::PartitionEpochNumber>,
     /// See [`ProcessorBranchTask::claimed_copy`].
     pub(super) claimed_copy: Option<Arc<ClaimedCopy>>,
     pub(super) pending_materialized: VecDeque<PendingMaterializedBatch>,
@@ -1928,6 +1930,7 @@ async fn finalize_processor_branch(finalization: ProcessorBranchFinalization) {
                 key: branch.key.clone(),
                 restored_at,
                 incarnation,
+                claimed_in: None,
                 claimed_copy,
                 pending_materialized,
             };
@@ -2176,7 +2179,7 @@ pub(super) async fn handoff_all_processor_branches(
 ) -> Vec<ProcessorBranchHandoff> {
     let processor = processor.into();
     let mut handoffs = Vec::new();
-    for (key, entry) in instances.drain() {
+    for (key, claimed_in, entry) in instances.drain_with_claimed_in() {
         runtime.observe_branch_removed(domain, parametrizer, &key, None);
         let task = match entry.as_ref() {
             ProcessorBranchSlot::Live(task) => task,
@@ -2187,6 +2190,7 @@ pub(super) async fn handoff_all_processor_branches(
                     key,
                     restored_at: released.last_activity,
                     incarnation: released.incarnation,
+                    claimed_in,
                     claimed_copy: released.claimed_copy.clone(),
                     pending_materialized: VecDeque::new(),
                 });
@@ -2206,7 +2210,8 @@ pub(super) async fn handoff_all_processor_branches(
             runtime.graceful_task_stop(),
         )
         .await;
-        if let Some(handoff) = handoff {
+        if let Some(mut handoff) = handoff {
+            handoff.claimed_in = claimed_in;
             handoffs.push(handoff);
         }
     }

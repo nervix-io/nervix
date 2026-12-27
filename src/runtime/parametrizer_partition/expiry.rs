@@ -455,7 +455,6 @@ impl ParametrizerPartition {
         rounds: impl IntoIterator<Item = (AskedBranch, AskedBranch)>,
     ) -> SettledBranches {
         let mut changes = Vec::new();
-        let mut removed = Vec::new();
         let mut moving = Vec::new();
         let mut unheard = false;
         for (before, now) in rounds {
@@ -473,6 +472,7 @@ impl ParametrizerPartition {
                 DrainingBranch::Drained => {
                     let may_go_on = self.may_have_given_away(&branch.key);
                     self.registry.remove(&branch.key);
+                    self.withdraw_holdings(std::slice::from_ref(&branch.key));
                     self.table.remove(&branch.key);
                     Self::push_removal(
                         &mut changes,
@@ -480,7 +480,6 @@ impl ParametrizerPartition {
                         branch.incarnation,
                         may_go_on,
                     );
-                    removed.push(branch.key.clone());
                     // Rows of the branch can have reached a session after its node was told of the
                     // drain, when the node that sent them heard of it later. By now all have.
                     self.ended.push(branch);
@@ -491,7 +490,6 @@ impl ParametrizerPartition {
             }
         }
         let removal = (!changes.is_empty()).then(|| {
-            self.withdraw_holdings(&removed);
             self.sync_held_branches();
             self.publish_changes(changes)
         });

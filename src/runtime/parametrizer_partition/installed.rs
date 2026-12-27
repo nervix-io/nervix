@@ -36,12 +36,24 @@ pub(in crate::runtime) struct InstalledPartitions<K> {
 impl<K: Clone + Eq + Hash> Default for InstalledPartitions<K> {
     fn default() -> Self {
         Self {
-            published: ArcSwap::from_pointee(Services::default()),
+            published: ArcSwap::from_pointee(Self::empty_services()),
         }
     }
 }
 
 impl<K: Clone + Eq + Hash> InstalledPartitions<K> {
+    /// An empty services map. Under `shuttle`, uses a fixed hash seed so every replay of a
+    /// schedule visits and drops installed partition services in the exact same order.
+    fn empty_services() -> Services<K> {
+        #[cfg(feature = "shuttle")]
+        {
+            Services::with_hasher(ahash::RandomState::with_seeds(0, 0, 0, 0))
+        }
+        #[cfg(not(feature = "shuttle"))]
+        {
+            Services::default()
+        }
+    }
     #[cfg_attr(
         nervix_lint,
         nervix::context(

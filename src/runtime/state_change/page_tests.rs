@@ -545,6 +545,7 @@ fn holdings(keys: impl IntoIterator<Item = BranchKey>) -> UnitHoldings {
             .map(|key| {
                 let misplaced = MisplacedKey {
                     key: key.clone(),
+                    standing: nervix_models::InheritedCopyStanding::Retained,
                     target: KeyPartitionTarget::Known(Unit::partition(1)),
                 };
                 (key.fingerprint(), misplaced)

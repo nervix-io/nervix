@@ -373,12 +373,13 @@ impl Runtime {
                 key,
                 last_ingestion,
                 incarnation,
+                claimed_in,
             } in former.registry.snapshot_entries()
             {
                 let Some(key) = owner.table.ordered(key) else {
                     return Err(Report::new(BranchOwnershipError::Restore));
                 };
-                owner.restore_entry(key, last_ingestion, incarnation);
+                owner.restore_entry(key, last_ingestion, incarnation, claimed_in);
             }
             owner.finish_restore(former.registry.version());
             if former.transition_epoch() != transition {
@@ -408,6 +409,7 @@ impl Runtime {
                     key,
                     last_ingestion,
                     incarnation,
+                    claimed_in,
                 } = &branch.lifetime;
                 let key = key
                     .clone()
@@ -415,7 +417,7 @@ impl Runtime {
                 let Some(key) = owner.table.ordered(key) else {
                     return Err(Report::new(BranchOwnershipError::Restore));
                 };
-                owner.restore_entry(key, *last_ingestion, *incarnation);
+                owner.restore_entry(key, *last_ingestion, *incarnation, *claimed_in);
             }
             owner.finish_restore(lsm);
             owner.last_persisted_lsm = lsm;

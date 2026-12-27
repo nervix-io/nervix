@@ -443,8 +443,9 @@ pub use partition_epoch::{
 };
 pub use partition_topology::{
     ExternalPartition, ExternalPartitionAssignment, ExternalPartitionRead, ExternalPartitionSet,
-    InheritedPartitionLayout, InheritedPartitionOrigin, PartitionSourceFingerprint,
-    PartitionTopology, PartitionTopologySnapshot, SourcePartitionObservation,
+    InheritedCopyStanding, InheritedPartitionLayout, InheritedPartitionOrigin,
+    PartitionSourceFingerprint, PartitionTopology, PartitionTopologySnapshot,
+    SourcePartitionObservation,
 };
 pub use placement::{
     AlterPlacement, AlterPlacementError, AlterPlacementOperation, CreatePlacement, NodePolicy,

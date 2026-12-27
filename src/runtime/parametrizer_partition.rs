@@ -454,6 +454,7 @@ impl ParametrizerPartition {
                 key: Some(entry.key),
                 last_ingestion: entry.last_ingestion,
                 incarnation: entry.incarnation,
+                claimed_in: entry.claimed_in,
             })
             .collect::<Vec<_>>();
         // A claim takes a key over into the registry, which is one state of the whole partition,
@@ -488,9 +489,15 @@ impl ParametrizerPartition {
         key: OrderedBranchKey,
         last_ingestion: Timestamp,
         incarnation: u64,
+        claimed_in: Option<PartitionEpochNumber>,
     ) {
-        self.registry
-            .insert_restored(key.key().clone(), last_ingestion, incarnation, ());
+        self.registry.insert_restored_claimed(
+            key.key().clone(),
+            last_ingestion,
+            incarnation,
+            claimed_in,
+            (),
+        );
         self.table.restore(key, incarnation);
         self.sync_held_branches();
     }
@@ -685,8 +692,14 @@ impl ParametrizerPartition {
         if let Some(retired) = retire {
             self.retire(vec![retired], &mut changes);
         }
-        self.registry
-            .insert_restored(key.clone(), last_activity, incarnation, ());
+        let claimed_in = key.inherited_origin().map(|origin| origin.epoch);
+        self.registry.insert_restored_claimed(
+            key.clone(),
+            last_activity,
+            incarnation,
+            claimed_in,
+            (),
+        );
         self.registry.set_version(
             self.registry
                 .version()
@@ -1666,6 +1679,7 @@ impl Runtime {
             // Another service can take this one's place meanwhile.
             drop(service);
             nervix_primitives::select! {
+                biased;
                 () = branch.ends() => return,
                 () = branch.lives() => return,
                 _ = changes.changed() => {}

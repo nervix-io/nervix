@@ -626,6 +626,7 @@ impl RunningJunctions {
             key: Some(branch),
             last_ingestion: self.now(),
             incarnation: INCARNATION,
+            claimed_in: None,
         };
         let list = PersistedRuntimeStateEntry {
             lineage: CheckpointLineage::new(0),
