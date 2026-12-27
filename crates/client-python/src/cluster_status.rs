@@ -1,9 +1,12 @@
-//! Python access to what a cluster status says of the node that answered it.
+//! Python access to what a cluster status says of the node that answered it and the cluster
+//! schedule.
 //!
 //! Layer: edges.
-//! - **Owns.** The independently retained Python status and the refused graphs it names.
+//! - **Owns.** The independently retained Python status, its refused graphs, and its
+//!   under-replicated stateful units.
 //! - **Depends on.** The shared host status and PyO3.
-//! - **Must not know.** Command text, or how a node loads its graphs.
+//! - **Must not know.** Command text, how a node loads its graphs, or how the scheduler places
+//!   units.
 
 #![cfg_attr(
     nervix_lint,
@@ -13,12 +16,15 @@
 use nervix_client_host as host;
 use pyo3::prelude::*;
 
+use crate::enums::InspectionUnitKind;
+
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<ClusterStatus>()?;
-    module.add_class::<RefusedGraphs>()
+    module.add_class::<RefusedGraphs>()?;
+    module.add_class::<UnderReplicatedUnit>()
 }
 
-/// What a cluster status says of the node that answered it.
+/// What a cluster status says of the node that answered it and the cluster schedule.
 #[pyclass(frozen, module = "nervix_client")]
 pub(crate) struct ClusterStatus {
     owner: host::ClusterStatus,
@@ -54,6 +60,20 @@ impl ClusterStatus {
         })
     }
 
+    /// Every scheduled stateful unit that currently has fewer assigned replicas than the cluster
+    /// asks for, in domain, entity, and unit order.
+    #[getter]
+    fn under_replicated_units(&self) -> PyResult<Vec<UnderReplicatedUnit>> {
+        crate::errors::guarded_value(None, || {
+            self.owner
+                .under_replicated_units()
+                .iter()
+                .cloned()
+                .map(|unit| UnderReplicatedUnit { unit })
+                .collect()
+        })
+    }
+
     #[getter]
     fn json(&self) -> PyResult<&str> {
         crate::errors::guarded_value(None, || self.owner.json())
@@ -84,5 +104,50 @@ impl RefusedGraphs {
     #[getter]
     fn reason(&self) -> PyResult<&str> {
         crate::errors::guarded_value(None, || self.refused.reason.as_str())
+    }
+}
+
+/// One scheduled stateful unit that currently has fewer assigned replicas than the cluster asks
+/// for.
+#[pyclass(frozen, module = "nervix_client")]
+struct UnderReplicatedUnit {
+    unit: host::UnderReplicatedUnit,
+}
+
+#[pymethods]
+impl UnderReplicatedUnit {
+    #[getter]
+    fn domain(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.unit.domain())
+    }
+
+    #[getter]
+    fn entity_kind(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.unit.entity_kind())
+    }
+
+    #[getter]
+    fn entity(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.unit.entity())
+    }
+
+    #[getter]
+    fn unit_kind(&self) -> PyResult<InspectionUnitKind> {
+        crate::errors::guarded_value(None, || self.unit.unit_kind().into())
+    }
+
+    #[getter]
+    fn unit_index(&self) -> PyResult<Option<u64>> {
+        crate::errors::guarded_value(None, || self.unit.unit_index())
+    }
+
+    #[getter]
+    fn replicas(&self) -> PyResult<u32> {
+        crate::errors::guarded_value(None, || self.unit.replicas())
+    }
+
+    #[getter]
+    fn requested_replicas(&self) -> PyResult<u32> {
+        crate::errors::guarded_value(None, || self.unit.requested_replicas())
     }
 }

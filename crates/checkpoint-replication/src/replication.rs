@@ -640,6 +640,13 @@ impl CheckpointReplication {
         }
     }
 
+    /// Wake every task currently waiting in [`Self::wait_until`], for example after an assignment
+    /// change lowered the required replica count so an already-waiting caller can re-evaluate its
+    /// predicate without waiting for another replica report.
+    pub fn wake_waiters(&self) {
+        self.shared.progressed.notify_waiters();
+    }
+
     /// Read what the replicas reported holding. The read runs under this placement's lock, so it
     /// stays short.
     #[cfg_attr(

@@ -610,9 +610,10 @@ impl StateReplicationRouting {
                 continue;
             }
             let replicas = || {
-                local_node_id
-                    .and_then(|local| route.owned_replicas(local))
-                    .unwrap_or_default()
+                let Some(local) = local_node_id else {
+                    return BTreeSet::new();
+                };
+                route.owned_replicas(local).unwrap_or_default()
             };
             let announcers = match state.as_ref() {
                 ReplicatedState::KafkaOffset(positions) => {
