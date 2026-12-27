@@ -36,7 +36,7 @@ use std::collections::VecDeque;
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
-use nervix_branches::ClaimOrigin;
+use nervix_branches::{ClaimOrigin, inherited_copy_standing};
 use nervix_execution::CapacityWaits;
 use nervix_interconnect::{
     PartitionClaimOutcome, PartitionClaimSubject, PartitionReleaseTime, ReleasedBranch,
@@ -476,7 +476,18 @@ impl ProcessorPartitionMoves {
             runtime,
             unit,
             &transition,
-            entries.iter().map(|entry| entry.key.clone()),
+            entries.iter().map(|entry| {
+                let standing = inherited_copy_standing(
+                    entry
+                        .key
+                        .as_ref()
+                        .and_then(BranchKey::inherited_origin)
+                        .map(|origin| origin.epoch),
+                    entry.incarnation,
+                    entry.claimed_in,
+                );
+                (entry.key.clone(), standing)
+            }),
         );
         // The keys of an inherited parametrizer have no partition of their own to compare: each is
         // located when its first input asks for it, which finds a holder that still names it.
@@ -1744,6 +1755,7 @@ impl ProcessorPartitionMoves {
                 }
                 match built {
                     Ok(prepared) => {
+                        let claimed_in = instances.claimed_in_of(&Some(key.clone()));
                         install_built_branch(
                             context,
                             template,
@@ -1751,6 +1763,7 @@ impl ProcessorPartitionMoves {
                             &key,
                             incarnation,
                             last_activity,
+                            claimed_in,
                             prepared,
                         );
                         return self.locate(context, template, instances, key, copies, offer);
@@ -1772,6 +1785,7 @@ impl ProcessorPartitionMoves {
                         &key,
                         incarnation,
                         last_activity,
+                        key.inherited_origin().map(|origin| origin.epoch),
                         prepared.claimed_from(origin),
                     );
                     self.claimant.claim_installed(&key);
@@ -1960,6 +1974,7 @@ fn install_built_branch(
     key: &BranchKey,
     incarnation: u64,
     last_activity: Timestamp,
+    claimed_in: Option<PartitionEpochNumber>,
     mut prepared: PreparedProcessorBranch,
 ) {
     let branch = Some(key.clone());
@@ -1973,10 +1988,11 @@ fn install_built_branch(
         &ModelName::from(&template.owner.node.identifier),
     );
     let task = prepared.start(VecDeque::new());
-    instances.insert_restored(
+    instances.insert_restored_claimed(
         branch.clone(),
         last_activity,
         incarnation,
+        claimed_in,
         ProcessorBranchSlot::Live(task),
     );
     if instances.version() < incarnation {

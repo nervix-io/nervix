@@ -346,7 +346,7 @@ impl TestBranchPartition {
             .expect("the test partition is owned by this node");
         let mut version = owner.registry.version();
         for (key, incarnation) in branches {
-            owner.restore_entry(ordered(&key), at(0), incarnation);
+            owner.restore_entry(ordered(&key), at(0), incarnation, None);
             // The decision that began a lifetime gave it its number, so the owner decided at least
             // that much.
             version = version.max(incarnation);

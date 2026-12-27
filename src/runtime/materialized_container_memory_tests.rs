@@ -143,6 +143,7 @@ fn identities_of(keys: &[Option<BranchKey>]) -> SealedRecordIdentities {
         identities.push(SealedRecordIdentity {
             branch: BranchKey::to_remote_key(key),
             watermarks: RuntimeRecordMetadata::test().to_remote(),
+            standing: Default::default(),
         });
     }
     SealedRecordIdentities { identities }

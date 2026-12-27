@@ -64,6 +64,7 @@ fn indexed_records(
             _identity: None,
             branch: Some(tenant_branch(&tenant(index))),
             row: test_runtime_row([("index".to_string(), RuntimeValue::I64(test_index(index)))]),
+            standing: Default::default(),
         });
     }
     records
@@ -269,6 +270,7 @@ async fn a_container_in_memory_declares_what_its_opening_keeps() {
                 "payload".to_string(),
                 RuntimeValue::String("p".repeat(200 * 1024)),
             )]),
+            standing: Default::default(),
         });
     }
     let schema = records[0].row.arrow_schema();
@@ -609,12 +611,18 @@ fn bolero_materialized_archive_columns_preserve_the_exact_schema_and_rows() {
                     low.max(high),
                 ),
             });
+            let standings = [
+                nervix_models::InheritedCopyStanding::Retained,
+                nervix_models::InheritedCopyStanding::Begun,
+                nervix_models::InheritedCopyStanding::Claimed,
+            ];
             let records = (0..2)
                 .map(|index| MaterializedGenerationRecord {
                     _identity: None,
                     branch: Some(tenant_branch(if index == 0 { "alpha" } else { "beta" })),
                     row: RuntimeRow::new(batch.clone(), index, metadata.clone())
                         .assured("row exists"),
+                    standing: standings[arbitrary.entropy().index(nonzero_ext::nonzero!(3usize))],
                 })
                 .collect();
             let generation = MaterializedGeneration::new(
@@ -846,6 +854,7 @@ fn wide_generation() -> MaterializedGeneration {
                 _identity: None,
                 branch: Some(tenant_branch(&format!("tenant-{index:02}"))),
                 row,
+                standing: Default::default(),
             }
         })
         .collect::<Vec<_>>();
@@ -875,6 +884,7 @@ async fn admitted_handoff_preserves_the_generation_and_validates_its_frames() {
             _identity: None,
             branch: branch.clone(),
             row,
+            standing: nervix_models::InheritedCopyStanding::Claimed,
         }],
     )
     .seal(&executor, &staging)
@@ -912,6 +922,10 @@ async fn admitted_handoff_preserves_the_generation_and_validates_its_frames() {
     .await
     .assured("the handoff opens against the installed schema");
     assert_eq!(restored.records[0].branch, branch);
+    assert_eq!(
+        restored.records[0].standing,
+        nervix_models::InheritedCopyStanding::Claimed
+    );
     assert_eq!(restored.records[0].row.metadata().to_remote(), metadata);
     assert_eq!(
         restored.records[0].row.value_at(0).assured("value loads"),
@@ -1231,6 +1245,7 @@ fn a_column_seal_charges_at_least_what_gathering_rows_from_their_own_batches_hol
                 ("value".to_string(), RuntimeValue::I64(test_index(index))),
                 ("message".to_string(), RuntimeValue::String("m".repeat(16))),
             ]),
+            standing: Default::default(),
         })
         .collect::<Vec<_>>();
     let schema = records[0].row.arrow_schema();
@@ -1290,6 +1305,7 @@ async fn opening_a_container_takes_less_than_four_times_its_bytes() {
             "payload".to_string(),
             RuntimeValue::String("p".repeat(1024 * 1024)),
         )]),
+        standing: Default::default(),
     }];
     let schema = records[0].row.arrow_schema();
     let container = MaterializedGeneration::new(7, 3, 5, StdArc::clone(&schema), records)

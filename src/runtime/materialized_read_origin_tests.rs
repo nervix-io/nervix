@@ -40,6 +40,9 @@ struct HeldRow {
     /// The epoch in which that record arrived.
     epoch: PartitionEpochNumber,
     value: i64,
+    /// Optional earlier epoch from which the row was retained, or whether it was claimed in
+    /// `epoch`.
+    standing: nervix_models::InheritedCopyStanding,
 }
 
 /// A materialized relay whose parametrizer follows a topic that grew from four partitions to eight.
@@ -111,10 +114,33 @@ impl GrownRelay {
                 }
                 let key = Some(inherited_tenant_key("acme", held.partition, held.epoch));
                 let row = test_runtime_row([("value".to_string(), RuntimeValue::I64(held.value))]);
-                runtime
-                    .apply_materialized_stream_records(&mut state, &key, [row])
-                    .await
-                    .assured("the unit takes the row of its partition");
+                match held.standing {
+                    nervix_models::InheritedCopyStanding::Retained => {
+                        let earlier = Some(inherited_tenant_key("acme", held.partition, FORMER));
+                        runtime
+                            .apply_materialized_stream_records(&mut state, &earlier, [row])
+                            .await
+                            .assured("the unit takes the row of its earlier epoch");
+                        state
+                            .rebind_key(&key)
+                            .assured("rebinding to a newer epoch marks the row Retained");
+                    }
+                    nervix_models::InheritedCopyStanding::Begun => {
+                        runtime
+                            .apply_materialized_stream_records(&mut state, &key, [row])
+                            .await
+                            .assured("the unit takes the row of its partition");
+                    }
+                    nervix_models::InheritedCopyStanding::Claimed => {
+                        runtime
+                            .apply_materialized_stream_records(&mut state, &key, [row])
+                            .await
+                            .assured("the unit takes the row of its partition");
+                        state
+                            .note_claimed_standing(&key)
+                            .assured("marking a claimed row promotes its standing");
+                    }
+                }
             }
             units.push(state);
         }
@@ -203,11 +229,13 @@ async fn each_branch_of_a_key_reads_the_row_of_its_own_partition() {
             partition: 1,
             epoch: current,
             value: 10,
+            standing: nervix_models::InheritedCopyStanding::Begun,
         },
         HeldRow {
             partition: 5,
             epoch: current,
             value: 20,
+            standing: nervix_models::InheritedCopyStanding::Begun,
         },
     ])
     .await;
@@ -230,6 +258,7 @@ async fn a_row_that_has_yet_to_move_is_read_from_both_partitions() {
         partition: 1,
         epoch: FORMER,
         value: 10,
+        standing: nervix_models::InheritedCopyStanding::Begun,
     }])
     .await;
     for partition in [1, 5] {
@@ -251,11 +280,13 @@ async fn a_row_written_since_the_topic_grew_is_read_before_one_from_before() {
             partition: 1,
             epoch: FORMER,
             value: 10,
+            standing: nervix_models::InheritedCopyStanding::Begun,
         },
         HeldRow {
             partition: 5,
             epoch: current,
             value: 20,
+            standing: nervix_models::InheritedCopyStanding::Begun,
         },
     ])
     .await;
@@ -268,8 +299,58 @@ async fn a_row_written_since_the_topic_grew_is_read_before_one_from_before() {
     }
 }
 
+/// When two units hold rows of the same epoch, a reader in a third partition picks by standing
+/// (`Claimed > Begun > Retained`), matching `locate_partition_key`.
+#[nervix_primitives::test]
+async fn a_third_partition_reads_same_epoch_rows_by_standing() {
+    let second = FORMER.next();
+    let third = second.next();
+
+    // Case A: Claimed in partition 1 beats Begun in partition 5.
+    let case_a = GrownRelay::holding(&[
+        HeldRow {
+            partition: 1,
+            epoch: second,
+            value: 10,
+            standing: nervix_models::InheritedCopyStanding::Claimed,
+        },
+        HeldRow {
+            partition: 5,
+            epoch: second,
+            value: 20,
+            standing: nervix_models::InheritedCopyStanding::Begun,
+        },
+    ])
+    .await;
+    assert_eq!(
+        case_a.read_from(7, third).await,
+        Some(RuntimeValue::I64(10))
+    );
+
+    // Case B: Begun in partition 1 beats Retained in partition 5.
+    let case_b = GrownRelay::holding(&[
+        HeldRow {
+            partition: 1,
+            epoch: second,
+            value: 10,
+            standing: nervix_models::InheritedCopyStanding::Begun,
+        },
+        HeldRow {
+            partition: 5,
+            epoch: second,
+            value: 20,
+            standing: nervix_models::InheritedCopyStanding::Retained,
+        },
+    ])
+    .await;
+    assert_eq!(
+        case_b.read_from(7, third).await,
+        Some(RuntimeValue::I64(10))
+    );
+}
+
 /// A key that names no partition belongs to none of the branches, so nothing chooses between their
-/// rows.
+/// rows when both have equal standing.
 #[nervix_primitives::test]
 async fn a_read_that_names_no_partition_does_not_choose_between_two_branches() {
     let current = FORMER.next();
@@ -278,11 +359,13 @@ async fn a_read_that_names_no_partition_does_not_choose_between_two_branches() {
             partition: 1,
             epoch: current,
             value: 10,
+            standing: nervix_models::InheritedCopyStanding::Begun,
         },
         HeldRow {
             partition: 5,
             epoch: current,
             value: 20,
+            standing: nervix_models::InheritedCopyStanding::Begun,
         },
     ])
     .await;

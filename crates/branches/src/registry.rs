@@ -15,7 +15,7 @@ use std::{hash::Hash, num::NonZeroUsize, time::Duration};
 
 use indexmap::{IndexMap, map::MutableKeys as _};
 use meticulous::OptionExt as _;
-use nervix_models::Timestamp;
+use nervix_models::{PartitionEpochNumber, Timestamp};
 use nervix_primitives::sync::Arc;
 
 pub struct BranchRegistry<K, V>
@@ -31,6 +31,8 @@ where
 struct BranchEntry<V> {
     last_ingestion: Timestamp,
     incarnation: u64,
+    /// The partition epoch in which this registry took the branch over from another unit, if any.
+    claimed_in: Option<PartitionEpochNumber>,
     state: Arc<V>,
 }
 
@@ -40,6 +42,8 @@ pub struct BranchSnapshotEntry<K> {
     pub key: K,
     pub last_ingestion: Timestamp,
     pub incarnation: u64,
+    /// The partition epoch in which this unit last took the branch over from another unit, if any.
+    pub claimed_in: Option<PartitionEpochNumber>,
 }
 
 pub struct GetOrCreateBranch<V> {
@@ -117,6 +121,7 @@ where
                 key: key.clone(),
                 last_ingestion: entry.last_ingestion,
                 incarnation: entry.incarnation,
+                claimed_in: entry.claimed_in,
             })
             .collect()
     }
@@ -154,6 +159,11 @@ where
         self.entries.get(key).map(|entry| entry.incarnation)
     }
 
+    /// The partition epoch in which this registry took `key` over from another unit, if any.
+    pub fn claimed_in_of(&self, key: &K) -> Option<PartitionEpochNumber> {
+        self.entries.get(key).and_then(|entry| entry.claimed_in)
+    }
+
     /// The latest accepted activity of this lifetime, without changing its LRU position.
     pub fn last_activity_of(&self, key: &K) -> Option<Timestamp> {
         self.entries.get(key).map(|entry| entry.last_ingestion)
@@ -186,12 +196,24 @@ where
         incarnation: u64,
         state: V,
     ) -> Arc<V> {
+        self.insert_restored_claimed(key, last_ingestion, incarnation, None, state)
+    }
+
+    pub fn insert_restored_claimed(
+        &mut self,
+        key: K,
+        last_ingestion: Timestamp,
+        incarnation: u64,
+        claimed_in: Option<PartitionEpochNumber>,
+        state: V,
+    ) -> Arc<V> {
         let state = Arc::new(state);
         let replaced = self.entries.insert(
             key,
             BranchEntry {
                 last_ingestion,
                 incarnation,
+                claimed_in,
                 state: state.clone(),
             },
         );
@@ -215,7 +237,19 @@ where
         incarnation: u64,
         state: V,
     ) -> Arc<V> {
-        let state = self.insert_restored(key, last_ingestion, incarnation, state);
+        self.insert_external_changed_claimed(key, last_ingestion, incarnation, None, state)
+    }
+
+    pub fn insert_external_changed_claimed(
+        &mut self,
+        key: K,
+        last_ingestion: Timestamp,
+        incarnation: u64,
+        claimed_in: Option<PartitionEpochNumber>,
+        state: V,
+    ) -> Arc<V> {
+        let state =
+            self.insert_restored_claimed(key, last_ingestion, incarnation, claimed_in, state);
         self.version = self.version.max(incarnation);
         self.bump_version();
         state
@@ -266,6 +300,7 @@ where
             BranchEntry {
                 last_ingestion: now,
                 incarnation,
+                claimed_in: None,
                 state: state.clone(),
             },
         );
@@ -481,13 +516,20 @@ where
     }
 
     pub fn drain(&mut self) -> Vec<(K, Arc<V>)> {
+        self.drain_with_claimed_in()
+            .into_iter()
+            .map(|(key, _, state)| (key, state))
+            .collect()
+    }
+
+    pub fn drain_with_claimed_in(&mut self) -> Vec<(K, Option<PartitionEpochNumber>, Arc<V>)> {
         let entries = std::mem::take(&mut self.entries);
         if !entries.is_empty() {
             self.bump_version();
         }
         entries
             .into_iter()
-            .map(|(key, entry)| (key, entry.state))
+            .map(|(key, entry)| (key, entry.claimed_in, entry.state))
             .collect()
     }
 

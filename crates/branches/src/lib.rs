@@ -19,7 +19,10 @@ mod lifetime;
 mod moved_key;
 mod registry;
 
-pub use lifetime::{BranchLifetime, EpochLifetimes, PublishedLifetime, StateOpening, StateRemoval};
+pub use lifetime::{
+    BranchLifetime, EpochLifetimes, PublishedLifetime, StateOpening, StateRemoval,
+    inherited_copy_standing,
+};
 pub use moved_key::{
     ClaimOrigin, HolderCopy, KeyHold, KeyStep, KeyVisits, StateOrigin, VisitedInHolder,
 };

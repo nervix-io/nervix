@@ -26,7 +26,9 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_branches::ClaimOrigin;
 use nervix_checkpoint_replication::CheckpointReplication;
 use nervix_execution::{Executor, MemoryClass, Reservation};
-use nervix_models::{CheckpointLineage, CheckpointRevision, ClusterNodeName};
+use nervix_models::{
+    CheckpointLineage, CheckpointRevision, ClusterNodeName, InheritedCopyStanding,
+};
 use nervix_primitives::{
     publication::{ArcSwap, ArcSwapOption},
     sync::{
@@ -110,6 +112,7 @@ pub(super) enum RecordMove {
 #[derive(Debug)]
 struct ResidentMaterializedRow {
     row: RuntimeRow,
+    standing: InheritedCopyStanding,
     identity: Option<Arc<nervix_execution::HeldBytes>>,
     _private: Option<nervix_execution::HeldBytes>,
 }
@@ -117,6 +120,7 @@ struct ResidentMaterializedRow {
 impl ResidentMaterializedRow {
     fn new(
         row: RuntimeRow,
+        standing: InheritedCopyStanding,
         identity: Option<Arc<nervix_execution::HeldBytes>>,
         line: Option<&nervix_execution::HeldLine>,
     ) -> StdArc<Self> {
@@ -125,6 +129,7 @@ impl ResidentMaterializedRow {
         let private = line.map(|line| line.hold(super::state_memory::slots::<u8>(size)));
         StdArc::new(Self {
             row,
+            standing,
             identity,
             _private: private,
         })
@@ -134,11 +139,12 @@ impl ResidentMaterializedRow {
 impl MaterializedBranchRecord {
     fn new(
         record: RuntimeRow,
+        standing: InheritedCopyStanding,
         key: &Option<BranchKey>,
         line: Option<&nervix_execution::HeldLine>,
     ) -> Self {
         let identity = line.map(|line| Arc::new(line.hold(materialized_identity_bytes(key))));
-        let record = ResidentMaterializedRow::new(record, identity, line);
+        let record = ResidentMaterializedRow::new(record, standing, identity, line);
         Self {
             published: Arc::new(ArcSwapOption::from(Some(record.clone()))),
             record,
@@ -156,8 +162,32 @@ impl MaterializedBranchRecord {
 
     /// Publishes `record` as the branch's record, whatever the age of the one it had.
     fn store(&mut self, record: RuntimeRow, line: Option<&nervix_execution::HeldLine>) {
-        self.record = ResidentMaterializedRow::new(record, self.record.identity.clone(), line);
+        self.record = ResidentMaterializedRow::new(
+            record,
+            self.record.standing,
+            self.record.identity.clone(),
+            line,
+        );
         self.published.store(Some(self.record.clone()));
+    }
+
+    /// Updates the same-epoch standing of this branch's published row, returning whether it changed.
+    fn set_standing(
+        &mut self,
+        standing: InheritedCopyStanding,
+        line: Option<&nervix_execution::HeldLine>,
+    ) -> bool {
+        if self.record.standing == standing {
+            return false;
+        }
+        self.record = ResidentMaterializedRow::new(
+            self.record.row.clone(),
+            standing,
+            self.record.identity.clone(),
+            line,
+        );
+        self.published.store(Some(self.record.clone()));
+        true
     }
 }
 
@@ -436,6 +466,7 @@ impl ReplicatedMaterializedRelayState {
         for record in restored.records {
             let branch = MaterializedBranchRecord::new(
                 record.row,
+                record.standing,
                 &record.branch,
                 state.held_state.as_ref(),
             );
@@ -784,6 +815,7 @@ impl MaterializedRelayStateRead {
                 records.push(MaterializedGenerationRecord {
                     branch: branch.clone(),
                     row: row.row.clone(),
+                    standing: row.standing,
                     _identity: row.identity.clone(),
                 });
             }
@@ -989,6 +1021,7 @@ impl MaterializedRelayStateRead {
         Some(MaterializedGenerationRecord {
             branch: published.branch,
             row: published.row.row.clone(),
+            standing: published.row.standing,
             _identity: published.row.identity.clone(),
         })
     }
@@ -1040,6 +1073,25 @@ impl MaterializedRelayStateRead {
                 .iter()
                 .filter(|(_, published)| published.load().is_some())
                 .map(|(key, _)| key),
+        )
+    }
+
+    /// Calls `with` with the key and same-epoch standing of every row this unit holds, read from
+    /// one immutable publication of them.
+    pub(super) fn with_held_standings<R>(
+        &self,
+        with: impl FnOnce(&mut dyn Iterator<Item = (&Option<BranchKey>, InheritedCopyStanding)>) -> R,
+    ) -> R {
+        with(
+            &mut self
+                .state
+                .publications
+                .entries
+                .load_full()
+                .iter()
+                .filter_map(|(key, published)| {
+                    published.load().as_ref().map(|row| (key, row.standing))
+                }),
         )
     }
 
@@ -1106,9 +1158,25 @@ impl MaterializedRelayStateOriginator {
             self.assignment,
             StateCapability::Originate,
             || {
-                let Some((previous, branch)) = self.branches.remove_entry(key) else {
+                let Some((previous, mut branch)) = self.branches.remove_entry(key) else {
                     return false;
                 };
+                let previous_epoch = previous
+                    .as_ref()
+                    .and_then(BranchKey::inherited_origin)
+                    .map(|origin| origin.epoch);
+                let next_epoch = key
+                    .as_ref()
+                    .and_then(BranchKey::inherited_origin)
+                    .map(|origin| origin.epoch);
+                if let (Some(previous_epoch), Some(next_epoch)) = (previous_epoch, next_epoch)
+                    && next_epoch > previous_epoch
+                {
+                    branch.set_standing(
+                        InheritedCopyStanding::Retained,
+                        state.held_state.as_ref(),
+                    );
+                }
                 #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "materialized or emitter state groups its data by branch; move it to the branch in https://app.clickup.com/t/86bd1z3bd"))]
                 let mut entries = (**state.publications.entries.load()).clone();
                 entries.remove(&previous);
@@ -1171,7 +1239,12 @@ impl MaterializedRelayStateOriginator {
             self.assignment,
             StateCapability::Originate,
             || {
-                let branch = MaterializedBranchRecord::new(record, key, state.held_state.as_ref());
+                let branch = MaterializedBranchRecord::new(
+                    record,
+                    InheritedCopyStanding::Begun,
+                    key,
+                    state.held_state.as_ref(),
+                );
                 #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "materialized or emitter state groups its data by branch; move it to the branch in https://app.clickup.com/t/86bd1z3bd"))]
                 let mut entries = (**state.publications.entries.load()).clone();
                 entries.insert(key.clone(), branch.published.clone());
@@ -1299,6 +1372,26 @@ impl MaterializedRelayStateOriginator {
         if let Some(branch) = self.branches.get_mut(key) {
             branch.moved = Some(Box::new(moved));
         }
+    }
+
+    /// Marks the branch's published row as claimed in its current origin's epoch so a later topic
+    /// growth ranks it ahead of a copy that began fresh in the same epoch. Advances the state
+    /// revision when the standing changes so snapshots offered to replicas carry it.
+    pub(super) fn note_claimed_standing(
+        &mut self,
+        key: &Option<BranchKey>,
+    ) -> Result<(), Report<super::StateAuthorityError>> {
+        let state = &self.read.state;
+        let Some(branch) = self.branches.get_mut(key) else {
+            return Ok(());
+        };
+        state
+            .assignment
+            .authorize(self.assignment, StateCapability::Originate, || {
+                if branch.set_standing(InheritedCopyStanding::Claimed, state.held_state.as_ref()) {
+                    state.advance_revision();
+                }
+            })
     }
 
     /// Notes that `holder` forgot its copy of the record this unit has for `key`. The last holder to
@@ -1506,7 +1599,12 @@ impl MaterializedRelaySnapshotInstaller {
                 #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "a restored unit installs its materialized records together; move the relay's state to its branches in https://app.clickup.com/t/86bd1z3bd"))]
                 let mut entries = MaterializedBranches::default();
                 for record in restored.records {
-                    let branch = MaterializedBranchRecord::new(record.row, &record.branch, state.held_state.as_ref());
+                    let branch = MaterializedBranchRecord::new(
+                        record.row,
+                        record.standing,
+                        &record.branch,
+                        state.held_state.as_ref(),
+                    );
                     entries.insert(record.branch, branch.published);
                 }
                 for published in self.read.state.publications.entries.load().values() {
@@ -1892,6 +1990,7 @@ mod tests {
                     _identity: None,
                     branch: None,
                     row: first,
+                    standing: Default::default(),
                 }],
             ),
         );
@@ -1907,6 +2006,7 @@ mod tests {
                         _identity: None,
                         branch: None,
                         row: test_runtime_row([("value".to_string(), RuntimeValue::I64(2))]),
+                        standing: Default::default(),
                     }],
                 ),
             )
@@ -1988,6 +2088,7 @@ mod tests {
                         _identity: None,
                         branch: None,
                         row,
+                        standing: Default::default(),
                     }],
                 ),
             );
@@ -2174,6 +2275,7 @@ mod tests {
                         _identity: None,
                         branch: Some(branch),
                         row: row.clone(),
+                        standing: Default::default(),
                     }],
                 ),
             );

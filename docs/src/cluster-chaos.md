@@ -7449,6 +7449,51 @@ expected and observed records, the counters and `verdict.json`. `results/slow-re
 summarizes them. `just test-chaos-slow-replica` checks the scenario without a cluster; it needs the
 Docker CLI's Compose plugin to render the overlay.
 
+### Second Growth
+
+```bash
+just chaos run second-growth --image nervix:al2023
+```
+
+When a Kafka topic grows a first time, a customer whose older orders still arrive in its former
+partition while newer orders reach its new partition ends up with two live branches carrying the
+same partition epoch. When the topic grows a second time and an order reaches a third partition,
+Nervix must continue immediately from the new-partitioning branch of the first growth instead of
+waiting for one of the two branches to expire. [Branch Ownership
+26](https://app.clickup.com/t/1k5v1m79bcb) records that defect and the 3-tier standing rule
+(`Claimed > Begun > Retained`).
+
+**The graph.** `fixtures/second-growth.plexus` runs in its own domain, `chaos_second_growth`: a
+Kafka ingestor with `INSTANCES PER TRANSPORT PARTITION`, a parametrizer with `PARTITIONS INHERITED`
+and `TTL 1h`, a deduplicator on `order_name`, a materialized relay updated by the first three
+rounds, a junction reading each customer's materialized row (defaulting to `'forgotten'`), and a
+Kafka emitter with `INSTANCES PER PARTITION` and `PARTITION FROM BRANCH`.
+
+**The sequence.** The input topic starts with 4 partitions and 64 customers. Round 0 writes one
+initial order per customer. The topic then grows to 8 partitions. Half of the customers (`newer`)
+send round 1 to their new partition (claiming the epoch-1 branch) and round 2 to their former
+partition (beginning a fresh epoch-2 branch). The other half (`older`) send round 1 to their former
+partition (retaining the epoch-1 branch in place) and round 2 to their new partition (beginning a
+fresh epoch-2 branch). Once the first growth retires, the topic grows to 12 partitions. Round 3
+repeats an order that each customer's new-partitioning branch from the first growth remembers
+(`order 0` for `newer`, `order 2` for `older`) on a third partition, and round 4 sends a probe
+order on that same third partition. Once round 4 settles, round 5 writes a fresh row on the third
+partition so the materialized relay also claims the winning copy, forgets the outdated copy, and
+lets the second growth retire.
+
+**The verdict.** `verify-second-growth.jq` checks that round 4 delivers within the settle bound
+without stalling, that the second growth retires cleanly without waiting for the 1-hour `TTL`, that
+the strict delivery ledger accepts every non-repeated order once and drops every round-3 repeat
+(`forgotten-orders`), that every round-4 probe reads the materialized row of the new-partitioning
+branch from the first growth (`forgotten-rows`), and that every emitted record lands on its
+expected destination partition (`misplaced-records`).
+
+**Evidence.** `second-growth/` keeps the step records (`steps.ndjson`), parametrizer descriptions
+before and after each growth, the accepted, expected and delivered ledgers, negative-outcome
+counters and `verdict.json`. `results/second-growth-progress.json` summarizes them.
+`just test-chaos-second-growth` checks the scenario's option validation, fixture generator, delivery
+projection and verdict without a cluster.
+
 ### Burst Loads
 
 `burst-load.sh` produces a backlog: every line of a fixture as one Kafka message, with one kcat
@@ -7987,7 +8032,7 @@ shards:
 | Shard | Entries, with budgets in minutes |
 | ---: | --- |
 | 1 | `mixed-seed-42` (seed 42, `preserve-quorum`, 30 minutes) 60; `baseline-1` 3; `baseline-3` 4; `cluster-restart-1` 6; `cluster-restart-3` 7; `stopped-intake-1` 10; `moved-branch` 15; `wasm-replica-loss` 15 |
-| 2 | `mixed-seed-45` (seed 45, `temporary-quorum-loss`) 60; `relocated-chain` 15; `leader-crash-1` 6; `leader-crash-3` 7; `follower-crash` 5; `grown-topic` 12; `observed-handoff` 12; `kept-records` 12; `reset-moving-keys` 12 |
+| 2 | `mixed-seed-45` (seed 45, `temporary-quorum-loss`) 60; `relocated-chain` 15; `leader-crash-1` 6; `leader-crash-3` 7; `follower-crash` 5; `grown-topic` 12; `second-growth` 12; `observed-handoff` 12; `kept-records` 12; `reset-moving-keys` 12 |
 | 3 | `mixed-seed-136` (seed 136, `temporary-quorum-loss`) 60; `ingestor-owner-crash` 6; `ingestor-instances-owner-crash` 7; `emitter-owner-crash` 5; `stale-follower` 4; `former-owner-restart` 10; `kept-connections-3` 15; `wasm-reset-owner-loss` 15 |
 | 4 | `mixed-rotating-preserve` 60; `rolling-restart-1` 5; `rolling-restart-3` 7; `backup-1` 4; `backup-3` 4; `paused-endpoint-1` 12; `kept-connections-1` 12; `moved-branch-holder-crash` (`--fault holder-crash`) 15 |
 | 5 | `mixed-rotating-temporary` 60; `mixed-burst-loss-leader-peer` 15; `pause-resume` 14; `database-failure-node-volume` (`--fault node-volume`) 20; `moved-timers` 12 |

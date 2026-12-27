@@ -619,6 +619,15 @@ impl RelayStateRun {
                 );
                 return ControlFlow::Break(());
             }
+            if let Err(error) = self.state.note_claimed_standing(&branch) {
+                warn!(
+                    domain = self.domain.as_str(),
+                    relay = self.relay.as_str(),
+                    error = %format_args!("{error:#}"),
+                    "materialized relay assignment changed while marking a claimed row's standing"
+                );
+                return ControlFlow::Break(());
+            }
             // Noted before the holder can be asked to forget its copy, and also for a branch
             // whose record here is newer than the claimed one: its holder keeps a copy just the
             // same.
@@ -792,7 +801,7 @@ impl Runtime {
                         transition,
                         saves: runtime.relay_saves(state.read()),
                     };
-                    Some(state.read().with_held_keys(|held| {
+                    Some(state.read().with_held_standings(|held| {
                         MaterializedPartitionMoves::begin(
                             &runtime,
                             moving,

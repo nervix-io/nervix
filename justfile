@@ -6338,6 +6338,10 @@ test-chaos-late-switch:
 test-chaos-grown-topic:
     exec bash scripts/chaos/tests/grown-topic-self-test.sh
 
+# Run the second-growth option checks, record generator, and strict verdict checks.
+test-chaos-second-growth:
+    exec bash scripts/chaos/tests/second-growth-self-test.sh
+
 # Run the reset-moving-keys option checks, its records and what it waits for, how it holds its readings
 # until the reset begins, how its rounds correct that time, which rounds without a reset follow, and its
 # strict verdict without the other external harness checks.
