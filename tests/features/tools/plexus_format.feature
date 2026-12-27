@@ -367,7 +367,7 @@ Feature: Plexus file formatting
     Given a Plexus file "pipeline.plexus" containing
       """
       create PROTOBUF CODEC notification_codec using resource proto_bundle version 2
-        config { 'file' = 'notification.proto' } message 'nervix.test.Notification}'
+        config { file = 'notification.proto' } message 'nervix.test.Notification}'
         to schema notification_schema with jaq transformations on ingestion '.';
       """
     When nervix-plexus-format formats the Plexus file "pipeline.plexus"

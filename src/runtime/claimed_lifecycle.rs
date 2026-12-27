@@ -41,7 +41,7 @@ use super::{
     BranchKey, BranchSnapshotEntry, CheckpointLineageHandle, PersistedRuntimeStateEntry, Runtime,
     RuntimeStatePlacement, RuntimeStateStore,
     branch_lifecycle_state::{BranchLifecycleCheckpoint, LifecycleReach},
-    branch_lru_state::{BranchLruSnapshotError, LifecycleFootprint},
+    branch_lru_state::{BranchLruSnapshotError, LifecycleFootprint, StoredTransition},
     state_replication::settle_stored_lifecycle,
     stored_revision::{StoredRevision, StoredRevisions},
 };
@@ -69,9 +69,9 @@ mod tests;
 /// of them.
 ///
 /// Its replicas go on from a save that a claim waits for: they take the claimed key's state only
-/// once a lifecycle names the key. They do not go on from one that only forgets wait for. It would
-/// have them drop the forgotten keys' state now, and not with the unit's periodic snapshot, while
-/// the units that took the keys over may still be the only ones that hold it.
+/// once a lifecycle names the key. They do not go on from one that only forgets wait for. The units
+/// that took the keys over have them on every replica of their own before they ask, so nothing
+/// waits for this unit's replicas to drop them, and they do so with its periodic snapshot.
 pub(super) struct ClaimedLifecycle {
     stored: StoredRevisions,
     /// Whether a claim or a forget began to wait since the last save for them started, so the unit
@@ -223,14 +223,16 @@ impl ClaimedLifecycleSave {
         self.running.is_some()
     }
 
-    /// Starts storing `branches`, the unit's lifecycle of `revision`, under `placement`, for whoever
-    /// `reach` names to go on from. The caller starts one save at a time.
+    /// Starts storing `branches`, the lifecycle of `revision` that the unit has, under `placement`,
+    /// with what `transition` says about the partition transition the unit takes part in, for
+    /// whoever `reach` names to go on from. The caller starts one save at a time.
     pub(super) fn start(
         &mut self,
         runtime: &Runtime,
         placement: RuntimeStatePlacement,
         revision: u64,
         branches: Vec<BranchSnapshotEntry<Option<BranchKey>>>,
+        transition: Option<StoredTransition>,
         reach: LifecycleReach,
     ) {
         debug_assert!(self.running.is_none(), "one save of a lifecycle at a time");
@@ -240,6 +242,7 @@ impl ClaimedLifecycleSave {
             placement,
             revision,
             branches,
+            transition,
             reach,
             waits.clone(),
         );
@@ -270,8 +273,9 @@ impl ClaimedLifecycleSave {
     }
 }
 
-/// Stores `branches` as the lifecycle of `placement` at `revision`, for whoever `reach` names to go
-/// on from, until `waits` ends it before it has begun to write.
+/// Stores `branches` as the lifecycle that the unit of `placement` has at `revision`, with what
+/// `transition` says about the partition transition the unit takes part in, for whoever `reach`
+/// names to go on from, until `waits` ends it before it has begun to write.
 ///
 /// The node holds the lifecycle in memory before the store does. A task ended while it waits for
 /// the store never learns that the write completed, and a unit restored in this process reads the
@@ -292,6 +296,7 @@ async fn store_lifecycle(
     placement: RuntimeStatePlacement,
     revision: u64,
     branches: Vec<BranchSnapshotEntry<Option<BranchKey>>>,
+    transition: Option<StoredTransition>,
     reach: LifecycleReach,
     waits: CancellationToken,
 ) -> LifecycleSaveEnd {
@@ -306,6 +311,7 @@ async fn store_lifecycle(
             placement.checkpoint_lineage.clone(),
             revision,
             branches,
+            transition,
         ))
         .await;
     let EncodedLifecycle {
@@ -348,24 +354,27 @@ struct EncodedLifecycle {
     charge: Reservation,
 }
 
-/// Encodes the lifecycle of `branches` at `revision`, in the owner history `lineage` names by then,
-/// once the bulk class has room for all the save holds.
+/// Encodes the lifecycle that `branches` form at `revision`, beside what `transition` says, in the
+/// owner history `lineage` names by then, once the bulk class has room for all the save holds.
 async fn encode_lifecycle(
     executor: &Executor,
     lineage: CheckpointLineageHandle,
     revision: u64,
     branches: Vec<BranchSnapshotEntry<Option<BranchKey>>>,
+    transition: Option<StoredTransition>,
 ) -> error_stack::Result<EncodedLifecycle, BranchLruSnapshotError> {
     let entries = branches.len();
+    let too_large = || Report::new(BranchLruSnapshotError::Encode { entries });
     let mut footprint = LifecycleFootprint::default();
     let mut cooperative = CooperativeUnits::new();
     for branch in &branches {
         cooperative.item().await;
-        footprint
-            .add(&branch.key)
-            .ok_or_else(|| Report::new(BranchLruSnapshotError::Encode { entries }))?;
+        footprint.add(&branch.key).ok_or_else(too_large)?;
     }
-    let working = saving_bytes(&footprint, &branches)?;
+    if let Some(transition) = &transition {
+        footprint.add_transition(transition).ok_or_else(too_large)?;
+    }
+    let working = saving_bytes(&footprint, &branches, transition.as_ref())?;
     let charge = executor
         .reserve(MemoryClass::Bulk, working)
         .await
@@ -375,7 +384,7 @@ async fn encode_lifecycle(
             CpuForm::BySize(CpuSemaphore::DataPath),
             charge,
             move |charge, cancellation| {
-                let payload = footprint.encode(&branches, cancellation)?;
+                let payload = footprint.encode(&branches, transition.as_ref(), cancellation)?;
                 let snapshot = PersistedRuntimeStateEntry {
                     lineage: lineage.current(),
                     lsm: revision,
@@ -393,16 +402,24 @@ async fn encode_lifecycle(
         .change_context(BranchLruSnapshotError::Admission { entries })?
 }
 
-/// The most a save of `branches`, which `footprint` counted, holds at once: the copy the node
-/// keeps, beside the branches and what encoding them takes, or, once they are encoded, beside the
-/// copies the store makes of the encoding.
+/// The most a save of `branches` and `transition`, which `footprint` counted, holds at once: the
+/// copy the node keeps, beside the two and what encoding them takes, or, once they are encoded,
+/// beside the copies the store makes of the encoding.
 fn saving_bytes(
     footprint: &LifecycleFootprint,
     branches: &[BranchSnapshotEntry<Option<BranchKey>>],
+    transition: Option<&StoredTransition>,
 ) -> error_stack::Result<u64, BranchLruSnapshotError> {
     let entries = branches.len();
     let too_large = || Report::new(BranchLruSnapshotError::Encode { entries });
-    let read: u64 = size_of_val(branches).arch_into();
+    let claimed = match transition {
+        Some(transition) => transition.held_bytes().ok_or_else(too_large)?,
+        None => 0,
+    };
+    let read = size_of_val(branches)
+        .checked_add(claimed)
+        .ok_or_else(too_large)?;
+    let read: u64 = read.arch_into();
     let encoding = footprint.encoding_bytes().ok_or_else(too_large)?;
     let encoding = encoding.checked_add(read).ok_or_else(too_large)?;
     let payload: u64 = footprint.payload_bytes().ok_or_else(too_large)?.arch_into();

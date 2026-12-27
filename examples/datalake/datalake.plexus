@@ -113,8 +113,8 @@ CREATE SCHEMA edge_activity (
 CREATE PROTOBUF CODEC edge_activity_protobuf_codec
   USING RESOURCE edge_activity_proto VERSION 1
   CONFIG {
-    'file' = 'edge_activity.proto',
-    'include' = '.'
+    file = 'edge_activity.proto',
+    include = '.'
   }
   MESSAGE 'nervix.examples.datalake.EdgeActivity'
   TO SCHEMA edge_activity
