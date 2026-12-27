@@ -1000,6 +1000,12 @@ impl HoldingsTracker {
         self.publish_with_keys(keys, claiming, waiting);
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the iterator is a fixed slice or this parametrizer \
+                                   partition's borrowed key table; advancing it only reads \
+                                   partition-owned keys")
+    )]
     fn publish_with_keys<'a>(
         &self,
         changed: impl IntoIterator<Item = &'a BranchKey>,
