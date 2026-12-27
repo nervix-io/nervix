@@ -1326,8 +1326,12 @@ The destination first waits for the execution schedule it validates to finish in
 the recovery's budget, the committed `OWNERSHIP_FORCED_RECOVERY_BUDGET` (five seconds by default). Lifecycle
 state can be published before the graph, so recovery also orders its schedule read after local
 application completes. A missing startup execution is a wait for installation, rather than evidence
-that the replica lacks checkpoints. An installed schedule with a different fingerprint still
-refuses preparation.
+that the replica lacks checkpoints. Validation compares the unit-scoped forced-recovery base
+fingerprint — the unit's own node definition, schema fingerprint, parametrization, partition
+transition, placement, move history and guest-state generations — so a destination or live source
+replica lagging behind an unrelated graph change can still prepare failover for an unchanged unit.
+An installed schedule whose fingerprint for the failing-over unit itself differs still refuses
+preparation and retries as a passed budget instead of resetting saved state.
 
 The budget is the ceiling of the whole recovery attempt, and its expiry never resets state a live
 node still holds. When the connection to a live replica breaks while the destination asks it to

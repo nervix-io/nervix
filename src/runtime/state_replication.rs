@@ -1015,9 +1015,11 @@ impl Runtime {
             })
     }
 
-    /// Confirms that the local schedule still holds the domain's Models and `unit`, or every unit of
-    /// its ingestor, exactly as the coordinator read them. A change of another unit leaves it be.
-    fn verify_local_handoff_schedule(
+    /// Confirms that the local schedule still holds `unit` — or every unit of its ingestor — with
+    /// the same node definition, parametrization, partition transition, placement, move history and
+    /// guest-state lifetime as the coordinator read. Changes to unrelated graph nodes leave it
+    /// valid.
+    fn verify_local_forced_recovery_schedule(
         &self,
         domain: &DomainName,
         unit: &NodeUnitRef,
@@ -1025,14 +1027,16 @@ impl Runtime {
     ) -> OwnershipHandoffResult<()> {
         let execution = self.inner.executions.get(domain).ok_or_else(|| {
             OwnershipHandoffError::schedule(format!(
-                "domain '{}' has no local schedule for ownership handoff",
+                "domain '{}' has no local schedule for forced ownership recovery",
                 domain.as_str()
             ))
         })?;
-        if execution.revision.ownership_base(unit) != expected {
+        if execution.revision.forced_recovery_base(unit) != expected {
             return Err(OwnershipHandoffError::schedule(format!(
-                "domain '{}' schedule changed during ownership handoff",
-                domain.as_str()
+                "domain '{}' unit '{}::{}' changed during forced ownership recovery",
+                domain.as_str(),
+                unit.node.kind.as_str(),
+                unit.node.identifier.as_str()
             )));
         }
         Ok(())

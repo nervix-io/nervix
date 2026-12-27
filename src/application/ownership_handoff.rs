@@ -92,7 +92,7 @@ struct HandoffFingerprints {
 }
 
 impl HandoffFingerprints {
-    fn of(
+    fn for_forced_recovery(
         current: &ScheduledDomain,
         planned: &ScheduledDomain,
         moves: &[PlannedOwnershipMove],
@@ -112,7 +112,7 @@ impl HandoffFingerprints {
             }
             for unit in read {
                 let fingerprints = UnitHandoffFingerprints {
-                    base: current.base(&unit),
+                    base: current.forced_recovery_base(&unit),
                     target: planned.target(&unit),
                 };
                 units.insert(unit, fingerprints);
@@ -722,7 +722,7 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
         attempts: &mut ForcedRecoveryPreparations<'_>,
     ) -> ForcedRecoveryReadiness {
         let moves = planned_ownership_moves(Some(current), Some(target));
-        let fingerprints = match HandoffFingerprints::of(current, target, &moves) {
+        let fingerprints = match HandoffFingerprints::for_forced_recovery(current, target, &moves) {
             Ok(fingerprints) => fingerprints,
             Err(reason) => {
                 self.reset_every_move(current, target, OwnershipStateResetCause::InvalidCheckpoint);
