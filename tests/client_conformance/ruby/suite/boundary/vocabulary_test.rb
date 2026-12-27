@@ -281,6 +281,8 @@ module RubySuite
           NX::SubmissionRowResult::ACK_TIMED_OUT => 1,
           NX::SubmissionRowResult::REJECTED => 2,
           NX::SubmissionRowResult::INTERRUPTED => 3,
+          NX::SubmissionRowResult::THROTTLED => 4,
+          NX::SubmissionRowResult::NOT_TAKEN => 5,
         },
         NX::Uncertainty => {
           NX::Uncertainty::OWNER_LOST => 2,

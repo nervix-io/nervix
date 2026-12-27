@@ -215,7 +215,7 @@ amd64 workers.
 
 ### Prepared Binding Image
 
-The `binding-endpoints` and `crowded-links` scenarios use a separate prepared test image. It
+The `binding-endpoints`, `crowded-links`, and `binding-rate-limit-pause` scenarios use a separate prepared test image. It
 packages the `nervix_client` wheel and Amazon Linux 2023's Python 3.13 interpreter; it is independent
 of the released product image and the Alpine Python image used by the HTTP/WebSocket client. Prepare
 it before an experiment:
@@ -254,6 +254,7 @@ reference to one repository digest before shards start. A run builds and install
 | `fixtures/stateful-inspection.plexus`, `fixtures/generate-inspection.jq` | The [state inspection](#state-inspection-during-failover) graph, a reorderer and a correlator that hold every row of their own input, installed after the inferencer, and its two batches on two branches |
 | `fixtures/onnx/models/running_sum.onnx` | The stateful inferencer's model: it adds its input to the state it carries and scores the sum |
 | `fixtures/binding-endpoints.plexus`, `fixtures/generate-endpoints.jq` | The binding client graph and its typed records |
+| `fixtures/binding-rate-limit-pause.plexus` | The binding client graph with a `CLIENT PRODUCER` `RATE LIMIT … PAUSE` clause |
 | `fixtures/paced.plexus`, `fixtures/generate-paced.jq` | The paced domain's graph and its two interleaved branches |
 | `fixtures/graceful-stop.plexus`, `fixtures/generate-graceful-stop.jq` | The [graceful-stop](#graceful-stop) domain's graph and its burst payloads: one JSON array of records per lane and source, on two interleaved branches |
 | `fixtures/stopped-intake.plexus`, `fixtures/generate-stopped-intake.jq` | The [stopped-intake](#stopped-intake) domain's graph, whose ingestor route takes tens of milliseconds per record, and its payloads: one JSON array of records per call, on two interleaved branches |
@@ -558,7 +559,7 @@ with the symptoms their verdicts name.
 | --- | --- | --- |
 | `--image IMAGE` | Every scenario | Required |
 | `--nodes 1\|3` | Every scenario. The scenarios whose [catalog](#scenario-catalog) row names one node accept `--nodes 1` | Default 3 |
-| `--binding-image IMAGE` | Required by `binding-endpoints` and `crowded-links`. On a suite, applies to the entries of these scenarios only | Already prepared image of the product source revision |
+| `--binding-image IMAGE` | Required by `binding-endpoints`, `crowded-links`, and `binding-rate-limit-pause`. On a suite, applies to the entries of these scenarios only | Already prepared image of the product source revision |
 | `--records N` | Every scenario | 1 to 1,000; mixed instability 1 to 20,000. Defaults are in the [catalog](#scenario-catalog) |
 | `--timeout SECONDS` | Every scenario | 120 to 3,600; mixed instability from its duration plus 600 through 21,600. Defaults are in the catalog |
 | `--artifacts DIR` | Every scenario | Default `target/chaos` |
@@ -1255,6 +1256,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `repartition` | 3 | A change of the stateful parametrizer's partition count, declared or inherited, then none, or a crash of the node holding the moving keys or of the node claiming them before the change retires; or inherited sources grown one after the other, with a crash of that holder, that claimant or the leader while their counts disagree | 1 s, and `state-load` at 1 s | 1,000, 2,700 s |
 | `endpoints` | 1 or 3; one node only with no fault or a cluster restart | None, or a crash or partition of the endpoint owner, or a cluster restart | 1 s, and HTTP endpoint intake at 250 ms | 1,000, 1,800 s |
 | `binding-endpoints` | 1 or 3; one node only with no fault or a cluster restart | None, graceful owner stop/restart, owner crash/restart, or cluster restart | 1 s, and typed package submissions at 250 ms | 1,000 baseline records plus 400 binding records, 1,800 s |
+| `binding-rate-limit-pause` | 3 | Graceful owner stop/restart, planned `RELOCATE` move, and owner `SIGKILL`/restart while multi-row batches exceed `RATE LIMIT 4 PER 1s BURST 4 PAUSE` | 1 s, and 16 eight-row batches (128 records) through the Python binding | 1,000 baseline records plus 128 binding records, 1,200 s |
 | `lifetimes` | 1 or 3; one node only with no fault or a cluster restart | None, or a crash or partition of the state owner, or a cluster restart | 1 s, and `life-load` at 500 ms | 1,000, 2,700 s |
 | `domain-time` | 1 or 3; one node only with no fault or a cluster restart | None, or each voter in turn crashed, paused, isolated or stopped, or a cluster restart | 1 s, and `paced-load` at 250 ms | 1,000, 2,700 s |
 | `graceful-stop` | 3 | A domain `STOP` while records rest in every buffer and a slow destination holds a publish on the wire, then a `START` | 1 s, and two [burst loads](#burst-loads) of an acknowledged and an unacknowledged source | 1,000, 1,800 s |

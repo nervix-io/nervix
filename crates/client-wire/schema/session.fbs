@@ -2832,15 +2832,19 @@ table SubmissionCompleted {}
 enum SubmissionRowResult : ubyte {
   AckTimedOut,
   Rejected,
-  Interrupted
+  Interrupted,
+  Throttled,
+  NotTaken
 }
 
 table SubmissionRowOutcome {
   /// Zero-based position in the submitted batch.
   row: uint;
   result: SubmissionRowResult = null;
-  /// Bounded and non-sensitive. Empty for Interrupted.
+  /// Bounded and non-sensitive. Empty for Interrupted, Throttled and NotTaken.
   message: string (required);
+  /// Present only for Throttled: signed nanoseconds of the DURATION to wait, non-negative.
+  retry_after_nanos: long = null;
 }
 
 /// Consecutive entries of one admitted batch's noncompleted rows, ordered by row index. All

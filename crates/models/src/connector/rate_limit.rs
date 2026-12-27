@@ -268,8 +268,6 @@ pub enum RateLimitPauseRefusal {
     ReadCannotReturn,
     /// `NATS SUBJECT`, `REDIS PUBSUB`, `WEBSOCKETS CONNECTION`: push transports keep no backlog.
     ServerPushesWithoutKeeping,
-    /// `CLIENT PRODUCER`: batches are still judged as a whole until per-row replies land.
-    BatchesNotAnsweredPerRow,
 }
 
 impl RateLimitPauseRefusal {
@@ -282,8 +280,30 @@ impl RateLimitPauseRefusal {
             }
             Self::ReadCannotReturn => "A message that was read cannot go back to its sender",
             Self::ServerPushesWithoutKeeping => "The server pushes every message and keeps none",
-            Self::BatchesNotAnsweredPerRow => "Its batches cannot be answered per row yet",
         }
+    }
+}
+
+/// Refuses a payload fact that describes a whole batch rather than a single row when written as a
+/// `RATE LIMIT` measure on `entity`, returning the plain-language reason shown in parser and
+/// registry diagnostics.
+pub fn rate_limit_batch_measure_refusal(
+    entity: IngestorEntityKind,
+    field: &str,
+) -> Option<&'static str> {
+    if entity != IngestorEntityKind::Client(crate::ClientIngestorEntity::Producer) {
+        return None;
+    }
+    match field {
+        "rows" => Some(
+            "payload.rows describes a batch, not a single row, so it cannot be used as a RATE \
+             LIMIT measure on CLIENT PRODUCER",
+        ),
+        "bytes" => Some(
+            "payload.bytes describes a batch, not a single row, so it cannot be used as a RATE \
+             LIMIT measure on CLIENT PRODUCER",
+        ),
+        _ => None,
     }
 }
 

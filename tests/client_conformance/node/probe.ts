@@ -1276,13 +1276,23 @@ function submissionRowsLines(id: bigint, part: wire.SubmissionRowsPart): string[
     const entry = member(part.incomplete(index));
     const result = member(entry.result());
     const message = bytesOf((encoding) => entry.message(encoding));
-    const causes = ['ack_timed_out', 'rejected', 'interrupted'];
+    const retryAfter = entry.retryAfterNanos();
+    const causes = ['ack_timed_out', 'rejected', 'interrupted', 'throttled', 'not_taken'];
+    const emptyMessageRequired = result === wire.SubmissionRowResult.Interrupted
+      || result === wire.SubmissionRowResult.Throttled
+      || result === wire.SubmissionRowResult.NotTaken;
+    const isThrottled = result === wire.SubmissionRowResult.Throttled;
     if (entry.row() <= previous || entry.row() >= part.rowCount() || causes[result] === undefined
-        || message.length > 256 || (result === wire.SubmissionRowResult.Interrupted && message.length !== 0)) {
+        || message.length > 256 || (emptyMessageRequired && message.length !== 0)
+        || (isThrottled ? (retryAfter === null || retryAfter < 0n) : retryAfter !== null)) {
       throw new Error('invalid submission row entry');
     }
     previous = entry.row();
-    lines.push(`ROW ${entry.row()} ${causes[result]} message=${text(message)}`);
+    if (retryAfter !== null) {
+      lines.push(`ROW ${entry.row()} ${causes[result]} retry_after_nanos=${retryAfter} message=${text(message)}`);
+    } else {
+      lines.push(`ROW ${entry.row()} ${causes[result]} message=${text(message)}`);
+    }
   }
   return lines;
 }

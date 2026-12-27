@@ -1617,7 +1617,8 @@ std::string outcome_text(const nx_submission_outcome *outcome) {
         return text;
     }
     case NX_SUBMISSION_ROW_OUTCOMES: {
-        static const char *const names[] = {"", "ack_timed_out", "rejected", "interrupted"};
+        static const char *const names[] = {
+            "", "ack_timed_out", "rejected", "interrupted", "throttled", "not_taken"};
         std::string text = "row_outcomes rows=" + std::to_string(nx_submission_outcome_row_count(outcome));
         for (size_t i = 0; i < nx_submission_outcome_incomplete_count(outcome); ++i) {
             uint32_t row = 0;

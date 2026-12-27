@@ -1079,6 +1079,13 @@
           "run": ["crowded-links"]
         },
         {
+          "id": "binding-rate-limit-pause",
+          "shard": 10,
+          "budget_minutes": 15,
+          "note": "Python binding producer against CLIENT PRODUCER RATE LIMIT PAUSE across owner stop, planned relocate and owner crash; budget estimated before the first CI measurement",
+          "run": ["binding-rate-limit-pause"]
+        },
+        {
           "id": "crowded-sender",
           "shard": 13,
           "budget_minutes": 15,

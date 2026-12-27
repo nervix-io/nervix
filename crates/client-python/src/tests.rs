@@ -575,14 +575,21 @@ submitting.start()
             0,
             ClientRowResult::failed(ClientProcessingFailure::Rejected),
         ),
-        (1, 2, ClientRowResult::Interrupted),
+        (
+            1,
+            1,
+            ClientRowResult::Throttled {
+                retry_after: nervix_models::DurationValue::from_nanoseconds(250_000_000),
+            },
+        ),
+        (2, 2, ClientRowResult::Interrupted),
     ] {
         server.answer(
             &exchange,
             request_id,
             ReplyBody::SubmissionRowsPart(Box::new(SubmissionRowsPart {
                 row_count: NonZeroU32::new(3).assured("the Python batch has three rows"),
-                total_results: NonZeroU32::new(2).assured("the fixture reports two entries"),
+                total_results: NonZeroU32::new(3).assured("the fixture reports three entries"),
                 offset,
                 incomplete: vec![ClientRowOutcome { row, result }],
             })),
@@ -594,11 +601,14 @@ submitting.join()
 outcome = outcomes.pop()
 assert outcome.result == nx.SubmissionResult.ROW_OUTCOMES
 assert outcome.row_count == 3
-assert [(row.row, row.result) for row in outcome.incomplete] == [
-    (0, nx.SubmissionRowResult.REJECTED), (2, nx.SubmissionRowResult.INTERRUPTED),
+assert [(row.row, row.result, row.retry_after_nanos) for row in outcome.incomplete] == [
+    (0, nx.SubmissionRowResult.REJECTED, None),
+    (1, nx.SubmissionRowResult.THROTTLED, 250_000_000),
+    (2, nx.SubmissionRowResult.INTERRUPTED, None),
 ]
 assert outcome.incomplete[0].message
 assert outcome.incomplete[1].message == ''
+assert outcome.incomplete[2].message == ''
 closing = threading.Thread(target=producer.close)
 closing.start()
 ",

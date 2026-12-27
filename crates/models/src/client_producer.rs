@@ -320,7 +320,7 @@ pub enum ClientProducerRefusal {
     InTransaction,
 }
 
-/// The result of an admitted row that did not complete.
+/// The result of a submitted row that did not complete.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
@@ -332,6 +332,12 @@ pub enum ClientRowResult {
     },
     /// Execution ended before this row's acknowledgement could be established.
     Interrupted,
+    /// A `RATE LIMIT ... SKIP` clause refused this row; `retry_after` is the non-negative
+    /// `DURATION` until the allowance admits it again.
+    Throttled { retry_after: crate::DurationValue },
+    /// A `RATE LIMIT ... PAUSE` clause stopped the batch at or before this row. The row never
+    /// entered the graph and stays with the producer to send again once admission opens.
+    NotTaken,
 }
 
 impl ClientRowResult {
@@ -387,7 +393,8 @@ impl ClientRowOutcome {
                 ClientRowResult::Failed { message, .. } => {
                     message.len() <= MAX_CLIENT_ROW_DETAIL_BYTES
                 }
-                ClientRowResult::Interrupted => true,
+                ClientRowResult::Interrupted | ClientRowResult::NotTaken => true,
+                ClientRowResult::Throttled { retry_after } => retry_after.nanoseconds() >= 0,
             })
     }
 }
@@ -464,6 +471,58 @@ impl ClientSubmissionOutcome {
     }
 }
 
+/// The per-row decision the rate limiter makes while scanning a submitted batch in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientBatchRowVerdict<E, P> {
+    /// The row was admitted by every clause and enters the graph.
+    Admitted,
+    /// A clause refused the row without pausing the batch (`SKIP`, `LIMIT` or `EVALUATION`).
+    Consumed(E),
+    /// A `PAUSE` clause stopped the batch at this row; this row and every row after it are not
+    /// taken and never enter the graph.
+    Paused(P),
+}
+
+/// The partition of a submitted batch's rows produced by judging them in order until the end of
+/// the batch or the first `PAUSE` refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientBatchSplit<E, P> {
+    /// Original zero-based indices of rows admitted into the graph, in ascending order.
+    pub admitted: Vec<u32>,
+    /// Original zero-based indices and error payloads of rows consumed before any pause, in
+    /// ascending order.
+    pub consumed: Vec<(u32, E)>,
+    /// First original row index that was not taken, with the pause payload, when a `PAUSE` clause
+    /// stopped the batch. Every row in `first_not_taken..row_count` is not taken.
+    pub paused: Option<(u32, P)>,
+}
+
+/// Scans `row_count` rows in order, stopping immediately at the first [`ClientBatchRowVerdict::Paused`]
+/// so no row at or after it is judged, charged, admitted or consumed.
+pub fn split_client_batch<E, P>(
+    row_count: u32,
+    mut judge: impl FnMut(u32) -> ClientBatchRowVerdict<E, P>,
+) -> ClientBatchSplit<E, P> {
+    let mut admitted = Vec::new();
+    let mut consumed = Vec::new();
+    let mut paused = None;
+    for row in 0..row_count {
+        match judge(row) {
+            ClientBatchRowVerdict::Admitted => admitted.push(row),
+            ClientBatchRowVerdict::Consumed(error) => consumed.push((row, error)),
+            ClientBatchRowVerdict::Paused(pause) => {
+                paused = Some((row, pause));
+                break;
+            }
+        }
+    }
+    ClientBatchSplit {
+        admitted,
+        consumed,
+        paused,
+    }
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
@@ -471,13 +530,20 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(5)]
     fn the_submission_outcome_keeps_each_noncompleted_row_once() {
-        let kinds = kani::any::<[u8; 3]>().map(|kind| kind & 3);
+        // 0 = completed, 1 = ack timed out, 2 = rejected, 3 = interrupted,
+        // 4 = throttled, 5 = not taken.
+        let kinds = kani::any::<[u8; 3]>();
+        for kind in kinds {
+            kani::assume(kind <= 5);
+        }
         let results = kinds.map(|kind| (kind != 0).then_some(kind));
         let incomplete = kinds.iter().filter(|kind| **kind != 0).count();
         kani::cover!(incomplete == 0);
         kani::cover!(incomplete == 1);
         kani::cover!(incomplete == 2);
         kani::cover!(incomplete == 3);
+        kani::cover!(kinds.contains(&4));
+        kani::cover!(kinds.contains(&5));
         let report = incomplete_submission_rows(results.into_iter());
         if incomplete == 0 {
             assert!(report.is_none());
@@ -496,6 +562,73 @@ mod kani_proofs {
             assert_eq!(actual_kind, kind);
         }
         assert!(actual.next().is_none());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn the_per_row_split_partitions_every_row_and_stops_at_the_first_pause() {
+        // 0 = admitted, 1 = throttled, 2 = rejected, 3 = paused.
+        let row_count: u32 = kani::any();
+        kani::assume(row_count <= 4);
+        let verdicts = kani::any::<[u8; 4]>().map(|code| code & 3);
+        let mut judged: u32 = 0;
+        let split = split_client_batch(row_count, |row| {
+            assert_eq!(row, judged, "rows are judged strictly in order");
+            judged += 1;
+            match verdicts[usize::try_from(row).assured("row fits the 4-row bound")] {
+                0 => ClientBatchRowVerdict::Admitted,
+                1 => ClientBatchRowVerdict::Consumed(1u8),
+                2 => ClientBatchRowVerdict::Consumed(2u8),
+                _ => ClientBatchRowVerdict::Paused(row),
+            }
+        });
+        let first_pause = (0..row_count)
+            .find(|&row| verdicts[usize::try_from(row).assured("row fits the 4-row bound")] == 3);
+        kani::cover!(row_count == 0);
+        kani::cover!(
+            first_pause.is_none() && !split.admitted.is_empty() && !split.consumed.is_empty()
+        );
+        kani::cover!(first_pause == Some(0));
+        kani::cover!(first_pause.is_some_and(|row| row > 0 && row < row_count));
+        match first_pause {
+            None => {
+                assert!(split.paused.is_none());
+                assert_eq!(judged, row_count);
+                assert_eq!(
+                    split.admitted.len() + split.consumed.len(),
+                    usize::try_from(row_count).assured("row_count fits usize")
+                );
+            }
+            Some(stop_at) => {
+                assert_eq!(split.paused, Some((stop_at, stop_at)));
+                // No row after the first PAUSE is judged, charged, admitted or consumed.
+                assert_eq!(judged, stop_at + 1);
+                assert!(split.admitted.iter().all(|&row| row < stop_at));
+                assert!(split.consumed.iter().all(|&(row, _)| row < stop_at));
+                let not_taken = row_count - stop_at;
+                assert_eq!(
+                    split.admitted.len()
+                        + split.consumed.len()
+                        + usize::try_from(not_taken).assured("not_taken fits usize"),
+                    usize::try_from(row_count).assured("row_count fits usize")
+                );
+            }
+        }
+        // Every row before any pause appears in strictly increasing order in admitted or consumed,
+        // never both, and never omitted.
+        let prefix = first_pause.unwrap_or(row_count);
+        let mut admitted_iter = split.admitted.iter().copied().peekable();
+        let mut consumed_iter = split.consumed.iter().copied().peekable();
+        for row in 0..prefix {
+            let expected = verdicts[usize::try_from(row).assured("row fits the 4-row bound")];
+            if expected == 0 {
+                assert_eq!(admitted_iter.next(), Some(row));
+            } else {
+                assert_eq!(consumed_iter.next(), Some((row, expected)));
+            }
+        }
+        assert!(admitted_iter.next().is_none());
+        assert!(consumed_iter.next().is_none());
     }
 }
 

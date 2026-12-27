@@ -2115,21 +2115,31 @@ the outcome lists those rows in submission order. Row indexes start at zero.
   the producer's next attachment.
 - **`Completed`.** Every row completed under the graph's acknowledgement rules. This reply
   carries no row table.
-- **Row results.** The typed table names each row whose acknowledgement failed or remained
-  unresolved. A failure is `AckTimedOut` or `Rejected` and carries a bounded, non-sensitive
-  message. `Interrupted` names a row still unresolved when execution stopped or the producer
-  ended. The acknowledged rows complete even when other rows in the same batch fail or are
-  interrupted.
+- **Row results.** The typed table names each row whose result is not completed:
+  - `AckTimedOut` or `Rejected` carries a bounded, non-sensitive message and may already have had
+    effects.
+  - `Interrupted` names a row still unresolved when execution stopped or the producer ended, and
+    may already have had effects.
+  - `Throttled` names a row refused by a `RATE LIMIT … SKIP` clause before entering the graph; its
+    message is empty and it carries a non-negative `retry_after_nanos` wait duration from the
+    refusing clause.
+  - `NotTaken` names a row that never entered the graph because a `RATE LIMIT … PAUSE` clause
+    stopped admission at or before it; its message is empty and `retry_after_nanos` is absent. Its
+    batch credit is released with the answer, and the server sends `ProducerAdmissionChanged`
+    (`Suspended`) ahead of the answer until the limiter's refill instant, then `Open`.
+  The acknowledged rows complete even when other rows in the same batch fail, are throttled, are
+  not taken, or are interrupted.
 - **`OutcomeUnknown`.** `OwnerLost` means the node executing the ingestor, or the connection to
   it, was lost before the serving node could establish the batch's results.
 
 A row table can be larger than the connection's reply byte or collection limits. The server sends
 `SubmissionRowsPart` frames with the submission request ID after every row has a result. Each part
 carries the original row count, the total number of noncompleted rows and the offset of its first
-entry in that ordered list. Its entries carry the original row index, a typed result and up to
-256 bytes of diagnostic text. The frame's negotiated string limit may shorten that text.
-The client verifies the counts, order and original row indices across parts. It returns one batch
-outcome only after the complete table arrives.
+entry in that ordered list. Its entries carry the original row index, a typed result, an optional
+non-negative `retry_after_nanos` duration (present only for `Throttled`), and up to 256 bytes of
+diagnostic text (empty for `Interrupted`, `Throttled`, and `NotTaken`). The frame's negotiated
+string limit may shorten that text. The client verifies the counts, order and original row indices
+across parts. It returns one batch outcome only after the complete table arrives.
 
 An individual row can be rejected when one of its routes fails, even if another route has already
 produced an effect. Later submissions follow the configured route buffering, so their rows can
@@ -2167,12 +2177,13 @@ instead of being refused. Neither the receive loop nor a producer's task ever wa
 acknowledgements, settlements, commands, subscriptions, and clock frames keep moving beside a
 producer that waits for credit.
 
-The ingestor admits a producer's batches in the order they reach it. A batch refused as `Busy`,
-`Suspended` or `Draining` reaches it again only when the client sends it again after the backoff,
-and one its attachment did not take only on the next attachment, behind every batch the client sent
-in the meantime. Batches outstanding at the same time can therefore be admitted, and their output
-delivered, in another order than they were first submitted. A client that needs submission order
-keeps one batch outstanding.
+The ingestor admits a producer's batches in the order they reach it. When a `RATE LIMIT … PAUSE`
+clause stops a batch mid-way, the server suspends admission across every producer of that ingestor
+and refuses queued unadmitted batches as `Suspended`, releasing their credit. The client keeps the
+`NotTaken` suffix of that batch and submits it as a continuation once admission opens again, ahead
+of any later batch of the same producer so later batches never overtake rows not taken. A batch
+refused as `Busy`, `Suspended` or `Draining` reaches the ingestor again only when the client sends
+it again once admission is open and earlier continuations have finished.
 
 ### Forwarding To The Executing Node
 

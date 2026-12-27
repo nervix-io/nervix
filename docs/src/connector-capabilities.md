@@ -26,7 +26,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | Instancing | single |  |
 | External partitions | No enumerable external partition set. |  |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND |  |
-| RATE LIMIT | Accepts `SKIP` in `ACK SEQUENTIAL`, `ACK PARALLEL`. Refuses `PAUSE` elsewhere: Its batches cannot be answered per row yet. |  |
+| RATE LIMIT | Accepts `PAUSE` in `ACK SEQUENTIAL`, `ACK PARALLEL`; accepts `SKIP` in `ACK SEQUENTIAL`, `ACK PARALLEL`. |  |
 | Metadata | metadata.user: STRING OPTIONAL |  |
 | Payload facts | payload.bytes: U64<br>payload.rows: U64 |  |
 | Every live node | no; scheduled owner |  |

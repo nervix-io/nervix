@@ -1077,22 +1077,6 @@ impl ProducerPump {
                     // work continues in the graph with nobody left to answer.
                     return;
                 }
-                event = self.events.outcomes.recv() => match event {
-                    Some(ClientProducerEvent::Outcome {
-                        submission,
-                        outcome,
-                        detail,
-                    }) => {
-                        let submission = RequestId::new(submission.get());
-                        self.answer(submission, outcome, detail).await;
-                    }
-                    Some(ClientProducerEvent::Ended(reason)) => break PumpEnd::Ended(reason),
-                    None => break PumpEnd::Released,
-                },
-                command = self.commands.recv(), if self.commands_open => match command {
-                    Some(command) => self.command(command).await,
-                    None => self.commands_open = false,
-                },
                 changed = self.events.admission.changed(), if self.admission_open => {
                     if changed.is_err() {
                         self.admission_open = false;
@@ -1113,6 +1097,22 @@ impl ProducerPump {
                         Err(error) => debug!(error = %format_args!("{error:#}"), "an admission change does not fit a frame"),
                     }
                 }
+                event = self.events.outcomes.recv() => match event {
+                    Some(ClientProducerEvent::Outcome {
+                        submission,
+                        outcome,
+                        detail,
+                    }) => {
+                        let submission = RequestId::new(submission.get());
+                        self.answer(submission, outcome, detail).await;
+                    }
+                    Some(ClientProducerEvent::Ended(reason)) => break PumpEnd::Ended(reason),
+                    None => break PumpEnd::Released,
+                },
+                command = self.commands.recv(), if self.commands_open => match command {
+                    Some(command) => self.command(command).await,
+                    None => self.commands_open = false,
+                },
             }
         };
         self.finish(end).await;

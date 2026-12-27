@@ -154,10 +154,9 @@ impl IngestorDeclaration for ClientProducerIngestor {
         acknowledgement_confirmation: AcknowledgementConfirmation::None,
         delivery: &[DeclaredDelivery::ACK_SEQUENTIAL, CLIENT_ACK_PARALLEL],
         quiesce: &[DeclaredQuiesce::SUSPEND],
-        // The producer already sent the batch to Nervix when the allowance decides on it.
-        rate_limit: crate::RateLimitDeclaration::SkipOnly {
-            pause_refusal: crate::RateLimitPauseRefusal::BatchesNotAnsweredPerRow,
-        },
+        // Per-row judgement: PAUSE stops at the first row over the limit, answers it and the
+        // remaining suffix "not taken", and suspends admission until the allowance refills.
+        rate_limit: crate::RateLimitDeclaration::PauseAndSkip,
         locator: None,
         options: &[],
         bounds: PRODUCER_BOUNDS,

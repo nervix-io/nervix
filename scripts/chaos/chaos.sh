@@ -452,6 +452,11 @@ crowded-links  A client on another node confirms deliveries and submits batches 
                for what other servers send is taken, judged strictly: every confirmation and every
                submission answered, and every record exactly once (three-node)
                requires --binding-image of the product source revision
+binding-rate-limit-pause  The Python binding producer against a CLIENT PRODUCER INGESTOR with PAUSE
+                          through owner stop, planned relocate and owner crash, judged strictly:
+                          every row delivered, exactly once through planned operations and repeated
+                          only where resent after an unknown crash outcome (three-node)
+                          requires --binding-image of the product source revision
 crowded-sender  A small server sends a large batch to each of sixteen relays on another small server
                 at once over a link held to 32 Mbit/s, from an acknowledged and an unacknowledged Kafka
                 source, more than its memory for deliveries holds while the receiver takes two at a
@@ -513,7 +518,7 @@ case "${command_name}" in
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows | crowded-links | crowded-sender)
+            stateful | repartition | database-failure | endpoints | binding-endpoints | binding-rate-limit-pause | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows | crowded-links | crowded-sender)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             slow-replica | interrupted-copy | stale-claim | interrupted-takeover | long-catalog)

@@ -28,9 +28,11 @@
 //! every producer, so attaching another producer never widens it.
 //!
 //! An ingestor that writes `RATE LIMIT` gives its execution one allowance, which the admission
-//! intake owns and charges for every batch before decoding it, whichever producer sent it. A batch
-//! the allowance has no room for is answered with a rejection for each row. Ordinary admission
-//! credit still governs the producer's submissions.
+//! intake owns and charges per row after decoding the batch, whichever producer sent it. `SKIP`
+//! consumes excess rows as `THROTTLED` errors and reports each with its wait duration; `PAUSE`
+//! stops at the first row over the limit, lets earlier rows enter the graph, answers the rest
+//! `NotTaken`, and suspends admission across every producer until the limiter's refill instant.
+//! Ordinary admission credit still governs each producer's submissions.
 
 #![cfg_attr(
     nervix_lint,
@@ -54,22 +56,27 @@ use nervix_connector::{
     physical_time::actual_utc_now,
 };
 use nervix_models::{
-    ClientAttachmentId, ClientEndpointContract, ClientOutcomeUncertainty, ClientProducerAdmission,
-    ClientProducerDescription, ClientProducerEndReason, ClientProducerGrant, ClientProducerLimits,
-    ClientProducerPolicy, ClientProducerRefusal, ClientSubmissionOutcome, ClientSubmissionRefusal,
-    IngestorEntityKind, SchemaField, UserName,
+    ClientAttachmentId, ClientBatchRowVerdict, ClientEndpointContract, ClientOutcomeUncertainty,
+    ClientProcessingFailure, ClientProducerAdmission, ClientProducerDescription,
+    ClientProducerEndReason, ClientProducerGrant, ClientProducerLimits, ClientProducerPolicy,
+    ClientProducerRefusal, ClientRowOutcome, ClientRowResult, ClientSubmissionOutcome,
+    ClientSubmissionRefusal, ClientSubmissionRows, IngestorEntityKind, SchemaField, UserName,
+    split_client_batch,
 };
 use nervix_primitives::{sync::atomic::AtomicU64, time::uuid_v7};
+use nervix_rate_limit::Charge;
 
 use super::{
+    ingest_rate_limit::{PayloadCost, RateLimitRejectionCause, RowAllowanceDecision},
     ingestors::connector::{
         IngestorInstance, RuntimeIngestorHostSpec, StartedIngestor, until_stopped,
     },
     *,
 };
 use crate::{
+    metrics::IngestorRateLimitCounters,
     runtime_ack::{ClientBatchAcks, UnresolvedClientRow},
-    runtime_schema::{ClientBatchLimits, IpcMessages},
+    runtime_schema::ClientBatchLimits,
 };
 
 #[cfg_attr(
@@ -428,11 +435,123 @@ struct AdmissionJob {
     max_batch_bytes: NonZeroU64,
 }
 
+/// Tracks the outcome of an admitted batch whose rows entered the graph, optionally merged with
+/// pre-decided rate-limit outcomes (`Throttled`, `Rejected`, `NotTaken`) for the rows that did not
+/// enter the graph. When every row was admitted, `admitted_rows` is `None` and `fixed` is empty so
+/// the all-accepted fast path incurs zero extra allocation or merging.
+struct ClientBatchOutcome {
+    row_count: NonZeroU32,
+    admitted: ClientBatchAcks,
+    /// Original zero-based row index of each row in `admitted`, in ascending order. `None` means
+    /// the identity mapping `0..row_count`.
+    admitted_rows: Option<Box<[u32]>>,
+    /// Pre-decided row outcomes for rows that did not enter the graph, in ascending original row
+    /// order.
+    fixed: Box<[ClientRowOutcome]>,
+}
+
+impl ClientBatchOutcome {
+    fn all_admitted(row_count: NonZeroU32, admitted: ClientBatchAcks) -> Self {
+        Self {
+            row_count,
+            admitted,
+            admitted_rows: None,
+            fixed: Box::new([]),
+        }
+    }
+
+    fn reject_pending(&self) {
+        self.admitted.reject_pending();
+    }
+
+    fn completed(&self) -> ClientSubmissionOutcome {
+        if self.admitted_rows.is_none() && self.fixed.is_empty() {
+            return self.admitted.completed();
+        }
+        self.merge(self.admitted.completed())
+    }
+
+    fn snapshot(&self, cause: UnresolvedClientRow) -> ClientSubmissionOutcome {
+        if self.admitted_rows.is_none() && self.fixed.is_empty() {
+            return self.admitted.snapshot(cause);
+        }
+        self.merge(self.admitted.snapshot(cause))
+    }
+
+    fn merge(&self, graph_outcome: ClientSubmissionOutcome) -> ClientSubmissionOutcome {
+        let graph_incomplete = match graph_outcome {
+            ClientSubmissionOutcome::Completed => Vec::new(),
+            ClientSubmissionOutcome::Rows(rows) => rows.incomplete,
+            other => return other,
+        };
+        if graph_incomplete.is_empty() && self.fixed.is_empty() {
+            return ClientSubmissionOutcome::Completed;
+        }
+        let mut merged = Vec::with_capacity(graph_incomplete.len() + self.fixed.len());
+        let mut graph_iter = graph_incomplete
+            .into_iter()
+            .map(|entry| {
+                let row = match &self.admitted_rows {
+                    Some(map) => {
+                        let position: usize = entry.row.arch_into();
+                        map[position]
+                    }
+                    None => entry.row,
+                };
+                ClientRowOutcome {
+                    row,
+                    result: entry.result,
+                }
+            })
+            .peekable();
+        let mut fixed_iter = self.fixed.iter().cloned().peekable();
+        loop {
+            match (graph_iter.peek(), fixed_iter.peek()) {
+                (Some(left), Some(right)) => {
+                    if left.row < right.row {
+                        merged.push(graph_iter.next().verified("peeked element exists"));
+                    } else {
+                        merged.push(fixed_iter.next().verified("peeked element exists"));
+                    }
+                }
+                (Some(_), None) => {
+                    merged.extend(graph_iter);
+                    break;
+                }
+                (None, Some(_)) => {
+                    merged.extend(fixed_iter);
+                    break;
+                }
+                (None, None) => break,
+            }
+        }
+        ClientSubmissionOutcome::Rows(Box::new(ClientSubmissionRows {
+            row_count: self.row_count,
+            incomplete: merged,
+        }))
+    }
+}
+
+/// A rate-limit `PAUSE` hit while judging a batch, carrying the limiter's refill instant and the
+/// unit's counters so the endpoint suspends admission until that instant and records pause stats.
+struct RateLimitPauseTrigger {
+    until: Instant,
+    counters: IngestorRateLimitCounters,
+}
+
+/// Active rate-limit pause held by the endpoint until the limiter's refill instant arrives.
+struct ActiveRateLimitPause {
+    until: Instant,
+    started_at: Instant,
+    counters: IngestorRateLimitCounters,
+}
+
 /// What the admission worker made of one batch.
 struct AdmissionReport {
     attachment: ClientAttachmentId,
     submission: ClientSubmissionId,
     result: AdmissionResult,
+    pause: Option<RateLimitPauseTrigger>,
 }
 
 enum AdmissionResult {
@@ -441,7 +560,7 @@ enum AdmissionResult {
     Admitted {
         completion: AckCompletion,
         ack_timeout: Duration,
-        rows: Option<ClientBatchAcks>,
+        rows: Option<ClientBatchOutcome>,
         cut: CancellationToken,
     },
     /// No row of the batch entered the graph.
@@ -465,7 +584,7 @@ struct OutstandingSubmission {
 
 enum SubmissionIntake {
     Worker,
-    Graph(Option<ClientBatchAcks>),
+    Graph(Option<ClientBatchOutcome>),
 }
 
 /// One attached producer, as its endpoint task holds it.
@@ -639,7 +758,8 @@ struct Endpoint {
     /// an ending endpoint leaves no task behind.
     acknowledgements: FuturesUnordered<BoxFuture<'static, ResolvedAcknowledgement>>,
     execution: Option<Arc<ClientExecution>>,
-    intake: ClientIntakeState,
+    quiesce_intake: ClientIntakeState,
+    rate_limit_pause: Option<ActiveRateLimitPause>,
     attachments: IndexMap<ClientAttachmentId, Attachment, RandomState>,
     /// Where round-robin selection resumes.
     cursor: usize,
@@ -774,7 +894,8 @@ impl Runtime {
             commands: receiver,
             acknowledgements: FuturesUnordered::new(),
             execution: None,
-            intake: ClientIntakeState::Suspended,
+            quiesce_intake: ClientIntakeState::Suspended,
+            rate_limit_pause: None,
             attachments: IndexMap::with_hasher(RandomState::default()),
             cursor: 0,
             window_used: 0,
@@ -1021,24 +1142,70 @@ impl IngestorInstance<RuntimeIngestorHostSpec> for ClientProducerConnector {
 }
 
 impl Endpoint {
+    fn effective_intake(&self) -> ClientIntakeState {
+        match self.quiesce_intake {
+            ClientIntakeState::Draining => ClientIntakeState::Draining,
+            ClientIntakeState::Suspended => ClientIntakeState::Suspended,
+            ClientIntakeState::Open if self.rate_limit_pause.is_some() => {
+                ClientIntakeState::Suspended
+            }
+            ClientIntakeState::Open => ClientIntakeState::Open,
+        }
+    }
+
     async fn run(mut self) {
         /// What the task takes next.
         enum Next {
             Resolved(ResolvedAcknowledgement),
+            RateLimitPauseElapsed,
             Command(Option<EndpointCommand>),
         }
 
         loop {
             nervix_primitives::task::consume_budget().await;
+            let pause_until = self.rate_limit_pause.as_ref().map(|pause| pause.until);
+            #[cfg(not(feature = "shuttle"))]
+            if let Some(until) = pause_until
+                && Instant::now() >= until
+            {
+                self.finish_rate_limit_pause();
+                self.pump();
+                self.publish_gauges();
+                continue;
+            }
             // A resolution frees a slot of the window, so it is taken before further commands.
-            let next = nervix_primitives::select! {
-                biased;
-                Some(resolved) = self.acknowledgements.next() => Next::Resolved(resolved),
-                command = self.commands.recv() => Next::Command(command),
+            let next = match pause_until {
+                Some(until) => match nervix_primitives::declare_timer!(
+                    pacing,
+                    "Reopens client producer admission at the rate limiter's refill instant",
+                    nervix_primitives::time::timeout_at(until, async {
+                        nervix_primitives::select! {
+                            biased;
+                            Some(resolved) = self.acknowledgements.next() => Next::Resolved(resolved),
+                            command = self.commands.recv() => Next::Command(command),
+                        }
+                    })
+                )
+                .await
+                {
+                    Ok(next) => next,
+                    Err(_) => Next::RateLimitPauseElapsed,
+                },
+                None => nervix_primitives::select! {
+                    biased;
+                    Some(resolved) = self.acknowledgements.next() => Next::Resolved(resolved),
+                    command = self.commands.recv() => Next::Command(command),
+                },
             };
             let command = match next {
                 Next::Resolved(resolved) => {
                     self.resolved(resolved);
+                    self.pump();
+                    self.publish_gauges();
+                    continue;
+                }
+                Next::RateLimitPauseElapsed => {
+                    self.finish_rate_limit_pause();
                     self.pump();
                     self.publish_gauges();
                     continue;
@@ -1132,7 +1299,7 @@ impl Endpoint {
             max_batch_bytes,
             max_batch_rows,
         };
-        let admission_state = self.intake.admission();
+        let admission_state = self.effective_intake().admission();
         let (events, outcomes) = mpsc::unbounded_channel();
         let (admission, admission_receiver) = watch::channel(admission_state);
         // A fresh identity, ordered by the time the attachment was made.
@@ -1186,6 +1353,7 @@ impl Endpoint {
         submission: ClientSubmissionId,
         body: Bytes,
     ) {
+        let intake_refusal = self.effective_intake().refusal();
         let Some(entry) = self.attachments.get_mut(&attachment) else {
             // A detached or ended producer's late batch has nobody to answer.
             return;
@@ -1215,7 +1383,7 @@ impl Endpoint {
             self.end_attachment(attachment, ClientProducerEndReason::ProtocolViolated);
             return;
         }
-        if let Some(refusal) = self.intake.refusal() {
+        if let Some(refusal) = intake_refusal {
             entry.answer(
                 &self.series,
                 submission,
@@ -1326,6 +1494,7 @@ impl Endpoint {
             self.end_attachment(attachment, reason);
         }
         self.abandon_interrupted_job();
+        self.clear_rate_limit_pause();
         self.execution = Some(execution);
         // The new execution's intake watch starts after this installation was sent, so its first
         // report, which opens admission, is applied after this.
@@ -1334,6 +1503,7 @@ impl Endpoint {
 
     fn uninstall(&mut self) {
         self.abandon_interrupted_job();
+        self.clear_rate_limit_pause();
         self.execution = None;
         self.set_intake(ClientIntakeState::Suspended);
     }
@@ -1376,7 +1546,46 @@ impl Endpoint {
     }
 
     fn set_intake(&mut self, intake: ClientIntakeState) {
-        self.intake = intake;
+        self.quiesce_intake = intake;
+        self.apply_effective_intake();
+    }
+
+    fn engage_rate_limit_pause(&mut self, trigger: RateLimitPauseTrigger) {
+        let now = Instant::now();
+        if trigger.until <= now {
+            return;
+        }
+        if let Some(existing) = &mut self.rate_limit_pause {
+            if trigger.until > existing.until {
+                existing.until = trigger.until;
+            }
+            return;
+        }
+        trigger.counters.paused.inc();
+        self.rate_limit_pause = Some(ActiveRateLimitPause {
+            until: trigger.until,
+            started_at: now,
+            counters: trigger.counters,
+        });
+        self.apply_effective_intake();
+    }
+
+    fn finish_rate_limit_pause(&mut self) {
+        self.clear_rate_limit_pause();
+        self.apply_effective_intake();
+    }
+
+    fn clear_rate_limit_pause(&mut self) {
+        if let Some(pause) = self.rate_limit_pause.take() {
+            pause
+                .counters
+                .pause_seconds
+                .inc_by(pause.started_at.elapsed().as_secs_f64());
+        }
+    }
+
+    fn apply_effective_intake(&mut self) {
+        let intake = self.effective_intake();
         let admission = intake.admission();
         let refusal = intake.refusal();
         let mut released: usize = 0;
@@ -1401,6 +1610,7 @@ impl Endpoint {
             attachment,
             submission,
             result,
+            pause,
         } = report;
         if self.in_intake
             == Some(HandedOffBatch {
@@ -1409,6 +1619,11 @@ impl Endpoint {
             })
         {
             self.in_intake = None;
+        }
+        // Suspend admission before answering the batch so ProducerPump puts
+        // ProducerAdmissionChanged(Suspended) ahead of the NotTaken outcome on the wire.
+        if let Some(pause) = pause {
+            self.engage_rate_limit_pause(pause);
         }
         match result {
             AdmissionResult::Admitted {
@@ -1534,7 +1749,7 @@ impl Endpoint {
         let Some(execution) = self.execution.clone() else {
             return;
         };
-        if self.intake != ClientIntakeState::Open {
+        if self.effective_intake() != ClientIntakeState::Open {
             return;
         }
         // Each batch handed out takes the worker or a slot of the window, so this ends after at
@@ -1681,6 +1896,7 @@ impl Endpoint {
     }
 
     fn end(&mut self, reason: ClientProducerEndReason) {
+        self.clear_rate_limit_pause();
         // Each attachment answers from its recorded rows, so the endpoint's waits can end.
         self.acknowledgements.clear();
         let attachments = std::mem::take(&mut self.attachments);
@@ -1838,19 +2054,6 @@ async fn watch_client_intake(
     }
 }
 
-/// What the allowance decided on one batch.
-enum BatchAllowance {
-    /// The allowance admitted the batch, which the worker validates and dispatches.
-    Admitted,
-    /// The batch exceeds its allowance or cannot be costed, and is consumed as this rejection.
-    Rejected {
-        rejection: RateLimitRejection,
-        rows: u32,
-    },
-    /// The worker answers the batch with this refusal without charging it.
-    Refused(ClientSubmissionRefusal),
-}
-
 impl ClientIntake {
     /// Admits batches until the execution stops, reporting every batch it takes, admitted or
     /// refused.
@@ -1862,21 +2065,12 @@ impl ClientIntake {
             };
             let attachment = job.attachment;
             let submission = job.submission;
-            let allowance = self.decide_allowance(&job, &mut submissions.shutdown).await;
-            let result = match allowance {
-                BatchAllowance::Admitted => self.admit(job, &mut submissions.shutdown).await,
-                BatchAllowance::Rejected { rejection, rows } => {
-                    self.consume_rejected(&rejection, rows).await
-                }
-                BatchAllowance::Refused(refusal) => AdmissionResult::Refused {
-                    refusal,
-                    detail: None,
-                },
-            };
+            let (result, pause) = self.admit(job, &mut submissions.shutdown).await;
             let reported = submissions.report(AdmissionReport {
                 attachment,
                 submission,
                 result,
+                pause,
             });
             if !reported {
                 return;
@@ -1887,135 +2081,6 @@ impl ClientIntake {
                 return;
             }
         }
-    }
-
-    /// Decides admission for `job` before decoding its payload, using encoded bytes, row count
-    /// and producer identity. A batch whose framing is invalid proceeds to the ordinary decode
-    /// refusal without spending allowance. A stop can end the costing step, and the normal
-    /// admission fence checks the current quiesce before taking in the result.
-    async fn decide_allowance(
-        &mut self,
-        job: &AdmissionJob,
-        shutdown: &mut watch::Receiver<bool>,
-    ) -> BatchAllowance {
-        let Some(allowance) = self.allowance.as_mut() else {
-            return BatchAllowance::Admitted;
-        };
-        let max_rows = NonZeroUsize::new(job.max_batch_rows.get().arch_into())
-            .assured("an attachment grants a positive row limit");
-        let Ok(scanned) = IpcMessages::new(&job.body).scan(Some(max_rows)) else {
-            return BatchAllowance::Admitted;
-        };
-        let Ok(rows) = usize::try_from(scanned.rows) else {
-            return BatchAllowance::Admitted;
-        };
-        let fields = ClientBatchMetadata {
-            user: &job.user,
-            payload_bytes: job.body.len(),
-        };
-        let metadata = IngestMetadataRow::headers(&nervix_connector::NoIngestHeaders, &fields);
-        let run = ProgramRun {
-            executor: self.runtime.executor(),
-            now: actual_utc_now(),
-            ack_timing: self.request.context.handles.remote_ack_timing(),
-        };
-        let payloads = [metadata];
-        let costing = allowance.costs(run, &payloads, Some(rows));
-        let Some(costs) = until_stopped(shutdown, std::pin::pin!(costing)).await else {
-            return BatchAllowance::Refused(self.stopped_refusal());
-        };
-        let cost = match costs {
-            Ok(mut costs) => costs
-                .pop()
-                .verified("the allowance costs every payload it is given"),
-            Err(error) => {
-                debug!(
-                    domain = self.request.context.domain.as_str(),
-                    ingestor = self.request.context.ingestor.as_str(),
-                    error = %format_args!("{error:#}"),
-                    "a client batch could not be costed for its RATE LIMIT allowance"
-                );
-                return BatchAllowance::Refused(ClientSubmissionRefusal::Busy);
-            }
-        };
-        match allowance.admit(cost) {
-            Ok(AllowanceDecision::Admitted) => BatchAllowance::Admitted,
-            Ok(AllowanceDecision::Rejected { clause, cause }) => {
-                let rejection = RateLimitRejection::new(clause, cause, &metadata, actual_utc_now());
-                BatchAllowance::Rejected {
-                    rejection,
-                    rows: u32::try_from(rows).assured("the scanned rows fit the producer's grant"),
-                }
-            }
-            Err(error) => {
-                debug!(
-                    domain = self.request.context.domain.as_str(),
-                    ingestor = self.request.context.ingestor.as_str(),
-                    error = %format_args!("{error:#}"),
-                    "a client batch could not be admitted through its RATE LIMIT allowance"
-                );
-                BatchAllowance::Refused(ClientSubmissionRefusal::Busy)
-            }
-        }
-    }
-
-    /// Consumes a rate-limited batch, offers its error to the ingestor's arms and answers it
-    /// with the rejection of its rows. The normal admission fence governs this batch too.
-    async fn consume_rejected(
-        &self,
-        rejection: &RateLimitRejection,
-        row_count: u32,
-    ) -> AdmissionResult {
-        // The batch counts among the ingestor's work until its own arms handled the rejection.
-        let AdmittedClientBatch {
-            root,
-            completion: _,
-            work: _handled,
-        } = match self.request.track_client_batch() {
-            Ok(admitted) => admitted,
-            Err(refusal) => {
-                return AdmissionResult::Refused {
-                    refusal,
-                    detail: None,
-                };
-            }
-        };
-        let allowance = self
-            .allowance
-            .as_ref()
-            .verified("only an execution with a RATE LIMIT allowance rejects a batch through it");
-        // The batch's answer is its rejection, so what the ingestor's arms send of it waits for
-        // nothing the producer waits for. A client batch has no transport payload or metadata.
-        let handling = allowance.reject(
-            rejection,
-            RefusedPayload {
-                bytes: None,
-                metadata: None,
-                acks: AckSet::empty(),
-            },
-        );
-        if self
-            .cut
-            .run_until_cancelled(std::pin::pin!(handling))
-            .await
-            .is_none()
-        {
-            debug!(
-                domain = self.request.context.domain.as_str(),
-                ingestor = self.request.context.ingestor.as_str(),
-                "an enforced stop ended what the ingestor's arms sent of a rejected client batch"
-            );
-        }
-        let rows = NonZeroU32::new(row_count).map(|count| root.attach_client_batch(count));
-        if let Some(rows) = &rows {
-            rows.reject_pending();
-        }
-        root.ack_success();
-        let outcome = match rows {
-            Some(rows) => rows.completed(),
-            None => ClientSubmissionOutcome::Completed,
-        };
-        AdmissionResult::Decided(outcome)
     }
 
     /// What the producer of a batch this execution had not admitted when it stopped is told: what
@@ -2067,6 +2132,7 @@ impl ClientSubmissions {
                     refusal: ClientSubmissionRefusal::Suspended,
                     detail: None,
                 },
+                pause: None,
             });
             if !reported {
                 return;
@@ -2084,12 +2150,17 @@ impl ClientSubmissions {
 }
 
 impl ClientIntake {
-    /// Validates one batch and dispatches it into the graph under a new ACK root.
+    /// Validates one batch, judges each row against any `RATE LIMIT` allowance in order, and
+    /// dispatches the admitted rows into the graph under a new ACK root.
     ///
-    /// The batch is not admitted while it is validated, and no drain waits for it, so any `stop`
-    /// ends that and leaves the batch to its producer. Once admitted it is work in motion, which
-    /// only an enforced stop cuts.
-    async fn admit(&self, job: AdmissionJob, stop: &mut watch::Receiver<bool>) -> AdmissionResult {
+    /// The batch is not admitted while it is validated or costed, and no drain waits for it, so
+    /// any `stop` ends that and leaves the batch to its producer. Once past the admission fence it
+    /// is work in motion, which only an enforced stop cuts.
+    async fn admit(
+        &mut self,
+        job: AdmissionJob,
+        stop: &mut watch::Receiver<bool>,
+    ) -> (AdmissionResult, Option<RateLimitPauseTrigger>) {
         let payload_bytes = job.body.len();
         let limits = ClientBatchLimits {
             max_bytes: job.max_batch_bytes,
@@ -2100,27 +2171,89 @@ impl ClientIntake {
             .schema
             .decode_client_batch(self.runtime.executor(), job.body, limits);
         let Some(decoded) = until_stopped(stop, std::pin::pin!(decoding)).await else {
-            return AdmissionResult::Refused {
-                refusal: self.stopped_refusal(),
-                detail: None,
-            };
+            return (
+                AdmissionResult::Refused {
+                    refusal: self.stopped_refusal(),
+                    detail: None,
+                },
+                None,
+            );
         };
         let batch = match decoded {
             Ok(batch) => batch,
             Err(error) => {
                 let failure = error.current_context();
                 let Some(defect) = failure.defect() else {
-                    return AdmissionResult::Refused {
-                        refusal: ClientSubmissionRefusal::Busy,
-                        detail: None,
-                    };
+                    return (
+                        AdmissionResult::Refused {
+                            refusal: ClientSubmissionRefusal::Busy,
+                            detail: None,
+                        },
+                        None,
+                    );
                 };
-                return AdmissionResult::Refused {
-                    refusal: ClientSubmissionRefusal::InvalidBatch(defect),
-                    detail: Some(bounded_detail(failure.to_string())),
-                };
+                return (
+                    AdmissionResult::Refused {
+                        refusal: ClientSubmissionRefusal::InvalidBatch(defect),
+                        detail: Some(bounded_detail(failure.to_string())),
+                    },
+                    None,
+                );
             }
         };
+        let row_count_usize = batch.batch().num_rows();
+        let row_count = u32::try_from(row_count_usize)
+            .assured("the decoded batch fits the producer's row grant");
+
+        // Evaluate per-row measures before passing the admission fence: costing mutates no
+        // allowance, so a stop during costing leaves the whole batch unadmitted.
+        let measured_costs = if row_count_usize > 0
+            && let Some(allowance) = self.allowance.as_ref()
+            && allowance.has_measures()
+        {
+            let fields = ClientBatchMetadata {
+                user: &job.user,
+                payload_bytes,
+            };
+            let metadata = IngestMetadataRow::headers(&nervix_connector::NoIngestHeaders, &fields);
+            let payloads = vec![metadata; row_count_usize];
+            let run = ProgramRun {
+                executor: self.runtime.executor(),
+                now: actual_utc_now(),
+                ack_timing: self.request.context.handles.remote_ack_timing(),
+            };
+            let costing = allowance.costs(run, &payloads, Some(row_count_usize));
+            let Some(costs) = until_stopped(stop, std::pin::pin!(costing)).await else {
+                return (
+                    AdmissionResult::Refused {
+                        refusal: self.stopped_refusal(),
+                        detail: None,
+                    },
+                    None,
+                );
+            };
+            match costs {
+                Ok(costs) => Some(costs),
+                Err(error) => {
+                    debug!(
+                        domain = self.request.context.domain.as_str(),
+                        ingestor = self.request.context.ingestor.as_str(),
+                        error = %format_args!("{error:#}"),
+                        "a client batch could not be costed for its RATE LIMIT allowance"
+                    );
+                    return (
+                        AdmissionResult::Refused {
+                            refusal: ClientSubmissionRefusal::Busy,
+                            detail: None,
+                        },
+                        None,
+                    );
+                }
+            }
+        } else {
+            None
+        };
+
         let AdmittedClientBatch {
             root,
             completion,
@@ -2128,37 +2261,202 @@ impl ClientIntake {
         } = match self.request.track_client_batch() {
             Ok(admitted) => admitted,
             Err(refusal) => {
-                return AdmissionResult::Refused {
-                    refusal,
-                    detail: None,
-                };
+                return (
+                    AdmissionResult::Refused {
+                        refusal,
+                        detail: None,
+                    },
+                    None,
+                );
             }
         };
-        let row_count = u32::try_from(batch.batch().num_rows())
-            .assured("the decoded batch fits the producer's row grant");
-        let rows = NonZeroU32::new(row_count).map(|count| root.attach_client_batch(count));
-        let acks = match &rows {
-            Some(rows) => rows.row_sets(),
-            None => Vec::new(),
+
+        let Some(nz_row_count) = NonZeroU32::new(row_count) else {
+            root.ack_success();
+            drop(work);
+            return (
+                AdmissionResult::Admitted {
+                    completion,
+                    ack_timeout: self.ack_timeout,
+                    rows: None,
+                    cut: self.cut.clone(),
+                },
+                None,
+            );
         };
-        let batch = ClientBatchDispatch {
+
+        let mut admitted_indices: Option<Vec<u32>> = None;
+        let mut fixed: Vec<ClientRowOutcome> = Vec::new();
+        let mut pause: Option<RateLimitPauseTrigger> = None;
+        let mut dispatch_batch = batch;
+
+        if let Some(allowance) = self.allowance.as_mut() {
+            let fields = ClientBatchMetadata {
+                user: &job.user,
+                payload_bytes,
+            };
+            let metadata = IngestMetadataRow::headers(&nervix_connector::NoIngestHeaders, &fields);
+            let now = actual_utc_now();
+            let unit_charges = if measured_costs.is_none() {
+                vec![Charge::Direct(NonZeroU32::MIN); allowance.clause_count()]
+            } else {
+                Vec::new()
+            };
+            let mut measured_iter = measured_costs.map(Vec::into_iter);
+            let mut allowance_fault = false;
+
+            let split = split_client_batch(row_count, |_row| {
+                let decision = match measured_iter.as_mut() {
+                    None => allowance.admit_row(&unit_charges),
+                    Some(costs) => {
+                        let cost = costs
+                            .next()
+                            .verified("measured costs have one entry per batch row");
+                        match cost {
+                            PayloadCost::Charges(charges) => allowance.admit_row(&charges),
+                            PayloadCost::Rejected { clause, cause } => {
+                                Ok(RowAllowanceDecision::Rejected { clause, cause })
+                            }
+                        }
+                    }
+                };
+                match decision {
+                    Ok(RowAllowanceDecision::Admitted) => ClientBatchRowVerdict::Admitted,
+                    Ok(RowAllowanceDecision::Rejected { clause, cause }) => {
+                        ClientBatchRowVerdict::Consumed(RateLimitRejection::new(
+                            clause, cause, &metadata, now,
+                        ))
+                    }
+                    Ok(RowAllowanceDecision::Paused { until }) => {
+                        ClientBatchRowVerdict::Paused(until)
+                    }
+                    Err(error) => {
+                        debug!(
+                            domain = self.request.context.domain.as_str(),
+                            ingestor = self.request.context.ingestor.as_str(),
+                            error = %format_args!("{error:#}"),
+                            "a client batch row could not be admitted through its RATE LIMIT \
+                             allowance"
+                        );
+                        allowance_fault = true;
+                        ClientBatchRowVerdict::Paused(Instant::now())
+                    }
+                }
+            });
+
+            if allowance_fault {
+                root.ack_success();
+                drop(work);
+                return (
+                    AdmissionResult::Refused {
+                        refusal: ClientSubmissionRefusal::Busy,
+                        detail: None,
+                    },
+                    None,
+                );
+            }
+
+            if !split.consumed.is_empty() || split.paused.is_some() {
+                for (row, rejection) in &split.consumed {
+                    let handling = allowance.reject_with_batch_rows(
+                        rejection,
+                        RefusedPayload {
+                            bytes: None,
+                            metadata: Some(&metadata),
+                            acks: AckSet::empty(),
+                        },
+                        Some(row_count_usize),
+                    );
+                    if self
+                        .cut
+                        .run_until_cancelled(std::pin::pin!(handling))
+                        .await
+                        .is_none()
+                    {
+                        debug!(
+                            domain = self.request.context.domain.as_str(),
+                            ingestor = self.request.context.ingestor.as_str(),
+                            "an enforced stop ended what the ingestor's arms sent of a rejected \
+                             client row"
+                        );
+                    }
+                    let result = match rejection.cause {
+                        RateLimitRejectionCause::Throttled { retry_after } => {
+                            ClientRowResult::Throttled { retry_after }
+                        }
+                        RateLimitRejectionCause::AboveBurst { .. }
+                        | RateLimitRejectionCause::MeasureFailed { .. } => {
+                            ClientRowResult::failed(ClientProcessingFailure::Rejected)
+                        }
+                    };
+                    fixed.push(ClientRowOutcome { row: *row, result });
+                }
+
+                if let Some((first_not_taken, until)) = split.paused {
+                    let not_taken = row_count
+                        .checked_sub(first_not_taken)
+                        .verified("first_not_taken is strictly below row_count");
+                    allowance.record_returned(u64::from(not_taken));
+                    for row in first_not_taken..row_count {
+                        fixed.push(ClientRowOutcome {
+                            row,
+                            result: ClientRowResult::NotTaken,
+                        });
+                    }
+                    pause = Some(RateLimitPauseTrigger {
+                        until,
+                        counters: allowance.counters(),
+                    });
+                }
+
+                if split.admitted.is_empty() {
+                    root.ack_success();
+                    drop(work);
+                    let outcome = ClientSubmissionOutcome::Rows(Box::new(ClientSubmissionRows {
+                        row_count: nz_row_count,
+                        incomplete: fixed,
+                    }));
+                    return (AdmissionResult::Decided(outcome), pause);
+                }
+
+                dispatch_batch = select_admitted_rows(&dispatch_batch, &split.admitted);
+                admitted_indices = Some(split.admitted);
+            }
+        }
+
+        let admitted_count = NonZeroU32::new(
+            u32::try_from(dispatch_batch.batch().num_rows())
+                .assured("the admitted rows fit the producer's row grant"),
+        )
+        .verified("at least one row is admitted on this path");
+        let admitted_acks = root.attach_client_batch(admitted_count);
+        let acks = admitted_acks.row_sets();
+        let outcome_tracker = match admitted_indices {
+            None => ClientBatchOutcome::all_admitted(nz_row_count, admitted_acks),
+            Some(indices) => ClientBatchOutcome {
+                row_count: nz_row_count,
+                admitted: admitted_acks,
+                admitted_rows: Some(indices.into_boxed_slice()),
+                fixed: fixed.into_boxed_slice(),
+            },
+        };
+        let dispatch_request = ClientBatchDispatch {
             user: &job.user,
-            batch,
+            batch: dispatch_batch,
             payload_bytes,
             acks,
             ingested_at: actual_utc_now(),
         };
-        let dispatch = self.request.dispatch_client_batch(&self.runtime, batch);
+        let dispatch = self
+            .request
+            .dispatch_client_batch(&self.runtime, dispatch_request);
         let dispatched = self.cut.run_until_cancelled(std::pin::pin!(dispatch)).await;
         // The dispatcher's share is separate from the rows. Release it before taking a
         // snapshot so a completed single row stays completed even when dispatch was cut.
         root.ack_success();
         let Some(dispatched) = dispatched else {
-            let outcome = match rows {
-                Some(rows) => rows.snapshot(UnresolvedClientRow::Interrupted),
-                None => ClientSubmissionOutcome::Completed,
-            };
-            return AdmissionResult::Decided(outcome);
+            let outcome = outcome_tracker.snapshot(UnresolvedClientRow::Interrupted);
+            return (AdmissionResult::Decided(outcome), pause);
         };
         // The batch's rows are in the graph, which counts them from here on.
         drop(work);
@@ -2169,17 +2467,38 @@ impl ClientIntake {
                 error = %format_args!("{error:#}"),
                 "a client batch failed after it was admitted"
             );
-            if let Some(rows) = &rows {
-                rows.reject_pending();
-            }
+            outcome_tracker.reject_pending();
         }
-        AdmissionResult::Admitted {
-            completion,
-            ack_timeout: self.ack_timeout,
-            rows,
-            cut: self.cut.clone(),
-        }
+        (
+            AdmissionResult::Admitted {
+                completion,
+                ack_timeout: self.ack_timeout,
+                rows: Some(outcome_tracker),
+                cut: self.cut.clone(),
+            },
+            pause,
+        )
     }
+}
+
+/// Projects `batch` to `admitted` zero-based row indices, using a zero-copy Arrow slice whenever
+/// the indices form a contiguous range (which is always true for a `PAUSE`-only prefix).
+fn select_admitted_rows(batch: &RuntimeRecordBatch, admitted: &[u32]) -> RuntimeRecordBatch {
+    let first: usize = admitted[0].arch_into();
+    let len = admitted.len();
+    let contiguous = admitted
+        .iter()
+        .enumerate()
+        .all(|(offset, &row)| usize::try_from(row).ok() == first.checked_add(offset));
+    if contiguous {
+        return batch
+            .slice(first, len)
+            .assured("admitted indices are within the decoded batch bounds");
+    }
+    let indices: Vec<usize> = admitted.iter().map(|&row| row.arch_into()).collect();
+    batch
+        .take(&indices)
+        .assured("admitted indices are within the decoded batch bounds")
 }
 
 /// A validated client batch its ingestor's quiesce let in.

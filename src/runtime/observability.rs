@@ -134,6 +134,9 @@ pub(crate) struct IngestorRateLimitTotals {
     pub(crate) paused_total: u64,
     /// Payloads consumed because a `SKIP` allowance had no room at arrival.
     pub(crate) throttled_total: u64,
+    /// Messages returned to their source (or answered not taken) because a `PAUSE` allowance had
+    /// no room at arrival.
+    pub(crate) returned_total: u64,
     /// How long it paused its source, in milliseconds of the physical clock.
     pub(crate) pause_millis_total: u64,
     /// Payloads consumed because they cost more than a clause's burst.
@@ -177,6 +180,7 @@ impl Runtime {
         Some(IngestorRateLimitTotals {
             paused_total: counters.paused.get(),
             throttled_total: counters.throttled.get(),
+            returned_total: counters.returned.get(),
             pause_millis_total,
             rejected_total: counters.rejected.get(),
             program_rejections_total: counters.program_rejections.get(),

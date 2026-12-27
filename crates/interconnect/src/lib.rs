@@ -842,6 +842,9 @@ pub struct IngestorRateLimitDescribeEnvelope {
     pub paused_total: u64,
     /// Payloads consumed because a `SKIP` allowance had no room at arrival.
     pub throttled_total: u64,
+    /// Messages returned to their source (or answered not taken) because a `PAUSE` allowance had
+    /// no room at arrival.
+    pub returned_total: u64,
     /// How long it paused its source, in milliseconds of the physical clock.
     pub pause_millis_total: u64,
     /// Payloads consumed because they cost more than a clause's burst.

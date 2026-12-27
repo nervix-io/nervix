@@ -213,6 +213,8 @@ STABLE_VALUES: tuple[tuple[SupportsInt, int], ...] = (
     (nx.SubmissionRowResult.ACK_TIMED_OUT, 1),
     (nx.SubmissionRowResult.REJECTED, 2),
     (nx.SubmissionRowResult.INTERRUPTED, 3),
+    (nx.SubmissionRowResult.THROTTLED, 4),
+    (nx.SubmissionRowResult.NOT_TAKEN, 5),
     (nx.Uncertainty.OWNER_LOST, 2),
     (nx.Uncertainty.SESSION_LOST, 3),
     (nx.CompletionStatus.READY, 1),

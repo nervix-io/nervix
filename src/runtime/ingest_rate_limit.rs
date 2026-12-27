@@ -36,7 +36,8 @@ use uuid::Uuid;
 use super::{
     filter_map::{FilterMapBatchInputs, execute_filter_map_program_on_batch},
     message_error_decode::{
-        RefusalContext, TransportPosition, offer_refused_payload, refused_payload_bytes,
+        RefusalContext, TransportPosition, offer_refused_payload,
+        offer_refused_payload_with_batch_rows, refused_payload_bytes,
     },
     *,
 };
@@ -132,6 +133,19 @@ pub(super) enum AllowanceDecision {
     Rejected {
         clause: usize,
         cause: RateLimitRejectionCause,
+    },
+}
+
+/// What admitting one row of a client producer batch decided: admitted into the graph, consumed as
+/// a `SKIP` / `LIMIT` / `EVALUATION` error, or stopped by a `PAUSE` clause at `until`.
+pub(super) enum RowAllowanceDecision {
+    Admitted,
+    Rejected {
+        clause: usize,
+        cause: RateLimitRejectionCause,
+    },
+    Paused {
+        until: Instant,
     },
 }
 
@@ -477,6 +491,94 @@ impl UnitAllowance {
         Ok(AllowanceDecision::Rejected { clause, cause })
     }
 
+    /// Whether any clause runs a measure or reads a payload fact rather than charging one unit per
+    /// message.
+    pub(super) fn has_measures(&self) -> bool {
+        self.bound
+            .clauses
+            .iter()
+            .any(|clause| !matches!(clause.charge, BoundCharge::Payload))
+    }
+
+    /// How many `RATE LIMIT` clauses this allowance checks.
+    pub(super) fn clause_count(&self) -> usize {
+        self.bound.clauses.len()
+    }
+
+    /// The counters of this execution unit's allowance, cloned so the endpoint can record pause
+    /// starts and durations when admission suspends and reopens.
+    pub(super) fn counters(&self) -> IngestorRateLimitCounters {
+        self.reporting.counters.clone()
+    }
+
+    /// Counts `count` messages returned to their source (or answered not taken) by a `PAUSE`
+    /// clause.
+    pub(super) fn record_returned(&self, count: u64) {
+        self.reporting.counters.returned.inc_by(count);
+    }
+
+    /// Judges one row of a client producer batch against every clause in written order.
+    ///
+    /// Unlike [`Self::admit`], which assumes `PAUSE` clauses were pre-budgeted before reading,
+    /// this judges both `PAUSE` and `SKIP` clauses per row: a `PAUSE` refusal returns
+    /// [`RowAllowanceDecision::Paused`] with the instant the limiter gives for this row, without
+    /// charging any clause; a `SKIP` refusal returns [`RowAllowanceDecision::Rejected`] with
+    /// [`RateLimitRejectionCause::Throttled`].
+    pub(super) fn admit_row(
+        &mut self,
+        charges: &[Charge],
+    ) -> Result<RowAllowanceDecision, Report<AllowanceError>> {
+        let now = Instant::now();
+        match self
+            .limiter
+            .admit_in_order_at(charges, now)
+            .change_context(AllowanceError::Admission)?
+        {
+            Admission::Admitted => Ok(RowAllowanceDecision::Admitted),
+            Admission::WaitUntil { clause, until } => {
+                let refusing = self
+                    .bound
+                    .clauses
+                    .get(clause)
+                    .verified("the refusing clause index is within the bound clauses");
+                if refusing.behavior == RateLimitBehavior::Pause {
+                    return Ok(RowAllowanceDecision::Paused { until });
+                }
+                let retry_after = until.checked_duration_since(now).unwrap_or(Duration::ZERO);
+                let nanoseconds = i64::try_from(retry_after.as_nanos()).verified(
+                    "a quota bounds the complete burst horizon below 2^63 nanoseconds, and the \
+                     remaining wait is no longer than that horizon",
+                );
+                let clause = clause
+                    .checked_add(1)
+                    .verified("a body's clauses are far fewer than usize::MAX");
+                Ok(RowAllowanceDecision::Rejected {
+                    clause,
+                    cause: RateLimitRejectionCause::Throttled {
+                        retry_after: DurationValue::from_nanoseconds(nanoseconds),
+                    },
+                })
+            }
+            Admission::NeverAdmissible {
+                clause,
+                cost,
+                burst,
+            } => {
+                let clause = clause
+                    .checked_add(1)
+                    .verified("a body's clauses are far fewer than usize::MAX");
+                Ok(RowAllowanceDecision::Rejected {
+                    clause,
+                    cause: RateLimitRejectionCause::AboveBurst {
+                        cost: cost.get().into(),
+                        burst,
+                    },
+                })
+            }
+            Admission::KeyBudgetExhausted { .. } => Err(Report::new(AllowanceError::Admission)),
+        }
+    }
+
     /// Counts one pause of the unit's source for a `PAUSE` allowance as it starts, so a long
     /// pause is visible while it lasts.
     pub(super) fn record_pause_started(&self) {
@@ -503,6 +605,17 @@ impl UnitAllowance {
     /// ingestor's own arms. The ingestor consumes the payload and resolves `refused.acks` once
     /// the graph accepts what the arms send.
     pub(super) async fn reject(&self, rejection: &RateLimitRejection, refused: RefusedPayload<'_>) {
+        self.reject_with_batch_rows(rejection, refused, None).await;
+    }
+
+    /// Like [`Self::reject`], passing `batch_rows` for a client producer row so ingest metadata
+    /// projections that include `payload.rows` populate every declared column.
+    pub(super) async fn reject_with_batch_rows(
+        &self,
+        rejection: &RateLimitRejection,
+        refused: RefusedPayload<'_>,
+        batch_rows: Option<usize>,
+    ) {
         match rejection.cause {
             RateLimitRejectionCause::AboveBurst { .. } => self.reporting.counters.rejected.inc(),
             RateLimitRejectionCause::MeasureFailed { .. } => {
@@ -521,18 +634,37 @@ impl UnitAllowance {
             ..
         } = &self.reporting;
         let node = NodeRef::new(ModelKind::Ingestor, ingestor.clone());
-        offer_refused_payload(
-            runtime,
-            RefusalContext {
-                routing,
-                domain,
-                node: &node,
-                metadata,
-            },
-            refused,
-            rejection.raised(),
-        )
-        .await;
+        match batch_rows {
+            Some(rows) => {
+                offer_refused_payload_with_batch_rows(
+                    runtime,
+                    RefusalContext {
+                        routing,
+                        domain,
+                        node: &node,
+                        metadata,
+                    },
+                    refused,
+                    Some(rows),
+                    rejection.raised(),
+                )
+                .await;
+            }
+            None => {
+                offer_refused_payload(
+                    runtime,
+                    RefusalContext {
+                        routing,
+                        domain,
+                        node: &node,
+                        metadata,
+                    },
+                    refused,
+                    rejection.raised(),
+                )
+                .await;
+            }
+        }
     }
 }
 

@@ -320,7 +320,7 @@ public final class Nervix {
         static BatchDefect of(int code) { return decode(values(), code); }
     }
     public enum SubmissionRowResult implements Coded {
-        ACK_TIMED_OUT(1), REJECTED(2), INTERRUPTED(3);
+        ACK_TIMED_OUT(1), REJECTED(2), INTERRUPTED(3), THROTTLED(4), NOT_TAKEN(5);
         private final int code;
         SubmissionRowResult(int code) { this.code = code; }
         public int code() { return code; }
@@ -833,9 +833,9 @@ public final class Nervix {
         public String attachment() { return attachment; }
     }
     /** A row that did not complete, indexed from zero within the submission. */
-    public record SubmissionRow(long row, SubmissionRowResult result, String message) {
-        SubmissionRow(long row, int result, String message) {
-            this(row, SubmissionRowResult.of(result), message);
+    public record SubmissionRow(long row, SubmissionRowResult result, String message, Long retryAfterNanos) {
+        SubmissionRow(long row, int result, String message, long retryAfterNanos) {
+            this(row, SubmissionRowResult.of(result), message, retryAfterNanos < 0 ? null : retryAfterNanos);
         }
     }
     public static final class SubmissionInfo {

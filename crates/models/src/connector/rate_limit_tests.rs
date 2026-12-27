@@ -83,6 +83,7 @@ fn every_declaration_states_which_behaviors_each_delivery_mode_allows() {
         IngestorEntityKind::Pulsar(PulsarIngestorEntity::Topic),
         IngestorEntityKind::Nats(NatsIngestorEntity::Stream),
         IngestorEntityKind::Sqs(SqsIngestorEntity::Queue),
+        IngestorEntityKind::Client(ClientIngestorEntity::Producer),
     ] {
         let capabilities = crate::IngestorEntityCapabilities::of(kind);
         let declaration = capabilities.rate_limit;
@@ -160,10 +161,6 @@ fn every_declaration_states_which_behaviors_each_delivery_mode_allows() {
         (
             IngestorEntityKind::Websockets(WebsocketsIngestorEntity::Connection),
             RateLimitPauseRefusal::ServerPushesWithoutKeeping,
-        ),
-        (
-            IngestorEntityKind::Client(ClientIngestorEntity::Producer),
-            RateLimitPauseRefusal::BatchesNotAnsweredPerRow,
         ),
     ] {
         let capabilities = crate::IngestorEntityCapabilities::of(kind);

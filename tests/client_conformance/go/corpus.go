@@ -837,23 +837,45 @@ func submissionRowsLines(id uint64, part *session.SubmissionRowsPart) ([]string,
 		}
 		previous = entry.Row()
 		var cause string
+		var retryAfter *int64
 		switch *entry.Result() {
 		case session.SubmissionRowResultAckTimedOut:
+			if entry.RetryAfterNanos() != nil {
+				return nil, errors.New("a non-throttled row carries retry_after_nanos")
+			}
 			cause = "ack_timed_out"
 		case session.SubmissionRowResultRejected:
+			if entry.RetryAfterNanos() != nil {
+				return nil, errors.New("a non-throttled row carries retry_after_nanos")
+			}
 			cause = "rejected"
 		case session.SubmissionRowResultInterrupted:
-			if len(entry.Message()) != 0 {
-				return nil, errors.New("an interrupted row carries a message")
+			if len(entry.Message()) != 0 || entry.RetryAfterNanos() != nil {
+				return nil, errors.New("an interrupted row carries a message or retry_after_nanos")
 			}
 			cause = "interrupted"
+		case session.SubmissionRowResultThrottled:
+			if len(entry.Message()) != 0 || entry.RetryAfterNanos() == nil || *entry.RetryAfterNanos() < 0 {
+				return nil, errors.New("a throttled row requires empty message and non-negative retry_after_nanos")
+			}
+			cause = "throttled"
+			retryAfter = entry.RetryAfterNanos()
+		case session.SubmissionRowResultNotTaken:
+			if len(entry.Message()) != 0 || entry.RetryAfterNanos() != nil {
+				return nil, errors.New("a not_taken row carries a message or retry_after_nanos")
+			}
+			cause = "not_taken"
 		default:
 			return nil, fmt.Errorf("undeclared submission row result %d", *entry.Result())
 		}
 		if len(entry.Message()) > 256 {
 			return nil, errors.New("submission row message exceeds its bound")
 		}
-		lines = append(lines, fmt.Sprintf("ROW %d %s message=%s", entry.Row(), cause, text(entry.Message())))
+		if retryAfter != nil {
+			lines = append(lines, fmt.Sprintf("ROW %d %s retry_after_nanos=%d message=%s", entry.Row(), cause, *retryAfter, text(entry.Message())))
+		} else {
+			lines = append(lines, fmt.Sprintf("ROW %d %s message=%s", entry.Row(), cause, text(entry.Message())))
+		}
 	}
 	return lines, nil
 }

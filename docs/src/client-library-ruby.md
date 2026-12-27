@@ -475,9 +475,12 @@ for and takes their outcome. A batch beyond the grant waits for credit, so suppl
 ```
 
 An outcome with result `ROW_OUTCOMES` gives the submitted `row_count` and the `incomplete` rows.
-Each entry carries a zero-based row index, a typed result and a message. Rows absent from the list
-completed. An interrupted row may have effects, so use the row results when deciding what to submit
-again.
+Each entry carries a zero-based row index, a typed result (`ACK_TIMED_OUT`, `REJECTED`,
+`INTERRUPTED`, `THROTTLED`, or `NOT_TAKEN`), a message, and `retry_after_nanos` (an integer for
+`THROTTLED`, `nil` otherwise). Under `RATE LIMIT … PAUSE`, the producer keeps `NOT_TAKEN` rows and
+resends them ahead of later batches once admission opens, exposing `NOT_TAKEN` if the producer ends
+first. Rows absent from the list completed. An interrupted row may have effects, so use the row
+results when deciding what to submit again.
 
 `release` gives up interest in a submission, returning an outcome only if it is already known.
 

@@ -228,13 +228,6 @@ fn disallowed_pause_is_refused_at_the_pause_word_with_its_entity_reason() {
              pushes every message and keeps none",
         ),
         (
-            "CREATE CLIENT PRODUCER INGESTOR c FROM SCHEMA s MODE ACK SEQUENTIAL ACK TIMEOUT 5s \
-             RETRY POLICY BACKOFF 100ms MAX 1s RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE \
-             SUSPEND TO events UNPARAMETRIZED FLUSH IMMEDIATE;",
-            "CLIENT PRODUCER ingestors in MODE ACK SEQUENTIAL do not support RATE LIMIT PAUSE: \
-             Its batches cannot be answered per row yet",
-        ),
-        (
             "ALTER ZEROMQ PULL INGESTOR z SET RATE LIMIT 10 PER 1s BURST 10 PAUSE;",
             "ZEROMQ PULL ingestors do not support RATE LIMIT PAUSE: A message that was read \
              cannot go back to its sender",
@@ -269,6 +262,76 @@ fn disallowed_pause_is_refused_at_the_pause_word_with_its_entity_reason() {
                     && diagnostic.span.start == pause_offset),
             "{expected:?} at byte {pause_offset} in {diagnostics:?} for {statement}"
         );
+    }
+}
+
+#[test]
+fn client_producer_accepts_pause_and_skip_and_refuses_batch_payload_measures() {
+    for mode in [
+        "ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s",
+        "ACK PARALLEL MAX 4 ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s",
+    ] {
+        for behavior in ["PAUSE", "SKIP"] {
+            let statement = format!(
+                "CREATE CLIENT PRODUCER INGESTOR c FROM SCHEMA s MODE {mode} RATE LIMIT 5 PER 1s \
+                 BURST 5 {behavior} ON QUIESCE SUSPEND TO events UNPARAMETRIZED FLUSH IMMEDIATE;"
+            );
+            let parsed = parse_statement(&statement).unwrap_or_else(|error| {
+                panic!("CLIENT PRODUCER should accept {statement}: {error:#}")
+            });
+            assert_reads_back_canonically(&parsed);
+        }
+        let count_head =
+            format!("CREATE CLIENT PRODUCER INGESTOR c FROM SCHEMA s MODE {mode} RATE LIMIT 5 ");
+        assert_offers_exactly(&count_head, &["PER"]);
+        let head = format!(
+            "CREATE CLIENT PRODUCER INGESTOR c FROM SCHEMA s MODE {mode} RATE LIMIT 5 PER 1s \
+             BURST 5 "
+        );
+        assert_offers_exactly(&head, &["PAUSE", "SKIP"]);
+    }
+
+    for alter in [
+        "ALTER CLIENT PRODUCER INGESTOR c SET RATE LIMIT 5 PER 1s BURST 5 PAUSE;",
+        "ALTER CLIENT PRODUCER INGESTOR c SET RATE LIMIT 5 PER 1s BURST 5 SKIP;",
+    ] {
+        let parsed = parse_statement(alter).unwrap_or_else(|error| {
+            panic!("CLIENT PRODUCER alter should accept {alter}: {error:#}")
+        });
+        assert_reads_back_canonically(&parsed);
+    }
+
+    for (field, measure) in [
+        ("rows", "payload.rows"),
+        ("bytes", "payload.bytes"),
+        ("rows", "payload.rows + CAST::<U64>(1)"),
+        ("bytes", "payload.bytes + CAST::<U64>(1)"),
+    ] {
+        for behavior in ["SKIP", "PAUSE"] {
+            let create = format!(
+                "CREATE CLIENT PRODUCER INGESTOR c FROM SCHEMA s MODE ACK SEQUENTIAL ACK TIMEOUT \
+                 5s RETRY POLICY BACKOFF 100ms MAX 1s RATE LIMIT 5 OF {measure} PER 1s BURST 5 \
+                 {behavior} ON QUIESCE SUSPEND TO events UNPARAMETRIZED FLUSH IMMEDIATE;"
+            );
+            let messages = refusal_messages(&create);
+            assert!(
+                messages.iter().any(|message| {
+                    message.contains(&format!("payload.{field} describes a batch"))
+                }),
+                "{create}: {messages:?}"
+            );
+            let alter = format!(
+                "ALTER CLIENT PRODUCER INGESTOR c SET RATE LIMIT 5 OF {measure} PER 1s BURST 5 \
+                 {behavior};"
+            );
+            let alter_messages = refusal_messages(&alter);
+            assert!(
+                alter_messages.iter().any(|message| {
+                    message.contains(&format!("payload.{field} describes a batch"))
+                }),
+                "{alter}: {alter_messages:?}"
+            );
+        }
     }
 }
 
