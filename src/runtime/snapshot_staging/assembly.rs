@@ -59,7 +59,8 @@ enum PendingPart {
 }
 
 impl StagedAssemblyBuilder {
-    /// An output whose own bytes go into the empty volume `frame`.
+    /// An output whose own bytes go into `frame`, which may already hold parts placed through
+    /// [`Self::place_frame`].
     pub(crate) fn around(frame: StagedVolumeWriter) -> Self {
         Self {
             frame,
@@ -95,6 +96,21 @@ impl StagedAssemblyBuilder {
         self.close_frame_part();
         self.parts
             .push(PendingPart::Placed(PlacedPart { volume, part }));
+        self.length = length;
+        Ok(())
+    }
+
+    /// Places `part`, which already lies in this output's own frame volume, behind everything
+    /// placed or written before it.
+    pub(crate) fn place_frame(
+        &mut self,
+        part: VolumePart,
+    ) -> Result<(), Report<SnapshotStagingError>> {
+        let length = self.grown_by(part.length)?;
+        self.close_frame_part();
+        if part.length > 0 {
+            self.parts.push(PendingPart::Frame(part));
+        }
         self.length = length;
         Ok(())
     }
@@ -500,5 +516,55 @@ mod tests {
             SnapshotStagingError::DigestMismatch
         ));
         assert_eq!(area.executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+    }
+
+    /// Parts received into the frame volume beforehand are placed in archive order beside the
+    /// frame's own bytes, keeping one staging file for all of them.
+    #[nervix_primitives::test]
+    async fn parts_already_in_the_frame_volume_share_its_one_file() {
+        let area = TestArea::with_mebibytes(2);
+        let mut frame = area.staging.volume();
+        let first = frame
+            .append(charged(&area.executor, b"first".to_vec()).await)
+            .await
+            .assured("the first received part writes");
+        let second = frame
+            .append(charged(&area.executor, b"second".to_vec()).await)
+            .await
+            .assured("the second received part writes");
+
+        let mut builder = StagedAssemblyBuilder::around(frame);
+        builder
+            .write(charged(&area.executor, b"head-".to_vec()).await)
+            .await
+            .assured("the frame header writes");
+        builder
+            .place_frame(second)
+            .assured("the second received part is placed first");
+        builder
+            .write(charged(&area.executor, b"-mid-".to_vec()).await)
+            .await
+            .assured("the frame middle writes");
+        builder
+            .place_frame(first)
+            .assured("the first received part is placed second");
+        builder
+            .write(charged(&area.executor, b"-tail".to_vec()).await)
+            .await
+            .assured("the frame tail writes");
+        let assembly = builder
+            .finish(&area.executor)
+            .await
+            .assured("every part verifies in archive order");
+
+        let expected = b"head-second-mid-first-tail";
+        assert_eq!(area.files(), 1, "received parts and frame share one file");
+        assert!(area.has_room_for(1), "all small parts share one block");
+        let (bytes, _) = read_all(assembly.reader(), 16).await;
+        assert_eq!(bytes, expected);
+        assert_eq!(assembly.digest(), *blake3::hash(expected).as_bytes());
+        drop(assembly);
+        assert_eq!(area.files(), 0);
+        assert!(area.has_room_for(2));
     }
 }

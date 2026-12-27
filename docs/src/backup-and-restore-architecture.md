@@ -611,8 +611,8 @@ ends:
 3. It asks one node after another, in the order of their names, to promise the room it counted
    there. An owner captures one domain at a time and gives each share back once the coordinator
    received it, so it needs its largest share and the largest checkpoint copy beside it. The
-   coordinator needs every share, the largest copy it reads itself and the file between the
-   sections.
+   coordinator needs its own shares, the largest copy it reads itself, and the one file that holds
+   every section it receives from other nodes together with the archive's frame.
 4. It starts over and writes within what it was promised.
 
 State can grow between the count and the attempt, so a promise can fall short. The backup then
@@ -675,8 +675,8 @@ holds the one Snapshot stream toward its owner for as long as that transfer take
 node can be long. A section waits for its stream as long as its owner lives; any failure of the
 transfer ends the backup. The coordinator takes the staging room of an owner's whole share before it
 opens the first stream, so it never holds a stream while it waits for room. It writes each chunk
-from the stream's receive window straight to the share's file, without a copy in bulk memory, and
-checks each section's length and digest against the inventory. Sections the coordinator staged
+from the stream's receive window straight to the archive's own file, without a copy in bulk memory,
+and checks each section's length and digest against the inventory. Sections the coordinator staged
 itself are taken as they lie.
 
 Once every domain is captured, the coordinator assembles the archive. Each domain's models are
@@ -685,11 +685,12 @@ resource version's upload is read from the coordinator's resource store, once to
 against the catalog and once to copy it, verified again. The manifest names the producer and
 language releases, the cluster, the capture time, the scope, whether resource bytes are included,
 and each domain's revision, Raft log entry and cut; the layout then fixes every section's place. An
-archive is not one file. Captured sections stay where they were staged or received, and one more
-file holds what lies between them: the manifest, the entries' headers and the sections the
-coordinator produces itself, resource uploads included. A download reads all of them in the
-archive's order, as one stream of bytes. So a captured section takes room on the coordinator once,
-and an archive needs hardly more room than its own size.
+archive is not one file. Sections the coordinator captured itself stay in their own files, while
+every section received from another node and what lies between the sections—the manifest, the
+entries' headers and the sections the coordinator produces itself, resource uploads included—share
+one file. A download reads all of them in the archive's order, as one stream of bytes. So a
+captured section takes room on the coordinator once, and an archive needs hardly more room than its
+own size.
 
 A finished backup records its outcome in its command execution: the archive's size, digest, capture
 time, retention deadline, whether resources are included, its user count and each domain's

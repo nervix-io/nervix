@@ -17,8 +17,9 @@
 //! that captured them. Configuration-only and live captures have their own explicit cut semantics.
 //! A live capture holds nothing and is taken again until its domain held still.
 //!
-//! Every captured or received section is written once. The archive is those files and one more that
-//! holds the bytes between their sections.
+//! Every captured or received section is written once. Sections captured on this node stay in
+//! their own files; sections received from other nodes and the bytes between sections share one
+//! file.
 
 #![cfg_attr(
     nervix_lint,
@@ -103,7 +104,7 @@ use super::{
 };
 use crate::runtime::{
     SnapshotStagingError, StagedAssembly, StagedAssemblyBuilder, StagedAssemblyReader,
-    StagedVolumeWriter,
+    StagedVolumeWriter, VolumePart,
 };
 
 /// The archives this node's backups retain, as the server stages them.
@@ -293,8 +294,11 @@ struct MeasuredSection {
 enum SectionSource {
     Held(Vec<u8>),
     ResourceArchive(ResourceId),
-    /// The archive takes the section from the file it was captured or received into.
+    /// The archive takes the section from the file this node captured it into.
     Captured(PlacedSection),
+    /// The archive takes the section from the archive's own file, where it was received from
+    /// another node.
+    Received(VolumePart),
 }
 
 /// What holds a domain still while its owners capture it.
@@ -556,6 +560,7 @@ impl SessionServiceImpl {
             )?;
             sections.extend(self.measure_sections(planned).await?);
         }
+        let mut archive_volume = self.backup_volume(pass);
         let mut captures = Vec::with_capacity(planned_scope.domains.len());
         let mut domains = planned_scope.domains.iter().peekable();
         while let Some(domain) = domains.next() {
@@ -577,7 +582,9 @@ impl SessionServiceImpl {
                 captured.captured_at,
             )?;
             sections.extend(self.measure_sections(planned).await?);
-            let gathered = self.gather_captured_sections(&captured.shares, pass).await;
+            let gathered = self
+                .gather_captured_sections(&captured.shares, pass, &mut archive_volume)
+                .await;
             // Whatever the transfer came to, its owners release what they still have staged of the
             // domain, and after the last domain all they keep for the backup, so their staging
             // room is free again while this node assembles the archive.
@@ -604,7 +611,7 @@ impl SessionServiceImpl {
             )
             .await?;
         let archive = self
-            .stage_archive(&layout, sections.as_slice(), self.backup_volume(pass))
+            .stage_archive(&layout, sections.as_slice(), archive_volume)
             .await?;
         let Some(total_bytes) = NonZeroU64::new(archive.length()) else {
             return Err(Report::new(BackupError::Staging));
@@ -1371,11 +1378,12 @@ impl SessionServiceImpl {
 
     /// Brings every section of `shares` within this node's reach, share by share, until one fails.
     /// What this node captured stays where it is, and what another node captured is received into
-    /// one file for its whole share.
+    /// `archive_volume`, which later holds the archive's frame as well.
     async fn gather_captured_sections(
         &self,
         shares: &[OwnerShare],
         pass: &CapturePass,
+        archive_volume: &mut StagedVolumeWriter,
     ) -> error_stack::Result<Vec<MeasuredSection>, BackupError> {
         let mut sections = Vec::new();
         for share in shares {
@@ -1386,7 +1394,8 @@ impl SessionServiceImpl {
             let gathered = if &share.node == self.inner.consensus.local_node_id() {
                 self.own_captured_sections(share, pass)?
             } else {
-                self.receive_captured_sections(share, pass).await?
+                self.receive_captured_sections(share, pass, archive_volume)
+                    .await?
             };
             sections.extend(gathered);
         }
@@ -1422,11 +1431,12 @@ impl SessionServiceImpl {
     }
 
     /// Receives the sections another node captured over the bulk pool, one stream after another,
-    /// and verifies each before it becomes part of the archive.
+    /// into `volume`, and verifies each before it becomes part of the archive.
     async fn receive_captured_sections(
         &self,
         share: &OwnerShare,
         pass: &CapturePass,
+        volume: &mut StagedVolumeWriter,
     ) -> error_stack::Result<Vec<MeasuredSection>, BackupError> {
         let failure = || captured_section_failure(&share.domain);
         let mut length = 0_u64;
@@ -1437,7 +1447,6 @@ impl SessionServiceImpl {
         }
         // The room of the whole share comes before its first stream. Files that borrowed it may
         // need a stream of their own to end.
-        let mut volume = self.backup_volume(pass);
         volume
             .make_room(length)
             .await
@@ -1474,21 +1483,12 @@ impl SessionServiceImpl {
             }
             parts.push(part);
         }
-        let volume = volume
-            .finish()
-            .await
-            .change_context_lazy(failure)?
-            .assured("making room for the share opened its file");
-        let volume = Arc::new(volume);
         let mut sections = Vec::with_capacity(parts.len());
         for (section, part) in share.sections.iter().zip(parts) {
             sections.push(MeasuredSection {
                 entry: captured_entry(&share.domain, section)?,
                 domain: Some(share.domain.clone()),
-                source: SectionSource::Captured(PlacedSection {
-                    volume: volume.clone(),
-                    part,
-                }),
+                source: SectionSource::Received(part),
             });
         }
         Ok(sections)
@@ -1583,8 +1583,9 @@ impl SessionServiceImpl {
         Ok(digester)
     }
 
-    /// Puts the archive `layout` describes together in this node's staging area. Captured sections
-    /// stay in their files, and everything between them goes into the empty file `frame`.
+    /// Puts the archive `layout` describes together in this node's staging area. Sections this
+    /// node captured stay in their own files; sections received from other nodes already lie in
+    /// `frame`, and everything between them is written behind them in the same file.
     async fn stage_archive(
         &self,
         layout: &ArchiveLayout,
@@ -1595,7 +1596,10 @@ impl SessionServiceImpl {
         let mut frame_bytes = layout.total_bytes();
         for section in sections {
             sources.insert(&section.entry.path, &section.source);
-            if let SectionSource::Captured(_) = &section.source {
+            if matches!(
+                section.source,
+                SectionSource::Captured(_) | SectionSource::Received(_)
+            ) {
                 frame_bytes = frame_bytes
                     .checked_sub(section.entry.length)
                     .verified("the layout counted every section it was built from");
@@ -1622,6 +1626,7 @@ impl SessionServiceImpl {
                                 .await?;
                         }
                         SectionSource::Captured(section) => connector.place(section).await?,
+                        SectionSource::Received(part) => connector.place_frame(*part).await?,
                     }
                 }
             }
@@ -2005,6 +2010,15 @@ impl StagingEmitter {
         self.flush().await?;
         self.archive
             .place(section.volume.clone(), section.part)
+            .change_context(BackupError::Staging)
+    }
+
+    /// Puts a received section behind what is buffered, from the archive's own file it was
+    /// received into.
+    async fn place_frame(&mut self, part: VolumePart) -> error_stack::Result<(), BackupError> {
+        self.flush().await?;
+        self.archive
+            .place_frame(part)
             .change_context(BackupError::Staging)
     }
 

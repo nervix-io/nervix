@@ -20,6 +20,7 @@
 use std::collections::BTreeMap;
 
 use error_stack::{Report, ResultExt as _};
+use meticulous::OptionExt as _;
 use nervix_interconnect::backup::CaptureRoom;
 use nervix_models::{ClusterNodeName, Timestamp};
 use nervix_primitives::time::{Instant, timeout_at};
@@ -47,9 +48,11 @@ pub(super) struct CountedFiles {
     /// What each other node holds. It captures one domain at a time, and drops that share once the
     /// coordinator received it.
     owners: BTreeMap<ClusterNodeName, NodeNeed>,
-    /// The shares the coordinator keeps for as long as the archive exists: its own, and those it
-    /// receives.
+    /// The shares the coordinator captures itself and keeps for as long as the archive exists.
     kept: StagingNeed,
+    /// The bytes the coordinator receives from other nodes into the archive's own file, before the
+    /// archive's frame is written behind them.
+    received_bytes: u64,
     /// The largest stored checkpoint the coordinator copies beside them. It copies one at a time.
     largest_copy: Option<u64>,
 }
@@ -61,9 +64,12 @@ impl CountedFiles {
         self.largest_copy = self.largest_copy.max(share.largest_copy_bytes);
     }
 
-    /// Counts a share `owner` captures and the coordinator receives.
+    /// Counts a share `owner` captures and the coordinator receives into the archive's own file.
     pub(super) fn received_share(&mut self, owner: &ClusterNodeName, share: CaptureRoom) {
-        self.kept = self.kept.and(sections_of(share));
+        self.received_bytes = self
+            .received_bytes
+            .checked_add(share.sections_bytes)
+            .assured("the layout counted every received section within the address space");
         let needed = sections_of(share).and(copy_of(share.largest_copy_bytes));
         let owner = self.owners.entry(owner.clone()).or_insert(NodeNeed {
             needed,
@@ -81,13 +87,17 @@ impl CountedFiles {
         area_bytes: u64,
     ) -> BackupNeeds {
         let mut nodes = self.owners;
+        let archive_file_bytes = self
+            .received_bytes
+            .checked_add(frame_bytes)
+            .assured("the layout counted every received section and the frame within u64");
         nodes.insert(
             coordinator,
             NodeNeed {
                 needed: self
                     .kept
                     .and(copy_of(self.largest_copy))
-                    .and(StagingNeed::of_file(frame_bytes)),
+                    .and(StagingNeed::of_file(archive_file_bytes)),
                 area: StagingNeed::of_file(area_bytes),
             },
         );
@@ -390,6 +400,43 @@ mod tests {
                 "the backup needs at least 101 MiB of staging space on node 'b', whose whole \
                  staging area holds 100 MiB"
             )
+        );
+    }
+
+    /// Small shares received from several nodes share one file with the archive's frame on the
+    /// coordinator, so their rounding does not add a block per peer.
+    #[test]
+    fn received_shares_and_the_frame_share_one_file_on_the_coordinator() {
+        let mut files = CountedFiles::default();
+        files.own_share(CaptureRoom {
+            sections_bytes: 200,
+            largest_copy_bytes: None,
+            area_bytes: 8 * MIB,
+        });
+        files.received_share(
+            &node("node-2"),
+            CaptureRoom {
+                sections_bytes: 6 * MIB + 64 * 1024,
+                largest_copy_bytes: None,
+                area_bytes: 8 * MIB,
+            },
+        );
+        files.received_share(
+            &node("node-3"),
+            CaptureRoom {
+                sections_bytes: 200,
+                largest_copy_bytes: None,
+                area_bytes: 8 * MIB,
+            },
+        );
+        let claims = files
+            .framed(node("node-1"), 4 * 1024, 8 * MIB)
+            .claims_after(None, &node("node-1"))
+            .assured("the backup fits every 8 MiB staging area");
+
+        assert_eq!(
+            mebibytes(&claims),
+            [("node-1", 8), ("node-2", 7), ("node-3", 1)]
         );
     }
 }
