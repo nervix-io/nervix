@@ -5164,6 +5164,46 @@ stays scheduled for as long as the transition lasts, and only that partition can
 nothing. So a node that cannot name its owner yet, or cannot look the key up yet, refuses the place,
 and the entry point asks again.
 
+An entity swap that enters a new partition epoch or partition transition still has fallible steps
+after it installs the new partition services, such as stopping an emitter, rebinding reassigned
+nodes, binding processor plans and error arms, clearing obsolete forced-recovery holds, and purging
+superseded stored state. If a new-epoch partition owner began claiming moved branches before those
+steps succeeded, a later failure would roll the node back to the previous epoch's in-memory registry
+and drop the claimed branch after its former partition on another node had already confirmed
+`Forget`, deleting the branch's state on retry. Likewise, registering a new epoch's holdings in
+`PartitionHoldingsRegistry` before commit would overwrite an earlier in-flight transition's
+publication (for example during a failed second growth of an inherited topic) and leave lookups
+answering `not_ready` after rollback. Therefore:
+
+- **Staged swap-pending partition owners.** During `install_parametrizer_partitions_for_swap`
+  (`PartitionInstallMode::Swap`), every newly built partition owner that replaces an epoch or enters
+  a partition transition starts with `swap_pending = true`, keeps its `UnitPartitionTransition` in
+  `pending_transition` without calling `OwnerTransition::begin_with_given`, and starts no
+  maintenance task. While `swap_pending` is set, `partition_owner_readiness` reports
+  `OwnerReadiness::Rests` (so `Place`, `Release`, `Forget`, `claim_moved_keys`, activity reports
+  aimed directly at the new epoch, and table-confirmation requests refuse with
+  `NotReady(MovingUnit)`), while the previous epoch's staged service in
+  `previous_parametrizer_partitions` continues forwarding draining activity reports to its local
+  successor. Another node's swap is never blocked by this hold: draining work on the prior epoch
+  uses `previous_parametrizer_partitions`, and live traffic on a node that already switched waits on
+  `HandoffRelease::HoldEnded` just as it already waits for any server that has not yet installed the
+  new epoch.
+- **Deferred processor units and materialized relay state tasks.** Both replacement processor units
+  and replacement materialized relay state tasks (in `rebind_reassigned_nodes` and
+  `swap_relay_entity`) are queued in `DeferredSwapWork` until every fallible step — including
+  `resolve_installed_forced_recovery_holds` and stored-state purges — has succeeded, so neither
+  reads a former unit's catalog, claims rows, or asks another node to `Forget` while the local swap
+  can still roll back.
+- **Commit and rollback.** Once no fallible step remains, `complete_deferred_swap_work` calls
+  `commit_swapped_parametrizer_partitions`, which clears `swap_pending`, publishes each
+  `pending_transition` into `PartitionHoldingsRegistry`, starts partition maintenance, and announces
+  `HandoffRelease::HoldEnded`, before starting the deferred processor units and materialized relay
+  state tasks. If an earlier step fails, rollback drops the staged services without having claimed
+  or forgotten any remote branch, and `restore_parametrizer_partition_services` re-registers any
+  restored owner's active `PartitionHoldingsRegistry` entry (via `PartitionHoldingsRegistry::restore`
+  without double-counting `keys_pending`) so lookups against an earlier transition continue without
+  waiting for the failed change to be applied again.
+
 A place request holds a shared stream slot while its partition claims the key. A processor's holder
 answers a claim once the branch's last output is in the next relay, and a reingestor that reads that
 relay may need such a slot before it makes room there. So the claims between partition owners and

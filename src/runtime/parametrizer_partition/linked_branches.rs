@@ -120,6 +120,11 @@ impl<E: Clone> LinkedBranches<E> {
         self.entries.iter()
     }
 
+    /// Every entry in `entries` mutably, in no order a caller may rely on.
+    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (&BranchKey, &mut E)> {
+        self.entries.iter_mut()
+    }
+
     /// Every value in `entries`, in no order a caller may rely on.
     pub(super) fn values(&self) -> impl Iterator<Item = &E> {
         self.entries.values()
