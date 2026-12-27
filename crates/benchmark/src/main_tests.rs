@@ -711,7 +711,11 @@ fn starts_local_and_container_nodes_with_their_own_listeners_and_bootstrap() {
 
     let first =
         ports.server_arguments(&node, "benchmark-run", Path::new("/tls/ca.pem"), &tls, None);
-    assert!(first.ends_with(&["--allow-bootstrap".to_string()]));
+    assert!(first.ends_with(&[
+        "--allow-bootstrap".to_string(),
+        "--runtime-state-replica-count".to_string(),
+        "0".to_string(),
+    ]));
     assert!(first.contains(&format!("127.0.0.1:{}", ports.observability)));
     assert!(first.contains(&"/tls/node-key.pem".to_string()));
 
@@ -726,11 +730,16 @@ fn starts_local_and_container_nodes_with_their_own_listeners_and_bootstrap() {
         "--cluster-bootstrap-host".to_string(),
         "127.0.0.1:47395".to_string()
     ]));
+    assert!(!joining.contains(&"--runtime-state-replica-count".to_string()));
 
     let container = container_server_arguments(&node, "benchmark-run", "subject-node-2", None);
     assert_eq!(container[0], "/usr/local/bin/nervix-server");
     assert!(container.contains(&format!("subject-node-2:{NERVIX_INTERCONNECT_PORT}")));
-    assert!(container.ends_with(&["--allow-bootstrap".to_string()]));
+    assert!(container.ends_with(&[
+        "--allow-bootstrap".to_string(),
+        "--runtime-state-replica-count".to_string(),
+        "0".to_string(),
+    ]));
     let container = container_server_arguments(
         &node,
         "benchmark-run",
@@ -741,6 +750,7 @@ fn starts_local_and_container_nodes_with_their_own_listeners_and_bootstrap() {
         "--cluster-bootstrap-host".to_string(),
         "subject-node-1:47395".to_string()
     ]));
+    assert!(!container.contains(&"--runtime-state-replica-count".to_string()));
 
     assert_eq!(
         reserve_available_ports(3)

@@ -1294,4 +1294,44 @@ mod tests {
         let refused = plain_outcome(CommandDisposition::Failed, "the statement was refused");
         assert!(PrintedOutcome::of_command(&refused).is_unexplained());
     }
+
+    #[test]
+    fn cluster_status_shows_under_replicated_units_unchanged() {
+        let message = "[schedule]\n- domain=orders kind=deduplicator name=ledger owner=node-1 \
+                       replicas=- requested_replicas=1";
+        let mut outcome = plain_outcome(
+            CommandDisposition::Completed {
+                already_existed: false,
+            },
+            message,
+        );
+        outcome.cluster_status = Some(Box::new(nervix_models::ClusterStatus {
+            node: nervix_models::ClusterNodeName::parse("node-1")
+                .assured("the test node name is valid"),
+            graphs: nervix_models::NodeGraphs {
+                loaded_revision: Some(1),
+                refused: None,
+            },
+            under_replicated_units: vec![nervix_models::UnderReplicatedUnit {
+                domain: nervix_models::DomainName::parse("orders")
+                    .assured("the test domain name is valid"),
+                node: NodeRef::new(
+                    ModelKind::Deduplicator,
+                    ModelName::parse("ledger").assured("the test entity name is valid"),
+                ),
+                unit: Unit::SINGLE,
+                replicas: 0,
+                requested_replicas: 1,
+            }],
+        }));
+
+        assert_eq!(PrintedOutcome::of_command(&outcome).summary(), [message]);
+        assert_eq!(
+            outcome
+                .cluster_status
+                .as_deref()
+                .map(|status| status.under_replicated_units.len()),
+            Some(1)
+        );
+    }
 }
