@@ -1456,6 +1456,9 @@ and [Cryptography → Password Credentials](../../../docs/src/cryptography.md#pa
 Use the committed cluster setting for creation cost; preserve the documented startup, replay and restore rules.
 Give `CREATE USER` and `--initial-user-password` a password of at least 15 characters and at most 128
 bytes, the [password profile](../../../docs/src/cryptography.md#the-password-profile); Nervix refuses any other.
+Prefer interactive entry over TLS rather than shell arguments, source files, or `?auth=` browser URLs;
+`nervix-cli` and the web console omit password-bearing commands from REPL history and redact passwords in
+diagnostics, previews, and autocomplete.
 Inspect committed cluster accounts without selecting a domain using `SHOW USERS [LIMIT <n> [AFTER <name>]]`,
 `SHOW CURRENT USER`, `DESCRIBE USER <name>`, and `SHOW CREATE USER <name>` (all accepting optional
 `FORMAT TEXT | JSON`, defaulting to `TEXT`; see [Plexus Overview](../../../docs/src/plexus-overview.md)).

@@ -4962,9 +4962,29 @@ going on with a branch from before the change ignores rows written in the curren
 partition's branch so it still finds its held row before claiming it. While only one partition holds
 a row and no table excludes it, a record finds that one.
 
-A key can lie in more than two units after two growths within one `TTL`. When two partitions then go
-on with a branch from before the change, a row does not tell which of the two it is of. It stays where
-it lies, and the next record of the key there goes on with it.
+A key can lie in more than two units after two growths within one `TTL`. When the first growth left
+the key active in both its former partition and its new partition, both copies carry the same
+partition epoch. A lookup in a third partition (`locate_partition_key`) still selects one copy at
+once without waiting for a branch to expire: each holding unit reports both the copy's origin and
+its same-epoch **standing** (`InheritedCopyStanding`: `Claimed > Begun > Retained`), and the lookup
+orders candidates by `(current, epoch, standing, unit)`:
+
+- For a parametrizer partition and its processors, `inherited_copy_standing` derives the standing
+  from the branch's origin epoch, its lifetime number (`EpochLifetimes`) and the optional epoch in
+  which that unit claimed the branch (`claimed_in`, persisted in the branch lifecycle checkpoint and
+  carried across handoffs): a copy claimed in its origin's epoch is `Claimed`, a copy whose lifetime
+  began in its origin's epoch is `Begun`, and a copy confirmed in place from an earlier epoch is
+  `Retained`.
+- For a materialized relay, each resident row carries its `InheritedCopyStanding` (persisted in
+  sealed snapshots): a newly created row begins as `Begun`, installing a claimed row promotes its
+  standing to `Claimed`, and rebinding an existing row's origin to a higher epoch updates its
+  standing to `Retained`.
+
+In both split orders after a first growth — whether the new partition claimed the branch first
+(`Claimed > Begun`) or the former partition retained it first (`Begun > Retained`) — the third
+partition continues from the new-partitioning branch of the first growth. The non-winning copy enters
+`LocatedKey.outdated` and is forgotten before the winning holder once the claimant and its replicas
+hold the chosen copy, unless a record of the new epoch has already confirmed that copy in place.
 
 Nothing merges the two branches of a key afterwards. Each expires by `TTL` in its own partition.
 

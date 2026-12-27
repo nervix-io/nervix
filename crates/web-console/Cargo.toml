@@ -32,6 +32,7 @@ thiserror = { workspace = true }
 ubyte = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true, features = ["js", "v7"] }
+zeroize = { workspace = true }
 
 wasm-bindgen = { workspace = true }
 wasm-bindgen-futures = { workspace = true }

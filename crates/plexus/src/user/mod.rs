@@ -1,8 +1,8 @@
-//! Cluster user account creation and read-only inspection grammars.
+//! Cluster user account creation, password protection, and read-only inspection grammars.
 //!
 //! Layer: language.
 //! - **Owns.** `CREATE USER`, `SHOW USERS`, `SHOW CURRENT USER`, `DESCRIBE USER`, and
-//!   `SHOW CREATE USER` statement grammars and their completion head detection.
+//!   `SHOW CREATE USER` statement grammars, completion head detection, and user password redaction.
 //! - **Depends on.** Shared tokens, user-name parsers, inspection format parsers and vocabulary
 //!   models.
 //! - **Must not know.** Password hashing, consensus state, sessions or runtime execution.
@@ -12,11 +12,18 @@
     nervix::layer(language, reason = "owns cluster user statement grammars")
 )]
 
+mod secret;
+
 use chumsky::prelude::*;
 use meticulous::OptionExt as _;
 use nervix_models::{
     CreateStatement, CreateUser, DescribeUser, EntityLabels, InspectionFormat, ShowCreateUser,
     ShowCurrentUser, ShowUsers, UserDirectoryPageRequest,
+};
+pub use secret::{
+    CompletionRedaction, REDACTED_USER_PASSWORD_MARKER, RedactedSource, SecretSourceProtection,
+    classify_user_password_source, contains_user_password, redact_user_passwords,
+    redact_user_passwords_for_completion, should_omit_from_history,
 };
 
 use crate::{
@@ -185,7 +192,7 @@ pub fn parse_create_user(
 mod tests {
     use nervix_models::{InspectionFormat, SemanticReference, Statement};
 
-    use super::parse_create_user;
+    use super::{REDACTED_USER_PASSWORD_MARKER, parse_create_user};
     use crate::{
         client_statement::{CompletionExpectation, suggest_client_expectations},
         statement::{parse_statement, suggest_statement},
@@ -348,6 +355,37 @@ mod tests {
             !after_create_user.contains(&CompletionExpectation::Semantic(SemanticReference::User)),
             "CREATE USER introduces a new name rather than an existing reference: \
              {after_create_user:?}"
+        );
+    }
+
+    #[test]
+    fn parse_and_lex_errors_on_user_passwords_never_echo_secret_in_text_message_or_debug() {
+        let parse_err =
+            parse_statement("CREATE USER app WITH PASSWORD 'secret-parse-leak-77' EXTRA;")
+                .expect_err("unexpected trailing token must fail");
+        let debug = format!("{parse_err:?}");
+        let display = format!("{parse_err:#}");
+        assert!(!debug.contains("secret-parse-leak-77"));
+        assert!(!display.contains("secret-parse-leak-77"));
+
+        let lex_err = parse_statement("CREATE USER app WITH PASSWORD 'secret-lex-leak-88")
+            .expect_err("unterminated password must fail");
+        let lex_debug = format!("{lex_err:?}");
+        let lex_display = format!("{lex_err:#}");
+        assert!(!lex_debug.contains("secret-lex-leak-88"));
+        assert!(!lex_display.contains("secret-lex-leak-88"));
+
+        let label_err = parse_statement(
+            "CREATE USER app WITH PASSWORD 'secret-label-leak-99' LABELS { bad = };",
+        )
+        .expect_err("malformed labels must fail");
+        let label_debug = format!("{label_err:?}");
+        assert!(!label_debug.contains("secret-label-leak-99"));
+        assert!(
+            label_err
+                .current_context()
+                .source_text()
+                .contains(REDACTED_USER_PASSWORD_MARKER)
         );
     }
 }

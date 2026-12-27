@@ -658,13 +658,45 @@ pub struct CreateDomain {
     pub labels: crate::EntityLabels,
 }
 
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize)]
 pub struct CreateUser {
     pub name: UserName,
     pub password: String,
     pub labels: crate::EntityLabels,
+}
+
+impl std::fmt::Debug for CreateUser {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CreateUser")
+            .field("name", &self.name)
+            .field("password", &"<redacted>")
+            .field("labels", &self.labels)
+            .finish()
+    }
+}
+
+impl Drop for CreateUser {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.password);
+    }
+}
+
+#[cfg(test)]
+mod create_user_secret_tests {
+    use super::*;
+
+    #[test]
+    fn create_user_debug_redacts_password() {
+        let user = CreateUser {
+            name: UserName::parse("sam").expect("valid user name"),
+            password: "never-log-this-password".to_string(),
+            labels: crate::EntityLabels::default(),
+        };
+        let rendered = format!("{user:?}");
+        assert!(!rendered.contains("never-log-this-password"));
+        assert!(rendered.contains("<redacted>"));
+    }
 }
 
 #[derive(

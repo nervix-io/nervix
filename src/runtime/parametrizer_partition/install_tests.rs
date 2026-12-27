@@ -67,6 +67,7 @@ impl TestNode {
                 key: Some((*key).clone()),
                 last_ingestion: at(1),
                 incarnation: *incarnation,
+                claimed_in: None,
             });
         }
         let transition = stored_during.map(StoredTransition::during);

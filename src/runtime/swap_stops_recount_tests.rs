@@ -134,6 +134,7 @@ impl RunningNode {
             key: Some(branch),
             last_ingestion,
             incarnation: LIFETIME,
+            claimed_in: None,
         };
         let list = PersistedRuntimeStateEntry {
             lineage: CheckpointLineage::new(0),
