@@ -766,10 +766,10 @@ async fn a_former_partition_out_of_reach_keeps_only_its_own_keys_in_a_restarted_
     .await;
 }
 
-/// What is stored of a former partition does not say which of its keys another one asked for. In a
-/// grown topic such a key can still stay where it is. So a partition that starts again and has more
-/// keys than its share ends the least recently active one, as ever, and not the one that was asked
-/// for.
+/// What is stored of a former partition records which of its keys it already gave away to a
+/// claimant. After a restart that given-away key stays pinned outside the partition's share, so the
+/// partition keeps its two own keys until a third own key arrives and ends the least recently
+/// active one — never the key it gave away.
 #[nervix_primitives::test]
 async fn a_restarted_partition_of_a_grown_topic_ends_its_oldest_key_first() {
     let node = TestNode::start().await;
@@ -799,14 +799,24 @@ async fn a_restarted_partition_of_a_grown_topic_ends_its_oldest_key_first() {
         .assured("the partition has room for two keys besides the one it gives away");
 
     node.save_and_restart_partition(moving.holder).await;
-    assert!(
-        !node.holds(moving.holder, &oldest).await,
-        "two keys are the partition's share"
-    );
-    for key in [&moving.key, &newest] {
+    for key in [&oldest, &moving.key, &newest] {
         assert!(
             node.holds(moving.holder, key).await,
-            "a key that was active later stays"
+            "the given-away key stays outside the partition's share of two own keys"
+        );
+    }
+    let third = inherited_tenant("third", 1, &moving.epoch);
+    node.place(&third, at(3))
+        .await
+        .assured("a third own key takes the place of the oldest own key");
+    assert!(
+        !node.holds(moving.holder, &oldest).await,
+        "two own keys are the partition's share"
+    );
+    for key in [&moving.key, &newest, &third] {
+        assert!(
+            node.holds(moving.holder, key).await,
+            "the given-away key and the two newer own keys stay"
         );
     }
 }
