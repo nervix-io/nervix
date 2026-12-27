@@ -274,6 +274,78 @@ Feature: Drain node
       "transaction_id":"after-handoff"
       """
 
+  @planned-replicated-group-handoff
+  Scenario: Draining the host of a replicated REQUIRE COLOCATION group moves its work once and keeps the node as a replica
+    Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA corridor_event ( id I64 );
+      CREATE RELAY corridor_input SCHEMA corridor_event UNPARAMETRIZED;
+      CREATE RELAY corridor_stage SCHEMA corridor_event UNPARAMETRIZED;
+      CREATE RELAY corridor_output SCHEMA corridor_event UNPARAMETRIZED;
+      CREATE JUNCTION corridor_source FROM corridor_input UNPARAMETRIZED
+        TO corridor_stage INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION corridor_target FROM corridor_stage UNPARAMETRIZED
+        TO corridor_output INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION side_route FROM corridor_input UNPARAMETRIZED
+        TO corridor_output INHERIT ALL FLUSH IMMEDIATE;
+      CREATE PLACEMENT keep_corridor_local
+        FROM corridor_source TO corridor_target REQUIRE COLOCATION;
+      START;
+      RELOCATE RELAY corridor_input ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE RELAY corridor_output ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE JUNCTION corridor_source ONTO NODE node-2 IGNORE PREFERENCES;
+      RELOCATE JUNCTION side_route ONTO NODE node-2 IGNORE PREFERENCES;
+      """
+    And these Plexus commands begin executing in the background
+      """
+      DRAIN NODE node-2;
+      """
+    Then within "60s" the background Plexus execution reaches a successful outcome
+    And the last command output contains
+      """
+      drained node 'node-2' (moved 4 of 4 scheduled graph node(s))
+      quiesce level: ENTITY_PAUSE
+      """
+    And the last command output contains
+      """
+      - kind=junction name=corridor_source from=node-2 to=
+      """
+    And the last command output contains
+      """
+      - kind=junction name=corridor_target from=node-2 to=
+      """
+    And the last command output contains
+      """
+      - kind=junction name=side_route from=node-2 to=
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the last cluster status owner for scheduled "junction" "corridor_source" is saved as placeholder "corridor_owner"
+    And the last command output contains
+      """
+      kind=junction name=corridor_source owner={{corridor_owner}} replicas=node-2
+      """
+    And the last command output contains
+      """
+      kind=junction name=corridor_target owner={{corridor_owner}} replicas=node-2
+      """
+    # The node now holds only replicas of the group, and a drain moves nothing that runs elsewhere.
+    When these Plexus commands begin executing in the background
+      """
+      DRAIN NODE node-2;
+      """
+    Then within "60s" the background Plexus execution reaches a successful outcome
+    And the last command output contains
+      """
+      drained node 'node-2' (moved 0 of 0 scheduled graph node(s))
+      """
+
   @planned-required-wait-handoff @retained_task_handles
   Scenario: A pending REQUIRED WAIT batch does not block its owner's drain
     Given entity gate deadline is configured as "5s"

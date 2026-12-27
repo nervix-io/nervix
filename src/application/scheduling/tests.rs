@@ -376,6 +376,135 @@ fn drain_require_group_prefers_policy_target_over_common_replica() {
 }
 
 #[test]
+fn drain_moves_a_replicated_require_group_once_and_goes_on_to_the_next_unit() {
+    let domain = DomainName::parse("payments").expect("valid domain");
+    let members = vec![
+        placement_member("corridor_source", ModelKind::Junction),
+        placement_member("corridor_emitter", ModelKind::Junction),
+    ];
+    let replicated_junction = |name: &str, primary: &str| {
+        scheduled_node(name, ModelKind::Junction).placed_on(
+            Some(node_named(primary)),
+            vec![node_named(primary), node_named("node-3")],
+        )
+    };
+    let mut schedule = ScheduledDomain::new(
+        domain.clone(),
+        vec![
+            replicated_junction("corridor_source", "node-2"),
+            replicated_junction("corridor_emitter", "node-2"),
+            replicated_junction("side_route", "node-2"),
+        ],
+        vec![placement_group(members.clone())],
+    );
+    let desired = ScheduledDomain::new(
+        domain,
+        vec![
+            replicated_junction("corridor_source", "node-1"),
+            replicated_junction("corridor_emitter", "node-1"),
+            replicated_junction("side_route", "node-1"),
+        ],
+        vec![placement_group(members)],
+    );
+    let live_nodes = BTreeSet::from([
+        node_named("node-1"),
+        node_named("node-2"),
+        node_named("node-3"),
+    ]);
+    let targets = super::UnitTargets::unconstrained(BTreeSet::from([
+        node_named("node-1"),
+        node_named("node-3"),
+    ]));
+
+    // The drain repeats this step until one finds nothing to move. There are two moves to make,
+    // so the third step shows whether the drain ends.
+    let mut moved = Vec::new();
+    for _ in 0..3 {
+        let step = SessionServiceImpl::move_next_scheduled_node_for_drain(
+            &mut schedule,
+            &desired,
+            &node_named("node-2"),
+            &live_nodes,
+            &targets,
+        );
+        if let Some(drain_move) = step {
+            moved.push(drain_move.label);
+        }
+    }
+
+    assert_eq!(
+        moved,
+        vec![
+            "placement group [corridor_source, corridor_emitter]".to_string(),
+            "junction side_route".to_string(),
+        ]
+    );
+    for (identity, placement) in schedule.placement.nodes() {
+        let unit = placement.single_unit();
+        assert_eq!(
+            unit.primary_node.as_ref(),
+            Some(&node_named("node-1")),
+            "{identity:?}"
+        );
+        assert_eq!(
+            unit.assigned_nodes,
+            vec![node_named("node-1"), node_named("node-2")],
+            "the drained node keeps the replica of {identity:?}"
+        );
+    }
+}
+
+#[test]
+fn drain_leaves_a_require_group_the_node_only_replicates() {
+    let domain = DomainName::parse("payments").expect("valid domain");
+    let members = vec![
+        placement_member("corridor_source", ModelKind::Junction),
+        placement_member("corridor_emitter", ModelKind::Junction),
+    ];
+    let junction_replicated_on = |name: &str, replica: &str| {
+        scheduled_node(name, ModelKind::Junction).placed_on(
+            Some(node_named("node-1")),
+            vec![node_named("node-1"), node_named(replica)],
+        )
+    };
+    let mut schedule = ScheduledDomain::new(
+        domain.clone(),
+        vec![
+            junction_replicated_on("corridor_source", "node-2"),
+            junction_replicated_on("corridor_emitter", "node-2"),
+        ],
+        vec![placement_group(members.clone())],
+    );
+    let desired = ScheduledDomain::new(
+        domain,
+        vec![
+            junction_replicated_on("corridor_source", "node-3"),
+            junction_replicated_on("corridor_emitter", "node-3"),
+        ],
+        vec![placement_group(members)],
+    );
+    let before = schedule.clone();
+
+    let moved = SessionServiceImpl::move_next_scheduled_node_for_drain(
+        &mut schedule,
+        &desired,
+        &node_named("node-2"),
+        &BTreeSet::from([
+            node_named("node-1"),
+            node_named("node-2"),
+            node_named("node-3"),
+        ]),
+        &super::UnitTargets::unconstrained(BTreeSet::from([
+            node_named("node-1"),
+            node_named("node-3"),
+        ])),
+    );
+
+    assert_eq!(moved, None);
+    assert_eq!(schedule, before);
+}
+
+#[test]
 fn planned_drain_replaces_an_unavailable_replica_with_the_former_owner() {
     let domain = DomainName::parse("payments").expect("valid domain");
     let mut schedule = ScheduledDomain::new(

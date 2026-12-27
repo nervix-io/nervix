@@ -2170,13 +2170,14 @@ impl SessionServiceImpl {
             if excluded.contains(&label) {
                 continue;
             }
-            let needs_relocation = group.members.iter().any(|member| {
+            // A planned move keeps the drained node as a replica of what it handed over, so a drain
+            // counts only what the node still runs, for a group as for a unit outside one.
+            let runs_on_drained_node = group.members.iter().any(|member| {
                 scheduled
-                    .placement
-                    .unit(member)
-                    .is_some_and(|unit| unit.is_assigned_to(node_id))
+                    .node(&member.node)
+                    .is_some_and(|placed| placed.unit_execution_node(member.unit) == Some(node_id))
             });
-            if needs_relocation {
+            if runs_on_drained_node {
                 return Self::relocate_placement_group_assignment(
                     scheduled,
                     desired,
