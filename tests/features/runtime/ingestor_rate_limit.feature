@@ -2165,15 +2165,15 @@ Feature: Ingestor rate limits
     And the relay subscription does not receive a payload within "1s"
 
     Examples:
-      | cluster_size | offset_clause                                                          | mode                                                                                     |
-      | 1            | OFFSET BY CONSUMER GROUP 'rate_bytes_{{test_id}}' START AT EARLIEST    | ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s |
-      | 3            | OFFSET BY CONSUMER GROUP 'rate_bytes_{{test_id}}' START AT EARLIEST    | ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s |
-      | 1            | OFFSET BY CONSUMER GROUP 'rate_bytes_{{test_id}}' START AT EARLIEST    | ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s                         |
-      | 1            | OFFSET BY CONSUMER GROUP 'rate_bytes_{{test_id}}' START AT EARLIEST    | NO ACK                                                                                   |
-      | 1            | OFFSET BY DOMAIN                                                       | ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s |
-      | 3            | OFFSET BY DOMAIN                                                       | ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s |
-      | 1            | OFFSET BY DOMAIN                                                       | ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s                         |
-      | 1            | OFFSET BY DOMAIN                                                       | NO ACK                                                                                   |
+      | cluster_size | offset_clause                                                       | mode                                                                                     |
+      | 1            | OFFSET BY CONSUMER GROUP 'rate_bytes_{{test_id}}' START AT EARLIEST | ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s |
+      | 3            | OFFSET BY CONSUMER GROUP 'rate_bytes_{{test_id}}' START AT EARLIEST | ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s |
+      | 1            | OFFSET BY CONSUMER GROUP 'rate_bytes_{{test_id}}' START AT EARLIEST | ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s                         |
+      | 1            | OFFSET BY CONSUMER GROUP 'rate_bytes_{{test_id}}' START AT EARLIEST | NO ACK                                                                                   |
+      | 1            | OFFSET BY DOMAIN                                                    | ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s |
+      | 3            | OFFSET BY DOMAIN                                                    | ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s |
+      | 1            | OFFSET BY DOMAIN                                                    | ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s                         |
+      | 1            | OFFSET BY DOMAIN                                                    | NO ACK                                                                                   |
 
   @kafka_pause_return
   Scenario Outline: STOP during a Kafka rate-limit pause leaves the offset at the first returned record and START delivers the rest once
@@ -2246,12 +2246,12 @@ Feature: Ingestor rate limits
     And the relay subscription does not receive a payload within "1s"
 
     Examples:
-      | cluster_size | offset_clause                                                            | mode                                                                                     | offset_lower                                                                                                                                      | offset_upper                                                                                                                                     |
+      | cluster_size | offset_clause                                                            | mode                                                                                     | offset_lower                                                                                                                                          | offset_upper                                                                                                                                       |
       | 1            | OFFSET BY CONSUMER GROUP 'rate_stop_pause_{{test_id}}' START AT EARLIEST | ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s | within "15s" Kafka consumer group "rate_stop_pause_{{test_id}}" next offset for topic "rate_kafka_stop_pause_{{test_id}}" partition 0 is "at least 2" | within "15s" Kafka consumer group "rate_stop_pause_{{test_id}}" next offset for topic "rate_kafka_stop_pause_{{test_id}}" partition 0 is "below 3" |
       | 3            | OFFSET BY CONSUMER GROUP 'rate_stop_pause_{{test_id}}' START AT EARLIEST | ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s | within "15s" Kafka consumer group "rate_stop_pause_{{test_id}}" next offset for topic "rate_kafka_stop_pause_{{test_id}}" partition 0 is "at least 2" | within "15s" Kafka consumer group "rate_stop_pause_{{test_id}}" next offset for topic "rate_kafka_stop_pause_{{test_id}}" partition 0 is "below 3" |
       | 1            | OFFSET BY CONSUMER GROUP 'rate_stop_pause_{{test_id}}' START AT EARLIEST | NO ACK                                                                                   | within "15s" Kafka consumer group "rate_stop_pause_{{test_id}}" next offset for topic "rate_kafka_stop_pause_{{test_id}}" partition 0 is "at least 2" | within "15s" Kafka consumer group "rate_stop_pause_{{test_id}}" next offset for topic "rate_kafka_stop_pause_{{test_id}}" partition 0 is "below 3" |
-      | 1            | OFFSET BY DOMAIN                                                         | ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s | the relay subscription does not receive a payload within "1s"                                                                                     | the relay subscription does not receive a payload within "100ms"                                                                                 |
-      | 3            | OFFSET BY DOMAIN                                                         | ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s | the relay subscription does not receive a payload within "1s"                                                                                     | the relay subscription does not receive a payload within "100ms"                                                                                 |
+      | 1            | OFFSET BY DOMAIN                                                         | ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s | the relay subscription does not receive a payload within "1s"                                                                                         | the relay subscription does not receive a payload within "100ms"                                                                                   |
+      | 3            | OFFSET BY DOMAIN                                                         | ACK PARALLEL MAX 8 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s | the relay subscription does not receive a payload within "1s"                                                                                         | the relay subscription does not receive a payload within "100ms"                                                                                   |
 
   @kafka_pause_return
   Scenario Outline: ALTER SET RATE LIMIT and a planned move during a Kafka pause end the wait at once and deliver the returned records once
@@ -2315,7 +2315,7 @@ Feature: Ingestor rate limits
     And the relay subscription does not receive a payload within "1s"
 
     Examples:
-      | cluster_size | prepare_target                                                                            | operation                                                                                |
-      | 1            | the last command output owner is saved as placeholder "target_node"                       | ALTER KAFKA TOPIC INGESTOR limited SET RATE LIMIT 100 PER 1s BURST 100 PAUSE;            |
-      | 3            | the last command output owner is saved as placeholder "target_node"                       | ALTER KAFKA TOPIC INGESTOR limited SET RATE LIMIT 100 PER 1s BURST 100 PAUSE;            |
-      | 3            | a node other than placeholder "ingestor_owner" is saved as placeholder "target_node"      | RELOCATE INGESTOR limited ONTO NODE {{target_node}} IGNORE PREFERENCES;                  |
+      | cluster_size | prepare_target                                                                       | operation                                                                     |
+      | 1            | the last command output owner is saved as placeholder "target_node"                  | ALTER KAFKA TOPIC INGESTOR limited SET RATE LIMIT 100 PER 1s BURST 100 PAUSE; |
+      | 3            | the last command output owner is saved as placeholder "target_node"                  | ALTER KAFKA TOPIC INGESTOR limited SET RATE LIMIT 100 PER 1s BURST 100 PAUSE; |
+      | 3            | a node other than placeholder "ingestor_owner" is saved as placeholder "target_node" | RELOCATE INGESTOR limited ONTO NODE {{target_node}} IGNORE PREFERENCES;       |

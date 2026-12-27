@@ -27,7 +27,7 @@ use std::{
 
 use arrow_array::RecordBatchOptions;
 use error_stack::ResultExt as _;
-use nervix_connector::{IngestMetadataRow, IngestorReadBudget, physical_time::actual_utc_now};
+use nervix_connector::{IngestMetadataRow, IngestorReadBudget};
 use nervix_models::{DurationValue, IngestorPayloadField, RateLimitBehavior};
 use nervix_primitives::time::uuid_v7;
 use nervix_rate_limit::{
@@ -486,6 +486,7 @@ impl UnitAllowance {
         &mut self,
         costs: Vec<PayloadCost>,
         metadata: &[IngestMetadataRow<'_>],
+        mut occurred_at: impl FnMut() -> chrono::DateTime<chrono::Utc>,
     ) -> Result<SplitRead<RateLimitRejection, Instant>, Report<AllowanceError>> {
         let mut costs = costs.into_iter();
         split_read(metadata.len(), |index| {
@@ -498,7 +499,7 @@ impl UnitAllowance {
             match self.admit(cost)? {
                 AllowanceDecision::Admitted => Ok(ReadMessageVerdict::Accepted),
                 AllowanceDecision::Rejected { clause, cause } => {
-                    let rejection = RateLimitRejection::new(clause, cause, row, actual_utc_now());
+                    let rejection = RateLimitRejection::new(clause, cause, row, occurred_at());
                     if matches!(rejection.cause, RateLimitRejectionCause::Throttled { .. }) {
                         Ok(ReadMessageVerdict::Skipped(rejection))
                     } else {

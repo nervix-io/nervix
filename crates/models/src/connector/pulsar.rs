@@ -459,7 +459,8 @@ const PULSAR_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
 };
 
 /// What a broker's announcement does to a client whose own maximum message size is smaller.
-const PULSAR_ANNOUNCED_LIMIT: &str = "A broker that announces a larger maximum message size than the client's max_message_size, 5 \
+const PULSAR_ANNOUNCED_LIMIT: &str =
+    "A broker that announces a larger maximum message size than the client's max_message_size, 5 \
      MiB when it announces none, is refused whenever a connection opens, and the instance using \
      the client stops with a client error naming both sizes.";
 

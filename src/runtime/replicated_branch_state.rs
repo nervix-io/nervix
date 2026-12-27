@@ -135,9 +135,7 @@ impl<C: BranchSnapshotCodec> ReplicatedBranchState<C> {
 
     #[cfg_attr(
         nervix_lint,
-        nervix::dispatch(
-            reason = "the reader measures one immutable, published branch generation"
-        )
+        nervix::dispatch(reason = "the reader measures one immutable, published branch generation")
     )]
     pub(super) fn account(
         mut self,

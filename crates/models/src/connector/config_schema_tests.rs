@@ -1471,12 +1471,11 @@ fn bolero_schema_checked_client_entries_round_trip() {
                                     permitted.push(boolean);
                                 }
                             }
-                            let index =
-                                arbitrary
-                                    .entropy()
-                                    .index(NonZeroUsize::new(permitted.len()).assured(
+                            let index = arbitrary.entropy().index(
+                                NonZeroUsize::new(permitted.len()).assured(
                                     "the keys a schema conditions on a Boolean agree on one value",
-                                ));
+                                ),
+                            );
                             let boolean = permitted[index];
                             // A Boolean is written in any case.
                             if arbitrary.entropy().flag() {
