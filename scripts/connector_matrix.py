@@ -397,6 +397,8 @@ def rate_limit_text(limit):
             parts.append(f"{action} {modes}")
     description = "; ".join(parts)
     text = description[0].upper() + description[1:] + "."
+    if limit.get("return_guarantee"):
+        text += f" Returns read messages on `PAUSE`: {limit['return_guarantee']}."
     if limit.get("pause_refusal"):
         text += f" Refuses `PAUSE` elsewhere: {limit['pause_refusal']}."
     return text

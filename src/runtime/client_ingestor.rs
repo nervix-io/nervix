@@ -1947,6 +1947,9 @@ impl ClientIntake {
                     rows: u32::try_from(rows).assured("the scanned rows fit the producer's grant"),
                 }
             }
+            Ok(AllowanceDecision::Pause { .. }) => {
+                BatchAllowance::Refused(ClientSubmissionRefusal::Busy)
+            }
             Err(error) => {
                 debug!(
                     domain = self.request.context.domain.as_str(),

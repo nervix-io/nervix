@@ -108,7 +108,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | Instancing | per_transport_partition (PER TRANSPORT PARTITION requires OFFSET BY DOMAIN) |  |
 | External partitions | Enumerable; native coordinate from metadata.partition |  |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND |  |
-| RATE LIMIT | Accepts `PAUSE` in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`; accepts `SKIP` in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`. |  |
+| RATE LIMIT | Accepts `PAUSE` in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`; accepts `SKIP` in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`. Returns read messages on `PAUSE`: each assigned returned partition has been paused and sought back to its earliest returned record, consumer-group return floors hold that position across reassignments until a commit passes it, and no offset at or past the stop is stored or committed. |  |
 | Metadata | metadata.topic: STRING OPTIONAL<br>metadata.partition: I32 OPTIONAL<br>metadata.offset: I64 OPTIONAL<br>metadata.key: BYTES OPTIONAL<br>metadata.timestamp: DATETIME OPTIONAL<br>metadata.timestamp_type: STRING OPTIONAL<br>metadata.tombstone: BOOL OPTIONAL |  |
 | Payload facts | payload.bytes: U64 |  |
 | Every live node | no; scheduled owner |  |

@@ -95,20 +95,19 @@ pub(super) async fn run_request_progress(shared: Arc<SessionShared>) {
                 return;
             }
         }
-        let next_due = async {
-            match due.next {
-                Some(next) => {
-                    nervix_primitives::declare_timer!(
+        let next_due =
+            async {
+                match due.next {
+                    Some(next) => nervix_primitives::declare_timer!(
                         silence,
                         "Progress heartbeat each request asked for; waits and registrations are \
                          already events",
                         sleep_until(next)
                     )
-                    .await
+                    .await,
+                    None => std::future::pending::<()>().await,
                 }
-                None => std::future::pending::<()>().await,
-            }
-        };
+            };
         let wait_may_begin = async {
             if !watches_applied || applied.changed().await.is_err() {
                 std::future::pending::<()>().await;

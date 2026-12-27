@@ -191,7 +191,9 @@ impl<'a> Bindings<'a> {
     /// Scalar rows carry no list shape or decimal constraint to check before binding.
     #[cfg_attr(
         nervix_lint,
-        nervix::dispatch(reason = "the selected rows and Arrow columns supply the scalar bindings")
+        nervix::dispatch(
+            reason = "the selected rows and Arrow columns supply the scalar bindings"
+        )
     )]
     fn bind_scalar_rows(
         &mut self,

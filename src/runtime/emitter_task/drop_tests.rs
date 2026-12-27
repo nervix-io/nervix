@@ -72,8 +72,7 @@ const DOMAIN: [&str; 10] = [
 
 /// A client emitter nobody reads, whose batches wait in its buffer for a flush cadence no test
 /// reaches: the first publish of a batch is the one a test starts.
-const A_CLIENT_THAT_HOLDS_ITS_BATCHES: &str =
-    "CREATE CLIENT CONSUMER EMITTER published FROM orders TO SCHEMA order MODE ACK SEQUENTIAL ACK \
+const A_CLIENT_THAT_HOLDS_ITS_BATCHES: &str = "CREATE CLIENT CONSUMER EMITTER published FROM orders TO SCHEMA order MODE ACK SEQUENTIAL ACK \
      TIMEOUT 10m RETRY POLICY BACKOFF 10m MAX 10m INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB \
      FLUSH EACH 10m MAX BATCH SIZE 1MiB;";
 

@@ -118,19 +118,18 @@ pub(in crate::application) async fn run(service: SessionServiceImpl, shutdown: C
                 None => retry_delay,
             })
         };
-        let timer = async {
-            match delay {
-                Some(delay) => {
-                    nervix_primitives::declare_timer!(
+        let timer =
+            async {
+                match delay {
+                    Some(delay) => nervix_primitives::declare_timer!(
                         deadline,
                         "Wake when the next licensing deadline or scheduled service attempt is due",
                         sleep(delay)
                     )
-                    .await
+                    .await,
+                    None => pending().await,
                 }
-                None => pending().await,
-            }
-        };
+            };
         let write_ready = async {
             match &deadline_retry {
                 Some(DeadlineRetry::Write(wait)) => wait.ready(&service.inner.consensus).await,

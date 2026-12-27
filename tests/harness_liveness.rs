@@ -6052,7 +6052,9 @@ mod tests {
             "{summary}"
         );
         assert!(
-            section.contains(&row("an undeclared attempt still running after two minutes")),
+            section.contains(&row(
+                "an undeclared attempt still running after two minutes"
+            )),
             "an attempt still in its body counts as long as it has run so far:\n{summary}"
         );
         assert!(

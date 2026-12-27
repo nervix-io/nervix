@@ -39,6 +39,9 @@ impl RuntimeIngestorHost {
                 metadata,
                 actual_utc_now(),
             )),
+            AllowanceDecision::Pause { .. } => {
+                return Err(Report::new(IngestorIntakeError::RateLimit));
+            }
         };
         Ok(rejection)
     }

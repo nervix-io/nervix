@@ -749,3 +749,15 @@ solver = "cadical"
 source = "crates/relay-slicing/src/kani_proofs.rs"
 timeout_seconds = 45
 witnesses = 4
+
+[[proof]]
+assumptions = "the verdict callback returns one of Accepted, Skipped, NeverAdmissible or Paused for every index in 0..len without error"
+bound = "every verdict sequence of length 0..=6 over all four verdict kinds"
+harness = "kani_proofs::split_read_partitions_every_verdict_sequence_in_order"
+id = "rate-limit-split-read"
+invariant = "every message lands in exactly one of accepted, skipped and returned; the returned suffix begins at the first PAUSE refusal; nothing after it is judged, accepted or skipped; original read order is preserved"
+package = "nervix-rate-limit"
+solver = "cadical"
+source = "crates/rate-limit/src/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 6

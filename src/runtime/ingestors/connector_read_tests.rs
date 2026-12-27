@@ -1142,6 +1142,7 @@ async fn a_flush_due_while_a_read_waits_happens_without_cancelling_the_read() {
             nervix_models::DataPlaneSettings::default(),
         ),
         position_class: PositionClass::None,
+        supports_rate_limit_return: false,
     };
     let running = RunningLoop::start(connector, host, unacknowledged);
     observers.send(1).await;
