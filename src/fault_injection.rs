@@ -125,7 +125,7 @@ mod relay_memory;
 mod relay_partition_fanout;
 mod relay_slicing;
 pub use relay_slicing::RelayCapabilityRefusal;
-mod relocation_commit;
+pub(crate) mod relocation_commit;
 mod remote_acknowledgement_hold;
 pub use remote_acknowledgement_hold::RemoteAcknowledgementStep;
 mod replica_acknowledgement_hold;
