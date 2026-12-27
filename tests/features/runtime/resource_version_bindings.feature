@@ -13,7 +13,7 @@ Feature: Resource version bindings
       """
       CREATE PROTOBUF CODEC notification_codec
         USING RESOURCE proto_bundle
-        CONFIG {'file' = 'bindings.proto'}
+        CONFIG {file = 'bindings.proto'}
         MESSAGE 'nervix.test.Notification'
         TO SCHEMA notification
         WITH JAQ TRANSFORMATIONS ON INGESTION '{user_id: .user_id}';
@@ -22,7 +22,7 @@ Feature: Resource version bindings
       """
       CREATE SIGNALING PROTOCOL protobuf_subscribe
         FORMAT PROTOBUF USING RESOURCE proto_bundle
-          CONFIG {'file' = 'bindings.proto'}
+          CONFIG {file = 'bindings.proto'}
           SEND MESSAGE 'nervix.test.Subscribe'
           WAIT MESSAGE 'nervix.test.Ack'
         ON CONNECT
@@ -129,13 +129,13 @@ Feature: Resource version bindings
       CREATE SCHEMA notification ( user_id I64 );
       CREATE PROTOBUF CODEC notification_codec
         USING RESOURCE proto_bundle VERSION LATEST
-        CONFIG {'file' = 'bindings.proto', 'include' = '.'}
+        CONFIG {file = 'bindings.proto', include = '.'}
         MESSAGE 'nervix.test.Notification'
         TO SCHEMA notification
         WITH JAQ TRANSFORMATIONS ON INGESTION '{user_id: .user_id}';
       CREATE SIGNALING PROTOCOL protobuf_subscribe
         FORMAT PROTOBUF USING RESOURCE proto_bundle VERSION LATEST
-          CONFIG {'file' = 'bindings.proto', 'include' = '.'}
+          CONFIG {file = 'bindings.proto', include = '.'}
           SEND MESSAGE 'nervix.test.Subscribe'
           WAIT MESSAGE 'nervix.test.Ack'
         ON CONNECT
@@ -386,13 +386,13 @@ Feature: Resource version bindings
       CREATE SCHEMA notification ( user_id I64 );
       CREATE PROTOBUF CODEC notification_codec
         USING RESOURCE proto_bundle VERSION 1
-        CONFIG {'file' = 'bindings.proto', 'include' = '.'}
+        CONFIG {file = 'bindings.proto', include = '.'}
         MESSAGE 'nervix.test.Notification'
         TO SCHEMA notification
         WITH JAQ TRANSFORMATIONS ON INGESTION '{user_id: .user_id}';
       CREATE SIGNALING PROTOCOL protobuf_subscribe
         FORMAT PROTOBUF USING RESOURCE proto_bundle VERSION 1
-          CONFIG {'file' = 'bindings.proto', 'include' = '.'}
+          CONFIG {file = 'bindings.proto', include = '.'}
           SEND MESSAGE 'nervix.test.Subscribe'
           WAIT MESSAGE 'nervix.test.Ack'
         ON CONNECT
@@ -920,7 +920,7 @@ Feature: Resource version bindings
       """
       CREATE SIGNALING PROTOCOL protobuf_subscribe
         FORMAT PROTOBUF USING RESOURCE proto_bundle VERSION 2
-          CONFIG {'file' = 'signaling.proto', 'include' = '.'}
+          CONFIG {file = 'signaling.proto', include = '.'}
           SEND MESSAGE 'nervix.test.Subscribe'
           WAIT MESSAGE 'nervix.test.Ack'
         ON CONNECT
@@ -932,7 +932,7 @@ Feature: Resource version bindings
       """
       CREATE SIGNALING PROTOCOL protobuf_subscribe
         FORMAT PROTOBUF USING RESOURCE proto_bundle VERSION 3
-          CONFIG {'file' = 'signaling.proto', 'include' = '.'}
+          CONFIG {file = 'signaling.proto', include = '.'}
           SEND MESSAGE 'nervix.test.Subscribe'
           WAIT MESSAGE 'nervix.test.Ack'
         ON CONNECT
@@ -945,7 +945,7 @@ Feature: Resource version bindings
       """
       CREATE SIGNALING PROTOCOL protobuf_subscribe
         FORMAT PROTOBUF USING RESOURCE proto_bundle VERSION 1
-          CONFIG {'file' = 'signaling.proto', 'include' = '.'}
+          CONFIG {file = 'signaling.proto', include = '.'}
           SEND MESSAGE 'nervix.test.Subscribe'
           WAIT MESSAGE 'nervix.test.Ack'
         ON CONNECT
