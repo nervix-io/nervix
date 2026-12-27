@@ -308,7 +308,7 @@ fn a_key_that_moved_while_the_nodes_answered_is_left_to_its_new_partition() {
     let change = UnitPartitionTransition {
         parametrizer: subject().parametrizer,
         epoch: subject().epoch,
-        current: current.clone(),
+        current,
         previous: RelayPartitioning::Whole,
         holding: BTreeSet::new(),
         unit: Unit::SINGLE,

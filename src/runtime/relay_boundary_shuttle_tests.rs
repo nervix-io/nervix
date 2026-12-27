@@ -755,7 +755,7 @@ fn shuttle_routed_batches_racing_the_replacement_of_their_reader_reach_one_of_th
                     let receiving = services.clone();
                     deliveries.push(nervix_primitives::task::spawn(async move {
                         let handed_on = receiving
-                            .inject_remote_message(Unit::SINGLE, &batch)
+                            .inject_remote_message(Unit::SINGLE, &mut batch)
                             .await
                             .is_ok();
                         // The receiver's own share, which it resolves once the consumers here have
