@@ -78,6 +78,7 @@ pub(in crate::application) fn test_execution_reference() -> CommandExecutionRefe
 
 /// An execution reference whose retry validity of `validity` ends `left` from now, as a client
 /// generated it that much earlier.
+#[cfg(feature = "testing")]
 pub(in crate::application) fn expiring_execution_reference(
     validity: Duration,
     left: Duration,

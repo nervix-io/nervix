@@ -5,7 +5,7 @@
   "functions_over_complexity_30": 100,
   "non_aws_lc_crypto": 60,
   "testing_feature_struct_fields": 0,
-  "timer_expectations": 32,
+  "timer_expectations": 31,
   "branch_inversion_sites": [
     "nervix_interconnect::runtime_state::BranchCheckpointPage::removed",
     "nervix_interconnect::state_inspection::MaterializedPartitionFilter::excluded",

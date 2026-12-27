@@ -240,7 +240,7 @@ fn a_newer_upload_ends_the_one_its_domain_had_in_progress() {
     earlier.assert_is_over(&store);
     assert_eq!(
         store.restored_uploads_in_progress(),
-        [later.upload.clone()],
+        std::slice::from_ref(&later.upload),
         "a step of the ended upload leaves the newer one alone"
     );
     assert_eq!(observe(&store).staged_keys, 2);
@@ -283,7 +283,7 @@ fn an_upload_that_ends_while_a_step_writes_is_not_put_back() {
         .assured("a step takes the upload");
     assert_eq!(
         store.restored_uploads_in_progress(),
-        [checkpoint.upload.clone()],
+        std::slice::from_ref(&checkpoint.upload),
         "an upload whose step writes is still in progress"
     );
 

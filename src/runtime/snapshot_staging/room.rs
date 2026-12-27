@@ -395,11 +395,8 @@ impl SnapshotStaging {
     /// The room of a file its owner can do without: none while the area is full, and none for a file
     /// larger than the whole area.
     pub(crate) fn spare(&self, bytes: u64) -> Option<StagingReservation> {
-        match self.reserve_now(bytes) {
-            Ok(room) => room,
-            // The only refusal: no area of this size ever holds the file.
-            Err(_) => None,
-        }
+        // The only refusal: no area of this size ever holds the file.
+        self.reserve_now(bytes).unwrap_or_default()
     }
 
     /// The room of one file of at most `bytes`: `held`, which an earlier wait was given, when it

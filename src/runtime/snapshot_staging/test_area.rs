@@ -16,15 +16,18 @@ use std::time::Duration;
 
 use arch_into::ArchInto as _;
 use error_stack::Report;
-use meticulous::{OptionExt as _, ResultExt as _};
+#[cfg(feature = "testing")]
+use meticulous::OptionExt as _;
+use meticulous::ResultExt as _;
 use nervix_execution::{ChargedBytes, ExecutionConfig, Executor, MemoryClass, Reservation};
 use nervix_primitives::sync::Arc;
 
 use super::{
     LaidOutCheckpoint, MeasuredOutput, Measuring, OrderedOutput, SnapshotStaging,
     SnapshotStagingError, SnapshotStagingLimits, StagedDestination, StagedSnapshotWriter,
-    StagingClaim, StagingNeed,
 };
+#[cfg(feature = "testing")]
+use super::{StagingClaim, StagingNeed};
 
 /// How long a test watches a wait that must not end.
 #[cfg_attr(
@@ -43,6 +46,7 @@ pub(super) const HELD_BACK: Duration = Duration::from_millis(100);
 )]
 pub(super) const PROGRESS: Duration = Duration::from_secs(20);
 
+#[cfg(feature = "testing")]
 impl SnapshotStaging {
     /// Promises the whole area to another operation, for as long as the answer is held, so every
     /// further operation waits. Nothing else may hold any of it yet.

@@ -336,7 +336,7 @@ struct OpenFile {
 /// How the digest of a file that still changes is found.
 enum Digesting {
     /// Every byte so far was hashed as it was written, in order.
-    AsWritten(Hasher),
+    AsWritten(Box<Hasher>),
     /// A part of the file is written after what follows it, or could not be written whole. The
     /// complete file is read once for its digest.
     WhenComplete,
@@ -407,7 +407,7 @@ impl StagedSnapshotWriter {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "testing"))]
 impl StagedSnapshotWriter {
     /// Goes on in `file` under the path of its own staging file, which still ends with the writer,
     /// so a test meets what a real device answers.
@@ -510,7 +510,7 @@ impl StagedFileOutput {
     ) -> Self {
         Self {
             open: Some(OpenFile {
-                digest: Digesting::AsWritten(Hasher::new()),
+                digest: Digesting::AsWritten(Box::new(Hasher::new())),
                 staged,
             }),
             declared,
@@ -541,7 +541,7 @@ impl StagedFileOutput {
             let mut buffered = buffered_from(&mut open.staged.file, files, position, buffer_bytes)?;
             let unit = buffered.capacity();
             let hasher = match &mut open.digest {
-                Digesting::AsWritten(hasher) => Some(hasher),
+                Digesting::AsWritten(hasher) => Some(hasher.as_mut()),
                 Digesting::WhenComplete => None,
             };
             EncodingWriter::new(&mut buffered, unit, hasher, maximum, cancellation)
