@@ -29,7 +29,7 @@ use arch_into::ArchInto as _;
 use bytes::Bytes;
 use error_stack::{Report, ResultExt as _};
 use nervix_connector::{BoundedBody, ReadBody};
-use nervix_execution::{Cancellation, CpuSemaphore, Executor, MemoryClass};
+use nervix_execution::{Cancellation, CpuSemaphore, DataKind, Executor};
 use nervix_jaq::{CompiledJaqProgram, JaqFormatError, JaqInput, JaqNativeFormat};
 use nervix_models::{
     ExternalErrorCode, HTTP_BODY_CODE_CLAUSE, HTTP_BODY_CONDITION_CLAUSE, HttpBodyCondition,
@@ -74,6 +74,9 @@ pub(super) struct ResponseArms {
     compiled: Arc<CompiledArms>,
     /// Whether some arm tests the body of an answer.
     reads_bodies: bool,
+    /// What kind of work in motion these arms judge answers for: an emitter's send or a polling
+    /// ingestor's already-read answer.
+    kind: DataKind,
     executor: Executor,
 }
 
@@ -184,6 +187,11 @@ impl ResponseArms {
         }
         Ok(Self {
             reads_bodies: arms.iter().any(|arm| arm.condition.is_some()),
+            kind: if poll_limit.is_some() {
+                DataKind::Completion
+            } else {
+                DataKind::Emitting
+            },
             compiled: Arc::new(CompiledArms {
                 arms,
                 any: rules.any,
@@ -239,7 +247,7 @@ impl BodyTest<'_> {
         let read_bytes: u64 = body.bytes.len().arch_into();
         let charge = read_bytes.min(executor.limits().relay_encoded_bytes.as_u64());
         let reservation = executor
-            .reserve(MemoryClass::Relay, charge)
+            .reserve(arms.kind, charge)
             .await
             .change_context(ProgramsNotRun)?;
         let compiled = Arc::clone(&arms.compiled);

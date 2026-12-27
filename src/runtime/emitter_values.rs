@@ -122,7 +122,7 @@ impl EmitterConnector for MappedRowEmitter {
                 let projected = self
                     .projection
                     .project(
-                        context.runtime.executor(),
+                        &context.executor,
                         &context.remote_ack_timing,
                         batch_index,
                         batch.relay_batch(),
@@ -292,7 +292,7 @@ impl EmitterConnector for MappedRequestEmitter {
                 }
                 self.projection
                     .project(
-                        context.runtime.executor(),
+                        &context.executor,
                         &context.remote_ack_timing,
                         batch_index,
                         batch.relay_batch(),

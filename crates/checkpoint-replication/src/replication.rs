@@ -276,6 +276,90 @@ impl CheckpointReplication {
         self.shared.announced.notify_one();
     }
 
+    /// Go on in the committed owner history `lineage` with the same state, offering its newest
+    /// revision once more in the later history to each ready replica in `replicas`.
+    ///
+    /// Progress and earlier offers belong to the history before, so they are cleared; what each
+    /// replica said about taking offers stays, as in [`Self::set_lineage`]. Any announcer from the
+    /// preceding history has its end signal woken and finishes at its next step. The newest
+    /// revision stays on record — raised to `revision` when the state holds a newer one than it
+    /// last offered — so a replica that says it can take offers again after the change is offered
+    /// it in the later history, and one independent [`Announcer`] per ready replica is returned
+    /// when there is a revision to offer.
+    ///
+    /// An earlier or equal history, or a retired replication, changes nothing.
+    #[must_use = "announcers that nothing drives offer nothing"]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the retained checkpoint replication handle serializes progress and \
+                      announcement state",
+            key = "checkpoint placement and owner history",
+            bound = "one synchronous history transition; no state guard crosses a wait"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the caller supplies one synchronous read of its published assignment"
+        )
+    )]
+    pub fn continue_lineage(
+        &self,
+        lineage: CheckpointLineage,
+        revision: Option<u64>,
+        replicas: impl FnOnce() -> BTreeSet<ClusterNodeName>,
+    ) -> Vec<Announcer> {
+        let (notify_ended, announcers) = {
+            let mut state = self.shared.state();
+            if state.retired {
+                return Vec::new();
+            }
+            if let Some(current) = state.lineage
+                && current >= lineage
+            {
+                return Vec::new();
+            }
+            let notify_ended = state.has_end_observer || !state.offering.is_empty();
+            let newest = match (state.newest, revision) {
+                (Some(offered), Some(held)) => Some(offered.max(held)),
+                (Some(offered), None) => Some(offered),
+                (None, Some(held)) => Some(held),
+                (None, None) => None,
+            };
+            let mut replica_offers = std::mem::take(&mut state.replicas);
+            for offers in replica_offers.values_mut() {
+                offers.offered = None;
+            }
+            *state = ReplicationState {
+                lineage: Some(lineage),
+                retired: false,
+                has_end_observer: false,
+                progress: ReplicaProgress::default(),
+                newest,
+                offering: BTreeSet::new(),
+                replicas: replica_offers,
+            };
+            let mut announcers = Vec::new();
+            if let Some(newest) = newest {
+                let assigned = replicas();
+                for replica in state.progress.awaiting(&assigned, newest) {
+                    if let Some(announcer) = state.start_announcer(&replica, newest, &self.shared) {
+                        announcers.push(announcer);
+                    }
+                }
+            }
+            (notify_ended, announcers)
+        };
+        if notify_ended {
+            self.shared.ended.notify_waiters();
+        }
+        self.shared.progressed.notify_waiters();
+        self.shared.announced.notify_one();
+        announcers
+    }
+
     /// Accept a replica report only for the history this owner currently publishes. The line
     /// check and progress update share one guard, so a late report cannot cross a line reset.
     pub fn record_in_line(&self, replica: &ClusterNodeName, revision: CheckpointRevision) {

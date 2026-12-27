@@ -2923,6 +2923,9 @@ mod forced_recovery_moving_branches_tests;
 mod forced_recovery_store_tests;
 
 #[cfg(test)]
+mod continuing_owner_history_tests;
+
+#[cfg(test)]
 #[cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")

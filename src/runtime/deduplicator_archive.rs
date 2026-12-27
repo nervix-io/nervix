@@ -1721,7 +1721,7 @@ mod tests {
         assert_eq!(
             nervix_execution::Shortfall::beneath(&error),
             Some(nervix_execution::Shortfall {
-                class: MemoryClass::RestoreMetadata,
+                charge: MemoryClass::RestoreMetadata.into(),
                 needed,
             }),
             "the refusal names what the keys need"

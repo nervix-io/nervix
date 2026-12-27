@@ -352,15 +352,14 @@ async fn a_demand_for_a_key_that_a_record_waits_for_changes_nothing() {
     claims.assert_unsettled().await;
 }
 
-/// A unit that restarted has the key again, and does not know yet that it is its own. It finds that
-/// out on demand. The lookup has every other copy forgotten.
+/// A unit that restarted with a branch from before the current epoch has the key again, and does
+/// not know yet that it is its own. It finds that out on demand. The lookup has every other copy
+/// forgotten.
 #[nervix_primitives::test]
 async fn a_restarted_unit_looks_a_demanded_key_up_and_keeps_it() {
     let new = NewUnit::new();
-    let restored = new
-        .unit
-        .restored_branches(&[(&new.beta, INCARNATION)])
-        .await;
+    let earlier = inherited_tenant_key("beta", 5, PartitionEpochNumber::FIRST);
+    let restored = new.unit.restored_branches(&[(&earlier, INCARNATION)]).await;
     let mut claims = DrivenClaims::begin(&new.unit, restored);
     claims.demand(&new.beta);
     assert_eq!(
@@ -372,6 +371,24 @@ async fn a_restarted_unit_looks_a_demanded_key_up_and_keeps_it() {
         })
     );
     claims.find(&new.beta, CLAIMANT, None);
+    assert_eq!(new.unit.counts(), Some(NOTHING));
+    assert!(claims.admit(&new.beta, 20).is_some());
+}
+
+/// A unit that restarted with a key already settled in the current epoch does not count it as
+/// held outside its place, and a demand from a holder that still has an older copy immediately
+/// asks that holder to forget it.
+#[nervix_primitives::test]
+async fn a_restarted_unit_with_a_current_epoch_key_asks_the_demanding_holder_to_forget_it() {
+    let new = NewUnit::new();
+    let restored = new
+        .unit
+        .restored_branches(&[(&new.beta, INCARNATION)])
+        .await;
+    let mut claims = DrivenClaims::begin(&new.unit, restored);
+    assert_eq!(new.unit.counts(), Some(NOTHING));
+    claims.demand(&new.beta);
+    claims.asked_to_forget(&new.beta).await;
     assert_eq!(new.unit.counts(), Some(NOTHING));
     assert!(claims.admit(&new.beta, 20).is_some());
 }

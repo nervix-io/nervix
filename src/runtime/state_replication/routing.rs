@@ -541,35 +541,154 @@ impl Default for StateReplicationRouting {
     }
 }
 
+/// What a continuing unit carries into its later owner history: the history itself, and the
+/// state identity the schedule gives the unit there when the caller knows it.
+pub(super) struct ContinuingUnitHistory {
+    pub(super) lineage: nervix_models::CheckpointLineage,
+    pub(super) identity: Option<ScheduledStateIdentity>,
+}
+
+impl ContinuingUnitHistory {
+    /// Whether this continuing unit still names `placement`'s state. A state whose identity ended
+    /// (for example after a schema change or domain restart) starts anew instead of continuing.
+    pub(super) fn keeps_placement(&self, placement: &RuntimeStatePlacement) -> bool {
+        let branch = placement
+            .branch_key
+            .as_ref()
+            .map(|branch| branch.fingerprint());
+        self.identity
+            .as_ref()
+            .is_none_or(|identity| identity.names(placement.state, branch.as_ref()))
+    }
+}
+
+/// One continuing route whose owner started an announcer in a later history.
+pub(super) struct ContinuingOffer {
+    pub(super) route: Arc<StateReplicationRoute>,
+    pub(super) announcer: Announcer,
+}
+
 impl StateReplicationRouting {
+    /// Take the replication of every published route of the units in `units` into the later owner
+    /// history each names, which the placements of those routes carry already.
+    ///
+    /// For Kafka ingestor positions, materialized relay rows and branch-aggregated metric totals
+    /// whose state identity continues, this preserves the newest offered (or held) revision and
+    /// returns the announcers that offer each once in the later history. Branch lifecycles are
+    /// re-offered once their held lists advance; branch-local states follow through their entity's
+    /// catalog; and any state whose identity ended starts anew without re-offering earlier
+    /// revisions.
+    pub(super) fn continue_checkpoint_lineages(
+        &self,
+        units: &std::collections::BTreeMap<nervix_models::DomainNodeUnitRef, ContinuingUnitHistory>,
+        local_node_id: &ClusterNodeName,
+    ) -> Vec<ContinuingOffer> {
+        self.continue_checkpoint_lineages_for(units, Some(local_node_id))
+    }
+
+    fn continue_checkpoint_lineages_for(
+        &self,
+        units: &std::collections::BTreeMap<nervix_models::DomainNodeUnitRef, ContinuingUnitHistory>,
+        local_node_id: Option<&ClusterNodeName>,
+    ) -> Vec<ContinuingOffer> {
+        // The routes are read by a read-modify-write, which orders this read against every
+        // publication of a route. One that this read misses is published after it, and reads the
+        // later history from its placement itself ([`Self::install`]).
+        let published = self.current.rcu(StdArc::clone);
+        let mut offers = Vec::new();
+        for route in published.routes.values() {
+            let Some(state) = route.state.load_full() else {
+                continue;
+            };
+            let Some(continuing) = units.get(&route.placement.unit_ref()) else {
+                continue;
+            };
+            if !continuing.keeps_placement(&route.placement) {
+                state.replication().set_lineage(continuing.lineage);
+                continue;
+            }
+            let replicas = || {
+                local_node_id
+                    .and_then(|local| route.owned_replicas(local))
+                    .unwrap_or_default()
+            };
+            let announcers = match state.as_ref() {
+                ReplicatedState::KafkaOffset(positions) => {
+                    let lsm = ReplicatedKafkaOffsetState::read(positions).current_lsm();
+                    state.replication().continue_lineage(
+                        continuing.lineage,
+                        (lsm > 0).then_some(lsm),
+                        replicas,
+                    )
+                }
+                ReplicatedState::MaterializedRelay(relay) => {
+                    let offered = ReplicatedMaterializedRelayState::read(relay)
+                        .offered_lsm()
+                        .filter(|&lsm| lsm > 0);
+                    state
+                        .replication()
+                        .continue_lineage(continuing.lineage, offered, replicas)
+                }
+                ReplicatedState::BranchAggregated(totals) => {
+                    totals.begin_owner_run();
+                    let lsm = totals.current_lsm.current();
+                    state.replication().continue_lineage(
+                        continuing.lineage,
+                        (lsm > 0).then_some(lsm),
+                        replicas,
+                    )
+                }
+                ReplicatedState::BranchLru(_)
+                | ReplicatedState::Deduplicator(_)
+                | ReplicatedState::Inferencer(_)
+                | ReplicatedState::Reorderer(_)
+                | ReplicatedState::WasmProcessor(_)
+                | ReplicatedState::WindowProcessor(_) => {
+                    state.replication().set_lineage(continuing.lineage);
+                    Vec::new()
+                }
+            };
+            for announcer in announcers {
+                offers.push(ContinuingOffer {
+                    route: route.clone(),
+                    announcer,
+                });
+            }
+        }
+        offers
+    }
+
     /// Take the replication of every published route of the units in `lineages` into the later
     /// owner history each names, which the placements of those routes carry already.
-    pub(in crate::runtime) fn set_checkpoint_lineages(
+    #[cfg(all(test, feature = "shuttle"))]
+    pub(super) fn set_checkpoint_lineages(
         &self,
         lineages: &std::collections::BTreeMap<
             nervix_models::DomainNodeUnitRef,
             nervix_models::CheckpointLineage,
         >,
-    ) {
-        // The routes are read by a read-modify-write, which orders this read against every
-        // publication of a route. One that this read misses is published after it, and reads the
-        // later history from its placement itself ([`Self::install`]).
-        let published = self.current.rcu(StdArc::clone);
-        for route in published.routes.values() {
-            if let Some(state) = route.state.load_full()
-                && let Some(lineage) = lineages.get(&route.placement.unit_ref())
-            {
-                state.replication().set_lineage(*lineage);
-            }
-        }
+    ) -> Vec<ContinuingOffer> {
+        let units = lineages
+            .iter()
+            .map(|(unit, lineage)| {
+                (
+                    unit.clone(),
+                    ContinuingUnitHistory {
+                        lineage: *lineage,
+                        identity: None,
+                    },
+                )
+            })
+            .collect();
+        self.continue_checkpoint_lineages_for(&units, None)
     }
 
     /// Visit the route of every state this node installed, on the caller's task in cooperative
     /// units of routes.
     ///
-    /// The routes are read by a read-modify-write, as [`Self::set_checkpoint_lineages`] reads them.
-    /// A route that this read misses is published after it. So whoever resolves that route sees
-    /// everything the caller had seen when the visit began.
+    /// The routes are read by a read-modify-write, as [`Self::continue_checkpoint_lineages`] reads
+    /// them. A route that this read misses is published after it. So whoever resolves that route
+    /// sees everything the caller had seen when the visit began.
     ///
     /// The routes come in the order of a hash map, which every process draws anew. A caller that
     /// sends something for some of them puts those in an order of its own first.
@@ -921,7 +1040,7 @@ impl StateReplicationRouting {
             next
         });
         // A later history of the owner can begin before the route is there to be taken into it
-        // ([`Self::set_checkpoint_lineages`]), so the history is read once more now that it is.
+        // ([`Self::continue_checkpoint_lineages`]), so the history is read once more now that it is.
         state
             .replication()
             .set_lineage(placement.checkpoint_lineage.current());

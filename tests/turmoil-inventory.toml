@@ -118,6 +118,7 @@ tests = [
   "transport::delayed_link::progress_cancellations_and_status_queries_keep_the_pace_of_a_180ms_link",
   "transport::process_target::a_process_bound_request_cannot_reach_a_replacement_transport",
   "transport::production_transport_exchanges_typed_arrow_batch_and_state_frames_over_simulated_tcp",
+  "transport::relay::a_relay_to_a_receiver_at_data_waits_and_is_admitted_once_room_returns",
   "transport::relay::partitioned_relay_deliveries_keep_their_units_across_lost_replies_and_reconnect",
   "transport::relay::relay_reconciliation_and_cancellation_survive_lost_replies",
   "transport::relay::relay_restart_fences_unresolved_delivery_and_accepts_fresh_work",
@@ -176,5 +177,6 @@ tests = [
   "whole_nodes_retire_a_partition_transition_through_lost_answers_restarts_and_leader_changes",
   "whole_nodes_retry_a_topology_publication_once_a_node_answers_or_returns",
   "whole_nodes_run_the_graph_through_client_sessions",
+  "whole_nodes_send_a_moves_requests_again_when_their_link_returns_and_end_them_with_membership",
   "whole_nodes_trust_a_leader_that_reloaded_renewed_credentials",
 ]

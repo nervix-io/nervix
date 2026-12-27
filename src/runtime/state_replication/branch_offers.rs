@@ -542,8 +542,13 @@ impl Runtime {
         let ReplicatedState::BranchAggregated(totals) = state.as_ref() else {
             return false;
         };
-        if let nervix_interconnect::OfferedCheckpoint::Described(snapshot) = offered {
-            totals.hold_offered_checkpoint(snapshot);
+        match offered {
+            nervix_interconnect::OfferedCheckpoint::Described(snapshot) => {
+                totals.hold_offered_checkpoint(snapshot);
+            }
+            nervix_interconnect::OfferedCheckpoint::Revision(revision) => {
+                totals.discard_older_offered_checkpoint(revision);
+            }
         }
         totals.replication().announced();
         true
