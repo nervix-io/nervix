@@ -632,7 +632,13 @@ impl RestingOwner {
         let targets =
             EntityGateTargets::Units(vec![NodeUnitRef::new(partition.clone(), Unit::SINGLE)]);
         let coordination = CoordinationIdentity::new(named("node-1"), 1, 1);
-        let held = runtime.freeze_drained_ownership_handoff(&coordination, domain, &[], &targets);
+        let held = runtime.freeze_drained_ownership_handoff(
+            &coordination,
+            domain,
+            &[],
+            &targets,
+            nervix_interconnect::EntityGatePurpose::OwnershipHandoff,
+        );
         assert!(
             held.is_drained(),
             "no relay feeds a parametrizer, so its hold has nothing to wait for"
@@ -1945,6 +1951,7 @@ impl FreezingMove {
             &unit.entity.domain,
             &[],
             &EntityGateTargets::Units(vec![member]),
+            nervix_interconnect::EntityGatePurpose::OwnershipHandoff,
         );
         if !drained.is_drained() {
             return None;

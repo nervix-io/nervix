@@ -47,6 +47,11 @@ pub(in crate::runtime) enum IngestorQuiesceCause {
     EntityHold,
     #[strum(serialize = "ownership handoff")]
     OwnershipHandoff,
+    /// An `ALTER` is removing this instance or moving it off this node: disable quiesce buffering,
+    /// drain any retained and broker-pushed messages into the still-running graph, and leave the
+    /// broker subscription before surviving instances pause.
+    #[strum(serialize = "departing unit")]
+    DepartingUnit,
     #[strum(serialize = "domain pause")]
     DomainPause,
     #[strum(serialize = "memory pressure")]
@@ -83,7 +88,9 @@ impl IngestorQuiesceCause {
     /// received still dispatches, and no quiesce buffer or drop policy acts on their behalf.
     fn stops_intake_regardless_of_mode(self) -> bool {
         match self {
-            Self::OwnershipHandoff | Self::Shutdown | Self::DomainStop => true,
+            Self::OwnershipHandoff | Self::DepartingUnit | Self::Shutdown | Self::DomainStop => {
+                true
+            }
             Self::EntityHold | Self::DomainPause | Self::MemoryPressure => false,
         }
     }
@@ -93,6 +100,7 @@ impl IngestorQuiesceCause {
 struct IngestorQuiesceReasons {
     entity_holds: usize,
     ownership_handoffs: usize,
+    departing_units: usize,
     domain_pause: bool,
     memory_pressure: bool,
     shutdown: bool,
@@ -105,6 +113,8 @@ impl IngestorQuiesceReasons {
             Some(IngestorQuiesceCause::Shutdown)
         } else if self.ownership_handoffs > 0 {
             Some(IngestorQuiesceCause::OwnershipHandoff)
+        } else if self.departing_units > 0 {
+            Some(IngestorQuiesceCause::DepartingUnit)
         } else if self.domain_stop {
             Some(IngestorQuiesceCause::DomainStop)
         } else if self.memory_pressure {
@@ -132,6 +142,12 @@ impl IngestorQuiesceReasons {
                      by the entities resident on this node",
                 );
             }
+            IngestorQuiesceCause::DepartingUnit => {
+                self.departing_units = self.departing_units.checked_add(1).assured(
+                    "a quiesce reason is held once per live departing-unit hold, which is bounded \
+                     by the entities resident on this node",
+                );
+            }
             IngestorQuiesceCause::DomainPause => self.domain_pause = true,
             IngestorQuiesceCause::MemoryPressure => self.memory_pressure = true,
             IngestorQuiesceCause::Shutdown => self.shutdown = true,
@@ -152,6 +168,13 @@ impl IngestorQuiesceReasons {
                 self.ownership_handoffs = self.ownership_handoffs.checked_sub(1).verified(
                     "the entity gate hold that engaged this control is released once, by the one \
                      caller that took it out of the hold map",
+                );
+                true
+            }
+            IngestorQuiesceCause::DepartingUnit => {
+                self.departing_units = self.departing_units.checked_sub(1).verified(
+                    "the departing-unit hold that engaged this control is released once, by the \
+                     one caller that took it out of the hold map",
                 );
                 true
             }
@@ -337,6 +360,21 @@ impl IngestorQuiesceDecision {
             Self::Open => false,
             Self::Quiesced { handling, .. } => handling.skips_poll(),
         }
+    }
+
+    /// Whether retained pause-buffer payloads may replay into the graph under this decision.
+    ///
+    /// A departing unit drains while the graph's relays are still open, so it replays any earlier
+    /// pause-buffered records in order ahead of broker-drained messages before leaving the broker.
+    fn allows_replay(self) -> bool {
+        matches!(
+            self,
+            Self::Open
+                | Self::Quiesced {
+                    cause: IngestorQuiesceCause::DepartingUnit,
+                    ..
+                }
+        )
     }
 }
 
@@ -649,6 +687,11 @@ impl IngestorQuiesceObservation {
     pub(in crate::runtime) fn is_quiesced(&self) -> bool {
         self.publication.decision.cause().is_some()
     }
+
+    /// Whether retained pause-buffer payloads may replay under this observation.
+    pub(in crate::runtime) fn allows_replay(&self) -> bool {
+        self.publication.decision.allows_replay()
+    }
 }
 
 /// How the wait of a live payload on its way to its ingest group ended.
@@ -791,6 +834,10 @@ impl IngestorQuiesceControl {
         self.cause().is_some()
     }
 
+    pub(in crate::runtime) fn allows_replay(&self) -> bool {
+        self.decision().allows_replay()
+    }
+
     /// Whether memory pressure is among the reasons engaged, whichever reason takes precedence.
     fn paused_by_memory_pressure(&self) -> bool {
         self.published.load().reasons.memory_pressure
@@ -818,7 +865,9 @@ impl IngestorQuiesceControl {
         let mut observation = self.observation();
         loop {
             nervix_primitives::task::consume_budget().await;
-            if !observation.publication.decision.suspends_intake() {
+            if !observation.publication.decision.suspends_intake()
+                || (observation.publication.decision.allows_replay() && self.retains_payloads())
+            {
                 return;
             }
             self.wait_for_change_since(&mut observation).await;
@@ -869,7 +918,32 @@ impl IngestorQuiesceControl {
             return IngestorQuiesceIntake::Dispatch(payload);
         };
         match handling {
-            IngestorQuiesceHandling::Suspend => IngestorQuiesceIntake::Dispatch(payload),
+            IngestorQuiesceHandling::Suspend => {
+                // Never let a payload already in hand jump ahead of records an earlier pause still
+                // retains while replay is paused.
+                if self.retains_payloads() {
+                    return match IngestorQuiesceHandling::declared_by(
+                        &decided.publication.modes.active,
+                    ) {
+                        IngestorQuiesceHandling::Buffer { max_size, overflow } => {
+                            self.retain(payload, max_size, RetentionOverflow::Declared(overflow))
+                        }
+                        IngestorQuiesceHandling::EndpointBuffer { max_size, .. } => {
+                            self.retain(payload, max_size, RetentionOverflow::Reject)
+                        }
+                        _ => {
+                            if endpoint {
+                                self.record_rejected(1);
+                                IngestorQuiesceIntake::Rejected
+                            } else {
+                                self.record_dropped(1);
+                                IngestorQuiesceIntake::Dropped
+                            }
+                        }
+                    };
+                }
+                IngestorQuiesceIntake::Dispatch(payload)
+            }
             IngestorQuiesceHandling::SuspendAndShed | IngestorQuiesceHandling::Shed { .. } => {
                 if endpoint {
                     self.record_rejected(1);
@@ -1001,7 +1075,7 @@ impl IngestorQuiesceControl {
             observation.publication = current;
             return;
         }
-        if current.decision.cause().is_none()
+        if current.decision.allows_replay()
             && self.retains_payloads()
             && self.buffer.lock().can_take()
         {
@@ -1013,6 +1087,7 @@ impl IngestorQuiesceControl {
 
     /// Waits until this ingestor is quiesced, which a delivery of a retained payload must not
     /// outlast.
+    #[allow(dead_code)]
     pub(in crate::runtime) async fn wait_until_quiesced(&self) {
         let mut observation = self.observation();
         loop {
@@ -1021,6 +1096,28 @@ impl IngestorQuiesceControl {
                 return;
             }
             self.wait_for_change_since(&mut observation).await;
+        }
+    }
+
+    /// Waits until retained payloads may no longer replay into the graph.
+    pub(in crate::runtime) async fn wait_until_replay_stops(&self) {
+        let mut observation = self.observation();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if !observation.publication.decision.allows_replay() {
+                return;
+            }
+            self.wait_for_change_since(&mut observation).await;
+        }
+    }
+
+    /// How a suspending broker ingestor should leave its subscription under the active cause.
+    pub(in crate::runtime) fn suspend_drain_mode(&self) -> nervix_connector::IngestorSuspendDrain {
+        match self.cause() {
+            Some(IngestorQuiesceCause::DepartingUnit) => {
+                nervix_connector::IngestorSuspendDrain::LeaveSubscription
+            }
+            _ => nervix_connector::IngestorSuspendDrain::PreservePersistentSession,
         }
     }
 
@@ -1077,10 +1174,10 @@ impl IngestorQuiesceControl {
         self.buffered_records.load(Ordering::SeqCst) != 0
     }
 
-    /// Takes the oldest payload this unit retained out for delivery, unless this ingestor is
-    /// quiesced or that payload is already out.
+    /// Takes the oldest payload this unit retained out for delivery, unless replay is paused or
+    /// that payload is already out.
     pub(in crate::runtime) fn take_buffered(&self) -> Option<RetainedDelivery<'_>> {
-        if self.is_quiesced() {
+        if !self.decision().allows_replay() {
             return None;
         }
         // Every ingestor asks on every loop turn, and payloads are retained only under a buffering

@@ -996,8 +996,16 @@ payload they delivered.
 A source that stops hands over: a stand-in takes its seats, and then the source closes. The stand-in
 is a lifetime of the same identity whose intake holds the ingestor's quiesce control, request policy
 and counters, never its graph: what it admits the quiesce decides, retaining it in the pause buffer
-or refusing it as the mode declares, and nothing it admits is dispatched live. A request that
-resolved its route while the source ran and completed its body after the stop is decided the same
+or refusing it as the mode declares, and nothing it admits is dispatched live. For broker push
+ingestors (`NATS SUBJECT`, clean-session or QoS 0 `MQTT TOPIC`, `REDIS PUBSUB`, `SYSLOG`,
+`WEBSOCKETS`, `ZEROMQ`), `BrokerListenerReplacement` similarly parks the live listener across graph
+copies—including `ALTER ... INSTANCES` layout swaps on surviving units—either reusing the socket
+directly when client and subscription identity match or keeping the previous MQTT client subscribed
+and buffering until the replacement client completes `SUBACK`, then draining with `UNSUBSCRIBE` and
+`UNSUBACK` before closing. While a connector holds an active broker subscription, a suspending
+drain (`DepartingUnit`, `OwnershipHandoff`, `Shutdown`, `DomainStop`) counts that subscription in
+the quiesce read count until unsubscribe-and-drain finishes and hands off every pre-unsubscribe
+message. A request that resolved its route while the source ran and completed its body after the stop is decided the same
 way. While no cause holds the quiesce, because the pause has ended or there was none, a request or a
 WebSocket frame the stand-in takes waits in the pause buffer for the ingestor's next source, and
 `REJECT RETRY AFTER` refuses it with the declared delay. Such a request can arrive after the next

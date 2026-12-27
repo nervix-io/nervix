@@ -117,18 +117,19 @@ impl Runtime {
             return;
         }
         let domain = &plan.ingestor.domain;
-        let reusable =
-            self.inner.executions.get(domain).is_some_and(|execution| {
-                execution.revision.entrypoints.ingestor(ingestor, unit).is_some_and(|before| {
+        let reusable = self.inner.executions.get(domain).is_some_and(|execution| {
+            execution.revision.entrypoints.ingestor(ingestor, unit).is_some_and(|before| {
                 // The original copy still owns its allowance and the error routes for a rejected
                 // payload. A stand-in that only takes input into the pause buffer cannot apply it.
                 before.ingestor.rate_limit.is_empty()
                     && matches!(
                         &before.input,
-                        IngestorInputPlan::Transport(input) if input.source == transport.source
+                        IngestorInputPlan::Transport(input)
+                            if input.source.listener_replacement_compatibility(&transport.source)
+                                != ingestors::ListenerReplacementCompatibility::Incompatible
                     )
             })
-            });
+        });
         if reusable
             && let Some(control) = self.ingestor_quiesce_control(domain, ingestor, unit)
             && let Some(mode) = control.listener_replacement_mode()

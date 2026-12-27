@@ -63,8 +63,8 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
     BrokerIngestorConnector, IngestMessageHeaders, IngestMetadataRow, IngestRowHeaders,
     IngestorBatch, IngestorBatchRequest, IngestorConnector, IngestorError, IngestorHost,
-    IngestorMessage, IngestorReadCancellation, IngestorResult, IngestorResume, SessionRetirement,
-    optional_client_config_value,
+    IngestorMessage, IngestorReadCancellation, IngestorResult, IngestorResume,
+    IngestorSuspendDrain, SessionRetirement, optional_client_config_value,
 };
 use nervix_dns::DnsResolver;
 use nervix_models::{
@@ -98,6 +98,17 @@ use crate::topic::{
     )
 )]
 const DECODED_PACKET_BATCH: usize = 1;
+
+/// Bound for finishing an in-flight `SUBSCRIBE`/`SUBACK` exchange before unsubscribing and
+/// draining during suspension.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "bounds finishing a half-established MQTT subscription during suspension drain"
+    )
+)]
+const SETUP_SUSPEND_DRAIN_BUDGET: Duration = Duration::from_secs(5);
 
 /// Why an MQTT ingestor could not build its client, subscribe, receive, or acknowledge.
 #[derive(Debug, Error)]
@@ -1397,6 +1408,54 @@ impl IngestorConnector for MqttTopicIngestor {
 impl BrokerIngestorConnector for MqttTopicIngestor {
     type Message = MqttTopicIngestorMessage;
     type Position = MqttTopicIngestorPosition;
+
+    async fn drain_before_suspend(
+        &mut self,
+        mode: IngestorSuspendDrain,
+    ) -> IngestorResult<Vec<Self::Message>> {
+        let should_unsubscribe = self.plan.session == MqttSession::Clean
+            || self.plan.qos == QoS::AtMostOnce
+            || mode == IngestorSuspendDrain::LeaveSubscription;
+        if !should_unsubscribe {
+            return Ok(Vec::new());
+        }
+        let mut drained: Vec<MqttTopicIngestorMessage> = self
+            .replay
+            .drain(..)
+            .map(MqttTopicIngestorMessage::new)
+            .collect();
+        // If a quiesce interrupted `resume` after `SUBSCRIBE` was sent on the wire, finish the
+        // `SUBACK` handshake (bounded) so we can cleanly `UNSUBSCRIBE` and drain any publishes the
+        // broker already routed to this client before closing the socket.
+        if matches!(self.connection, MqttIngestorConnection::Establishing(_)) {
+            let previous =
+                std::mem::replace(&mut self.connection, MqttIngestorConnection::Disconnected);
+            if let MqttIngestorConnection::Establishing(mut setup) = previous
+                && let Ok(Ok(started)) = nervix_primitives::declare_timer!(
+                    deadline,
+                    "Bounds finishing an in-flight MQTT SUBSCRIBE before unsubscribing during \
+                     suspension",
+                    timeout(SETUP_SUSPEND_DRAIN_BUDGET, setup.wait())
+                )
+                .await
+            {
+                self.install_connection(started.connection, started.grant);
+            }
+        }
+        match &mut self.connection {
+            MqttIngestorConnection::Running { connection, .. }
+            | MqttIngestorConnection::Confirming(connection) => {
+                let filter = self.plan.subscribe_filter.as_str();
+                for publish in connection.unsubscribe_and_drain(filter).await {
+                    drained.push(MqttTopicIngestorMessage::new(publish));
+                }
+            }
+            MqttIngestorConnection::Disconnected
+            | MqttIngestorConnection::RetiringSubscription
+            | MqttIngestorConnection::Establishing(_) => {}
+        }
+        Ok(drained)
+    }
 
     async fn next_batch(
         &mut self,

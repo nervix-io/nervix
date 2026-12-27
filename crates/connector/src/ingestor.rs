@@ -440,6 +440,19 @@ pub trait IngestorReadHold: Send {
     async fn maintain(&mut self, until: Option<Instant>) -> Report<IngestorError>;
 }
 
+/// How a broker ingestor leaves its subscription when suspending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngestorSuspendDrain {
+    /// Unsubscribe and drain an ephemeral or unacknowledged subscription, while keeping a
+    /// persistent broker session subscribed so the broker retains undelivered messages while
+    /// this instance is suspended.
+    PreservePersistentSession,
+    /// Unsubscribe and drain even a persistent broker session (for example, an instance departing
+    /// because an `ALTER` lowered `INSTANCES`, or an overlap handover retiring a previous client
+    /// identity).
+    LeaveSubscription,
+}
+
 /// Broker operations the host drives between ingestor lifecycle transitions.
 #[async_trait]
 #[cfg_attr(
@@ -462,6 +475,19 @@ pub trait BrokerIngestorConnector: IngestorConnector {
     /// without it has no work during the hold.
     fn hold_maintenance(&mut self) -> Option<&mut dyn IngestorReadHold> {
         None
+    }
+
+    /// Unsubscribes from the broker and returns any messages the broker had already pushed before
+    /// the unsubscribe took effect, leaving the connection usable for acknowledging those messages
+    /// until [`IngestorConnector::suspend`] runs.
+    ///
+    /// Connectors that do not need an explicit broker unsubscribe-and-drain keep the default and
+    /// return no extra messages.
+    async fn drain_before_suspend(
+        &mut self,
+        _mode: IngestorSuspendDrain,
+    ) -> IngestorResult<Vec<Self::Message>> {
+        Ok(Vec::new())
     }
 
     /// Reads the next batch, up to `request.max_messages`.
@@ -840,6 +866,15 @@ pub trait IngestorLoopServices: Send + 'static {
     /// answers with the present instant, because what quiesced it waits for the group's rows.
     fn next_flush(&self) -> Option<Instant>;
     fn should_suspend_intake(&self) -> bool;
+    /// How this ingestor should leave its broker subscription when suspending.
+    fn suspend_drain_mode(&self) -> IngestorSuspendDrain {
+        IngestorSuspendDrain::PreservePersistentSession
+    }
+    /// Marks that the connector holds an active broker subscription that must be unsubscribed and
+    /// drained before suspension finishes admitting.
+    fn mark_subscription_active(&mut self) {}
+    /// Marks that the connector no longer holds an active broker subscription.
+    fn mark_subscription_inactive(&mut self) {}
     /// Begins the loop's next read and answers whether the loop may ask its transport. The loop
     /// calls it right before each read, because whoever suspends the ingestor waits for every read
     /// that began before, and none begins after.
@@ -976,6 +1011,18 @@ impl IngestorLoopHost {
 
     pub fn should_suspend_intake(&self) -> bool {
         self.services.should_suspend_intake()
+    }
+
+    pub fn suspend_drain_mode(&self) -> IngestorSuspendDrain {
+        self.services.suspend_drain_mode()
+    }
+
+    pub fn mark_subscription_active(&mut self) {
+        self.services.mark_subscription_active();
+    }
+
+    pub fn mark_subscription_inactive(&mut self) {
+        self.services.mark_subscription_inactive();
     }
 
     pub fn begin_read(&mut self) -> bool {

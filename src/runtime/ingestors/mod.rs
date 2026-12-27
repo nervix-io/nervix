@@ -113,6 +113,22 @@ pub(crate) enum IngestorConnectorStartError {
     },
 }
 
+/// How a parked broker listener from a retiring graph copy relates to the next copy of the same
+/// ingestor unit on this node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum ListenerReplacementCompatibility {
+    /// The next copy opens the exact same broker connection and subscription identity, so it can
+    /// inherit the parked live connector directly.
+    Reuse,
+    /// The next copy subscribes to the exact same MQTT shared subscription under a different
+    /// default client identifier (`INSTANCES 1 <-> N` without an explicit `client_id`), so the
+    /// parked listener stays subscribed until the next copy completes `SUBACK`, then drains and
+    /// unsubscribes before closing.
+    OverlapHandover,
+    /// The subscription or transport changed; close the previous listener before starting.
+    Incompatible,
+}
+
 impl IngestorConnectorPlan {
     /// A live push listener remains useful to a new graph copy with the same input plan.
     pub(super) fn retains_listener_during_replacement(&self) -> bool {
@@ -127,6 +143,67 @@ impl IngestorConnectorPlan {
                     || plan.qos == nervix_models::MqttQos::Qos0
             }
             _ => false,
+        }
+    }
+
+    /// Compares this source plan (from the retiring copy) with `next` (from the starting copy of
+    /// the same unit) to decide whether the parked listener can be reused directly, handed over
+    /// with overlap, or closed before starting.
+    pub(in crate::runtime) fn listener_replacement_compatibility(
+        &self,
+        next: &Self,
+    ) -> ListenerReplacementCompatibility {
+        if !self.retains_listener_during_replacement()
+            || !next.retains_listener_during_replacement()
+        {
+            return ListenerReplacementCompatibility::Incompatible;
+        }
+        match (self, next) {
+            (
+                Self::Nats(NatsIngestorStartPlan::Subject(before)),
+                Self::Nats(NatsIngestorStartPlan::Subject(after)),
+            ) => {
+                if before.client == after.client
+                    && before.subject == after.subject
+                    && before.queue_group == after.queue_group
+                {
+                    ListenerReplacementCompatibility::Reuse
+                } else {
+                    ListenerReplacementCompatibility::Incompatible
+                }
+            }
+            (
+                Self::Mqtt(MqttIngestorStartPlan::Topic(before)),
+                Self::Mqtt(MqttIngestorStartPlan::Topic(after)),
+            ) => {
+                if before.client != after.client
+                    || before.topic != after.topic
+                    || before.session != after.session
+                    || before.qos != after.qos
+                    || before.acknowledgement != after.acknowledgement
+                {
+                    return ListenerReplacementCompatibility::Incompatible;
+                }
+                let explicit_client_id = nervix_connector::optional_client_config_value(
+                    &before.client.config,
+                    "client_id",
+                )
+                .is_some();
+                if explicit_client_id
+                    || (before.instances.get() == 1) == (after.instances.get() == 1)
+                {
+                    ListenerReplacementCompatibility::Reuse
+                } else {
+                    ListenerReplacementCompatibility::OverlapHandover
+                }
+            }
+            _ => {
+                if self == next {
+                    ListenerReplacementCompatibility::Reuse
+                } else {
+                    ListenerReplacementCompatibility::Incompatible
+                }
+            }
         }
     }
 }
@@ -1265,6 +1342,89 @@ mod tests {
         assert!(
             start.client_mounts.is_some(),
             "the source keeps its client mount for as long as its instance runs"
+        );
+    }
+
+    #[test]
+    fn listener_replacement_compatibility_across_instance_changes() {
+        let client = |config: Vec<ClientConfigEntry>| crate::registry::IngestorClientSpec {
+            mount: None,
+            config,
+        };
+        let nats = |instances: u64, subject: &str| {
+            IngestorConnectorPlan::Nats(NatsIngestorStartPlan::Subject(
+                NatsSubjectIngestorStartPlan {
+                    client: client(vec![]),
+                    subject: named(subject),
+                    queue_group: named("q"),
+                    instances: NonZeroU64::new(instances).assured("nonzero"),
+                },
+            ))
+        };
+        assert_eq!(
+            nats(2, "orders").listener_replacement_compatibility(&nats(1, "orders")),
+            ListenerReplacementCompatibility::Reuse
+        );
+        assert_eq!(
+            nats(1, "orders").listener_replacement_compatibility(&nats(3, "orders")),
+            ListenerReplacementCompatibility::Reuse
+        );
+        assert_eq!(
+            nats(2, "orders").listener_replacement_compatibility(&nats(2, "other")),
+            ListenerReplacementCompatibility::Incompatible
+        );
+
+        let mqtt = |instances: u64, session: MqttSession, qos: MqttQos, explicit_id: bool| {
+            let entries = if explicit_id {
+                vec![ClientConfigEntry {
+                    key: "client_id".to_string(),
+                    value: "fixed-{{instance}}".to_string(),
+                }]
+            } else {
+                vec![]
+            };
+            IngestorConnectorPlan::Mqtt(MqttIngestorStartPlan::Topic(MqttTopicIngestorStartPlan {
+                client: client(entries),
+                topic: named("sensors/#"),
+                instances: NonZeroU64::new(instances).assured("nonzero"),
+                session,
+                qos,
+                acknowledgement: None,
+            }))
+        };
+        assert_eq!(
+            mqtt(3, MqttSession::Clean, MqttQos::Qos0, false).listener_replacement_compatibility(
+                &mqtt(2, MqttSession::Clean, MqttQos::Qos0, false)
+            ),
+            ListenerReplacementCompatibility::Reuse
+        );
+        assert_eq!(
+            mqtt(2, MqttSession::Clean, MqttQos::Qos0, false).listener_replacement_compatibility(
+                &mqtt(1, MqttSession::Clean, MqttQos::Qos0, false)
+            ),
+            ListenerReplacementCompatibility::OverlapHandover
+        );
+        assert_eq!(
+            mqtt(1, MqttSession::Clean, MqttQos::Qos0, false).listener_replacement_compatibility(
+                &mqtt(2, MqttSession::Clean, MqttQos::Qos0, false)
+            ),
+            ListenerReplacementCompatibility::OverlapHandover
+        );
+        assert_eq!(
+            mqtt(2, MqttSession::Clean, MqttQos::Qos0, true).listener_replacement_compatibility(
+                &mqtt(1, MqttSession::Clean, MqttQos::Qos0, true)
+            ),
+            ListenerReplacementCompatibility::Reuse
+        );
+        assert_eq!(
+            mqtt(2, MqttSession::Persistent, MqttQos::Qos1, false)
+                .listener_replacement_compatibility(&mqtt(
+                    1,
+                    MqttSession::Persistent,
+                    MqttQos::Qos1,
+                    false
+                )),
+            ListenerReplacementCompatibility::Incompatible
         );
     }
 }
