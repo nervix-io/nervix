@@ -300,10 +300,10 @@ impl HeldCopy {
                 if self != Self::Former || matches!(own.word, TableWord::GivenAway(_)) {
                     return HeldCopyDisposition::ForClaimant;
                 }
-                let claimant_word = others
-                    .iter()
-                    .find(|other| other.unit == claimant)
-                    .map_or(TableWord::Nothing, |other| other.word);
+                let claimant_word = match others.iter().find(|other| other.unit == claimant) {
+                    Some(other) => other.word,
+                    None => TableWord::Nothing,
+                };
                 if SoughtBranch::BeforeChange.matches(claimant_word, begun_now) {
                     return HeldCopyDisposition::ForClaimant;
                 }
