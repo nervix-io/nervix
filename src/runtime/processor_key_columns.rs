@@ -80,7 +80,13 @@ pub(in crate::runtime) fn count_key_part(
     }
 }
 
-fn count_missing(counts: &mut [(u64, u64)], data_type: &DataType, rows: u64) -> Option<()> {
+/// Counts `rows` missing values of this field. A missing fixed-size list still occupies its masked
+/// child slots.
+pub(in crate::runtime) fn count_missing(
+    counts: &mut [(u64, u64)],
+    data_type: &DataType,
+    rows: u64,
+) -> Option<()> {
     let (parent, child) = counts.split_first_mut()?;
     parent.0 = parent.0.checked_add(rows)?;
     if let DataType::FixedSizeList(element, width) = data_type {

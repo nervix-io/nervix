@@ -1713,7 +1713,8 @@ fn captured_checkpoints(
                 });
             }
             // A guest's checkpoint is listed and captured apart from these, and a backup leaves out
-            // the rows a reorderer holds, as the declaration of its state says.
+            // the rows a reorderer holds and the records a correlator keeps waiting, as the
+            // declarations of their states say.
             RuntimeStateKind::WasmProcessor
             | RuntimeStateKind::BranchAggregated
             | RuntimeStateKind::Correlator
