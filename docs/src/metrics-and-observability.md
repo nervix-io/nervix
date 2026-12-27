@@ -1288,7 +1288,9 @@ Prometheus exposes branch lifecycle state without a branch-key label:
 
 - `nervix_branches{domain,parametrizer,physical_node_id}` is a gauge of live branch
   keys owned by parametrizer partitions on that physical node. Entry points, processors and
-  generators do not add another count for the same key.
+  generators do not add another count for the same key. Neither does the partition a key leaves
+  under a new partition count: from the moment it gives the key away, the key counts in its new
+  partition alone.
 - `nervix_entrypoint_branches{domain,target_kind,target,physical_node_id,relay,partition,instance}`
   is a gauge of branches currently retained by each parametrized ingestor or reingestor route on
   that physical node (`partition` and `instance` are empty strings when the execution unit does not

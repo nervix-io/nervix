@@ -414,13 +414,15 @@ impl RepartitionedUnit {
     fn follow_partition_of(&mut self, owner: ClusterNodeName) -> TestBranchPartition {
         self.route_by(self.current_revision());
         self.fixture.template.parametrizer = Some(self.transition.parametrizer.clone());
-        self.runtime.install_test_branch_partition_of_epoch(
+        let partition = self.runtime.install_test_branch_partition_of_epoch(
             &self.domain,
             &self.transition.parametrizer,
             self.transition.unit,
             self.transition.epoch,
             owner,
-        )
+        );
+        partition.enter_transition(&self.runtime, &self.transition);
+        partition
     }
 
     /// The same on the node that decides that partition, which names no branch yet.
@@ -467,6 +469,7 @@ impl RepartitionedUnit {
                 owner.clone(),
             );
             partition.replace(1, []);
+            partition.enter_transition(&self.runtime, &self.transition);
             others.insert(unit, partition);
         }
         others
@@ -486,6 +489,7 @@ impl RepartitionedUnit {
                 self.transition.epoch,
                 named("node-1"),
             );
+            partition.enter_transition(&self.runtime, &self.transition);
             others.insert(unit, partition);
         }
         others
@@ -494,13 +498,15 @@ impl RepartitionedUnit {
     /// Installs the unit's partition in the epoch the unit runs in, on the node that decides it.
     fn decide_own_partition(&mut self) -> TestBranchPartition {
         self.fixture.template.parametrizer = Some(self.transition.parametrizer.clone());
-        self.runtime.install_test_owned_branch_partition_of_epoch(
+        let partition = self.runtime.install_test_owned_branch_partition_of_epoch(
             &self.domain,
             &self.transition.parametrizer,
             self.transition.unit,
             self.transition.epoch,
             named("node-1"),
-        )
+        );
+        partition.enter_transition(&self.runtime, &self.transition);
+        partition
     }
 
     /// Publishes `revision` as the one this node routes by.
@@ -2187,12 +2193,12 @@ async fn a_unit_keeps_the_branch_of_a_waiting_claim_that_no_table_names() {
     // The branch the unit restored ends, which shows that the unit compared all of them. The last
     // save of its window waits for the same room as the claim's save, and every checkpoint of the
     // unit waits for that end, so only a read tells which branches still run.
-    for other in others.values() {
-        other.replace(2, []);
-    }
-    partition.replace(2, []);
     let running = timeout(WAIT, async {
         loop {
+            for other in others.values() {
+                other.receive_complete_table(2, []).await;
+            }
+            partition.receive_complete_table(2, []).await;
             let running = processor
                 .inspected_branches()
                 .await
