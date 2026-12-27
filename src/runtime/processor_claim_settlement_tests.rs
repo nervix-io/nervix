@@ -1799,9 +1799,11 @@ async fn the_change_a_list_was_stored_in_tells_which_moving_keys_the_unit_claime
 /// whatever other units have for the key. A branch it took over names where it came from.
 #[nervix_primitives::test]
 async fn a_branch_is_the_units_own_once_a_record_of_its_inherited_key_arrived() {
-    let [beta, zeta] = [tenant("beta"), tenant("zeta")];
     let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
     unit.inherit_partitions();
+    let epoch = unit.transition.epoch;
+    let [beta, zeta] = ["beta", "zeta"]
+        .map(|name| crate::runtime::test_fixtures::inherited_tenant_key(name, 1, epoch));
     let instances = unit.restored_branches(&[(&beta, 3)]).await;
     let mut claims = DrivenClaims::begin(&unit, instances);
     assert_eq!(claims.origin_of(&beta), Some(StateOrigin::Unknown));

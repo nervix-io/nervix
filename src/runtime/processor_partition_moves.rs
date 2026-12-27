@@ -1665,16 +1665,7 @@ impl ProcessorPartitionMoves {
         let mut released = Vec::new();
         match self.claimant.located(key, holder) {
             CatalogResolution::Begin { key, inputs } => {
-                let confirms = !self.transition.needs_key_lookup()
-                    || key.is_of_epoch(self.transition.epoch)
-                    || inputs.iter().any(|input| {
-                        input
-                            .batch
-                            .key
-                            .as_ref()
-                            .is_some_and(|key| key.is_of_epoch(self.transition.epoch))
-                    });
-                if confirms {
+                if self.confirms_located(&key, &inputs) {
                     self.holdings.confirmed_here(&Some(key.clone()));
                 }
                 released.extend(inputs);

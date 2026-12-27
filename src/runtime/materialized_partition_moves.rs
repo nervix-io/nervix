@@ -2767,11 +2767,16 @@ mod tests {
             (following_a_topic(transition().unit), StateOrigin::Own),
             (transition(), StateOrigin::Unknown),
         ] {
+            let key = if transition.needs_key_lookup() {
+                crate::runtime::test_fixtures::inherited_tenant_key("beta", 1, transition.epoch)
+            } else {
+                beta.clone().assured("the test key is one branch's")
+            };
             let mut unit = Holder::in_transition(transition).await;
             assert_eq!(unit.origin_of(&beta), Some(StateOrigin::Unknown));
 
             let located = RowClaimProgress::Located {
-                key: beta.clone().assured("the test key is one branch's"),
+                key,
                 result: Ok(None),
             };
             unit.moves

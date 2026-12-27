@@ -24,12 +24,15 @@
     )
 )]
 
+use std::collections::VecDeque;
+
 use nervix_primitives::sync::Arc;
 use nervix_recovery::NoReceiver as _;
 
 use super::{
     super::{
-        BranchKey, BranchTemplate, ProcessorNodeCommand, ProcessorRuntimeContext,
+        BranchKey, BranchTemplate, ProcessorBranchInput, ProcessorNodeCommand,
+        ProcessorRuntimeContext,
         parametrizer_partition::copy_home::HeldCopy,
         partition_claims::{ForgetAwaitedBy, LocatedKey},
         partition_key_handover::{DemandedKey, KeyHandover},
@@ -149,5 +152,23 @@ impl ProcessorPartitionMoves {
                 ForgetAwaitedBy::HolderInput,
             );
         }
+    }
+
+    /// Whether `key` or any parked input in `inputs` confirms an inherited key in this unit's
+    /// current epoch.
+    pub(super) fn confirms_located(
+        &self,
+        key: &BranchKey,
+        inputs: &VecDeque<ProcessorBranchInput>,
+    ) -> bool {
+        !self.transition.needs_key_lookup()
+            || key.is_of_epoch(self.transition.epoch)
+            || inputs.iter().any(|input| {
+                input
+                    .batch
+                    .key
+                    .as_ref()
+                    .is_some_and(|key| key.is_of_epoch(self.transition.epoch))
+            })
     }
 }
