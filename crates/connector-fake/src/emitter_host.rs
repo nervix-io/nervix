@@ -57,6 +57,7 @@ pub struct FakeEmitterHost {
     observations: Arc<Mutex<EmitterHostObservations>>,
     declared_events: DeclaredEvents,
     events: BTreeMap<ConnectorEvent, Arc<AtomicU64>>,
+    exposition_series: Arc<(AtomicU64, AtomicU64)>,
 }
 
 impl Default for FakeEmitterHost {
@@ -70,11 +71,18 @@ impl Default for FakeEmitterHost {
             observations: Arc::new(Mutex::new(EmitterHostObservations::default())),
             declared_events: DeclaredEvents::NONE,
             events: BTreeMap::new(),
+            exposition_series: Arc::new((AtomicU64::new(0), AtomicU64::new(0))),
         }
     }
 }
 
 impl FakeEmitterHost {
+    /// Latest `(active, max_series)` pair reported by a Prometheus exposition emitter.
+    pub fn exposition_series(&self) -> (u64, u64) {
+        let active = self.exposition_series.0.load(Ordering::Acquire);
+        let max_series = self.exposition_series.1.load(Ordering::Relaxed);
+        (active, max_series)
+    }
     pub fn on(executor: Executor) -> Self {
         Self {
             executor: Some(executor),
@@ -191,6 +199,13 @@ impl EmitterPayloadObserver for FakeEmitterHost {
             .subdivisions
             .checked_add(subdivisions)
             .assured("the fixture records a bounded number of candidate subdivisions");
+    }
+
+    fn record_exposition_series(&self, active: u64, max_series: std::num::NonZeroU64) {
+        self.exposition_series
+            .1
+            .store(max_series.get(), Ordering::Relaxed);
+        self.exposition_series.0.store(active, Ordering::Release);
     }
 }
 

@@ -70,7 +70,7 @@ Feature: Kafka sign-in over TLS
       """
     And these Plexus commands are executed on the leader node
       """
-      ALTER CLIENT kafka_scram SET CONFIG { 'sasl.password' = 'scram-fixture-password' };
+      ALTER KAFKA CLIENT kafka_scram SET CONFIG { 'sasl.password' = 'scram-fixture-password' };
       """
     Then within "30s" the observed broker receives exactly these payloads
       """
@@ -172,7 +172,7 @@ Feature: Kafka sign-in over TLS
       """
     And these Plexus commands are executed on the leader node
       """
-      ALTER CLIENT kafka_oidc SET CONFIG {
+      ALTER KAFKA CLIENT kafka_oidc SET CONFIG {
         'sasl.oauthbearer.client.credentials.client.secret' = 'token-fixture-secret'
       };
       """
@@ -276,7 +276,7 @@ Feature: Kafka sign-in over TLS
       """
     And these Plexus commands are executed on the leader node
       """
-      ALTER CLIENT kafka_oidc SET CONFIG { 'sasl.oauthbearer.scope' = '{{kafka_token_scope}}' };
+      ALTER KAFKA CLIENT kafka_oidc SET CONFIG { 'sasl.oauthbearer.scope' = '{{kafka_token_scope}}' };
       """
     Then within "30s" the observed broker receives exactly these payloads
       """

@@ -95,7 +95,7 @@ draws each conversion function, and each `JSON_VALUE` and `TRY_JSON_VALUE` read,
 a written result type. Archive and canonical
 properties compare the complete expression, including the presence of that argument. The Model and canonical
 Plexus properties preserve `MAX REQUESTS` on HTTP and ClickHouse clients, and the statement
-properties preserve `ALTER CLIENT … SET MAX REQUESTS`. The archive also keeps the `parametrizer` kind text of the
+properties preserve connector-kinded `ALTER <CONNECTOR> CLIENT … SET MAX REQUESTS`. The archive also keeps the `parametrizer` kind text of the
 declared entity that defines a parametrization, the ordered `RATE LIMIT` clauses an
 ingestor body writes, including NATS subjects, Redis pub/sub and WebSocket connections,
 the `SET RATE LIMIT` and `DROP RATE LIMIT` alterations, the required
@@ -134,7 +134,7 @@ The complete cluster-parameter record uses each declaration's validated inline s
 entity-label limits retain their full 64-bit range. The direct parameter property compares complete
 archive and JSON round trips; consensus state and log properties recover every field through their
 production storage codecs. The
-`raft_82719d8c0c068a77_` namespace and `ClusterState` encoding 117
+`raft_82719d8c0c068a77_` namespace and `ClusterState` encoding 118
 identify the current layout, which includes each domain's Models apart from the record of each of its
 units, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the
 publication revision and effective targets of
