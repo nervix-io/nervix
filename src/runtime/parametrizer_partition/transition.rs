@@ -108,8 +108,13 @@ impl OwnerTransition {
     }
 
     /// Input of the current epoch reached this partition with `key`. A key held since before the
-    /// change therefore stays here, and is no longer pending.
+    /// change therefore stays here, and is no longer pending. Under inherited partitioning, a
+    /// report carrying an earlier epoch's origin (such as timer output from a branch that has not
+    /// seen new input yet) leaves the key pending for claimants.
     pub(super) fn confirm(&mut self, key: &BranchKey) {
+        if self.unit.needs_key_lookup() && !key.is_of_epoch(self.unit.epoch) {
+            return;
+        }
         let key = Some(key.clone());
         if self.holdings.needs_confirmation(&key) {
             self.holdings.confirmed_here(&key);

@@ -53,7 +53,11 @@ impl SessionServiceImpl {
                 leader_term: fence.leader_tenure().term(),
                 coordination,
             };
-            let attempts = preparations.insert(ForcedRecoveryPreparations::new(self, round));
+            let attempts = preparations.insert(ForcedRecoveryPreparations::new(
+                self,
+                fence.leader_tenure().clone(),
+                round,
+            ));
             readiness = ForcedOwnershipRecoveryCoordinator {
                 recovery_budget: inputs
                     .committed

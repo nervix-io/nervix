@@ -1645,7 +1645,9 @@ impl ProcessorPartitionMoves {
         let mut released = Vec::new();
         match self.claimant.located(key, holder) {
             CatalogResolution::Begin { key, inputs } => {
-                self.holdings.confirmed_here(&Some(key.clone()));
+                if self.confirms_located(&key, &inputs) {
+                    self.holdings.confirmed_here(&Some(key.clone()));
+                }
                 released.extend(inputs);
                 self.spawn_outdated_forgets(runtime, domain, instances, key, outdated);
                 TakenOffer::keep(offer);
