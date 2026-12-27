@@ -226,6 +226,7 @@ mod branch_runtime;
 #[doc(hidden)]
 pub mod branch_table_benchmark;
 mod capacity_attempt;
+mod claimed_key_forgets;
 mod claimed_lifecycle;
 mod client_emitter;
 mod client_ingestor;
@@ -300,6 +301,8 @@ mod inferencer_state_inspection;
 pub(crate) use inferencer_archive::CapturedInferencer;
 #[cfg(test)]
 mod held_memory_tests;
+#[cfg(test)]
+mod idle_branch_memory_tests;
 mod ingest_decoding;
 mod ingest_group;
 mod ingest_metadata;
@@ -489,7 +492,8 @@ pub(crate) use branch_key_order::BranchKeyOrder;
 use branch_lifecycle_state::{BranchLifecycleCheckpoint, ReplicatedBranchLifecycle};
 use branch_listing::{ContinuedCopy, ListConfirmation, ListedLifetime, UnitBranchLists};
 use branch_lru_state::{
-    BranchLruSnapshotError, decode_branch_lru_snapshot, encode_branch_lru_snapshot,
+    BranchLruSnapshotError, ClaimedCopy, ListedBranch, StoredBranch, StoredLifecycle,
+    StoredTransition, decode_branch_lru_snapshot, encode_branch_lru_snapshot,
 };
 use branch_runtime::{
     BranchRuntime, BranchRuntimeMetrics, IngestorRouteRuntime, MaterializedDomainHandles,
@@ -738,10 +742,11 @@ use reingestor::{
 };
 use relay_batch::build_stream_record_batch_preserving_acks;
 use relay_boundary::{
-    BranchRelayDispatchGateLease, ConcreteRelayRuntime, ConcreteRelayRuntimeBuild, OwnerDelivery,
-    OwnerEntry, RelayBoundaryBuilder, RelayBoundaryFanout, RelayBoundaryFanoutMap,
-    RelayBoundaryServices, RelayOutboundSlot, RelayOwnerRoutes, RelayOwnerTask, RelayRuntimeFanIn,
-    RemoteRuntimeConsumer, UnplacedRuntimeConsumers, addressable_count,
+    BranchRelayDispatchGateLease, ConcreteRelayRuntime, ConcreteRelayRuntimeBuild,
+    LostOwnerHandoffGuard, OwnerDelivery, OwnerEntry, RelayBoundaryBuilder, RelayBoundaryFanout,
+    RelayBoundaryFanoutMap, RelayBoundaryServices, RelayOutboundSlot, RelayOwnerRoutes,
+    RelayOwnerTask, RelayRuntimeFanIn, RemoteRuntimeConsumer, UnplacedRuntimeConsumers,
+    addressable_count,
 };
 pub(in crate::runtime) use relay_channel::{
     OwnedRelayDispatchPermit, RelayDispatchGate, RelayDispatchGateHold, RelayDispatchGateLease,
@@ -756,8 +761,8 @@ use relay_processor_node::RelayProcessorError;
 pub(in crate::runtime) use relay_refusal::{RelayDispatchResult, RelayRefusal, RelayRejection};
 use relay_state_task::{RelayStateTask, RelayStateTaskSpec};
 use relay_transit::{
-    RelayAdmissions, RelayOwnerAdmission, RelayOwnerBatchCompletion, RelayOwnerSend,
-    RelayReceivedAdmission, RelayTransit,
+    RelayAdmissions, RelayDeferredAdmission, RelayOwnerAdmission, RelayOwnerBatchCompletion,
+    RelayOwnerSend, RelayReceivedAdmission, RelayTransit,
 };
 use remote_ack_owner::RemoteDispatchRegistry;
 use remote_dispatch::{RemoteDispatcher, SharedRemoteAckTiming};

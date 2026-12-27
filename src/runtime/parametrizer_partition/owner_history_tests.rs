@@ -6,9 +6,10 @@
 //!   node owns the partition, also when a new partition epoch began with that owner, and once its
 //!   own ownership went on in a later history, in which the node offers the registry again. Also of
 //!   what an owner still answers and tells the nodes that follow it once the node keeps the registry
-//!   of the owner that replaced it.
-//! - **Depends on.** The production owner histories, the installation and stop of a partition's
-//!   service, a state store and a loopback cluster of one node.
+//!   of the owner that replaced it, and of which one of two owners on one node stores the registry,
+//!   until the change that began the later one is over or failed.
+//! - **Depends on.** The production owner histories, the installation, rollback and stop of a
+//!   partition's service, a state store and a loopback cluster of one node.
 //! - **Must not know.** How a replica compares registries, or how a promoted one is chosen.
 
 #![cfg_attr(
@@ -131,6 +132,20 @@ impl OwnedPartition {
             .expect("the node installs what it keeps of the partition");
     }
 
+    /// Begins the epoch after the partition's first, which `owner` decides about since `history`.
+    /// The service of the epoch before stays beside it, for the nodes that still run the schedule
+    /// before.
+    async fn begin_next_epoch(&self, owner: &str, history: CheckpointLineage) {
+        let next_epoch = ParametrizerPartitionEpoch::settled_change(
+            None,
+            ResolvedParametrizerPartitions::Direct(nonzero_ext::nonzero!(1u16)),
+        );
+        let scheduled = scheduled_single_partition(&self.domain, owner)
+            .with_partition_epochs(BTreeMap::from([(named("by_tenant"), next_epoch)]));
+        let schedule = self.learn(scheduled, history);
+        self.install(&schedule).await;
+    }
+
     fn unit(&self) -> DomainNodeUnitRef {
         DomainNodeUnitRef::new(
             DomainNodeRef::node_in(
@@ -208,6 +223,15 @@ impl OwnedPartition {
             .persist_captured_snapshot(&self.placement(), &registry)
             .expect("the state store takes the new owner's registry");
         assert!(written, "the new owner's registry is the later one");
+    }
+
+    /// The number of the stored registry in its history.
+    fn stored_revision(&self) -> Option<u64> {
+        let stored = self
+            .runtime
+            .stored_runtime_state_snapshot(&self.placement())
+            .expect("the state store reads the registry")?;
+        Some(stored.lsm)
     }
 
     /// The history the stored registry was formed in, and the branches it names.
@@ -323,14 +347,7 @@ async fn a_partition_of_the_epoch_before_stores_its_registry_in_its_own_history(
     partition.create("alpha").await;
     let before = partition.service();
 
-    let next_epoch = ParametrizerPartitionEpoch::settled_change(
-        None,
-        ResolvedParametrizerPartitions::Direct(nonzero_ext::nonzero!(1u16)),
-    );
-    let scheduled = scheduled_single_partition(&partition.domain, OTHER)
-        .with_partition_epochs(BTreeMap::from([(named("by_tenant"), next_epoch)]));
-    let schedule = partition.learn(scheduled, LATER_HISTORY);
-    partition.install(&schedule).await;
+    partition.begin_next_epoch(OTHER, LATER_HISTORY).await;
     let service = before.clone();
     TestBranchPartition { service }
         .place(&tenant("gamma"), at(1))
@@ -340,6 +357,80 @@ async fn a_partition_of_the_epoch_before_stores_its_registry_in_its_own_history(
     assert_eq!(
         partition.stored(),
         naming(FIRST_HISTORY, &["alpha", "gamma"])
+    );
+}
+
+/// A new partition epoch can leave the partition with this node. The owner of the epoch before goes
+/// on deciding for the entry points that still run the schedule before, and the next owner counts
+/// the revisions of the registry on from the same one. A replica goes by that number alone, and so
+/// does a claim that waits until the registry is stored. So no registry of the former owner may
+/// pass for one of the next.
+#[nervix_primitives::test]
+async fn only_the_next_owner_stores_the_registry_that_two_owners_on_a_node_go_on_from() {
+    let partition = OwnedPartition::new().await;
+    partition.create("alpha").await;
+    let before = partition.service();
+    partition.begin_next_epoch(LOCAL, FIRST_HISTORY).await;
+
+    for key in ["gamma", "delta"] {
+        let service = before.clone();
+        TestBranchPartition { service }
+            .place(&tenant(key), at(1))
+            .await;
+    }
+    assert_eq!(partition.save(&before).await, RegistrySave::Superseded);
+    partition.create("beta").await;
+    let next = partition.service();
+    assert_eq!(partition.save(&next).await, RegistrySave::Stored);
+
+    assert_eq!(
+        partition.stored(),
+        naming(FIRST_HISTORY, &["alpha", "beta"])
+    );
+}
+
+/// A change of the schedule can fail after the owner it began has stored registries. The owner of
+/// the epoch before then decides alone again, and the replicas can have any registry that the other
+/// one stored. They take only a later one, so the owner that is back goes on after all of them. It
+/// stores its registry at once, because it stored none while the other owner was in its place.
+#[nervix_primitives::test]
+async fn an_owner_that_is_back_after_a_failed_change_goes_on_after_what_the_other_one_stored() {
+    let partition = OwnedPartition::new().await;
+    partition.create("alpha").await;
+    let owner = partition.service();
+    assert_eq!(partition.save(&owner).await, RegistrySave::Stored);
+    let before = partition
+        .runtime
+        .snapshot_parametrizer_partition_services(&partition.domain);
+    partition.begin_next_epoch(LOCAL, FIRST_HISTORY).await;
+    for key in ["beta", "gamma"] {
+        partition.create(key).await;
+    }
+    let other = partition.service();
+    assert_eq!(partition.save(&other).await, RegistrySave::Stored);
+    let last_of_the_other = partition.stored_revision();
+    // An entry point on a node that still runs the schedule before the change has a new branch.
+    let service = owner.clone();
+    TestBranchPartition { service }
+        .place(&tenant("delta"), at(1))
+        .await;
+
+    partition
+        .runtime
+        .restore_parametrizer_partition_services(&partition.domain, before)
+        .await;
+
+    assert!(Arc::ptr_eq(&partition.service(), &owner));
+    assert_eq!(
+        partition.stored(),
+        naming(FIRST_HISTORY, &["alpha", "delta"])
+    );
+    assert!(partition.stored_revision() > last_of_the_other);
+    partition.create("epsilon").await;
+    assert_eq!(partition.save(&owner).await, RegistrySave::Stored);
+    assert_eq!(
+        partition.stored(),
+        naming(FIRST_HISTORY, &["alpha", "delta", "epsilon"])
     );
 }
 

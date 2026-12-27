@@ -108,12 +108,25 @@ impl RestorableBranchLifecycle {
         }
     }
 
+    /// Whether the unit stored exactly `payload`.
+    pub(in crate::runtime) fn is_stored_as(&self, payload: &[u8]) -> bool {
+        self.snapshot.payload == payload
+    }
+
     /// The branches the lifecycle names, least recently active first.
     pub(in crate::runtime) fn branches(
         &self,
     ) -> error_stack::Result<Vec<BranchSnapshotEntry<Option<BranchKey>>>, BranchLruSnapshotError>
     {
         decode_branch_lru_snapshot(&self.snapshot.payload)
+    }
+
+    /// What the unit stored: the branches the lifecycle names, and the partition transition it
+    /// was stored in.
+    pub(in crate::runtime) fn stored(
+        &self,
+    ) -> error_stack::Result<StoredLifecycle, BranchLruSnapshotError> {
+        StoredLifecycle::decode(&self.snapshot.payload)
     }
 }
 
@@ -146,7 +159,8 @@ use renewed_offers::{NamedReplicas, RenewedOffers};
 pub(in crate::runtime) use replica_acknowledgement::ReplicaAcknowledgementGates;
 use replica_acknowledgement::replica_told_to_stop;
 use replica_branch_checkpoints::{BranchStep, Held, ReplicaBranchCheckpoints, StepOutcome};
-use replica_catch_up::{CatchUpRound, RemoteStateOwner, StateOwner};
+use replica_catch_up::{CatalogRead, CatchUpRound, RemoteStateOwner, StateOwner};
+pub(in crate::runtime) use replica_confirmation::{HeldBy, TakenOver, WhileMissing};
 pub(in crate::runtime) use replica_readiness::ReplicaReadinessLedger;
 use routing::ReplicatedState;
 pub(crate) use routing::StateReplicationRequest;
@@ -725,6 +739,8 @@ impl Runtime {
             return true;
         }
         nervix_primitives::select! {
+            // A stop never waits for one more round, whatever else would start one.
+            biased;
             changed = shutdown_rx.changed() => {
                 changed.is_ok() && !*shutdown_rx.borrow()
             }
@@ -755,7 +771,7 @@ impl Runtime {
             }
             RuntimeStateKind::MaterializedRelay => empty_sealed_container()
                 .map_err(|error| OwnershipHandoffError::state(error.to_string()))?,
-            RuntimeStateKind::BranchLru => encode_branch_lru_snapshot(&[])
+            RuntimeStateKind::BranchLru => encode_branch_lru_snapshot(&[], None)
                 .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?,
             RuntimeStateKind::Correlator
             | RuntimeStateKind::Deduplicator
@@ -932,7 +948,7 @@ impl Runtime {
             lsm: lsm.checked_add(1).ok_or_else(|| {
                 OwnershipHandoffError::checkpoint("branch lifecycle checkpoint revision overflowed")
             })?,
-            payload: encode_branch_lru_snapshot(&entries)
+            payload: encode_branch_lru_snapshot(&entries, None)
                 .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?,
         }))
     }
@@ -2863,6 +2879,7 @@ mod renewed_offers;
 mod replica_acknowledgement;
 mod replica_branch_checkpoints;
 mod replica_catch_up;
+mod replica_confirmation;
 mod replica_readiness;
 pub(in crate::runtime) mod routing;
 mod schedule_installation;
@@ -2870,6 +2887,9 @@ mod state_sync_answer;
 mod tasks;
 mod unit_lineages;
 mod wasm_processor_state;
+
+#[cfg(test)]
+mod forced_recovery_moving_branches_tests;
 
 #[cfg(test)]
 mod forced_recovery_store_tests;

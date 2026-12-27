@@ -859,14 +859,16 @@ receives with that limit, and the dataflow node status that says whether an emit
 failure is a misconfiguration and how long remains before it gives up its oldest retried unit,
 the partition-transition holdings question and its answer with each unit's held, claiming, waiting
 and claimed key counts, the four claim requests of a partition transition with the release of one
-key and the forget of several, the [joint streams](#joint-streams) that two of them travel on, with
-their numbered requests, withdrawals and answers, the `branch_publication` request with the revision
-a change follows and its answer with the revision a follower holds, the question by which a follower
-has its branch table confirmed, with the revision it holds, and the [drain
-exchange](#drain-exchange)'s questions of every kind, each step of an entity gate's drain with the
-hold it asks about, each step of a paused domain's with the revision that paused it, the processors
-whose state its change ends and what a node also reads while the domain's units rest, each step of a
-domain stop's with the revision at which the stop began, each step of a
+key, whose answer can name the partition that key was given to before, the forget of several, and
+the question whether a partition has got a key that was given to it, the
+[joint streams](#joint-streams) that two of those requests travel on, with their numbered requests,
+withdrawals and answers, the mark of a listed branch checkpoint that its owner waits for, the
+`branch_publication` request with the revision a change follows and its answer with the revision a
+follower holds, the question by which a follower has its branch table confirmed, with the revision it
+holds, and the [drain exchange](#drain-exchange)'s questions of every kind, each step of an entity
+gate's drain with the hold it asks about, each step of a paused domain's with the revision that
+paused it, the processors whose state its change ends and what a node also reads while the domain's
+units rest, each step of a domain stop's with the revision at which the stop began, each step of a
 backup cut's, a drop's report and the delivery of the records an ingestor's hold waits for, with
 their readings and answers. It also covers the states a forced recovery reports it reset, among them
 those [no replica keeps](./control-plane.md#what-each-graph-node-keeps), with the `no_replica` cause,
@@ -1031,7 +1033,7 @@ Commands connection therefore isolates each dependency tier in its own joint-str
 | Claims on a processor's or a relay's state | `state_claim` | 2 | For a processor's release, the branch's last work: its activity reports, and room in the next relay for its output |
 | Forgets after a claim | `state_forget` | 2 | A save on the node that answers |
 | Shared commands, among them branch placements, activity reports and a follower's question about its branch table | `shared` | 2 | A claim of the partition's owner on another partition, and what the owner tells its followers |
-| Claims of one partition's owner on another partition | `branch_claim` | 2 | What the other partition's owner tells its followers |
+| Claims of one partition's owner on another partition, and its question whether that one has got a key | `branch_claim` | 2 | What the other partition's owner tells its followers |
 | What a partition's owner tells its followers | `branch_publication` | 2 | The pages of the owner's complete table |
 | Branch-table pages | `branch_table` | 2 | Nothing |
 
@@ -2039,8 +2041,12 @@ A node returns everything it owes another node for that node's deliveries on one
 each delivery's admission outcome, and the progress reports and terminal outcome of every record
 acknowledgement. The stream is a long-lived duplex stream on the management connection, separate
 from every relay body. The node opens it the first time it owes the other node an acknowledgement,
-and keeps it while the other node's target lives. Each acknowledgement is one frame, the encoded
-resolution, charged to the management class until the other node confirms it.
+and keeps it while the management connection and the other node's target live. When that management
+connection begins draining—because a kept peer returned and the relay binding is refreshed,
+credentials rotated, the slot retired, or the transport is stopping—or when the connection's bound
+relay owner ends, the stream closes cleanly and releases its slot immediately so the connection
+finishes draining rather than waiting on an idle stream. Each acknowledgement is one frame, the
+encoded resolution, charged to the management class until the other node confirms it.
 
 The node that receives the stream applies its frames in order. It hands each to its application's
 incoming queue, and for a terminal admission outcome retires the delivery's outbound admission, as
@@ -2669,8 +2675,13 @@ its receiver left while the route that names it is still in force. If that owner
 delivery's body, the delivery is not failed then either, even though it may have asked for its grant
 already: it releases its channel position, its channel and its dispatch permits, which the installer
 and any other change take without waiting for it, and waits until the installation retires its
-channel, until membership lists the former owner live again, as a voter that returns within the
-failover grace keeps its work, or until its admission bound passes. Its producer then delivers the
+channel, until a forced-recovery swap on this node arms deferred lost-owner handoff for that unit,
+until membership lists the former owner live again, as a voter that returns within the
+failover grace keeps its work, or until its admission bound passes. When a forced-recovery swap arms
+deferred lost-owner handoff, unadmitted rows destined for the departed owner are handed over to the
+relay's services on this node (`DeferredOwnerDeliveries`) so the producer finishes immediately
+without stalling upstream swap stages, and the relay's drainer delivers them once in per-branch FIFO
+order as soon as the swap publishes the replacement owner. Otherwise its producer delivers the
 rows to the unit's owner on the current route, which is the returned owner when the route never
 changed, and only the admission bound or this node's own stop fails them.
 
@@ -3555,7 +3566,8 @@ without logging checkpoint bytes. A branch checkpoint listing request names the 
 lifecycle placement and the cursor the replica's previous listing
 returned. The owner answers with the next changes of its catalog of the entity's branch
 checkpoints, in the order they happened, bounded by the replication frame limit and each branch key's charge: each branch whose checkpoint
-changed, with the state that checkpoint belongs to and its newest revision, and each branch whose
+changed or whose replicas the owner began to wait for, with the state that checkpoint belongs to,
+its newest revision and whether the owner waits for it now, and each branch whose
 state went away, followed by the cursor after them and whether more changes follow. The listing
 restarts from the catalog's beginning when the replica has no cursor, when its cursor belongs to
 another catalog, such as one a replaced or restarted owner kept, and when it is older than the
@@ -3639,14 +3651,19 @@ start of its next round and fetches or acknowledges each announced revision then
 offers `BranchCheckpointsChanged`, the revision of the lifecycle it tells its replicas of and how
 far its catalog of the entity's branch checkpoints reached, to each replica that takes the entity's
 offers, at most once every `--runtime-state-publication-interval` while the entity's branches
-change; a round it alone starts asks for the lifecycle or reads the catalog only when the replica
+change or it begins to wait for its replicas to have one; a round it alone starts asks for the
+lifecycle or reads the catalog only when the replica
 lacks what the offer names. The branch states of an entity share the readiness of its lifecycle
 placement.
 
 A replica tells the owner which copy it holds in a `StateReplicationAck`, for every kind of state
-through `Runtime::acknowledge_replica_copy`. The dispatcher sends it until the owner takes it or
+through `Runtime::acknowledge_replica_copy`. It sends one for a copy it has just stored, for one
+that is offered to it although it has it, and for one that [the owner may not know
+of](./data-plane-concurrency.md#what-a-replica-already-holds), as when a unit waits until its
+replicas have a key it took over. The dispatcher sends it until the owner takes it or
 membership drops the owner. An owner that was dropped still needs it: the owner offers a revision
-once, and a Kafka offset commit waits for this very answer before the owner has a newer revision to
+once, and a Kafka offset commit or the forget of a claimed key can wait for this very answer before
+the owner has a newer revision to
 offer. So the replica acknowledges again once membership lists the owner as live, and names the
 newest revision it holds then instead of the one the owner missed. Membership wakes that wait, and no
 timer runs. It ends when the replica's task is told to stop or ends, as it does when the schedule

@@ -33,6 +33,7 @@ use super::{
         BranchKey, MaterializedRelayStateOriginator, MaterializedRelayStateRead, Runtime,
         StateAuthorityError,
         parametrizer_partition::{PartitionClaimStep, copy_home::HeldCopy},
+        partition_claims::LocatedKey,
         partition_key_handover::{DemandedKey, KeyHandover},
     },
     MaterializedPartitionMoves, RelayStateCommand, RowClaimProgress, UnofferedClaim,
@@ -107,9 +108,10 @@ impl MaterializedPartitionMoves {
         // The row is here, and its holder has yet to hear of that, or missed it, or restored an
         // earlier copy since. Asking it to forget a key twice changes nothing.
         let revision = state.read().current_lsm();
+        self.holder_waits = true;
         self.unoffered.push(UnofferedClaim {
             key,
-            holder,
+            copies: LocatedKey::only_in(holder),
             revision,
         });
         state.request_offer(revision);
