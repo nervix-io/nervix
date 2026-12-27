@@ -41,6 +41,7 @@ fn ruby_boundary_preserves_kinds_values_views_and_interruptible_waits() {
         (FailureKind::Interrupted, "ConsumerInterruptedError"),
         (FailureKind::ReopenRequired, "ReopenRequiredError"),
         (FailureKind::Fatal, "FatalError"),
+        (FailureKind::AuthenticationRevoked, "AuthenticationRevokedError"),
     ];
     let reference = nervix_client_core::CommandExecutionReference::parse("ruby-boundary-execution")
         .assured("the reference is valid");

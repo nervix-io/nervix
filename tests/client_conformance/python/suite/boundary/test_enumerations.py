@@ -269,4 +269,4 @@ def test_every_failure_kind_has_its_exception_class_under_client_error() -> None
     assert issubclass(nx.ClientError, Exception)
     for exception in classes:
         assert issubclass(exception, nx.ClientError), exception
-    assert len(set(classes)) == 14
+    assert len(set(classes)) == 15
