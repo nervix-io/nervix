@@ -58,7 +58,7 @@ fn refusal_messages(statement: &str) -> Vec<String> {
 #[test]
 fn a_clause_keeps_its_counts_and_period_as_written() {
     let limits = rate_limits(&kafka(
-        "RATE LIMIT 16MiB OF payload.bytes PER 1s BURST 64MiB",
+        "RATE LIMIT 16MiB OF payload.bytes PER 1s BURST 64MiB SKIP",
     ));
     let [clause] = limits.clauses() else {
         panic!("one clause: {limits:?}");
@@ -66,6 +66,7 @@ fn a_clause_keeps_its_counts_and_period_as_written() {
     assert_eq!(clause.count.as_str(), "16MiB");
     assert_eq!(clause.period, "1s");
     assert_eq!(clause.burst.as_str(), "64MiB");
+    assert_eq!(clause.behavior, nervix_models::RateLimitBehavior::Skip);
     assert_eq!(
         clause.count.units().map(|units| units.get()).ok(),
         Some(16 * 1024 * 1024)
@@ -80,23 +81,31 @@ fn a_clause_keeps_its_counts_and_period_as_written() {
 #[test]
 fn clauses_keep_their_written_order_and_read_back_canonically() {
     let statement = kafka(
-        "RATE LIMIT 4 PER 1s BURST 1 RATE LIMIT 60 PER 1m BURST 3 RATE LIMIT 1KiB OF \
-         payload.bytes - (CAST::<U64>(10)) PER 10s BURST 2KiB",
+        "RATE LIMIT 4 PER 1s BURST 1 PAUSE RATE LIMIT 60 PER 1m BURST 3 SKIP RATE LIMIT 1KiB OF \
+         payload.bytes - (CAST::<U64>(10)) PER 10s BURST 2KiB SKIP",
     );
     let limits = rate_limits(&statement);
     let counts: Vec<_> = limits
         .clauses()
         .iter()
-        .map(|clause| clause.count.as_str())
+        .map(|clause| (clause.count.as_str(), clause.behavior))
         .collect();
-    assert_eq!(counts, ["4", "60", "1KiB"]);
+    assert_eq!(
+        counts,
+        [
+            ("4", nervix_models::RateLimitBehavior::Pause),
+            ("60", nervix_models::RateLimitBehavior::Skip),
+            ("1KiB", nervix_models::RateLimitBehavior::Skip),
+        ]
+    );
     let parsed = parse_statement(&statement).expect("the statement parses");
     assert_reads_back_canonically(&parsed);
     let canonical = parsed.to_canonical_plexus().expect("the statement renders");
     assert!(
         canonical.contains(
-            "MODE NO ACK RATE LIMIT 4 PER 1s BURST 1 RATE LIMIT 60 PER 1m BURST 3 RATE LIMIT 1KiB \
-             OF payload.bytes - CAST::<U64>(10) PER 10s BURST 2KiB ON QUIESCE SUSPEND"
+            "MODE NO ACK RATE LIMIT 4 PER 1s BURST 1 PAUSE RATE LIMIT 60 PER 1m BURST 3 SKIP RATE \
+             LIMIT 1KiB OF payload.bytes - CAST::<U64>(10) PER 10s BURST 2KiB SKIP ON QUIESCE \
+             SUSPEND"
         ),
         "{canonical}"
     );
@@ -113,8 +122,8 @@ fn push_style_sources_keep_their_written_rate_limits() {
         ("WEBSOCKETS CONNECTION", "FROM broker"),
     ] {
         let statement = format!(
-            "CREATE {kind} INGESTOR limited {body} MODE NO ACK RATE LIMIT 1 PER 1h BURST 1 ON \
-             QUIESCE DROP DECODE USING codec TO events UNPARAMETRIZED FLUSH IMMEDIATE;"
+            "CREATE {kind} INGESTOR limited {body} MODE NO ACK RATE LIMIT 1 PER 1h BURST 1 SKIP \
+             ON QUIESCE DROP DECODE USING codec TO events UNPARAMETRIZED FLUSH IMMEDIATE;"
         );
         let limits = rate_limits(&statement);
         assert_eq!(limits.clauses().len(), 1, "{kind}");
@@ -141,7 +150,7 @@ fn push_style_sources_replace_and_drop_their_rate_limits() {
         let Some(Model::Ingestor(mut ingestor)) = created_model(&statement) else {
             panic!("the grammar accepts the push-style ingestor");
         };
-        let set = format!("ALTER {kind} INGESTOR limited SET RATE LIMIT 2 PER 1s BURST 2;");
+        let set = format!("ALTER {kind} INGESTOR limited SET RATE LIMIT 2 PER 1s BURST 2 SKIP;");
         let Ok(Statement::AlterIngestor(set)) = parse_statement(&set) else {
             panic!("the grammar accepts SET RATE LIMIT for the push-style ingestor");
         };
@@ -164,9 +173,9 @@ fn push_style_sources_replace_and_drop_their_rate_limits() {
 #[test]
 fn a_count_or_burst_that_counts_nothing_is_refused_where_it_is_written() {
     for clauses in [
-        "RATE LIMIT 0 PER 1s BURST 10",
-        "RATE LIMIT 10 PER 1s BURST 0",
-        "RATE LIMIT 0KiB PER 1s BURST 10",
+        "RATE LIMIT 0 PER 1s BURST 10 PAUSE",
+        "RATE LIMIT 10 PER 1s BURST 0 PAUSE",
+        "RATE LIMIT 0KiB PER 1s BURST 10 SKIP",
     ] {
         let messages = refusal_messages(&kafka(clauses));
         assert!(
@@ -179,16 +188,86 @@ fn a_count_or_burst_that_counts_nothing_is_refused_where_it_is_written() {
 }
 
 #[test]
-fn a_clause_needs_its_period_and_its_burst() {
+fn a_clause_needs_its_period_its_burst_and_its_behavior_word() {
     for clauses in [
-        "RATE LIMIT 10 BURST 10",
-        "RATE LIMIT 10 PER 1s",
-        "RATE LIMIT PER 1s BURST 10",
-        "RATE LIMIT 10 OF PER 1s BURST 10",
+        "RATE LIMIT 10 BURST 10 PAUSE",
+        "RATE LIMIT 10 PER 1s PAUSE",
+        "RATE LIMIT PER 1s BURST 10 PAUSE",
+        "RATE LIMIT 10 OF PER 1s BURST 10 SKIP",
+        "RATE LIMIT 10 PER 1s BURST 10",
+        "RATE LIMIT 10 OF payload.bytes PER 1s BURST 10",
     ] {
         assert!(
             parse_statement(&kafka(clauses)).is_err(),
             "{clauses} is refused"
+        );
+    }
+}
+
+#[test]
+fn disallowed_pause_is_refused_at_the_pause_word_with_its_entity_reason() {
+    for (statement, expected) in [
+        (
+            "CREATE ZEROMQ PULL INGESTOR z FROM broker MODE NO ACK RATE LIMIT 10 PER 1s BURST 10 \
+             PAUSE ON QUIESCE SUSPEND DECODE USING codec TO events UNPARAMETRIZED FLUSH IMMEDIATE;",
+            "ZEROMQ PULL ingestors in MODE NO ACK do not support RATE LIMIT PAUSE: A message that \
+             was read cannot go back to its sender",
+        ),
+        (
+            "CREATE RABBITMQ QUEUE INGESTOR r FROM broker QUEUE 'q' MODE NO ACK RATE LIMIT 10 PER \
+             1s BURST 10 PAUSE ON QUIESCE SUSPEND DECODE USING codec TO events UNPARAMETRIZED \
+             FLUSH IMMEDIATE;",
+            "RABBITMQ QUEUE ingestors in MODE NO ACK do not support RATE LIMIT PAUSE: In NO ACK \
+             the broker deletes a delivery when it sends it, so it cannot take one back",
+        ),
+        (
+            "CREATE NATS SUBJECT INGESTOR n FROM broker SUBJECT 's' QUEUE GROUP 'g' INSTANCES 1 \
+             MODE NO ACK RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE DROP DECODE USING codec \
+             TO events UNPARAMETRIZED FLUSH IMMEDIATE;",
+            "NATS SUBJECT ingestors in MODE NO ACK do not support RATE LIMIT PAUSE: The server \
+             pushes every message and keeps none",
+        ),
+        (
+            "CREATE CLIENT PRODUCER INGESTOR c FROM SCHEMA s MODE ACK SEQUENTIAL ACK TIMEOUT 5s \
+             RETRY POLICY BACKOFF 100ms MAX 1s RATE LIMIT 10 PER 1s BURST 10 PAUSE ON QUIESCE \
+             SUSPEND TO events UNPARAMETRIZED FLUSH IMMEDIATE;",
+            "CLIENT PRODUCER ingestors in MODE ACK SEQUENTIAL do not support RATE LIMIT PAUSE: \
+             Its batches cannot be answered per row yet",
+        ),
+        (
+            "ALTER ZEROMQ PULL INGESTOR z SET RATE LIMIT 10 PER 1s BURST 10 PAUSE;",
+            "ZEROMQ PULL ingestors do not support RATE LIMIT PAUSE: A message that was read \
+             cannot go back to its sender",
+        ),
+        (
+            "CREATE KAFKA TOPIC INGESTOR k FROM broker TOPIC 't' OFFSET BY DOMAIN MODE NO ACK \
+             RATE LIMIT 10 OF payload.bytes PER 1s BURST 10 PAUSE ON QUIESCE SUSPEND DECODE USING \
+             codec TO events UNPARAMETRIZED FLUSH IMMEDIATE;",
+            "KAFKA TOPIC ingestors cannot return a read message yet, so a measured RATE LIMIT \
+             clause cannot use PAUSE",
+        ),
+        (
+            "ALTER KAFKA TOPIC INGESTOR k SET RATE LIMIT 10 OF payload.bytes PER 1s BURST 10 \
+             PAUSE;",
+            "KAFKA TOPIC ingestors cannot return a read message yet, so a measured RATE LIMIT \
+             clause cannot use PAUSE",
+        ),
+    ] {
+        let Err(error) = parse_statement(statement) else {
+            panic!("the grammar must refuse {statement}");
+        };
+        let ParseFromSourceError::Parse { diagnostics, .. } = error.current_context() else {
+            panic!("expected parse diagnostics for {statement}: {error:?}");
+        };
+        let pause_offset = statement
+            .find("PAUSE")
+            .expect("the test statement writes PAUSE");
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message == expected
+                    && diagnostic.span.start == pause_offset),
+            "{expected:?} at byte {pause_offset} in {diagnostics:?} for {statement}"
         );
     }
 }
@@ -208,6 +287,18 @@ fn completion_walks_a_clause_keyword_by_keyword() {
     );
     assert_offers_exactly(
         &format!("{head}RATE LIMIT 10 PER 1s BURST 10 "),
+        &["PAUSE", "SKIP"],
+    );
+    assert_offers_exactly(
+        &format!("{head}RATE LIMIT 10 OF payload.bytes PER 1s BURST 10 "),
+        &["SKIP"],
+    );
+    assert_offers_exactly(
+        &format!("{head}RATE LIMIT 10 PER 1s BURST 10 PAUSE "),
+        &["RATE LIMIT", "ON QUIESCE"],
+    );
+    assert_offers_exactly(
+        &format!("{head}RATE LIMIT 10 PER 1s BURST 10 SKIP "),
         &["RATE LIMIT", "ON QUIESCE"],
     );
 }
@@ -229,7 +320,7 @@ fn kafka_operations(operations: &str) -> Vec<AlterTransportIngestorOperation<Kaf
 #[test]
 fn set_rate_limit_replaces_every_clause_and_drop_rate_limit_removes_them() {
     let operations = kafka_operations(
-        "SET RATE LIMIT 2 PER 1s BURST 2 RATE LIMIT 30 PER 1m BURST 5, DROP RATE LIMIT",
+        "SET RATE LIMIT 2 PER 1s BURST 2 PAUSE RATE LIMIT 30 PER 1m BURST 5 SKIP, DROP RATE LIMIT",
     );
     let [set, drop] = operations.as_slice() else {
         panic!("two operations: {operations:?}");
@@ -247,12 +338,12 @@ fn set_rate_limit_replaces_every_clause_and_drop_rate_limit_removes_them() {
             if matches!(operation.as_ref(), AlterIngestorOperation::DropRateLimit)
     ));
 
-    let created = kafka("RATE LIMIT 1 PER 1h BURST 1");
+    let created = kafka("RATE LIMIT 1 PER 1h BURST 1 PAUSE");
     let Some(Model::Ingestor(mut ingestor)) = created_model(&created) else {
         panic!("the grammar refuses {created}");
     };
-    let alter = "ALTER KAFKA TOPIC INGESTOR limited SET RATE LIMIT 2 PER 1s BURST 2 RATE LIMIT 30 \
-                 PER 1m BURST 5;";
+    let alter = "ALTER KAFKA TOPIC INGESTOR limited SET RATE LIMIT 2 PER 1s BURST 2 PAUSE RATE \
+                 LIMIT 30 PER 1m BURST 5 SKIP;";
     let Ok(Statement::AlterIngestor(alter)) = parse_statement(alter) else {
         panic!("the grammar refuses {alter}");
     };
@@ -264,9 +355,15 @@ fn set_rate_limit_replaces_every_clause_and_drop_rate_limit_removes_them() {
         .rate_limits()
         .clauses()
         .iter()
-        .map(|clause| clause.count.as_str().to_owned())
+        .map(|clause| (clause.count.as_str().to_owned(), clause.behavior))
         .collect();
-    assert_eq!(counts, ["2", "30"]);
+    assert_eq!(
+        counts,
+        [
+            ("2".to_owned(), nervix_models::RateLimitBehavior::Pause),
+            ("30".to_owned(), nervix_models::RateLimitBehavior::Skip),
+        ]
+    );
     let drop = "ALTER KAFKA TOPIC INGESTOR limited DROP RATE LIMIT;";
     let Ok(Statement::AlterIngestor(drop)) = parse_statement(drop) else {
         panic!("the grammar refuses {drop}");
@@ -286,8 +383,8 @@ fn set_rate_limit_replaces_every_clause_and_drop_rate_limit_removes_them() {
 #[test]
 fn the_alterations_read_back_canonically() {
     for operations in [
-        "SET RATE LIMIT 16MiB OF payload.bytes PER 1s BURST 64MiB",
-        "SET RATE LIMIT 2 PER 1s BURST 2 RATE LIMIT 30 PER 1m BURST 5",
+        "SET RATE LIMIT 16MiB OF payload.bytes PER 1s BURST 64MiB SKIP",
+        "SET RATE LIMIT 2 PER 1s BURST 2 PAUSE RATE LIMIT 30 PER 1m BURST 5 SKIP",
         "DROP RATE LIMIT",
     ] {
         let statement = format!("ALTER KAFKA TOPIC INGESTOR limited {operations};");
@@ -301,7 +398,7 @@ fn the_alterations_read_back_canonically() {
 
 #[test]
 fn a_paced_entity_refuses_the_alterations_by_name() {
-    for operation in ["SET RATE LIMIT 10 PER 1s BURST 10", "DROP RATE LIMIT"] {
+    for operation in ["SET RATE LIMIT 10 PER 1s BURST 10 PAUSE", "DROP RATE LIMIT"] {
         let statement = format!("ALTER PROMETHEUS QUERY INGESTOR intake {operation};");
         let messages = refusal_messages(&statement);
         assert!(
@@ -316,7 +413,7 @@ fn a_paced_entity_refuses_the_alterations_by_name() {
 #[test]
 fn push_style_ingestors_can_set_and_drop_a_rate_limit() {
     for entity in ["NATS SUBJECT", "REDIS PUBSUB", "WEBSOCKETS CONNECTION"] {
-        for operation in ["SET RATE LIMIT 10 PER 1s BURST 10", "DROP RATE LIMIT"] {
+        for operation in ["SET RATE LIMIT 10 PER 1s BURST 10 SKIP", "DROP RATE LIMIT"] {
             let statement = format!("ALTER {entity} INGESTOR intake {operation};");
             let parsed = match parse_statement(&statement) {
                 Ok(parsed) => parsed,

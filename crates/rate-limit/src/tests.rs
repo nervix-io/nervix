@@ -63,6 +63,44 @@ fn a_later_refusal_refunds_every_earlier_clause_and_reports_the_latest_wait() {
 }
 
 #[test]
+fn in_order_admission_reports_the_first_refusing_clause_and_refunds_earlier_clauses() {
+    let now = Instant::now();
+    let mut limiter = Limiter::new(
+        vec![
+            Clause::direct(quota(1, 10, 2)),
+            Clause::direct(quota(1, 30, 1)),
+            Clause::direct(quota(1, 50, 1)),
+        ],
+        now,
+    );
+    let charges = [
+        Charge::Direct(cost(1)),
+        Charge::Direct(cost(1)),
+        Charge::Direct(cost(1)),
+    ];
+    assert_eq!(
+        limiter
+            .admit_in_order_at(&charges, now)
+            .assured("valid charges"),
+        Admission::Admitted
+    );
+    let before = limiter.generation(now).assured("same clock");
+    // Clause 0 still has capacity (burst 2), while clauses 1 (30ns) and 2 (50ns) both refuse.
+    // Clause 1 is first in written order, so it decides even though clause 2 waits longer, and
+    // clause 0 is refunded atomically.
+    assert_eq!(
+        limiter
+            .admit_in_order_at(&charges, now)
+            .assured("valid charges"),
+        Admission::WaitUntil {
+            clause: 1,
+            until: now + Duration::from_nanos(30),
+        }
+    );
+    assert_eq!(limiter.generation(now).assured("same clock"), before);
+}
+
+#[test]
 fn a_cost_above_a_burst_never_charges_an_earlier_clause() {
     let now = Instant::now();
     let mut limiter = Limiter::new(
