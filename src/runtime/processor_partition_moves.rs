@@ -79,8 +79,10 @@ use super::{
 
 mod key_handover;
 mod offered_claims;
+pub(super) use offered_claims::TakenOffer;
 use offered_claims::{OfferedClaims, claim_step};
-pub(super) use offered_claims::{OfferedKey, TakenOffer};
+
+pub(super) use super::partition_key_offers::OfferedKey;
 
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "processor_partition_moves_shuttle_tests.rs"]

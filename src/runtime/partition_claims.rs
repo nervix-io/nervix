@@ -60,7 +60,7 @@ use super::{
     remote_unit_watch::RemoteUnitWait,
     state_replication::{HeldBy, TakenOver, WhileMissing},
 };
-use crate::registry::ExecutionNode;
+use crate::registry::{ExecutionNode, NodePartitionTransition};
 
 mod key_location;
 
@@ -98,14 +98,24 @@ impl UnitPartitionTransition {
     /// The transition `unit` of `node` executes in, while its parametrizer is in one.
     pub(super) fn of(node: &ExecutionNode, unit: Unit) -> Option<Self> {
         let transition = node.partition_transition.as_ref()?;
-        Some(Self {
+        let current = RelayPartitioning::of(node.resolved_parametrization.as_ref());
+        Some(Self::for_unit(transition, current, unit))
+    }
+
+    /// Resolves this unit's part from the transition and current layout in the same revision.
+    pub(super) fn for_unit(
+        transition: &NodePartitionTransition,
+        current: RelayPartitioning,
+        unit: Unit,
+    ) -> Self {
+        Self {
             parametrizer: transition.parametrizer.clone(),
             epoch: transition.epoch,
-            current: RelayPartitioning::of(node.resolved_parametrization.as_ref()),
+            current,
             previous: RelayPartitioning::of_partitions(transition.previous),
             holding: transition.holding.iter().copied().collect(),
             unit,
-        })
+        }
     }
 
     /// Every unit that may still hold a branch during this transition: the current count's units,

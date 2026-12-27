@@ -201,6 +201,8 @@ declare -A scenario_verdict_symptoms=(
         changed-records unexpected-records negative-acknowledgements emitter-failures'
     [interrupted-takeover]='payments-forgotten takeover-reset duplicate-records missing-records
         changed-records unexpected-records negative-acknowledgements emitter-failures'
+    [long-catalog]='branches-forgotten duplicate-records missing-records changed-records
+        unexpected-records negative-acknowledgements emitter-failures'
     [traded-keys]='records-stalled change-not-ended misplaced-records window-results
         duplicate-records missing-records changed-records unexpected-records
         negative-acknowledgements emitter-failures'
@@ -421,7 +423,7 @@ while [[ "$#" -gt 0 ]]; do
                 || "${scenario}" == paused-endpoint \
                 || "${scenario}" == paused-subscriber || "${scenario}" == crowded-relays \
                 || "${scenario}" == interrupted-copy || "${scenario}" == stale-claim \
-                || "${scenario}" == interrupted-takeover \
+                || "${scenario}" == interrupted-takeover || "${scenario}" == long-catalog \
                 || "${scenario}" == wasm-replica-loss \
                 || "${scenario}" == wasm-reset-owner-loss ]]; then
                 record_count=180
@@ -778,7 +780,7 @@ case "${scenario}" in
     reset-moving-keys) ;;
     crowded-links) ;;
     held-rows | resumed-owner | lost-relay-owner | moved-relay-order | backup-moving-keys) ;;
-    interrupted-copy | stale-claim | interrupted-takeover) ;;
+    interrupted-copy | stale-claim | interrupted-takeover | long-catalog) ;;
     kept-connections | kept-records | node-file-failure) ;;
     *) setup_error "unknown scenario: ${scenario}" ;;
 esac
@@ -887,7 +889,7 @@ case "${scenario}" in
     reset-moving-keys) recovery_scenario=true ;;
     crowded-links) recovery_scenario=true ;;
     held-rows | resumed-owner | lost-relay-owner | moved-relay-order) recovery_scenario=true ;;
-    interrupted-copy | stale-claim | interrupted-takeover) recovery_scenario=true ;;
+    interrupted-copy | stale-claim | interrupted-takeover | long-catalog) recovery_scenario=true ;;
     kept-connections | kept-records) recovery_scenario=true ;;
 esac
 if [[ "${node_settings_scenario}" == true ]]; then
@@ -1371,7 +1373,7 @@ case "${scenario}" in
         # One record a second keeps the bounded fixture flowing until the client has ended.
         load_interval_ms=1000
         ;;
-    interrupted-copy | stale-claim | interrupted-takeover)
+    interrupted-copy | stale-claim | interrupted-takeover | long-catalog)
         # One record a second keeps the fixture flowing until every payment was sent again.
         load_interval_ms=1000
         ;;
@@ -1438,7 +1440,8 @@ if [[ "${scenario}" == returning-branch || "${scenario}" == moved-branch ]]; the
         export CHAOS_REPLICA_COUNT=1
     fi
 fi
-if [[ "${scenario}" == replaced-owner || "${scenario}" == returned-replica ]]; then
+if [[ "${scenario}" == replaced-owner || "${scenario}" == returned-replica \
+    || "${scenario}" == long-catalog ]]; then
     # An hour between two regular saves of a list of branches, so the list a node takes over is the
     # one its last new branch or its last move saved, and no node hears of a branch only because the
     # partition's maintenance was due. One state replica: the node that replaces the window's owner
@@ -1825,6 +1828,8 @@ elif [[ "${scenario}" == grown-topic ]]; then
     compose_args+=(--file "${script_dir}/compose.grown-topic.yaml")
 elif [[ "${scenario}" == restarted-replica ]]; then
     compose_args+=(--file "${script_dir}/compose.restarted-replica.yaml")
+elif [[ "${scenario}" == long-catalog ]]; then
+    compose_args+=(--file "${script_dir}/compose.long-catalog.yaml")
 fi
 # A database-failure run isolates one of nervix-3's databases on a held, size-limited volume.
 if [[ "${scenario}" == database-failure && "${fault}" == node-volume ]]; then
@@ -2554,7 +2559,7 @@ finish() {
             || "${scenario}" == credential-renewal || "${scenario}" == crowded-relays \
             || "${scenario}" == many-rows || "${scenario}" == crowded-links \
             || "${scenario}" == interrupted-copy || "${scenario}" == stale-claim \
-            || "${scenario}" == interrupted-takeover \
+            || "${scenario}" == interrupted-takeover || "${scenario}" == long-catalog \
             || "${scenario}" == wasm-replica-loss || "${scenario}" == wasm-reset-owner-loss \
             || "${scenario}" == crowded-sender ]]; then
             # A graceful stop, the key failures, an observed handoff, a moved partition, the moved
@@ -2727,7 +2732,7 @@ finish() {
             for case_directory in stale former-owner restart stateful stateful/database-failure repartition endpoints lifetimes domain-time mixed graceful-stop \
                 stopped-intake stopped-rate-limit stopped-poll alteration-handover key-failures correlator-comparison window-result cbor-decimal window-terminal returning-branch moved-branch replaced-owner returned-replica replaced-state observed-handoff moved-partition moved-rows relocated-chain traded-keys new-keys late-switch grown-topic reset-moving-keys backup-moving-keys paused-endpoint stopped-requests stopped-confirmations stopped-retry iceberg-commit-drop paused-subscriber inferencer-errors state-defaults slow-replica wasm-replica-loss wasm-reset-owner-loss crowded-relays crowded-sender capability-roll parameter-return \
                 restarted-replica \
-                many-rows crowded-links interrupted-copy stale-claim interrupted-takeover \
+                many-rows crowded-links interrupted-copy stale-claim interrupted-takeover long-catalog \
                 parameter-live prerequisite-refusal credential-renewal kept-connections kept-records resumed-owner moved-relay-order \
                 resumed-owner/pause lost-relay-owner lost-relay-owner/kill \
                 node-file-failure/upload node-file-failure/replica node-file-failure/restore moved-timers stopped-timers unplaced-reader; do
@@ -3717,6 +3722,8 @@ elif [[ "${scenario}" == stale-claim ]]; then
     scenario_topics=(chaos_stale_claim_input chaos_stale_claim_trigger chaos_stale_claim_output)
 elif [[ "${scenario}" == interrupted-takeover ]]; then
     scenario_topics=(chaos_takeover_input chaos_takeover_output)
+elif [[ "${scenario}" == long-catalog ]]; then
+    scenario_topics=(chaos_long_catalog_input chaos_long_catalog_output)
 elif [[ "${scenario}" == traded-keys ]]; then
     scenario_topics=(chaos_traded_ack_input chaos_traded_no_ack_input chaos_traded_readings chaos_traded_pairs)
     # One partition for each partition of the parametrizer's larger count.
@@ -4322,6 +4329,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=interrupted-takeover-scenario.sh
         source "${script_dir}/interrupted-takeover-scenario.sh"
         run_interrupted_takeover
+    elif [[ "${scenario}" == long-catalog ]]; then
+        # shellcheck source=long-catalog-scenario.sh
+        source "${script_dir}/long-catalog-scenario.sh"
+        run_long_catalog
     elif [[ "${scenario}" == traded-keys ]]; then
         # shellcheck source=traded-keys-scenario.sh
         source "${script_dir}/traded-keys-scenario.sh"
