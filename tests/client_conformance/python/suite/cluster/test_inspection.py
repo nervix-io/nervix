@@ -85,9 +85,16 @@ def test_cluster_status_names_the_node_and_the_graphs_it_loaded(session: nx.Sess
     refused = status.refused
     assert refused is None, f"revision {refused.revision}, domain {refused.domain}: {refused.reason}"
     assert status.loaded_revision is not None
+    for unit in status.under_replicated_units:
+        assert isinstance(unit, nx.UnderReplicatedUnit)
+        raise AssertionError(
+            f"{unit.domain} {unit.entity_kind} {unit.entity} {unit.unit_kind} {unit.unit_index} {unit.replicas}/{unit.requested_replicas}"
+        )
+    assert status.under_replicated_units == []
     assert json.loads(status.json) == {
         "node": status.node,
         "graphs": {"loaded_revision": status.loaded_revision, "refused": None},
+        "under_replicated_units": [],
     }
     # ANCHOR_END: cluster_status
     assert f"- node={status.node} loaded_revision={status.loaded_revision}" in outcome.message

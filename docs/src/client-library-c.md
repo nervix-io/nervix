@@ -152,11 +152,16 @@ target's `nx_user_inspection_name` and exposing exact labels and the redacted cr
 ### Read The Cluster Status
 
 `nx_outcome_cluster_status` retains an `nx_cluster_status` after `SHOW CLUSTER STATUS`; every other
-outcome fails with `NX_ERROR_INVALID_ARGUMENT`. It describes the node that answered.
+outcome fails with `NX_ERROR_INVALID_ARGUMENT`. It describes the node that answered and any
+scheduled stateful units that currently have fewer assigned replicas than the cluster asks for.
 `nx_cluster_status_loaded_revision` returns false while that node has loaded no committed graph
 since it started and runs none. `nx_cluster_status_refused_graphs` returns true while a newer
-revision does not build on it, and gives that revision, the domain and the reason. Names and JSON
-borrow the status, which outlives the outcome and is released with `nx_cluster_status_free`.
+revision does not build on it, and gives that revision, the domain and the reason.
+`nx_cluster_status_under_replicated_unit_count` and `nx_cluster_status_under_replicated_unit` read
+each under-replicated unit's domain, entity kind as Plexus names it, entity name, `nx_unit_kind`,
+optional unit index, assigned replica count and requested replica count in canonical order. Names
+and JSON borrow the status, which outlives the outcome and is released with
+`nx_cluster_status_free`.
 
 ```c
 {{#include ../../tests/client_conformance/c/suite/contract.h:cluster_status}}

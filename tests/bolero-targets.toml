@@ -2922,10 +2922,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/tests/properties/__fuzz__/tests__properties__replies__bolero_replies_keep_complete_values/corpus"
-domain_version = 62
+domain_version = 63
 features = []
 id = "client-replies"
-invariant = "Every current reply family decodes to the complete original typed value, including dispositions, typed subscribe and clock attach refusals, every producer, consumer and subscription open refusal with each refusal recovery, diagnostics, metadata, typed label owners, drop, stop and state change reports of every kind, the loaded and refused graphs of a cluster status, every DESCRIBE record with each unit result and its optional resident memory, owner, lines and parametrizer movement totals, every WASM state record with complete checkpoint, replica revision, reset, recovery and guest-state description facts, continuation and pinned binding, and client I/O, including typed producer row results with original indices, result counts, offsets and messages, and credit with its typed refusal."
+invariant = "Every current reply family decodes to the complete original typed value, including dispositions, typed subscribe and clock attach refusals, every producer, consumer and subscription open refusal with each refusal recovery, diagnostics, metadata, typed label owners, drop, stop and state change reports of every kind, the loaded, refused and under-replicated stateful units of a cluster status, every DESCRIBE record with each unit result and its optional resident memory, owner, lines and parametrizer movement totals, every WASM state record with complete checkpoint, replica revision, reset, recovery and guest-state description facts, continuation and pinned binding, and client I/O, including typed producer row results with original indices, result counts, offsets and messages, and credit with its typed refusal."
 manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-client-wire"
@@ -8157,10 +8157,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/cluster_status/__fuzz__/cluster_status__tests__bolero_a_cluster_status_keeps_every_revision_domain_and_reason/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "client-wire-cluster-status"
-invariant = "A typed command outcome preserves the node a cluster status describes, its loaded revision with every bit or its absence, and a refusal's revision, domain and reason text or its absence, beside each other or alone."
+invariant = "A typed command outcome preserves the node a cluster status describes, its loaded revision with every bit or its absence, a refusal's revision, domain and reason text or its absence, and every under-replicated stateful unit's domain, entity, unit, actual replica count and requested replica count in canonical order."
 manifest = "Cargo.toml"
 max_input_bytes = 512
 package = "nervix-client-wire"

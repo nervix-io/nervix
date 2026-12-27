@@ -61,7 +61,7 @@ mod inspection;
 mod node_inspection;
 mod notice;
 mod user_inspection;
-pub use cluster_status::ClusterStatus;
+pub use cluster_status::{ClusterStatus, UnderReplicatedUnit};
 pub use command_reports::{
     DiscardedWork, DiscardedWorkKind, DropReport, DroppedEntity, StopCut, StopCutKind,
     StopCutReason, StopEnding, StopNode, StopReport,

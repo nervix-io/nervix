@@ -149,11 +149,14 @@ password-redacted `declaration()`, and `refusal()` / `refusalDetail()`.
 ### Read The Cluster Status
 
 `outcome.clusterStatus()` returns a `ClusterStatus` record after `SHOW CLUSTER STATUS`, and `null`
-otherwise. It describes the `node()` that answered. `loadedRevision()` is `null` while that node has
-loaded no committed graph since it started and runs none. `refused()` is a `RefusedGraphs` record
-while a newer revision does not build on the node, with its `revision()`, the `domain()` and the
-`reason()`. `json()` is one lossless document of the same facts. The records are copies, so they
-outlive the outcome, and a revision keeps unsigned bits.
+otherwise. It describes the `node()` that answered and any scheduled stateful units that currently
+have fewer assigned replicas than the cluster asks for. `loadedRevision()` is `null` while that
+node has loaded no committed graph since it started and runs none. `refused()` is a `RefusedGraphs`
+record while a newer revision does not build on the node, with its `revision()`, the `domain()` and
+the `reason()`. `underReplicatedUnits()` lists each `UnderReplicatedUnit` in domain, entity and
+unit order, with its `domain()`, `entityKind()`, `entity()`, `unitKind()`, `unitIndex()`,
+`replicas()` and `requestedReplicas()`. `json()` is one lossless document of the same facts. The
+records are copies, so they outlive the outcome, and a revision keeps unsigned bits.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/InspectionTests.java:cluster_status}}

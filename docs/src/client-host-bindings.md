@@ -267,12 +267,14 @@ and captured policy, redacted `declaration`, and refusal accessors without parsi
 
 `Outcome::cluster_status()` supplies an independently retained `ClusterStatus` for
 `SHOW CLUSTER STATUS`: the node that answered, the revision whose graphs it loaded, the refused
-revision with its domain and reason, and the lossless JSON of the same envelope. An absent loaded
-revision stays absent in every host, never zero, because it says the node runs no graph. Python and
-Ruby objects share the retained view, Java reads a copied record whose revisions keep unsigned bits,
-and C borrows names from a handle it frees. No binding derives the status from the display message.
-Each binding's owner test reads a node that refused its graphs and one that loaded them, and the
-registered host suites hold the typed node and revision to the text of the same reply.
+revision with its domain and reason, the scheduled stateful units that currently have fewer
+assigned replicas than the cluster asks for, and the lossless JSON of the same envelope. An absent
+loaded revision stays absent in every host, never zero, because it says the node runs no graph.
+Python and Ruby objects share the retained view, Java reads a copied record whose revisions keep
+unsigned bits, and C borrows names from a handle it frees. No binding derives the status from the
+display message. Each binding's owner test reads a node that refused its graphs with
+under-replicated units and one that loaded them with none, and the registered host suites hold the
+typed node, revision and under-replicated list to the text of the same reply.
 
 `Outcome::drop_report()` and `Outcome::stop_report()` supply independently retained views of the
 typed reports a `DROP` and a `STOP` return beside their text. Every native binding exposes the same

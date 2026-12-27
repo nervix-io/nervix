@@ -157,10 +157,14 @@ exact `labels` with captured policy limits, password-redacted `declaration`, and
 ### Read The Cluster Status
 
 `outcome.cluster_status` holds a `ClusterStatus` after `SHOW CLUSTER STATUS`, and is `nil`
-otherwise. It describes the `node` that answered. `loaded_revision` is `nil` while that node has
-loaded no committed graph since it started and runs none. `refused` holds a `RefusedGraphs` while a
-newer revision does not build on the node, with its `revision`, the `domain` and the `reason`.
-`json` is one lossless document of the same facts. The status outlives the outcome.
+otherwise. It describes the `node` that answered and any scheduled stateful units that currently
+have fewer assigned replicas than the cluster asks for. `loaded_revision` is `nil` while that node
+has loaded no committed graph since it started and runs none. `refused` holds a `RefusedGraphs`
+while a newer revision does not build on the node, with its `revision`, the `domain` and the
+`reason`. `under_replicated_units` lists each `UnderReplicatedUnit` in domain, entity and unit
+order, with its `domain`, `entity_kind`, `entity`, `unit_kind`, `unit_index`, `replicas` and
+`requested_replicas`. `json` is one lossless document of the same facts. The status outlives the
+outcome.
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/inspection_test.rb:cluster_status}}

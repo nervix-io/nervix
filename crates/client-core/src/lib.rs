@@ -99,8 +99,9 @@ pub use nervix_models::{
     StopReport, StopRequestId, SubscriptionDeliveryBehavior, Timestamp, TransactionImpactReport,
     TransactionInspection, TransactionLifecycle, TransactionOperationAdmission,
     TransactionOperationNumber, TransactionPosition, TransactionPreviewIdentity, TransactionStatus,
-    UserAccessStatus, UserCreateDeclaration, UserDescription, UserDirectoryEntry,
-    UserDirectoryPage, UserInspection, UserInspectionRefusal, UserInspectionRefused,
+    UnderReplicatedUnit, UserAccessStatus, UserCreateDeclaration, UserDescription,
+    UserDirectoryEntry, UserDirectoryPage, UserInspection, UserInspectionRefusal,
+    UserInspectionRefused,
 };
 pub use outcome::{CommandOutcome, ResourceUploadOutcome};
 pub use producer::{
