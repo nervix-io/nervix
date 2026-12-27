@@ -289,6 +289,7 @@ impl Runtime {
                 domain_status_changed,
                 installed_routing_revisions,
                 local_intake: watch::channel(LocalIntake::Open).0,
+                local_drain_quiesce: nervix_primitives::sync::blocking::OnceLock::new(),
                 node_save: watch::channel(NodeSave::Serving).0,
                 in_flight_by_domain: DashMap::default(),
                 in_flight_by_ingestor: DashMap::default(),

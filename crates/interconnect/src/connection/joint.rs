@@ -30,7 +30,7 @@ use bytes::Bytes;
 use error_stack::Report;
 use h2::{RecvStream, client::ResponseFuture, server};
 use http::{Response, StatusCode, Version};
-use nervix_execution::{ChargedBytes, Executor, MemoryClass, Reservation};
+use nervix_execution::{ChargedBytes, DataKind, Executor, MemoryClass, Reservation};
 use nervix_models::ClusterNodeName;
 use nervix_primitives::{
     collections::{DashMap, dash_map::Entry},
@@ -775,7 +775,7 @@ impl FrameSource for PeerAnswers {
                 let answers = self.state.accepted_frames(self.class, response).await?;
                 let answers = FrameReader::open(
                     &self.state.executor,
-                    self.class.memory_class(),
+                    self.class.charge(),
                     self.class.control_body_limit(&self.state.executor),
                     answers,
                 )
@@ -934,7 +934,7 @@ impl JointResponder for TransportJointResponder<'_> {
                         .state
                         .executor
                         .reserve(
-                            MemoryClass::Relay,
+                            DataKind::Transfer,
                             RelayChannelWatermarks::watermark_charge(),
                         )
                         .await
@@ -943,7 +943,7 @@ impl JointResponder for TransportJointResponder<'_> {
                         Err(refusal) => {
                             debug!(
                                 error = %format_args!("{refusal:#}"),
-                                "relay memory cannot take a cancelled position's fence"
+                                "the node's total cannot take a cancelled position's fence"
                             );
                             None
                         }
@@ -968,7 +968,7 @@ impl JointResponder for TransportJointResponder<'_> {
             };
             let encoded = wire::encode_rkyv_payload(
                 &self.state.executor,
-                MemoryClass::Management,
+                MemoryClass::Management.into(),
                 self.state.executor.limits().management_event_bytes.as_u64(),
                 RelayAdmissionResponse {
                     receiver_epoch: self.state.process_epoch,
@@ -1062,7 +1062,7 @@ impl TransportState {
     ) -> Result<(), Report<TransportError>> {
         let opening = FrameReader::open(
             &self.executor,
-            peer.class.memory_class(),
+            peer.class.charge(),
             peer.class.control_body_limit(&self.executor),
             requests,
         );
