@@ -73,7 +73,7 @@ use extremes::{ExtremeOrder, RowExtremes};
 use histogram::LinearHistogram;
 use moments::{CoMoments, Moments};
 use sketches::PaneSketches;
-use sums::{CompensatedSum, IntegerSum};
+use sums::{CompensatedSum, DecimalSum, IntegerSum};
 use two_stacks::TwoStacks;
 
 use super::*;
@@ -255,6 +255,7 @@ pub(super) enum WindowAccumulator {
     Counter(RowCounter),
     TruthCounter(TruthCounter),
     IntegerSum(IntegerSum),
+    DecimalSum(DecimalSum),
     FloatSum(TwoStacks<CompensatedSum>),
     Moments(TwoStacks<Moments>),
     CoMoments(TwoStacks<CoMoments>),
@@ -267,7 +268,10 @@ impl WindowAccumulator {
     /// Heap storage of the current aggregate. Inline storage is counted by the caller's vector.
     pub(super) fn private_heap_bytes(&self) -> u64 {
         match self {
-            Self::Counter(_) | Self::TruthCounter(_) | Self::IntegerSum(_) => 0,
+            Self::Counter(_)
+            | Self::TruthCounter(_)
+            | Self::IntegerSum(_)
+            | Self::DecimalSum(_) => 0,
             Self::FloatSum(sum) => sum.private_heap_bytes(),
             Self::Moments(moments) => moments.private_heap_bytes(),
             Self::CoMoments(moments) => moments.private_heap_bytes(),
@@ -293,8 +297,11 @@ impl WindowAccumulator {
             WindowAggregateStorageKind::Counter => Self::Counter(RowCounter::default()),
             WindowAggregateStorageKind::TruthCounter => Self::TruthCounter(TruthCounter::default()),
             WindowAggregateStorageKind::Sum => {
-                if IntegerSum::reads(&demand.arguments.first().data_type) {
+                let data_type = &demand.arguments.first().data_type;
+                if IntegerSum::reads(data_type) {
                     Self::IntegerSum(IntegerSum::default())
+                } else if let Some(scale) = DecimalSum::reads(data_type) {
+                    Self::DecimalSum(DecimalSum::new(scale))
                 } else {
                     Self::FloatSum(TwoStacks::new())
                 }
@@ -345,6 +352,7 @@ impl WindowAccumulator {
                 Self::Counter(counter) => counter.admit(run.rows.len()),
                 Self::TruthCounter(counter) => counter.admit(arguments.first(), run.rows),
                 Self::IntegerSum(sum) => sum.admit(arguments.first(), run.rows),
+                Self::DecimalSum(sum) => sum.admit(arguments.first(), run.rows),
                 Self::FloatSum(sums) => {
                     sums.admit(CompensatedSum::of_rows(arguments.first(), run.rows))
                 }
@@ -381,6 +389,11 @@ impl WindowAccumulator {
                 }
             }
             Self::IntegerSum(sum) => {
+                for run in retained_runs(rows, 0..count) {
+                    sum.retract(run.arguments.demand(demand).first(), run.rows);
+                }
+            }
+            Self::DecimalSum(sum) => {
                 for run in retained_runs(rows, 0..count) {
                     sum.retract(run.arguments.demand(demand).first(), run.rows);
                 }
@@ -445,6 +458,7 @@ impl WindowAccumulator {
             Self::Counter(_)
             | Self::TruthCounter(_)
             | Self::IntegerSum(_)
+            | Self::DecimalSum(_)
             | Self::FloatSum(_)
             | Self::Moments(_)
             | Self::CoMoments(_)
@@ -460,6 +474,7 @@ impl WindowAccumulator {
             Self::Counter(_)
             | Self::TruthCounter(_)
             | Self::IntegerSum(_)
+            | Self::DecimalSum(_)
             | Self::FloatSum(_)
             | Self::Moments(_)
             | Self::CoMoments(_)
@@ -480,7 +495,8 @@ impl WindowAccumulator {
         match self {
             Self::Counter(counter) => Ok(counter.evaluate()),
             Self::TruthCounter(counter) => Ok(counter.evaluate(function)),
-            Self::IntegerSum(sum) => sum.evaluate(output_type),
+            Self::IntegerSum(sum) => sum.evaluate(function, output_type),
+            Self::DecimalSum(sum) => sum.evaluate(function, output_type),
             Self::FloatSum(sums) => sums.aggregate().evaluate(output_type),
             Self::Moments(moments) => moments.aggregate().evaluate(function, output_type),
             Self::CoMoments(moments) => moments.aggregate().evaluate(function, output_type),
@@ -497,6 +513,7 @@ impl WindowAccumulator {
             Self::Counter(_)
             | Self::TruthCounter(_)
             | Self::IntegerSum(_)
+            | Self::DecimalSum(_)
             | Self::FloatSum(_)
             | Self::Moments(_)
             | Self::CoMoments(_)
@@ -527,6 +544,7 @@ impl WindowAccumulator {
                 Self::Counter(_)
                 | Self::TruthCounter(_)
                 | Self::IntegerSum(_)
+                | Self::DecimalSum(_)
                 | Self::FloatSum(_)
                 | Self::Moments(_)
                 | Self::CoMoments(_)

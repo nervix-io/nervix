@@ -138,8 +138,8 @@ new connection, which a receiver can only raise. Clients of the gRPC listener th
 most `--public-listener-max-connections` connection windows of input on a node, 1 GiB at the defaults. Each
 stream queues at most `--client-session-grpc-server-stream-send-buffer-bytes` of responses before it waits for its client, at
 most 4,294,967,295 bytes, so one connection queues at most `--client-session-grpc-server-max-streams-per-connection` times that. These
-bounds are declared rather than charged to the intake pool, and the startup memory check does not
-add them. The windows never adapt to measured bandwidth, which would grow them past their declared
+bounds are declared rather than reserved in Data, and the startup memory check does not add
+them. The windows never adapt to measured bandwidth, which would grow them past their declared
 size. The listener accepts HTTP/2 frames of up to 16 KiB, the frame every HTTP/2 peer must accept;
 the windows, not the frame size, bound what a connection buffers. HTTP/2's rapid-reset protection
 ends a connection with `ENHANCE_YOUR_CALM` when its client resets more than
@@ -174,8 +174,9 @@ more message and its 14-byte frame header: an endpoint socket's messages are at 
 beyond that, and startup refuses a write buffer whose capacity does not fit the address space.
 Incoming frames are read in fixed 4 KiB chunks into storage that grows only to the frame being
 assembled, which the frame and message limits cap.
-The startup preflight requires the intake pool to hold two body limits plus the declared initial
-read scratch and collection metadata. An explicit inconsistent pair refuses startup before stores
+The startup preflight requires Data to hold two body limits plus the declared initial read scratch
+and collection metadata: an endpoint's request input is new work from a source, which reserves
+within Data. An explicit inconsistent pair refuses startup before stores
 or listeners open.
 
 Read and write byte progress both renew idle time. The idle deadline ends a connection whose client
@@ -225,7 +226,7 @@ The endpoint's public input outcomes are:
 | 413 | `http_body_capacity` | The declared length or accumulated chunked payload exceeds the cap |
 | 408 | `http_body_timeout` | The complete body did not arrive by its deadline |
 | 431 | HTTP header capacity | Hyper refuses an oversized request head and closes the connection |
-| 503 | `http_input_memory_capacity` | The intake pool cannot back retained input before the body's deadline passes while the request waits for room, the input could never fit in the whole pool beside what its request already holds, or the node stops |
+| 503 | `http_input_memory_capacity` | Data cannot back retained input before the body's deadline passes while the request waits for room, the input could never fit in Data beside what its request already holds, or the node stops |
 | 400 | `http_body_invalid` | Malformed or interrupted HTTP body framing, including oversized chunked trailers |
 
 The HTTP input completion budget distinguishes phases: expiry while receiving bytes returns 408;
@@ -414,8 +415,9 @@ committed value. Its sweep passes at one tenth of the shortest retention it must
 installing a committed revision moves the owner and sweep values, and a delivery keeps the
 retention it captured. An idle sender rotates its channel at the smallest total admission budget
 its deliveries on that incarnation captured, before its receiver can forget the watermark. Channel
-watermarks and the retired-channel floors forgotten channels leave are charged to the relay memory
-class while they are retained, never counted against a budget of their own.
+watermarks and the retired-channel floors forgotten channels leave are reserved in the node's total
+while they are retained, a grant's watermark as part of the arriving batch and a cancellation's
+fence as transfer work, never counted against a budget of their own.
 
 ### Consensus Capacities
 
@@ -545,9 +547,16 @@ again. The first scheduling pass delay derives from the gossip round. Failure de
 its first health round immediately. Membership starts its first pass as soon as its inputs are
 available. Derived values have no independent flag.
 
-Gate release and engagement retries and restore conversion admission have their own
-`--control-plane-*` capabilities. Their defaults are 100ms for gate release and engagement, and a
-30s restore conversion wait retried every 50ms. A change to the Raft heartbeat changes none of them.
+Restore conversion admission has its own `--control-plane-*` capabilities, a 30s restore conversion
+wait retried every 50ms. A planned move's gate engagement, gate release, handoff confirmation and
+preparation discards, and a forced recovery's preparation discards, have no retry cadence: one that
+fails on the way is sent again as soon as a connection to its node can carry it, one addressed to a
+node the live set no longer lists once that node is live again, and none after committed membership
+drops the node ([Sending A Request Again](./interconnect.md#sending-a-request-again)). The barrier
+that settles a proposed move is recorded again only once its node can write ([Waiting To
+Write](./consensus-storage-and-replication.md#waiting-to-write)). A node whose own state store fails
+a discard stops at once, so its discard waits for it to be live again. A change to the Raft
+heartbeat changes none of them.
 Backups wait for the domain's lease and local alteration guard to become available within each
 cut's budget. After the cut, a section waits for a stream while its owner is live.
 [The Quiesced Cut](backup-and-restore-architecture.md#the-quiesced-cut)
@@ -1208,7 +1217,7 @@ policy from the policy each node has installed.
 | `ENTITY_GATE_DEADLINE` | 30s | Budget for a coordinated entity gate |
 | `REMOTE_ACK_ALIVE_INTERVAL` | 100ms | Report cadence of a retained remote delivery and of held local work; paces a relay delivery's retries |
 | `REMOTE_ACK_SWEEP_INTERVAL` | 1s | How often a sender applies membership and the admission bound to the remote deliveries and acknowledgements it waits for |
-| `REMOTE_RELAY_TOTAL_TIMEOUT` | 5m | Total remote admission budget: the ceiling of one delivery |
+| `REMOTE_RELAY_TOTAL_TIMEOUT` | 5m | Total remote admission budget: the ceiling of one delivery, and of the time the rest of a batch [in parts](interconnect.md#held-deliveries) waits without an answer to any row before it |
 
 Every duration is positive and no longer than `u32::MAX` seconds. The sweep divides the total
 admission budget exactly, including its nanoseconds; an assignment that breaks that is refused with
@@ -1262,7 +1271,7 @@ environment variable, formed by uppercasing the option and replacing hyphens wit
 | `--runtime-state-publication-interval` | 1s | How often a changed runtime state's newest version reaches its replicas: the most often a branch publishes its state, a processor or parametrizer partition offers the lifecycle that names its new branches and a node's metric totals are offered |
 | `--runtime-stop-report-after` | 2s | How long a stop waits for a part of the graph before it reports, once, that the part is still finishing its work; it never ends the stop |
 | `--state-replica-catch-up-concurrency` | 16 | Checkpoint fetches admitted in one catch-up round |
-| `--state-replica-catch-up-pages-per-pass` | 64 | Catalog pages visited in one catch-up round |
+| `--state-replica-catch-up-pages-per-pass` | 64 | Catalog pages visited in one catch-up round; a catalog with more of them takes further rounds, one right after the other |
 | `--state-replica-retained-catalog-removals` | 1024 | Catalog removals retained for incremental replication |
 | `--runtime-snapshot-staging-bytes` | smaller of 128GiB and temporary volume capacity | Concurrent temporary snapshot staging quota |
 | `--runtime-event-capacity` | 256 | Runtime events retained for a lagging observer |
@@ -1294,8 +1303,7 @@ A connector's declared intake capacity also applies when it is smaller than the 
 Kafka partition watching follows `--control-plane-kafka-partition-watch-interval`, among the
 [control-plane capabilities](#control-plane-and-session-capabilities).
 
-Materialized row-view metadata derives its ceiling from the resolved relay memory budget at both
-capture and restore. Capture metadata retains its Bulk admission; reopened metadata retains its
+Materialized row-view metadata derives its ceiling from Data at both capture and restore. Capture metadata retains its Bulk admission; reopened metadata retains its
 State Read admission, preserving isolation between those owners. Provision both the metadata
 reservation and its streaming working set in the relevant pools. Streaming snapshot and transfer
 chunks use the executor's `bulk_chunk_bytes`.
@@ -1339,15 +1347,17 @@ It refuses to start at the first check that fails, exiting with status `1` and
    CPU capacity once before constructing its runtime; in-process starts resolve it during preflight.
 3. It resolves its memory limit: `--node-memory-limit` when given, otherwise the smallest memory limit
    of its control group and the groups above it, in the unified hierarchy or the version 1 memory
-   hierarchy, or its physical memory when no group limit is smaller. It derives the execution
-   settings, omitted receive limits and memory-pressure watermarks from these capacities, and
-   checks the listener body limits against the intake pool, the runtime threads against the CPU
-   claim, the consensus append window against the largest replication batch, and its relay encoded
-   limit and then its relay batch bound against the smallest relay bound that carries one frame of
-   a forwarded producer or consumer. Every memory pool counts once, including independent active
-   state reads and retained state-read cache. Their total plus the configured node and consensus
-   database caches must fit known memory. The databases' memtables are not part of this total.
-   A failed detector leaves capacity unknown and uses the declared capacity-independent defaults.
+   hierarchy, or its physical memory when no group limit is smaller. A node whose memory neither
+   names refuses to start and names `node-memory-limit`. It derives the execution settings, Data
+   and the four extras included, omitted receive limits and memory-pressure watermarks from these
+   capacities, and checks the listener body limits against Data, the runtime threads against the
+   CPU claim, the consensus append window against the largest replication batch, and its relay
+   encoded limit and then its relay batch bound against the smallest relay bound that carries one
+   frame of a forwarded producer or consumer. Data, the four extras and the configured node and
+   consensus database caches must fit its memory. The memory pools that remain until their removal
+   keep their own budgets and are not counted, and the databases' memtables are not part of this
+   total. A failed CPU detector leaves the CPU count unknown and uses the declared
+   capacity-independent defaults.
 4. It creates its database directory and its temporary directory when they are absent, proves each
    writable with a probe file it removes again, and measures the total size of the volume each
    lives on.
@@ -1370,7 +1380,7 @@ Each refusal names the setting or directory it judged, with the values involved:
 | Check | Refusal |
 | --- | --- |
 | AWS-LC module, in a FIPS server | `the AWS-LC module of this FIPS server failed its start-up verification`, above `the linked AWS-LC module does not run in approved mode`, `the linked AWS-LC module failed its integrity test`, `the linked AWS-LC module failed a self-test` or `the linked AWS-LC module reports version "…", not "AWS-LC FIPS 4.2.0"` |
-| Memory budgets | `the execution memory budgets of 229.27MiB exceed node memory 32MiB`, for the executor pools alone, or `node-memory-limit (384MiB) cannot hold the node's memory budgets of 406MiB`, for the complete total |
+| Memory | `the node's memory is unknown: the platform reports none, so node-memory-limit must name it`, or `node-memory-limit (200MiB) cannot hold Data, the four extras and the database caches, 204MiB` |
 | Memory watermark | `memory-high-watermark (4GiB) exceeds node-memory-limit (3GiB)` |
 | Client link frames | `interconnect-relay-batch-bytes (143B) cannot carry one client link frame; the smallest value that does is 144B`, or the same naming `execution-relay-encoded-bytes`, above `the relay bounds cannot carry the frames of a forwarded producer or consumer` |
 | Directories | `the database directory <path> cannot be created`, `the temporary directory <path> is not writable` |
@@ -1455,25 +1465,48 @@ control or password permit, and consensus traffic and every interconnect exchang
 state inspection's page, which answers a statement, never take a control permit, so they never
 queue behind a compile.
 
-Each pool has `--execution-<pool>-memory-bytes`. With known memory, defaults are:
+Work in motion reserves in one total, the memory the node's graphs hold, rather than in pools.
+Data is the limit on that total for sources and batches arriving from other nodes, and four extras
+let work the node has accepted go past Data, each kind within its own:
+
+| Setting | Default | What it limits |
+| --- | --- | --- |
+| `--execution-graph-memory-bytes` | 70% of the node's memory, `node-memory-limit`'s value; 320 MiB for a standalone executor | Data and the four extras together: the most the node's graphs can hold |
+| `--execution-data-memory-bytes` | 80% of `--execution-graph-memory-bytes` | The total for requests without an extra: a source's new work and a batch arriving from another node |
+| `--execution-completion-extra-bytes` | 5% of `--execution-graph-memory-bytes` | How far work finishing what the node accepted may take the total past Data |
+| `--execution-transfer-extra-bytes` | 5% of `--execution-graph-memory-bytes` | How far transfers between nodes, on either node, may take it |
+| `--execution-emitting-extra-bytes` | 5% of `--execution-graph-memory-bytes` | How far sends to external systems may take it |
+| `--execution-quiesce-extra-bytes` | 5% of `--execution-graph-memory-bytes` | How far the work a quiesce holds may take it, once its own extra is full |
+
+Explicit values must add up to no more than `--execution-graph-memory-bytes`, Data must hold a pair
+of the largest relay operations, and every extra must be positive; a value is refused, never
+reduced. The node announces Data and the four extras in its capability record, and `DESCRIBE
+CLUSTER` shows them on the node's capability line under these names. A request is granted whole or
+waits holding nothing, accepted work first, then batches arriving from other nodes, then sources; a
+request larger than everything its kind may use is refused at once. A reservation keeps how many of
+its bytes its extra let it take past Data and gives exactly those back to that extra when it ends;
+whenever memory frees and the extras' use adds up to more than the total holds above Data, the use
+leaks back into Data, the extra taken first first.
+[Execution Primitives](execution-primitives.md#data-admission) owns the admission.
+
+Each remaining pool has `--execution-<pool>-memory-bytes`. With known memory, defaults are:
 
 | Pool | Memory fraction | Minimum working set |
 | --- | --- | --- |
-| `intake` | 1/16 | 128 MiB |
 | `management` | 1/128 | 272 KiB, one consensus vote or metadata write |
 | `commands` | 1/32 | 24 MiB |
-| `relay` | 1/16 | Enough for its two admitted operations |
-| `state-read` | Resolved relay capacity | Enough for its two admitted operations |
-| `state-read-cache` | Resolved relay capacity | Enough for its two admitted operations |
+| `state-read` | 1/16 | Enough for two relay operations |
+| `state-read-cache` | 1/16 | Enough for two relay operations |
 | `bulk` | 1/32 | 32 MiB |
 | `bulk-window` | 1/64 | 16 MiB |
 | `restore-metadata` | 1/8 | Positive |
 | `credentials` | 1/256 | 19 MiB |
 
 Derived pools are capped at the 32-bit byte-permit representation. Explicit values are never
-silently reduced. With unknown memory, defaults are respectively 128, 8, 24, 192, 192, 192, 32, 16,
-2,048 and 19 MiB. Credentials keeps room for mounted NATS files; PBKDF2's operation charge stays
-64 bytes and its creation policy remains the committed `USER_PASSWORD_PBKDF2_ITERATIONS` parameter.
+silently reduced. With unknown memory, which only a standalone executor runs with, defaults are
+respectively 8, 24, 192, 192, 32, 16, 2,048 and 19 MiB. Credentials keeps room for mounted NATS
+files; PBKDF2's operation charge stays 64 bytes and its creation policy remains the committed
+`USER_PASSWORD_PBKDF2_ITERATIONS` parameter.
 
 The management pool must hold its largest operation, one consensus vote or metadata write. The
 consensus store reserves four management events for each, 272 KiB with the fixed 68 KiB event (see
@@ -1481,13 +1514,12 @@ consensus store reserves four management events for each, 272 KiB with the fixed
 A smaller explicit `--execution-management-memory-bytes` refuses startup before any store opens,
 and the refusal names both values. A derived management pool never falls below this working set.
 
-`--execution-relay-encoded-bytes` and `--execution-relay-decoded-bytes` default to one sixth of the
-relay pool, capped at 32 MiB each; `--execution-relay-scratch-bytes` defaults to one twelfth,
-capped at 16 MiB. All are positive. Validation requires two complete operations to fit relay,
-active read and cache pools independently. The encoded limit applies to a batch's body and, apart
-from it, to the request that describes the batch's rows to its receiver; a batch with more rows than
-one request describes travels in parts
-([Remote Relay Delivery](interconnect.md#remote-relay-delivery)).
+`--execution-relay-encoded-bytes` and `--execution-relay-decoded-bytes` default to 1/96 of the
+node's memory, capped at 32 MiB each; `--execution-relay-scratch-bytes` defaults to 1/192, capped at
+16 MiB. All are positive. Validation requires two complete operations to fit Data, and the active
+read and cache pools, independently. The encoded limit applies to a batch's body and, apart from it,
+to the request that describes the batch's rows to its receiver; a batch of several rows that exceeds
+either travels in parts ([Remote Relay Delivery](interconnect.md#remote-relay-delivery)).
 `--execution-resident-replication-batches` defaults
 to at most four, retaining command-budget room for an answer. `--execution-bulk-chunk-bytes`
 defaults to one 512th of bulk memory, capped at 64 KiB. The resolved chunk sizes the staged
@@ -1495,8 +1527,8 @@ snapshot encoder's output buffer. Stored branch captures and native restore conv
 that buffer in their bulk admission before encoding. Captured-section reads group sixteen
 bulk quanta, capped at half the immutable bulk pool so a preceding transport buffer and the next
 read can coexist; the default read remains 1 MiB. A hash map that reads its resource file line by
-line reads it through a buffer of one chunk, and counts a longer line in the relay pool while it
-holds it ([Lookups](lookups.md)). Existing operation working-set checks still apply. Peer receive
+line reads it through a buffer of one chunk, and reserves a longer line in Data, as a source's new
+work, while it holds it ([Lookups](lookups.md)). Existing operation working-set checks still apply. Peer receive
 limits derive from these final limits before transport construction.
 
 Client producers and consumers have no memory budget of their own. A producer's credit is reserved
@@ -2289,11 +2321,12 @@ The interconnect's bulk receive window is `Setting<BulkReceiveWindow>` with clas
 `NodeCapabilities` inside `PeerReceiveSettings`, resolved against the supplied executor before
 transport construction. Its one default is 1 MiB, the HTTP/2 window each
 stream of a bulk connection grants its sender. `--interconnect-bulk-receive-window` overrides it.
-The value must be
-nonzero, and the connection window derived from it, one window for each of the four bulk streams,
-must fit the 2^31-1 bytes HTTP/2 can advertise; the definition checks both. A transport refuses to
-bind when the executor's `bulk_window` memory budget cannot back one window. The fixed constant
-for the HTTP/2 maximum names RFC 9113.
+The value must be nonzero and at most the 2^31-1 bytes HTTP/2 can advertise for a window; the
+definition checks both. The connection's concurrent bulk transfer streams are derived directly from
+how many windows fit the executor's `bulk_window` memory budget (capped by HTTP/2's 2^31-1-byte
+connection window), and the bulk connection receive window is that derived transfer count times the
+stream window. A transport refuses to bind when the executor's `bulk_window` memory budget cannot
+back one window. The fixed constant for the HTTP/2 maximum names RFC 9113.
 
 A Kafka consumer's single control-operation turn is an ordering invariant rather than an
 operator capacity. Its fixed constant states that a cancelled native mutation cannot be

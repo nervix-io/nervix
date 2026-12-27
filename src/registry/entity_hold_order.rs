@@ -21,6 +21,13 @@
 //! A planned move follows the same order for a second reason. It copies the state of each node it
 //! moves, so a moved node may stop for that copy only once nothing can still reach it: every moved
 //! node that feeds it has stopped, and every relay it reads is closed and empty.
+//!
+//! The units of one node can also wait for one another. While its partition count follows an external
+//! topic that grew, one unit takes over what another one kept for a key, and the key's older records
+//! wait in the other one until it has. A unit that stopped for its copy takes nothing over. So where a
+//! move could wait for such a record, every held relay that leads records to the node empties before
+//! the first of its moved units stops. Whatever still waits in one unit then gets what it waits for
+//! from the others.
 
 #![cfg_attr(
     nervix_lint,
@@ -31,10 +38,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use meticulous::OptionExt as _;
 use nervix_models::{
-    DomainSchedule, EntityGateTargets, ModelKind, NodeRef, NodeUnitRef, RelayName,
+    DomainSchedule, EntityGateTargets, ModelKind, NodeRef, NodeUnitRef, PlacedNode, RelayName,
+    ScheduledDomain, Unit, UnitKind,
 };
 
-use super::swap_stop_order::RecordFlow;
+use super::{swap_stop_order::RecordFlow, unit_placement::units_exchange_rows};
 
 /// The phases a hold goes through before it closes everything it holds, first to last, and when the
 /// whole hold has drained after them. It has no phase when no affected node can still deliver into a
@@ -158,22 +166,28 @@ impl Default for EntityHoldOrder {
     }
 }
 
-/// One step in which a hold closes relays, upstream first. The next step closes more once this one's
-/// nodes have drained and its emptied relays hold nothing.
+/// One unit of a relay, used to order a planned move's phases per partition or unit rather than
+/// per whole graph node.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct RelayUnit {
+    relay: RelayName,
+    unit: Unit,
+}
+
+/// One step in which a planned move empties held relay units carried by staying units, drains moved
+/// units whose rows reach a held relay unit, or both.
+#[derive(Default)]
+struct UnitClosingStep {
+    emptied: BTreeSet<RelayUnit>,
+    drained: BTreeSet<NodeUnitRef>,
+}
+
+/// One step in which an alteration's hold closes relays, upstream first. The next step closes more
+/// once this one's nodes have drained and its relays hold nothing.
 #[derive(Default)]
 struct ClosingStep {
     relays: Vec<RelayName>,
-    /// Those of the relays whose rows a node the hold leaves in place carries on into a relay that
-    /// closes later.
-    emptied: BTreeSet<RelayName>,
     drained: Vec<NodeRef>,
-}
-
-/// What one phase of a planned move waits for: that moved nodes drain, or that relays empty.
-struct MovePhase {
-    nodes: BTreeSet<NodeRef>,
-    emptied: BTreeSet<RelayName>,
-    drain: EntityHoldDrain,
 }
 
 impl EntityHoldOrder {
@@ -210,7 +224,8 @@ impl EntityHoldOrder {
         }
         // A later phase closes what the nodes of a phase deliver into, or what the relays it closes
         // feed. An alteration counts everything such a relay holds for any of its readers, so both
-        // kinds of phase wait alike.
+        // kinds of phase wait alike. It stops no node for a copy, so no relay has to empty sooner for
+        // units that wait for one another.
         for step in Self::upstream_first(&RecordFlow::of(existing), &nodes, held) {
             phases.push(EntityHoldPhase {
                 relays: step.relays,
@@ -225,30 +240,35 @@ impl EntityHoldOrder {
     }
 
     /// Decides the order for a planned move's hold of the units `moved` names that closes `held`,
-    /// in a domain that runs `existing` and has the rows the hold waits for where `rows` says.
+    /// in a domain that runs `running` and has the rows the hold waits for where `rows` says.
     ///
-    /// It drains the nodes `plan` drains for the moved nodes, in the same phases, each narrowed to
-    /// the units the move moves. Two rules keep each phase as narrow as the move's own hold, which
-    /// fences a relay only for the units it moves:
+    /// A planned move can take some units of a graph node while leaving its other units in place,
+    /// so each unit is ordered on its own:
     ///
-    /// - A relay closes in the phase that drains the first moved node that reads it, never earlier,
-    ///   so a phase closes only relays its own units read, and a relay no phase's node reads closes
-    ///   with the whole hold. Every moved node whose rows reach the relay drains in an earlier phase,
-    ///   since a node drains no sooner than the relays it reads close in `plan`'s order, and no reader
-    ///   of it drains before it closes. Only a relay that has to empty before the hold closes one
-    ///   further down closes sooner, in a phase of its own.
+    /// - A moved unit whose rows reach a relay unit the hold closes drains and freezes before that
+    ///   relay unit closes, closing its own input relay units no later than its draining phase.
+    /// - A staying unit that reads a relay unit the hold closes and carries rows on into another
+    ///   relay unit the hold closes forces the first relay unit to close and empty in a phase of
+    ///   its own before the second closes. A graph node moved in part acts as both: its moved units
+    ///   drain, and its staying units empty the upstream relay units they carry from.
+    /// - Where moved units of one node can wait for one another because a followed topic grew,
+    ///   every held relay leading to that node also empties in a phase of its own before any of
+    ///   those units freezes.
+    /// - Each phase closes a relay only for the moved units that read or move the relay units
+    ///   ready to close in that step, never closing a relay unit whose writers have not yet
+    ///   drained. A relay unit no phase needs to close early closes with the whole hold.
     /// - The moved ingestors go first only when their rows reach a relay the move holds, or when
     ///   `ingestors` asks for it. Every other one drains under the whole hold.
     ///
-    /// A moved ingestor that goes first has to hand on what it read. Where its rows can wait in a node
-    /// the move leaves in place, for a relay the move closes, nothing lets that node deliver them
-    /// later, so there the ingestor's phase lasts until everything it read is acknowledged. When
-    /// `ingestors` asks for every moved ingestor to go first, their phase lasts that long too.
+    /// A moved ingestor that goes first has to hand on what it read. Where its rows can wait in a
+    /// unit the move leaves in place, for a relay the move closes, nothing lets that unit deliver
+    /// them later, so there the ingestor's phase lasts until everything it read is acknowledged.
+    /// When `ingestors` asks for every moved ingestor to go first, their phase lasts that long too.
     ///
-    /// The order names only nodes `existing` runs: a node it lacks has delivered nothing, so no
-    /// phase waits for it.
+    /// The order names only units `running` runs: a node or unit it lacks has delivered nothing, so
+    /// no phase waits for it.
     pub(super) fn plan_move(
-        existing: &DomainSchedule,
+        running: &ScheduledDomain,
         moved: &[NodeUnitRef],
         held: &[RelayName],
         rows: HeldRows,
@@ -257,118 +277,7 @@ impl EntityHoldOrder {
         if held.is_empty() && ingestors == MovedIngestorTurn::WithTheHold {
             return Self::default();
         }
-        let emptied = rows.emptied();
-        let flow = RecordFlow::of(existing);
-        let leading = flow.relays_leading_into(held);
-        let mut moved_ingestors = BTreeSet::new();
-        let mut nodes = BTreeSet::new();
-        for unit in moved {
-            if unit.node.kind == ModelKind::Ingestor {
-                moved_ingestors.insert(&unit.node);
-            } else {
-                nodes.insert(&unit.node);
-            }
-        }
-        let moved = moved.iter().collect::<BTreeSet<_>>();
-        // The moved ingestors that go first: those that only have to hand on what they read, and
-        // those whose phase lasts until everything they read is acknowledged.
-        let mut handing_on = BTreeSet::new();
-        let mut acknowledged = BTreeSet::new();
-        match ingestors {
-            MovedIngestorTurn::BeforeAnyNodeFreezes => {
-                for ingestor in moved_ingestors {
-                    if existing.nodes.contains_key(ingestor) {
-                        acknowledged.insert(ingestor.clone());
-                    }
-                }
-            }
-            MovedIngestorTurn::WithTheHold => {
-                let stays = |node: &NodeRef| {
-                    let Some(scheduled) = existing.nodes.get(node) else {
-                        return false;
-                    };
-                    scheduled
-                        .declared_units()
-                        .into_iter()
-                        .any(|unit| !moved.contains(&NodeUnitRef::new(node.clone(), unit)))
-                };
-                let waiting = flow.relays_leading_through(held, stays);
-                for writer in flow.writers_into(&leading) {
-                    if !moved_ingestors.contains(writer) {
-                        continue;
-                    }
-                    let writes = &flow.access(writer).writes;
-                    if writes.iter().any(|write| waiting.contains(write.relay)) {
-                        acknowledged.insert(writer.clone());
-                    } else {
-                        handing_on.insert(writer.clone());
-                    }
-                }
-            }
-        }
-        let mut waits = Vec::new();
-        for (first, drain) in [
-            (handing_on, EntityHoldDrain::HandedOn),
-            (acknowledged, EntityHoldDrain::Acknowledged),
-        ] {
-            if !first.is_empty() {
-                waits.push(MovePhase {
-                    nodes: first,
-                    emptied: BTreeSet::new(),
-                    drain,
-                });
-            }
-        }
-        for step in Self::upstream_first(&flow, &nodes, held) {
-            if !step.emptied.is_empty() {
-                waits.push(MovePhase {
-                    nodes: BTreeSet::new(),
-                    emptied: step.emptied,
-                    drain: rows.relays_emptied(),
-                });
-            }
-            if !step.drained.is_empty() {
-                waits.push(MovePhase {
-                    nodes: step.drained.into_iter().collect(),
-                    emptied: BTreeSet::new(),
-                    drain: emptied,
-                });
-            }
-        }
-        let mut open = held.iter().collect::<BTreeSet<_>>();
-        let mut phases = Vec::with_capacity(waits.len());
-        for wait in waits {
-            let mut relays = Vec::new();
-            for relay in std::mem::take(&mut open) {
-                let read = wait.nodes.iter().any(|node| flow.reads(node, relay));
-                if read || wait.emptied.contains(relay) {
-                    relays.push(relay.clone());
-                } else {
-                    open.insert(relay);
-                }
-            }
-            let mut units = Vec::new();
-            for unit in &moved {
-                // A relay that only empties is closed for the moved units that read it, or for its
-                // own moved units.
-                let closed_for = wait.emptied.iter().any(|relay| {
-                    unit.node == NodeRef::new(ModelKind::Relay, relay)
-                        || flow.reads(&unit.node, relay)
-                });
-                if closed_for || wait.nodes.contains(&unit.node) {
-                    units.push((*unit).clone());
-                }
-            }
-            phases.push(EntityHoldPhase {
-                relays,
-                targets: EntityGateTargets::Units(units),
-                drain: wait.drain,
-            });
-        }
-        Self {
-            phases,
-            whole: emptied,
-        }
+        MoveHoldPlanner::new(running, moved, held, rows, ingestors).plan()
     }
 
     pub(crate) fn phases(&self) -> &[EntityHoldPhase] {
@@ -378,6 +287,59 @@ impl EntityHoldOrder {
     /// When the whole hold has drained, once its phases have.
     pub(crate) fn whole(&self) -> EntityHoldDrain {
         self.whole
+    }
+
+    /// The relays that lead records straight to a moved node in which they can wait for one of the
+    /// units `moved` names, where the hold of that move can wait for such a record: every record
+    /// input of the node, and the relay itself when the node is one.
+    ///
+    /// The hold waits for the record when it moves the unit the record waits in, or a unit that reads
+    /// a relay such records keep full. Neither is of the partition the record waits for, since a
+    /// partition exchanges rows with the same partition alone. So while every moved unit on the way to
+    /// the node is of one partition, the move names no relay here.
+    pub(super) fn relays_awaiting_moved_units(
+        existing: &DomainSchedule,
+        flow: &RecordFlow<'_>,
+        moved: &[NodeUnitRef],
+    ) -> BTreeSet<RelayName> {
+        let mut awaiting = BTreeSet::new();
+        for unit in moved {
+            let Some(node) = existing.nodes.get(&unit.node) else {
+                continue;
+            };
+            if !existing.units_wait_for_moved_keys(node) {
+                continue;
+            }
+            if unit.node.kind == ModelKind::Relay {
+                awaiting.insert(RelayName::from(&unit.node.identifier));
+            }
+            for relay in &flow.access(&unit.node).record_inputs {
+                awaiting.insert((*relay).clone());
+            }
+        }
+        let awaited = awaiting.iter().cloned().collect::<Vec<_>>();
+        let leading = flow.relays_leading_into(&awaited);
+        let mut on_the_way = BTreeSet::new();
+        for unit in moved {
+            let Some(node) = existing.nodes.get(&unit.node) else {
+                continue;
+            };
+            let leads_there = if unit.node.kind == ModelKind::Relay {
+                leading.contains(&RelayName::from(&unit.node.identifier))
+            } else {
+                flow.access(&unit.node)
+                    .intake()
+                    .any(|relay| leading.contains(relay))
+            };
+            if leads_there {
+                on_the_way.insert((node.partition_parametrizer(), unit.unit));
+            }
+        }
+        if on_the_way.len() > 1 {
+            awaiting
+        } else {
+            BTreeSet::new()
+        }
     }
 
     /// The steps that drain every node of `affected` whose rows reach a relay of `held`, and empty
@@ -421,8 +383,7 @@ impl EntityHoldOrder {
                         Some(closes) => *closes,
                         None => 0,
                     };
-                    let emptied = &mut Self::step(&mut steps, closes).emptied;
-                    emptied.insert((*relay).clone());
+                    let _ = Self::step(&mut steps, closes);
                     step = step.max(Self::after(closes));
                 }
             }
@@ -458,6 +419,637 @@ impl EntityHoldOrder {
     fn after(step: usize) -> usize {
         step.checked_add(1)
             .assured("a hold has fewer steps than its schedule has nodes")
+    }
+}
+
+/// Plans the phases of a planned move per running unit so that a graph node moved in part both
+/// drains its moved units and empties held upstream relays carried by its staying units.
+struct MoveHoldPlanner<'a> {
+    running: &'a ScheduledDomain,
+    flow: RecordFlow<'a>,
+    moved: BTreeSet<NodeUnitRef>,
+    held: BTreeSet<RelayName>,
+    held_list: Vec<RelayName>,
+    empties_first: BTreeSet<RelayName>,
+    rows: HeldRows,
+    ingestors: MovedIngestorTurn,
+}
+
+impl<'a> MoveHoldPlanner<'a> {
+    fn new(
+        running: &'a ScheduledDomain,
+        moved: &[NodeUnitRef],
+        held: &[RelayName],
+        rows: HeldRows,
+        ingestors: MovedIngestorTurn,
+    ) -> Self {
+        let mut active_moved = BTreeSet::new();
+        for unit in moved {
+            let Some(placed) = running.node(&unit.node) else {
+                continue;
+            };
+            if placed.placement.units.contains_key(&unit.unit) {
+                active_moved.insert(unit.clone());
+            }
+        }
+        let held_set = held.iter().cloned().collect::<BTreeSet<_>>();
+        let held_list = held_set.iter().cloned().collect();
+        let flow = RecordFlow::of(&running.schedule);
+        let awaiting =
+            EntityHoldOrder::relays_awaiting_moved_units(&running.schedule, &flow, moved)
+                .into_iter()
+                .collect::<Vec<_>>();
+        let empties_first = flow
+            .relays_leading_into(&awaiting)
+            .into_iter()
+            .cloned()
+            .collect();
+        Self {
+            running,
+            flow,
+            moved: active_moved,
+            held: held_set,
+            held_list,
+            empties_first,
+            rows,
+            ingestors,
+        }
+    }
+
+    fn plan(&self) -> EntityHoldOrder {
+        let closed_in_whole = self.closed_in_whole();
+        let leading = self.leading_into(&closed_in_whole);
+        let mut phases = self.ingestor_phases(&closed_in_whole, &leading);
+        let (steps, closes_in) = self.unit_steps(&closed_in_whole, &leading);
+        let mut open = closed_in_whole;
+        for (step_index, step) in steps.into_iter().enumerate() {
+            self.append_emptying_phases(
+                step_index,
+                &step.emptied,
+                &closes_in,
+                &mut open,
+                &mut phases,
+            );
+            self.append_draining_phase(&step.drained, &mut open, &mut phases);
+        }
+        EntityHoldOrder {
+            phases,
+            whole: self.rows.emptied(),
+        }
+    }
+
+    /// The running units of `relay` in `self.running`.
+    fn relay_units(&self, relay: &RelayName) -> Vec<Unit> {
+        let identity = NodeRef::new(ModelKind::Relay, relay);
+        let Some(placed) = self.running.node(&identity) else {
+            return Vec::new();
+        };
+        placed.placement.units.keys().copied().collect()
+    }
+
+    /// Whether `member` causes `relay` to be gated when `member` is a target of a gate covering
+    /// `relay` (either as `relay` itself or as a reader/sampler of `relay`).
+    fn affects_relay(&self, relay: &RelayName, member: &NodeUnitRef) -> bool {
+        member.node == NodeRef::new(ModelKind::Relay, relay) || self.flow.reads(&member.node, relay)
+    }
+
+    /// The units of `relay` that the runtime closes when `member` is in a gate's targets alongside
+    /// `relay`, matching `Runtime::relay_partition_targets`.
+    fn unit_closes_relay_units(&self, relay: &RelayName, member: &NodeUnitRef) -> Vec<Unit> {
+        if !self.affects_relay(relay, member) {
+            return Vec::new();
+        }
+        let units = self.relay_units(relay);
+        match member.unit.kind() {
+            UnitKind::Partition(_) if units.contains(&member.unit) => vec![member.unit],
+            UnitKind::Partition(_) | UnitKind::Single | UnitKind::Instance(_) => units,
+        }
+    }
+
+    /// The units of `relay` closed at runtime by a gate whose targets are `targets`.
+    fn targets_close_relay_units(
+        &self,
+        relay: &RelayName,
+        targets: &BTreeSet<NodeUnitRef>,
+    ) -> BTreeSet<Unit> {
+        let mut closed = BTreeSet::new();
+        for member in targets {
+            closed.extend(self.unit_closes_relay_units(relay, member));
+        }
+        closed
+    }
+
+    /// Every `(relay, unit)` that the whole move's hold closes.
+    fn closed_in_whole(&self) -> BTreeSet<RelayUnit> {
+        let mut closed = BTreeSet::new();
+        for relay in &self.held_list {
+            let units = self.targets_close_relay_units(relay, &self.moved);
+            let units = if units.is_empty() {
+                self.relay_units(relay)
+            } else {
+                units.into_iter().collect()
+            };
+            for unit in units {
+                closed.insert(RelayUnit {
+                    relay: relay.clone(),
+                    unit,
+                });
+            }
+        }
+        closed
+    }
+
+    /// Whether `unit` of `placed` exchanges rows with `relay_unit`, or coordinates with other
+    /// partitions of the same node while keys are still moving after a followed topic grew.
+    fn unit_exchanges_with_relay(
+        &self,
+        placed: &PlacedNode<'_>,
+        unit: Unit,
+        relay_unit: Unit,
+    ) -> bool {
+        units_exchange_rows(placed, unit, relay_unit)
+            || self.running.schedule.units_wait_for_moved_keys(placed.node)
+    }
+
+    /// Whether `unit` of `node` writes rows into any `(relay, relay_unit)` in `targets`.
+    fn unit_writes_into(&self, node: &NodeRef, unit: Unit, targets: &BTreeSet<RelayUnit>) -> bool {
+        let Some(placed) = self.running.node(node) else {
+            return false;
+        };
+        let access = self.flow.access(node);
+        for write in &access.writes {
+            for relay_unit in self.relay_units(write.relay) {
+                if !self.unit_exchanges_with_relay(&placed, unit, relay_unit) {
+                    continue;
+                }
+                let target = RelayUnit {
+                    relay: write.relay.clone(),
+                    unit: relay_unit,
+                };
+                if targets.contains(&target) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Adds every intake `(relay, relay_unit)` that exchanges rows with `(node, unit)` to `out`.
+    fn record_intake_units(&self, node: &NodeRef, unit: Unit, out: &mut BTreeSet<RelayUnit>) {
+        let Some(placed) = self.running.node(node) else {
+            return;
+        };
+        for relay in self.flow.access(node).intake() {
+            for relay_unit in self.relay_units(relay) {
+                if self.unit_exchanges_with_relay(&placed, unit, relay_unit) {
+                    out.insert(RelayUnit {
+                        relay: relay.clone(),
+                        unit: relay_unit,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Every `(relay, unit)` whose rows travel on into one of `closed`, through any number of
+    /// units, and `closed` itself.
+    fn leading_into(&self, closed: &BTreeSet<RelayUnit>) -> BTreeSet<RelayUnit> {
+        let mut leading = closed.clone();
+        for node in self.flow.upstream_first().iter().rev() {
+            let Some(placed) = self.running.node(node) else {
+                continue;
+            };
+            for &unit in placed.placement.units.keys() {
+                if self.unit_writes_into(node, unit, &leading) {
+                    self.record_intake_units(node, unit, &mut leading);
+                }
+            }
+        }
+        leading
+    }
+
+    /// Every `(relay, unit)` whose rows can travel into `closed` through at least one staying unit.
+    fn leading_through_staying(
+        &self,
+        closed: &BTreeSet<RelayUnit>,
+        leading: &BTreeSet<RelayUnit>,
+    ) -> BTreeSet<RelayUnit> {
+        let mut through = BTreeSet::new();
+        for node in self.flow.upstream_first().iter().rev() {
+            let Some(placed) = self.running.node(node) else {
+                continue;
+            };
+            for &unit in placed.placement.units.keys() {
+                let member = NodeUnitRef::new(node.clone(), unit);
+                let stays = !self.moved.contains(&member);
+                let reaches_through = self.unit_writes_into(node, unit, &through);
+                let enters_staying = stays && self.unit_writes_into(node, unit, leading);
+                if reaches_through || enters_staying {
+                    self.record_intake_units(node, unit, &mut through);
+                }
+            }
+        }
+        let _ = closed;
+        through
+    }
+
+    /// The initial phases for moved ingestor units that must drain before any relay closes.
+    fn ingestor_phases(
+        &self,
+        closed: &BTreeSet<RelayUnit>,
+        leading: &BTreeSet<RelayUnit>,
+    ) -> Vec<EntityHoldPhase> {
+        let mut handing_on = Vec::new();
+        let mut acknowledged = Vec::new();
+        match self.ingestors {
+            MovedIngestorTurn::BeforeAnyNodeFreezes => {
+                for unit in &self.moved {
+                    if unit.node.kind == ModelKind::Ingestor {
+                        acknowledged.push(unit.clone());
+                    }
+                }
+            }
+            MovedIngestorTurn::WithTheHold => {
+                let leading_relays = self.flow.relays_leading_into(&self.held_list);
+                let waiting = self.leading_through_staying(closed, leading);
+                let waiting_relays = waiting
+                    .iter()
+                    .map(|key| &key.relay)
+                    .collect::<BTreeSet<_>>();
+                for unit in &self.moved {
+                    if unit.node.kind != ModelKind::Ingestor {
+                        continue;
+                    }
+                    let writes = &self.flow.access(&unit.node).writes;
+                    if !writes
+                        .iter()
+                        .any(|write| leading_relays.contains(write.relay))
+                    {
+                        continue;
+                    }
+                    if writes
+                        .iter()
+                        .any(|write| waiting_relays.contains(write.relay))
+                    {
+                        acknowledged.push(unit.clone());
+                    } else {
+                        handing_on.push(unit.clone());
+                    }
+                }
+            }
+        }
+        let mut phases = Vec::new();
+        for (units, drain) in [
+            (handing_on, EntityHoldDrain::HandedOn),
+            (acknowledged, EntityHoldDrain::Acknowledged),
+        ] {
+            if !units.is_empty() {
+                phases.push(EntityHoldPhase {
+                    relays: Vec::new(),
+                    targets: EntityGateTargets::Units(units),
+                    drain,
+                });
+            }
+        }
+        phases
+    }
+
+    /// The earliest step at which `(relay, unit)` can actually close on its own: either its own
+    /// `closes_in` when a moved unit can close just `(relay, unit)`, or the maximum `closes_in`
+    /// across all units of `relay` when every moved unit affecting `relay` closes the whole relay.
+    fn effective_closes_step(
+        &self,
+        relay: &RelayName,
+        unit: Unit,
+        closes_in: &BTreeMap<RelayUnit, usize>,
+    ) -> usize {
+        let can_close_alone = self.moved.iter().any(|member| {
+            let closed = self.unit_closes_relay_units(relay, member);
+            closed.len() == 1 && closed[0] == unit
+        });
+        if can_close_alone {
+            let key = RelayUnit {
+                relay: relay.clone(),
+                unit,
+            };
+            return closes_in.get(&key).copied().unwrap_or(0);
+        }
+        let mut step = 0;
+        for relay_unit in self.relay_units(relay) {
+            let key = RelayUnit {
+                relay: relay.clone(),
+                unit: relay_unit,
+            };
+            if let Some(&closes) = closes_in.get(&key) {
+                step = step.max(closes);
+            }
+        }
+        step
+    }
+
+    /// The unit-level steps in upstream-first order, together with the earliest step each
+    /// `(relay, unit)` may close.
+    fn unit_steps(
+        &self,
+        closed: &BTreeSet<RelayUnit>,
+        leading: &BTreeSet<RelayUnit>,
+    ) -> (Vec<UnitClosingStep>, BTreeMap<RelayUnit, usize>) {
+        let mut closes_in = BTreeMap::<RelayUnit, usize>::new();
+        let mut steps = Vec::<UnitClosingStep>::new();
+        for node in self.flow.upstream_first() {
+            if node.kind == ModelKind::Ingestor {
+                continue;
+            }
+            let Some(placed) = self.running.node(&node) else {
+                continue;
+            };
+            let access = self.flow.access(&node);
+            for &unit in placed.placement.units.keys() {
+                let member = NodeUnitRef::new(node.clone(), unit);
+                let is_moved = self.moved.contains(&member);
+                let mut step = self.intake_ready_step(&node, unit, is_moved, &closes_in);
+                let delivers = self.unit_writes_into(&node, unit, leading);
+                if delivers && is_moved {
+                    Self::step_mut(&mut steps, step).drained.insert(member);
+                    step = EntityHoldOrder::after(step);
+                } else if delivers {
+                    for relay in &access.record_inputs {
+                        if !self.held.contains(*relay) {
+                            continue;
+                        }
+                        for relay_unit in self.relay_units(relay) {
+                            if !units_exchange_rows(&placed, unit, relay_unit) {
+                                continue;
+                            }
+                            let key = RelayUnit {
+                                relay: (*relay).clone(),
+                                unit: relay_unit,
+                            };
+                            if !closed.contains(&key) {
+                                continue;
+                            }
+                            let closes = self.effective_closes_step(relay, relay_unit, &closes_in);
+                            Self::step_mut(&mut steps, closes).emptied.insert(key);
+                            step = step.max(EntityHoldOrder::after(closes));
+                        }
+                    }
+                }
+                for write in &access.writes {
+                    for relay_unit in self.relay_units(write.relay) {
+                        if !self.unit_exchanges_with_relay(&placed, unit, relay_unit) {
+                            continue;
+                        }
+                        let entry = closes_in
+                            .entry(RelayUnit {
+                                relay: write.relay.clone(),
+                                unit: relay_unit,
+                            })
+                            .or_default();
+                        *entry = (*entry).max(step);
+                    }
+                }
+            }
+        }
+        for key in closed {
+            if self.empties_first.contains(&key.relay) {
+                let closes = self.effective_closes_step(&key.relay, key.unit, &closes_in);
+                Self::step_mut(&mut steps, closes)
+                    .emptied
+                    .insert(key.clone());
+            }
+        }
+        (steps, closes_in)
+    }
+
+    /// The earliest step at which every intake relay unit of `(node, unit)` has its upstream
+    /// writers drained. A moved unit closes every relay unit its runtime gate covers, so it waits
+    /// for all of those; a staying unit waits only for the intake units it exchanges rows with.
+    fn intake_ready_step(
+        &self,
+        node: &NodeRef,
+        unit: Unit,
+        is_moved: bool,
+        closes_in: &BTreeMap<RelayUnit, usize>,
+    ) -> usize {
+        let Some(placed) = self.running.node(node) else {
+            return 0;
+        };
+        let member = NodeUnitRef::new(node.clone(), unit);
+        let mut step = 0;
+        for relay in self.flow.access(node).intake() {
+            let units = if is_moved {
+                self.unit_closes_relay_units(relay, &member)
+            } else {
+                self.relay_units(relay)
+                    .into_iter()
+                    .filter(|relay_unit| units_exchange_rows(&placed, unit, *relay_unit))
+                    .collect()
+            };
+            for relay_unit in units {
+                let key = RelayUnit {
+                    relay: relay.clone(),
+                    unit: relay_unit,
+                };
+                if let Some(&closes) = closes_in.get(&key) {
+                    step = step.max(closes);
+                }
+            }
+        }
+        step
+    }
+
+    /// Appends one or more emptying phases for `emptied` at `step_index`, keeping relays together
+    /// in one phase unless a shared target would prematurely close a relay unit whose `closes_in`
+    /// is after `step_index`.
+    fn append_emptying_phases(
+        &self,
+        step_index: usize,
+        emptied: &BTreeSet<RelayUnit>,
+        closes_in: &BTreeMap<RelayUnit, usize>,
+        open: &mut BTreeSet<RelayUnit>,
+        phases: &mut Vec<EntityHoldPhase>,
+    ) {
+        let mut by_relay = BTreeMap::<RelayName, Vec<Unit>>::new();
+        for key in emptied {
+            if open.contains(key) {
+                by_relay
+                    .entry(key.relay.clone())
+                    .or_default()
+                    .push(key.unit);
+            }
+        }
+        if by_relay.is_empty() {
+            return;
+        }
+        let mut current_relays = Vec::<RelayName>::new();
+        let mut current_targets = BTreeSet::<NodeUnitRef>::new();
+        for (relay, units) in by_relay {
+            let relay_targets = self.emptying_targets_for(&relay, &units, step_index, closes_in);
+            let mut candidate_relays = current_relays.clone();
+            candidate_relays.push(relay.clone());
+            let mut candidate_targets = current_targets.clone();
+            candidate_targets.extend(relay_targets.iter().cloned());
+            if !current_relays.is_empty()
+                && !self.relays_ready_at(
+                    &candidate_relays,
+                    &candidate_targets,
+                    step_index,
+                    closes_in,
+                )
+            {
+                self.finish_emptying_phase(
+                    std::mem::take(&mut current_relays),
+                    std::mem::take(&mut current_targets),
+                    open,
+                    phases,
+                );
+            }
+            current_relays.push(relay);
+            current_targets.extend(relay_targets);
+        }
+        if !current_relays.is_empty() {
+            self.finish_emptying_phase(current_relays, current_targets, open, phases);
+        }
+    }
+
+    /// The moved units that close `units` of `relay` at `step_index` without closing any unit of
+    /// `relay` whose `closes_in` is after `step_index`. Prefers partition-scoped units so only the
+    /// partitions that must empty close early.
+    fn emptying_targets_for(
+        &self,
+        relay: &RelayName,
+        units: &[Unit],
+        step_index: usize,
+        closes_in: &BTreeMap<RelayUnit, usize>,
+    ) -> BTreeSet<NodeUnitRef> {
+        let mut targets = BTreeSet::new();
+        for &unit in units {
+            let mut narrow = Vec::new();
+            let mut broad = Vec::new();
+            for member in &self.moved {
+                let closed = self.unit_closes_relay_units(relay, member);
+                if !closed.contains(&unit) {
+                    continue;
+                }
+                let ready = closed.iter().all(|closed_unit| {
+                    let key = RelayUnit {
+                        relay: relay.clone(),
+                        unit: *closed_unit,
+                    };
+                    closes_in.get(&key).copied().unwrap_or(0) <= step_index
+                });
+                if !ready {
+                    continue;
+                }
+                if closed.len() == 1 && closed[0] == unit {
+                    narrow.push(member.clone());
+                } else {
+                    broad.push(member.clone());
+                }
+            }
+            if !narrow.is_empty() {
+                targets.extend(narrow);
+            } else {
+                targets.extend(broad);
+            }
+        }
+        targets
+    }
+
+    /// Whether closing `relays` for `targets` closes no `(relay, unit)` whose `closes_in` is after
+    /// `step_index`.
+    fn relays_ready_at(
+        &self,
+        relays: &[RelayName],
+        targets: &BTreeSet<NodeUnitRef>,
+        step_index: usize,
+        closes_in: &BTreeMap<RelayUnit, usize>,
+    ) -> bool {
+        for relay in relays {
+            for unit in self.targets_close_relay_units(relay, targets) {
+                let key = RelayUnit {
+                    relay: relay.clone(),
+                    unit,
+                };
+                if closes_in.get(&key).copied().unwrap_or(0) > step_index {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn finish_emptying_phase(
+        &self,
+        relays: Vec<RelayName>,
+        targets: BTreeSet<NodeUnitRef>,
+        open: &mut BTreeSet<RelayUnit>,
+        phases: &mut Vec<EntityHoldPhase>,
+    ) {
+        for relay in &relays {
+            for unit in self.targets_close_relay_units(relay, &targets) {
+                open.remove(&RelayUnit {
+                    relay: relay.clone(),
+                    unit,
+                });
+            }
+        }
+        phases.push(EntityHoldPhase {
+            relays,
+            targets: EntityGateTargets::Units(targets.into_iter().collect()),
+            drain: self.rows.relays_emptied(),
+        });
+    }
+
+    /// Appends the draining phase for `drained`, closing only the held relays that still have open
+    /// relay units read by `drained`.
+    fn append_draining_phase(
+        &self,
+        drained: &BTreeSet<NodeUnitRef>,
+        open: &mut BTreeSet<RelayUnit>,
+        phases: &mut Vec<EntityHoldPhase>,
+    ) {
+        if drained.is_empty() {
+            return;
+        }
+        let mut relays = Vec::new();
+        for relay in &self.held_list {
+            let closed = self.targets_close_relay_units(relay, drained);
+            let closes_open = closed.iter().any(|unit| {
+                open.contains(&RelayUnit {
+                    relay: relay.clone(),
+                    unit: *unit,
+                })
+            });
+            if closes_open {
+                for unit in closed {
+                    open.remove(&RelayUnit {
+                        relay: relay.clone(),
+                        unit,
+                    });
+                }
+                relays.push(relay.clone());
+            }
+        }
+        phases.push(EntityHoldPhase {
+            relays,
+            targets: EntityGateTargets::Units(drained.iter().cloned().collect()),
+            drain: self.rows.emptied(),
+        });
+    }
+
+    fn step_mut(steps: &mut Vec<UnitClosingStep>, index: usize) -> &mut UnitClosingStep {
+        if steps.len() <= index {
+            steps.resize_with(
+                index
+                    .checked_add(1)
+                    .assured("a hold has fewer steps than its schedule has units"),
+                UnitClosingStep::default,
+            );
+        }
+        steps
+            .get_mut(index)
+            .verified("steps was just extended to cover index so the requested step always exists")
     }
 }
 

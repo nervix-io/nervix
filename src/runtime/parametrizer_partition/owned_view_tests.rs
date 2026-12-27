@@ -22,7 +22,7 @@ use super::{
 fn a_node_shows_the_table_it_owns_without_a_removal_that_is_not_durable() {
     let owner = ParametrizerPartition::new(
         subject(),
-        NonZeroUsize::new(8).expect("positive limit"),
+        Some(NonZeroUsize::new(8).expect("positive limit")),
         std::time::Duration::from_secs(60),
         Vec::new(),
         tenant_order(),
@@ -36,6 +36,7 @@ fn a_node_shows_the_table_it_owns_without_a_removal_that_is_not_durable() {
         tenant_order(),
         1,
         Default::default(),
+        Arc::default(),
     );
     let mut changes = service.changes();
     let mut guard = service

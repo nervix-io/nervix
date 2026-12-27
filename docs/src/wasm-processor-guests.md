@@ -653,7 +653,9 @@ keeps the generation. When an owner is lost and its state is recovered without i
 recovery starts a new generation for every branch of the processor in the same schedule
 publication that names the new owner. The checkpoint the recovery selects for a branch continues in
 that generation; a branch with no surviving checkpoint of the generation being replaced starts
-fresh, and `SHOW CLUSTER STATUS` reports it as a `wasm_processor` reset. A recovery whose
+fresh, and `SHOW CLUSTER STATUS` reports it as a `wasm_processor` reset. A branch that is moving
+between partitions at that moment is the exception: it goes on with the state of the partition that
+[still holds it](./shutdown.md#when-the-former-owner-is-gone). A recovery whose
 preparation fails, including one whose new owner cannot restore a staged checkpoint, starts every
 branch fresh the same way, whatever `ON REJECTED STATE` declares. One that runs past its budget,
 `OWNERSHIP_FORCED_RECOVERY_BUDGET`, resets nothing: the recovery is not published, every checkpoint stays
@@ -689,8 +691,11 @@ input resumes. Nothing in this waits for a replica or a disk. An owner lost befo
 leaves the new lifetime empty, and the next owner starts it with a fresh guest, which is the same
 state.
 
-Accepted input drains before the stop boundary, and its buffered output and acknowledgements are
-finalized once. Work still suspended on materialized state is discarded and negatively acknowledged.
+Input that has reached the owner drains before the stop boundary, and its buffered output and
+acknowledgements are finalized once. Input that a relay had accepted by then and hands over later
+waits, and runs once in the fresh lifetime; see [Input During A
+Reset](./wasm-state.md#input-during-a-reset). Work still suspended on materialized state is discarded
+and negatively acknowledged.
 Timeout handles and remaining guest-local capabilities are not copied into the fresh lifetime. A
 pre-publication failure reports an ordinary reset failure with the old lifetime still usable. A
 post-publication failure reports a committed but unusable reset; retrying the same stable request

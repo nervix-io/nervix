@@ -83,6 +83,7 @@ mod gossip_state_turns;
 mod handoff_gate_link;
 mod health_links;
 mod health_rounds;
+mod heard_replica_refusals;
 mod https_listener_confirmation;
 mod iceberg_staging_removal;
 mod ingestor_fault;
@@ -118,11 +119,12 @@ mod processor_branch_restore;
 mod processor_flush;
 mod processor_forward;
 mod registry_view_build;
-mod relay_memory;
 mod relay_partition_fanout;
 mod relay_slicing;
+mod room_fill;
 pub use relay_slicing::RelayCapabilityRefusal;
-mod relocation_commit;
+mod proposal_barrier;
+pub(crate) mod relocation_commit;
 mod remote_acknowledgement_hold;
 pub use remote_acknowledgement_hold::RemoteAcknowledgementStep;
 mod replica_acknowledgement_hold;
@@ -186,6 +188,7 @@ pub(crate) use entity_drain::ObservedEntityDrain;
 use entity_swap::{EntitySwapFaultKey, EntitySwapPauses};
 use execution::NodeExecution;
 use handoff_gate_link::HandoffGateLink;
+use heard_replica_refusals::HeardReplicaRefusals;
 use interest_visibility::InterestVisibilityRefusal;
 use listener_accept::ListenerAcceptFailures;
 pub(crate) use listener_accept::ListenerAcceptFaults;
@@ -199,7 +202,6 @@ use partition_observation::PartitionObservationFaults;
 use pause::TestPause;
 use payload_decoding_hold::PayloadDecodingHold;
 use processor_forward::{ProcessorForwardFaultKey, ProcessorForwardFaultState};
-use relay_memory::RelayMemoryFill;
 use relocation_commit::RelocationCommitRefusal;
 use remote_acknowledgement_hold::{RemoteAcknowledgementHold, RemoteAcknowledgementHop};
 use replica_acknowledgement_hold::{ReplicaAcknowledgementHold, ReplicaAcknowledgementLink};
@@ -210,6 +212,7 @@ use restarted_voter::{RelayedVoterGossip, RestartedVoterJudgement};
 use restore_publication::RestorePublicationFailure;
 pub use restore_staging::RestoreStagingKind;
 use restore_staging::{RestoreStagingFailure, RestoreStagingTarget};
+use room_fill::RoomFill;
 use runtime_installation::RuntimeInstallationRefusals;
 use session_backpressure::ArmedSessionBackpressure;
 pub use standalone_transaction::StandaloneTransactionBoundary;
@@ -245,6 +248,12 @@ const SCENARIO_REQUEST_CAPACITY: usize = 1;
     )
 )]
 const LEADERSHIP_TRANSFER_CAPACITY: usize = 1;
+
+#[derive(Debug)]
+struct RemoteRelayDispatchPause {
+    pause: Arc<TestPause>,
+    one_shot: bool,
+}
 
 /// A consensus storage failure a scenario armed for a node before that node started.
 ///
@@ -293,6 +302,9 @@ struct FaultInjectionState {
     /// One bounded command-reply script per scenario domain, absent from ordinary builds.
     command_reply_scripts: DashMap<DomainName, CommandReplyScript, RandomState>,
     emitter_faults: DashMap<String, EmitterFaultMode, RandomState>,
+    /// An emitter waits once, just before it reserves room for its next encoding behind the data
+    /// path, so a test can change its node's memory while that batch is the next work there.
+    emitter_encoding_pauses: DashMap<String, Arc<TestPause>, RandomState>,
     processor_forward_faults:
         DashMap<ProcessorForwardFaultKey, ProcessorForwardFaultState, RandomState>,
     fake_emitter_topics: DashMap<EmitterName, nervix_connector_fake::ProvisionedTopic, RandomState>,
@@ -345,6 +357,7 @@ struct FaultInjectionState {
     /// One-shot, domain-scoped leader refusals of the next relocation commit, each keeping whether
     /// it was delivered.
     refused_relocation_commits: DashMap<DomainName, RelocationCommitRefusal, RandomState>,
+    proposal_barrier: proposal_barrier::ProposalBarrierFaults,
     partition_observation: PartitionObservationFaults,
     /// One-shot, domain-scoped leader refusals of the next transaction model step publication and
     /// of the pause release after it, each keeping how far it was delivered.
@@ -468,7 +481,7 @@ struct FaultInjectionState {
         DashMap<RemoteRelayAdmissionPauseKey, Arc<TestPause>, RandomState>,
     /// A receiver pauses after it admitted a remote relay batch and returned the admission to the
     /// batch's owner, before it hands the batch to its local runtime consumers.
-    remote_relay_dispatch_pauses: DashMap<String, Arc<TestPause>, RandomState>,
+    remote_relay_dispatch_pauses: DashMap<String, RemoteRelayDispatchPause, RandomState>,
     relay_before_grant_pauses:
         DashMap<String, Arc<relay_slicing::RelayCapabilityProbe>, RandomState>,
     /// One exact sender and domain whose next relay body stream is reset after its grant.
@@ -503,12 +516,12 @@ struct FaultInjectionState {
     /// The next health round each node holds before it begins, until a scenario releases it.
     /// Runtime and harness waiters clone a hold so it remains alive after its map guard drops.
     health_round_holds: DashMap<ClusterNodeName, Arc<TestPause>, RandomState>,
-    /// Nodes whose relay memory a scenario fills, at once or just before their relay work reaches
+    /// Nodes whose room in the total a scenario fills, at once or just before their relay work reaches
     /// an armed point, and the memory each fill holds.
-    relay_memory_fills: DashMap<ClusterNodeName, RelayMemoryFill, RandomState>,
+    room_fills: DashMap<ClusterNodeName, RoomFill, RandomState>,
     /// The execution budgets each node's relay work charges, registered as the node joins its
-    /// cluster so a scenario can fill its relay memory at once.
-    relay_memory_owners: DashMap<ClusterNodeName, Executor, RandomState>,
+    /// cluster so a scenario can fill its room at once.
+    room_fill_executors: DashMap<ClusterNodeName, Executor, RandomState>,
     /// The owner pauses one buffered batch before it acquires a dispatch permit and loads routes.
     owner_relay_fanout_pauses: DashMap<String, Arc<TestPause>, RandomState>,
     /// The owner of one partition of one relay pauses its first buffered batch the same way, while
@@ -573,6 +586,9 @@ struct FaultInjectionState {
     /// either is set, every node answers every checkpoint offer it receives that it is not ready
     /// for it, and once both are cleared it tells each owner it declined that it is ready again.
     state_replica_refusals: watch::Sender<StateReplicaRefusals>,
+    /// The replicas that owners last heard refusing their offers, so a scenario waits for a refusal
+    /// to arrive instead of assuming it.
+    heard_replica_refusals: watch::Sender<HeardReplicaRefusals>,
     /// While set, every write of a branch-local state snapshot waits, on every node.
     branch_state_writes_held: watch::Sender<bool>,
     /// While set, every coordinated WASM reset fails while building its fresh guest instance.
@@ -718,6 +734,7 @@ impl Default for FaultInjection {
                 orphaned_domain_pauses: orphaned_domain_pause::OrphanedDomainPauses::default(),
                 command_reply_scripts: DashMap::default(),
                 emitter_faults: DashMap::default(),
+                emitter_encoding_pauses: DashMap::default(),
                 processor_forward_faults: DashMap::default(),
                 fake_emitter_topics: DashMap::default(),
                 observed_emitter_opens: DashMap::default(),
@@ -740,6 +757,7 @@ impl Default for FaultInjection {
                 handoff_engagement_transport_failures: DashMap::default(),
                 lost_handoff_gate_engagements: DashMap::default(),
                 refused_relocation_commits: DashMap::default(),
+                proposal_barrier: proposal_barrier::ProposalBarrierFaults::default(),
                 partition_observation: PartitionObservationFaults::default(),
                 refused_model_publications: DashMap::default(),
                 entity_drain: EntityDrainFaults::default(),
@@ -799,8 +817,8 @@ impl Default for FaultInjection {
                 published_live_targets,
                 withheld_gossip_peers: DashMap::default(),
                 health_round_holds: DashMap::default(),
-                relay_memory_fills: DashMap::default(),
-                relay_memory_owners: DashMap::default(),
+                room_fills: DashMap::default(),
+                room_fill_executors: DashMap::default(),
                 owner_relay_fanout_pauses: DashMap::default(),
                 owner_relay_partition_fanout_pauses: DashMap::default(),
                 owner_relay_fanout_delays: DashMap::default(),
@@ -825,6 +843,7 @@ impl Default for FaultInjection {
                 domain_clock_initial_elapsed: DashMap::default(),
                 state_replicas_skip_first_synchronization: AtomicBool::new(false),
                 state_replica_refusals: watch::Sender::new(StateReplicaRefusals::default()),
+                heard_replica_refusals: watch::Sender::new(HeardReplicaRefusals::default()),
                 branch_state_writes_held: watch::Sender::new(false),
                 wasm_state_reset_fresh_initialization_failing: AtomicBool::new(false),
                 replicated_branch_lists_kept: AtomicBool::new(false),
@@ -1760,7 +1779,20 @@ impl FaultInjection {
     pub fn pause_remote_relay_dispatch(&self, domain: impl Into<String>) {
         self.inner.remote_relay_dispatch_pauses.insert(
             domain.into().to_ascii_lowercase(),
-            Arc::new(TestPause::default()),
+            RemoteRelayDispatchPause {
+                pause: Arc::new(TestPause::default()),
+                one_shot: false,
+            },
+        );
+    }
+
+    pub fn pause_next_remote_relay_dispatch(&self, domain: impl Into<String>) {
+        self.inner.remote_relay_dispatch_pauses.insert(
+            domain.into().to_ascii_lowercase(),
+            RemoteRelayDispatchPause {
+                pause: Arc::new(TestPause::default()),
+                one_shot: true,
+            },
         );
     }
 
@@ -2560,16 +2592,23 @@ impl FaultInjection {
             bound = "one keyed read and removal; guards end before the test-controlled wait"
         )
     )]
-    pub(crate) async fn pause_remote_relay_dispatch_if_armed(&self, domain: &DomainName) {
+    pub(crate) async fn pause_remote_relay_dispatch_if_armed(
+        &self,
+        domain: &DomainName,
+        routed: bool,
+    ) {
         let key = domain.as_str().to_ascii_lowercase();
-        let Some(pause) = self
+        let Some((pause, one_shot)) = self
             .inner
             .remote_relay_dispatch_pauses
             .get(&key)
-            .map(|pause| pause.value().clone())
+            .map(|entry| (entry.pause.clone(), entry.one_shot))
         else {
             return;
         };
+        if one_shot && (!routed || pause.claimed.swap(true, Ordering::AcqRel)) {
+            return;
+        }
         pause.reach();
         pause.wait_until_released().await;
         self.inner.remote_relay_dispatch_pauses.remove(&key);
@@ -2829,10 +2868,10 @@ impl FaultInjection {
     }
 
     fn remote_relay_dispatch_pause(&self, key: &str) -> Arc<TestPause> {
-        let Some(pause) = self.inner.remote_relay_dispatch_pauses.get(key) else {
+        let Some(entry) = self.inner.remote_relay_dispatch_pauses.get(key) else {
             panic!("remote relay dispatch pause for domain '{key}' is not armed");
         };
-        pause.value().clone()
+        entry.pause.clone()
     }
 
     fn owner_relay_fanout_pause(&self, key: &str) -> Arc<TestPause> {

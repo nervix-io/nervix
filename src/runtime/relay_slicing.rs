@@ -13,11 +13,13 @@
     nervix::layer(data_plane, reason = "owns bounded relay re-slicing")
 )]
 
+use std::ops::Range;
+
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{
-    AdmissionError, ChargeReturn, ChargedBytes, Executor, MemoryClass, Reservation,
+    AdmissionError, Charge, ChargeReturn, ChargedBytes, DataKind, Executor, Reservation,
 };
 use nervix_interconnect::{RelayDelivery, RelayPayload};
 use nervix_models::ClusterNodeName;
@@ -43,6 +45,8 @@ use crate::runtime_schema::{
 /// for the batch in parts writes each part into the room the whole body held.
 pub(super) struct OutboundRelayBody<'a> {
     rows: &'a RuntimeRecordBatch,
+    /// Which row of the sender's batch the rows begin at.
+    first_row: usize,
     held: Option<HeldRelayBody>,
 }
 
@@ -61,8 +65,18 @@ pub(super) struct EncodedRelayBody {
 }
 
 impl<'a> OutboundRelayBody<'a> {
+    /// The body of `rows`, a whole batch.
     pub(super) fn new(rows: &'a RuntimeRecordBatch) -> Self {
-        Self { rows, held: None }
+        Self::of_part(rows, 0)
+    }
+
+    /// The body of `rows`, the part of a batch that begins at its row `first_row`.
+    pub(super) fn of_part(rows: &'a RuntimeRecordBatch, first_row: usize) -> Self {
+        Self {
+            rows,
+            first_row,
+            held: None,
+        }
     }
 
     /// The rows the body carries.
@@ -70,9 +84,23 @@ impl<'a> OutboundRelayBody<'a> {
         self.rows
     }
 
+    /// Which rows of the sender's batch the body carries.
+    pub(super) fn range(&self) -> Range<usize> {
+        let end = self
+            .first_row
+            .checked_add(self.rows.batch().num_rows())
+            .assured("a part ends within its batch");
+        self.first_row..end
+    }
+
     /// The relay memory encoding the rows starts from, which a delivery takes for its body.
     pub(super) fn estimate(&self, executor: &Executor) -> u64 {
         self.rows.arrow_ipc_estimate(executor)
+    }
+
+    /// The most relay memory encoding the rows takes, however little of it the batch needs.
+    pub(super) fn bound(&self, executor: &Executor) -> Result<u64, Report<ArrowBodyError>> {
+        self.rows.arrow_ipc_bound(executor)
     }
 
     /// The body this holds for the rows' destinations, when one is held.
@@ -86,11 +114,12 @@ impl<'a> OutboundRelayBody<'a> {
     pub(super) async fn encode_within(
         &self,
         dispatcher: &RemoteDispatcher,
+        executor: &Executor,
         room: Reservation,
     ) -> Result<RelayBodyWrite, Report<ArrowBodyError>> {
         let written = self
             .rows
-            .encode_arrow_ipc_within(dispatcher.executor(), room, RelayRoom::Exact)
+            .encode_arrow_ipc_within(executor, room, RelayRoom::Exact)
             .await?;
         Ok(match written {
             RelayBodyWrite::Written { body, room } => RelayBodyWrite::Written {
@@ -344,7 +373,8 @@ impl RemoteDispatcher {
         let room = course
             .room_back(part_room.returned(), delivery.sequence)
             .await?;
-        let encoding = selected.encode_arrow_ipc_within(self.executor(), room, RelayRoom::Whole);
+        let encoding =
+            selected.encode_arrow_ipc_within(course.channel.executor(), room, RelayRoom::Whole);
         let written = course
             .channel
             .while_producer_lives(encoding)
@@ -357,9 +387,9 @@ impl RemoteDispatcher {
             RelayBodyWrite::Written { body, room } => (body.held_as(&self.held_deliveries), room),
             RelayBodyWrite::Short { needed } => {
                 // A part encodes into no more than the whole body, so this is a part the writer
-                // laid out larger than its batch, which the class had no room for at once.
+                // laid out larger than its batch, which transfer work had no room for at once.
                 let exhausted = AdmissionError::BudgetExhausted {
-                    class: MemoryClass::Relay.as_str(),
+                    class: Charge::Data(DataKind::Transfer).as_str(),
                     requested: needed,
                 };
                 return Err(
@@ -450,7 +480,7 @@ mod description_tests;
 mod tests {
     use std::net::SocketAddr;
 
-    use nervix_execution::{Executor, MemoryClass, OperationLimits};
+    use nervix_execution::{DataKind, Executor, OperationLimits};
     use nervix_interconnect::{
         Envelope, PeerReceiveSettings, RelayAdmissionDecision, TransportOptions,
     };
@@ -552,14 +582,16 @@ mod tests {
         } = prepare(&dispatcher, parts_course, &mut outbound, None).await;
         let whole_bytes = payload.batch_ipc.len();
 
-        // Other work takes every byte the delivery does not hold.
+        // Other work takes every byte transfer work has left.
         let executor = dispatcher.executor();
+        let available = executor
+            .data_limits()
+            .ceiling(DataKind::Transfer)
+            .expect("Data and Transfer Extra fit u64")
+            .saturating_sub(executor.data_memory().total_bytes);
         let others = executor
-            .try_reserve(
-                MemoryClass::Relay,
-                executor.memory(MemoryClass::Relay).available_bytes(),
-            )
-            .expect("the relay budget admits its own free room");
+            .try_reserve(DataKind::Transfer, available)
+            .expect("transfer work admits its own free room");
 
         let mut part_rows = Vec::new();
         timeout(HANG_GUARD, async {
@@ -699,10 +731,7 @@ mod tests {
                 AckOutcome::NoAck("remote delivery ended before admission".to_string())
             );
         }
-        assert_eq!(
-            dispatcher.executor.snapshot().relay_memory.reserved_bytes,
-            0
-        );
+        assert_eq!(dispatcher.executor.snapshot().data.total_bytes, 0);
         runtime.shutdown().await;
     }
 }

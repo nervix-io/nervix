@@ -68,7 +68,10 @@ impl ClientConnection {
     /// of them only to whoever is about to open one, so this asks as an opening does, and a refusal
     /// likewise makes the slot dial the next connection.
     pub(super) fn takes_new_streams(&self) -> bool {
-        if self.retiring.is_cancelled() || self.closed.is_cancelled() {
+        if self.retiring.is_cancelled()
+            || self.draining.is_cancelled()
+            || self.closed.is_cancelled()
+        {
             return false;
         }
         // A connection that would make an opening wait takes it once another stream ended.
@@ -259,28 +262,13 @@ impl ClientConnection {
             let status = response.status();
             let declared = declared_length(response.headers(), response_limit)?;
             if !status.is_success() {
-                use super::control::CAPACITY_NOTICE_HEADER;
-
-                let capacity_notice = status == StatusCode::TOO_MANY_REQUESTS
-                    && headers
-                        .iter()
-                        .any(|(header, value)| *header == CAPACITY_NOTICE_HEADER && *value == "1")
-                    && declared == 0
-                    && response
-                        .headers()
-                        .get(CAPACITY_NOTICE_HEADER)
-                        .is_some_and(|value| value == "1");
                 let message = read_body(
                     &state.executor,
-                    response_class.memory_class(),
+                    response_class.charge(),
                     declared,
                     response.into_body(),
                 )
                 .await?;
-                if capacity_notice {
-                    return Err(Report::new(crate::request::RemoteCapacityReady)
-                        .change_context(TransportError::PoolExhausted));
-                }
                 return Err(Report::new(TransportError::RemoteRejected {
                     status: status.as_u16(),
                     message: String::from_utf8_lossy(message.as_ref()).into_owned(),
@@ -290,7 +278,7 @@ impl ClientConnection {
             // decoding never waits for room behind the answer the caller holds.
             read_body_to_decode(
                 &state.executor,
-                response_class.memory_class(),
+                response_class.charge(),
                 declared,
                 response.into_body(),
             )

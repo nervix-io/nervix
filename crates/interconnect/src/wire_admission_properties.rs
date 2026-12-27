@@ -12,10 +12,8 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::Entropy;
 use nervix_execution::{AdmissionError, CpuSemaphore, ExecutionError, Executor};
 
-use crate::{
-    PoolClass, TransportError,
-    request::{RemoteRequestFailure, ResponseEnvelope},
-};
+use super::{JointAnswer, JointRequestNumber};
+use crate::{PoolClass, TransportError, request::RemoteRequestFailure};
 
 #[test]
 fn bolero_receive_admission_outcomes_preserve_every_field() {
@@ -33,7 +31,7 @@ fn bolero_receive_admission_outcomes_preserve_every_field() {
             let requested = capacity
                 .checked_add(1)
                 .assured("one byte above a u32 budget fits u64");
-            let memory = class.memory_class().as_str();
+            let memory = class.charge().as_str();
             // Semaphore labels are diagnostic; dispatch supplies the traffic class separately.
             let cpu = CpuSemaphore::DataPath.as_str();
             let failures = [
@@ -86,14 +84,13 @@ fn bolero_receive_admission_outcomes_preserve_every_field() {
                 for (failure, status) in outcomes {
                     nervix_primitives::task::consume_budget().await;
                     assert_eq!(failure.status(), status);
-                    let expected = ResponseEnvelope {
-                        class,
-                        request: "fetch_state_checkpoint".to_owned(),
+                    let expected = JointAnswer {
+                        number: JointRequestNumber::FIRST,
                         result: Err(failure),
                     };
                     let encoded = super::encode_rkyv(
                         &executor,
-                        class.memory_class(),
+                        class.charge(),
                         class.control_body_limit(&executor),
                         expected.clone(),
                     )
@@ -101,20 +98,20 @@ fn bolero_receive_admission_outcomes_preserve_every_field() {
                     .assured("the bounded current refusal encodes");
                     let decoding = executor
                         .try_reserve(
-                            class.memory_class(),
+                            class.charge(),
                             u64::try_from(encoded.len())
                                 .assured("the bounded refusal's length fits u64"),
                         )
                         .assured("the class has room to decode the refusal");
                     let (actual, charge) =
-                        super::decode_rkyv_within::<ResponseEnvelope>(&executor, encoded, decoding)
+                        super::decode_rkyv_within::<JointAnswer>(&executor, encoded, decoding)
                             .await
                             .assured("the current refusal decodes")
                             .into_parts();
                     assert_eq!(actual, expected);
                     drop(actual);
                     drop(charge);
-                    assert_eq!(executor.memory(class.memory_class()).reserved_bytes, 0);
+                    assert_eq!(executor.reserved(class.charge()), 0);
                 }
             });
         });

@@ -24,6 +24,7 @@ public final class Cluster {
     public final String password = System.getenv("NERVIX_PROBE_PASSWORD");
     public final String[] seeds = System.getenv("NERVIX_SUITE_SEEDS").split(",");
     public final Path backups = Path.of(System.getenv("NERVIX_SUITE_BACKUP_DIRECTORY"));
+    public final Path onnxFixtures = Path.of(System.getenv("NERVIX_SUITE_ONNX_DIRECTORY"));
     public final byte[] authority;
 
     public Cluster() throws IOException {

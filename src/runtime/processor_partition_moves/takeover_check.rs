@@ -259,7 +259,12 @@ fn resolve_claimant_target(
         Some(KeyPartitionTarget::Known(target)) if target != transition.unit => {
             ClaimantTarget::Ask(target)
         }
-        Some(KeyPartitionTarget::Known(_)) | None => ClaimantTarget::WakeNow,
+        Some(KeyPartitionTarget::Given(given)) if given.claimant != transition.unit => {
+            ClaimantTarget::Ask(given.claimant)
+        }
+        Some(KeyPartitionTarget::Known(_) | KeyPartitionTarget::Given(_)) | None => {
+            ClaimantTarget::WakeNow
+        }
         Some(KeyPartitionTarget::Unknown) => {
             match runtime.branch_partition_views_claimants_for_incarnation(
                 domain,

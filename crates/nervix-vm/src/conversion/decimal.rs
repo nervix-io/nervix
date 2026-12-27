@@ -203,14 +203,15 @@ fn decimal_value(unscaled: i256, digits: DecimalDigits) -> DecimalValue {
 }
 
 /// Converts values of some digits to the `F64` closest to each, prepared once for every value.
-struct ClosestFloat {
+#[derive(Debug, Clone, Copy)]
+pub struct ClosestFloat {
     digits: DecimalDigits,
     /// How many units of the last digit make one, where an `F64` holds that number exactly.
     units_of_one: Option<f64>,
 }
 
 impl ClosestFloat {
-    fn new(digits: DecimalDigits) -> Self {
+    pub fn new(digits: DecimalDigits) -> Self {
         Self {
             digits,
             units_of_one: f64::EXACT_POWERS_OF_TEN
@@ -223,13 +224,26 @@ impl ClosestFloat {
     ///
     /// An `F64` holds the units of most amounts exactly, and the units of one as well. Dividing one
     /// by the other rounds once, to the closest `F64`. Any other value is read from its text.
-    fn convert(&self, unscaled: i256) -> Option<f64> {
+    pub fn convert(&self, unscaled: i256) -> Option<f64> {
         if let Some(units_of_one) = self.units_of_one
             && let Some(units) = exact_float(unscaled)
         {
             return Some(units / units_of_one);
         }
         f64::read_text(&decimal_value(unscaled, self.digits).to_string()).ok()
+    }
+
+    /// The finite `F64` closest to a valid decimal's 256-bit unscaled value.
+    #[inline]
+    pub fn convert_f64(&self, unscaled: i256) -> f64 {
+        self.convert(unscaled)
+            .assured("every valid 76-digit decimal lies within F64's normal range")
+    }
+
+    /// The finite `F64` closest to a valid 128-bit decimal's unscaled value.
+    #[inline]
+    pub fn convert_i128(&self, unscaled: i128) -> f64 {
+        self.convert_f64(i256::from_i128(unscaled))
     }
 }
 

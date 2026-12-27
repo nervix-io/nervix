@@ -62,7 +62,7 @@ impl Runtime {
             nervix_primitives::task::consume_budget().await;
             let installation = self.inner.schedule_application.lock().await;
             if self.inner.executions.contains_key(domain) {
-                self.verify_local_handoff_schedule(domain, unit, expected)?;
+                self.verify_local_forced_recovery_schedule(domain, unit, expected)?;
                 return self.ownership_handoff_scheduled_node(domain, &unit.node);
             }
             #[cfg(feature = "testing")]

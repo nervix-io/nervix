@@ -729,7 +729,7 @@ resubmitting an outcome that might already have produced output.
 | Unaccepted addresses | No task: a listening socket at a chosen loopback address and the one connection that fills its accept queue, so the kernel drops every later handshake. The scenario world owns both until the scenario ends | `tests/common/unaccepted_address.rs` |
 | Backup cut holds | No harness task: the fault injector's lease, committed-pause, drain or capture gate holds each backup cut that reaches it on that cut's own task in the node, and its pause-application gate holds each node's wait for the cluster to ready a revision that pauses the domain on the task applying that revision, until the scenario releases the gate or for the duration the scenario timed from each arrival. Its copy gate holds one named node, on the task that answers its capture request, after it knows which state to read and before it reads any, until a step lets the node copy | `src/fault_injection/backup_cut.rs`, driven by the backup steps in `tests/backup/mod.rs`, `tests/backup/wait.rs` and `tests/backup/copy_order.rs` |
 | Ingestor intake pauses | No harness task: the fault injector holds the loop of an ingestor the scenario named, on the loop's own task and once, between what the loop read and its host's intake. A step releases it, and teardown releases every pause before it stops the nodes, because a node's shutdown waits for what the loop read | `src/fault_injection/ingestor_intake_pause.rs`, driven by the steps in `tests/ingestor_intake.rs` |
-| Held applications | No harness task: a node's state machine holds back one committed entry the scenario named, a licensing write or the admission or outcome of a command, and every entry after it, on the node's own application task. A step releases it, and teardown releases every held application before it stops the nodes | `crates/consensus/src/application_hold.rs`, driven through `src/fault_injection/consensus.rs` by the steps in `tests/licensing.rs` and `tests/scenarios.rs` |
+| Held applications | No harness task: a node's state machine holds back one committed entry the scenario named, a licensing write, the admission or outcome of a command, or the publication or readiness of the WASM reset a command requested, and every entry after it, on the node's own application task. A step releases it, and teardown releases every held application before it stops the nodes | `crates/consensus/src/application_hold.rs`, driven through `src/fault_injection/consensus.rs` by the steps in `tests/licensing.rs` and `tests/scenarios.rs` |
 | Iceberg staging file removal holds | No harness task: the fault injector's hold for a named Iceberg emitter holds the first removal of the staging files of a commit its catalog applied, on the emitter's own task in whichever node opened it, once the commit has acknowledged its rows and kept its report. The hold lasts until the host ends that commit there, as a drop does, or teardown releases every hold before it stops the nodes | `crates/connectors/iceberg/src/table/staging_removal_hold.rs`, driven through `src/fault_injection/iceberg_staging_removal.rs` by the steps in `tests/iceberg_delivery/mod.rs` |
 | Replica acknowledgement holds | No harness task: the fault injector holds every acknowledgement one named node returns to another for the runtime state it copied, before it is sent and on the replica's own task or the one that sends it. A step releases them and lets every later one pass, and the hold also observes that one ended undelivered. Teardown releases every hold before it stops the nodes, because a replica task that acknowledges inside its own loop ends only once the acknowledgement was sent or its owner left | `src/fault_injection/replica_acknowledgement_hold.rs`, driven by the steps in `tests/scenarios.rs` |
 | Replica request delays | No harness task: the fault injector holds back every question, or every fetch, that one named replica sends about one kind of runtime state, for the duration a step armed, on the task that serves the request in the node that is asked. Each wait ends with that duration, so teardown has nothing to release | `src/fault_injection/replica_copy_delays.rs`, driven by the steps in `tests/backup/snapshot_receive.rs` |
@@ -2530,8 +2530,8 @@ expiration, and the exact recreated keys and payloads on one- and three-node clu
 belong to the fixture and its observations; product retention and deadline policies keep their own
 contracts.
 
-The remote materialized reuse scenario requires the generator node's relay memory to read zero while
-that node retains the generation it reuses. Relay memory is a node-wide class: a delivery the node
+The remote materialized reuse scenario requires the generator node's work in motion to read zero
+while that node retains the generation it reuses. The node's total is node-wide: a delivery the node
 sends keeps its encoded body charged until the receiving owner admits it and its record storage
 until the outcomes of its records return, and a fan-out grant the node issues for one of its
 sessions' subscriptions reserves the body, the largest decoded batch and decode scratch. While the
@@ -2539,9 +2539,9 @@ generator delivered each 100-millisecond occurrence to an output relay on anothe
 200-millisecond poll read zero only between two deliveries, and a loaded runner can stretch each
 delivery until no poll falls between them. The scenario therefore makes the node idle before it
 reads the gauge: the output relay is relocated onto the generator's node, its last subscription is
-deleted, and the source owner fills its relay memory so that it refuses every relay grant, which
-keeps any delivery the generator's node still sends charged. Zero is then the steady state unless
-something retains relay memory, and the scenario also requires the retained generation's charge in
+deleted, and the source owner fills its Data so that it refuses every relay grant, which keeps any
+delivery the generator's node still sends charged. Zero is then the steady state unless something
+retains work in motion, and the scenario also requires the retained generation's charge in
 `state_read_cache`. The 30-second waits and the five complete observations of each round are
 unchanged.
 
@@ -3750,7 +3750,7 @@ The front also serves a second token endpoint, `{{kafka_unexplained_token_url}}`
 admitted clients. It issues an admitted client the same token, and refuses any other client with
 an error body whose first byte is a zero byte, so the refusal's text is empty. A scenario admits
 its client only after it has started against that endpoint, to show that a client reports a
-refusal that gives no reason and signs in by itself, without `ALTER CLIENT`, once it is admitted.
+refusal that gives no reason and signs in by itself, without `ALTER KAFKA CLIENT`, once it is admitted.
 
 The attached- and detached-window Kafka acknowledgement scenarios create their input topic before
 `START` and observe the consumer group's membership and the ingestor's readiness before injecting

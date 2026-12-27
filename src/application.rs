@@ -195,6 +195,7 @@ mod node_settings;
 mod observability_http;
 mod observation;
 mod operation;
+mod owed_request;
 mod ownership_handoff;
 mod ownership_hold;
 mod partition_transition;
@@ -314,6 +315,10 @@ pub struct Application {
     pub detection: NodeDetection,
     #[builder(default)]
     pub cpu_detection: crate::capacity::CpuDetection,
+    /// Detects the node's memory from its host unless the composition root supplies what the
+    /// platform reported.
+    #[builder(default)]
+    pub memory_detection: crate::capacity::MemoryDetection,
     #[builder(default)]
     #[doc(hidden)]
     pub fault_injection: ConfiguredFaultInjection,
@@ -438,6 +443,7 @@ impl Application {
             temp_dir: &temp_dir,
             dns: &dns_configuration,
             cpu_detection: self.cpu_detection,
+            memory_detection: self.memory_detection,
             detection: &self.detection,
             shutdown: &shutdown_coordinator,
         }
@@ -2618,11 +2624,6 @@ impl Application {
                                 runtime_for_interconnect.apply_remote_ack(&message.peer_node_id, ack).await;
                             }
                             Envelope::Control(ControlEnvelope::Terminate) => {}
-                            Envelope::Control(
-                                ControlEnvelope::Request(_) | ControlEnvelope::Response(_),
-                            ) => {
-                                unreachable!("typed requests are consumed by the interconnect")
-                            }
                             Envelope::Control(ControlEnvelope::StateReplicationAck(ack)) => {
                                 let placement = match crate::runtime::RuntimeStatePlacement::from_remote(
                                     ack.placement,

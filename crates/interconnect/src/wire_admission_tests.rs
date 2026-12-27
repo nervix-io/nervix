@@ -125,7 +125,7 @@ async fn a_nested_decode_waits_for_its_whole_charge_holding_nothing() {
         .assured("the rest of the class is held");
     let mut decoding = Box::pin(super::decode_rkyv_payload::<RequestEnvelope>(
         &executor,
-        MemoryClass::Bulk,
+        MemoryClass::Bulk.into(),
         bytes,
     ));
     assert!(
@@ -185,7 +185,7 @@ async fn nested_decode_cancellation_keeps_its_own_input_charge() {
         .assured("the caller owns the outer envelope");
     let mut decoding = Box::pin(super::decode_rkyv_payload::<RequestEnvelope>(
         &executor,
-        MemoryClass::Bulk,
+        MemoryClass::Bulk.into(),
         bytes,
     ));
     assert!(decoding.as_mut().now_or_never().is_none());
@@ -211,7 +211,7 @@ async fn nested_decode_cancellation_keeps_its_own_input_charge() {
     assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
     let (value, charge) = super::decode_rkyv_payload::<RequestEnvelope>(
         &executor,
-        MemoryClass::Bulk,
+        MemoryClass::Bulk.into(),
         rkyv::to_bytes::<rkyv::rancor::Error>(&request())
             .assured("the current fixture serializes")
             .to_vec(),
@@ -232,8 +232,6 @@ async fn nested_decode_cancellation_keeps_its_own_input_charge() {
 #[cfg(not(feature = "shuttle"))]
 #[nervix_primitives::test]
 async fn a_held_data_path_semaphore_holds_large_frames_encoding_and_decoding_back_until_it_frees() {
-    use crate::request::ResponseEnvelope;
-
     let executor = one_place_executor();
     let (release, held) = nervix_primitives::sync::blocking::mpsc::channel::<()>();
     let occupier = executor.clone();
@@ -282,18 +280,14 @@ async fn a_held_data_path_semaphore_holds_large_frames_encoding_and_decoding_bac
     let request_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&request())
         .assured("the current fixture envelope serializes")
         .to_vec();
-    let response = || ResponseEnvelope {
-        class: PoolClass::Bulk,
-        request: "fetch_state_snapshot".to_owned(),
-        result: Ok(payload()),
-    };
+    let response = answer;
     let response_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&response())
         .assured("the current fixture envelope serializes")
         .to_vec();
 
     let mut request_encoding = std::pin::pin!(super::encode_rkyv(
         &executor,
-        MemoryClass::Bulk,
+        MemoryClass::Bulk.into(),
         1024 * 1024,
         request(),
     ));
@@ -304,14 +298,14 @@ async fn a_held_data_path_semaphore_holds_large_frames_encoding_and_decoding_bac
         request_room,
     ));
     let (response_input, response_room) = charged(response_bytes);
-    let mut response_decoding = std::pin::pin!(super::decode_rkyv_within::<ResponseEnvelope>(
+    let mut response_decoding = std::pin::pin!(super::decode_rkyv_within::<super::JointAnswer>(
         &executor,
         response_input,
         response_room,
     ));
     let mut response_encoding = std::pin::pin!(super::encode_rkyv(
         &executor,
-        MemoryClass::Bulk,
+        MemoryClass::Bulk.into(),
         1024 * 1024,
         response(),
     ));
@@ -348,8 +342,7 @@ async fn a_held_data_path_semaphore_holds_large_frames_encoding_and_decoding_bac
     assert!(!encoded_request.is_empty());
     assert!(!encoded.is_empty());
     assert_eq!(decoded_request.value.request, request().request);
-    assert_eq!(decoded.value.request, response().request);
-    assert_eq!(decoded.value.result, response().result);
+    assert_eq!(decoded.value, response());
     occupying
         .await
         .assured("the occupying job's supervisor is joined")
@@ -437,10 +430,9 @@ impl HeldDataPath {
     }
 }
 
-fn answer() -> crate::request::ResponseEnvelope {
-    crate::request::ResponseEnvelope {
-        class: PoolClass::Bulk,
-        request: "fetch_state_snapshot".to_owned(),
+fn answer() -> super::JointAnswer {
+    super::JointAnswer {
+        number: super::JointRequestNumber::FIRST,
         result: Ok(payload()),
     }
 }
@@ -453,14 +445,10 @@ async fn assert_complete_answer(executor: &Executor, encoded: ChargedBytes) {
             u64::try_from(encoded.len()).assured("an encoded answer's length fits u64"),
         )
         .assured("the class has room to decode the answer");
-    let decoded =
-        super::decode_rkyv_within::<crate::request::ResponseEnvelope>(executor, encoded, decoding)
-            .await
-            .assured("an encoded answer decodes once its class has room");
-    let decoded = decoded.into_value();
-    assert_eq!(decoded.class, answer().class);
-    assert_eq!(decoded.request, answer().request);
-    assert_eq!(decoded.result, answer().result);
+    let decoded = super::decode_rkyv_within::<super::JointAnswer>(executor, encoded, decoding)
+        .await
+        .assured("an encoded answer decodes once its class has room");
+    assert_eq!(decoded.into_value(), answer());
 }
 
 /// The bulk class held full but for one message's first charge: an encoding starts within it, finds
@@ -488,7 +476,7 @@ async fn an_ended_exchange_ends_its_answers_wait_for_room() {
     let (end, ended) = nervix_primitives::sync::oneshot::channel::<()>();
     let mut encoding = std::pin::pin!(super::encode_answer(
         &executor,
-        MemoryClass::Bulk,
+        MemoryClass::Bulk.into(),
         1024 * 1024,
         answer(),
         async move {
@@ -532,7 +520,7 @@ async fn an_answer_takes_the_room_once_it_frees() {
     let held = hold_all_but_a_first_charge(&executor);
     let mut encoding = std::pin::pin!(super::encode_answer(
         &executor,
-        MemoryClass::Bulk,
+        MemoryClass::Bulk.into(),
         1024 * 1024,
         answer(),
         std::future::pending(),
@@ -564,7 +552,7 @@ async fn an_ended_exchange_ends_its_answers_wait_for_a_permit() {
     let (end, ended) = nervix_primitives::sync::oneshot::channel::<()>();
     let mut encoding = std::pin::pin!(super::encode_answer(
         &executor,
-        MemoryClass::Bulk,
+        MemoryClass::Bulk.into(),
         1024 * 1024,
         answer(),
         async move {
@@ -612,7 +600,7 @@ async fn an_answer_takes_the_permit_once_it_frees() {
     let full = HeldDataPath::hold(&executor).await;
     let mut encoding = std::pin::pin!(super::encode_answer(
         &executor,
-        MemoryClass::Bulk,
+        MemoryClass::Bulk.into(),
         1024 * 1024,
         answer(),
         std::future::pending(),
@@ -680,13 +668,11 @@ async fn a_large_answers_decoding_waits_for_a_data_path_permit_and_is_decoded_wh
         .split(length)
         .assured("a charge splits at a size it holds");
     let full = HeldDataPath::hold(&executor).await;
-    let mut decoding = std::pin::pin!(
-        super::decode_rkyv_within::<crate::request::ResponseEnvelope>(
-            &executor,
-            ChargedBytes::from_owned(bytes, input),
-            room,
-        )
-    );
+    let mut decoding = std::pin::pin!(super::decode_rkyv_within::<super::JointAnswer>(
+        &executor,
+        ChargedBytes::from_owned(bytes, input),
+        room,
+    ));
     assert!(
         decoding.as_mut().now_or_never().is_none(),
         "a held permit holds a large answer's decoding back"
@@ -696,8 +682,7 @@ async fn a_large_answers_decoding_waits_for_a_data_path_permit_and_is_decoded_wh
         .await
         .assured("the answer is decoded once the permit frees")
         .into_value();
-    assert_eq!(decoded.request, answer().request);
-    assert_eq!(decoded.result, answer().result);
+    assert_eq!(decoded, answer());
 }
 
 #[cfg(not(feature = "shuttle"))]
@@ -741,7 +726,7 @@ fn shuttle_an_answer_waiting_for_a_permit_ends_with_its_exchange_or_takes_the_fr
         let encoding = nervix_primitives::task::spawn(async move {
             super::encode_answer(
                 &executor,
-                MemoryClass::Bulk,
+                MemoryClass::Bulk.into(),
                 1024 * 1024,
                 answer(),
                 async move {
@@ -847,7 +832,7 @@ fn shuttle_a_received_body_waiting_for_a_permit_ends_with_its_exchange_or_takes_
     }
 
     async fn received(executor: &Executor) -> ReceivedBody {
-        let bytes = super::encode_rkyv(executor, MemoryClass::Bulk, 1024 * 1024, answer())
+        let bytes = super::encode_rkyv(executor, MemoryClass::Bulk.into(), 1024 * 1024, answer())
             .await
             .assured("an idle executor encodes the answer");
         let decoding = executor
@@ -863,7 +848,7 @@ fn shuttle_a_received_body_waiting_for_a_permit_ends_with_its_exchange_or_takes_
     /// What a decoding reports: the decoded answer, nothing when the exchange ended first, or the
     /// transport's failure.
     type DecodingOutcome = Result<
-        Option<super::Decoded<crate::request::ResponseEnvelope>>,
+        Option<super::Decoded<super::JointAnswer>>,
         error_stack::Report<crate::TransportError>,
     >;
 
@@ -884,7 +869,7 @@ fn shuttle_a_received_body_waiting_for_a_permit_ends_with_its_exchange_or_takes_
                         .discarded("a decoding that finished first stops waiting for the end");
                     Ok(())
                 },
-                super::decode_rkyv_within::<crate::request::ResponseEnvelope>(
+                super::decode_rkyv_within::<super::JointAnswer>(
                     &executor,
                     body.bytes,
                     body.decoding,
@@ -942,10 +927,7 @@ fn shuttle_a_received_body_waiting_for_a_permit_ends_with_its_exchange_or_takes_
                 .assured("the decoding task is joined")
                 .assured("neither a freed permit nor an ended exchange is a failure");
             if let Some(decoded) = outcome {
-                let decoded = decoded.into_value();
-                assert_eq!(decoded.class, answer().class);
-                assert_eq!(decoded.request, answer().request);
-                assert_eq!(decoded.result, answer().result);
+                assert_eq!(decoded.into_value(), answer());
             }
             // The end of an exchange can find the decoding's job already holding the permit.
             // Dropping the decoding cannot stop a running job: it finishes its bounded decoding and
@@ -1018,7 +1000,7 @@ async fn an_encoding_that_outgrows_a_full_class_waits_for_room_and_completes() {
     };
     let encoder = executor.clone();
     let encoding = nervix_primitives::task::spawn(async move {
-        super::encode_rkyv(&encoder, MemoryClass::Bulk, 1024 * 1024, envelope).await
+        super::encode_rkyv(&encoder, MemoryClass::Bulk.into(), 1024 * 1024, envelope).await
     });
     // The first attempt is granted its charge and runs inline, then gives the charge back to wait
     // for a larger one.
@@ -1060,7 +1042,7 @@ async fn an_encoding_that_outgrows_a_full_class_waits_for_room_and_completes() {
 async fn an_encoding_past_its_operations_limit_fails_with_that_limit_as_its_cause() {
     let executor = Executor::default();
     let limit = PAYLOAD_BYTES;
-    let failure = super::encode_rkyv(&executor, MemoryClass::Bulk, limit, request())
+    let failure = super::encode_rkyv(&executor, MemoryClass::Bulk.into(), limit, request())
         .await
         .err()
         .assured("an envelope is longer than the payload it carries");

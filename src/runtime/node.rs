@@ -105,11 +105,26 @@ pub(in crate::runtime) struct RuntimeInner {
         Arc<parametrizer_partition::ParametrizerPartitionService>,
         RandomState,
     >,
+    /// One parametrizer-wide branch-removal and partition-replacement signal per parametrizer on
+    /// this node, shared across every partition service of that parametrizer and every entry-point
+    /// route that follows it.
+    pub(in crate::runtime) parametrizer_branch_changes: DashMap<
+        (DomainName, ParametrizerName),
+        Arc<parametrizer_partition::ParametrizerBranchChanges>,
+        RandomState,
+    >,
     /// A prepared revision keeps the previous epoch's service available until the cluster
     /// activates the revision. Old source tasks can still route records during that interval.
     pub(in crate::runtime) previous_parametrizer_partitions: DashMap<
         (DomainNodeUnitRef, nervix_models::PartitionEpochNumber),
         Arc<parametrizer_partition::ParametrizerPartitionService>,
+        RandomState,
+    >,
+    /// Unplaced or unacknowledged route input carried across an in-place swap of an ingestor or
+    /// reingestor unit, keyed by the route itself rather than by branch.
+    pub(in crate::runtime) carried_route_items: DashMap<
+        branch_runtime::CarriedRouteKey,
+        std::collections::VecDeque<branch_runtime::CarriedRouteItem>,
         RandomState,
     >,
     /// Distinguishes place requests from this node if its entry point is cancelled while waiting.
@@ -136,13 +151,23 @@ pub(in crate::runtime) struct RuntimeInner {
     pub(in crate::runtime) test_installed_schedule: Mutex<crate::registry::InstalledSchedule>,
     pub(in crate::runtime) domain_instantiation_errors: DashMap<DomainName, String, RandomState>,
     pub(in crate::runtime) domains: DashMap<DomainName, RuntimeDomainState, RandomState>,
+    /// Lock-free publication of each installed domain's committed lifecycle status, kept in sync
+    /// with `domains` by `sync_committed_domains` so recurring data-plane reads observe domain
+    /// stops without locking `domains`.
+    pub(in crate::runtime) domain_statuses: domain_execution::DomainStatuses,
     /// How many times this node has installed the committed domain states since it started. An
     /// installation advances it only once every domain it inserts, updates or removes is in place,
     /// so a reader woken by the count finds those domains.
     pub(in crate::runtime) domain_status_changed: watch::Sender<u64>,
+    /// Advances whenever this node announces an installed execution revision for any domain, so
+    /// recurring data-plane reads subscribe to routing changes without locking `domains`.
+    pub(in crate::runtime) installed_routing_revisions: watch::Sender<u64>,
     /// Whether this node still admits new work. A terminating node closes it once, and ingestors
     /// and generators observe the change.
     pub(in crate::runtime) local_intake: watch::Sender<LocalIntake>,
+    /// Every unit held by the node's local drain, which closes its intake for good.
+    pub(in crate::runtime) local_drain_quiesce:
+        nervix_primitives::sync::blocking::OnceLock<Vec<nervix_execution::QuiesceEngagement>>,
     /// Whether this node still serves, or saves what it holds to stop, and then which domains go on
     /// elsewhere. Once a stopping node marks it, every domain clock the node holds, or creates
     /// afterwards, reads as stopping.
@@ -294,6 +319,9 @@ pub(in crate::runtime) struct RuntimeInner {
         DashMap<DomainNodeUnitRef, ActivatedRuntimeStateHandoff, RandomState>,
     pub(in crate::runtime) prepared_forced_runtime_state_recoveries:
         DashMap<DomainNodeUnitRef, PreparedForcedRuntimeStateRecovery, RandomState>,
+    /// Per-unit synchronization between replica confirmations and the copy selection that a
+    /// forced takeover will install. Every state of a unit shares its gate.
+    pub(in crate::runtime) replica_acknowledgement_gates: ReplicaAcknowledgementGates,
     /// The newest rejected round by leader term and coordinator sequence. The automatic scheduler
     /// prepares one round at a time. A later rejection fences delayed preparations from earlier
     /// rounds, while deletion always compares the exact preparation for a unit.
@@ -312,6 +340,9 @@ pub(in crate::runtime) struct RuntimeInner {
     /// starts and withdraws it when it ends; claimants and observers read it. No record path
     /// reaches it.
     pub(in crate::runtime) partition_holdings: super::partition_holdings::PartitionHoldingsRegistry,
+    /// The units that a swap running now ends because the cluster took them from this node. The swap
+    /// names them, and input reads it that waits in such a unit until its key has moved.
+    pub(in crate::runtime) units_taken_away: super::units_taken_away::UnitsTakenAway,
     #[cfg_attr(
         nervix_lint,
         expect(

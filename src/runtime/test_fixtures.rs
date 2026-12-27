@@ -14,6 +14,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
     num::NonZeroUsize,
 };
 
@@ -88,6 +89,15 @@ pub(super) fn scheduled_unit_without_reads(
 ) -> ScheduledNodeTask {
     let (reads, _unread) =
         mpsc::channel(crate::runtime::processor_branch_task::PROCESSOR_UNIT_READ_CAPACITY);
+    scheduled_unit(commands, reads, task)
+}
+
+/// A processor unit's scheduled handle around `commands`, `reads` and `task`.
+pub(super) fn scheduled_unit(
+    commands: mpsc::Sender<ProcessorNodeCommand>,
+    reads: mpsc::Sender<crate::runtime::processor_branch_task::ProcessorUnitRead>,
+    task: JoinHandle<()>,
+) -> ScheduledNodeTask {
     let (_restoring, restore) = watch::channel(UnitRestore::Finished);
     let (course, _unit) = watch::channel(UnitCourse::RunsOn);
     let (tenure, _unit) = watch::channel(UnitTenure::Stays);
@@ -419,7 +429,7 @@ pub(super) fn branch_lifecycle_snapshot(
     PersistedRuntimeStateEntry {
         lineage: nervix_models::CheckpointLineage::new(0),
         lsm,
-        payload: encode_branch_lru_snapshot(&entries)
+        payload: encode_branch_lru_snapshot(&entries, None)
             .expect("a current branch lifecycle checkpoint encodes"),
     }
 }
@@ -542,10 +552,23 @@ pub(super) async fn attach_loopback_cluster_over(
     node_id: &ClusterNodeName,
     interconnect: Transport,
 ) -> ClusterNodeIncarnation {
+    let cluster = start_loopback_member(node_id, &interconnect, None).await;
+    let incarnation = cluster.local_incarnation();
+    runtime.attach_remote_dispatcher(Arc::new(cluster), interconnect);
+    incarnation
+}
+
+/// Starts `node_id` as a member of the loopback cluster that the member listening at `seed` belongs
+/// to, or of one of its own without a seed. It gossips over `interconnect`, its transport.
+pub(super) async fn start_loopback_member(
+    node_id: &ClusterNodeName,
+    interconnect: &Transport,
+    seed: Option<SocketAddr>,
+) -> crate::cluster::ClusterHandle {
     // Nothing serves gRPC or the web console in a runtime test. Gossip only announces these
     // addresses, so they name the interconnect listener.
     let interconnect_addr = interconnect.local_addr();
-    let cluster = crate::cluster::start_cluster(crate::cluster::ClusterSettings {
+    crate::cluster::start_cluster(crate::cluster::ClusterSettings {
         cluster_id: "test".to_string(),
         node_id: node_id.clone(),
         grpc_listen_addr: interconnect_addr,
@@ -556,7 +579,7 @@ pub(super) async fn attach_loopback_cluster_over(
             interconnect_addr,
         ),
         interconnect_advertise_addr: interconnect_addr.into(),
-        bootstrap_host: None,
+        bootstrap_host: seed.map(|seed| seed.to_string()),
         recovered_members: Default::default(),
         interconnect: interconnect.clone(),
         membership: crate::cluster::MembershipSettings::default(),
@@ -565,10 +588,25 @@ pub(super) async fn attach_loopback_cluster_over(
         fault_injection: Default::default(),
     })
     .await
-    .expect("a loopback cluster of one node should start");
-    let incarnation = cluster.local_incarnation();
-    runtime.attach_remote_dispatcher(Arc::new(cluster), interconnect);
-    incarnation
+    .expect("a member of a loopback cluster should start")
+}
+
+/// Tells the node of `sender` that the committed record of `receiver`'s node takes no relay batch
+/// whose body is longer than `relay_batch_bytes`.
+pub(super) fn commit_relay_batch_bound(
+    sender: &Transport,
+    receiver: &Transport,
+    relay_batch_bytes: u64,
+) {
+    let node = receiver.node_id().clone();
+    let mut bounds = receiver.local_receive_bounds();
+    bounds.relay_batch_bytes =
+        std::num::NonZeroU64::new(relay_batch_bytes).expect("a committed bound is not zero");
+    let mut record = nervix_arbitrary::Arbitrary::new(&[], nervix_arbitrary::Domain::Vocabulary)
+        .node_capability_record();
+    record.identity = ClusterNodeIdentity::new(node.clone(), ClusterNodeIncarnation::new(1));
+    record.capabilities.receive = bounds;
+    sender.publish_peer_capabilities(&BTreeMap::from([(node, record)]));
 }
 
 /// Makes each of two loopback transports dial the other, as membership does for the nodes of one
@@ -614,7 +652,9 @@ impl RelayOffers {
     /// The newest revision offered since this was last asked, or `None` when nothing newer was.
     pub(super) fn newest(&mut self) -> Option<u64> {
         let mut newest = None;
-        while let AnnouncerStep::Offer { revision, .. } = self.announcer.next(&self.replicas) {
+        while let AnnouncerStep::Offer { revision, .. } =
+            self.announcer.next(|| self.replicas.clone())
+        {
             newest = Some(revision);
         }
         // An announcement ends once nobody is left to offer it to.
@@ -641,9 +681,19 @@ impl RestingOwner {
         domain: &DomainName,
         parametrizer: &ParametrizerName,
     ) -> Self {
+        Self::of_partition(runtime, domain, parametrizer, Unit::SINGLE).await
+    }
+
+    /// Holds the partition `unit` of `parametrizer` and copies its owner's registry, as the leader
+    /// of the move asks this node to.
+    pub(super) async fn of_partition(
+        runtime: &Runtime,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        unit: Unit,
+    ) -> Self {
         let partition = NodeRef::new(ModelKind::Parametrizer, ModelName::from(parametrizer));
-        let targets =
-            EntityGateTargets::Units(vec![NodeUnitRef::new(partition.clone(), Unit::SINGLE)]);
+        let targets = EntityGateTargets::Units(vec![NodeUnitRef::new(partition.clone(), unit)]);
         let coordination = CoordinationIdentity::new(named("node-1"), 1, 1);
         let held = runtime.freeze_drained_ownership_handoff(&coordination, domain, &[], &targets);
         assert!(
@@ -651,7 +701,7 @@ impl RestingOwner {
             "no relay feeds a parametrizer, so its hold has nothing to wait for"
         );
         runtime
-            .copy_parametrizer_partition_for_move(&coordination, domain, &partition, Unit::SINGLE)
+            .copy_parametrizer_partition_for_move(&coordination, domain, &partition, unit)
             .await
             .expect("the move holds the partition it copies");
         Self {
@@ -1260,14 +1310,15 @@ pub(super) async fn wasm_input_for_records(
     let batch = super::RelayRecordBatch::from_messages(Arc::clone(schema), messages)
         .expect("test relay batch must build");
     let mut next_token = 1;
-    wasm_envelope_from_relay_batch(
+    let input = wasm_envelope_from_relay_batch(
         &Executor::default(),
         &SharedRemoteAckTiming::default(),
         &batch,
         &mut next_token,
     )
     .await
-    .expect("WASM input envelope must build")
+    .expect("WASM input envelope must build");
+    (input.envelope, input.ack_map)
 }
 
 pub(super) async fn wasm_input_for_values(
@@ -1930,6 +1981,7 @@ fn install_test_execution(
             endpoint_routes: HashMap::default(),
             node_tasks: HashMap::default(),
             units_run_on_since: None,
+            units_rest_since: None,
             emitter_tasks: HashMap::default(),
             generator_tasks: HashMap::default(),
             reingestor_tasks: HashMap::default(),
@@ -2028,6 +2080,17 @@ pub(super) fn single_unit_base(scheduled: &ScheduledDomain, node: &NodeRef) -> [
         .base(&NodeUnitRef::new(node.clone(), Unit::SINGLE))
 }
 
+/// What a forced recovery of the single unit of `node` is prepared against while `scheduled` is
+/// committed.
+pub(super) fn single_unit_forced_recovery_base(
+    scheduled: &ScheduledDomain,
+    node: &NodeRef,
+) -> [u8; 32] {
+    crate::registry::OwnershipFingerprints::of(scheduled)
+        .assured("the fixture schedule has ownership fingerprints")
+        .forced_recovery_base(&NodeUnitRef::new(node.clone(), Unit::SINGLE))
+}
+
 /// What a handoff of the single unit of `node` that commits `scheduled` leaves committed.
 pub(super) fn single_unit_target(scheduled: &ScheduledDomain, node: &NodeRef) -> [u8; 32] {
     crate::registry::OwnershipFingerprints::of(scheduled)
@@ -2056,6 +2119,24 @@ pub(super) fn test_repartitioning_revision(
         .assured("the test fixture schedules a complete domain revision")
 }
 
+/// The transition `unit` executes in while the partition count of `by_tenant` changes as `epoch`
+/// says, as the plan of a graph node that keeps state per key carries it.
+pub(super) fn test_unit_transition(
+    epoch: &nervix_models::ParametrizerPartitionEpoch,
+    unit: Unit,
+) -> super::partition_claims::UnitPartitionTransition {
+    let keeper = NodeRef::new(ModelKind::Relay, named::<ModelName>("profiles"));
+    let kept = nervix_models::MaterializedRelayState::LastByTimestamp;
+    let follower = test_tenant_relay("profiles", Some(kept));
+    let revision = test_repartitioning_revision(&domain("default"), epoch, [follower]);
+    let node = revision
+        .nodes
+        .get(&keeper)
+        .assured("the revision schedules the relay it was built with");
+    super::partition_claims::UnitPartitionTransition::of(node, unit)
+        .assured("the epoch changes the count of a relay that keeps state per key")
+}
+
 /// The relay `name` of the schema `event`, whose branches the parametrizer `by_tenant` divides.
 pub(super) fn test_tenant_relay(
     name: &str,
@@ -2072,44 +2153,62 @@ pub(super) fn test_tenant_relay(
 }
 
 /// Adds `entity` to `revision`, a revision built here and not yet installed, with each of `units`
-/// running on `node`. A partition claim step that asks one of those units then finds its owner.
+/// running on `node`. A partition claim step that asks one of those units then finds its owner. An
+/// entity that was added before keeps its other units where they run.
 pub(super) fn place_test_units(
     revision: &mut Arc<ExecutionRevision>,
     entity: &NodeRef,
     units: impl IntoIterator<Item = Unit>,
     node: &ClusterNodeName,
 ) {
-    let units = units
-        .into_iter()
-        .map(|unit| {
-            let placement = crate::registry::ExecutionUnit {
-                primary_node: Some(node.clone()),
-                assigned_nodes: vec![node.clone()],
-                ownership_transition: None,
-                wasm_state_generations: None,
-                wasm_state_reset: None,
-            };
-            (unit, placement)
-        })
-        .collect();
-    let placed = crate::registry::ExecutionNode {
-        identifier: entity.identifier.clone(),
-        identity: entity.clone(),
-        resolved_parametrization: None,
-        schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
-        inferencer_model: None,
-        units,
-        materialized_relay: false,
-        parametrizer: None,
-        ownership_state_components: Vec::new(),
-        gate_relays: Vec::new(),
-        executes_on_every_cluster_node: false,
-        partition_transition: None,
-    };
-    Arc::get_mut(revision)
+    add_test_units(revision, entity, units, Some(node));
+}
+
+/// Adds units of `entity` to `revision` as [`place_test_units`] does, but with no node to run them,
+/// as in a plan whose leader found none that could take them.
+pub(super) fn leave_test_units_unowned(
+    revision: &mut Arc<ExecutionRevision>,
+    entity: &NodeRef,
+    units: impl IntoIterator<Item = Unit>,
+) {
+    add_test_units(revision, entity, units, None);
+}
+
+fn add_test_units(
+    revision: &mut Arc<ExecutionRevision>,
+    entity: &NodeRef,
+    units: impl IntoIterator<Item = Unit>,
+    owner: Option<&ClusterNodeName>,
+) {
+    let units = units.into_iter().map(|unit| {
+        let placement = crate::registry::ExecutionUnit {
+            primary_node: owner.cloned(),
+            assigned_nodes: owner.into_iter().cloned().collect(),
+            ownership_transition: None,
+            wasm_state_generations: None,
+            wasm_state_reset: None,
+        };
+        (unit, placement)
+    });
+    let placed = Arc::get_mut(revision)
         .assured("the revision was built here and is not shared yet")
         .nodes
-        .insert(entity.clone(), placed);
+        .entry(entity.clone())
+        .or_insert_with(|| crate::registry::ExecutionNode {
+            identifier: entity.identifier.clone(),
+            identity: entity.clone(),
+            resolved_parametrization: None,
+            schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
+            inferencer_model: None,
+            units: Default::default(),
+            materialized_relay: false,
+            parametrizer: None,
+            ownership_state_components: Vec::new(),
+            gate_relays: Vec::new(),
+            executes_on_every_cluster_node: false,
+            partition_transition: None,
+        });
+    placed.units.extend(units);
 }
 
 pub(super) fn junction_branch_template(
@@ -2403,6 +2502,7 @@ pub(super) fn emitter_context() -> EmitterConnectorContext {
         client_stop: nervix_connector::ClientReceiveStop::default(),
         cut_report: Arc::default(),
         lost_in_flight: None,
+        executor: runtime.executor().clone(),
         exposition_registry: None,
         runtime,
         clock: test_domain_clock(&domain),
@@ -2594,8 +2694,7 @@ async fn accepted_work_with_full_cpu_place<F: std::future::Future>(
     expect_zero_charge: bool,
 ) -> F::Output {
     let filled = FilledCpuPlace::fill(executor, place).await;
-    let reserved =
-        |snapshot: nervix_execution::ExecutorSnapshot| snapshot.relay_memory.reserved_bytes;
+    let reserved = |snapshot: nervix_execution::ExecutorSnapshot| snapshot.data.total_bytes;
     let baseline = reserved(executor.snapshot());
     let mut future = std::pin::pin!(future);
     let mut first = None;
@@ -2627,6 +2726,34 @@ async fn accepted_work_with_full_cpu_place<F: std::future::Future>(
     }
 }
 
+/// Takes all of the room work of `kind` may use on `executor` now, the free room of Data and the
+/// kind's own extra beside it when it has one, so the next request of that kind waits in line until
+/// the reservations drop.
+pub(crate) fn fill_room_for(
+    executor: &Executor,
+    kind: nervix_execution::DataKind,
+) -> Vec<nervix_execution::Reservation> {
+    let limits = executor.data_limits();
+    let free = limits
+        .data
+        .as_u64()
+        .checked_sub(executor.data_memory().total_bytes)
+        .expect("the fixture fills a total that is within Data");
+    let mut held = vec![
+        executor
+            .try_reserve(nervix_execution::DataKind::Source, free)
+            .expect("the fixture takes exactly the free room of Data"),
+    ];
+    if let Some(extra) = kind.extra() {
+        held.push(
+            executor
+                .try_reserve(kind, limits.extra(extra).as_u64())
+                .expect("the kind takes exactly its whole extra above a full Data"),
+        );
+    }
+    held
+}
+
 /// The only permit of one CPU semaphore of a [`single_worker_executor`], held with one job waiting
 /// behind it, so the next job submitted behind that semaphore waits too.
 pub(crate) struct FilledCpuPlace {
@@ -2642,15 +2769,15 @@ impl FilledCpuPlace {
         Self::fill_with_charge(
             executor,
             place.into(),
-            nervix_execution::MemoryClass::Relay,
+            nervix_execution::DataKind::Completion.into(),
             0,
         )
         .await
     }
 
     /// The modeled semaphore requires positive acquisitions. These dummy jobs take the admission
-    /// token of Bulk memory each, leaving the real branch's Relay accounting independently
-    /// observable.
+    /// token of Bulk memory each, leaving the real branch's charges in the node's total
+    /// independently observable.
     #[cfg(feature = "shuttle")]
     pub(crate) async fn fill_with_bulk_charge(
         executor: &Executor,
@@ -2659,7 +2786,7 @@ impl FilledCpuPlace {
         Self::fill_with_charge(
             executor,
             place.into(),
-            nervix_execution::MemoryClass::Bulk,
+            nervix_execution::MemoryClass::Bulk.into(),
             nervix_execution::ADMISSION_TOKEN_BYTES,
         )
         .await
@@ -2668,7 +2795,7 @@ impl FilledCpuPlace {
     async fn fill_with_charge(
         executor: &Executor,
         place: CpuPlace,
-        memory: nervix_execution::MemoryClass,
+        memory: nervix_execution::Charge,
         bytes: u64,
     ) -> Self {
         let (release, held) = nervix_primitives::sync::blocking::mpsc::channel::<()>();

@@ -124,6 +124,11 @@ pub(in crate::runtime) enum MaterializedSnapshotExchangeError {
         target: ClusterNodeName,
         placement: RuntimeStatePlacement,
     },
+    #[error("domain '{}' stopped while fetching {placement} from node '{target}'", placement.domain)]
+    DomainStopped {
+        target: ClusterNodeName,
+        placement: RuntimeStatePlacement,
+    },
 }
 
 impl MaterializedSnapshotExchangeError {
@@ -353,15 +358,19 @@ impl Runtime {
             ));
         };
         // The owner seals its generation behind its data-path semaphore before it answers: a busy
-        // owner costs the description latency, and only its liveness ends the wait.
+        // owner costs the description latency, and only its liveness ends the wait. When a
+        // connection to a live owner breaks on the way, ask again over its replacement connection.
         let described = dispatcher
-            .request(
-                target_node_id,
-                DescribeStateSnapshot {
-                    placement: placement.to_remote(),
-                    after_revision,
-                },
-            )
+            .retry::<DescribeStateSnapshot>(target_node_id)
+            .until_answered(|| {
+                dispatcher.request(
+                    target_node_id,
+                    DescribeStateSnapshot {
+                        placement: placement.to_remote(),
+                        after_revision,
+                    },
+                )
+            })
             .await
             .change_context_lazy(|| MaterializedSnapshotExchangeError::Describe {
                 target: target_node_id.clone(),
@@ -378,6 +387,98 @@ impl Runtime {
             DescribedStateSnapshot::Current => None,
             DescribedStateSnapshot::Sealed(envelope) => Some(envelope),
         })
+    }
+
+    /// Open and receive every chunk of one described generation into a freshly staged artifact,
+    /// asking again over a replacement bulk connection when a connection to a live owner is lost
+    /// before opening or midway through the stream.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "materialized readers stream a described sealed generation and retry on lost \
+                      bulk connections"
+        )
+    )]
+    async fn receive_described_materialized_snapshot(
+        &self,
+        dispatcher: &super::remote_dispatch::RemoteDispatcher,
+        target_node_id: &ClusterNodeName,
+        placement: &RuntimeStatePlacement,
+        envelope: SealedSnapshotEnvelope,
+    ) -> error_stack::Result<
+        super::snapshot_staging::StagedSnapshotWriter,
+        MaterializedSnapshotExchangeError,
+    > {
+        dispatcher
+            .retry_stream::<FetchStateSnapshot>(target_node_id)
+            .until_answered(|| async {
+                let mut body = dispatcher
+                    .request_stream(
+                        target_node_id,
+                        FetchStateSnapshot {
+                            placement: placement.to_remote(),
+                            revision: envelope.checkpoint_revision(),
+                        },
+                    )
+                    .await
+                    .map_err(|error| {
+                        MaterializedSnapshotExchangeError::from_stream_opening(
+                            error,
+                            target_node_id,
+                            placement,
+                        )
+                    })?;
+                if body.content_length() != envelope.length {
+                    return Err(Report::new(
+                        MaterializedSnapshotExchangeError::TransferLength {
+                            target: target_node_id.clone(),
+                            placement: placement.clone(),
+                            declared: envelope.length,
+                            actual: body.content_length(),
+                        },
+                    ));
+                }
+                let mut staged = self
+                    .inner
+                    .snapshot_staging
+                    .stage(envelope.length)
+                    .await
+                    .change_context(MaterializedSnapshotExchangeError::Stage {
+                        target: target_node_id.clone(),
+                        placement: placement.clone(),
+                    })?;
+                let mut held_first_chunk = false;
+                while let Some(chunk) = body.next_chunk().await.change_context(
+                    MaterializedSnapshotExchangeError::Receive {
+                        target: target_node_id.clone(),
+                        placement: placement.clone(),
+                    },
+                )? {
+                    nervix_primitives::task::consume_budget().await;
+                    if !held_first_chunk {
+                        held_first_chunk = true;
+                        // A scenario can hold one fetch here, with the chunk it just received
+                        // charged to the bulk class.
+                        self.inner
+                            .fault_injection
+                            .hold_materialized_snapshot_fetch_if_armed(dispatcher.local_node_id())
+                            .await;
+                    }
+                    staged.write_chunk(chunk).await.change_context(
+                        MaterializedSnapshotExchangeError::WriteChunk {
+                            target: target_node_id.clone(),
+                            placement: placement.clone(),
+                        },
+                    )?;
+                }
+                // EOF ends transport ownership. File verification and Arrow materialization are
+                // local work and must not retain a shared transfer request or connection-stream
+                // permit.
+                drop(body);
+                Ok(staged)
+            })
+            .await
     }
 
     /// Receive and verify exactly a described generation. When publication replaced it before
@@ -417,28 +518,27 @@ impl Runtime {
                 &placement.identifier,
             ))
             .await;
-        // The opening waits for its owner for as long as the owner lives. A producer that replaced
-        // the generation it was asked for refuses the opening as a changed precondition: the fetch
-        // describes the owner again and opens the replacement, and ends as not ready only when no
-        // replacement exists.
-        let opened = dispatcher
-            .request_stream(
+        // The opening and transfer wait for their owner for as long as the owner lives, retrying
+        // over replacement bulk connections when a link breaks on the way. A producer that
+        // replaced the generation it was asked for refuses the opening as a changed precondition:
+        // the fetch describes the owner again and opens the replacement, and ends as not ready
+        // only when no replacement exists.
+        let (envelope, staged) = match self
+            .receive_described_materialized_snapshot(
+                &dispatcher,
                 target_node_id,
-                FetchStateSnapshot {
-                    placement: placement.to_remote(),
-                    revision: envelope.checkpoint_revision(),
-                },
+                placement,
+                envelope,
             )
-            .await;
-        let (envelope, mut body) = match opened {
-            Ok(body) => (envelope, body),
+            .await
+        {
+            Ok(staged) => (envelope, staged),
             Err(error) => {
-                if !error.current_context().is_stream_precondition_change() {
-                    return Err(MaterializedSnapshotExchangeError::from_stream_opening(
-                        error,
-                        target_node_id,
-                        placement,
-                    ));
+                if !error
+                    .downcast_ref::<RequestError>()
+                    .is_some_and(RequestError::is_stream_precondition_change)
+                {
+                    return Err(error);
                 }
                 // Keep the retry state off the ordinary read's inline future: its one allocation
                 // exists only after a producer refuses the first opening.
@@ -471,85 +571,30 @@ impl Runtime {
                                 },
                             ));
                         }
-                        match dispatcher
-                            .request_stream(
+                        match self
+                            .receive_described_materialized_snapshot(
+                                &dispatcher,
                                 target_node_id,
-                                FetchStateSnapshot {
-                                    placement: placement.to_remote(),
-                                    revision: envelope.checkpoint_revision(),
-                                },
+                                placement,
+                                envelope,
                             )
                             .await
                         {
-                            Ok(body) => return Ok((envelope, body)),
+                            Ok(staged) => return Ok((envelope, staged)),
                             Err(error)
-                                if error.current_context().is_stream_precondition_change() =>
+                                if error
+                                    .downcast_ref::<RequestError>()
+                                    .is_some_and(RequestError::is_stream_precondition_change) =>
                             {
                                 refused_revision = envelope.checkpoint_revision();
                             }
-                            Err(error) => {
-                                return Err(
-                                    MaterializedSnapshotExchangeError::from_stream_opening(
-                                        error,
-                                        target_node_id,
-                                        placement,
-                                    ),
-                                );
-                            }
+                            Err(error) => return Err(error),
                         }
                     }
                 })
                 .await?
             }
         };
-        if body.content_length() != envelope.length {
-            return Err(Report::new(
-                MaterializedSnapshotExchangeError::TransferLength {
-                    target: target_node_id.clone(),
-                    placement: placement.clone(),
-                    declared: envelope.length,
-                    actual: body.content_length(),
-                },
-            ));
-        }
-        let mut staged = self
-            .inner
-            .snapshot_staging
-            .stage(envelope.length)
-            .await
-            .change_context(MaterializedSnapshotExchangeError::Stage {
-                target: target_node_id.clone(),
-                placement: placement.clone(),
-            })?;
-        let mut held_first_chunk = false;
-        while let Some(chunk) =
-            body.next_chunk()
-                .await
-                .change_context(MaterializedSnapshotExchangeError::Receive {
-                    target: target_node_id.clone(),
-                    placement: placement.clone(),
-                })?
-        {
-            nervix_primitives::task::consume_budget().await;
-            if !held_first_chunk {
-                held_first_chunk = true;
-                // A scenario can hold one fetch here, with the chunk it just received charged to
-                // the bulk class.
-                self.inner
-                    .fault_injection
-                    .hold_materialized_snapshot_fetch_if_armed(dispatcher.local_node_id())
-                    .await;
-            }
-            staged.write_chunk(chunk).await.change_context(
-                MaterializedSnapshotExchangeError::WriteChunk {
-                    target: target_node_id.clone(),
-                    placement: placement.clone(),
-                },
-            )?;
-        }
-        // EOF ends transport ownership. File verification and Arrow materialization are local
-        // work and must not retain a shared Snapshot request or connection-stream permit.
-        drop(body);
         let staged = staged.finish(envelope.digest).await.change_context(
             MaterializedSnapshotExchangeError::Verify {
                 target: target_node_id.clone(),

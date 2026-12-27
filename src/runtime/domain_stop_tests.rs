@@ -331,7 +331,7 @@ async fn a_node_takes_no_drain_step_before_it_applied_the_stop() {
     // The stop's owner can ask before this node applied the stop. The node answers with its view
     // and releases nothing: an emitter that still sees the domain running would take the flush for
     // an ordinary drain's and wait out an unavailable destination.
-    let early = runtime.confirm_stopping_domain(&domain);
+    let early = runtime.confirm_stopping_domain(&domain, 2);
     let early_generation = flush
         .pending_completion()
         .assured("the domain's flush coordinator stays open while the domain runs");
@@ -371,7 +371,7 @@ async fn a_node_takes_no_drain_step_before_it_applied_the_stop() {
         completion.complete();
     }
 
-    let applied = runtime.confirm_stopping_domain(&domain);
+    let applied = runtime.confirm_stopping_domain(&domain, 2);
     let confirming = flush
         .pending_completion()
         .assured("the domain's flush coordinator stays open while the domain stops");
@@ -384,6 +384,82 @@ async fn a_node_takes_no_drain_step_before_it_applied_the_stop() {
         applied.flush_obligations, 0,
         "the node reads its view before it starts the generation, so a participant at work on it \
          is not taken for work that moved"
+    );
+    let lifecycle = runtime
+        .domain_clock_lifecycle(&domain)
+        .assured("the stopping domain owns its clock lifecycle");
+    assert!(
+        lifecycle.emitters_rest(),
+        "confirming a stopping domain rests its retrying emitters"
+    );
+}
+
+#[nervix_primitives::test]
+async fn a_node_holding_a_retrying_emitter_does_not_report_at_rest_before_applying_the_stop() {
+    let runtime = Runtime::default();
+    let domain = domain(DOMAIN);
+    apply(&runtime, 1, state(DomainStatus::Running, None)).await;
+    let emitter_name = named::<nervix_models::EmitterName>("forwarded");
+    let key = DomainNodeUnitRef::new(
+        DomainNodeRef::node_in(
+            domain.clone(),
+            nervix_models::ModelKind::Emitter,
+            emitter_name.clone(),
+        ),
+        Unit::SINGLE,
+    );
+    runtime.inner.emitter_buffers.insert(
+        key.clone(),
+        Arc::new(crate::runtime::emitter_buffer::EmitterHeldMessages::counting(1, 1)),
+    );
+    runtime.emitter_status(&key);
+    runtime.record_emitter_retry_with_backoff(
+        &domain,
+        &emitter_name,
+        "destination unavailable",
+        Duration::from_secs(1),
+        crate::runtime::emitter_supervision::EmitterRetryKind::Infrastructure,
+    );
+
+    let early = runtime.confirm_stopping_domain(&domain, 2);
+    assert!(
+        early.moving(),
+        "a node holding a retrying emitter must not report at rest before applying the stop"
+    );
+    let lifecycle = runtime
+        .domain_clock_lifecycle(&domain)
+        .assured("the running domain owns its clock lifecycle");
+    assert!(
+        !lifecycle.emitters_rest(),
+        "an unapplied node has not rested its emitters yet"
+    );
+
+    let stopping = DomainStopping {
+        began_at_revision: 2,
+        operators: BTreeMap::from([(
+            CommandExecutionReference::parse("operator-stop").expect("valid reference"),
+            OperatorStopRequest {
+                requested_at: Timestamp::from_unix_nanos(1),
+                limit: None,
+            },
+        )]),
+        licensing: None,
+    };
+    apply(
+        &runtime,
+        2,
+        state(DomainStatus::Stopping, Some(DomainStop::Stopping(stopping))),
+    )
+    .await;
+
+    let applied = runtime.confirm_stopping_domain(&domain, 2);
+    assert!(
+        !applied.moving(),
+        "once the stop is applied, the retrying emitter is held work and confirmation rests it"
+    );
+    assert!(
+        lifecycle.emitters_rest(),
+        "confirmation rests the retrying emitter once the stop is applied"
     );
 }
 

@@ -141,6 +141,7 @@ fn shuttle_a_relay_owner_keeps_no_part_or_channel_of_a_branch_its_partition_remo
                     parametrizer: Some(named("by_tenant")),
                     orders,
                     tenure,
+                    executor: runtime.executor().clone(),
                 };
                 let remover = nervix_primitives::task::spawn(async move {
                     partition.publish(2, [(tenant("acme"), 1, BranchDecisionKind::Remove)]);
@@ -159,7 +160,7 @@ fn shuttle_a_relay_owner_keeps_no_part_or_channel_of_a_branch_its_partition_remo
                         Unit::SINGLE,
                         &services,
                         &mut branches,
-                        &batch,
+                        batch,
                     )
                     .await
                     .assured("the owner delivers the batch");
@@ -168,7 +169,7 @@ fn shuttle_a_relay_owner_keeps_no_part_or_channel_of_a_branch_its_partition_remo
                     .changed()
                     .await
                     .assured("the partition publishes the removal");
-                branches.follow_partition(&runtime, &domain, Unit::SINGLE, &services);
+                branches.follow_partition(&runtime, &domain, &relay, Unit::SINGLE, &services);
                 assert!(
                     !branches.instances.contains_key(&tenant("acme")),
                     "the owner keeps no part of a branch the partition removed"

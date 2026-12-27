@@ -30,7 +30,6 @@ impl nervix_interconnect::InterconnectRequest for NodeRecordAnnouncement {
     type Response = NodeRecordAnnouncementReply;
     const NAME: &'static str = "consensus.announce_node_record";
     const CLASS: nervix_interconnect::PoolClass = nervix_interconnect::PoolClass::Commands;
-    const CAPACITY_NOTICE: bool = true;
 }
 
 impl Consensus {
@@ -267,7 +266,7 @@ impl Proposer {
             let reply = self
                 .inner
                 .interconnect
-                .request_with_capacity_notice(&leader, NodeRecordAnnouncement { record })
+                .request(&leader, NodeRecordAnnouncement { record })
                 .await
                 .change_context(ConsensusError::NodeRecordAnnouncementPending)?;
             return match reply {
@@ -359,6 +358,11 @@ mod tests {
                         nervix_arbitrary::Domain::Vocabulary,
                     )
                     .node_cpu_permit_capabilities(),
+                    data_memory: nervix_arbitrary::Arbitrary::new(
+                        &[],
+                        nervix_arbitrary::Domain::Vocabulary,
+                    )
+                    .node_data_memory_capabilities(),
                     runtime: nervix_models::DataPlaneSettings::default().capabilities(),
                     shutdown: nervix_models::ShutdownSettings::default().capabilities(),
                     interconnect: nervix_interconnect::TransportSettings::default().capabilities(),

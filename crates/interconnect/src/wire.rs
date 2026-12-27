@@ -20,8 +20,8 @@ use arch_into::ArchInto as _;
 use error_stack::Report;
 use meticulous::OptionExt as _;
 use nervix_execution::{
-    Attempt, BudgetedBuffer, Cancellation, ChargeReturn, ChargedBytes, CpuForm, CpuSemaphore,
-    Executor, MemoryClass, Reservation,
+    Attempt, BudgetedBuffer, Cancellation, Charge, ChargeReturn, ChargedBytes, CpuForm,
+    CpuSemaphore, Executor, Reservation,
 };
 use nervix_models::{
     ClusterNodeName, NodePrerequisites, PrerequisiteMismatch, WireContractFingerprint,
@@ -84,12 +84,23 @@ impl JointRequestNumber {
 }
 
 /// One frame the asking node writes on a joint stream.
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub(crate) enum JointAsk {
-    /// One request, numbered in the order the asking node sends them.
+    /// One typed request, numbered in the order the asking node sends them.
     Request {
         number: JointRequestNumber,
         request: crate::request::RequestEnvelope,
+    },
+    /// One one-way control envelope delivered to the peer's incoming queue.
+    Control {
+        number: JointRequestNumber,
+        control: crate::ControlEnvelope,
+    },
+    /// One relay cancellation (`cancel = true`) or admission status query (`cancel = false`).
+    RelayAdmission {
+        number: JointRequestNumber,
+        cancel: bool,
+        request: RelayAdmissionRequest,
     },
     /// The caller of the request with this number stopped waiting for its answer, so whatever still
     /// works on it may stop. An answer that was already on its way crosses this frame.
@@ -135,6 +146,8 @@ pub(crate) struct ConnectionAccepted {
     pub(crate) process_epoch: u64,
     pub(crate) node_id: ClusterNodeName,
     pub(crate) prerequisites: NodePrerequisites,
+    /// Concurrent streams the accepting node admits on this bound connection's pool class.
+    pub(crate) max_streams: u32,
 }
 
 /// What a node sends back on a peer's acknowledgement stream: how many of the stream's frames it
@@ -404,7 +417,7 @@ const WIRE_SEMAPHORE: CpuSemaphore = CpuSemaphore::DataPath;
 /// output larger than its limit or its whole class fails.
 async fn encode_rkyv_buffer<T>(
     executor: &Executor,
-    class: MemoryClass,
+    class: Charge,
     limit: u64,
     value: T,
 ) -> Result<BudgetedBuffer, Report<TransportError>>
@@ -439,7 +452,7 @@ async fn encode_rkyv_buffer_within<T>(
 where
     T: Send + 'static + for<'a, 'b> Serialize<MessageSerializer<'a, 'b>>,
 {
-    let class = reservation.class();
+    let class = reservation.charge();
     let encoding = RkyvEncoding { value };
     let attempt = executor
         .run(
@@ -472,14 +485,14 @@ pub(crate) async fn encode_stream_request(
 ) -> Result<ChargedBytes, Report<TransportError>> {
     let class = envelope.request.class;
     let limit = class.control_body_limit(executor);
-    let buffer = encode_rkyv_buffer(executor, class.memory_class(), limit, envelope).await?;
+    let buffer = encode_rkyv_buffer(executor, class.charge(), limit, envelope).await?;
     Ok(ChargedBytes::from_buffer(buffer))
 }
 
 /// Serialize one typed value directly into a budgeted writer, in [`WIRE_FORM`].
 pub(crate) async fn encode_rkyv<T>(
     executor: &Executor,
-    class: MemoryClass,
+    class: Charge,
     limit: u64,
     value: T,
 ) -> Result<ChargedBytes, Report<TransportError>>
@@ -527,7 +540,7 @@ pub(crate) async fn until_ended<T>(
 /// left to answer. A failure `ended` reports instead is returned as it is.
 pub(crate) async fn encode_answer<T>(
     executor: &Executor,
-    class: MemoryClass,
+    class: Charge,
     limit: u64,
     value: T,
     ended: impl Future<Output = Result<(), Report<TransportError>>>,
@@ -545,7 +558,7 @@ where
 /// Serialize a nested typed-request value while retaining its charge beside the resulting Vec.
 pub(crate) async fn encode_rkyv_payload<T>(
     executor: &Executor,
-    class: MemoryClass,
+    class: Charge,
     limit: u64,
     value: T,
 ) -> Result<EncodedPayload, Report<TransportError>>
@@ -736,7 +749,7 @@ where
 /// kind, its stream. A request it serves keeps its stream open until its handler answers.
 pub(crate) async fn decode_rkyv_payload<T>(
     executor: &Executor,
-    class: MemoryClass,
+    class: Charge,
     bytes: Vec<u8>,
 ) -> Result<Decoded<T>, Report<TransportError>>
 where
@@ -885,10 +898,14 @@ mod simulation_checks {
                             receiver_epoch: 41,
                             disposition: RelayGrantDisposition::BodyReceived,
                         };
-                        let bytes =
-                            encode_rkyv(&executor, MemoryClass::Management, 4096, response.clone())
-                                .await
-                                .map_err(|error| io::Error::other(format!("{error:?}")))?;
+                        let bytes = encode_rkyv(
+                            &executor,
+                            MemoryClass::Management.into(),
+                            4096,
+                            response.clone(),
+                        )
+                        .await
+                        .map_err(|error| io::Error::other(format!("{error:?}")))?;
                         // A receiver reads an answer together with the room its decoding takes.
                         let decoding = executor
                             .try_reserve(

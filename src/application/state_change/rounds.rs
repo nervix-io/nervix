@@ -12,7 +12,7 @@
 //!
 //! While a partition transition lasts, a key's state may move from the unit that holds it to the
 //! unit the current partition count places the key in, at most once and never back. The keys are
-//! therefore gone through in ranges of their fingerprints, and each range in the order the state
+//! therefore gone through in ranges of their key order, and each range in the order the state
 //! moves: first the units that hold keys outside their partition say what they did with them, and
 //! then the units the keys belong in change what is not changed yet. Wherever a state lies when
 //! its key's turn comes, it is changed once.
@@ -32,7 +32,7 @@ use std::{
 };
 
 use nervix_interconnect::state_change::{HolderVisit, StateChangeScope, VisitedKey};
-use nervix_models::{BranchKeyFingerprint, ResolvedParametrizerPartitions, Unit};
+use nervix_models::{BranchKeyPosition, ResolvedParametrizerPartitions, Unit};
 
 use super::target::{MovingKeys, TargetUnits};
 
@@ -57,15 +57,17 @@ pub(super) struct ChangeRounds {
     placed_by: Option<ResolvedParametrizerPartitions>,
     /// Up to this many visits of holding units go into one step.
     most_visits: usize,
+    /// Up to this many archived bytes of visits go into one step.
+    most_visit_bytes: usize,
     /// Whether the last step asked the units that hold keys outside their partition.
     visiting: bool,
 }
 
-/// How far something went through the branch keys, in fingerprint order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// How far something went through the branch keys, in key order.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Reach {
     Start,
-    Key(BranchKeyFingerprint),
+    Key(BranchKeyPosition),
     End,
 }
 
@@ -79,9 +81,9 @@ struct Holder {
 }
 
 impl ChangeRounds {
-    /// The steps over `units`, in each of which a unit is told of at most `most_visits` visits,
-    /// unless more units than that held one key.
-    pub(super) fn over(units: &TargetUnits, most_visits: usize) -> Self {
+    /// The steps over `units`, in each of which a unit is told of at most `most_visits` visits
+    /// within `most_visit_bytes` archived bytes, unless more units than that held one key.
+    pub(super) fn over(units: &TargetUnits, most_visits: usize, most_visit_bytes: usize) -> Self {
         let mut holders = BTreeMap::new();
         let mut placed_by = None;
         if let Some(MovingKeys {
@@ -106,6 +108,7 @@ impl ChangeRounds {
             holders,
             placed_by,
             most_visits,
+            most_visit_bytes,
             visiting: false,
         }
     }
@@ -113,9 +116,9 @@ impl ChangeRounds {
     /// The runs of the next step, or nothing once every unit is done.
     pub(super) fn next_step(&mut self) -> Option<Vec<UnitRun>> {
         loop {
-            let after = match self.position {
+            let after = match &self.position {
                 Reach::Start => None,
-                Reach::Key(fingerprint) => Some(fingerprint),
+                Reach::Key(position) => Some(position.clone()),
                 Reach::End => return None,
             };
             let mut runs = Vec::new();
@@ -123,7 +126,9 @@ impl ChangeRounds {
                 if holder.reached <= self.position {
                     runs.push(UnitRun {
                         unit: *unit,
-                        scope: StateChangeScope::Misplaced { after },
+                        scope: StateChangeScope::Misplaced {
+                            after: after.clone(),
+                        },
                     });
                 }
             }
@@ -132,16 +137,16 @@ impl ChangeRounds {
                 return Some(runs);
             }
             let through = self.range_end();
-            self.position = match through {
-                Some(fingerprint) => Reach::Key(fingerprint),
+            self.position = match &through {
+                Some(position) => Reach::Key(position.clone()),
                 None => Reach::End,
             };
-            for (unit, visits) in self.take_visits(through) {
+            for (unit, visits) in self.take_visits(through.as_ref()) {
                 runs.push(UnitRun {
                     unit,
                     scope: StateChangeScope::Placed {
-                        after,
-                        through,
+                        after: after.clone(),
+                        through: through.clone(),
                         visits,
                     },
                 });
@@ -159,13 +164,13 @@ impl ChangeRounds {
         &mut self,
         unit: Unit,
         visit: HolderVisit,
-        through: Option<BranchKeyFingerprint>,
+        through: Option<BranchKeyPosition>,
     ) {
         let Some(holder) = self.holders.get_mut(&unit) else {
             return;
         };
         holder.reached = match through {
-            Some(fingerprint) => Reach::Key(fingerprint),
+            Some(position) => Reach::Key(position),
             None => Reach::End,
         };
         // The unit is asked again only when the statement is done with every key of the visit
@@ -205,11 +210,11 @@ impl ChangeRounds {
 
     /// The last key of the next range, or nothing when it holds all that follow. Every holding unit
     /// went through the whole range, and what they did with its keys fits into one step.
-    fn range_end(&self) -> Option<BranchKeyFingerprint> {
-        let mut covered = None;
+    fn range_end(&self) -> Option<BranchKeyPosition> {
+        let mut covered: Option<&BranchKeyPosition> = None;
         let mut nearest = BinaryHeap::new();
         for holder in self.holders.values() {
-            if let Reach::Key(reached) = holder.reached {
+            if let Reach::Key(reached) = &holder.reached {
                 covered = Some(match covered {
                     Some(covered) => reached.min(covered),
                     None => reached,
@@ -220,33 +225,38 @@ impl ChangeRounds {
             }
         }
         // The last key the walk came to, and the one before it.
-        let mut last = None;
-        let mut before_last = None;
+        let mut last: Option<&BranchKeyPosition> = None;
+        let mut before_last: Option<&BranchKeyPosition> = None;
         let mut room = self.most_visits;
+        let mut bytes_left = self.most_visit_bytes;
         while let Some(Reverse(NearestVisit { key, later })) = nearest.pop() {
-            if covered.is_some_and(|covered| key.fingerprint > covered) {
+            if covered.is_some_and(|covered| &key.position > covered) {
                 break;
             }
-            if last != Some(key.fingerprint) {
+            if last != Some(&key.position) {
                 before_last = last;
-                last = Some(key.fingerprint);
+                last = Some(&key.position);
             }
             let Some(left) = room.checked_sub(1) else {
                 // The visits of one key stay together, so the range ends with the key before. A
                 // first key with more visits than fit goes alone.
-                return before_last.or(last);
+                return before_last.or(last).cloned();
+            };
+            let Some(remaining_bytes) = bytes_left.checked_sub(key.budget_bytes()) else {
+                return before_last.or(last).cloned();
             };
             room = left;
+            bytes_left = remaining_bytes;
             nearest.extend(NearestVisit::of(later).map(Reverse));
         }
-        covered
+        covered.cloned()
     }
 
     /// Takes the visits of the keys up to `through`, or of all, and gives each unit the ones of the
     /// keys that may be its own.
     fn take_visits(
         &mut self,
-        through: Option<BranchKeyFingerprint>,
+        through: Option<&BranchKeyPosition>,
     ) -> BTreeMap<Unit, Vec<HolderVisit>> {
         let mut told = BTreeMap::new();
         for unit in &self.homes {
@@ -283,10 +293,10 @@ impl ChangeRounds {
 
 impl Holder {
     /// Takes the visits of the keys up to `through`, or of all, out of the unit's last answer.
-    fn take_visit(&mut self, through: Option<BranchKeyFingerprint>) -> Option<HolderVisit> {
+    fn take_visit(&mut self, through: Option<&BranchKeyPosition>) -> Option<HolderVisit> {
         let visit = self.visit.as_mut()?;
         let taken = match through {
-            Some(through) => visit.keys.partition_point(|key| key.fingerprint <= through),
+            Some(through) => visit.keys.partition_point(|key| key.position <= *through),
             None => visit.keys.len(),
         };
         let later = visit.keys.split_off(taken);
@@ -305,14 +315,14 @@ impl Holder {
 /// The first of one unit's visits that a range has not taken in yet. Visits sort by their key.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct NearestVisit<'a> {
-    key: VisitedKey,
+    key: &'a VisitedKey,
     later: &'a [VisitedKey],
 }
 
 impl<'a> NearestVisit<'a> {
     fn of(visits: &'a [VisitedKey]) -> Option<Self> {
         let (key, later) = visits.split_first()?;
-        Some(Self { key: *key, later })
+        Some(Self { key, later })
     }
 }
 

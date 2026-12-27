@@ -38,6 +38,7 @@ fn following_owner(
         parametrizer: Some(named("by_tenant")),
         orders,
         tenure,
+        executor: runtime.executor().clone(),
     };
     (branches, ordering)
 }
@@ -72,7 +73,7 @@ async fn a_relay_owner_keeps_its_parts_while_its_partition_table_cannot_be_read(
         &mut branches,
         &tenant("acme")
     ));
-    branches.follow_partition(&runtime, &domain, Unit::SINGLE, &services);
+    branches.follow_partition(&runtime, &domain, &relay, Unit::SINGLE, &services);
 
     assert!(
         branches.instances.contains_key(&tenant("acme")),
@@ -126,7 +127,7 @@ async fn a_part_made_before_the_table_follows_its_incarnation_and_ends_with_it()
         &mut branches,
         &tenant("beta")
     ));
-    branches.follow_partition(&runtime, &domain, Unit::SINGLE, &services);
+    branches.follow_partition(&runtime, &domain, &relay, Unit::SINGLE, &services);
     assert!(
         branches
             .instances
@@ -137,7 +138,7 @@ async fn a_part_made_before_the_table_follows_its_incarnation_and_ends_with_it()
 
     partition.publish(2, [(tenant("acme"), 1, BranchDecisionKind::Remove)]);
     partition.publish(3, [(tenant("acme"), 3, BranchDecisionKind::Create)]);
-    branches.follow_partition(&runtime, &domain, Unit::SINGLE, &services);
+    branches.follow_partition(&runtime, &domain, &relay, Unit::SINGLE, &services);
 
     assert!(
         !branches.instances.contains_key(&tenant("acme")),
@@ -195,7 +196,7 @@ async fn a_batch_of_a_removed_branch_is_delivered_and_ends_its_channels() {
             Unit::SINGLE,
             &services,
             &mut branches,
-            &batch,
+            batch,
         )
         .await
         .expect("the owner delivers a removed branch's batch");

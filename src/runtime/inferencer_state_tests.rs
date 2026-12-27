@@ -1,11 +1,12 @@
-//! What the replicas of a stateful inferencer branch are told of, and what they can still fetch
-//! while the branch goes on.
+//! What a stateful inferencer branch starts from, what its replicas are told of, and what they can
+//! still fetch while the branch goes on.
 //!
 //! Layer: test harness.
 //! - **Owns.** The guarantees of a copy a replica was told of: it stays readable through every
 //!   later write of the branch until the replica fetched it, asked again or left the schedule, the
 //!   store keeps one replaced copy for each replica and no more, and a copy a question stored is
-//!   announced without being written again.
+//!   announced without being written again. Also which stored copies a branch goes on from, by the
+//!   revision each was published at and the one it is stored under.
 //! - **Depends on.** One owned branch of the fixture, over a state store in a directory of its own.
 //! - **Must not know.** Model runs, the interconnect, or how the store lays a copy out.
 
@@ -19,7 +20,11 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::CheckpointRevision;
 use tempfile::TempDir;
 
-use super::fixture::{CopySize, NumberedGenerations, OwnedInference, REPLICAS};
+use super::{
+    RuntimePersistenceError,
+    fixture::{BranchOwner, CopySize, NumberedGenerations, OwnedInference, REPLICAS},
+};
+use crate::inferencer_state_snapshot::SnapshotError;
 
 const BATCHES: u8 = 4;
 const FIRST: &str = REPLICAS[0];
@@ -39,6 +44,53 @@ fn state_database(directory: &TempDir) -> Database {
 async fn started(directory: &TempDir, size: CopySize) -> OwnedInference {
     let generations = NumberedGenerations::after(BATCHES, size);
     OwnedInference::start(state_database(directory), generations).await
+}
+
+/// A branch that comes back to a unit which still stores a state of it can be stored there under a
+/// later revision than the one it was published at. It goes on with the tensors it brought, and
+/// from the revision the unit stores them under, so what it publishes next takes their place.
+#[nervix_primitives::test]
+async fn a_branch_goes_on_from_a_copy_stored_under_a_later_revision_than_its_own() {
+    for size in CopySize::ALL {
+        let directory = state_directory();
+        let generations = NumberedGenerations::after(BATCHES, size);
+        let owner = BranchOwner::over(state_database(&directory));
+        owner.store_copy(&generations, 2, 51);
+        let branch = owner
+            .run(generations)
+            .await
+            .assured("the copy was published before the revision it is stored under");
+        branch.assert_carries(2);
+        assert_eq!(branch.publish_batch(3), 52);
+        branch.assert_carries(3);
+        assert_eq!(branch.save().await, Some(52));
+        assert_eq!(branch.stored(), Some(52));
+    }
+}
+
+/// No unit stores a copy under an earlier revision than the one it was published at. A branch that
+/// started from such a copy would publish revisions again that its replicas hold already.
+#[nervix_primitives::test]
+async fn a_copy_stored_under_an_earlier_revision_than_its_own_is_refused() {
+    let directory = state_directory();
+    let generations = NumberedGenerations::after(BATCHES, CopySize::Whole);
+    let owner = BranchOwner::over(state_database(&directory));
+    owner.store_copy(&generations, 3, 2);
+    let refusal = match owner.run(generations).await {
+        Ok(_) => panic!("the branch started from a copy of a later revision"),
+        Err(refusal) => refusal,
+    };
+    assert!(matches!(
+        refusal.current_context(),
+        RuntimePersistenceError::InferencerSnapshot
+    ));
+    assert!(matches!(
+        refusal.downcast_ref::<SnapshotError>(),
+        Some(SnapshotError::Revision {
+            published: 3,
+            stored_under: 2
+        })
+    ));
 }
 
 /// The branch takes a batch between the questions of its two replicas, so each is told of another
@@ -260,4 +312,34 @@ async fn a_node_that_is_no_longer_a_replica_is_kept_no_copy() {
         assert_eq!(branch.chunks_kept(), size.selected_chunks());
         assert!(branch.fetch(SECOND, &later).await);
     }
+}
+
+/// A unit that takes a branch over can keep its copy under a greater revision than the one the copy
+/// states. The branch goes on from the copy's tensors under the revision its unit gave the copy. No
+/// copy states a revision after the one it is kept under, so one that does is refused.
+#[nervix_primitives::test]
+async fn a_branch_goes_on_from_the_revision_its_copy_is_kept_under() {
+    let directory = state_directory();
+    let branch = started(&directory, CopySize::Whole).await;
+
+    let taken_over = branch
+        .restored_under(2, 51)
+        .await
+        .assured("a copy opens under a greater revision than its own");
+    assert_eq!(branch.published_batch(&taken_over, 2), 51);
+
+    let refused = branch.restored_under(2, 1).await;
+    assert!(
+        refused.is_err(),
+        "a copy opened under a smaller revision than its own"
+    );
+}
+
+/// A backup states the revision a copy is kept under, as it does for a branch that runs.
+#[nervix_primitives::test]
+async fn a_backup_takes_a_copy_under_the_revision_it_is_kept_under() {
+    let directory = state_directory();
+    let branch = started(&directory, CopySize::Whole).await;
+
+    assert_eq!(branch.archived_revision(2, 51).await, 51);
 }

@@ -3,9 +3,9 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** The emitter's bounded series map (`HashMap<Vec<String>, SeriesHandle>`), lock-free
-//!   snapshot publication via `nervix_primitives::publication::ArcSwap`, per-emitter `Collector`
-//!   registration into the endpoint's `prometheus::Registry` with drop-guard unregistration, and
-//!   per-row Arrow value/label decoding and validation.
+//!   snapshot publication via `nervix_primitives::publication::ArcSwap`, the endpoint's lock-free
+//!   [`PrometheusExpositionRegistry`] with drop-guard unregistration, and per-row Arrow value/label
+//!   decoding and validation.
 //! - **Depends on.** The connector contract, vocabulary values, Arrow arrays, `nervix-approx-into`,
 //!   `nervix-primitives`, and the `prometheus` crate.
 //! - **Must not know.** Models or Plexus, HTTP endpoint routing, graph planning, registry state,
@@ -22,8 +22,17 @@
     nervix_lint,
     nervix::input(plans, reason = "the host supplies a validated connector plan")
 )]
+#![cfg_attr(
+    nervix_lint,
+    nervix::host_services(
+        listener,
+        metrics,
+        reason = "takes the endpoint's exposition registry when opening the emitter and reports \
+                  live series counts against MAX SERIES through the host's metrics service"
+    )
+)]
 
-use std::{fmt, num::NonZeroU64};
+use std::{collections::BTreeMap, fmt, num::NonZeroU64};
 
 use ahash::HashMap;
 use arrow_array::{
@@ -44,13 +53,20 @@ use nervix_connector::{
 use nervix_connector_prometheus_declarations::{EXPOSITION_VALUE_FIELD, PrometheusDeclarations};
 use nervix_models::{
     DomainName, EmitterEntityKind, EmitterName, FieldPath, PROMETHEUS_DOMAIN_LABEL,
-    PROMETHEUS_EMITTER_LABEL, PrometheusEmitterEntity, PrometheusExpositionMetric,
-    PrometheusLabelName, PrometheusMetricKind, Timestamp,
+    PROMETHEUS_EMITTER_LABEL, PROMETHEUS_HISTOGRAM_BUCKET_LABEL, PrometheusEmitterEntity,
+    PrometheusExpositionMetric, PrometheusLabelName, PrometheusMetricKind, Timestamp,
 };
-use nervix_primitives::{publication::ArcSwap, sync::StdArc, time::Instant};
+use nervix_primitives::{
+    publication::ArcSwap,
+    sync::{
+        StdArc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
 use prometheus::{
-    Counter, Gauge, IntCounter, Opts, Registry,
-    core::{Collector, Desc, Metric as _},
+    Counter, Gauge, Histogram, HistogramOpts, IntCounter, Opts,
+    core::{Desc, Metric as _},
     proto::{MetricFamily, MetricType},
 };
 
@@ -78,6 +94,7 @@ enum SeriesHandle {
     IntCounter(IntCounter),
     FloatCounter(Counter),
     Gauge(Gauge),
+    Histogram(Histogram),
 }
 
 impl SeriesHandle {
@@ -86,23 +103,28 @@ impl SeriesHandle {
             Self::IntCounter(counter) => counter.metric(),
             Self::FloatCounter(counter) => counter.metric(),
             Self::Gauge(gauge) => gauge.metric(),
+            Self::Histogram(histogram) => histogram.metric(),
         }
     }
 }
 
-/// The parsed numeric value of one row, ready to apply to a counter or gauge series.
+/// The parsed numeric value of one row, ready to apply to a counter, gauge, or histogram series.
 #[derive(Debug, Clone, Copy)]
 enum RowValue {
     UnsignedCounter(u64),
     FloatCounter(f64),
     Gauge(f64),
+    Histogram(f64),
 }
 
 struct ExpositionCollectorState {
-    desc: Desc,
+    domain: DomainName,
+    emitter: EmitterName,
     metric_name: String,
     help: Option<String>,
-    kind: PrometheusMetricKind,
+    metric_kind: PrometheusMetricKind,
+    metric_type: MetricType,
+    variable_labels: Vec<String>,
     snapshot: ArcSwap<Vec<SeriesHandle>>,
 }
 
@@ -112,13 +134,28 @@ struct ExpositionCollector(StdArc<ExpositionCollectorState>);
 impl ExpositionCollector {
     fn new(plan: &PrometheusExpositionEmitterPlan) -> Result<Self, Report<EmitterOpenError>> {
         let connector = PrometheusExpositionEmitter::KIND.connector().keyword();
+        if matches!(plan.metric.kind, PrometheusMetricKind::Histogram { .. })
+            && plan
+                .label_columns
+                .iter()
+                .any(|label| label.name.as_str() == PROMETHEUS_HISTOGRAM_BUCKET_LABEL)
+        {
+            return Err(
+                Report::new(EmitterOpenError::InvalidConfiguration { connector }).attach_printable(
+                    format!(
+                        "Prometheus histogram label name '{PROMETHEUS_HISTOGRAM_BUCKET_LABEL}' is \
+                         reserved for bucket upper bounds"
+                    ),
+                ),
+            );
+        }
         let desc_help = plan
             .metric
             .help
             .as_deref()
             .unwrap_or(plan.metric.name.as_str())
             .to_owned();
-        let variable_labels = plan
+        let mut variable_labels = plan
             .label_columns
             .iter()
             .map(|label| label.name.as_str().to_owned())
@@ -127,20 +164,59 @@ impl ExpositionCollector {
             .const_label(PROMETHEUS_DOMAIN_LABEL, plan.domain.as_str())
             .const_label(PROMETHEUS_EMITTER_LABEL, plan.emitter.as_str())
             .const_labels;
-        let desc = Desc::new(
+        Desc::new(
             plan.metric.name.as_str().to_owned(),
             desc_help,
-            variable_labels,
+            variable_labels.clone(),
             const_labels,
         )
         .change_context(EmitterOpenError::InvalidConfiguration { connector })?;
+        variable_labels.sort();
+        let metric_type = match &plan.metric.kind {
+            PrometheusMetricKind::Counter => MetricType::COUNTER,
+            PrometheusMetricKind::Gauge => MetricType::GAUGE,
+            PrometheusMetricKind::Histogram { .. } => MetricType::HISTOGRAM,
+        };
         Ok(Self(StdArc::new(ExpositionCollectorState {
-            desc,
+            domain: plan.domain.clone(),
+            emitter: plan.emitter.clone(),
             metric_name: plan.metric.name.as_str().to_owned(),
             help: plan.metric.help.clone(),
-            kind: plan.metric.kind,
+            metric_kind: plan.metric.kind.clone(),
+            metric_type,
+            variable_labels,
             snapshot: ArcSwap::from_pointee(Vec::new()),
         })))
+    }
+
+    fn check_compatible(&self, incoming: &Self) -> Result<(), Report<EmitterOpenError>> {
+        if self.0.metric_name != incoming.0.metric_name {
+            return Ok(());
+        }
+        let connector = PrometheusExpositionEmitter::KIND.connector().keyword();
+        if self.0.domain == incoming.0.domain && self.0.emitter == incoming.0.emitter {
+            return Err(
+                Report::new(EmitterOpenError::Initialize { connector }).attach_printable(format!(
+                    "Prometheus exposition emitter '{}' in domain '{}' is already registered on \
+                     this endpoint",
+                    incoming.0.emitter.as_str(),
+                    incoming.0.domain.as_str(),
+                )),
+            );
+        }
+        if self.0.metric_kind != incoming.0.metric_kind
+            || self.0.help != incoming.0.help
+            || self.0.variable_labels != incoming.0.variable_labels
+        {
+            return Err(
+                Report::new(EmitterOpenError::Initialize { connector }).attach_printable(format!(
+                    "Prometheus metric family '{}' conflicts with an active emitter registered on \
+                     this endpoint",
+                    incoming.0.metric_name,
+                )),
+            );
+        }
+        Ok(())
     }
 
     fn publish(&self, snapshot: StdArc<Vec<SeriesHandle>>) {
@@ -150,52 +226,159 @@ impl ExpositionCollector {
     fn clear(&self) {
         self.0.snapshot.store(StdArc::new(Vec::new()));
     }
-}
 
-impl Collector for ExpositionCollector {
-    fn desc(&self) -> Vec<&Desc> {
-        vec![&self.0.desc]
-    }
-
-    fn collect(&self) -> Vec<MetricFamily> {
+    fn collect_family(&self) -> Option<MetricFamily> {
         let snapshot = self.0.snapshot.load();
         if snapshot.is_empty() {
-            return Vec::new();
+            return None;
         }
         let mut family = MetricFamily::default();
         family.set_name(self.0.metric_name.clone());
         if let Some(help) = &self.0.help {
             family.set_help(help.clone());
         }
-        family.set_field_type(match self.0.kind {
-            PrometheusMetricKind::Counter => MetricType::COUNTER,
-            PrometheusMetricKind::Gauge => MetricType::GAUGE,
-        });
+        family.set_field_type(self.0.metric_type);
         family.set_metric(snapshot.iter().map(SeriesHandle::metric).collect());
-        vec![family]
+        Some(family)
+    }
+}
+
+#[derive(Clone)]
+struct RegisteredCollector {
+    id: u64,
+    collector: ExpositionCollector,
+}
+
+/// Lock-free endpoint exposition registry holding currently registered
+/// [`PrometheusExpositionEmitter`] collectors.
+///
+/// Unregistering a collector removes its descriptor metadata completely so `ALTER` and
+/// `DROP`/`CREATE` can immediately re-register the same metric name with a different `HELP`, kind,
+/// label set, or histogram buckets while sibling emitters on the same endpoint keep serving.
+pub struct PrometheusExpositionRegistry {
+    next_id: AtomicU64,
+    collectors: ArcSwap<Vec<RegisteredCollector>>,
+}
+
+impl Default for PrometheusExpositionRegistry {
+    fn default() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            collectors: ArcSwap::from_pointee(Vec::new()),
+        }
+    }
+}
+
+impl fmt::Debug for PrometheusExpositionRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PrometheusExpositionRegistry")
+            .field("collectors", &self.collectors.load().len())
+            .finish()
+    }
+}
+
+fn compare_metric_labels(
+    left: &prometheus::proto::Metric,
+    right: &prometheus::proto::Metric,
+) -> std::cmp::Ordering {
+    let left_labels = left.get_label();
+    let right_labels = right.get_label();
+    left_labels.len().cmp(&right_labels.len()).then_with(|| {
+        for (l, r) in left_labels.iter().zip(right_labels.iter()) {
+            match l.value().cmp(r.value()) {
+                std::cmp::Ordering::Equal => {}
+                non_eq => return non_eq,
+            }
+        }
+        std::cmp::Ordering::Equal
+    })
+}
+
+impl PrometheusExpositionRegistry {
+    /// Creates an empty exposition registry for one domain `PROMETHEUS ENDPOINT`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn register(&self, collector: ExpositionCollector) -> Result<u64, Report<EmitterOpenError>> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        loop {
+            let current = self.collectors.load_full();
+            for existing in current.iter() {
+                existing.collector.check_compatible(&collector)?;
+            }
+            let mut next = (*current).clone();
+            next.push(RegisteredCollector {
+                id,
+                collector: collector.clone(),
+            });
+            let prev = self
+                .collectors
+                .compare_and_swap(&current, StdArc::new(next));
+            if StdArc::ptr_eq(&prev, &current) {
+                return Ok(id);
+            }
+        }
+    }
+
+    fn unregister(&self, id: u64) {
+        self.collectors.rcu(|current| {
+            current
+                .iter()
+                .filter(|entry| entry.id != id)
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+    }
+
+    /// Gathers all non-empty metric families from currently registered emitters, merging shared
+    /// families by metric name and sorting series lexicographically by label values.
+    pub fn gather(&self) -> Vec<MetricFamily> {
+        let collectors = self.collectors.load();
+        let mut families_by_name: BTreeMap<String, MetricFamily> = BTreeMap::new();
+        for entry in collectors.iter() {
+            let Some(mut family) = entry.collector.collect_family() else {
+                continue;
+            };
+            match families_by_name.entry(family.name().to_owned()) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(family);
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    slot.get_mut().mut_metric().extend(family.take_metric());
+                }
+            }
+        }
+        for family in families_by_name.values_mut() {
+            family.mut_metric().sort_by(compare_metric_labels);
+        }
+        families_by_name.into_values().collect()
     }
 }
 
 /// Unregisters the emitter's collector from the endpoint registry when closed or dropped.
 struct CollectorRegistrationGuard {
-    registry: StdArc<Registry>,
+    registry: StdArc<PrometheusExpositionRegistry>,
+    registration_id: u64,
     collector: ExpositionCollector,
+    host: Option<EmitterHost>,
+    max_series: NonZeroU64,
 }
 
 impl Drop for CollectorRegistrationGuard {
     fn drop(&mut self) {
         self.collector.clear();
-        self.registry
-            .unregister(Box::new(self.collector.clone()))
-            .assured(
-                "a Prometheus exposition emitter unregisters the collector it registered once",
-            );
+        self.registry.unregister(self.registration_id);
+        if let Some(host) = &self.host {
+            host.record_exposition_series(0, self.max_series);
+        }
     }
 }
 
 /// Emitter owner for `PROMETHEUS EXPOSITION EMITTER`.
 pub struct PrometheusExpositionEmitter {
     plan: PrometheusExpositionEmitterPlan,
+    host: Option<EmitterHost>,
     collector: ExpositionCollector,
     registration: Option<CollectorRegistrationGuard>,
     series: HashMap<Vec<String>, SeriesHandle>,
@@ -216,15 +399,24 @@ fn field_path(key: &str) -> FieldPath {
 impl PrometheusExpositionEmitter {
     /// Opens an exposition emitter registered directly into `registry` without requiring a full
     /// host handle; used by unit, Bolero, and Shuttle checks of the production owner.
+    #[cfg(test)]
     pub(crate) fn open_with_registry(
         plan: PrometheusExpositionEmitterPlan,
-        registry: StdArc<Registry>,
+        registry: StdArc<PrometheusExpositionRegistry>,
     ) -> EmitterStartResult<Self> {
-        let connector = PrometheusExpositionEmitter::KIND.connector().keyword();
+        Self::open_internal(plan, registry, None)
+    }
+
+    fn open_internal(
+        plan: PrometheusExpositionEmitterPlan,
+        registry: StdArc<PrometheusExpositionRegistry>,
+        host: Option<EmitterHost>,
+    ) -> EmitterStartResult<Self> {
         let collector = ExpositionCollector::new(&plan)?;
-        registry
-            .register(Box::new(collector.clone()))
-            .change_context(EmitterOpenError::Initialize { connector })?;
+        let registration_id = registry.register(collector.clone())?;
+        if let Some(host) = &host {
+            host.record_exposition_series(0, plan.max_series);
+        }
         let value_key = EXPOSITION_VALUE_FIELD.key;
         let value_field_path = field_path(value_key);
         let label_field_paths = plan
@@ -232,12 +424,17 @@ impl PrometheusExpositionEmitter {
             .iter()
             .map(|label| field_path(label.name.as_str()))
             .collect();
+        let max_series = plan.max_series;
         Ok(Self {
             plan,
+            host: host.clone(),
             collector: collector.clone(),
             registration: Some(CollectorRegistrationGuard {
                 registry,
+                registration_id,
                 collector,
+                host,
+                max_series,
             }),
             series: HashMap::default(),
             snapshot_handles: Vec::new(),
@@ -279,6 +476,18 @@ impl PrometheusExpositionEmitter {
                 gauge.set(value);
                 SeriesHandle::Gauge(gauge)
             }
+            RowValue::Histogram(observation) => {
+                let buckets = match &self.plan.metric.kind {
+                    PrometheusMetricKind::Histogram { buckets } => Some(buckets),
+                    PrometheusMetricKind::Counter | PrometheusMetricKind::Gauge => None,
+                }
+                .verified("RowValue::Histogram is only extracted for Histogram plans");
+                let histogram_opts = HistogramOpts::from(opts).buckets(buckets.to_f64_vec());
+                let histogram = Histogram::with_opts(histogram_opts)
+                    .assured("validated metric, labels, and buckets build a Histogram");
+                histogram.observe(observation);
+                SeriesHandle::Histogram(histogram)
+            }
         }
     }
 
@@ -296,10 +505,22 @@ impl PrometheusExpositionEmitter {
             (SeriesHandle::Gauge(gauge), RowValue::Gauge(v)) => {
                 gauge.set(v);
             }
-            (SeriesHandle::IntCounter(_), RowValue::FloatCounter(_) | RowValue::Gauge(_))
-            | (SeriesHandle::FloatCounter(_), RowValue::Gauge(_))
-            | (SeriesHandle::Gauge(_), RowValue::UnsignedCounter(_) | RowValue::FloatCounter(_)) => {
+            (SeriesHandle::Histogram(histogram), RowValue::Histogram(v)) => {
+                histogram.observe(v);
             }
+            (
+                SeriesHandle::IntCounter(_),
+                RowValue::FloatCounter(_) | RowValue::Gauge(_) | RowValue::Histogram(_),
+            )
+            | (SeriesHandle::FloatCounter(_), RowValue::Gauge(_) | RowValue::Histogram(_))
+            | (
+                SeriesHandle::Gauge(_),
+                RowValue::UnsignedCounter(_) | RowValue::FloatCounter(_) | RowValue::Histogram(_),
+            )
+            | (
+                SeriesHandle::Histogram(_),
+                RowValue::UnsignedCounter(_) | RowValue::FloatCounter(_) | RowValue::Gauge(_),
+            ) => {}
         }
     }
 
@@ -377,9 +598,10 @@ impl PrometheusExpositionEmitter {
                 [self.value_field_path.clone()],
             )));
         }
-        let extracted = match self.plan.metric.kind {
+        let extracted = match &self.plan.metric.kind {
             PrometheusMetricKind::Counter => extract_counter_value(column, row),
             PrometheusMetricKind::Gauge => extract_gauge_value(column, row),
+            PrometheusMetricKind::Histogram { .. } => extract_histogram_value(column, row),
         };
         match extracted {
             RowValueOutcome::Value(value) => Ok(value),
@@ -424,8 +646,11 @@ impl PrometheusExpositionEmitter {
     }
 
     #[cfg(all(test, feature = "shuttle"))]
-    pub(crate) fn collector_clone(&self) -> impl Collector + Clone + 'static {
-        self.collector.clone()
+    pub(crate) fn collect_detached_family(
+        &self,
+    ) -> impl Fn() -> Option<MetricFamily> + Send + Sync + 'static {
+        let collector = self.collector.clone();
+        move || collector.collect_family()
     }
 
     pub(crate) fn publish_batch(
@@ -454,6 +679,10 @@ impl PrometheusExpositionEmitter {
         if added_series {
             self.collector
                 .publish(StdArc::new(self.snapshot_handles.clone()));
+            if let Some(host) = &self.host {
+                let active = u64::try_from(self.series.len()).verified("series count fits in u64");
+                host.record_exposition_series(active, self.plan.max_series);
+            }
         }
         outcome
     }
@@ -464,8 +693,10 @@ enum RowValueRejection {
     NegativeCounterIncrement,
     NonFiniteCounterValue,
     NonFiniteGaugeValue,
+    NonFiniteHistogramValue,
     UnexpectedCounterType(DataType),
     UnexpectedGaugeType(DataType),
+    UnexpectedHistogramType(DataType),
 }
 
 impl fmt::Display for RowValueRejection {
@@ -474,11 +705,15 @@ impl fmt::Display for RowValueRejection {
             Self::NegativeCounterIncrement => f.write_str("counter increment must be non-negative"),
             Self::NonFiniteCounterValue => f.write_str("counter value must be finite"),
             Self::NonFiniteGaugeValue => f.write_str("gauge value must be finite"),
+            Self::NonFiniteHistogramValue => f.write_str("histogram value must be finite"),
             Self::UnexpectedCounterType(ty) => {
                 write!(f, "expected integer or F64 counter value, got {ty:?}")
             }
             Self::UnexpectedGaugeType(ty) => {
                 write!(f, "expected integer or F64 gauge value, got {ty:?}")
+            }
+            Self::UnexpectedHistogramType(ty) => {
+                write!(f, "expected integer or F64 histogram value, got {ty:?}")
             }
         }
     }
@@ -576,7 +811,13 @@ fn extract_counter_value(column: &ArrayRef, row: usize) -> RowValueOutcome {
     }
 }
 
-fn extract_gauge_value(column: &ArrayRef, row: usize) -> RowValueOutcome {
+enum FiniteF64Outcome {
+    Value(f64),
+    NonFinite,
+    UnexpectedType(DataType),
+}
+
+fn extract_finite_f64(column: &ArrayRef, row: usize) -> FiniteF64Outcome {
     let value = match column.data_type() {
         DataType::Int8 => f64::from(
             column
@@ -639,13 +880,37 @@ fn extract_gauge_value(column: &ArrayRef, row: usize) -> RowValueOutcome {
                 .verified("data type narrowed to Float64")
                 .value(row);
             if !v.is_finite() {
-                return RowValueOutcome::Invalid(RowValueRejection::NonFiniteGaugeValue);
+                return FiniteF64Outcome::NonFinite;
             }
             v
         }
-        ty => return RowValueOutcome::Invalid(RowValueRejection::UnexpectedGaugeType(ty.clone())),
+        ty => return FiniteF64Outcome::UnexpectedType(ty.clone()),
     };
-    RowValueOutcome::Value(RowValue::Gauge(value))
+    FiniteF64Outcome::Value(value)
+}
+
+fn extract_gauge_value(column: &ArrayRef, row: usize) -> RowValueOutcome {
+    match extract_finite_f64(column, row) {
+        FiniteF64Outcome::Value(value) => RowValueOutcome::Value(RowValue::Gauge(value)),
+        FiniteF64Outcome::NonFinite => {
+            RowValueOutcome::Invalid(RowValueRejection::NonFiniteGaugeValue)
+        }
+        FiniteF64Outcome::UnexpectedType(ty) => {
+            RowValueOutcome::Invalid(RowValueRejection::UnexpectedGaugeType(ty))
+        }
+    }
+}
+
+fn extract_histogram_value(column: &ArrayRef, row: usize) -> RowValueOutcome {
+    match extract_finite_f64(column, row) {
+        FiniteF64Outcome::Value(value) => RowValueOutcome::Value(RowValue::Histogram(value)),
+        FiniteF64Outcome::NonFinite => {
+            RowValueOutcome::Invalid(RowValueRejection::NonFiniteHistogramValue)
+        }
+        FiniteF64Outcome::UnexpectedType(ty) => {
+            RowValueOutcome::Invalid(RowValueRejection::UnexpectedHistogramType(ty))
+        }
+    }
 }
 
 impl ConnectorDeclarations for PrometheusExpositionEmitter {
@@ -657,19 +922,12 @@ impl EmitterConnector for PrometheusExpositionEmitter {
         EmitterEntityKind::Prometheus(PrometheusEmitterEntity::Exposition);
     type Plan = PrometheusExpositionEmitterPlan;
 
-    #[cfg_attr(
-        nervix_lint,
-        nervix::host_services(
-            listener,
-            reason = "takes the endpoint's exposition registry when opening the emitter"
-        )
-    )]
     async fn open(plan: Self::Plan, host: EmitterHost) -> EmitterStartResult<Self> {
         let connector = Self::KIND.connector().keyword();
         let registry = host
-            .exposition_registry::<Registry>()
+            .exposition_registry::<PrometheusExpositionRegistry>()
             .change_context(EmitterOpenError::Initialize { connector })?;
-        Self::open_with_registry(plan, registry)
+        Self::open_internal(plan, registry, Some(host))
     }
 }
 

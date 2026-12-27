@@ -1538,11 +1538,12 @@ A connector that refuses a request it cannot hold declares which refusal it give
 pool refuses the request for its sender to retry. A request above its size limit is refused as too
 large, and that refusal is final: the same request sent again is refused again. An `HTTP ENDPOINT`
 request passes the node's [Listener Bounds](node-settings.md#listener-bounds) before the endpoint
-dispatches it, so the endpoint's declaration names node settings. `endpoint-http-max-request-body-bytes` refuses a larger
-request body as too large. The `execution-intake-memory-bytes` pool, which every HTTP endpoint
-connection on the node shares, refuses request input it cannot back, for its sender to retry.
-`public-listener-http1-request-head-timeout` closes a connection whose request head is unfinished, without an answer,
-and `endpoint-http-request-body-timeout` refuses a request whose body does not arrive in time.
+dispatches it, so the endpoint's declaration names node settings.
+`endpoint-http-max-request-body-bytes` refuses a larger request body as too large. Data, which
+every HTTP endpoint connection on the node shares as a source, refuses request input it cannot
+back, for its sender to retry. `public-listener-http1-request-head-timeout` closes a connection
+whose request head is unfinished, without an answer, and `endpoint-http-request-body-timeout`
+refuses a request whose body does not arrive in time.
 
 A wait ends at a client deadline key, a statement clause such as `ACK TIMEOUT`, a protocol interval
 another client key sets, such as MQTT's `keep_alive_ms`, a node setting such as a listener's
@@ -1690,7 +1691,7 @@ or scenario registration, but neither substitutes for observing the transport.
 | Side | What the entity declares |
 | --- | --- |
 | Ingestor | Header reads, the typed metadata fields in their order, its [host policy](#ingestor-host-policy), the reference its body names, its position class and acknowledgement confirmation; the [outcomes](#failure-and-observation) it declares for its outside system's answers; its [bounds](#bounds-and-deadlines); the delivery modes its ingestors may name and the quiesce modes its transport can honor, each with the option choices it requires; its instancing, with the option choices `INSTANCES PER TRANSPORT PARTITION` requires where the entity offers it and those a fixed count above one requires; the locator, which is the keywords and the external name with its completion label and an example its rule admits, and any alternative locators a body may write instead of it, each with its own keywords and name; and its options in the order a statement writes them, each with its value type, presence and default, and choices. |
-| Emitter | Header writes; its [bounds](#bounds-and-deadlines); the reference its body names (a client of one connector, the object store an Iceberg emitter writes to, or the schema of a client emitter's native batches); how its body is formed (a codec, a codec or `WITHOUT BODY`, `VALUES`, or native output); its `BATCH` legality, which is required, optional with the protocol maximum, or unavailable with its reason; whether a batch needs the codec's batch transformation; its publishing modes; whether a transfer of several messages can break partway, and if so its transfer unit and the modes and client transports where it can, or that its emitters take no `ON LOST IN FLIGHT`; its locator and options; what its `error.external_code` holds, which is the name of its outside system's code space, the form a code takes there, an example and the [outcomes](#failure-and-observation) it declares for particular answers, or nothing where its destination answers with no code of its own; and its envelope clauses and `PROPERTIES` keys, of which `KAFKA TOPIC` declares `TIMESTAMP`, `PULSAR TOPIC` declares `TIMESTAMP` and `DELIVER AFTER`, `SQS QUEUE` declares `DELAY` and `DEDUPLICATION ID`, the two RabbitMQ emitter entities declare `PERSISTENT`, `MANDATORY`, `TIMESTAMP` and their AMQP basic properties, and every entity refuses clauses and keys it does not declare. |
+| Emitter | Header writes; its [bounds](#bounds-and-deadlines); the reference its body names (a client of one connector, the object store an Iceberg emitter writes to, or the schema of a client emitter's native batches); how its body is formed (a codec, a codec or `WITHOUT BODY`, `VALUES`, or native output); its `BATCH` legality, which is required, optional with the protocol maximum, or unavailable with its reason; whether a batch needs the codec's batch transformation; its publishing modes; whether a transfer of several messages can break partway, and if so its transfer unit and the modes and client transports where it can, or that its emitters take no `ON LOST IN FLIGHT`; its locator and options; what its `error.external_code` holds, which is the name of its outside system's code space, the form a code takes there, an example and the [outcomes](#failure-and-observation) it declares for particular answers, or nothing where its destination answers with no code of its own; and its envelope clauses and `PROPERTIES` keys, of which `KAFKA TOPIC` declares `TIMESTAMP`, `PULSAR TOPIC` declares `TIMESTAMP` and `DELIVER AFTER`, `SQS QUEUE` declares `DELAY` and `DEDUPLICATION ID`, the two RabbitMQ emitter entities declare `PERSISTENT`, `MANDATORY`, `TIMESTAMP` and their AMQP basic properties, `MQTT TOPIC` declares `RETAIN` and its publish properties (every entity's `PROPERTIES` keys are written without quotes in lower case), and every entity refuses clauses and keys it does not declare. |
 | Client | Whether it is pooled and bounds its pool with `POOL SIZE` and which other options its statement accepts, such as a WebSocket client's signaling protocol. Every key declares its clause (`CONFIG`, `INGESTOR`, `EMITTER` or `QUERY`), readers, required or optional presence, default, value type, confidentiality, file role and Nervix or driver ownership. The client is validated at `CREATE` and `ALTER`. At a binding, the registry checks shared settings and the block for that entity's use. It refuses keys the entity cannot use and missing required keys, including on an alteration of an already-bound client. An entity can impose an additional rule on its own binding. For example, a SYSLOG LISTENER binds a literal socket address, needs a TLS identity over TLS and can use `connect_timeout_ms` for a TLS handshake. The declaration explicitly names delegated property namespaces and reserved keys, the statement clause that sets a reserved key a statement owns, which its refusal names, and the other names its driver reads for one property: each pair of names with the one the client accepts, and a prefix the driver strips from a key before reading it, with the driver's own properties that begin with it. Validation, composed-grammar completion, public inspection and the generated key reference read this one schema. |
 
 Plexus client definitions start with `CREATE [IF NOT EXISTS] <CONNECTOR> CLIENT <name>`. The
@@ -2098,7 +2099,7 @@ and its modes declare what each can complete: `NO ACK` only with `QOS 0`, which 
 `PUBCOMP`. The start plan holds the two as one value, so the connector receives no pairing the
 declaration refuses. The emitter connects a clean session at `QOS 0` and a persistent one otherwise,
 and declares that as a driver limit rather than an option, together with the session a new client
-cannot resume. Its envelope declares `RETAIN` and the exact `PROPERTIES` types `content_type STRING`,
+cannot resume. Its envelope declares `RETAIN` and the exact unquoted lower-case `PROPERTIES` keys `content_type STRING`,
 `message_expiry U32` (seconds), `response_topic STRING` and `correlation_data BYTES`. The connector
 validates MQTT string/binary field bounds and the response topic before handing a record to its
 driver. Packet measurement includes the complete property section and its variable-length prefix;
@@ -2625,13 +2626,13 @@ Remote delivery retains that host-owned ACK share in a bounded delivery owner, w
 row outcomes and an exact generation identity. Admission refusal or cancellation before admission
 returns the share negatively; admitted records remain pending through keepalives and required
 waits until their terminal outcome, or until the receiving node leaves the cluster or the run of it
-that admitted them ends. A delivery that finds no relay memory for
+that admitted them ends. A delivery that finds no room in the node's total for
 it, on the receiving node for its grant, or on the sending node for
 its acknowledgement records, is held back rather than refused, within one five-minute bound;
 [Ingestor loops while a delivery is held](#ingestor-loops-while-a-delivery-is-held) describes what that
 means for the ingestor. Relay construction retains the domain's
 ACK-root tracker, so intake does not resolve a mutable domain registry for each row. Receiver
-watchers retain the sender's full process identity and charge their memory to the relay budget;
+watchers retain the sender's full process identity and reserve their memory in the node's total;
 sender replacement or shutdown ends them. These correlations remain volatile and are never a
 connector position or persisted commit. [Cluster Interconnect](./interconnect.md) owns their
 capacity and deadline contracts.
@@ -2871,12 +2872,12 @@ ZeroMQ entities state how often the driver retries a refused connection.
 
 ### Ingestor loops while a delivery is held
 
-A remote delivery waits, instead of failing, while relay memory has no room for it. The sending node
-holds a delivery back while the receiver refuses its grant for capacity, and it waits for room in
-its own relay memory to store the delivery's acknowledgement records. A delivery the receiver has
-granted holds all the relay memory it needs there. The host's dispatch waits through each of these
-within the delivery's five-minute bound, as [Held Deliveries](./interconnect.md#held-deliveries)
-describes.
+A remote delivery waits, instead of failing, while the node's total has no room for it. The sending
+node holds a delivery back while the receiver refuses its grant for capacity, and it waits for room
+in its own total (within Data and the Transfer Extra) to take the delivery's one charge. A delivery
+the receiver has granted holds all the memory it needs there. The host's dispatch waits through each
+of these within the delivery's five-minute bound, as
+[Held Deliveries](./interconnect.md#held-deliveries) describes.
 
 A held delivery is relay backpressure like any other. An ingestor in `MODE NO ACK` stops reading while
 its delivery is held, and its output is delivered once the room returns rather than lost; only a
@@ -3999,7 +4000,8 @@ the emitter's transient error that `DESCRIBE EMITTER` shows and as an error even
 | NATS SUBJECT | Nothing after a write whose connection flushed; after a failed or timed-out write, its pending count and connection expectation until the client's buffer is settled | Drains and flushes the Core NATS client by the deadline, then verifies the pending write's connection. A connection change fails finish with the uncertain record count; a driver failure retains its typed cause; an expired deadline reports the pending count. Only a flush on the expected connection answers Flushed |
 | NATS STREAM | Nothing a completed publish reported delivered: JetStream answers each record | Nothing to send |
 | ZeroMQ | Nothing a publish reported delivered: a completed send has flushed its frame to a peer's socket, and a send that ran out of `timeout_ms` failed its record | Nothing to send |
-| RabbitMQ, Redis Pub/Sub, SQS, Sentry, OTEL, HTTP, Syslog, ClickHouse, Postgres, MySQL, MongoDB, client emitters, Prometheus exposition | Nothing: a publish returns once its transport answered for or wrote each record (or updated the in-memory exposition series) | Nothing to send |
+| RabbitMQ, Redis Pub/Sub, SQS, Sentry, OTEL, HTTP, Syslog, ClickHouse, Postgres, MySQL, MongoDB, client emitters | Nothing: a publish returns once its transport answered for or wrote each record | Nothing to send |
+| Prometheus exposition | Nothing: a publish updates the in-memory exposition series and republishes the snapshot before returning | Nothing to send (`NothingHeld`); `close` clears the snapshot and unregisters the collector from the endpoint's exposition registry before subsequent scrapes read it, removing its descriptor metadata so `ALTER` or `DROP`/`CREATE` can immediately re-register the metric name |
 | Iceberg | Rows it staged and has not committed, which only a commit publishes | Nothing to send: a stop commits the staged rows before it finishes, and teardown leaves them uncommitted, as [Shutdown And Recovery](./shutdown.md#emitters) describes |
 
 A drop destroys an emitter without a stop and without a finish. The host first removes the
@@ -4501,7 +4503,12 @@ each row once and samples the log records' `observed_time_unix_nano` from actual
 preparation, then encodes each request once.
 
 The OTEL vocabulary declares each log, span and metric field once, including its exact type,
-requiredness and record constraints. That declaration projects the type table consumed by both
+requiredness and record constraints. Plexus reads those closed `VALUES` names directly from
+`ConnectorDefinedNames` so OTEL (and any other connector declaring closed `VALUES`, such as
+`PROMETHEUS EXPOSITION`) accepts only unquoted, exact lower-case declared keys in `VALUES` and
+refuses unknown, wrong-case, repeated or quoted keys while parsing; `ATTRIBUTES`, `RESOURCE`,
+`LABELS` and database column `VALUES` remain quoted. That declaration also projects the type table
+consumed by both
 registry validation and the connector's schema admission. The registry also reads required keys
 and DELTA's required `start_time` from it. Histogram counts use U64, bucket counts use U64 arrays
 or vectors, and histogram sum/min/max use F32 or F64. The generated capability reference renders
@@ -5528,19 +5535,21 @@ scheduled, so a capped hint reads shorter there.
   It implements `EmitterConnector` and `RowEmitter`, publishes onto a domain `PROMETHEUS ENDPOINT`
   with no `MODE` clause, no client, no codec, no reopen policy, and single-instance execution
   (`EmitterInstancingCapability::Single`). Its plan (`PrometheusEmitterPlan::Exposition`) carries
-  the endpoint name, validated metric name, optional non-empty `HELP`, `COUNTER` or `GAUGE` kind,
-  `MAX SERIES` bound, and lowered `VALUES` (`value`) plus optional `LABELS` projections. At open
-  it takes the endpoint's `prometheus::Registry` through `EmitterHost::exposition_registry`
-  (`host_service(listener)`) and registers one per-emitter `Collector` backed by a drop guard so
-  teardown or reopen unregisters cleanly without leaving a stale family or hitting `AlreadyReg`.
-  The emitter task owns a `HashMap` of single-series `IntCounter`/`Counter` and `Gauge` handles
-  carrying `domain`, `emitter`, and the series' user labels as const labels; `publish` updates
-  handles in source order and republishes `Arc<Vec<SeriesHandle>>` through
-  `nervix_primitives::publication::ArcSwap` only when a new series is added. Invalid rows (negative
-  counter increment, null or non-finite value, null label) and `MAX SERIES` overflow are rejected
-  per row without failing infrastructure; `finish` answers `NothingHeld`. Declared bounds: one
-  bounded series table capped by `MAX SERIES` (`RejectNewSeries`), no network waits, and no driver
-  limits. [Prometheus exposition](./emitters.md#prometheus) defines the public behavior.
+  the endpoint name, validated metric name, optional non-empty `HELP`, `COUNTER`, `GAUGE`, or
+  `HISTOGRAM` (with validated strictly increasing finite `BUCKETS`) kind, `MAX SERIES` bound, and
+  lowered `VALUES` (`value`) plus optional `LABELS` projections (refusing Prometheus-reserved `le`
+  on histograms). At open it takes the endpoint's `prometheus::Registry` through
+  `EmitterHost::exposition_registry` (`host_service(listener)`) and registers one per-emitter
+  `Collector` backed by a drop guard so teardown or reopen unregisters cleanly without leaving a
+  stale family or hitting `AlreadyReg`. The emitter task owns a `HashMap` of single-series
+  `IntCounter`/`Counter`, `Gauge`, and `Histogram` handles carrying `domain`, `emitter`, and the
+  series' user labels as const labels; `publish` updates handles in source order and republishes
+  `Arc<Vec<SeriesHandle>>` through `nervix_primitives::publication::ArcSwap` only when a new series
+  is added. Invalid rows (negative counter increment, null or non-finite value, null label) and
+  `MAX SERIES` overflow are rejected per row without failing infrastructure; `finish` answers
+  `NothingHeld`. Declared bounds: one bounded series table capped by `MAX SERIES`
+  (`RejectNewSeries`, `MAX SERIES × (buckets + 3)` samples for histograms), no network waits, and
+  no driver limits. [Prometheus exposition](./emitters.md#prometheus) defines the public behavior.
 - **Sentry event.** `SENTRY EVENT` is an emitter; the crate has no ingestor. It implements
   `EmitterConnector` and `RecordEmitter`, and the composition root asserts at compile time that its
   `KIND` is the vocabulary's event entity. Its plan carries configuration only: the project its

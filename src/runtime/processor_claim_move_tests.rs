@@ -66,6 +66,7 @@ fn transition_for(unit: Unit, former: NonZeroU16, current: NonZeroU16) -> UnitPa
         epoch: PartitionEpochNumber::FIRST.next(),
         current: RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Direct(current)),
         previous: RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Direct(former)),
+        holding: Default::default(),
         unit,
     }
 }
@@ -121,6 +122,7 @@ impl RunningUnit {
         let (reply, answer) = HolderReply::channel();
         let request = HolderKeyRequest {
             epoch: PartitionEpochNumber::FIRST.next(),
+            claimant: CLAIMANT,
             key: Some(key.clone()),
             step: step(reply),
         };
@@ -330,7 +332,9 @@ impl MovingWindowUnits {
         let fixture = self.fixture_for(unit);
         let mut entries = Vec::with_capacity(branches.len());
         for branch in branches {
-            let payload = fixture.open_window(self.runtime.executor(), branch).await;
+            let payload = fixture
+                .open_window(self.runtime.executor(), 1, branch)
+                .await;
             let entry = PersistedRuntimeStateEntry {
                 lineage: CheckpointLineage::new(0),
                 lsm: 1,
@@ -349,7 +353,7 @@ impl MovingWindowUnits {
             });
         }
         let lifecycle_payload =
-            encode_branch_lru_snapshot(&entries).assured("the fixture lifecycle encodes");
+            encode_branch_lru_snapshot(&entries, None).assured("the fixture lifecycle encodes");
         let lifecycle_placement =
             branch_lru_placement(&self.runtime, &self.domain, &fixture.template)
                 .assured("the fixture lifecycle is placed");

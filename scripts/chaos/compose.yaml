@@ -424,6 +424,86 @@ services:
     networks:
       - chaos
 
+  # The late-switch clients post first payments and then repeated payments of every accepted
+  # customer to the server whose switch to the new partition count is delayed.
+  late-switch-load:
+    image: ${CHAOS_PYTHON_IMAGE:?CHAOS_PYTHON_IMAGE is required}
+    profiles:
+      - late-switch
+    entrypoint:
+      - python3
+      - -I
+      - /opt/chaos/endpoint-client.py
+      - posts
+      - --host
+      - late-switch.example
+      - --path
+      - /payments
+      - --targets
+      - ${CHAOS_ENDPOINT_TARGETS:-nervix-2:8080}
+      - --workers
+      - "2"
+      - --interval-ms
+      - "50"
+      - --stop-file
+      - stop-late-switch
+      - --input
+      - /opt/chaos/endpoints/late-switch-input.ndjson
+      - --control
+      - /opt/chaos/endpoints/control
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: load
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/endpoint-client.py:/opt/chaos/endpoint-client.py:ro
+      - ${CHAOS_ENDPOINT_DIR:?CHAOS_ENDPOINT_DIR is required}:/opt/chaos/endpoints:ro
+    logging:
+      driver: local
+      options:
+        max-file: "2"
+        max-size: 32m
+    networks:
+      - chaos
+
+  late-switch-repeat:
+    image: ${CHAOS_PYTHON_IMAGE:?CHAOS_PYTHON_IMAGE is required}
+    profiles:
+      - late-switch
+    entrypoint:
+      - python3
+      - -I
+      - /opt/chaos/endpoint-client.py
+      - posts
+      - --host
+      - late-switch.example
+      - --path
+      - /payments
+      - --targets
+      - ${CHAOS_ENDPOINT_TARGETS:-nervix-2:8080}
+      - --workers
+      - "8"
+      - --interval-ms
+      - "5"
+      - --stop-file
+      - stop-late-switch-repeat
+      - --input
+      - /opt/chaos/endpoints/late-switch-repeat-input.ndjson
+      - --control
+      - /opt/chaos/endpoints/control
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: load
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/endpoint-client.py:/opt/chaos/endpoint-client.py:ro
+      - ${CHAOS_ENDPOINT_DIR:?CHAOS_ENDPOINT_DIR is required}:/opt/chaos/endpoints:ro
+    logging:
+      driver: local
+      options:
+        max-file: "2"
+        max-size: 32m
+    networks:
+      - chaos
+
   # The hostname-handover clients post every record once, never again, to the node, hostname and path
   # the record names: one client asks the node the scenario holds back, the other the nodes that stay
   # connected. The workers of a client take turns over its records as the records take turns over the
@@ -470,6 +550,36 @@ services:
       - "16"
       - --input
       - /opt/chaos/endpoints/handover-connected-input.ndjson
+
+  # The stopped-retry scenario's HTTP destination answers 503 or 204 according to the mode file in
+  # CHAOS_RETRY_DIR and writes its delivered records and event ledger into that directory.
+  retry-destination:
+    image: ${CHAOS_PYTHON_IMAGE:?CHAOS_PYTHON_IMAGE is required}
+    hostname: retry-destination
+    profiles:
+      - stopped-retry
+    entrypoint:
+      - python3
+      - -I
+      - /opt/chaos/retry-destination.py
+      - --port
+      - "8080"
+      - --state-dir
+      - /opt/chaos/retry-state
+    init: true
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: load
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/retry-destination.py:/opt/chaos/retry-destination.py:ro
+      - ${CHAOS_RETRY_DIR:?CHAOS_RETRY_DIR is required}:/opt/chaos/retry-state
+    logging:
+      driver: local
+      options:
+        max-file: "2"
+        max-size: 2m
+    networks:
+      - chaos
 
   # The stopped-poll scenario's Prometheus server gives each answer file of CHAOS_ANSWERS_DIR to one
   # query, and every other query a vector without samples. Its ledger goes to its log.
@@ -783,6 +893,47 @@ services:
     volumes:
       - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/certificate-probe.py:/opt/chaos/certificate-probe.py:ro
       - ${CHAOS_TLS_DIR:?CHAOS_TLS_DIR is required}/ca.pem:/opt/chaos/ca.pem:ro
+    networks:
+      - chaos
+
+  # The interval Prometheus exposition scraper for the prometheus-exposition scenario.
+  prometheus-exposition-scraper:
+    image: ${CHAOS_PYTHON_IMAGE:?CHAOS_PYTHON_IMAGE is required}
+    profiles:
+      - prometheus-exposition
+    entrypoint:
+      - python3
+      - -I
+      - /opt/chaos/prometheus_exposition_scraper.py
+      - --host
+      - chaos-prom.example
+      - --path
+      - /metrics
+      - --targets
+      - ${CHAOS_ENDPOINT_TARGETS:-node-1=nervix-1:8080}
+      - --metric
+      - chaos_orders_total
+      - --domain
+      - chaos_prometheus_exposition
+      - --emitter
+      - chaos_prom_orders
+      - --region
+      - us
+      - --interval-ms
+      - ${CHAOS_PROM_SCRAPE_INTERVAL_MS:-250}
+      - --control
+      - /opt/chaos/endpoints/control
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: observer
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/prometheus_exposition_scraper.py:/opt/chaos/prometheus_exposition_scraper.py:ro
+      - ${CHAOS_ENDPOINT_DIR:?CHAOS_ENDPOINT_DIR is required}:/opt/chaos/endpoints:ro
+    logging:
+      driver: local
+      options:
+        max-file: "2"
+        max-size: 16m
     networks:
       - chaos
 

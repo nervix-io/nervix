@@ -979,6 +979,7 @@ impl SessionServiceImpl {
                 .answer_stop_drain(
                     request.coordination.coordinator(),
                     &request.domain,
+                    request.began_at_revision,
                     request.step,
                     |status| progress(DrainStatus::StopDrain(status)),
                 )
@@ -1027,6 +1028,7 @@ impl SessionServiceImpl {
 
 #[cfg(test)]
 mod tests {
+    use meticulous::ResultExt as _;
     use nervix_interconnect::{
         DomainDrainStatusEnvelope, DrainStatus, EntityDrainRequest, EntityDrainStatusEnvelope,
         PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PausedDomainDrainRequest,

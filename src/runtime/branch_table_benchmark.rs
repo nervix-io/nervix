@@ -171,7 +171,7 @@ impl BranchTableBenchmark {
         };
         ParametrizerPartition::new(
             subject,
-            NonZeroUsize::new(limit).assured("a measured partition admits branches"),
+            Some(NonZeroUsize::new(limit).assured("a measured partition admits branches")),
             Duration::from_secs(3_600),
             Vec::new(),
             keys.order(),
@@ -200,6 +200,7 @@ impl BranchTableBenchmark {
             keys.order(),
             1,
             Arc::default(),
+            Arc::default(),
         );
         let service = ParametrizerPartitionService::new(
             owner.subject.clone(),
@@ -208,6 +209,7 @@ impl BranchTableBenchmark {
             RelayPartitioning::Whole,
             keys.order(),
             1,
+            Arc::default(),
             Arc::default(),
         );
         let mut benchmark = Self {
@@ -304,8 +306,9 @@ impl BranchTableBenchmark {
             .try_lock()
             .assured("only the measuring thread uses the partition");
         let owner = guard.as_mut().assured("the fixture owns its partition");
-        owner.limit =
-            NonZeroUsize::new(owner.registry.len()).assured("a measured partition holds branches");
+        owner.limit = Some(
+            NonZeroUsize::new(owner.registry.len()).assured("a measured partition holds branches"),
+        );
     }
 
     /// Places each key with the owner and shows the decision to this node's followers.

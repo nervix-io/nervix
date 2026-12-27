@@ -70,7 +70,7 @@ async fn a_grant_asked_before_the_receiver_lists_its_sender_waits_and_is_granted
         "a receiver holds the grant of a sender it has not listed yet back instead of refusing it"
     );
     assert_eq!(
-        executor_b.memory(MemoryClass::Relay).reserved_bytes,
+        executor_b.data_memory().total_bytes,
         0,
         "a grant that waits for membership holds no relay memory"
     );
@@ -146,9 +146,8 @@ async fn a_grant_whose_sender_stays_unlisted_through_its_wait_is_granted_when_as
     transport_b.shutdown(crate::test_teardown_ceiling()).await;
 }
 
-/// Gossip and health probes, which make a receiver list a node again, cross the same connection as
-/// the grants that wait for it. A held grant leaves them the connection's receive window, however
-/// many rows its request describes.
+/// Grants that wait for membership stay on the relay connection, leaving the management connection
+/// untouched for gossip and health probes, however many rows each grant request describes.
 #[nervix_primitives::test]
 async fn grants_that_wait_for_membership_leave_their_connection_to_health_probes() {
     let ConnectedTransports {
@@ -189,7 +188,7 @@ async fn grants_that_wait_for_membership_leave_their_connection_to_health_probes
                 .await
         });
     }
-    let asked = || transport_a.snapshot().leased_streams[PoolClass::Management.index()];
+    let asked = || transport_a.snapshot().leased_streams[PoolClass::Relay.index()];
     timeout(Duration::from_secs(10), async {
         while asked() < usize::from(requests) {
             nervix_primitives::time::sleep(Duration::from_millis(10)).await;
@@ -197,6 +196,11 @@ async fn grants_that_wait_for_membership_leave_their_connection_to_health_probes
     })
     .await
     .expect("every grant is asked for at once");
+    assert_eq!(
+        transport_a.snapshot().leased_streams[PoolClass::Management.index()],
+        0,
+        "held relay grants hold no management stream"
+    );
     nervix_primitives::time::sleep(Duration::from_millis(500)).await;
 
     // The receiver may hold these grants for 25 seconds.
@@ -209,7 +213,7 @@ async fn grants_that_wait_for_membership_leave_their_connection_to_health_probes
     .expect("the receiver answers the health probe");
     assert_eq!(probed, receiver_run);
     assert!(asked() >= usize::from(requests), "every grant still waits");
-    assert_eq!(executor_b.memory(MemoryClass::Relay).reserved_bytes, 0);
+    assert_eq!(executor_b.data_memory().total_bytes, 0);
     assert_eq!(transport_b.snapshot().relay_attempts, 0);
 
     transport_b.replace_live_nodes(&BTreeSet::from([node_a, node_b]));

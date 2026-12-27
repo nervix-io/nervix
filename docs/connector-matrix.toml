@@ -166,7 +166,7 @@ emit_headers = "Exposition metrics carry labeled numeric samples in Prometheus t
 emit_locator = "The referenced PROMETHEUS ENDPOINT owns the host and path scraped by Prometheus, and METRIC names the exposed metric family; this body has no separate external-name locator."
 envelope = "This implementation updates in-memory Prometheus series directly from VALUES and LABELS; it declares no per-record envelope clauses."
 external_code = "Rows are validated and applied in memory to the endpoint's Prometheus registry; no external service answers with a code."
-mirror = "PROMETHEUS EXPOSITION exposes counter and gauge families on a domain PROMETHEUS ENDPOINT for scraping; PROMETHEUS QUERY polls an external Prometheus HTTP query API."
+mirror = "PROMETHEUS EXPOSITION exposes counter, gauge, and histogram families on a domain PROMETHEUS ENDPOINT for scraping; PROMETHEUS QUERY polls an external Prometheus HTTP query API."
 properties = "This entity declares no typed PROPERTIES block; metric values and labels are declared in VALUES and LABELS."
 
 [position]
@@ -180,8 +180,8 @@ none = "The ingestor acknowledges nothing on its transport."
 written = "Once the acknowledgement is written to the connection. AMQP does not answer a `basic.ack`, and MQTT answers a `PUBACK` with nothing and a QoS 2 `PUBREC` only with the `PUBREL` the client completes on its own, so nothing more can be confirmed. An MQTT ingestor returns once the client's event loop, which its connection's driver task keeps polling, has flushed every `PUBACK` and `PUBREC` the batch asks for to the connection. An MQTT subscription becomes ready only when its declared QoS is granted; a lower `SUBACK` grant fails in every mode, including `NO ACK`."
 
 [rate_limit]
-held = "The host budgets each read, and the transport keeps unread payloads within its own bounds. The host can still throttle a measured payload once it reads it."
-held_or_throttled = "Acknowledged modes budget their reads. `NO ACK` reads within its ordinary window. Every excess payload the host reads becomes a `THROTTLED` error."
 paced = "The entity reads on its `EVERY` cadence, which already decides how often it reads."
-throttled = "The host judges each payload it takes in. An excess payload becomes a `THROTTLED` error at intake."
+pause_and_skip = "Counting `PAUSE` clauses budget each read so unread messages wait at the source. `SKIP` clauses consume excess messages as `THROTTLED` errors."
+pause_in = "Acknowledged modes accept both `PAUSE` and `SKIP`. Other modes accept `SKIP` only."
+skip_only = "Every excess message becomes a `THROTTLED` error; `PAUSE` is refused."
 unheld = "This endpoint does not yet admit a rate-limit clause."

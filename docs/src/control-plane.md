@@ -430,7 +430,7 @@ valid retroactively.
 Within a transaction, each consecutive run of model mutations can mix `CREATE`,
 `ALTER SCHEMA`, `ALTER WIRE ... SCHEMA`, `ALTER RELAY`, `ALTER JUNCTION`, `ALTER DEDUPLICATOR`,
 `ALTER REORDERER`, `ALTER <CONNECTOR> <ENTITY> EMITTER`, `ALTER <CONNECTOR> <ENTITY> INGESTOR`, `ALTER REINGESTOR`,
-`ALTER GENERATOR`, `ALTER PLACEMENT`, `ALTER CLIENT`, and `DROP`. Nervix applies that run as one registry
+`ALTER GENERATOR`, `ALTER PLACEMENT`, `ALTER <CONNECTOR> CLIENT`, and `DROP`. Nervix applies that run as one registry
 mutation: all operations are applied in written order to one candidate model map, the complete
 domain graph is built and validated once, from the result, and one atomic storage batch persists the
 base-to-final result. The order of the operations never decides whether that graph is accepted.
@@ -772,7 +772,7 @@ alteration remains `DYNAMIC`. The gate keeps the admitted request with its origi
 and prepared bytes until the old task drains. If it cannot drain, the mutation remains unapplied.
 A transaction that drops and recreates the same emitter evaluates its complete candidate as one
 model change and still drains the old emitter before replacement. Changes to a client's own
-definition, including an `ALTER CLIENT` configuration patch, use the configuration-entity
+definition, including an `ALTER <CONNECTOR> CLIENT` configuration patch, use the configuration-entity
 `DOMAIN_PAUSE` above.
 
 An entity-paused model change also gates everything downstream of the affected model, so a
@@ -790,10 +790,14 @@ rebinding decisions cannot publish competing schedules.
 The coordinator engages a branch-selective gate on every live node for each input relay of the
 processor. A one-branch gate waits for dispatches already admitted to that branch and leaves sibling
 branches open; the unparametrized and all-branches forms select their complete declared scope. The owner
-then drains accepted input and stops each selected branch task at its serialized callback boundary.
-Completed callbacks and their buffered output are finalized once through the ordinary output,
-save, and acknowledgement paths. Work still suspended on a materialized dependency is
+then drains the input that has reached it and stops each selected branch task at its serialized
+callback boundary. Completed callbacks and their buffered output are finalized once through the
+ordinary output, save, and acknowledgement paths. Work still suspended on a materialized dependency is
 discarded with the old task and negatively acknowledged, and old timeout handles are cancelled.
+Input that a relay had accepted before the gate closed and that reaches the owner later [waits for the
+reset](./wasm-state.md#input-during-a-reset) and then runs once, in order. A reset of every branch
+covers a branch that is [moving to another partition](./wasm-state.md#branches-that-are-moving) as
+well.
 
 Before changing durable state, the owner creates a fresh guest for every selected live branch,
 runs initialization without restoring saved state, and captures its initial save in memory. A
@@ -805,19 +809,23 @@ execution reference:
 
 1. `Publishing` advances the selected branch generation in the Raft-backed schedule. The coordinator
    asks every live replica to install the new state identity before it asks the owner, while the
-   selected relay scope remains gated. This ordered local activation does not wait on the ordinary
+   selected relay scope remains gated, and it asks the owner only once the owner's node has applied
+   the commit. This ordered local activation does not wait on the ordinary
    cluster runtime-revision barrier, because an owner that cannot start its fresh guests leaves that
    same barrier incomplete. Every node also installs the committed schedule on its own, so an owner
    can be ahead of a slower replica, which copies the new generation once it has installed it too.
    This is the point of no return: checkpoints and replica state of the replaced generation can no
    longer address current state.
 2. The owner makes each fresh guest's first save the newest save of the new generation, in memory,
-   and installs the selected fresh branch tasks. The coordinator then publishes `Ready` and releases
-   the gates. No replica and no disk is waited for: the lifecycle and the saves of the new lifetime
-   are copied afterwards, as those of any branch.
+   and installs the selected fresh branch tasks. The coordinator then publishes `Ready`, activates it
+   in the same way, and releases the gates once the owner has carried it out. An owner whose node is
+   still behind when the gates open by themselves at `ENTITY_GATE_DEADLINE` ends the reset on its own.
+   No replica and no disk is waited for: the lifecycle and the saves of the new lifetime are copied
+   afterwards, as those of any branch.
 
 A failure before `Publishing` preserves the previous lifetime. A failure after it reports that the
-reset is committed but not usable and leaves the scope fenced. Repeating the same execution
+reset is committed but not usable and leaves the scope fenced: once the gate has opened, the owner
+refuses the scope's input. Repeating the same execution
 reference resumes the same generation and starts the branches that have not started; it does not
 start another lifetime. Restart, leadership change, and owner recovery read the published phase and
 follow the same path. Offline replicas catch up under the new generation, and a stale former owner,
@@ -1041,17 +1049,41 @@ moves the group. It runs nothing yet, so it has nothing to drain and nothing to 
 of the hold waits for it and no freeze covers it. It starts beside the group once the change is in
 place.
 
-The hold closes its relays upstream first, in the order an alteration's hold uses. When a moved
-entity delivers into a relay the hold fences, the moved entity drains and freezes before that relay
-closes, so it never waits at the hold that waits for it, and no timer of its own lets it deliver
-there later. Each phase closes a fenced relay together with the first moved unit that reads it, and
-drains only moved units, so no phase holds more than the move itself does.
+The hold closes its relays upstream first, ordered per running unit rather than per whole graph
+node. When a moved unit delivers into a relay unit the hold fences, that moved unit drains and
+freezes before that relay unit closes, so it never waits at the hold that waits for it, and no
+timer of its own lets it deliver there later. Each phase closes a fenced relay only for the moved
+units whose relay units are ready to close in that step, and drains only moved units, so no phase
+holds more than the move itself does.
 
-An entity the move leaves alone can read one fenced relay and write into another. Once the second
-one is closed, that entity soon takes nothing more in, and the first one could never hand on what it
-still has, also not to the moved unit that reads it. The first relay therefore closes in a phase of
-its own, for the moved units that read it, and the second one closes only once the first has handed
-on every batch it accepted. How far its readers are with those batches does not matter by then.
+A unit the move leaves alone can read one fenced relay unit and carry rows on into another. Once
+the second relay unit is closed, that staying unit soon takes nothing more in, and the first one
+could never hand on what it still has, also not to the moved unit that reads it. The first relay
+unit therefore closes in a phase of its own, for the moved units that read or move it, and the
+second closes only once the first has handed on every batch it accepted. How far its readers are
+with those batches does not matter by then.
+
+A graph node moved in part — for example when a drain or relocation moves some partitions of a
+processor or some instances of a multi-instance emitter with an error arm while leaving the other
+units in place — acts as both at once: its moved units drain before any fenced relay unit they
+deliver into closes, and its staying units cause any fenced upstream relay unit they carry into a
+fenced downstream relay unit to close and empty first. Along a same-parametrizer corridor, partition
+*p* exchanges rows only with partition *p*, so emptying is narrowed to the partitions where both
+sides are fenced; a staying reingestor runs as one unit across every partition of its input and
+output relays, so every fenced upstream partition empties before any fenced downstream partition
+closes. Alterations always hold whole graph nodes and use the whole-node order.
+
+Two units of one graph node can wait for each other as well. While a change of a Kafka or Pulsar
+topic's partition count moves keys, a record can wait in the unit of one partition until the unit of
+another one has taken its key over ([Data-Plane
+Concurrency](data-plane-concurrency.md#records-of-one-key-in-two-partitions)), and a frozen unit
+takes no key over. So a move that takes units of several partitions along fences every relay that
+such a graph node reads, and a moved relay that keeps materialized rows, without the exception
+above. Before the first of those units drains, every fenced relay on the way to them closes and
+empties on every cluster node, in phases of its own. After that no further record can come to wait
+for a frozen unit, and the drain waits for the ones already there while all these units still run. A
+move of one partition needs no such phase: no record that its drain waits for can wait for a unit
+that the move freezes.
 
 Moved ingestors go first when their rows reach a fenced relay. They only have to hand on what they
 read: their rows may still wait in a moved entity, which a later phase drains, and their
@@ -1060,9 +1092,18 @@ rows on the way to a fenced relay, nothing would let it deliver them once that r
 such an ingestor's phase lasts until everything it read is acknowledged. Moved ingestors also go
 first, until everything they read is acknowledged, when another node runs a moved entity that can
 still hold one of their records, so that entity cannot freeze while a record is on its way to it.
+A relay that keeps materialized rows is such an entity while keys move, because a record then waits
+in its unit until the row of its key is there.
 Every phase stays in force until the whole hold has drained, so what a phase froze stays frozen until
 the whole hold freezes it. A frozen unit holds nothing, so it answers each force flush at once,
 without releasing anything: a later step of the same hold can need the domain's next flush, which
+
+When failover or reconciliation leaves an active consumer unit assigned to no node because every
+remaining node is cordoned or stopping (`owner=-`), the committed schedule still records that unit
+as unplaced rather than dropped. Each relay owner that feeds an unplaced consumer unit pauses
+fan-out for that unit through backpressure (releasing its hand-on permits while waiting so the
+later schedule update that places or drops the unit installs cleanly) and resumes delivering the
+held batches automatically as soon as placement is restored.
 starts only once every participant answered the one before.
 A move without such a relay or entity closes everything at once.
 
@@ -1110,8 +1151,9 @@ running included. It reads each relay's admission sequence before and after, so 
 while it reads is never missed. An open relay between two moved units of one node counts in the same
 way, which is what lets it stay open. The backlog of another reader of one of these relays does not
 count, because that reader stays where it is. A slow emitter beside a moved window holds the move up
-only when its own queue is full, so that the relay cannot hand on what the window still needs. Only a
-fenced relay that moves itself has to be empty for every reader.
+only when its own queue is full, so that the relay cannot hand on what the window still needs. A relay
+that moves itself is no exception: a reader's queue stays on the reader's node, and what the relay's
+next owner sends there joins it behind what is already in it.
 
 When one cluster node runs every moved unit, every fenced relay and everything that writes into one,
 no row can arrive from elsewhere, so the coordinator asks the second question alone. The wait for the
@@ -1554,7 +1596,13 @@ refusal known to precede the log, or one the applied state decided, releases the
 the outcome of the write is unknown, because the leadership ended or the coordinating task was
 cancelled while the write was in flight, the hold stays until the outcome is settled: the coordinator
 records the same barrier after the write, or waits until it applied what a later leadership wrote,
-and only then releases the hold, naming that revision.
+and only then releases the hold, naming that revision. Consensus may refuse the barrier, and a
+refused barrier is never proposed while its refusal is known to hold. One refused for an unconfirmed
+lease is proposed again once a majority confirmed the lease anew, one refused for a full log once
+the log has room, and one refused because another node leads, or none is known, only if the
+coordinator still leads after the next change of leadership or membership ([Waiting To
+Write](consensus-storage-and-replication.md#waiting-to-write)). A refusal no later proposal avoids
+leaves the settlement to the next leadership's first entry.
 
 ## Cluster Identity Bootstrap
 

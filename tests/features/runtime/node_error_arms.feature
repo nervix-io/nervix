@@ -163,7 +163,7 @@ Feature: Error arms of the node itself
         FROM kafka_main TOPIC 'node_oversized_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'node_oversized_{{test_id}}' START AT EARLIEST
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
-        RATE LIMIT 1KiB OF payload.bytes PER 1s BURST 16
+        RATE LIMIT 1KiB OF payload.bytes PER 1s BURST 16 SKIP
         ON QUIESCE SUSPEND DECODE USING event_codec
         ON LIMIT ERROR SEND TO oversized
           SET class = error.class, operation = error.operation, body = leak_sensitive(error.payload)

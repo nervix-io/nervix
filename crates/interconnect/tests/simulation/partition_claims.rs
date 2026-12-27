@@ -304,6 +304,9 @@ fn claim_through_hold_and_partition(run: ScenarioRun) -> Result<(), SimulationEr
                                             nervix_interconnect::PartitionKeyTakeover::Absent;
                                             fingerprints.len()
                                         ]),
+                                        PartitionTransitionRequest::Takeover { .. } => {
+                                            panic!("a holder asks this of its claimant")
+                                        }
                                     };
                                     PartitionTransitionResponse { result: Ok(answer) }
                                 }

@@ -18,12 +18,19 @@
 )]
 
 use error_stack::ResultExt as _;
+use nervix_branches::EpochLifetimes;
 
 use super::{
+    parametrizer_partition::copy_home::{HeldCopy, UsedBranch},
+    partition_claims::UnitPartitionTransition,
     state_snapshot_exchange::MaterializedSnapshotExchangeError,
-    state_snapshot_transfer::SealedSnapshotEnvelope, *,
+    state_snapshot_transfer::SealedSnapshotEnvelope,
+    *,
 };
 
+#[cfg(test)]
+#[path = "materialized_read_origin_tests.rs"]
+mod origin_tests;
 #[cfg(test)]
 #[path = "materialized_read_reuse_tests.rs"]
 mod reuse_tests;
@@ -102,10 +109,20 @@ impl MaterializedGenerationReadCache {
         {
             self.clear_unit(unit);
         }
-        let envelope = match runtime
-            .describe_materialized_snapshot_from(owner, &placement, None)
-            .await
-        {
+        let relay = RelayName::from(&placement.identifier);
+        let described = nervix_primitives::select! {
+            biased;
+            described = runtime.describe_materialized_snapshot_from(owner, &placement, None) => {
+                described
+            }
+            interrupt = runtime.wait_for_materialized_owner_change_or_stop(
+                &placement.domain,
+                &relay,
+                unit,
+                owner,
+            ) => Err(interrupt.into_exchange_error(owner, &placement)),
+        };
+        let envelope = match described {
             Ok(Some(envelope)) => envelope,
             Ok(None) => {
                 self.clear_unit(unit);
@@ -126,10 +143,23 @@ impl MaterializedGenerationReadCache {
         }
         // Return the previous cache admission before trying to retain its replacement.
         self.clear_unit(unit);
-        let (envelope, mut snapshot) = runtime
-            .fetch_described_materialized_snapshot(owner, &placement, schema, envelope)
-            .await
-            .change_context_lazy(|| MaterializedReadError::RemoteSnapshot {
+        let fetched = nervix_primitives::select! {
+            biased;
+            fetched = runtime.fetch_described_materialized_snapshot(
+                owner,
+                &placement,
+                schema,
+                envelope,
+            ) => fetched,
+            interrupt = runtime.wait_for_materialized_owner_change_or_stop(
+                &placement.domain,
+                &relay,
+                unit,
+                owner,
+            ) => Err(interrupt.into_exchange_error(owner, &placement)),
+        };
+        let (envelope, mut snapshot) =
+            fetched.change_context_lazy(|| MaterializedReadError::RemoteSnapshot {
                 target: owner.clone(),
                 placement: placement.clone(),
             })?;
@@ -158,6 +188,37 @@ impl CachedMaterializedGeneration {
         MaterializedGenerationRead::Snapshot {
             snapshot: self.snapshot.clone(),
             next: 0,
+        }
+    }
+}
+
+/// Why a remote materialized read stops waiting on its selected owner before that owner answers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MaterializedReadInterrupt {
+    /// An installed routing revision no longer names that owner for the relay unit.
+    OwnerChanged,
+    /// The domain stopped or left this node.
+    DomainStopped,
+}
+
+impl MaterializedReadInterrupt {
+    fn into_exchange_error(
+        self,
+        target: &ClusterNodeName,
+        placement: &RuntimeStatePlacement,
+    ) -> Report<MaterializedSnapshotExchangeError> {
+        match self {
+            Self::OwnerChanged => Report::new(MaterializedSnapshotExchangeError::RemoteFailure {
+                target: target.clone(),
+                placement: placement.clone(),
+                failure: nervix_interconnect::RemoteOperationFailure::unavailable(
+                    nervix_interconnect::RemoteOperationSubject::state(&placement.to_remote()),
+                ),
+            }),
+            Self::DomainStopped => Report::new(MaterializedSnapshotExchangeError::DomainStopped {
+                target: target.clone(),
+                placement: placement.clone(),
+            }),
         }
     }
 }
@@ -838,7 +899,9 @@ impl Runtime {
     }
 
     /// An external publisher supplies no field-hash contract. Cold lookups and transition reads
-    /// inspect the already bound unit publications and select the newest admitted origin.
+    /// inspect the already bound unit publications. When the tables identify which branch a
+    /// row belongs to, the reader's branch takes precedence over copies of other branches.
+    /// The newest admitted origin still orders copies of the same branch.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(
@@ -853,16 +916,52 @@ impl Runtime {
         key: &Option<BranchKey>,
         schema: &StdArc<arrow_schema::Schema>,
     ) -> error_stack::Result<Option<MaterializedGenerationRecord>, MaterializedReadError> {
+        /// How well a row fits the record that reads it. The fields are in the order in which they
+        /// decide.
+        #[derive(PartialEq, Eq, PartialOrd, Ord)]
+        struct Fit {
+            /// The partition tables identify this row as belonging to the reader's branch.
+            reader_branch: bool,
+            /// The epoch whose record last showed where the row's branch goes on.
+            epoch: Option<nervix_models::PartitionEpochNumber>,
+            /// Whether the row lies in the unit of the reader's own partition. Older records of a key
+            /// can still arrive in its former partition while newer ones go to another, and each
+            /// partition then has a branch of its own for the key.
+            in_readers_unit: bool,
+            /// Whether the row lies in the unit of the partition its record came from.
+            own_unit: bool,
+        }
         struct Candidate {
             record: MaterializedGenerationRecord,
-            epoch: Option<nervix_models::PartitionEpochNumber>,
-            own_unit: bool,
+            fit: Fit,
         }
         let partitioning = routing.relay_partitioning(relay);
         let current = partitioning.unit_of(key).ok();
+        let reader_origin = key.as_ref().and_then(BranchKey::inherited_origin);
+        let parametrizer = routing
+            .relay_parametrizations
+            .get(relay)
+            .and_then(|parametrization| match parametrization {
+                nervix_models::ResolvedParametrization::Parametrized { parametrizer, .. } => {
+                    Some(parametrizer)
+                }
+                nervix_models::ResolvedParametrization::Unparametrized
+                | nervix_models::ResolvedParametrization::AwaitingTopology { .. } => None,
+            });
+        let mut transition = if partitioning.is_inherited()
+            && let Some(unit) = current
+            && let Some(plan) = routing.relay_transitions.get(relay)
+        {
+            Some(UnitPartitionTransition::for_unit(plan, partitioning, unit))
+        } else {
+            None
+        };
+        let continuing_branch = self.read_continues_branch(domain, transition.as_ref(), key);
         let units = routing.materialized_units(relay);
         let mut selected = None::<Candidate>;
         let mut ambiguous = false;
+        let mut several_rows = false;
+        let mut another_branch = false;
         for unit in units {
             nervix_primitives::task::consume_budget().await;
             if routing
@@ -897,30 +996,92 @@ impl Runtime {
                 return Ok(Some(record));
             }
             let origin = record.branch.as_ref().and_then(BranchKey::inherited_origin);
-            let epoch = origin.map(|origin| origin.epoch);
-            let own_unit = partitioning.unit_of(&record.branch).ok() == Some(unit);
+            if let (Some(branch_key), Some(reader_unit), Some(reader_origin), Some(parametrizer)) =
+                (key.as_ref(), current, reader_origin, parametrizer)
+                && self.row_belongs_to_another_branch(
+                    super::parametrizer_partition::copy_home::MaterializedRowCandidate {
+                        domain,
+                        parametrizer,
+                        reader_unit,
+                        reader_epoch: reader_origin.epoch,
+                        key: branch_key,
+                        candidate_unit: unit,
+                        candidate_origin: origin,
+                    },
+                )
+            {
+                continue;
+            }
+            let home = if let (Some(transition), Some(stored)) =
+                (transition.as_mut(), record.branch.as_ref())
+            {
+                transition.unit = unit;
+                let copy = HeldCopy::under(stored, transition);
+                self.partition_using(domain, transition, stored, copy)
+                    .map(|placed| placed.unit)
+            } else {
+                None
+            };
+            let reader_branch = home.is_some_and(|home| Some(home) == current);
+            another_branch |= home.is_some_and(|home| Some(home) != current);
+            several_rows |= selected.is_some();
+            let fit = Fit {
+                reader_branch,
+                epoch: origin.map(|origin| origin.epoch),
+                in_readers_unit: current == Some(unit),
+                own_unit: partitioning.unit_of(&record.branch).ok() == Some(unit),
+            };
             match &selected {
-                Some(previous) if (previous.epoch, previous.own_unit) > (epoch, own_unit) => {}
-                Some(previous) if (previous.epoch, previous.own_unit) == (epoch, own_unit) => {
-                    ambiguous = true;
-                }
-                _ => {
-                    selected = Some(Candidate {
-                        record,
-                        epoch,
-                        own_unit,
-                    });
+                Some(previous) if previous.fit > fit => {}
+                Some(previous) if previous.fit == fit => ambiguous = true,
+                Some(_) | None => {
+                    selected = Some(Candidate { record, fit });
                     ambiguous = false;
                 }
             }
         }
-        if ambiguous {
+        // After successive expansions a row can outlive the table entry that named where its
+        // branch moved. When a continued branch has several rows to choose from, the row of
+        // another known branch provides no evidence of what the reader's own row contains.
+        let continues_without_a_match = continuing_branch
+            && several_rows
+            && another_branch
+            && selected
+                .as_ref()
+                .is_some_and(|candidate| !candidate.fit.reader_branch);
+        if ambiguous || continues_without_a_match {
             return Err(Report::new(MaterializedReadError::AmbiguousCopies {
                 domain: domain.clone(),
                 relay: relay.clone(),
             }));
         }
         Ok(selected.map(|candidate| candidate.record))
+    }
+
+    /// Whether the read's partition goes on with a branch that began before this change.
+    fn read_continues_branch(
+        &self,
+        domain: &DomainName,
+        transition: Option<&UnitPartitionTransition>,
+        key: &Option<BranchKey>,
+    ) -> bool {
+        let (Some(transition), Some(key)) = (transition, key) else {
+            return false;
+        };
+        let Ok(Some(incarnation)) = self.transition_branch_incarnation(domain, transition, key)
+        else {
+            return false;
+        };
+        !EpochLifetimes::of(transition.epoch).include(incarnation)
+            && self.goes_on(
+                domain,
+                transition,
+                key,
+                UsedBranch {
+                    unit: transition.unit,
+                    incarnation,
+                },
+            )
     }
 
     /// The values `read` asks for, from the row `unit` of the relay holds for its key: locally,
@@ -1094,6 +1255,69 @@ impl Runtime {
         Ok(records.into())
     }
 
+    /// Resolves once an installed routing revision of `domain` no longer names `owner` as the
+    /// owner of `unit` of `relay`, or once `domain` stops or leaves this node. Pends forever when
+    /// this runtime holds no installed routing publication for `domain` (as in isolated unit
+    /// fixtures).
+    async fn wait_for_materialized_owner_change_or_stop(
+        &self,
+        domain: &DomainName,
+        relay: &RelayName,
+        unit: Unit,
+        owner: &ClusterNodeName,
+    ) -> MaterializedReadInterrupt {
+        let mut revisions = self.subscribe_installed_routing_revisions();
+        let mut domain_states = self.subscribe_domain_state();
+        let Some(initial_status) = self.published_domain_status(domain) else {
+            return std::future::pending().await;
+        };
+        if matches!(initial_status, nervix_models::DomainStatus::Stopped) {
+            return MaterializedReadInterrupt::DomainStopped;
+        }
+        let Some(published) = self.domain_routing(domain) else {
+            return std::future::pending().await;
+        };
+        let installed_revision = *revisions.borrow_and_update();
+        if installed_revision == 0
+            && published
+                .load()
+                .materialized_stream_owner_of(relay, unit)
+                .is_none()
+        {
+            return std::future::pending().await;
+        }
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            revisions.borrow_and_update();
+            domain_states.borrow_and_update();
+            let stopped = match self.published_domain_status(domain) {
+                Some(status) => matches!(status, nervix_models::DomainStatus::Stopped),
+                None => true,
+            };
+            if stopped {
+                return MaterializedReadInterrupt::DomainStopped;
+            }
+            let current_owner = self
+                .domain_routing(domain)
+                .and_then(|published| published.load().materialized_stream_owner_of(relay, unit));
+            if current_owner.as_ref() != Some(owner) {
+                return MaterializedReadInterrupt::OwnerChanged;
+            }
+            nervix_primitives::select! {
+                changed = revisions.changed() => {
+                    if changed.is_err() {
+                        return MaterializedReadInterrupt::DomainStopped;
+                    }
+                }
+                changed = domain_states.changed() => {
+                    if changed.is_err() {
+                        return MaterializedReadInterrupt::DomainStopped;
+                    }
+                }
+            }
+        }
+    }
+
     /// The record of exactly one branch of one relay, read from the node that owns the branch's
     /// unit.
     async fn remote_materialized_record(
@@ -1122,12 +1346,23 @@ impl Runtime {
                 relay: relay.clone(),
                 branch: branch_key.clone(),
             })?;
-        let restored = MaterializedReadError::from_remote_snapshot_result(
-            self.fetch_sealed_materialized_snapshot(target_node_id, &placement, schema, None)
-                .await,
-            target_node_id,
-            placement,
-        )?;
+        let fetched = nervix_primitives::select! {
+            biased;
+            fetched = self.fetch_sealed_materialized_snapshot(
+                target_node_id,
+                &placement,
+                schema,
+                None,
+            ) => fetched,
+            interrupt = self.wait_for_materialized_owner_change_or_stop(
+                domain,
+                relay,
+                unit,
+                target_node_id,
+            ) => Err(interrupt.into_exchange_error(target_node_id, &placement)),
+        };
+        let restored =
+            MaterializedReadError::from_remote_snapshot_result(fetched, target_node_id, placement)?;
         let Some(restored) = restored else {
             return Ok(None);
         };
@@ -1638,6 +1873,7 @@ mod tests {
                     endpoint_routes: HashMap::default(),
                     node_tasks: HashMap::default(),
                     units_run_on_since: None,
+                    units_rest_since: None,
                     emitter_tasks: HashMap::default(),
                     generator_tasks: HashMap::default(),
                     reingestor_tasks: HashMap::default(),
