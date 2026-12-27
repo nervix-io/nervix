@@ -172,9 +172,16 @@ loaded, and the domain that kept it from loading a newer one. `[warnings]` gives
 - node 'node-3' has loaded no graph: domain 'orders' does not build: <reason>
 ```
 
-The section describes the answering node alone, so ask the node in question. The same facts travel
-in the typed result of the command, described in [Cluster
-Status](client-session-protocol.md#cluster-status).
+The section describes the answering node alone, so ask the node in question. The `[schedule]`
+section lists each scheduled unit's owner and assigned replicas; when a unit keeps replicated state
+and the committed schedule assigns fewer replicas than the committed `RUNTIME_STATE_REPLICA_COUNT`,
+its line appends `requested_replicas=<n>` immediately after `replicas=<...>` (units that keep no
+replicated state, such as non-materialized relays, never carry `requested_replicas=`). On a
+single-node cluster with the default replica count of `1`, stateful units report
+`replicas=- requested_replicas=1` as a status fact without repeated log spam. The same facts travel
+in the typed result of the command (`ClusterStatus.under_replicated_units`), described in [Cluster
+Status](client-session-protocol.md#cluster-status), and are counted per domain by the
+`nervix_placement_under_replicated_units{domain}` gauge.
 
 #### A Node That Runs No Graph
 

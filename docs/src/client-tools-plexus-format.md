@@ -56,7 +56,7 @@ nervix-plexus-format --stdout pipeline.plexus | diff -u pipeline.plexus -
 | 0 | Every file was handled, or under `--check` every file was already formatted. |
 | 1 | `--check` only: at least one file is not formatted. |
 | 2 | The arguments were not usable. |
-| 3 | A file could not be lexed or parsed. The lex or parse error is printed with the offending span, at its line in the file. |
+| 3 | A file could not be lexed or parsed. The lex or parse error is printed with the offending span, at its line in the file. User password literals are redacted as `<redacted>` in failure diagnostics (or the source excerpt is omitted when a password boundary cannot be recovered), while explicit formatting of valid source preserves the exact password literal. |
 | 4 | A file could not be read or written, or was not UTF-8. |
 | 5 | A file could not be rendered, or its formatted output did not reparse to the same statements. This is a defect in the formatter; please report it. |
 

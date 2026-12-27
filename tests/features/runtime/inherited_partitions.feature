@@ -1235,6 +1235,227 @@ Feature: Parametrizers inherit their external producers' partitions
       | 1            | 0        | 1               | 5                |
       | 3            | 1        | 5               | 1                |
       | 3            | 1        | 1               | 5                |
+
+  # acme, beta, gamma and delta lie in partitions 0 to 3. The topic grows, and from then on their
+  # producer writes them to 4 to 7. The leader runs the partitions they leave, a second node the ones
+  # the change adds, and only the third node may run the windows. The leader goes on hearing both
+  # others, so no unit moves to another node while the second one has lost the third. epsilon, zeta,
+  # eta and theta are new, and each belongs to another added partition. Their windows show that the
+  # third node knows the branches of all eight partitions, so it ends a window whose branch none of
+  # them names. Only a record moves a key here, and one for the windows would wait until the third node
+  # is back. So the producer writes a note of each key first, which passes the windows by. The former
+  # partitions have given all four up once the leader reports no branch.
+  Scenario: Windows go on when their node misses which partitions of a grown Kafka topology took their keys over
+    Given Kafka is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And branch expiration scan interval is configured as "100ms"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And Kafka topic "moving_input_{{test_id}}" exists with 4 partitions
+    Then the current leader node is saved as placeholder "former"
+    And a node other than placeholder "former" is saved as placeholder "added"
+    And a node other than placeholders "former" and "added" is saved as placeholder "windows"
+    And node "{{former}}" eventually reports interconnect to "{{added}}" as "connected"
+    And node "{{former}}" eventually reports interconnect to "{{windows}}" as "connected"
+    And node "{{added}}" eventually reports interconnect to "{{windows}}" as "connected"
+    When these Plexus commands are executed on the leader node
+      """
+      CORDON NODE {{added}};
+      CORDON NODE {{windows}};
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA metric ( tenant STRING, kind STRING, value I32 );
+      CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( tenant string, kind string, value integer );
+      CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
+      CREATE SCHEMA summary (
+        tenant STRING,
+        samples I64,
+        first_value I32 OPTIONAL,
+        last_value I32 OPTIONAL
+      );
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_tenant;
+      CREATE RELAY notes SCHEMA metric PARAMETRIZED BY by_tenant;
+      CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR metric_reader
+        FROM broker TOPIC 'moving_input_{{test_id}}'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING metric_codec
+        TO metrics INHERIT ALL WHERE message.kind = 'reading'
+          PARAMETRIZED BY by_tenant SET tenant = message.tenant
+          FLUSH IMMEDIATE
+        TO notes INHERIT ALL WHERE message.kind = 'note'
+          PARAMETRIZED BY by_tenant SET tenant = message.tenant
+          FLUSH IMMEDIATE;
+      CREATE PLACEMENT graph_elsewhere FOR metric_reader, metrics, notes, summaries
+        REQUIRE NODES WHERE node.name IN ('{{former}}', '{{added}}');
+      UNCORDON NODE {{windows}};
+      CREATE WINDOW PROCESSOR pair_window FROM metrics
+        WIDTH 2 MESSAGES
+        STEP 2 MESSAGES
+        PARAMETRIZED BY by_tenant
+        TO summaries
+          SET tenant = FIRST(input.tenant), samples = COUNT(input.value),
+              first_value = FIRST(input.value), last_value = LAST(input.value);
+      CREATE PLACEMENT windows_alone FOR pair_window
+        REQUIRE NODES WHERE node.name = '{{windows}}';
+      START;
+      """
+    Then within "60s" every instance of ingestor "metric_reader" reports running and ready on its scheduled owner
+    When Kafka message is published to topic "moving_input_{{test_id}}" partition 0
+      """
+      {"tenant":"acme","kind":"reading","value":10}
+      """
+    And Kafka message is published to topic "moving_input_{{test_id}}" partition 1
+      """
+      {"tenant":"beta","kind":"reading","value":11}
+      """
+    And Kafka message is published to topic "moving_input_{{test_id}}" partition 2
+      """
+      {"tenant":"gamma","kind":"reading","value":12}
+      """
+    And Kafka message is published to topic "moving_input_{{test_id}}" partition 3
+      """
+      {"tenant":"delta","kind":"reading","value":13}
+      """
+    Given client "reader" is connected to node "{{former}}"
+    Then within "30s" client "reader" sees window "pair_window" hold 4 rows
+    When these Plexus commands are executed on the leader node
+      """
+      UNCORDON NODE {{added}};
+      CORDON NODE {{former}};
+      CREATE SUBSCRIPTION summaries_seen TO summaries;
+      """
+    And Kafka topic "moving_input_{{test_id}}" partition count is changed to 8
+    Then within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{former}}" contains
+      """
+      partitions: 8
+      external partitions: 8
+      previous partitions: 4
+      parametrizer by_tenant partition 0: owner={{former}} held=1 claiming=0 waiting=0 claimed=0
+      parametrizer by_tenant partition 1: owner={{former}} held=1 claiming=0 waiting=0 claimed=0
+      parametrizer by_tenant partition 2: owner={{former}} held=1 claiming=0 waiting=0 claimed=0
+      parametrizer by_tenant partition 3: owner={{former}} held=1 claiming=0 waiting=0 claimed=0
+      parametrizer by_tenant partition 4: owner={{added}} held=0 claiming=0 waiting=0 claimed=0
+      parametrizer by_tenant partition 5: owner={{added}} held=0 claiming=0 waiting=0 claimed=0
+      parametrizer by_tenant partition 6: owner={{added}} held=0 claiming=0 waiting=0 claimed=0
+      parametrizer by_tenant partition 7: owner={{added}} held=0 claiming=0 waiting=0 claimed=0
+      """
+    And within "60s" every instance of ingestor "metric_reader" reports running and ready on its scheduled owner
+    When Kafka message is published to topic "moving_input_{{test_id}}" partition 4
+      """
+      {"tenant":"epsilon","kind":"reading","value":20}
+      """
+    And Kafka message is published to topic "moving_input_{{test_id}}" partition 5
+      """
+      {"tenant":"zeta","kind":"reading","value":21}
+      """
+    And Kafka message is published to topic "moving_input_{{test_id}}" partition 6
+      """
+      {"tenant":"eta","kind":"reading","value":22}
+      """
+    And Kafka message is published to topic "moving_input_{{test_id}}" partition 7
+      """
+      {"tenant":"theta","kind":"reading","value":23}
+      """
+    And Kafka message is published to topic "moving_input_{{test_id}}" partition 4
+      """
+      {"tenant":"epsilon","kind":"reading","value":80}
+      """
+    And Kafka message is published to topic "moving_input_{{test_id}}" partition 5
+      """
+      {"tenant":"zeta","kind":"reading","value":81}
+      """
+    And Kafka message is published to topic "moving_input_{{test_id}}" partition 6
+      """
+      {"tenant":"eta","kind":"reading","value":82}
+      """
+    And Kafka message is published to topic "moving_input_{{test_id}}" partition 7
+      """
+      {"tenant":"theta","kind":"reading","value":83}
+      """
+    Then within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "tenant":"epsilon" | "samples":2 | "first_value":20 | "last_value":80
+      "tenant":"zeta" | "samples":2 | "first_value":21 | "last_value":81
+      "tenant":"eta" | "samples":2 | "first_value":22 | "last_value":82
+      "tenant":"theta" | "samples":2 | "first_value":23 | "last_value":83
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SUBSCRIPTION notes_seen TO notes;
+      """
+    And application health probes from node "{{added}}" to node "{{windows}}" fail
+    And gossip exchanges involving node "{{windows}}" are blocked with a "30s" send delay
+    Then within "60s" node "{{added}}" omits node "{{windows}}" from its live interconnect targets
+    When Kafka message is published to topic "moving_input_{{test_id}}" partition 4
+      """
+      {"tenant":"acme","kind":"note","value":40}
+      """
+    And Kafka message is published to topic "moving_input_{{test_id}}" partition 5
+      """
+      {"tenant":"beta","kind":"note","value":41}
+      """
+    And Kafka message is published to topic "moving_input_{{test_id}}" partition 6
+      """
+      {"tenant":"gamma","kind":"note","value":42}
+      """
+    And Kafka message is published to topic "moving_input_{{test_id}}" partition 7
+      """
+      {"tenant":"delta","kind":"note","value":43}
+      """
+    Then within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "tenant":"acme" | "kind":"note" | "value":40
+      "tenant":"beta" | "kind":"note" | "value":41
+      "tenant":"gamma" | "kind":"note" | "value":42
+      "tenant":"delta" | "kind":"note" | "value":43
+      """
+    And node "{{added}}" observability metric "nervix_branches" with labels eventually equals 8
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      """
+    And node "{{former}}" observability metric "nervix_branches" with labels eventually equals 0
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      """
+    When gossip exchanges involving node "{{windows}}" are restored
+    And application health probes from node "{{added}}" to node "{{windows}}" are restored
+    Then node "{{added}}" eventually reports interconnect to "{{windows}}" as "connected"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SUBSCRIPTION summaries_after_return TO summaries;
+      """
+    And Kafka message is published to topic "moving_input_{{test_id}}" partition 4
+      """
+      {"tenant":"acme","kind":"reading","value":70}
+      """
+    And Kafka message is published to topic "moving_input_{{test_id}}" partition 5
+      """
+      {"tenant":"beta","kind":"reading","value":71}
+      """
+    And Kafka message is published to topic "moving_input_{{test_id}}" partition 6
+      """
+      {"tenant":"gamma","kind":"reading","value":72}
+      """
+    And Kafka message is published to topic "moving_input_{{test_id}}" partition 7
+      """
+      {"tenant":"delta","kind":"reading","value":73}
+      """
+    Then within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "tenant":"acme" | "samples":2 | "first_value":10 | "last_value":70
+      "tenant":"beta" | "samples":2 | "first_value":11 | "last_value":71
+      "tenant":"gamma" | "samples":2 | "first_value":12 | "last_value":72
+      "tenant":"delta" | "samples":2 | "first_value":13 | "last_value":73
+      """
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{former}}" reports no partition transition
+
   # Only a producer decides where a key lies, so after the topic grows nobody knows whether a key
   # moved until its producer writes it again. "quiet" is not written again until the change is over:
   # the partition that held it before the growth keeps it until its TTL passes. The change retires
@@ -2468,3 +2689,184 @@ Feature: Parametrizers inherit their external producers' partitions
       "tenant":"alpha" | "seq":4
       """
     And the observed broker does not receive a payload within "500ms"
+
+  # When a topic grows a first time, one key can become active in both its former and its new
+  # partition, both carrying origins of epoch 2:
+  # - alpha receives its first post-growth order on the new partition (Claimed) and then an older
+  #   order on the former partition (Begun);
+  # - beta receives its first post-growth order on the former partition (Retained) and then a newer
+  #   order on the new partition (Begun).
+  # After a second growth, a third partition must continue at once from the new-partitioning branch
+  # of the first growth in both cases (Claimed > Begun > Retained), drop a repeat that branch
+  # remembers, read that branch's materialized row, forget the outdated copy, and retire the
+  # transition without waiting for the 3-minute TTL.
+  Scenario Outline: A key active in two partitions after a growth goes on at once from the new-partitioning branch after a second growth on <cluster_size> nodes
+    Given Kafka is running
+    And runtime replication is configured with replica count <replicas> and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "second_growth_input_{{test_id}}" exists with 8 partitions
+    And Kafka topic "second_growth_output_{{test_id}}" exists with 16 partitions
+    And Kafka topic "second_growth_output_{{test_id}}" is observed
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, seq I64, order_name STRING );
+      CREATE SCHEMA order_row ( tenant STRING, order_name STRING );
+      CREATE SCHEMA delivered_event ( tenant STRING, seq I64, order_name STRING, row_order STRING );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer, order_name string );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE WIRE JSON SCHEMA delivered_wire MODE STRICT ( tenant string, seq integer, order_name string, row_order string );
+      CREATE WIRE JSON CODEC delivered_codec FROM WIRE SCHEMA delivered_wire TO SCHEMA delivered_event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 3m PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY rows SCHEMA order_row PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY delivered SCHEMA delivered_event PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR inherited_reader
+        FROM broker TOPIC 'second_growth_input_{{test_id}}'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE SCHEMA distinct_key ( order_name STRING );
+      CREATE DEDUPLICATOR distinct_events FROM events
+        ATTACHED
+        DEDUPLICATE ON SCHEMA distinct_key INHERIT order_name MAX TIME 10m PARAMETRIZED BY by_tenant
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION note_row FROM events
+        ATTACHED
+        FILTER WHERE input.seq < 4 OR input.seq = 6
+        PARAMETRIZED BY by_tenant
+        TO rows INHERIT tenant, order_name FLUSH IMMEDIATE;
+      CREATE JUNCTION attach_row FROM unique_events
+        ATTACHED
+        PARAMETRIZED BY by_tenant
+        USING MATERIALIZED STATE rows DEFAULT { tenant = 'forgotten', order_name = 'forgotten' }
+        TO delivered
+          INHERIT ALL
+          SET row_order = relay_state.rows.order_name
+          FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC EMITTER event_writer FROM delivered INSTANCES PER PARTITION
+        TO broker TOPIC 'second_growth_output_{{test_id}}'
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ENCODE USING delivered_codec PARTITION FROM BRANCH INHERIT ALL
+        FLUSH IMMEDIATE;
+      START;
+      """
+    Then within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
+    And within "60s" every instance of emitter "event_writer" reports running on its scheduled owner
+    And the current leader node is saved as placeholder "topology_reader"
+    # Epoch 1 (8 partitions): alpha lives in partition 3, beta lives in partition 2.
+    When Kafka message is published to topic "second_growth_input_{{test_id}}" partition 3
+      """
+      {"tenant":"alpha","seq":1,"order_name":"a-1"}
+      """
+    And Kafka message is published to topic "second_growth_input_{{test_id}}" partition 2
+      """
+      {"tenant":"beta","seq":1,"order_name":"b-1"}
+      """
+    Then within "30s" the observed broker receives payloads keeping the order of each key
+      """
+      "tenant":"alpha" | "seq":1
+      "tenant":"beta" | "seq":1
+      """
+    # First growth: 8 -> 12 partitions (epoch 2).
+    When Kafka topic "second_growth_input_{{test_id}}" partition count is changed to 12
+    Then within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{topology_reader}}" contains
+      """
+      partitions: 12
+      external partitions: 12
+      partition epoch: 2
+      """
+    And within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
+    # Case A (alpha): newer partition 9 claims from partition 3 first, then older partition 3 begins fresh.
+    When Kafka message is published to topic "second_growth_input_{{test_id}}" partition 9
+      """
+      {"tenant":"alpha","seq":2,"order_name":"a-2"}
+      """
+    # Case B (beta): former partition 2 retains in place first, then newer partition 10 begins fresh.
+    And Kafka message is published to topic "second_growth_input_{{test_id}}" partition 2
+      """
+      {"tenant":"beta","seq":2,"order_name":"b-2"}
+      """
+    Then within "30s" the observed broker receives payloads keeping the order of each key
+      """
+      "tenant":"alpha" | "seq":2
+      "tenant":"beta" | "seq":2
+      """
+    When Kafka message is published to topic "second_growth_input_{{test_id}}" partition 3
+      """
+      {"tenant":"alpha","seq":3,"order_name":"a-3"}
+      """
+    And Kafka message is published to topic "second_growth_input_{{test_id}}" partition 10
+      """
+      {"tenant":"beta","seq":3,"order_name":"b-3"}
+      """
+    Then within "30s" the observed broker receives payloads keeping the order of each key
+      """
+      "tenant":"alpha" | "seq":3
+      "tenant":"beta" | "seq":3
+      """
+    And within "120s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{topology_reader}}" reports no partition transition
+    # Second growth: 12 -> 16 partitions (epoch 3).
+    When Kafka topic "second_growth_input_{{test_id}}" partition count is changed to 16
+    Then within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{topology_reader}}" contains
+      """
+      partitions: 16
+      external partitions: 16
+      partition epoch: 3
+      """
+    And within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
+    # alpha arrives in partition 13: must continue from partition 9 (Claimed > Begun), dropping a-1
+    # and reading row_order "a-2".
+    When Kafka message is published to topic "second_growth_input_{{test_id}}" partition 13
+      """
+      {"tenant":"alpha","seq":4,"order_name":"a-1"}
+      """
+    And Kafka message is published to topic "second_growth_input_{{test_id}}" partition 13
+      """
+      {"tenant":"alpha","seq":5,"order_name":"a-5"}
+      """
+    # beta arrives in partition 14: must continue from partition 10 (Begun > Retained), dropping b-3
+    # and reading row_order "b-3".
+    And Kafka message is published to topic "second_growth_input_{{test_id}}" partition 14
+      """
+      {"tenant":"beta","seq":4,"order_name":"b-3"}
+      """
+    And Kafka message is published to topic "second_growth_input_{{test_id}}" partition 14
+      """
+      {"tenant":"beta","seq":5,"order_name":"b-5"}
+      """
+    Then within "30s" the observed broker receives exactly these partitioned messages
+      | payload                                                         | key base64 | partition |
+      | {"tenant":"alpha","seq":5,"order_name":"a-5","row_order":"a-2"} | none       | 13        |
+      | {"tenant":"beta","seq":5,"order_name":"b-5","row_order":"b-3"}  | none       | 14        |
+    And the observed broker does not receive a payload within "500ms"
+    # Write one order per key to the materialized relay on partitions 13 and 14 so the relay also
+    # claims from partitions 9 and 10, forgets the outdated copies on partitions 3 and 2, and lets
+    # the epoch-3 transition retire without waiting for the 3-minute TTL.
+    When Kafka message is published to topic "second_growth_input_{{test_id}}" partition 13
+      """
+      {"tenant":"alpha","seq":6,"order_name":"a-6"}
+      """
+    And Kafka message is published to topic "second_growth_input_{{test_id}}" partition 14
+      """
+      {"tenant":"beta","seq":6,"order_name":"b-6"}
+      """
+    Then within "30s" the observed broker receives payloads keeping the order of each key
+      """
+      "tenant":"alpha" | "seq":6
+      "tenant":"beta" | "seq":6
+      """
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{topology_reader}}" reports no partition transition
+
+    Examples:
+      | cluster_size | replicas |
+      | 1            | 0        |
+      | 3            | 1        |

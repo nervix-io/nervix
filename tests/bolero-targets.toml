@@ -1331,6 +1331,36 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/plexus/src/user/__fuzz__/user__secret__tests__bolero_create_user_password_redaction_never_leaks_and_maps_clean_spans/corpus"
+domain_version = 1
+features = []
+id = "plexus-user-password-redaction"
+invariant = "Grammar-driven password redaction over generated CREATE [IF NOT EXISTS] USER statements never exposes the password literal, never produces a runnable statement, omits the input from history, and maps non-secret spans cleanly."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-plexus"
+random_iterations = 256
+source = "crates/plexus/src/user/secret.rs"
+test = "user::secret::tests::bolero_create_user_password_redaction_never_leaks_and_maps_clean_spans"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/plexus/src/user/__fuzz__/user__secret__tests__bolero_malformed_password_fragments_never_leak_marker/corpus"
+domain_version = 1
+features = []
+id = "plexus-user-password-malformed"
+invariant = "Malformed, unfinished, escaped-quote, unquoted, and mistyped user password inputs protect the whole submission, never expose the password marker, omit the input from history, and block completion."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-plexus"
+random_iterations = 256
+source = "crates/plexus/src/user/secret.rs"
+test = "user::secret::tests::bolero_malformed_password_fragments_never_leak_marker"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/plexus/src/__fuzz__/canonical_round_trip_tests__bolero_statement_text_is_canonical_or_rejected/corpus"
 domain_version = 131
 features = []
@@ -2097,10 +2127,10 @@ test_target = "test:representations"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/partition_transition__properties__bolero_partition_transition_messages_round_trip/corpus"
-domain_version = 11
+domain_version = 12
 features = []
 id = "partition-transition-wire"
-invariant = "Every current partition claim request and answer retains its complete value through its declared class's production wire codec, sent to a partition's owner, to the holder of a processor's or a relay's state, and as a processor's claim or forget on the stream its kind shares: a release, a forget of several keys and its confirmation, catalog pages with and without a cursor, holdings, released rows and branches with their checkpoints and the start of the holding unit that released them, catalog keys with their fields, holdings with each unit's held, claiming, waiting and claimed counts, the question whether a partition has the key another one gave it and both its answers, a release of a key that was given to another partition, a refusal, a refusal whose holding unit is moving to another node, the offer of a key with each of its ends, the demand for a key with its answers, and the held question about holding units with what it knows of each and its answer, empty or naming a changed unit."
+invariant = "Every current partition claim request and answer retains its complete value through its declared class's production wire codec, sent to a partition's owner, to the holder of a processor's or a relay's state, and as a processor's claim or forget on the stream its kind shares: a locate answer with origin and same-epoch standing (Retained, Begun, Claimed), a release, a forget of several keys and its confirmation, catalog pages with and without a cursor, holdings, released rows and branches with their checkpoints and the start of the holding unit that released them, catalog keys with their fields, holdings with each unit's held, claiming, waiting and claimed counts, the question whether a partition has the key another one gave it and both its answers, a release of a key that was given to another partition, a refusal, a refusal whose holding unit is moving to another node, the offer of a key with each of its ends, the demand for a key with its answers, and the held question about holding units with what it knows of each and its answer, empty or naming a changed unit."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-interconnect"
@@ -2922,10 +2952,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/tests/properties/__fuzz__/tests__properties__replies__bolero_replies_keep_complete_values/corpus"
-domain_version = 62
+domain_version = 63
 features = []
 id = "client-replies"
-invariant = "Every current reply family decodes to the complete original typed value, including dispositions, typed subscribe and clock attach refusals, every producer, consumer and subscription open refusal with each refusal recovery, diagnostics, metadata, typed label owners, drop, stop and state change reports of every kind, the loaded and refused graphs of a cluster status, every DESCRIBE record with each unit result and its optional resident memory, owner, lines and parametrizer movement totals, every WASM state record with complete checkpoint, replica revision, reset, recovery and guest-state description facts, continuation and pinned binding, and client I/O, including typed producer row results with original indices, result counts, offsets and messages, and credit with its typed refusal."
+invariant = "Every current reply family decodes to the complete original typed value, including dispositions, typed subscribe and clock attach refusals, every producer, consumer and subscription open refusal with each refusal recovery, diagnostics, metadata, typed label owners, drop, stop and state change reports of every kind, the loaded, refused and under-replicated stateful units of a cluster status, every DESCRIBE record with each unit result and its optional resident memory, owner, lines and parametrizer movement totals, every WASM state record with complete checkpoint, replica revision, reset, recovery and guest-state description facts, continuation and pinned binding, and client I/O, including typed producer row results with original indices, result counts, offsets and messages, and credit with its typed refusal."
 manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-client-wire"
@@ -3492,7 +3522,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/__fuzz__/runtime__materialized_snapshot__tests__bolero_materialized_archive_columns_preserve_the_exact_schema_and_rows/corpus"
-domain_version = 8
+domain_version = 9
 features = ["testing"]
 id = "backup-materialized-columns"
 invariant = "Archive materialized descriptors, typed identities and exact-schema Arrow IPC preserve nullable, sensitive, nested and byte fields, every row and watermark, and complete native generation identity; stored checkpoint re-export preserves complete headers, ordered identities and original Arrow bytes."
@@ -3942,10 +3972,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/state_store/__fuzz__/runtime__state_store__snapshot_properties__bolero_runtime_state_snapshots_restore_every_stored_value/corpus"
-domain_version = 43
+domain_version = 44
 features = []
 id = "runtime-state-snapshots"
-invariant = "Kafka offsets and applied-start generation, branch lifecycles with activity, incarnations, the partition transition they were stored in, the copy each branch was claimed with, and any branches the partition owner already gave away, deduplicator keyspaces with the incarnation of their branch, bit for bit in arrival order, and branch-aggregated metrics restore every stored value through their codecs and the inline checkpoint envelope. Deduplicator checkpoints also preserve nested key parts and exact F32 bits. A branch lifecycle encoded into a buffer of its measured size stays within that measure and equals its ordinary encoding byte for byte."
+invariant = "Kafka offsets and applied-start generation, branch lifecycles with activity, incarnations, optional claimed-in partition epoch, the partition transition they were stored in, the copy each branch was claimed with, and any branches the partition owner already gave away, deduplicator keyspaces with the incarnation of their branch, bit for bit in arrival order, and branch-aggregated metrics restore every stored value through their codecs and the inline checkpoint envelope. Deduplicator checkpoints also preserve nested key parts and exact F32 bits. A branch lifecycle encoded into a buffer of its measured size stays within that measure and equals its ordinary encoding byte for byte."
 manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-server"
@@ -8127,10 +8157,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/cluster_status/__fuzz__/cluster_status__tests__bolero_a_cluster_status_keeps_every_revision_domain_and_reason/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "client-wire-cluster-status"
-invariant = "A typed command outcome preserves the node a cluster status describes, its loaded revision with every bit or its absence, and a refusal's revision, domain and reason text or its absence, beside each other or alone."
+invariant = "A typed command outcome preserves the node a cluster status describes, its loaded revision with every bit or its absence, a refusal's revision, domain and reason text or its absence, and every under-replicated stateful unit's domain, entity, unit, actual replica count and requested replica count in canonical order."
 manifest = "Cargo.toml"
 max_input_bytes = 512
 package = "nervix-client-wire"

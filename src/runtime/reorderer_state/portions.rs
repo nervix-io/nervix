@@ -302,11 +302,13 @@ impl HeldPortion {
                 order.push(MaterializedGenerationRecord {
                     branch: None,
                     row: order_row,
+                    standing: Default::default(),
                     _identity: None,
                 });
                 rows.push(MaterializedGenerationRecord {
                     branch: None,
                     row: held_row,
+                    standing: Default::default(),
                     _identity: None,
                 });
             }

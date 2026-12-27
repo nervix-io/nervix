@@ -16,11 +16,28 @@ use nervix_models::{CreateStatement, CreateUser, Statement, UserName};
 
 use super::{CommandDispatch, CreateDispatch, CreateDraftError, CreateKind, CreateSubmission};
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub(super) struct UserDraft {
     pub(super) name: String,
     pub(super) password: String,
     pub(super) if_not_exists: bool,
+}
+
+impl std::fmt::Debug for UserDraft {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("UserDraft")
+            .field("name", &self.name)
+            .field("password", &"<redacted>")
+            .field("if_not_exists", &self.if_not_exists)
+            .finish()
+    }
+}
+
+impl Drop for UserDraft {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.password);
+    }
 }
 
 impl UserDraft {

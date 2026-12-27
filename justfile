@@ -2656,7 +2656,7 @@ test-password-scenarios build="ordinary" *args: build-deps build-plexus-format b
     ORT_DYLIB_PATH="$({{ scenario_onnxruntime_path_command(build) }})"
     export ORT_DYLIB_PATH
     cargo test --package nervix-scenarios --test scenarios {{ server_build_features(build) }} -- \
-        --input {{ quote(justfile_directory() / "tests/features/{cluster/password_credentials,cluster/password_profile,cluster/authentication,runtime/client_traffic}.feature") }} \
+        --input {{ quote(justfile_directory() / "tests/features/{cluster/password_credentials,cluster/password_profile,cluster/password_privacy,cluster/authentication,runtime/client_traffic}.feature") }} \
         {{ quote(args) }}
 
 # Run the node transport's production owners and their protocol fixtures.
@@ -6195,6 +6195,18 @@ test-chaos-returning-branch:
 test-chaos-moved-branch:
     exec bash scripts/chaos/tests/moved-branch-self-test.sh
 
+# Run the missed-move option checks, its record generator, the parts it gives the nodes, the moves it
+# waits for, the cuts it makes and the order in which it ends them, its expected results and its
+# strict verdict without the other external harness checks.
+test-chaos-missed-move:
+    exec bash scripts/chaos/tests/missed-move-self-test.sh
+
+# Run the missed-inherited-move option checks, its record generator, when it takes a step for
+# confirmed, what it waits for during the outage, its expected results and its strict verdict without
+# the other external harness checks.
+test-chaos-missed-inherited-move:
+    exec bash scripts/chaos/tests/missed-inherited-move-self-test.sh
+
 # Run the controls of a run's own name server, its overlay, its answers, the questions read in its
 # log and the start in which the last node comes late, without the other external harness checks.
 test-chaos-name-server:
@@ -6352,6 +6364,10 @@ test-chaos-late-switch:
 # external harness checks; rendering the overlay needs the Compose plugin but no daemon.
 test-chaos-grown-topic:
     exec bash scripts/chaos/tests/grown-topic-self-test.sh
+
+# Run the second-growth option checks, record generator, and strict verdict checks.
+test-chaos-second-growth:
+    exec bash scripts/chaos/tests/second-growth-self-test.sh
 
 # Run the twice-grown-topic option checks, its record generator, what it reads from a description of
 # the parametrizer across two growths and its strict verdict without the other external harness checks.

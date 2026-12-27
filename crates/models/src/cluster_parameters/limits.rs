@@ -112,7 +112,7 @@ impl SettingDefinition for ReplicaCount {
     const DERIVATION: Option<&'static str> = None;
 
     fn default_value(_: &()) -> u64 {
-        0
+        1
     }
 
     fn validate(value: &u64, _: &()) -> Result<(), Report<ClusterParameterError>> {

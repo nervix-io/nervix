@@ -250,6 +250,7 @@ fn lifecycle_of(count: u64) -> Vec<BranchSnapshotEntry<Option<BranchKey>>> {
             key: string_branch_key("tenant", &format!("tenant-{incarnation}")),
             last_ingestion: Timestamp::from_unix_nanos(1_000),
             incarnation,
+            claimed_in: None,
         });
     }
     branches

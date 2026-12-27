@@ -220,7 +220,7 @@ impl HoldersNode {
             &runtime,
             DomainNodeUnitRef::new(entity.clone().in_domain(&domain), HOLDER),
             &transition,
-            held_keys().map(Some),
+            held_keys().map(|key| (Some(key), nervix_models::InheritedCopyStanding::Retained)),
         );
         // Keys that never expire leave the unit nothing to wait for but one scan.
         let mut offers = PartitionKeyOffers::begin(&runtime, &domain, entity, transition, None);
@@ -371,7 +371,10 @@ async fn a_held_branch_is_offered_to_the_partition_that_took_it_over() {
         &runtime,
         DomainNodeUnitRef::new(entity.clone().in_domain(&domain), transition.unit),
         &transition,
-        [Some(held.clone())],
+        [(
+            Some(held.clone()),
+            nervix_models::InheritedCopyStanding::Retained,
+        )],
     );
 
     // Either unit answers that it takes no key now, and tells the test that it was asked.

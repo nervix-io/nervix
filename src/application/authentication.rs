@@ -131,6 +131,12 @@ pub(in crate::application) struct BasicAuthCredentials {
     pub(in crate::application) password: String,
 }
 
+impl Drop for BasicAuthCredentials {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.password);
+    }
+}
+
 impl fmt::Debug for BasicAuthCredentials {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -550,8 +556,8 @@ impl SessionServiceImpl {
         create: CreateStatement<CreateUser>,
     ) -> CommandResult {
         let if_not_exists = create.if_not_exists;
-        let create = create.body;
-        let password = match UserPassword::try_from(create.password) {
+        let mut create = create.body;
+        let password = match UserPassword::try_from(std::mem::take(&mut create.password)) {
             Ok(password) => password,
             Err(error) => {
                 return command_error(format!(
@@ -585,7 +591,7 @@ impl SessionServiceImpl {
             self.inner.runtime.executor(),
             create.name.clone(),
             password,
-            create.labels,
+            std::mem::take(&mut create.labels),
             self.password_creation_cost(),
         )
         .await
