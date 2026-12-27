@@ -322,10 +322,7 @@ async fn a_cancelled_remote_delivery_resolves_its_records_and_returns_its_owner(
         AckOutcome::NoAck("remote delivery ended before admission".to_string())
     );
     assert!(!dispatcher.registry.holds_ack(registration.ack_id));
-    assert_eq!(
-        dispatcher.executor.snapshot().relay_memory.reserved_bytes,
-        0
-    );
+    assert_eq!(dispatcher.executor.snapshot().data.total_bytes, 0);
     runtime.shutdown().await;
 }
 
@@ -349,10 +346,7 @@ async fn remote_ack_watcher_memory_is_released_when_the_registrar_run_differs() 
     })
     .await
     .assured("the published registrar incarnation ends the stale watcher");
-    assert_eq!(
-        dispatcher.executor.snapshot().relay_memory.reserved_bytes,
-        0
-    );
+    assert_eq!(dispatcher.executor.snapshot().data.total_bytes, 0);
     acks.ack_success();
     runtime.shutdown().await;
 }
@@ -378,10 +372,7 @@ async fn wide_remote_ack_batch_owns_one_charged_task_and_releases_it_on_shutdown
     let executor = dispatcher.executor.clone();
     let expected_bytes =
         u64::try_from(count * 1024 + 4096).assured("the fixture's watcher allocation fits in u64");
-    assert_eq!(
-        executor.snapshot().relay_memory.reserved_bytes,
-        expected_bytes
-    );
+    assert_eq!(executor.snapshot().data.total_bytes, expected_bytes);
     runtime.spawn_remote_ack_watchers(
         named::<DomainName>("watcher"),
         dispatcher,
@@ -390,12 +381,9 @@ async fn wide_remote_ack_batch_owns_one_charged_task_and_releases_it_on_shutdown
         nervix_models::RemoteAckTiming::default(),
     );
     assert_eq!(runtime.inner.remote_ack_watcher_tasks.len(), 2);
-    assert_eq!(
-        executor.snapshot().relay_memory.reserved_bytes,
-        expected_bytes,
-    );
+    assert_eq!(executor.snapshot().data.total_bytes, expected_bytes,);
     runtime.shutdown().await;
-    assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0,);
+    assert_eq!(executor.snapshot().data.total_bytes, 0,);
     drop(roots);
 }
 
@@ -947,6 +935,7 @@ async fn relay_gate_holds_nonowner_dispatch_before_the_remote_slot() {
                 &named("orders"),
                 &quiesce_test_batch(),
                 Unit::SINGLE,
+                &nervix_execution::Executor::default(),
             )
             .await
     });

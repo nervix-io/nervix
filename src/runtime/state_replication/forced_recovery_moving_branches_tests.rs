@@ -281,6 +281,7 @@ impl TakeOver {
                     claimed_in: None,
                 },
                 claimed_copy: claimed_copy.map(Arc::new),
+                given: None,
             });
         }
         let list = StoredLifecycle {

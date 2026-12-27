@@ -38,6 +38,7 @@ fn following_owner(
         parametrizer: Some(named("by_tenant")),
         orders,
         tenure,
+        executor: runtime.executor().clone(),
     };
     (branches, ordering)
 }

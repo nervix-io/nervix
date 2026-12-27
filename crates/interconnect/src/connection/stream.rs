@@ -126,7 +126,7 @@ impl IncomingByteStream {
             .verified("the chunk's length was measured when it was received");
         let reservation = match self
             .executor
-            .reserve(self.class.memory_class(), chunk_bytes)
+            .reserve(self.class.charge(), chunk_bytes)
             .await
         {
             Ok(reservation) => reservation,
@@ -418,8 +418,7 @@ impl TransportState {
         declared: u64,
         body: RecvStream,
     ) -> Result<wire::Decoded<StreamRequestEnvelope>, Report<TransportError>> {
-        let received =
-            read_body_to_decode(&self.executor, class.memory_class(), declared, body).await?;
+        let received = read_body_to_decode(&self.executor, class.charge(), declared, body).await?;
         wire::decode_rkyv_within(&self.executor, received.bytes, received.decoding).await
     }
 

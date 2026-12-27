@@ -70,7 +70,7 @@ async fn a_grant_asked_before_the_receiver_lists_its_sender_waits_and_is_granted
         "a receiver holds the grant of a sender it has not listed yet back instead of refusing it"
     );
     assert_eq!(
-        executor_b.memory(MemoryClass::Relay).reserved_bytes,
+        executor_b.data_memory().total_bytes,
         0,
         "a grant that waits for membership holds no relay memory"
     );
@@ -213,7 +213,7 @@ async fn grants_that_wait_for_membership_leave_their_connection_to_health_probes
     .expect("the receiver answers the health probe");
     assert_eq!(probed, receiver_run);
     assert!(asked() >= usize::from(requests), "every grant still waits");
-    assert_eq!(executor_b.memory(MemoryClass::Relay).reserved_bytes, 0);
+    assert_eq!(executor_b.data_memory().total_bytes, 0);
     assert_eq!(transport_b.snapshot().relay_attempts, 0);
 
     transport_b.replace_live_nodes(&BTreeSet::from([node_a, node_b]));
