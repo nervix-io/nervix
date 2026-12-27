@@ -6256,6 +6256,12 @@ test-chaos-restarted-replica:
 test-chaos-blocked-replica:
     exec bash scripts/chaos/tests/blocked-replica-self-test.sh
 
+# Run the stopped-owner option checks, its deployment, its record generator, the parts it gives the
+# nodes, the statements that place its graph, the reading of the stopped node's report, its expected
+# results and its strict verdict without the other external harness checks.
+test-chaos-stopped-owner:
+    exec bash scripts/chaos/tests/stopped-owner-self-test.sh
+
 # Run the replaced-state option checks, its record generator, the parts it gives the nodes, the
 # statements that place its graph and replace every state, its expected results and its strict verdict
 # without the other external harness checks.

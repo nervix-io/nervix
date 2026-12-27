@@ -129,6 +129,33 @@ expect_restart_failure 'ineffective stop' stopped "${test_run_id}" "${test_proje
 jq '.[0].State.ExitCode = 137' "${inspection_stopped}" >"${tmp_dir}/forced.json"
 expect_restart_failure 'forced SIGKILL' stopped "${test_run_id}" "${test_project}" nervix-1 \
     "${test_image_id}" "${inspection_before}" "${tmp_dir}/forced.json" "${shutdown_log}"
+# The ended check leaves the moves to its caller: it admits an exit with status 1 exactly when the
+# node reports that its moves were disrupted, and otherwise requires what the stopped check does.
+jq '.[0].State.ExitCode = 1' "${inspection_stopped}" >"${tmp_dir}/exited-with-1.json"
+disrupted_log="${tmp_dir}/disrupted-shutdown.log"
+sed 's/outcome=Moved/outcome=Disrupted/' "${shutdown_log}" >"${disrupted_log}"
+"${restart_verifier}" ended "${test_run_id}" "${test_project}" nervix-1 \
+    "${test_image_id}" "${inspection_before}" "${inspection_stopped}" "${shutdown_log}"
+"${restart_verifier}" ended "${test_run_id}" "${test_project}" nervix-1 \
+    "${test_image_id}" "${inspection_before}" "${tmp_dir}/exited-with-1.json" "${disrupted_log}"
+# Expects the ended check to fail for the CURRENT inspection and the shutdown LOG.
+expect_ended_failure() {
+    expect_restart_failure "$1" ended "${test_run_id}" "${test_project}" nervix-1 \
+        "${test_image_id}" "${inspection_before}" "$2" "$3"
+}
+expect_ended_failure 'an ineffective stop that a caller judges' "${inspection_before}" "${shutdown_log}"
+expect_ended_failure 'a forced SIGKILL that a caller judges' "${tmp_dir}/forced.json" "${disrupted_log}"
+expect_ended_failure 'status 1 after complete moves' "${tmp_dir}/exited-with-1.json" "${shutdown_log}"
+expect_ended_failure 'status 0 after disrupted moves' "${inspection_stopped}" "${disrupted_log}"
+grep -v 'shutdown save phase' "${disrupted_log}" >"${tmp_dir}/unsaved-shutdown.log"
+expect_ended_failure 'a disrupted stop without its save phase' \
+    "${tmp_dir}/exited-with-1.json" "${tmp_dir}/unsaved-shutdown.log"
+{
+    cat "${disrupted_log}"
+    printf 'repeated termination signal received; abandoning graceful shutdown\n'
+} >"${tmp_dir}/abandoned-shutdown.log"
+expect_ended_failure 'an abandoned stop that a caller judges' \
+    "${tmp_dir}/exited-with-1.json" "${tmp_dir}/abandoned-shutdown.log"
 printf '%s\n' 'shutdown move phase finished outcome=Disrupted' \
     >>"${shutdown_log}"
 expect_restart_failure 'disrupted moves' stopped "${test_run_id}" "${test_project}" nervix-1 \
@@ -1120,6 +1147,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/returned-replica-self-test.sh"
 "${script_dir}/restarted-replica-self-test.sh"
 "${script_dir}/blocked-replica-self-test.sh"
+"${script_dir}/stopped-owner-self-test.sh"
 "${script_dir}/replaced-state-self-test.sh"
 "${script_dir}/held-rows-self-test.sh"
 "${script_dir}/resumed-owner-self-test.sh"

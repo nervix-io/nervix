@@ -291,8 +291,10 @@ each branch published it at the handoff's freeze: deduplicator keys, window rows
 checkpoints and stateful inferencer tensors. The records a correlator holds stay behind: the move
 cuts them, their source is told that they were not processed, and the destination starts with none.
 Draining a host moves hard groups and independent execution units one at a time in
-canonical kind/name/unit order. Failover uses immediate termination because the former owner is already
-unavailable.
+canonical kind/name/unit order. It moves only what the host runs: a group or unit whose primary is on
+another cluster node stays there, even when the host holds its replicas. A drained host can therefore
+remain a replica, both of what the drain moved away and of what ran elsewhere all along. Failover uses
+immediate termination because the former owner is already unavailable.
 
 Colocation rules constrain primary owners. They do not control replica count or replica
 placement; a node rule's requirement restricts every assignment slot, replicas included. An

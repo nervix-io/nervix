@@ -59,6 +59,7 @@ Usage:
   just chaos run returned-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run restarted-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run blocked-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run stopped-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run replaced-state --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run wasm-replica-loss --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run wasm-reset-owner-loss --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -343,6 +344,9 @@ restarted-replica  A replica that starts without a link to the leader, tells the
 blocked-replica  A materialized relay with two replicas whose link to one replica is cut while the
                  other replica still reaches both, followed by new rows and SIGKILL of the owner,
                  judged strictly on the newest row recalled after failover (three-node)
+stopped-owner  A graceful stop of the node that runs a window and a placement group, whose copies
+               another node keeps, while readings go on arriving, judged by what the node reported
+               of its moves and by an exact result ledger (three-node)
 replaced-state  A window whose readings get a field and lose it again while the domain runs, a
                 deduplicator that gets another key, an inferencer bound to another version of its
                 model and a guest whose state is reset, whose node is killed after that, so their
@@ -569,7 +573,7 @@ case "${command_name}" in
             slow-replica | interrupted-copy | stale-claim | interrupted-takeover | long-catalog)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            restarted-replica | blocked-replica)
+            restarted-replica | blocked-replica | stopped-owner)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             hostname-handover)
