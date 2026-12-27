@@ -350,7 +350,7 @@ pub(super) mod tests {
     }
 
     /// The JSON codec of the fixture's `event_wire` wire schema.
-    pub(super) fn event_wire_format() -> CodecWireFormat {
+    pub(in crate::runtime::ingestors) fn event_wire_format() -> CodecWireFormat {
         CodecWireFormat::Json {
             wire_schema: named::<WireSchemaName>("event_wire"),
         }
