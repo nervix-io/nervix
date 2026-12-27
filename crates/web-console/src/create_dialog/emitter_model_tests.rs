@@ -68,6 +68,9 @@ fn destination(entity: &EmitterEntity) -> EmitterDestinationDraft {
         EmitterReference::Client(client) => {
             draft.reference = Some(SelectedReference::chosen(ModelName::from(client.client)))
         }
+        EmitterReference::Endpoint(endpoint) => {
+            draft.reference = Some(SelectedReference::chosen(ModelName::from(endpoint)))
+        }
         EmitterReference::Schema(schema) => {
             draft.reference = Some(SelectedReference::chosen(ModelName::from(schema)))
         }
@@ -131,11 +134,7 @@ fn destination(entity: &EmitterEntity) -> EmitterDestinationDraft {
         EmitterEntity::MySql(MySqlEmitter::Table(value)) => {
             draft.locator = value.table.to_string();
             draft.values = mappings(&value.values);
-            draft.conflict = match value.conflict_action {
-                MySqlConflictAction::None => ConflictDraft::None,
-                MySqlConflictAction::DoNothing => ConflictDraft::DoNothing,
-                MySqlConflictAction::DoUpdate => ConflictDraft::DoUpdate,
-            };
+            mysql_conflict(&mut draft, &value.conflict_action);
         }
         EmitterEntity::MongoDb(MongoDbEmitter::Collection(value)) => {
             draft.locator = value.collection.to_string();
@@ -152,8 +151,35 @@ fn destination(entity: &EmitterEntity) -> EmitterDestinationDraft {
             draft.commit_each = value.commit_each.clone();
             draft.max_commit_size = value.max_commit_size.to_string();
         }
+        EmitterEntity::Prometheus(PrometheusEmitter::Exposition(value)) => {
+            prometheus_exposition(&mut draft, value);
+        }
     }
     draft
+}
+
+fn mysql_conflict(draft: &mut EmitterDestinationDraft, value: &MySqlConflictAction) {
+    draft.conflict = match value {
+        MySqlConflictAction::None => ConflictDraft::None,
+        MySqlConflictAction::DoNothing => ConflictDraft::DoNothing,
+        MySqlConflictAction::DoUpdate => ConflictDraft::DoUpdate,
+    };
+}
+
+fn prometheus_exposition(draft: &mut EmitterDestinationDraft, value: &PrometheusExpositionEmitter) {
+    draft.metric_name = value.metric.name.to_string();
+    draft.metric_help = value.metric.help.clone();
+    match &value.metric.kind {
+        PrometheusMetricKind::Counter => draft.metric_kind = Some(MetricChoice::Counter),
+        PrometheusMetricKind::Gauge => draft.metric_kind = Some(MetricChoice::Gauge),
+        PrometheusMetricKind::Histogram { buckets } => {
+            draft.metric_kind = Some(MetricChoice::Histogram);
+            draft.metric_buckets = buckets.to_canonical_plexus();
+        }
+    }
+    draft.max_series = value.max_series.to_string();
+    draft.values = mappings(&value.values);
+    draft.labels = mappings(&value.labels);
 }
 
 fn postgres_conflict(draft: &mut EmitterDestinationDraft, value: &PostgresConflictAction) {
@@ -484,17 +510,17 @@ fn assert_publication(
     window: &str,
     lost_in_flight: Option<nervix_models::LostInFlightAction>,
 ) {
-    assert_eq!(actual.kind(), mode);
+    assert_eq!(actual.kind(), Some(mode));
     assert_eq!(
         actual.retry_policy(),
-        &EmitterRetryPolicy {
+        Some(&EmitterRetryPolicy {
             pacing: RetryPolicy {
                 backoff: "1ms".to_string(),
                 max_backoff: "1s".to_string()
             },
             give_up_after: Some("10m".to_string()),
             lost_in_flight,
-        }
+        })
     );
     match actual {
         EmitterPublishing::ClientAck { window: actual, .. }
@@ -503,7 +529,9 @@ fn assert_publication(
             (AckWindow::Parallel { max }, "parallel") => assert_eq!(max.get(), 3),
             _ => panic!("the selected ACK window must retain its shape"),
         },
-        EmitterPublishing::NoAck { .. } | EmitterPublishing::RequestAck { .. } => {
+        EmitterPublishing::NoAck { .. }
+        | EmitterPublishing::RequestAck { .. }
+        | EmitterPublishing::None => {
             assert_eq!(window, "none")
         }
     }
@@ -515,7 +543,7 @@ fn every_declared_publication_body_and_batch_shape_has_complete_form_coverage() 
     let mut arbitrary = nervix_arbitrary::Arbitrary::new(&[], nervix_arbitrary::Domain::Plexus);
     for kind in EmitterEntityKind::all() {
         let fixture = arbitrary.create_emitter_to(kind);
-        let capabilities = kind.capabilities();
+        let capabilities = EmitterEntityCapabilities::of(kind);
         for publishing in capabilities.publishing_modes {
             for window in window_choices(publishing.kind) {
                 for lost_in_flight in
@@ -645,7 +673,10 @@ fn rabbitmq_no_ack_requires_an_explicit_action_in_the_form() {
         draft.publication.lost_in_flight = Some(LostInFlightAction::Fail);
         let connector = draft.build().assured("the form has an explicit action");
         assert_eq!(
-            connector.publishing().retry_policy().lost_in_flight,
+            connector
+                .publishing()
+                .retry_policy()
+                .and_then(|policy| policy.lost_in_flight),
             Some(LostInFlightAction::Fail)
         );
     }
@@ -700,7 +731,12 @@ fn a_give_up_after_field_reaches_the_retry_policy_and_an_empty_one_retries_witho
     let limited = draft
         .build()
         .assured("a NO ACK Kafka emitter with a complete retry policy builds");
-    let retry = limited.connector.publishing().retry_policy().clone();
+    let retry = limited
+        .connector
+        .publishing()
+        .retry_policy()
+        .assured("Kafka emitters declare a retry policy")
+        .clone();
     assert_eq!(retry.pacing.backoff, "250ms");
     assert_eq!(retry.pacing.max_backoff, "30s");
     assert_eq!(retry.give_up_after.as_deref(), Some("10m"));
@@ -715,7 +751,7 @@ fn a_give_up_after_field_reaches_the_retry_policy_and_an_empty_one_retries_witho
             .connector
             .publishing()
             .retry_policy()
-            .give_up_after,
+            .and_then(|policy| policy.give_up_after.as_deref()),
         None
     );
 }
@@ -764,4 +800,122 @@ fn instances_are_offered_and_built_only_where_the_entity_runs_several() {
             reason: SingleEmitterReason::OneClientIdentifier,
         })
     );
+}
+
+#[test]
+fn closed_values_previews_render_unquoted_keys_while_open_maps_stay_quoted() {
+    use nervix_models::{OtelEmitterEntity, PostgresEmitterEntity, PrometheusEmitterEntity};
+
+    let mut arbitrary =
+        nervix_arbitrary::Arbitrary::new(&[7; 4096], nervix_arbitrary::Domain::Plexus);
+    for kind in [
+        EmitterEntityKind::Otel(OtelEmitterEntity::Logs),
+        EmitterEntityKind::Otel(OtelEmitterEntity::Traces),
+        EmitterEntityKind::Otel(OtelEmitterEntity::Metrics),
+        EmitterEntityKind::Prometheus(PrometheusEmitterEntity::Exposition),
+    ] {
+        let emitter = arbitrary.create_emitter_to(kind);
+        let statement = Statement::Create(CreateStatement::new(
+            Box::new(Model::Emitter(emitter.clone())),
+            false,
+        ));
+        let source = statement
+            .to_canonical_plexus()
+            .assured("closed-VALUES emitter preview renders");
+        for mapping in emitter.connector.value_mappings().values {
+            let unquoted = format!("{} =", mapping.column);
+            let quoted = format!("'{}' =", mapping.column);
+            let values_section = source
+                .split("VALUES {")
+                .nth(1)
+                .assured("preview contains VALUES")
+                .split('}')
+                .next()
+                .assured("VALUES closes");
+            assert!(
+                values_section.contains(&unquoted),
+                "{kind}: expected unquoted `{unquoted}` in `{source}`"
+            );
+            assert!(
+                !values_section.contains(&quoted),
+                "{kind}: did not expect quoted `{quoted}` in `{source}`"
+            );
+        }
+        assert_eq!(
+            parse_client_statement(&source)
+                .assured("unquoted closed-VALUES preview parses back cleanly"),
+            ClientStatement::Server(statement),
+            "{source}"
+        );
+    }
+
+    let pg = arbitrary.create_emitter_to(EmitterEntityKind::Postgres(PostgresEmitterEntity::Table));
+    let pg_source = Statement::Create(CreateStatement::new(
+        Box::new(Model::Emitter(pg.clone())),
+        false,
+    ))
+    .to_canonical_plexus()
+    .assured("database emitter preview renders");
+    let pg_values = pg_source
+        .split("VALUES {")
+        .nth(1)
+        .assured("database preview contains VALUES")
+        .split('}')
+        .next()
+        .assured("VALUES closes");
+    for mapping in pg.connector.value_mappings().values {
+        assert!(
+            pg_values.contains(&format!("'{}' =", mapping.column)),
+            "database VALUES must stay quoted in `{pg_source}`"
+        );
+    }
+}
+
+#[test]
+fn rabbitmq_and_mqtt_property_drafts_preview_unquoted_lower_case_names() {
+    let mut arbitrary =
+        nervix_arbitrary::Arbitrary::new(&[11; 4096], nervix_arbitrary::Domain::Plexus);
+    for (kind, property_name, expr) in [
+        (
+            EmitterEntityKind::RabbitMq(RabbitMqEmitterEntity::Queue),
+            "content_type",
+            "'application/json'",
+        ),
+        (
+            EmitterEntityKind::RabbitMq(RabbitMqEmitterEntity::Exchange),
+            "message_id",
+            "input.id",
+        ),
+        (
+            EmitterEntityKind::Mqtt(MqttEmitterEntity::Topic),
+            "response_topic",
+            "'replies/orders'",
+        ),
+    ] {
+        let model = arbitrary.create_emitter_to(kind);
+        let mut draft = filled(&model);
+        draft.envelope.properties = vec![ValueDraft {
+            name: property_name.to_owned(),
+            expression: expr.to_owned(),
+        }];
+        let built = draft
+            .build()
+            .assured("a declared lower-case property builds cleanly");
+        let preview =
+            Statement::Create(CreateStatement::new(Box::new(Model::Emitter(built)), false))
+                .to_canonical_plexus()
+                .assured("the console preview renders canonical Plexus");
+        assert!(
+            preview.contains(&format!("{property_name} = {expr}")),
+            "{kind}: {preview}"
+        );
+        assert!(
+            !preview.contains(&format!("'{property_name}' =")),
+            "{kind}: {preview}"
+        );
+        assert!(
+            parse_client_statement(&preview).is_ok(),
+            "{kind}: {preview}"
+        );
+    }
 }

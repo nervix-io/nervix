@@ -22,12 +22,13 @@ use error_stack::ResultExt as _;
 
 use super::{
     entity_gate::EntityGateHold,
-    entity_swap::{DeferredSwapWork, EntitySwapContext},
+    entity_swap::{DeferredSwapWork, EntitySwapContext, ProcessorChange},
     entity_swap_restore::{EntitySwapJournal, EntitySwapStep, IngestorSwap, ReboundNodeSwap},
     ingestor_start::RetiringIngestorInput,
     partition_claims::UnitPartitionTransition,
     relay_repartition::InstalledRegistrations,
-    swap_stops::{ReingestorStops, UpstreamStops},
+    state_left_behind::ToldOfStateLeftBehind,
+    swap_stops::{ForcedRecoveryRoutes, SwapStops},
     *,
 };
 
@@ -52,11 +53,10 @@ pub(crate) struct CommittedRuntimeFacts<'a> {
 
 /// What one entity swap replaces on this node, beside the revision it installs.
 struct SwapTargets<'a> {
+    change: &'a EntitySwapExecution,
     entities: &'a [NodeRef],
     explicitly_replaced: &'a BTreeSet<NodeRef>,
     reassignments: &'a [NodeRef],
-    dynamic_updates: &'a [DynamicExecutionUpdate],
-    state_purges: &'a BTreeMap<NodeRef, Vec<nervix_models::StatePurge>>,
     /// The revision the domain's execution ran before the swap.
     installed: Option<&'a ExecutionRevision>,
     local_node_id: Option<&'a ClusterNodeName>,
@@ -297,11 +297,16 @@ impl Runtime {
                 continue;
             };
             let status = state.status.clone();
+            let stopping_began_at = state.stopping_began_at;
             drop(state);
-            if let nervix_models::DomainStatus::Running | nervix_models::DomainStatus::Stopping =
-                status
-            {
-                self.let_units_run_on(domain, pass.revision);
+            match status {
+                nervix_models::DomainStatus::Running => {
+                    self.let_units_run_on(domain, pass.revision);
+                }
+                nervix_models::DomainStatus::Stopping => {
+                    self.let_unrested_stopping_units_run_on(domain, stopping_began_at);
+                }
+                nervix_models::DomainStatus::Paused | nervix_models::DomainStatus::Stopped => {}
             }
         }
     }
@@ -417,6 +422,7 @@ impl Runtime {
             return Ok(());
         };
         let domain_status = domain_state.status.clone();
+        let stopping_began_at = domain_state.stopping_began_at;
         let desired = StandingExecution::committed(&domain_state);
         drop(domain_state);
 
@@ -448,14 +454,25 @@ impl Runtime {
             };
             if let ScheduleDeltaApplication::RebuildRequired = delta_application {
                 Box::pin(self.rebuild_domain_in_pass(pass, domain, Some(revision.clone()))).await?;
+                // A rebuild installs the schedule without the in-place swap's withdrawal step.
+                // Resolve its durable confirmation holds before waking any former-owner senders.
+                self.resolve_installed_forced_recovery_holds(revision)
+                    .change_context_lazy(|| RuntimeError::build_domain_execution(domain))?;
+                self.inner
+                    .replica_acknowledgement_gates
+                    .installed_for_revision(revision);
             }
             self.retire_unassigned_ingestors(domain, pass.local_node_id)
                 .await;
         }
-        if let nervix_models::DomainStatus::Running | nervix_models::DomainStatus::Stopping =
-            domain_status
-        {
-            self.let_units_run_on(domain, pass.revision);
+        match domain_status {
+            nervix_models::DomainStatus::Running => {
+                self.let_units_run_on(domain, pass.revision);
+            }
+            nervix_models::DomainStatus::Stopping => {
+                self.let_unrested_stopping_units_run_on(domain, stopping_began_at);
+            }
+            nervix_models::DomainStatus::Paused | nervix_models::DomainStatus::Stopped => {}
         }
 
         if !desired.passive_only && !matches!(delta, ExecutionDelta::Unchanged) {
@@ -581,6 +598,7 @@ impl Runtime {
             gate_relays: Vec::new(),
             forced_recovery_relays: Vec::new(),
             stop_order: crate::registry::SwapStopOrder::default(),
+            state_left_behind: crate::registry::StateLeftBehind::default(),
         };
         Box::pin(self.swap_scheduled_nodes(domain, desired.clone(), &change)).await?;
         faults.complete_window_swap_for_relay_capacity_change(node, domain);
@@ -702,7 +720,9 @@ impl Runtime {
                 .change_context(build()));
             };
             // A relay is rebound unit by unit: the units this node owned, the owner each unit had,
-            // and the units it owns now decide which owner and state tasks stop and start.
+            // and the units it owns now decide which state tasks stop and start, and which owner
+            // tasks start. The owner of a unit that leaves this node ended when the swap held the
+            // relay.
             let mut changed_units = desired_node.units.keys().copied().collect::<BTreeSet<_>>();
             let (previous_local_units, previous_unit_owners) = if let Some(execution) =
                 self.inner.executions.get(domain)
@@ -806,39 +826,6 @@ impl Runtime {
             let repartitioned_relay = entity.kind == ModelKind::Relay
                 && repartitioned.contains(&RelayName::from(&entity.identifier));
 
-            if entity.kind == ModelKind::Relay && !repartitioned_relay {
-                let relay = RelayName::from(&entity.identifier);
-                // Every leaving unit's owner ends, even after one fails as it drains: each is
-                // waited for until it has ended, and a restore starts each again.
-                let mut drain_failure = None;
-                for unit in previous_local_units.difference(&desired_local_units) {
-                    let previous =
-                        self.inner
-                            .executions
-                            .get_mut(domain)
-                            .and_then(|mut execution| {
-                                execution
-                                    .relay_owner_tasks
-                                    .remove(&RelayUnitRef::new(relay.clone(), *unit))
-                            });
-                    if let Some(task) = previous {
-                        let stopped = task.stop(self.graceful_task_stop()).await;
-                        journal.step(step).record_owner_stopped(*unit);
-                        if let Err(error) = stopped
-                            && drain_failure.is_none()
-                        {
-                            drain_failure = Some(error);
-                        }
-                    }
-                }
-                if let Some(error) = drain_failure {
-                    return Err(error
-                        .change_context(ExecutionBuildError::DrainRelay {
-                            relay: relay.clone(),
-                        })
-                        .change_context(build()));
-                }
-            }
             let previous_tasks = if let Some(mut execution) = self.inner.executions.get_mut(domain)
             {
                 changed_units
@@ -1160,20 +1147,15 @@ impl Runtime {
         change: &EntitySwapExecution,
     ) -> error_stack::Result<(), RuntimeError> {
         let build = || RuntimeError::build_domain_execution(domain);
-        let EntitySwapExecution {
-            entities,
-            reassignments,
-            dynamic_updates,
-            state_purges,
-            gate_relays,
-            forced_recovery_relays,
-            stop_order,
-        } = change;
-        let explicitly_replaced = entities.iter().cloned().collect::<BTreeSet<_>>();
-        let reassigned_units = reassignments.clone();
-        let reassignments =
-            SortedSet::from_unsorted(reassignments.iter().map(|unit| unit.node.clone()).collect())
-                .into_vec();
+        let explicitly_replaced = change.entities.iter().cloned().collect::<BTreeSet<_>>();
+        let reassignments = SortedSet::from_unsorted(
+            change
+                .reassignments
+                .iter()
+                .map(|unit| unit.node.clone())
+                .collect(),
+        )
+        .into_vec();
         let resource_plans = &revision.resources;
         let endpoints = self.current_domain_endpoints(domain, &revision).await;
         let dispatcher = self.inner.remote_dispatcher.load_full();
@@ -1183,7 +1165,8 @@ impl Runtime {
         // that merely lost one of its other placements, is left running.
         let relocated = self.locally_relocated_nodes(domain, &revision, &reassignments);
         let entities = SortedSet::from_unsorted(
-            entities
+            change
+                .entities
                 .iter()
                 .chain(relocated.iter())
                 .cloned()
@@ -1228,14 +1211,19 @@ impl Runtime {
         )
         .into_vec();
         let targets = if explicitly_replaced.is_empty() {
-            EntityGateTargets::Units(reassigned_units)
+            EntityGateTargets::Units(change.reassignments.clone())
         } else {
             EntityGateTargets::Entities(gated)
         };
-        let mut relays = self.entity_pause_relays(domain, &targets);
-        relays.extend(gate_relays.iter().cloned());
-        relays.sort_by(|left, right| left.as_str().cmp(right.as_str()));
-        relays.dedup();
+        let mut relays = BTreeSet::from_iter(self.entity_pause_relays(domain, &targets));
+        relays.extend(change.gate_relays.iter().cloned());
+        let forced_recovery = ForcedRecoveryRoutes::of(change, &revision, local_node_id);
+        let batching_errors = self.parts_batching_errors_for_leaving_owners(
+            domain,
+            &revision,
+            &relays,
+            local_node_id,
+        );
 
         let installed = self
             .inner
@@ -1246,67 +1234,68 @@ impl Runtime {
         if let Some(installed) = installed.as_deref() {
             journal.leave_moved_partitions(self.partitions_owned_otherwise_than_in(installed));
         }
-        // Every part the swap stops delivers what it holds before it ends, so the swap stops them
-        // upstream first: the sources before any hold, then each reingestor once its input relays
-        // are held, so no stopping part delivers into a relay the swap already holds.
-        let upstream = UpstreamStops {
+        // Every part the swap stops delivers what it holds before it ends, so the swap follows the
+        // rows: it stops the sources before any hold, and then holds each relay and stops each
+        // other part in the order rows reach them, so no stopping part delivers into a relay the
+        // swap already holds.
+        let stops = SwapStops {
+            change,
             entities,
             explicitly_replaced: &explicitly_replaced,
             reassignments: &reassignments,
-            stop_order,
+            relays: &relays,
+            forced_recovery: &forced_recovery,
+            batching_errors: &batching_errors,
             targets: &targets,
             local_node_id,
         };
-        if let Err(error) =
-            Box::pin(self.stop_swap_sources(domain, &revision, upstream, &mut journal)).await
-        {
-            return Err(Box::pin(self.fail_swap(domain, journal, Vec::new(), error)).await);
-        }
-        let ReingestorStops { mut holds, outcome } =
-            Box::pin(self.stop_swapped_reingestors(domain, &revision, upstream, &mut journal))
-                .await;
-        if let Err(error) = outcome {
-            return Err(Box::pin(self.fail_swap(domain, journal, holds, error)).await);
-        }
-        // The swap changes the routes an owner's fan-out reads, so it holds that hand-on back too.
-        // The fan-out waits for the swap rather than being refused: nothing the swap waits for
-        // waits for that fan-out. A producer enters the relay only once the owner's buffer has
-        // room for its batch, so the fence never waits for one that waits for the owner.
-        let mut local_gate_hold = self.engage_entity_unit_gates(
-            domain,
-            &relays,
-            &targets,
-            EntityGateLease {
-                deadline: Instant::now() + self.entity_gate_deadline(),
-                reason: "local scheduled node swap",
-            },
-            RelayDispatchGateHold::ProducersAndHandOn,
-        );
-        if let Some(local_node_id) = local_node_id {
-            self.fence_forced_recovery_routes(
+        let mut holds = Vec::new();
+        let mut fenced_routes = Vec::new();
+        // A forced recovery went on without this node, so from here on nothing here may confirm a
+        // row into state the change leaves behind, or send a result that the next owner sends.
+        let told = self.tell_of_state_left_behind(domain, &revision, &change.state_left_behind);
+        // Arm deferred lost-owner handoff before stopping sources or closing stage holds so any
+        // delivery to a departed remote relay owner hands off immediately without stalling the
+        // swap.
+        let lost_owner_handoffs = self.begin_lost_owner_handoffs(domain, &revision, stops);
+        self.withdraw_receivers_of_leaving_owners(domain, &revision, stops);
+        let mut stopped =
+            Box::pin(self.stop_swap_sources(domain, &revision, stops, &mut journal)).await;
+        if stopped.is_ok() {
+            stopped = Box::pin(self.hold_and_stop_upstream_first(
                 domain,
                 &revision,
-                forced_recovery_relays,
-                local_node_id,
-            );
+                stops,
+                &mut holds,
+                &mut fenced_routes,
+                &mut journal,
+            ))
+            .await;
         }
-        let fenced = local_gate_hold.wait_quiescent().await;
-        holds.push(local_gate_hold);
-        if !fenced {
-            let error = Report::new(ExecutionBuildError::GateFenceTimeout).change_context(build());
-            return Err(Box::pin(self.fail_swap(domain, journal, holds, error)).await);
+        if let Err(error) = stopped {
+            return Err(Box::pin(self.fail_swap(
+                domain,
+                journal,
+                told,
+                lost_owner_handoffs,
+                fenced_routes,
+                holds,
+                error,
+            ))
+            .await);
         }
         self.force_flush_domain(domain);
+        // The state the held relays keep changes hands from here on.
+        holds.push(self.hold_state_reads(domain, stops));
 
         let replaced = Box::pin(self.replace_swapped_entities(
             domain,
             &revision,
             SwapTargets {
+                change,
                 entities,
                 explicitly_replaced: &explicitly_replaced,
                 reassignments: &reassignments,
-                dynamic_updates,
-                state_purges,
                 installed: installed.as_deref(),
                 local_node_id,
             },
@@ -1321,9 +1310,33 @@ impl Runtime {
         } = match replaced {
             Ok(publication) => publication,
             Err(error) => {
-                return Err(Box::pin(self.fail_swap(domain, journal, holds, error)).await);
+                return Err(Box::pin(self.fail_swap(
+                    domain,
+                    journal,
+                    told,
+                    lost_owner_handoffs,
+                    fenced_routes,
+                    holds,
+                    error,
+                ))
+                .await);
             }
         };
+        if let Err(error) = self
+            .resolve_installed_forced_recovery_holds(&revision)
+            .change_context_lazy(build)
+        {
+            return Err(Box::pin(self.fail_swap(
+                domain,
+                journal,
+                told,
+                lost_owner_handoffs,
+                fenced_routes,
+                holds,
+                error,
+            ))
+            .await);
+        }
         // Nothing of the swap can fail any more, so what this node holds for the units the revision
         // no longer names ends, and a unit whose identity the swap replaced is copied anew.
         self.withdraw_unscheduled_state_identities(&revision);
@@ -1342,15 +1355,21 @@ impl Runtime {
             if let Some(local_node_id) = local_node_id {
                 let remote_consumers =
                     Self::remote_runtime_consumers_for_revision(&revision, local_node_id);
+                let unplaced_consumers =
+                    Self::unplaced_runtime_consumers_for_revision(&revision, local_node_id);
                 for (relay, services) in &execution.relay_services {
                     let relay_node = NodeRef::new(ModelKind::Relay, ModelName::from(relay));
                     let owners = match revision.nodes.get(&relay_node) {
                         Some(node) => RelayOwnerRoutes::new(node.unit_execution_nodes()),
                         None => RelayOwnerRoutes::default(),
                     };
+                    RelayBoundaryServices::adopt_deferred_owner_deliveries(services);
                     services.replace_owner_routes(owners.at_revision(revision.runtime_revision));
                     services.replace_remote_runtime_consumers(
                         remote_consumers.get(relay).cloned().unwrap_or_default(),
+                    );
+                    services.replace_unplaced_runtime_consumers(
+                        unplaced_consumers.get(relay).cloned().unwrap_or_default(),
                     );
                 }
             }
@@ -1375,23 +1394,43 @@ impl Runtime {
         if routing_published && materialized_routing_changed {
             self.bump_relay_state_epoch(domain);
         }
+        drop(told);
+        // Routes are published; disarm lost-owner handoffs before opening holds so drainers wake
+        // onto the newly published owner immediately as the gates release.
+        drop(lost_owner_handoffs);
         for hold in holds {
             hold.release();
         }
         Ok(())
     }
 
-    /// Puts back what a failed swap changed, from `journal`, and only then opens every hold the
+    /// Puts back what a failed swap changed, from `journal`, takes back what it `told` the parts
+    /// that go on, reopens fresh routing generations for any units fenced during the failed pass,
+    /// and disarms the swap's lost-owner handoff guards (leaving any deferred batches safely held
+    /// until the next swap publishes replacement routes). Only then does it open every hold the
     /// swap engaged, so nothing reaches a part between its replacement and its restore. Returns
     /// the swap's failure, marked when the restore could not put everything back.
+    #[allow(clippy::too_many_arguments)]
     async fn fail_swap(
         &self,
         domain: &DomainName,
         journal: EntitySwapJournal,
+        told: ToldOfStateLeftBehind,
+        lost_owner_handoffs: Vec<LostOwnerHandoffGuard>,
+        fenced_routes: Vec<(RelayName, Vec<Unit>)>,
         holds: Vec<EntityGateHold>,
         error: Report<RuntimeError>,
     ) -> Report<RuntimeError> {
         let restored = Box::pin(self.restore_entity_swap(domain, journal)).await;
+        if let Some(execution) = self.inner.executions.get(domain) {
+            for (relay, units) in &fenced_routes {
+                if let Some(services) = execution.relay_services.get(relay) {
+                    services.reopen_fenced_routes(units);
+                }
+            }
+        }
+        drop(told);
+        drop(lost_owner_handoffs);
         for hold in holds {
             hold.release();
         }
@@ -1456,17 +1495,20 @@ impl Runtime {
     ) -> error_stack::Result<SwapPublication, RuntimeError> {
         let build = || RuntimeError::build_domain_execution(domain);
         let SwapTargets {
+            change,
             entities,
             explicitly_replaced,
             reassignments,
-            dynamic_updates,
-            state_purges,
             installed,
             local_node_id,
         } = targets;
-        let replaced_ingestor_layouts =
-            Box::pin(self.stop_replaced_ingestor_layouts_for_swap(domain, revision, journal))
-                .await?;
+        let replaced_ingestor_layouts = Box::pin(self.stop_replaced_ingestor_layouts_for_swap(
+            domain,
+            revision,
+            local_node_id,
+            journal,
+        ))
+        .await?;
         // A smaller layout can keep every remaining unit on its previous assignment. Its
         // prepared state still needs to replace the placement before the readers start.
         let mut placement_changes = SortedSet::from_unsorted(reassignments.to_vec());
@@ -1559,8 +1601,7 @@ impl Runtime {
                     Box::pin(self.swap_processor_entity(
                         context,
                         entity,
-                        state_purges,
-                        replace_all,
+                        ProcessorChange::of(change, entity, replace_all),
                         journal,
                         &mut deferred,
                     ))
@@ -1570,7 +1611,7 @@ impl Runtime {
         }
 
         // Each update a restore can take back is recorded before any of them applies.
-        for update in dynamic_updates {
+        for update in &change.dynamic_updates {
             match update {
                 DynamicExecutionUpdate::RelayCapacity { relay, .. } => {
                     journal.record_step(EntitySwapStep::RelayCapacity {
@@ -1588,7 +1629,7 @@ impl Runtime {
                 | DynamicExecutionUpdate::PartitionTransitionRetired { .. } => {}
             }
         }
-        self.apply_dynamic_model_updates(domain, revision, dynamic_updates)
+        self.apply_dynamic_model_updates(domain, revision, &change.dynamic_updates)
             .await?;
         let processor_plans = self
             .bind_installed_processor_plans(domain, revision)
@@ -1617,8 +1658,8 @@ impl Runtime {
                 .change_context_lazy(build)?,
             )
         };
-        // Last: the state only the previous execution reads is deleted once nothing else can
-        // fail, and the units whose state it was start their replacements after it.
+        // Last: the state only the previous execution reads is deleted once nothing else can fail,
+        // and the processor units the swap stopped start their replacements after it.
         self.complete_deferred_swap_work(domain, &registrations, deferred, journal)?;
         Ok(SwapPublication {
             processor_plans,
@@ -1634,6 +1675,7 @@ impl Runtime {
         &self,
         domain: &DomainName,
         desired: &ExecutionRevision,
+        local_node_id: Option<&ClusterNodeName>,
         journal: &mut EntitySwapJournal,
     ) -> error_stack::Result<Vec<IngestorName>, RuntimeError> {
         let layouts = self.replaced_ingestor_layouts(domain, Some(desired));
@@ -1642,7 +1684,9 @@ impl Runtime {
             let step = journal.record(IngestorSwap::new(ingestor.clone()));
             for unit in self.running_ingestor_units(domain, ingestor) {
                 nervix_primitives::task::consume_budget().await;
-                self.stop_ingestor_unit(domain, ingestor, unit, RouteStop::Finish)
+                let route_stop =
+                    Self::ingestor_swap_route_stop(desired, ingestor, unit, local_node_id);
+                self.stop_ingestor_unit(domain, ingestor, unit, route_stop)
                     .await?;
                 journal.step(step).record_stopped(unit);
             }
@@ -1651,24 +1695,32 @@ impl Runtime {
         Ok(layouts)
     }
 
-    /// Close only changing routing generations selected by the forced-recovery plan. Closing
-    /// precedes the gate wait: otherwise a remote admission held by the former owner retains the
-    /// very permit that installation needs. The normal publication below opens new generations.
-    fn fence_forced_recovery_routes(
+    /// Close only changing routing generations among `held` that the forced-recovery plan selects.
+    /// Closing precedes the gate wait: otherwise a remote admission held by the former owner
+    /// retains the very permit that installation needs. The normal publication below opens new
+    /// generations.
+    ///
+    /// The routes of a unit whose owner leaves this node stay open: the swap ends that owner next,
+    /// and the owner hands on what its buffer holds along them.
+    pub(super) fn fence_forced_recovery_routes(
         &self,
         domain: &DomainName,
         desired: &ExecutionRevision,
-        relays: &[RelayName],
+        held: &[RelayName],
+        forced_recovery: &ForcedRecoveryRoutes,
         local_node_id: &ClusterNodeName,
-    ) {
-        if relays.is_empty() {
-            return;
+    ) -> Vec<(RelayName, Vec<Unit>)> {
+        let mut fenced = Vec::new();
+        if forced_recovery.relays.is_empty() {
+            return fenced;
         }
-        let consumers = Self::remote_runtime_consumers_for_revision(desired, local_node_id);
         let Some(execution) = self.inner.executions.get(domain) else {
-            return;
+            return fenced;
         };
-        for relay in relays {
+        for relay in held {
+            if !forced_recovery.relays.contains(relay) {
+                continue;
+            }
             let Some(services) = execution.relay_services.get(relay) else {
                 continue;
             };
@@ -1677,12 +1729,18 @@ impl Runtime {
                 Some(node) => RelayOwnerRoutes::new(node.unit_execution_nodes()),
                 None => RelayOwnerRoutes::default(),
             };
-            let destinations = match consumers.get(relay) {
+            let destinations = match forced_recovery.remote_consumers.get(relay) {
                 Some(destinations) => destinations.as_slice(),
                 None => &[],
             };
-            services.fence_routing_change(&owners, destinations);
+            let leaving =
+                Self::leaving_relay_owners(&execution, desired, relay, Some(local_node_id));
+            let changed = services.fence_routing_change(&owners, destinations, &leaving);
+            if !changed.is_empty() {
+                fenced.push((relay.clone(), changed));
+            }
         }
+        fenced
     }
 
     pub(super) async fn apply_dynamic_schedule_update(

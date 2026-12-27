@@ -14,7 +14,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::{collections::BTreeMap, pin::pin};
+use std::{collections::BTreeMap, num::NonZeroU16, pin::pin};
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{Executor, MemoryClass};
@@ -825,4 +825,46 @@ async fn a_unit_without_its_holdings_refuses_to_tell_its_copies_apart() {
             ProcessorStatePageError::Unrestored
         ));
     }
+}
+
+/// After an inherited topic grows twice from one partition (`1 -> 4 -> 8`), the original single
+/// partition stays scheduled as a lingering holding unit belonging to neither the current nor the
+/// previous count. State reads must still walk its table so an idle branch kept there stays
+/// visible.
+#[nervix_primitives::test]
+async fn a_state_read_walks_a_lingering_holding_unit_from_an_earlier_layout() {
+    let inherited = |count: u16| {
+        ResolvedParametrizerPartitions::Inherited(
+            NonZeroU16::new(count).assured("the test partition counts are positive"),
+        )
+    };
+    let grown_once = ParametrizerPartitionEpoch::changed(None, inherited(1), inherited(4));
+    let grown_twice =
+        ParametrizerPartitionEpoch::changed(Some(&grown_once), inherited(4), inherited(8));
+    let quiet = tenant("quiet");
+    let gamma = tenant("gamma");
+    let mut tables = vec![(Unit::SINGLE, vec![quiet])];
+    for index in 0..8 {
+        let keys = if index == 6 {
+            vec![gamma.clone()]
+        } else {
+            Vec::new()
+        };
+        tables.push((Unit::partition(index), keys));
+    }
+    let node = TableNode::of_partitions(
+        Runtime::default(),
+        ModelKind::Relay,
+        "events",
+        grown_twice,
+        tables,
+    );
+    let table = table();
+    let mut read = node.read(&table, &layout(&[]));
+    read.unit = Unit::SINGLE;
+    read.copies = StateTableCopies::Held;
+    assert_eq!(
+        walk(node.branches(&read).branches),
+        [listed("gamma"), listed("quiet")]
+    );
 }

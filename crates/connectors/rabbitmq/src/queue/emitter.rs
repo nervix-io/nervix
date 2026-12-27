@@ -133,6 +133,11 @@ impl RecordEmitter for RabbitMqQueueEmitter {
     }
 }
 
+impl nervix_connector::ConnectorDeclarations for RabbitMqQueueEmitter {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        nervix_connector_rabbitmq_declarations::RabbitMqDeclarations::DEFINED_NAMES;
+}
+
 impl nervix_connector::EmitterConnector for RabbitMqQueueEmitter {
     const KIND: nervix_models::EmitterEntityKind = Self::KIND;
     type Plan = RabbitMqQueueEmitterConfig;

@@ -138,6 +138,12 @@ pub(super) struct Order {
     divisor: i64,
 }
 
+impl Order {
+    pub(super) const fn with_amount(amount: i64) -> Self {
+        Self { amount, divisor: 2 }
+    }
+}
+
 /// A row every program of the fixtures evaluates.
 pub(super) const PLAIN: Order = Order {
     amount: 6,
@@ -311,6 +317,7 @@ impl<'a> EmitterSetup<'a> {
                     domain: &domain,
                     shutdown_tx: &shutdown,
                     codecs: &surfaces.codecs,
+                    endpoint_routes: &surfaces.endpoint_routes,
                     deps,
                 },
                 plan,

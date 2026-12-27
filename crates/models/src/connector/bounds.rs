@@ -23,35 +23,9 @@
 
 use std::{collections::BTreeSet, time::Duration};
 
-use strum::{AsRefStr, EnumIter, IntoStaticStr};
+use strum::AsRefStr;
 
-use crate::ClientDeadline;
-
-/// How long establishing a connection may take when its client leaves `connect_timeout_ms` out: for
-/// a connection a connector dials for itself, name resolution, the address attempts, TLS and the
-/// protocol handshake; for one the Syslog listener accepted, its TLS handshake, the one listener
-/// that still bounds it by this key rather than by `handshake_timeout_ms`.
-///
-/// A policy the connector contract publishes, which a client changes through the key: generous for
-/// a peer across a wide area network, and short enough that a silent name server or an address that
-/// drops every packet costs one attempt of the retry policy rather than the operating system's
-/// connect timeout, and that a peer which never completes its handshake holds a listener's
-/// connection no longer.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the connector contract allows 30 seconds where a client leaves \
-                  connect_timeout_ms out, and the key is how a client changes it"
-    )
-)]
-pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-
-const _: () = assert!(
-    !DEFAULT_CONNECT_TIMEOUT.is_zero()
-        && DEFAULT_CONNECT_TIMEOUT.as_nanos() <= ClientDeadline::LONGEST.as_nanos(),
-    "the default connection deadline follows the rule every configured deadline follows"
-);
+use crate::ClientConfigKey;
 
 /// How much one entity's connector holds and how long it waits, whatever its statement says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,14 +40,19 @@ pub struct DeclaredBounds {
 }
 
 impl DeclaredBounds {
-    /// The deadline keys the entity's waits name, each once, in the order of [`DeadlineKey`].
+    /// The deadline keys the entity's waits name, each once, in the order of
+    /// [`ClientConfigKey::DEADLINE_KEYS`].
     ///
     /// An entity declares a handful of waits in one constant, so scanning them for each of the
     /// declared keys is bounded by the declaration.
-    pub fn deadline_keys(&self) -> Vec<DeadlineKey> {
+    pub fn deadline_keys(&self) -> Vec<ClientConfigKey> {
         let mut keys = Vec::new();
-        for key in <DeadlineKey as strum::IntoEnumIterator>::iter() {
-            let named = self.waits.iter().any(|wait| wait.bound.key() == Some(key));
+        for key in ClientConfigKey::DEADLINE_KEYS {
+            let named = self.waits.iter().any(|wait| {
+                wait.bound
+                    .key()
+                    .is_some_and(|declared| declared.name == key.name)
+            });
             if named {
                 keys.push(key);
             }
@@ -212,6 +191,9 @@ pub enum BufferOverflow {
     /// stops at once with a typed client failure naming both sizes. It is the client's failure,
     /// never a record's, and nothing retries it.
     StopClient,
+    /// A row that would create a new series beyond the bound is rejected under the emitter's
+    /// message-error policy; existing series keep updating.
+    RejectNewSeries,
 }
 
 /// One network wait a connector performs.
@@ -226,9 +208,9 @@ pub struct DeclaredWait {
 /// What ends one network wait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitBound {
-    /// A client deadline key, with the meaning [`DeadlineKey`] gives it for every connector.
+    /// A client deadline key, declared as one of [`ClientConfigKey::DEADLINE_KEYS`].
     Key {
-        key: DeadlineKey,
+        key: ClientConfigKey,
         omitted: OmittedDeadline,
     },
     /// A statement clause, as a statement writes it: `ACK TIMEOUT`, a signaling protocol's
@@ -263,7 +245,7 @@ pub enum WaitBound {
 
 impl WaitBound {
     /// The deadline key that ends the wait, where one does.
-    pub fn key(&self) -> Option<DeadlineKey> {
+    pub fn key(&self) -> Option<ClientConfigKey> {
         match self {
             Self::Key { key, .. } => Some(*key),
             Self::Clause(_)
@@ -291,43 +273,6 @@ impl WaitBound {
     }
 }
 
-/// A client `CONFIG` key that sets a deadline, with the one meaning every connector gives it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, EnumIter, IntoStaticStr)]
-pub enum DeadlineKey {
-    /// `timeout_ms`: the whole of one request or operation, name resolution, connection setup,
-    /// TLS and the answer included.
-    #[strum(serialize = "timeout_ms")]
-    Timeout,
-    /// `connect_timeout_ms`: establishing a connection a connector opens itself, name resolution,
-    /// the address attempts, TLS and the protocol's own handshake included. The Syslog listener
-    /// still bounds the TLS handshake of a connection it accepted by this key, until it moves to
-    /// `handshake_timeout_ms`.
-    #[strum(serialize = "connect_timeout_ms")]
-    ConnectTimeout,
-    /// `handshake_timeout_ms`: everything between a listener accepting a connection and that
-    /// connection being ready, TLS and the protocol's own opening handshake included. Expiry
-    /// closes that connection, and the listener goes on serving its other peers.
-    #[strum(serialize = "handshake_timeout_ms")]
-    HandshakeTimeout,
-    /// `idle_timeout_ms`: silence while waiting for peer activity on an established connection,
-    /// including its liveness probe; expiry closes the connection. Each entity declares its
-    /// activity and whether cancellation or handoff backpressure retains the activity deadline.
-    #[strum(serialize = "idle_timeout_ms")]
-    IdleTimeout,
-    /// `pool_acquire_timeout_ms`: one checkout from a connection pool: the wait for the pool, then
-    /// opening or testing the connection it hands over, with name resolution, TLS and
-    /// authentication. How long an accepted operation then runs is outside it.
-    #[strum(serialize = "pool_acquire_timeout_ms")]
-    PoolAcquireTimeout,
-}
-
-impl DeadlineKey {
-    /// The key, as a client's `CONFIG` writes it.
-    pub fn key(self) -> &'static str {
-        self.into()
-    }
-}
-
 /// What bounds a wait whose client leaves its deadline key out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OmittedDeadline {
@@ -348,7 +293,7 @@ pub enum OmittedDeadline {
 )]
 mod tests {
     use super::*;
-    use crate::RuntimeCapability;
+    use crate::{DEFAULT_CONNECT_TIMEOUT, RuntimeCapability};
 
     /// Waits that name every key, one of them twice and the idle one first, beside one a clause
     /// bounds.
@@ -358,42 +303,42 @@ mod tests {
             DeclaredWait {
                 wait: "reading a connection",
                 bound: WaitBound::Key {
-                    key: DeadlineKey::IdleTimeout,
+                    key: ClientConfigKey::IDLE_TIMEOUT,
                     omitted: OmittedDeadline::Unbounded,
                 },
             },
             DeclaredWait {
                 wait: "a connection",
                 bound: WaitBound::Key {
-                    key: DeadlineKey::ConnectTimeout,
+                    key: ClientConfigKey::CONNECT_TIMEOUT,
                     omitted: OmittedDeadline::Default(DEFAULT_CONNECT_TIMEOUT),
                 },
             },
             DeclaredWait {
                 wait: "a request",
                 bound: WaitBound::Key {
-                    key: DeadlineKey::Timeout,
+                    key: ClientConfigKey::TIMEOUT,
                     omitted: OmittedDeadline::Unbounded,
                 },
             },
             DeclaredWait {
                 wait: "a reconnection",
                 bound: WaitBound::Key {
-                    key: DeadlineKey::ConnectTimeout,
+                    key: ClientConfigKey::CONNECT_TIMEOUT,
                     omitted: OmittedDeadline::Required,
                 },
             },
             DeclaredWait {
                 wait: "a pool checkout",
                 bound: WaitBound::Key {
-                    key: DeadlineKey::PoolAcquireTimeout,
+                    key: ClientConfigKey::POOL_ACQUIRE_TIMEOUT,
                     omitted: OmittedDeadline::Required,
                 },
             },
             DeclaredWait {
                 wait: "the handshake of an accepted connection",
                 bound: WaitBound::Key {
-                    key: DeadlineKey::HandshakeTimeout,
+                    key: ClientConfigKey::HANDSHAKE_TIMEOUT,
                     omitted: OmittedDeadline::Required,
                 },
             },
@@ -410,11 +355,11 @@ mod tests {
         assert_eq!(
             KEYED.deadline_keys(),
             vec![
-                DeadlineKey::Timeout,
-                DeadlineKey::ConnectTimeout,
-                DeadlineKey::HandshakeTimeout,
-                DeadlineKey::IdleTimeout,
-                DeadlineKey::PoolAcquireTimeout
+                ClientConfigKey::TIMEOUT,
+                ClientConfigKey::CONNECT_TIMEOUT,
+                ClientConfigKey::HANDSHAKE_TIMEOUT,
+                ClientConfigKey::IDLE_TIMEOUT,
+                ClientConfigKey::POOL_ACQUIRE_TIMEOUT,
             ]
         );
     }
@@ -524,12 +469,15 @@ mod tests {
 
     #[test]
     fn each_named_key_is_one_stalled_peer_check_written_as_its_client_key() {
-        assert_eq!(DeadlineKey::Timeout.key(), "timeout_ms");
-        assert_eq!(DeadlineKey::ConnectTimeout.key(), "connect_timeout_ms");
-        assert_eq!(DeadlineKey::HandshakeTimeout.key(), "handshake_timeout_ms");
-        assert_eq!(DeadlineKey::IdleTimeout.key(), "idle_timeout_ms");
+        assert_eq!(ClientConfigKey::TIMEOUT.name, "timeout_ms");
+        assert_eq!(ClientConfigKey::CONNECT_TIMEOUT.name, "connect_timeout_ms");
         assert_eq!(
-            DeadlineKey::PoolAcquireTimeout.key(),
+            ClientConfigKey::HANDSHAKE_TIMEOUT.name,
+            "handshake_timeout_ms"
+        );
+        assert_eq!(ClientConfigKey::IDLE_TIMEOUT.name, "idle_timeout_ms");
+        assert_eq!(
+            ClientConfigKey::POOL_ACQUIRE_TIMEOUT.name,
             "pool_acquire_timeout_ms"
         );
         let checks: Vec<String> = RuntimeCapability::of_bounds(KEYED)

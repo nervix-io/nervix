@@ -90,7 +90,7 @@ fn every_family_head_preserves_its_name_and_schema(#[case] head: &str, #[case] b
 fn protobuf_head_preserves_resource_binding_and_both_emitting_programs() {
     let parsed = parse_create_codec(
         "CREATE IF NOT EXISTS PROTOBUF CODEC payload_codec USING RESOURCE bundle VERSION LATEST \
-         CONFIG {'file' = 'payload.proto'} MESSAGE 'test.Payload' BATCH MESSAGE 'test.Batch' TO \
+         CONFIG {file = 'payload.proto'} MESSAGE 'test.Payload' BATCH MESSAGE 'test.Batch' TO \
          SCHEMA payload WITH JAQ TRANSFORMATIONS ON INGESTION '.record' ON EMITTING '{record: .}' \
          ON EMITTING BATCH '{records: .}';",
     )

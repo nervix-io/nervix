@@ -48,11 +48,13 @@
 use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
 use nervix_connector::{
-    BackoffHint, BodyChunk, BoundedBody, HeldLine, HttpClientConfig, HttpClientConfigError,
-    IngestorConnector, IngestorError, IngestorHost, IngestorPoll, IngestorPollAnswer,
-    IngestorPollMessage, IngestorResult, PacedIngestorConnector, ReadBody, RetainedIngestHeaders,
+    BackoffHint, BodyChunk, BoundedBody, ClientConfigReader, ConnectorDeclarations,
+    ConnectorDefinedNames, HeldLine, HttpClientConfig, HttpClientConfigError, IngestorConnector,
+    IngestorError, IngestorHost, IngestorPoll, IngestorPollAnswer, IngestorPollMessage,
+    IngestorResult, PacedIngestorConnector, ReadBody, RetainedIngestHeaders,
     RetainedIngestMetadata, RetainedIngestMetadataValue, physical_time::actual_utc_now,
 };
+use nervix_connector_prometheus_declarations as prometheus_decl;
 use nervix_dns::DnsResolver;
 use nervix_models::{
     ClientConfigEntry, ConnectorOutcome, ExternalOutcomeDeclaration, ExternalResponseCode,
@@ -88,7 +90,11 @@ impl PrometheusQueryIngestorPlan {
             PrometheusApiRoot::of_client_config(&config).change_context(IngestorError::Open {
                 connector: PrometheusQueryIngestor::connector_name(),
             })?;
-        config.retain(|entry| entry.key != "addr");
+        ClientConfigReader::strip_key(
+            prometheus_decl::CLIENT_CONFIG,
+            &mut config,
+            &prometheus_decl::ADDR,
+        );
         Ok(Self {
             client_config: config,
             query: PrometheusQuery {
@@ -181,6 +187,11 @@ impl PrometheusQueryIngestorError {
     }
 }
 
+impl ConnectorDeclarations for PrometheusQueryIngestor {
+    const DEFINED_NAMES: ConnectorDefinedNames =
+        prometheus_decl::PrometheusDeclarations::DEFINED_NAMES;
+}
+
 impl IngestorConnector for PrometheusQueryIngestor {
     const KIND: nervix_models::IngestorEntityKind = nervix_models::IngestorEntityKind::Prometheus(
         nervix_models::PrometheusIngestorEntity::Query,
@@ -267,7 +278,9 @@ impl PrometheusQueryIngestor {
         dns: &DnsResolver,
         tls_policy: &nervix_connector::OutwardTlsPolicy,
     ) -> Result<HttpClient, Report<HttpClientConfigError>> {
-        HttpClientConfig::new(config, Self::connector_name(), dns, tls_policy).build()
+        let reader =
+            ClientConfigReader::for_connector::<prometheus_decl::PrometheusDeclarations>(config);
+        HttpClientConfig::new(reader, Self::connector_name(), dns, tls_policy).build()
     }
 
     /// What an answer of `status` that refuses its query means, as the query entity declares it: by
@@ -277,7 +290,7 @@ impl PrometheusQueryIngestor {
         status: StatusCode,
         error_type: Option<&RejectionErrorType>,
     ) -> ConnectorOutcome {
-        let declared = Self::KIND.external_outcomes();
+        let declared = nervix_models::IngestorEntityCapabilities::external_outcomes_of(Self::KIND);
         let status = ExternalResponseCode::Number(status.as_u16().into());
         if let Some(outcome) = ExternalOutcomeDeclaration::outcome_of(declared, status) {
             return outcome;

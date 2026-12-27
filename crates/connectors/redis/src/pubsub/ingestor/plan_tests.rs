@@ -15,6 +15,8 @@ use std::{
 };
 
 use meticulous::ResultExt as _;
+use nervix_connector::ClientConfigReader;
+use nervix_connector_redis_declarations::RedisDeclarations;
 use nervix_models::{
     ClientConfigEntry, DEFAULT_CONNECT_TIMEOUT, RedisChannelName, RedisChannelPattern,
     RedisSubscriptionTarget,
@@ -270,8 +272,10 @@ impl Declaration {
             self.max_message_size.to_string()
         );
 
-        let lifetimes =
-            RedisPoolLifetimes::read(&entries).assured("the generated lifetimes are valid");
+        let lifetimes = RedisPoolLifetimes::read(ClientConfigReader::for_connector::<
+            RedisDeclarations,
+        >(&entries))
+        .assured("the generated lifetimes are valid");
         assert_eq!(
             lifetimes.idle,
             milliseconds(self.pool_idle_timeout_ms, Duration::from_secs(10 * 60))

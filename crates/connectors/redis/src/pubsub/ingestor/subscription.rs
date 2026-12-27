@@ -459,8 +459,9 @@ mod tests {
     };
 
     use meticulous::{OptionExt as _, ResultExt as _};
-    use nervix_connector::DeadlineElapsed;
-    use nervix_models::{ClientConfigEntry, DeadlineKey, RedisChannelName, RedisChannelPattern};
+    use nervix_connector::{ClientConfigKey, ClientConfigReader, DeadlineElapsed};
+    use nervix_connector_redis_declarations::RedisDeclarations;
+    use nervix_models::{ClientConfigEntry, RedisChannelName, RedisChannelPattern};
     use nervix_primitives::{
         sync::oneshot,
         task::{consume_budget, spawn},
@@ -582,10 +583,13 @@ mod tests {
     }
 
     fn idle() -> ConfiguredDeadline {
-        ConfiguredDeadline::idle(&[ClientConfigEntry {
+        let entries = [ClientConfigEntry {
             key: "idle_timeout_ms".to_string(),
             value: "1000".to_string(),
-        }])
+        }];
+        ConfiguredDeadline::idle(ClientConfigReader::for_connector::<RedisDeclarations>(
+            &entries,
+        ))
         .assured("one second is a positive schedulable deadline")
         .assured("the client declares its idle timeout")
     }
@@ -857,7 +861,7 @@ mod tests {
         let cause = error
             .downcast_ref::<DeadlineElapsed>()
             .assured("the elapsed whole idle budget retains its typed cause");
-        assert_eq!(cause.key, DeadlineKey::IdleTimeout);
+        assert_eq!(cause.key, &ClientConfigKey::IDLE_TIMEOUT);
         assert_eq!(cause.bound, Duration::from_secs(1));
         assert_eq!(
             Instant::now().duration_since(started),
@@ -924,7 +928,7 @@ mod tests {
         let deadline = error
             .downcast_ref::<DeadlineElapsed>()
             .assured("the idle failure retains its typed configured deadline");
-        assert_eq!(deadline.key, DeadlineKey::IdleTimeout);
+        assert_eq!(deadline.key, &ClientConfigKey::IDLE_TIMEOUT);
         assert_eq!(deadline.bound, idle().bound());
         drop(subscription);
         peer.await

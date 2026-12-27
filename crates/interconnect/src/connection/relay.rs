@@ -26,7 +26,7 @@
 
 use error_stack::ResultExt as _;
 use futures_util::StreamExt as _;
-use nervix_execution::{AdmissionError, BufferLimitExceeded};
+use nervix_execution::{AdmissionError, ChargeReturn, CpuForm, CpuSemaphore, INLINE_JOB_BYTES};
 use nervix_primitives::time::timeout_at;
 
 use super::{
@@ -72,11 +72,17 @@ impl RelaySendProgress {
         self.undecided.get()
     }
 
-    /// A prior receiver run may have admitted the batch even if the latest run refused it.
-    /// Its verdict must not cause a replay until that prior run decides its own body.
-    pub fn earlier_run_may_have_admitted(&self) -> bool {
-        self.undecided_run()
-            .is_some_and(|run| Some(run) != self.receiver_run())
+    /// Which run may have admitted the delivery without its sender knowing it, against the run its
+    /// latest exchange addressed.
+    pub fn undecided(&self) -> RelayUndecidedRun {
+        let Some(undecided) = self.undecided_run() else {
+            return RelayUndecidedRun::NoRun;
+        };
+        if self.receiver_run() == Some(undecided) {
+            RelayUndecidedRun::Addressed
+        } else {
+            RelayUndecidedRun::Earlier
+        }
     }
 
     fn record_exchange_start(&self, receiver_epoch: u64) {
@@ -98,6 +104,21 @@ impl RelaySendProgress {
             self.undecided.clear();
         }
     }
+}
+
+/// Which run of its receiver may have admitted a delivery without its sender knowing it, against
+/// the run the delivery's latest exchange addressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayUndecidedRun {
+    /// None can have. No run was handed the body, or the run that was refused the batch. The
+    /// sender may send the batch again, or to another receiver, whatever its receiver still knows
+    /// of the delivery.
+    NoRun,
+    /// The run the latest exchange addressed. Its answer decides the delivery.
+    Addressed,
+    /// An earlier run than the latest exchange addressed. The later run's refusal must not cause a
+    /// replay, because only the earlier one can tell what became of the body it took.
+    Earlier,
 }
 
 /// The process epoch of one receiver run, or none, as the sends of one delivery record it.
@@ -133,12 +154,63 @@ impl RecordedRun {
     }
 }
 
-/// Whether a relay exchange's answer left this node.
-enum RelayAnswer {
-    /// The answer was handed to the sender's stream.
-    Sent,
-    /// The sender reset the exchange while the answer waited for a place, so it never left.
-    Ended,
+/// The question one relay delivery asks its receiver before it sends its body: the grant request
+/// that names the delivery's position, its admission, its body's length and its rows.
+///
+/// The delivery writes it once, into relay memory it took together with its body and its records,
+/// and asks every time with these same bytes. A delivery its receiver held back therefore asks again
+/// without waiting for memory. A delivery that moves to another position or admission writes its
+/// next question into the room this one holds, [`Self::into_room`]: positions and registrations are
+/// integers of a fixed width, so a delivery's questions about the same rows all take as many bytes,
+/// and a question about some of them no more.
+#[derive(Debug)]
+pub struct RelayQuestion {
+    bytes: ChargedBytes,
+    /// The question's room, which comes back to the delivery once no send holds the question.
+    room: ChargeReturn,
+    delivery: RelayDelivery,
+    admission: Option<RemoteAckRegistration>,
+}
+
+impl RelayQuestion {
+    /// Whether this is the question `payload` asks: the same position and the same admission.
+    pub fn asks_for(&self, payload: &RelayPayload) -> bool {
+        self.delivery == payload.delivery && self.admission == payload.admission
+    }
+
+    /// The bytes the question takes.
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Whether the question takes no bytes, which no encoded grant request does.
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// The relay memory the question holds, for the delivery's next question, once no send holds
+    /// the question any more: at once, unless the transport still holds bytes of it that it sent,
+    /// which it lets go of as it finishes writing them out or as their exchange or connection ends.
+    /// No other work takes the room meanwhile.
+    pub async fn into_room(self) -> Reservation {
+        let Self { bytes, room, .. } = self;
+        drop(bytes);
+        room.returned().await
+    }
+}
+
+/// What writing the question a delivery asks into the room its charge took for it gave.
+#[derive(Debug)]
+pub enum RelayQuestionWrite {
+    /// The question, which holds the room until the delivery writes its next one.
+    Asked(RelayQuestion),
+    /// The question describes more of the batch's rows than this node writes in one message,
+    /// `limit` bytes. Nothing of it was kept, and the room comes back as it was, for the question
+    /// of a smaller part.
+    TooLong { room: Reservation, limit: u64 },
+    /// The question needed `needed` bytes, more than the room and what the relay class could add
+    /// at once. Nothing of it was kept, and the room comes back.
+    Short { room: Reservation, needed: u64 },
 }
 
 impl TransportState {
@@ -148,7 +220,7 @@ impl TransportState {
         delivery: RelayDelivery,
         timing: nervix_models::RemoteAckTiming,
     ) -> Result<RelayAdmissionStatus, Report<TransportError>> {
-        self.relay_admission_operation(node_id, delivery, timing, RELAY_CANCEL_PATH)
+        self.relay_admission_jointly(node_id, true, delivery, timing)
             .await
     }
 
@@ -158,7 +230,7 @@ impl TransportState {
         delivery: RelayDelivery,
         timing: nervix_models::RemoteAckTiming,
     ) -> Result<RelayAdmissionStatus, Report<TransportError>> {
-        self.relay_admission_operation(node_id, delivery, timing, RELAY_STATUS_PATH)
+        self.relay_admission_jointly(node_id, false, delivery, timing)
             .await
     }
 
@@ -219,104 +291,9 @@ impl TransportState {
         }
     }
 
-    async fn relay_admission_operation(
-        &self,
-        node_id: &ClusterNodeName,
-        delivery: RelayDelivery,
-        timing: nervix_models::RemoteAckTiming,
-        path: &str,
-    ) -> Result<RelayAdmissionStatus, Report<TransportError>> {
-        // The query waits for its stream and its answer for as long as the receiver and its
-        // connection live: a receiver that is slow to answer costs the query latency.
-        let lease = self
-            .lease(
-                node_id,
-                PoolClass::Management,
-                if path == RELAY_CANCEL_PATH {
-                    RequestSubquota::Cancellation
-                } else {
-                    RequestSubquota::Liveness
-                },
-                None,
-            )
-            .await?;
-        let outbound_key = OutboundRelayKey {
-            peer_node_id: node_id.clone(),
-            delivery,
-        };
-        let relay_owner = lease
-            .connection
-            .relay_owner
-            .as_ref()
-            .assured("a leased connection completed its authenticated binding");
-        let receiver_epoch = relay_owner
-            .outbound_epoch(&outbound_key)
-            .unwrap_or(lease.connection.peer_epoch);
-        if receiver_epoch != lease.connection.peer_epoch {
-            relay_owner.retire_outbound(&outbound_key);
-            return Ok(RelayAdmissionStatus::Indeterminate);
-        }
-        let request = wire::encode_rkyv(
-            &self.executor,
-            MemoryClass::Management,
-            self.executor.limits().management_event_bytes.as_u64(),
-            RelayAdmissionRequest {
-                sender_epoch: self.process_epoch,
-                receiver_epoch,
-                delivery,
-                ack_timing: timing,
-            },
-        )
-        .await?;
-        let response = lease
-            .request_raw(
-                self,
-                RawRequest {
-                    path,
-                    body: Some(request),
-                    response_class: PoolClass::Management,
-                    response_limit: self.executor.limits().management_event_bytes.as_u64(),
-                    deadline: None,
-                    headers: &[],
-                },
-            )
-            .await?;
-        // The status is the receiver's verdict on the attempt, and a cancellation it answers is
-        // already applied, so a full class holds the answer back rather than losing it. It was
-        // read with the room its decoding takes.
-        let response = wire::decode_rkyv_within::<RelayAdmissionResponse>(
-            &self.executor,
-            response.bytes,
-            response.decoding,
-        )
-        .await?
-        .into_value();
-        if response.receiver_epoch != receiver_epoch {
-            relay_owner.retire_outbound(&outbound_key);
-            return Ok(RelayAdmissionStatus::Indeterminate);
-        }
-        if response.status.is_terminal()
-            || matches!(
-                &response.status,
-                RelayAdmissionStatus::Unknown | RelayAdmissionStatus::Indeterminate
-            )
-        {
-            relay_owner.retire_outbound(&outbound_key);
-        }
-        Ok(response.status)
-    }
-
-    /// The request that asks for a grant for `payload`, encoded.
-    ///
-    /// It describes every row of the batch: when it was ingested, and where its acknowledgement
-    /// goes. A batch of very many small rows therefore outgrows what this node encodes for one
-    /// relay operation long before its body does. Such a batch is refused here, before anything of
-    /// it is sent, and its sender delivers it in parts.
-    async fn encode_relay_grant_request(
-        &self,
-        payload: &RelayPayload,
-    ) -> Result<ChargedBytes, Report<TransportError>> {
-        let request = RelayGrantRequest {
+    /// The grant request `payload` makes of its receiver.
+    fn relay_grant_request(&self, payload: &RelayPayload) -> RelayGrantRequest {
+        RelayGrantRequest {
             sender_epoch: self.process_epoch,
             delivery: payload.delivery,
             body_bytes: payload
@@ -325,17 +302,111 @@ impl TransportState {
                 .try_into()
                 .assured("an in-memory allocation length fits in u64"),
             metadata: wire::RelayMetadata::from_payload(payload),
-        };
-        let limit = self.executor.limits().relay_encoded_bytes.as_u64();
-        let error =
-            match wire::encode_rkyv(&self.executor, MemoryClass::Relay, limit, request).await {
-                Ok(encoded) => return Ok(encoded),
-                Err(error) => error,
-            };
-        if error.contains::<BufferLimitExceeded>() {
-            return Err(error.change_context(TransportError::RelayRowDescriptions { limit }));
         }
-        Err(error)
+    }
+
+    /// The question `payload` asks its receiver, written into `room`: relay memory its delivery
+    /// holds for it, taken together with its body and its records while it held none of the class.
+    /// The writing grows past `room` only while the class can back the growth at once. Otherwise
+    /// it fails, with the class's [`AdmissionError::BudgetExhausted`] beneath, rather than waiting
+    /// for room while the delivery holds memory, and the delivery gives back what it holds first.
+    pub(crate) async fn relay_question(
+        &self,
+        payload: &RelayPayload,
+        room: Reservation,
+    ) -> Result<RelayQuestionWrite, Report<TransportError>> {
+        // The question keeps all of its room: a delivery asked for in parts writes each part's
+        // question into the room of the whole one, and a part's question can be longer than the
+        // one before it.
+        //
+        // It describes every row of the batch: when it was ingested, and where its acknowledgement
+        // goes. A batch of very many small rows therefore outgrows what this node encodes for one
+        // relay operation long before its body does. Such a batch is refused here, before anything
+        // of it is sent, and its sender delivers it in parts.
+        let limit = self.executor.limits().relay_encoded_bytes.as_u64();
+        let written = wire::encode_rkyv_returning(
+            &self.executor,
+            CpuSemaphore::DataPath,
+            limit,
+            self.relay_grant_request(payload),
+            room,
+        )
+        .await?;
+        Ok(match written {
+            wire::RoomWrite::Written { bytes, room } => RelayQuestionWrite::Asked(RelayQuestion {
+                bytes,
+                room,
+                delivery: payload.delivery,
+                admission: payload.admission.clone(),
+            }),
+            wire::RoomWrite::OverLimit { room, limit } => {
+                RelayQuestionWrite::TooLong { room, limit }
+            }
+            wire::RoomWrite::Short { room, needed } => RelayQuestionWrite::Short { room, needed },
+        })
+    }
+
+    /// The bytes the question `payload` asks takes, counted without keeping them, so that its
+    /// delivery takes room for it before it writes it. The length depends only on the payload's
+    /// shape (its rows, which of them have acknowledgements to report, its key and its names): its
+    /// position, its registrations and its body's length are integers of a fixed width.
+    pub(crate) async fn relay_question_len(
+        &self,
+        payload: &RelayPayload,
+    ) -> Result<u64, Report<TransportError>> {
+        let grant = self.relay_grant_request(payload);
+        // Counting a question takes about as long as writing it, so a question whose rows take more
+        // than an inline job is counted behind the data-path semaphore, as it is written.
+        let rows = std::mem::size_of_val(payload.metadata.as_slice())
+            .checked_add(std::mem::size_of_val(payload.acks.as_slice()))
+            .assured("a payload's row metadata fits in memory together");
+        let form = if u64::try_from(rows).assured("a memory size fits u64") > INLINE_JOB_BYTES {
+            CpuForm::Behind(CpuSemaphore::DataPath)
+        } else {
+            CpuForm::Inline
+        };
+        // Counting writes into nothing, so it holds no charge of its own.
+        let nothing = self.executor.charge_nothing(MemoryClass::Relay);
+        self.executor
+            .run(form, nothing, move |_, _| wire::encoded_len(&grant))
+            .await
+            .map_err(|error| TransportError::with_cause(error, TransportError::Encode))?
+    }
+
+    /// The question `payload` asks its receiver, written into relay memory of its own, which the
+    /// writing waits for as every message does. Only a sender that holds no delivery's charge may
+    /// wait so, as one that sends a relay payload as an envelope; the node's deliveries ask with a
+    /// question [`Self::relay_question`] wrote into the room their one charge took for it.
+    pub(crate) async fn relay_question_charged(
+        &self,
+        payload: &RelayPayload,
+    ) -> Result<RelayQuestion, Report<TransportError>> {
+        let limit = self.executor.limits().relay_encoded_bytes.as_u64();
+        let len = self.relay_question_len(payload).await?;
+        if len > limit {
+            return Err(Report::new(TransportError::RelayRowDescriptions { limit }));
+        }
+        let room = self
+            .executor
+            .reserve(MemoryClass::Relay, len)
+            .await
+            .map_err(|error| TransportError::with_cause(error, TransportError::Encode))?;
+        match self.relay_question(payload, room).await? {
+            RelayQuestionWrite::Asked(question) => Ok(question),
+            RelayQuestionWrite::TooLong { limit, .. } => {
+                Err(Report::new(TransportError::RelayRowDescriptions { limit }))
+            }
+            RelayQuestionWrite::Short { needed, .. } => {
+                let exhausted = AdmissionError::BudgetExhausted {
+                    class: MemoryClass::Relay.as_str(),
+                    requested: needed,
+                };
+                Err(TransportError::with_cause(
+                    Report::new(exhausted),
+                    TransportError::Encode,
+                ))
+            }
+        }
     }
 
     #[tracing::instrument(
@@ -351,10 +422,14 @@ impl TransportState {
             delivery = ?payload.delivery,
         )
     )]
+    /// Asks `node_id` for a grant with `question`, the question `payload` asks, and sends the body
+    /// once it is granted. The question's bytes go as they are, so a delivery its receiver held back
+    /// asks again without writing anything.
     pub(crate) async fn send_relay(
         &self,
         node_id: &ClusterNodeName,
         payload: RelayPayload,
+        question: &RelayQuestion,
         progress: &RelaySendProgress,
     ) -> Result<(), Report<TransportError>> {
         // A delivery waits for its streams, its grant and its body for as long as its receiver and
@@ -373,20 +448,15 @@ impl TransportState {
         {
             return Err(Report::new(TransportError::RelayBoundsRefused(bounds)));
         }
-        let grant = self.encode_relay_grant_request(&payload).await?;
-        let management = self
-            .lease(
-                node_id,
-                PoolClass::Management,
-                RequestSubquota::Admission,
-                None,
-            )
-            .await?;
+        let grant = question.bytes.clone();
+        // The attempt is registered under the position and admission the question names, since
+        // the question is what the receiver reads. Both the grant request and the subsequent body
+        // share the leased relay connection and process epoch.
         let outbound_key = OutboundRelayKey {
             peer_node_id: node_id.clone(),
-            delivery: payload.delivery,
+            delivery: question.delivery,
         };
-        let admission = payload.admission.as_ref().ok_or_else(|| {
+        let admission = question.admission.as_ref().ok_or_else(|| {
             TransportError::RelayGrant(
                 "relay payload is missing its admission registration".to_string(),
             )
@@ -395,7 +465,7 @@ impl TransportState {
             peer_node_id: node_id.clone(),
             registration: admission.clone(),
         };
-        let relay_owner = management
+        let relay_owner = relay
             .connection
             .relay_owner
             .as_ref()
@@ -403,7 +473,7 @@ impl TransportState {
         let shortens_sweep = relay_owner
             .register_outbound(
                 &outbound_key,
-                management.connection.peer_epoch,
+                relay.connection.peer_epoch,
                 &admission_key,
                 payload.ack_timing,
             )
@@ -426,9 +496,9 @@ impl TransportState {
             .assured("the retry ceiling is twenty-five alive intervals, far below u64 nanoseconds");
         let grant_wait = grant_wait.to_string();
         // The local registration succeeded. From here the grant request may reach the receiver.
-        progress.record_exchange_start(management.connection.peer_epoch);
+        progress.record_exchange_start(relay.connection.peer_epoch);
         debug!(target: "nervix_relay_admission", "relay grant request started");
-        let grant_response = management
+        let grant_response = relay
             .request_raw(
                 self,
                 RawRequest {
@@ -470,7 +540,7 @@ impl TransportState {
         )
         .await?
         .into_value();
-        if grant.receiver_epoch != management.connection.peer_epoch {
+        if grant.receiver_epoch != relay.connection.peer_epoch {
             relay_owner.retire_outbound(&outbound_key);
             return Err(Report::new(TransportError::RelayIndeterminate));
         }
@@ -487,7 +557,7 @@ impl TransportState {
             RelayGrantDisposition::BodyReceived => return Ok(()),
             RelayGrantDisposition::Admitted => {
                 self.deliver_incoming(
-                    management.connection.peer_addr,
+                    relay.connection.peer_addr,
                     node_id.clone(),
                     Envelope::Ack(admission.resolution(RemoteAckOutcome::Ack)),
                     None,
@@ -512,6 +582,8 @@ impl TransportState {
                 return Err(Report::new(TransportError::RelayCancelled));
             }
             RelayGrantDisposition::Retired => {
+                // The receiver forgot the delivery, or does not list this node as a member. That is
+                // no verdict, so a run that was handed the body stays the one to decide it.
                 relay_owner.retire_outbound(&outbound_key);
                 return Err(Report::new(TransportError::RelayIndeterminate));
             }
@@ -803,123 +875,6 @@ impl TransportState {
         }
     }
 
-    pub(super) async fn handle_relay_admission_control(
-        &self,
-        peer_node_id: ClusterNodeName,
-        peer_epoch: u64,
-        relay_owner: StdArc<RelayPeerOwner>,
-        cancel: bool,
-        request: Request<RecvStream>,
-        mut respond: server::SendResponse<Bytes>,
-    ) -> Result<(), Report<TransportError>> {
-        let declared = declared_length(
-            request.headers(),
-            self.executor.limits().management_event_bytes.as_u64(),
-        )?;
-        let reading = read_body_to_decode(
-            &self.executor,
-            MemoryClass::Management,
-            declared,
-            request.into_body(),
-        );
-        let Some(received) = until_reset(&mut respond, reading).await? else {
-            return Ok(());
-        };
-        let Some(request) = until_reset(
-            &mut respond,
-            wire::decode_rkyv_within::<RelayAdmissionRequest>(
-                &self.executor,
-                received.bytes,
-                received.decoding,
-            ),
-        )
-        .await?
-        else {
-            return Ok(());
-        };
-        let request = request.into_value();
-        if request.sender_epoch != peer_epoch || request.receiver_epoch != self.process_epoch {
-            self.send_relay_admission_response(respond, RelayAdmissionStatus::Indeterminate)
-                .await?;
-            return Ok(());
-        }
-        request
-            .ack_timing
-            .validate()
-            .change_context(TransportError::RelayAckTiming)?;
-        let retention = RelayChannelRetention::captured_by(request.ack_timing);
-        let attempt = self.relay_attempt_key(peer_node_id, request.sender_epoch, request.delivery);
-        let control = if cancel {
-            // A cancellation that fences a position this node never granted records a watermark
-            // there, so it takes that watermark's charge first. The request holds nothing of the
-            // relay class, so it waits for room for as long as its sender keeps it open. Only a
-            // closed executor leaves the fence unrecorded, and the sender, answered `Unknown`,
-            // asks again.
-            let reserving = self.executor.reserve(
-                MemoryClass::Relay,
-                RelayChannelWatermarks::watermark_charge(),
-            );
-            let reserving = async { Ok::<_, Report<TransportError>>(reserving.await) };
-            let Some(note) = until_reset(&mut respond, reserving).await? else {
-                return Ok(());
-            };
-            let fence = match note {
-                Ok(note) => Some(note),
-                Err(refusal) => {
-                    debug!(
-                        error = %format_args!("{refusal:#}"),
-                        "relay memory cannot take a cancelled position's fence"
-                    );
-                    None
-                }
-            };
-            RelayControl::Cancel { fence }
-        } else {
-            RelayControl::Status
-        };
-        let answer = relay_owner.control(&attempt, retention, control);
-        if answer.shortens_sweep {
-            self.relay_retention_changed.notify_one();
-        }
-        let answered = self
-            .send_relay_admission_response(respond, answer.status.clone())
-            .await?;
-        // A terminal status the sender never received stays answerable, so the query it repeats
-        // finds the same status rather than an attempt this node already forgot.
-        if let RelayAnswer::Sent = answered
-            && let Some(record) = answer.record
-            && answer.status.is_terminal()
-        {
-            self.retire_relay_record(&record, answer.status);
-        }
-        Ok(())
-    }
-
-    async fn send_relay_admission_response(
-        &self,
-        mut respond: server::SendResponse<Bytes>,
-        status: RelayAdmissionStatus,
-    ) -> Result<RelayAnswer, Report<TransportError>> {
-        // The status is this node's verdict on the attempt, and a cancellation is already applied,
-        // so a full control queue holds the answer back; the sender's reset ends the wait.
-        let response = wire::encode_answer(
-            &self.executor,
-            MemoryClass::Management,
-            self.executor.limits().management_event_bytes.as_u64(),
-            RelayAdmissionResponse {
-                receiver_epoch: self.process_epoch,
-                status,
-            },
-            exchange_reset(&mut respond),
-        )
-        .await?;
-        let AnswerEncoding::Encoded(response) = response else {
-            return Ok(RelayAnswer::Ended);
-        };
-        send_response(respond, StatusCode::OK, Some(response)).await?;
-        Ok(RelayAnswer::Sent)
-    }
-
     /// Answer a grant request this node does not issue with its typed refusal, and count it.
     async fn refuse_relay_grant(
         &self,
@@ -975,6 +930,34 @@ impl TransportState {
         Ok(())
     }
 
+    /// How the peer run with process epoch `peer_epoch`, which asks for a grant, stands with
+    /// `relay_owner` once live membership has decided about it. It still awaits membership where
+    /// that has not happened by `held_until`, and there is no answer once the sender reset its
+    /// request.
+    ///
+    /// A connection binds the run of a node that starts, or of one that was frozen or cut off and
+    /// returns, before this node's failure detector lists that node. The grant such a run asks for
+    /// waits for the membership that lists it.
+    async fn settled_standing(
+        &self,
+        relay_owner: &RelayPeerOwner,
+        peer_epoch: u64,
+        held_until: Instant,
+        respond: &mut server::SendResponse<Bytes>,
+    ) -> Result<Option<PeerRunStanding>, Report<TransportError>> {
+        let settling = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout_at(held_until, self.peer_runs.settled(relay_owner, peer_epoch))
+        );
+        let settling = async { Ok::<_, Report<TransportError>>(settling.await) };
+        match until_reset(respond, settling).await? {
+            None => Ok(None),
+            Some(Ok(settled)) => Ok(Some(settled)),
+            Some(Err(_)) => Ok(Some(PeerRunStanding::AwaitingMembership)),
+        }
+    }
+
     pub(super) async fn handle_relay_grant(
         &self,
         peer_node_id: ClusterNodeName,
@@ -983,13 +966,15 @@ impl TransportState {
         request: Request<RecvStream>,
         mut respond: server::SendResponse<Bytes>,
     ) -> Result<(), Report<TransportError>> {
-        // A full relay class holds the grant back, as it holds back every charge: the request is
-        // read and decoded under one charge, and once it is known the operation's whole charge is
-        // waited for while the grant holds nothing of the class. The sender declares how long the
-        // grant may be held, the longest it waits between asks. A grant still without room by then
-        // is answered with the capacity refusal the sender holds its delivery back on and asks
-        // again with, so the hold never outlasts the wait its sender declared. The sender's reset
-        // also ends every wait.
+        // A full relay class holds a grant back, as it holds back every charge: the request is read
+        // and decoded under one charge, and once it is known the operation's whole charge is waited
+        // for. Between the two, live membership holds back the grant of a sender it does not list
+        // yet. The grant holds nothing of the class while it waits for any of the three. The sender
+        // declares how long the grant may be held, the longest it waits between asks. A grant that
+        // still waits by then is answered so that its sender holds the delivery back and asks
+        // again: with a capacity refusal where the class has no room, and without a verdict where
+        // membership has not listed the sender. The hold therefore never outlasts the wait its
+        // sender declared. The sender's reset also ends every wait.
         let held_for = Duration::from_nanos(header_u64(&request, GRANT_WAIT_HEADER)?);
         let held_until = Instant::now().checked_add(held_for).ok_or_else(|| {
             Report::new(TransportError::RelayGrant(
@@ -1081,9 +1066,46 @@ impl TransportState {
             registration: admission.clone(),
         };
         let attempt = self.relay_attempt_key(peer_node_id, peer_epoch, grant.delivery);
-        if !relay_owner.accepts_epoch(peer_epoch) {
+        let metadata_bytes = metadata_memory.bytes();
+        let (standing, metadata_memory) = match relay_owner.standing(peer_epoch) {
+            PeerRunStanding::AwaitingMembership => {
+                // What makes membership list the sender crosses the same connection. The request
+                // was read, so it takes nothing of the connection's receive window from that. The
+                // metadata's charge is given back and is taken again as a part of the operation's;
+                // the connection's stream places bound the metadata meanwhile.
+                drop(metadata_memory);
+                let started = Instant::now();
+                let settled = self
+                    .settled_standing(&relay_owner, peer_epoch, held_until, &mut respond)
+                    .await?;
+                debug!(
+                    target: "nervix_relay_admission",
+                    source_node = %attempt.channel.peer_node_id,
+                    domain = %grant.metadata.domain,
+                    relay = %grant.metadata.relay,
+                    delivery = ?grant.delivery,
+                    ?settled,
+                    elapsed = ?started.elapsed(),
+                    "relay grant waited for live membership to list its sender"
+                );
+                let Some(settled) = settled else {
+                    return Ok(());
+                };
+                (settled, None)
+            }
+            standing => (standing, Some(metadata_memory)),
+        };
+        if standing != PeerRunStanding::Live {
+            // This node keeps nothing of the run's earlier exchanges, so it cannot say that it
+            // refused the batch. It says that it can tell nothing of the delivery.
+            debug!(
+                target: "nervix_relay_admission",
+                source_node = %attempt.channel.peer_node_id,
+                ?standing,
+                "relay grant answered without a verdict: live membership does not list its sender"
+            );
             return self
-                .send_relay_grant_response(respond, RelayGrantDisposition::Cancelled)
+                .send_relay_grant_response(respond, RelayGrantDisposition::Retired)
                 .await;
         }
         // The retention the delivery captured decides which retired-channel floors refuse it, so a
@@ -1162,8 +1184,29 @@ impl TransportState {
         // stream places bound the metadata meanwhile. A grant whose wait ends without room is
         // refused as a capacity refusal the sender holds its delivery back on.
         let delivery_charge =
-            RelayDeliveryCharge::of(&grant, metadata_memory.bytes(), self.executor.limits())?;
+            RelayDeliveryCharge::of(&grant, metadata_bytes, self.executor.limits())?;
         drop(metadata_memory);
+        let capacity = self.executor.memory(MemoryClass::Relay).capacity_bytes;
+        let in_parts = self.relay_parts_memory.held_bytes();
+        if delivery_charge.has_too_many_rows(capacity, in_parts) {
+            // Waiting brings no room for all of these rows, so the grant does not wait. The delivery
+            // leaves no attempt here, so the batch's first part takes its position.
+            debug!(
+                target: "nervix_relay_admission",
+                source_node = %attempt.channel.peer_node_id,
+                domain = %grant.metadata.domain,
+                relay = %grant.metadata.relay,
+                delivery = ?grant.delivery,
+                rows = grant.metadata.acks.len(),
+                bytes = delivery_charge.bytes(),
+                capacity,
+                in_parts,
+                "relay grant refused: the delivery has too many rows for this node's relay memory"
+            );
+            return self
+                .refuse_relay_grant(respond, RelayGrantRefusal::RowDescriptions)
+                .await;
+        }
         let grant_trace = tracing::debug_span!(
             target: "nervix_relay_admission",
             "relay_grant",
@@ -1206,13 +1249,6 @@ impl TransportState {
             Some(Ok(Ok(reservations))) => reservations,
             Some(Ok(Err(error))) => {
                 debug!(error = %format_args!("{error:#}"), "relay grant refused by memory admission");
-                // Waiting brings no room for a delivery the whole class could never hold, so its
-                // sender is asked for the batch in smaller parts.
-                if let AdmissionError::ExceedsBudget { .. } = error.current_context()
-                    && let Some(half) = delivery_charge.half_within(bounds)
-                {
-                    return self.resize_relay_grant(respond, half).await;
-                }
                 return self
                     .refuse_relay_grant(respond, RelayGrantRefusal::Memory)
                     .await;
@@ -1352,7 +1388,7 @@ impl TransportState {
         }
     }
 
-    fn relay_attempt_key(
+    pub(super) fn relay_attempt_key(
         &self,
         peer_node_id: ClusterNodeName,
         sender_epoch: u64,
@@ -1581,6 +1617,7 @@ mod send_progress_tests {
     fn only_the_run_that_took_the_body_decides_the_delivery() {
         let progress = RelaySendProgress::default();
         assert_eq!(progress.undecided_run(), None);
+        assert_eq!(progress.undecided(), RelayUndecidedRun::NoRun);
         progress.record_refusal(7);
         assert_eq!(progress.undecided_run(), None, "no run was handed the body");
 
@@ -1588,16 +1625,17 @@ mod send_progress_tests {
         progress.record_body_start(9);
         assert_eq!(progress.undecided_run(), Some(7));
         progress.record_exchange_start(9);
-        assert!(progress.earlier_run_may_have_admitted());
+        assert_eq!(progress.undecided(), RelayUndecidedRun::Earlier);
         progress.record_refusal(9);
         assert_eq!(progress.undecided_run(), Some(7));
-        assert!(progress.earlier_run_may_have_admitted());
+        assert_eq!(progress.undecided(), RelayUndecidedRun::Earlier);
 
         progress.record_refusal(7);
         assert_eq!(progress.undecided_run(), None);
-        assert!(!progress.earlier_run_may_have_admitted());
+        assert_eq!(progress.undecided(), RelayUndecidedRun::NoRun);
         progress.record_body_start(9);
         assert_eq!(progress.undecided_run(), Some(9));
+        assert_eq!(progress.undecided(), RelayUndecidedRun::Addressed);
     }
 }
 
@@ -1699,15 +1737,6 @@ mod interrupted_body_tests {
             )
             .await
             .expect("relay connection");
-        let management = state
-            .lease(
-                &pair.node_b,
-                PoolClass::Management,
-                RequestSubquota::Admission,
-                None,
-            )
-            .await
-            .expect("management connection");
         let request = RelayGrantRequest {
             sender_epoch: state.process_epoch,
             delivery: first.delivery,
@@ -1722,7 +1751,7 @@ mod interrupted_body_tests {
         )
         .await
         .expect("grant request encodes");
-        let answer = management
+        let answer = relay
             .request_raw(
                 state,
                 RawRequest {
@@ -1793,8 +1822,13 @@ mod interrupted_body_tests {
 
         let progress = RelaySendProgress::default();
         let next = payload(&sender, 1);
+        let question = pair
+            .transport_a
+            .relay_question_charged(&next)
+            .await
+            .expect("an idle relay budget writes the question");
         pair.transport_a
-            .send_relay(&pair.node_b, next.clone(), &progress)
+            .send_relay(&pair.node_b, next.clone(), &question, &progress)
             .await
             .expect("the following position can take the batch");
         let received = timeout(Duration::from_secs(10), pair.incoming_b.recv())

@@ -1,0 +1,12 @@
+# Added to the deployment of the restarted-replica scenario. The owner of a state logs at debug when a
+# replica says that it can't take the state's offers, or that it can again. The run has to see the
+# first in the owner's log before it restarts the replica, so every node logs the module that hears
+# it at debug, and everything else as in the other deployments.
+x-offer-log: &offer-log
+  environment:
+    RUST_LOG: nervix=info,nervix_server::runtime::state_replication::checkpoint_announcement=debug
+
+services:
+  nervix-1: *offer-log
+  nervix-2: *offer-log
+  nervix-3: *offer-log

@@ -54,11 +54,11 @@ use crate::{
     MaterializedStatePolicy, MembershipOperator, Model, ModelName, MongoDbConflictAction,
     MySqlConflictAction, NamePosition, NodeParametrization, ParametrizerName,
     ParametrizerPartitions, ParseAsType, PostgresConflictAction, ProcessorInputWhere,
-    ProcessorInputs, ProcessorOutputs, RangeOperator, RelayName, RelayParametrization, Restore,
-    RestoreLifecycle, RestoreMode, RestoreScope, RestoreState, RetryPolicy, RouteConstruction,
-    RouteParametrization, SchemaField, SignalingProtocolName, SignalingStep, SignalingWaitStep,
-    SignalingWireFormat, Statement, SubscriptionLiteral, TransactionInspectionTarget,
-    UnaryOperator, WindowBound, WindowStateLimit, WireSchemaField,
+    ProcessorInputs, ProcessorOutputs, ProtobufConfigKey, RangeOperator, RelayName,
+    RelayParametrization, Restore, RestoreLifecycle, RestoreMode, RestoreScope, RestoreState,
+    RetryPolicy, RouteConstruction, RouteParametrization, SchemaField, SignalingProtocolName,
+    SignalingStep, SignalingWaitStep, SignalingWireFormat, Statement, SubscriptionLiteral,
+    TransactionInspectionTarget, UnaryOperator, WindowBound, WindowStateLimit, WireSchemaField,
 };
 
 /// The Plexus release canonical rendering writes.
@@ -754,6 +754,21 @@ pub(crate) fn value_mapping_items(
         .collect()
 }
 
+pub(crate) fn closed_value_mapping_items(
+    values: &[EmitterValueMapping],
+) -> error_stack::Result<Vec<String>, CanonicalPlexusError> {
+    values
+        .iter()
+        .map(|mapping| {
+            Ok(format!(
+                "{} = {}",
+                mapping.column,
+                expression_to_plexus(&mapping.expression)?
+            ))
+        })
+        .collect()
+}
+
 fn node_parametrization_to_plexus(parametrization: &NodeParametrization) -> String {
     match parametrization {
         NodeParametrization::ParametrizedBy { parametrizer } => {
@@ -1425,9 +1440,7 @@ impl<Version: Display + Clone> Model<Version> {
     pub fn to_public_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
         let mut presented = self.clone();
         if let Some(client) = self.configured_client() {
-            let declaration = client
-                .connector
-                .client()
+            let declaration = crate::ClientDeclaration::of(client.connector)
                 .assured("a configured client has a declaration on its connector");
             let redacted = presented
                 .client_config_mut()
@@ -2075,7 +2088,7 @@ impl<Version: Display> SignalingWireFormat<Version> {
         let Self::Protobuf(config) = self else {
             return Ok(self.as_ref().to_string());
         };
-        let protobuf_config = config_entry_items(&config.config)?.join(", ");
+        let protobuf_config = protobuf_config_entry_items(&config.config)?.join(", ");
         Ok(format!(
             "PROTOBUF USING RESOURCE {} VERSION {} CONFIG {{{}}} SEND MESSAGE {} WAIT MESSAGE {}",
             config.resource.as_str(),
@@ -2175,7 +2188,7 @@ impl<Version: Display> CreateCodec<Version> {
                 )));
                 clauses.push(Clause::braced(
                     "CONFIG",
-                    config_entry_items(&config.config)?,
+                    protobuf_config_entry_items(&config.config)?,
                 ));
                 let batch_message = match &config.batch_message {
                     Some(message) => format!(" BATCH MESSAGE {}", string_literal(message)),
@@ -2221,9 +2234,21 @@ impl<Version: Display> CreateCodec<Version> {
 fn config_entry_items(
     entries: &[ClientConfigEntry],
 ) -> error_stack::Result<Vec<String>, CanonicalPlexusError> {
+    entries.iter().map(client_config_entry_to_plexus).collect()
+}
+
+fn protobuf_config_entry_items(
+    entries: &[ClientConfigEntry],
+) -> error_stack::Result<Vec<String>, CanonicalPlexusError> {
     entries
         .iter()
-        .map(ClientConfigEntry::to_canonical_plexus)
+        .map(|entry| {
+            let value = string_literal(&entry.value);
+            match ProtobufConfigKey::from_exact_name(&entry.key) {
+                Some(key) => Ok(format!("{} = {value}", key.as_str())),
+                None => Ok(format!("{} = {value}", entry.key)),
+            }
+        })
         .collect()
 }
 
@@ -3678,12 +3703,12 @@ fn optional_suffix(optional: bool) -> &'static str {
     if optional { " OPTIONAL" } else { "" }
 }
 
-impl ClientConfigEntry {
-    fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
-        let key = string_literal(&self.key);
-        let value = string_literal(&self.value);
-        Ok(format!("{key} = {value}"))
-    }
+fn client_config_entry_to_plexus(
+    entry: &ClientConfigEntry,
+) -> error_stack::Result<String, CanonicalPlexusError> {
+    let key = string_literal(&entry.key);
+    let value = string_literal(&entry.value);
+    Ok(format!("{key} = {value}"))
 }
 
 pub fn ingest_quiesce_to_plexus(quiesce: &crate::IngestQuiesceMode) -> String {
@@ -3790,7 +3815,7 @@ fn ack_window_to_plexus(window: &AckWindow) -> String {
 }
 
 impl EmitterPublishing<'_> {
-    pub fn to_canonical_plexus(&self) -> String {
+    pub fn to_canonical_plexus_opt(&self) -> Option<String> {
         let retry = |policy: &EmitterRetryPolicy| {
             format!("RETRY POLICY {}", emitter_retry_policy_to_plexus(policy))
         };
@@ -3803,23 +3828,28 @@ impl EmitterPublishing<'_> {
                 )
             };
         match self {
+            EmitterPublishing::None => None,
             EmitterPublishing::ClientAck {
                 window,
                 ack_timeout,
                 retry_policy,
-            } => confirmed("ACK", window, ack_timeout, retry_policy),
+            } => Some(confirmed("ACK", window, ack_timeout, retry_policy)),
             EmitterPublishing::NoAck { retry_policy } => {
-                format!("NO ACK {}", retry(retry_policy))
+                Some(format!("NO ACK {}", retry(retry_policy)))
             }
             EmitterPublishing::BrokerAck {
                 window,
                 ack_timeout,
                 retry_policy,
-            } => confirmed("ACK", window, ack_timeout, retry_policy),
+            } => Some(confirmed("ACK", window, ack_timeout, retry_policy)),
             EmitterPublishing::RequestAck { retry_policy } => {
-                format!("ACK {}", retry(retry_policy))
+                Some(format!("ACK {}", retry(retry_policy)))
             }
         }
+    }
+
+    pub fn to_canonical_plexus(&self) -> String {
+        self.to_canonical_plexus_opt().unwrap_or_default()
     }
 }
 
@@ -3832,10 +3862,10 @@ fn emitter_destination_parts(
 ) -> error_stack::Result<(String, Vec<Clause>), CanonicalPlexusError> {
     let presentation = destination.entity_presentation()?;
     let reference = presentation.reference_to_plexus();
-    let mut clauses = vec![Clause::line(format!(
-        "MODE {}",
-        destination.publishing().to_canonical_plexus()
-    ))];
+    let mut clauses = Vec::new();
+    if let Some(mode) = destination.publishing().to_canonical_plexus_opt() {
+        clauses.push(Clause::line(format!("MODE {mode}")));
+    }
     match body {
         EmitterBody::Codec { codec } => {
             clauses.push(Clause::line(format!("ENCODE USING {}", codec.as_str())))
@@ -3844,10 +3874,16 @@ fn emitter_destination_parts(
         EmitterBody::Client => {}
         EmitterBody::Values => {
             let mappings = destination.value_mappings();
-            clauses.push(Clause::braced(
-                "VALUES",
-                value_mapping_items(mappings.values)?,
-            ));
+            let kind = destination.kind();
+            let items = if crate::defined_names(kind.connector())
+                .values_for(kind)
+                .is_some()
+            {
+                closed_value_mapping_items(mappings.values)?
+            } else {
+                value_mapping_items(mappings.values)?
+            };
+            clauses.push(Clause::braced("VALUES", items));
             clauses.extend(presentation.payload_clauses());
         }
     }
@@ -3911,7 +3947,7 @@ fn envelope_clause_to_plexus(
     Ok(text)
 }
 
-/// Each of `properties`, as `'<key>' = <expression>`, in written order.
+/// Each of `properties`, as `<key> = <expression>`, in written order.
 fn envelope_property_items(
     properties: &[crate::EnvelopeProperty],
 ) -> error_stack::Result<Vec<String>, CanonicalPlexusError> {
@@ -3919,7 +3955,7 @@ fn envelope_property_items(
     for property in properties {
         items.push(format!(
             "{} = {}",
-            string_literal(&property.name),
+            property.name,
             expression_to_plexus(&property.expression)?
         ));
     }
@@ -4922,7 +4958,7 @@ mod tests {
                 .to_canonical_plexus()
                 .expect("must render"),
             "CREATE SIGNALING PROTOCOL orders_ws FORMAT PROTOBUF USING RESOURCE proto_bundle \
-             VERSION 2 CONFIG {'file' = 'signaling.proto'} SEND MESSAGE 'nervix.test.Subscribe' \
+             VERSION 2 CONFIG {file = 'signaling.proto'} SEND MESSAGE 'nervix.test.Subscribe' \
              WAIT MESSAGE 'nervix.test.Ack' FAIL JAQ '.error' ON CONNECT SEND JAQ '{id: 1}' WAIT \
              JAQ '.authed' FAIL JAQ '.denied' CAPTURE '{token: .token}' ACCEPT DATA SEND JAQ \
              '{id: 2, token: $state.token}' WAIT JAQ '.id == 2' TIMEOUT 5s;"
@@ -5059,9 +5095,9 @@ mod tests {
         assert_eq!(
             protobuf_codec.to_canonical_plexus().expect("must render"),
             "CREATE PROTOBUF CODEC orders_proto\n  USING RESOURCE proto_bundle VERSION 3\n  \
-             CONFIG {\n    'file' = 'order.proto'\n  }\n  MESSAGE 'nervix.test.Order'\n  TO \
-             SCHEMA orders\n  WITH JAQ TRANSFORMATIONS ON INGESTION '.payload' ON EMITTING \
-             '{payload: .}';"
+             CONFIG {\n    file = 'order.proto'\n  }\n  MESSAGE 'nervix.test.Order'\n  TO SCHEMA \
+             orders\n  WITH JAQ TRANSFORMATIONS ON INGESTION '.payload' ON EMITTING '{payload: \
+             .}';"
         );
 
         let batching_protobuf_codec: CreateCodec = CreateCodec {

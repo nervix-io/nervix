@@ -1,0 +1,73 @@
+BEGIN;
+
+CREATE SCHEMA resumed_order (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  total I64,
+  parts I64,
+  content STRING
+);
+CREATE SCHEMA resumed_key (
+  branch_name STRING
+);
+
+CREATE WIRE JSON SCHEMA resumed_order_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  total INTEGER,
+  parts INTEGER,
+  content STRING
+);
+CREATE WIRE JSON CODEC resumed_order_json
+  FROM WIRE SCHEMA resumed_order_wire
+  TO SCHEMA resumed_order;
+
+CREATE PARAMETRIZER by_resumed_key SCHEMA resumed_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
+CREATE RELAY resumed_incoming SCHEMA resumed_order PARAMETRIZED BY by_resumed_key CAPACITY 64;
+// No order of the run can be split, so nothing arrives here, and nothing reads this relay.
+CREATE RELAY resumed_shares SCHEMA resumed_order PARAMETRIZED BY by_resumed_key CAPACITY 64;
+// Only the error arm of the junction's route writes into this relay.
+CREATE RELAY resumed_refused SCHEMA resumed_order PARAMETRIZED BY by_resumed_key CAPACITY 64;
+
+CREATE KAFKA CLIENT resumed_source
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  };
+CREATE KAFKA CLIENT resumed_destination
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+CREATE KAFKA TOPIC INGESTOR resumed_orders
+  FROM resumed_source TOPIC 'chaos_resumed_input' OFFSET BY CONSUMER GROUP 'chaos_resumed' START AT EARLIEST MODE NO ACK ON QUIESCE SUSPEND
+  DECODE USING resumed_order_json
+  TO resumed_incoming
+    INHERIT ALL
+    PARAMETRIZED BY by_resumed_key SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+// Every order of the run has zero parts, so the route fails for each one. Its error arm collects them
+// for as long as the route may hold a row, which is longer than the run.
+CREATE JUNCTION resumed_split
+  FROM resumed_incoming
+  ATTACHED
+  PARAMETRIZED BY by_resumed_key
+  TO resumed_shares
+    INHERIT ALL
+    SET total = input.total / input.parts
+    FLUSH EACH 1h MAX BATCH SIZE 16MiB
+    ON EVALUATION ERROR SEND TO resumed_refused SET event_id = input.event_id, branch_name = input.branch_name, sequence = input.sequence, total = input.total, parts = input.parts, content = input.content;
+
+CREATE KAFKA TOPIC EMITTER resumed_out
+  FROM resumed_refused
+  ATTACHED
+  TO resumed_destination TOPIC 'chaos_resumed_output'
+    MODE ACK PARALLEL MAX 16 ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING resumed_order_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;

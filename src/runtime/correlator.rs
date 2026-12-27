@@ -999,11 +999,13 @@ pub(super) async fn enqueue_correlator_output(
             }
         }
         Err(rejected) => {
+            // The relay's owner on another node can take the first pairs before the rest fails.
+            let refused = rejected.release_taken(&forwarded.acks);
             branch.runtime.handle_internal_processor_error_for_acks(
                 &branch.domain,
                 node_kind,
                 processor,
-                forwarded.acks.iter(),
+                refused,
                 &rejected.cause.change_context(RouteOutputError::Forward {
                     relay: output_relay.clone(),
                 }),
@@ -1198,6 +1200,7 @@ mod tests {
         BranchRuntime {
             key: None,
             remote_ack_timing: runtime.remote_ack_timing().clone(),
+            unit_tenure: None,
             runtime: runtime.clone(),
             domain: domain.clone(),
             routing: None,
@@ -1215,11 +1218,12 @@ mod tests {
             metrics: BranchRuntimeMetrics {
                 source_dirty: BranchMetricsMark::default(),
                 processor_dirty: HashMap::default(),
-                source,
+                source: Some(source),
                 source_input: None,
                 processor_inputs: HashMap::default(),
                 processor_outputs: HashMap::default(),
             },
+            _held: None,
         }
     }
 

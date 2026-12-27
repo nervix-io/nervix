@@ -26,16 +26,22 @@ use arrow_array::{
 };
 use arrow_buffer::BooleanBuffer;
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_approx_into::ApproxInto as _;
 use nervix_models::{
     DecimalDigits, DecimalRescaleRefusal, DecimalType, DecimalValue, DecimalWidth, i256,
 };
 
-use super::{ConversionDefect, Converted, Disclosure, ShownNumber, ShownText, text, unsupported};
+use super::{
+    ConversionDefect, Converted, Disclosure, ShownNumber, ShownText,
+    text::{self, ReadText as _},
+    unsupported,
+};
 use crate::{
     batch::TypedArray,
+    decimal::column_digits,
     error::RuntimeError,
     ir::RegisterType,
-    numeric::{Checked, Lanes},
+    numeric::{Checked, DecimalRounding as _},
 };
 
 pub(super) fn column<T: ArrowDecimal>(
@@ -93,12 +99,13 @@ pub(super) fn cast_to<S: ArrowPrimitiveType>(
     let digits = decimal.digits();
     match decimal.width() {
         DecimalWidth::Bits128 => {
-            let checked =
-                map_values::<S, Decimal128Type>(values, |value| cast(value, digits).map(narrow));
+            let checked = Checked::<Decimal128Type>::of_values(values, |value| {
+                cast(value, digits).map(narrow)
+            });
             column(checked.column, decimal, checked.failed.into_bitmap())
         }
         DecimalWidth::Bits256 => {
-            let checked = map_values::<S, Decimal256Type>(values, |value| {
+            let checked = Checked::<Decimal256Type>::of_values(values, |value| {
                 cast(value, digits).map(DecimalValue::unscaled)
             });
             column(checked.column, decimal, checked.failed.into_bitmap())
@@ -112,9 +119,7 @@ pub(super) fn cast_from<S: ArrowDecimal>(
     target: RegisterType,
     rows_per_value: NonZeroUsize,
 ) -> error_stack::Result<Converted, RuntimeError> {
-    use text::ReadText as _;
-
-    let digits = array_digits(values);
+    let digits = column_digits(values);
     let value = |raw| decimal_value(widen(raw), digits);
     let converted = match target {
         RegisterType::Decimal(decimal) => cast_to(values, decimal, |raw, target| {
@@ -128,12 +133,17 @@ pub(super) fn cast_from<S: ArrowDecimal>(
         RegisterType::Int32 => to_integer::<S, Int32Type>(values, value, digits),
         RegisterType::UInt64 => to_integer::<S, UInt64Type>(values, value, digits),
         RegisterType::Int64 => to_integer::<S, Int64Type>(values, value, digits),
-        RegisterType::Float32 => Converted::checked(map_values::<S, Float32Type>(values, |raw| {
-            f32::read_text(&value(raw).to_string()).ok()
-        })),
-        RegisterType::Float64 => Converted::checked(map_values::<S, Float64Type>(values, |raw| {
-            f64::read_text(&value(raw).to_string()).ok()
-        })),
+        RegisterType::Float32 => {
+            Converted::checked(Checked::<Float32Type>::of_values(values, |raw| {
+                f32::read_text(&value(raw).to_string()).ok()
+            }))
+        }
+        RegisterType::Float64 => {
+            let closest = ClosestFloat::new(digits);
+            Converted::checked(Checked::<Float64Type>::of_values(values, |raw| {
+                closest.convert(widen(raw))
+            }))
+        }
         RegisterType::Utf8 => Converted::unfailed(text::write_column(
             values.len(),
             values.iter().map(|raw| raw.map(value)),
@@ -156,7 +166,7 @@ pub(super) fn defect<S: ArrowDecimal>(
     row: usize,
     disclosure: Disclosure,
 ) -> ConversionDefect {
-    let digits = array_digits(values);
+    let digits = column_digits(values);
     let value = decimal_value(widen(values.value(row)), digits);
     let number = disclosure.show(|| ShownNumber::Written(ShownText::of(&value.to_string())));
     match target {
@@ -187,15 +197,50 @@ pub(super) fn defect<S: ArrowDecimal>(
     }
 }
 
-fn array_digits<T: ArrowDecimal>(values: &PrimitiveArray<T>) -> DecimalDigits {
-    DecimalType::of_arrow(values.data_type())
-        .verified("the VM accepts decimal columns only with valid precision and scale")
-        .digits()
-}
-
 fn decimal_value(unscaled: i256, digits: DecimalDigits) -> DecimalValue {
     DecimalValue::new(unscaled, digits)
         .verified("a valid VM decimal lane holds a value within its declared precision")
+}
+
+/// Converts values of some digits to the `F64` closest to each, prepared once for every value.
+struct ClosestFloat {
+    digits: DecimalDigits,
+    /// How many units of the last digit make one, where an `F64` holds that number exactly.
+    units_of_one: Option<f64>,
+}
+
+impl ClosestFloat {
+    fn new(digits: DecimalDigits) -> Self {
+        Self {
+            digits,
+            units_of_one: f64::EXACT_POWERS_OF_TEN
+                .get(usize::from(digits.scale()))
+                .copied(),
+        }
+    }
+
+    /// The `F64` closest to the value of `unscaled` units.
+    ///
+    /// An `F64` holds the units of most amounts exactly, and the units of one as well. Dividing one
+    /// by the other rounds once, to the closest `F64`. Any other value is read from its text.
+    fn convert(&self, unscaled: i256) -> Option<f64> {
+        if let Some(units_of_one) = self.units_of_one
+            && let Some(units) = exact_float(unscaled)
+        {
+            return Some(units / units_of_one);
+        }
+        f64::read_text(&decimal_value(unscaled, self.digits).to_string()).ok()
+    }
+}
+
+/// `integer` as an `F64`, where it is no farther from zero than the integers an `F64` holds without
+/// a gap.
+fn exact_float(integer: i256) -> Option<f64> {
+    let integer = i64::try_from(integer.to_i128()?).ok()?;
+    if integer.unsigned_abs() > 1 << f64::MANTISSA_DIGITS {
+        return None;
+    }
+    Some(integer.approx_into())
 }
 
 fn whole_digits(digits: DecimalDigits) -> DecimalDigits {
@@ -215,27 +260,8 @@ where
     TypedArray: From<PrimitiveArray<T>>,
 {
     let whole = whole_digits(digits);
-    Converted::checked(map_values::<S, T>(values, |raw| {
+    Converted::checked(Checked::<T>::of_values(values, |raw| {
         let unscaled = value(raw).rescale(whole).ok()?.unscaled().to_i128()?;
         T::Native::try_from(unscaled).ok()
     }))
-}
-
-fn map_values<S, T>(
-    values: &PrimitiveArray<S>,
-    mut cast: impl FnMut(S::Native) -> Option<T::Native>,
-) -> Checked<T>
-where
-    S: ArrowPrimitiveType,
-    T: ArrowPrimitiveType,
-{
-    let lane = |value| match cast(value) {
-        Some(value) => (value, false),
-        None => (T::Native::default(), true),
-    };
-    let lanes = match values.nulls() {
-        Some(validity) => Lanes::unary_valid(values.values(), validity, lane),
-        None => Lanes::unary(values.values(), lane),
-    };
-    Checked::from_lanes(lanes, values.nulls().cloned())
 }

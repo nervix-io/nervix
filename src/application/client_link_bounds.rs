@@ -23,6 +23,7 @@
 use std::num::{NonZeroU32, NonZeroU64};
 
 use error_stack::Report;
+use meticulous::OptionExt as _;
 use nervix_execution::RelayEncodedBytes;
 use nervix_interconnect::RelayBatchBytes;
 use nervix_models::SettingDefinition as _;
@@ -61,6 +62,7 @@ impl ClientLinkBoundsError {
 /// The largest batch and chunk one client link frame carries within one relay bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FramePayloads {
+    frame: NonZeroU64,
     /// The largest batch one producer link `Submit` frame carries.
     batch: NonZeroU64,
     /// The largest chunk one consumer stream `DeliveryChunk` frame carries.
@@ -81,7 +83,12 @@ impl FramePayloads {
         let Some(chunk) = client_consumers::largest_delivery_chunk_within(bytes) else {
             return Err(ClientLinkBoundsError::below_smallest_frame(setting, bound));
         };
-        Ok(Self { batch, chunk })
+        let frame = NonZeroU64::new(bytes).assured("a frame bound carrying a payload is positive");
+        Ok(Self {
+            frame,
+            batch,
+            chunk,
+        })
     }
 }
 
@@ -124,6 +131,14 @@ impl ClientLinkBounds {
     /// The largest batch this node grants a producer another node forwards to it.
     pub(in crate::application) fn largest_received_batch(&self) -> NonZeroU64 {
         self.received.batch
+    }
+
+    pub(in crate::application) fn sent_frame_bytes(&self) -> NonZeroU64 {
+        self.sent.frame
+    }
+
+    pub(in crate::application) fn received_frame_bytes(&self) -> NonZeroU64 {
+        self.received.frame
     }
 
     /// The largest delivery chunk this node sends to a node serving one of its consumers.

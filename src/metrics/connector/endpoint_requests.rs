@@ -141,7 +141,10 @@ impl EndpointRequestFamily {
     /// Whether the units of `kind` answer endpoint requests: an entity whose body names an
     /// endpoint does, and no other.
     fn answers_requests(kind: IngestorEntityKind) -> bool {
-        kind.capabilities().reference.endpoint_type().is_some()
+        nervix_models::IngestorEntityCapabilities::of(kind)
+            .reference
+            .endpoint_type()
+            .is_some()
     }
 
     /// Resolves at zero every outcome child of a unit of `kind`, with `identity` its identity label

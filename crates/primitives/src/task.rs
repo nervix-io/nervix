@@ -19,6 +19,10 @@
 //! future polled this way is never made to yield, so its owner bounds how much it polls. Shuttle
 //! has no cooperative budget, and there it only forwards the poll.
 //!
+//! [`within_budget`] is for the futures of a task that polls many of them through one set. It ends
+//! the task's turn once the budget is spent, where the set would go on to poll each of its other
+//! ready futures to be told by each that nothing is ready.
+//!
 //! [`spawn_blocking`] is the runtime's mechanism, not a policy: variable-size and blocking work
 //! belongs to the bounded executor, which charges and cancels it and runs blocking I/O here.
 //! `just validate-primitive-boundary` rejects it outside the executor's dispatch owner unless
@@ -43,6 +47,9 @@ use std::{
     task::{Context, Poll, ready},
 };
 
+use pin_project_lite::pin_project;
+#[cfg(feature = "shuttle")]
+use shuttle_tokio::task::coop::has_budget_remaining;
 #[cfg(feature = "shuttle")]
 pub use shuttle_tokio::task::coop::unconstrained;
 #[cfg(feature = "shuttle")]
@@ -51,6 +58,8 @@ pub use shuttle_tokio::task::{AbortHandle, consume_budget, yield_now};
 pub use shuttle_tokio_util::task::TaskTracker;
 #[cfg(feature = "shuttle")]
 pub use shuttle_tokio_util::task::task_tracker::TaskTrackerToken;
+#[cfg(not(feature = "shuttle"))]
+use tokio::task::coop::has_budget_remaining;
 #[cfg(not(feature = "shuttle"))]
 pub use tokio::task::coop::unconstrained;
 #[cfg(not(feature = "shuttle"))]
@@ -270,6 +279,45 @@ impl<T: 'static> JoinSet<T> {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+}
+
+pin_project! {
+    /// A future polled only while its task has cooperative budget left. See [`within_budget`].
+    #[derive(Debug)]
+    #[must_use = "futures do nothing unless they are polled"]
+    pub struct WithinBudget<F> {
+        #[pin]
+        future: F,
+    }
+}
+
+/// Polls `future` only while its task has cooperative budget left, and ends the task's turn
+/// otherwise. A task that polls many futures through one set, such as `FuturesUnordered`, wraps
+/// each of them.
+///
+/// Once a task has spent its budget, Tokio's channels and timers read as not ready and ask for
+/// another poll on the task's next turn. A set cannot tell that from a future that waits, so it
+/// goes on through all its ready futures, and each is woken again for the next turn. A turn then
+/// costs as much as the set is long and still moves on only the few futures the budget covers:
+/// the set as a whole costs the square of its length. A future wrapped here wakes itself instead,
+/// which a set takes as the wish to yield it is, so the turn ends and the next one starts with a
+/// fresh budget.
+///
+/// Shuttle keeps no cooperative budget, and there this only forwards the poll.
+pub fn within_budget<F: Future>(future: F) -> WithinBudget<F> {
+    WithinBudget { future }
+}
+
+impl<F: Future> Future for WithinBudget<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        if !has_budget_remaining() {
+            context.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        self.project().future.poll(context)
     }
 }
 

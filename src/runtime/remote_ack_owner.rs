@@ -20,11 +20,15 @@
     )
 )]
 
-use error_stack::ResultExt as _;
+use std::{convert::Infallible, num::NonZeroU64};
+
 #[cfg(test)]
-use nervix_execution::MemoryClass;
+use error_stack::ResultExt as _;
 use nervix_execution::Reservation;
-use nervix_models::{RemoteAckTiming, RuntimeRelayMemoryRecheck, Setting};
+#[cfg(test)]
+use nervix_execution::{Executor, MemoryClass};
+use nervix_interconnect::RelayPartsHold;
+use nervix_models::RemoteAckTiming;
 use nervix_primitives::{
     collections::{ConcurrentQueue, PopError, PushError},
     sync::{
@@ -33,9 +37,9 @@ use nervix_primitives::{
         blocking::Mutex,
     },
 };
+use nervix_relay_slicing::RecordSizes;
 
 use super::{
-    relay_memory_hold::{RelayMemoryHold, RelayMemoryHolding},
     remote_dispatch::{RelayAdmissionUpdate, RemoteDispatchError},
     *,
 };
@@ -74,8 +78,6 @@ pub(super) struct RemoteDispatchRegistry {
     next_delivery: AtomicUsize,
     next_admission: AtomicUsize,
     delivery_capacity: usize,
-    executor: Executor,
-    relay_memory_recheck: Setting<RuntimeRelayMemoryRecheck>,
     timing: SharedRemoteAckTiming,
     changed: Notify,
     sweep_epoch: Instant,
@@ -84,21 +86,6 @@ pub(super) struct RemoteDispatchRegistry {
     /// until it is delivered ends here too: while the runtime stops, membership no longer updates
     /// the live set that would otherwise end it.
     stopped: CancellationToken,
-}
-
-/// How storing the acknowledgement records of one delivery ended.
-#[derive(Debug)]
-pub(super) enum RecordStorage {
-    /// The records are stored, under one registration for each row that carries an
-    /// acknowledgement.
-    Stored {
-        registrations: Vec<Option<u64>>,
-        timing: RemoteAckTiming,
-    },
-    /// The delivery stopped needing them while it waited for room to store them. Nothing was
-    /// stored, and the shares the delivery handed over come back unresolved, for whatever ends the
-    /// delivery to decide.
-    Cancelled { acks: Vec<AckSet> },
 }
 
 enum CorrelationSlot {
@@ -139,7 +126,16 @@ struct DeliveryAcks {
 /// retain no timing state, and each row keeps its existing width and allocation count.
 struct DeliveryRows(Vec<DeliveryRow>);
 enum DeliveryRow {
-    Policy { timing: SweepPolicy, next: Instant },
+    Policy {
+        timing: SweepPolicy,
+        next: Instant,
+        /// Held for the delivery that waits for these records to return, when one does. The rows
+        /// end with their delivery's last record, and dropping this tells that delivery, however
+        /// the record ended: by its outcome, by a sweep or by the registry's shutdown.
+        returned: Option<oneshot::Sender<Infallible>>,
+        /// What the records count as held for a batch in parts, when their rows are a part of one.
+        _in_parts: Option<RelayPartsHold>,
+    },
     Record(Option<PendingRemoteAck>),
 }
 /// The rows a delivery keeps ahead of its records: its sweep-policy cohort.
@@ -152,8 +148,38 @@ enum DeliveryRow {
     )
 )]
 const COHORT_ROWS: usize = 1;
+/// What a delivery's records take beside one row for each of them.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the rows a delivery keeps ahead of its records, each as wide as its type"
+    )
+)]
+const COHORT_BYTES: usize = COHORT_ROWS * std::mem::size_of::<DeliveryRow>();
 const _: () =
     assert!(std::mem::size_of::<DeliveryRow>() <= std::mem::size_of::<Option<PendingRemoteAck>>());
+
+/// The return of one delivery's records: its resolution says that every one of them ended, so the
+/// relay memory they were stored in goes back to its class, all of it at once.
+///
+/// Whoever waits for it holds nothing of the class and has no place in the class's queue. A charge
+/// at the head of that queue keeps back everything behind it, the answers these records wait for
+/// included, so a delivery that needs the memory of its own earlier records waits here first.
+pub(super) struct RecordsReturn {
+    /// The record the return was asked with, by which the registry finds all of them.
+    record: u64,
+    returned: oneshot::Receiver<Infallible>,
+}
+
+impl RecordsReturn {
+    /// Resolves once every record ended, and is not asked again after that. A wait given up before
+    /// can be taken up again.
+    pub(super) async fn returned(&mut self) {
+        // Nothing is ever sent: the sender ends with the records.
+        let Err(_) = (&mut self.returned).await;
+    }
+}
 
 #[derive(Clone, Copy)]
 struct SweepPolicy {
@@ -265,6 +291,7 @@ impl DeliveryRows {
     )]
     fn new(
         capacity: usize,
+        in_parts: Option<RelayPartsHold>,
         timing: RemoteAckTiming,
         epoch: Instant,
         now: impl FnOnce() -> Instant,
@@ -277,6 +304,8 @@ impl DeliveryRows {
         rows.push(DeliveryRow::Policy {
             timing: SweepPolicy::new(timing),
             next: sweep_tick_after(epoch, now(), timing.remote_ack_sweep_interval),
+            returned: None,
+            _in_parts: in_parts,
         });
         Self(rows)
     }
@@ -291,9 +320,18 @@ impl DeliveryRows {
     }
     fn policy(&mut self) -> (&SweepPolicy, &mut Instant) {
         match &mut self.0[0] {
-            DeliveryRow::Policy { timing, next } => (timing, next),
+            DeliveryRow::Policy { timing, next, .. } => (timing, next),
             DeliveryRow::Record(_) => unreachable!("a delivery starts with its cohort"),
         }
+    }
+    /// What ends with these rows, for the one delivery that waits for their return.
+    fn returning(&mut self) -> oneshot::Receiver<Infallible> {
+        let (sender, receiver) = oneshot::channel();
+        match &mut self.0[0] {
+            DeliveryRow::Policy { returned, .. } => *returned = Some(sender),
+            DeliveryRow::Record(_) => unreachable!("a delivery starts with its cohort"),
+        }
+        receiver
     }
     fn iter_mut(&mut self) -> impl Iterator<Item = &mut Option<PendingRemoteAck>> {
         self.0
@@ -455,11 +493,7 @@ impl RemoteDispatchRegistry {
         &self.timing
     }
 
-    pub(super) fn new(
-        executor: Executor,
-        capacity: usize,
-        relay_memory_recheck: Setting<RuntimeRelayMemoryRecheck>,
-    ) -> Self {
+    pub(super) fn new(capacity: usize) -> Self {
         assert!(
             capacity > 0,
             "a correlation owner has at least one routing position"
@@ -488,18 +522,7 @@ impl RemoteDispatchRegistry {
             sweep_epoch: Instant::now(),
             next_sweep: Mutex::new(None),
             stopped: CancellationToken::new(),
-            executor,
-            relay_memory_recheck,
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn with_capacity(capacity: usize) -> Self {
-        Self::new(
-            Executor::default(),
-            capacity,
-            nervix_models::DataPlaneSettings::default().relay_memory_recheck,
-        )
     }
 
     /// The token the runtime cancels when it shuts this registry down.
@@ -591,23 +614,27 @@ impl RemoteDispatchRegistry {
         }
     }
 
+    /// Stores the record of `acks` at once, charged to `executor`'s relay class, or refuses it when
+    /// the class has no room.
     #[cfg(test)]
     pub(super) fn register_ack(
         &self,
+        executor: &Executor,
         receiver: ClusterNodeName,
         acks: AckSet,
     ) -> error_stack::Result<u64, RemoteDispatchError> {
-        self.register_ack_with_clock(receiver, acks, Instant::now)
+        self.register_ack_with_clock(executor, receiver, acks, Instant::now)
     }
 
     #[cfg(test)]
     pub(super) fn register_ack_with_clock(
         &self,
+        executor: &Executor,
         receiver: ClusterNodeName,
         acks: AckSet,
         now: impl FnOnce() -> Instant,
     ) -> error_stack::Result<u64, RemoteDispatchError> {
-        let registrations = self.register_acks_with_clock(receiver, vec![acks], now)?;
+        let registrations = self.register_acks_with_clock(executor, receiver, vec![acks], now)?;
         Ok(registrations
             .into_iter()
             .next()
@@ -617,7 +644,7 @@ impl RemoteDispatchRegistry {
 
     /// The relay memory the records of `acks` take while they wait for `receiver`, or `None` when
     /// no row carries an acknowledgement to store.
-    fn record_storage_bytes(
+    pub(super) fn record_storage_bytes(
         receiver: &ClusterNodeName,
         acks: &[AckSet],
     ) -> error_stack::Result<Option<u64>, RemoteDispatchError> {
@@ -630,68 +657,87 @@ impl RemoteDispatchRegistry {
         if acks.iter().all(AckSet::is_empty) {
             return Ok(None);
         }
-        let bytes_per_row = std::mem::size_of::<DeliveryRow>()
-            .checked_add(receiver.as_str().len())
-            .assured("a node name and a record owner fit in usize");
-        let bytes = acks
-            .len()
-            .checked_mul(bytes_per_row)
-            .and_then(|bytes| bytes.checked_add(std::mem::size_of::<DeliveryRow>()))
-            .assured("a valid relay frame's record owners fit in usize");
-        Ok(Some(
-            u64::try_from(bytes).assured("a record owner allocation fits in u64"),
-        ))
+        let bytes = Self::record_sizes(receiver)
+            .of_rows(row_count)
+            .assured("the records of the rows one delivery numbers fit in u64");
+        Ok(Some(bytes))
     }
 
-    /// Stores the records of `acks`, to be resolved by `receiver`, holding the delivery back while
-    /// the relay budget has no room for them.
-    ///
-    /// The wait reads the budget rather than queueing in it, and ends without storing anything as
-    /// soon as `cancelled` resolves, handing `acks` back. Records larger than the whole budget, or
-    /// still without room at `deadline`, are refused with the budget's refusal beneath
-    /// `CorrelationMemory`.
-    pub(super) async fn store_acks(
+    /// What following the rows of one delivery to `receiver` takes: for each row its record and the
+    /// receiver's name, and beside them the row that holds the delivery's sweep policy.
+    fn record_sizes(receiver: &ClusterNodeName) -> RecordSizes {
+        let row = std::mem::size_of::<DeliveryRow>()
+            .checked_add(receiver.as_str().len())
+            .assured("a node name and a record owner fit in usize");
+        RecordSizes {
+            row: NonZeroU64::new(row.arch_into()).assured("a record owner has fields"),
+            beside_rows: COHORT_BYTES.arch_into(),
+        }
+    }
+
+    /// The most rows whose records for every one of `receivers` fit in `room` bytes together, each
+    /// receiver's as [`Self::record_storage_bytes`] sizes them when every row carries an
+    /// acknowledgement, and no more than one delivery numbers.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the caller supplies iteration over the nodes that get the same rows"
+        )
+    )]
+    pub(super) fn rows_recorded_within<'n>(
+        receivers: impl IntoIterator<Item = &'n ClusterNodeName>,
+        room: u64,
+    ) -> usize {
+        let mut together: Option<RecordSizes> = None;
+        for receiver in receivers {
+            let records = Self::record_sizes(receiver);
+            let all = match together {
+                Some(others) => others
+                    .and(records)
+                    .assured("the records of one row for every node a relay goes to fit in u64"),
+                None => records,
+            };
+            together = Some(all);
+        }
+        let rows = match together {
+            Some(records) => records.rows_within(room).min(ROW_POSITIONS),
+            // Nothing is stored for nobody, and only the positions bound a delivery.
+            None => ROW_POSITIONS,
+        };
+        usize::try_from(rows).assured("a row position fits in usize")
+    }
+
+    /// Stores the records of `acks`, to be resolved by `receiver`, in `memory`: the records' share
+    /// of their delivery's one charge, which [`Self::record_storage_bytes`] sized. Storing them
+    /// never waits for memory. `in_parts`, what the records count as held for a batch in parts, ends
+    /// with the last of them.
+    pub(super) fn store_charged_acks(
         &self,
         receiver: ClusterNodeName,
         acks: Vec<AckSet>,
-        deadline: Instant,
+        memory: Reservation,
+        in_parts: Option<RelayPartsHold>,
         timing: RemoteAckTiming,
-        cancelled: impl std::future::Future<Output = ()>,
-    ) -> error_stack::Result<RecordStorage, RemoteDispatchError> {
-        let Some(bytes) = Self::record_storage_bytes(&receiver, &acks)? else {
-            return Ok(RecordStorage::Stored {
-                registrations: vec![None; acks.len()],
-                timing,
-            });
-        };
-        let holding = RelayMemoryHold::new(bytes, deadline)
-            .charge(&self.executor, self.relay_memory_recheck, cancelled)
-            .await
-            .change_context(RemoteDispatchError::CorrelationMemory)?;
-        let RelayMemoryHolding::Charged(memory) = holding else {
-            return Ok(RecordStorage::Cancelled { acks });
-        };
-        let registrations =
-            self.register_charged_acks(receiver, acks, memory, timing, Instant::now)?;
-        Ok(RecordStorage::Stored {
-            registrations,
-            timing,
-        })
+    ) -> error_stack::Result<Vec<Option<u64>>, RemoteDispatchError> {
+        self.register_charged_acks(receiver, acks, memory, in_parts, timing, Instant::now)
     }
 
-    /// Stores the records of `acks` at once, or refuses them when the relay budget has no room.
+    /// Stores the records of `acks` at once, charged to `executor`'s relay class, or refuses them
+    /// when the class has no room.
     #[cfg(all(test, not(any(feature = "loom", feature = "shuttle"))))]
     pub(super) fn register_acks(
         &self,
+        executor: &Executor,
         receiver: ClusterNodeName,
         acks: Vec<AckSet>,
     ) -> error_stack::Result<Vec<Option<u64>>, RemoteDispatchError> {
-        self.register_acks_with_clock(receiver, acks, Instant::now)
+        self.register_acks_with_clock(executor, receiver, acks, Instant::now)
     }
 
     #[cfg(test)]
     fn register_acks_with_clock(
         &self,
+        executor: &Executor,
         receiver: ClusterNodeName,
         acks: Vec<AckSet>,
         now: impl FnOnce() -> Instant,
@@ -699,11 +745,10 @@ impl RemoteDispatchRegistry {
         let Some(bytes) = Self::record_storage_bytes(&receiver, &acks)? else {
             return Ok(vec![None; acks.len()]);
         };
-        let memory = self
-            .executor
+        let memory = executor
             .try_reserve(MemoryClass::Relay, bytes)
             .change_context(RemoteDispatchError::CorrelationMemory)?;
-        self.register_charged_acks(receiver, acks, memory, self.timing(), now)
+        self.register_charged_acks(receiver, acks, memory, None, self.timing(), now)
     }
 
     /// Registers the records of `acks`, which `memory` was charged for, to be resolved by
@@ -713,11 +758,12 @@ impl RemoteDispatchRegistry {
         receiver: ClusterNodeName,
         acks: Vec<AckSet>,
         memory: Reservation,
+        in_parts: Option<RelayPartsHold>,
         timing: RemoteAckTiming,
         now: impl FnOnce() -> Instant,
     ) -> error_stack::Result<Vec<Option<u64>>, RemoteDispatchError> {
         let remaining = acks.iter().filter(|acks| !acks.is_empty()).count();
-        let mut rows = DeliveryRows::new(acks.len(), timing, self.sweep_epoch, now);
+        let mut rows = DeliveryRows::new(acks.len(), in_parts, timing, self.sweep_epoch, now);
         let mut registrations = Vec::with_capacity(acks.len());
         for (row, acks) in acks.into_iter().enumerate() {
             if acks.is_empty() {
@@ -790,6 +836,49 @@ impl RemoteDispatchRegistry {
         };
         let row = usize::try_from(id % ROW_POSITIONS).assured("a wire row fits in usize");
         records.rows.get_mut(row)?.as_mut()
+    }
+
+    /// The return of all the records the delivery of the record `id` stored, or `None` when they
+    /// have returned already: every one of them ended. The record `id` itself may have ended before
+    /// the others. One delivery waits for its own records, so the last call is the one told.
+    pub(super) fn records_return(&self, id: u64) -> Option<RecordsReturn> {
+        let mut slot = self.slots[self.position(id)].lock();
+        let CorrelationSlot::Open {
+            correlation: Some(correlation),
+            ..
+        } = &mut *slot
+        else {
+            return None;
+        };
+        if correlation.route != id / ROW_POSITIONS {
+            return None;
+        }
+        match &mut correlation.state {
+            RemoteCorrelationState::Records(records) => Some(RecordsReturn {
+                record: id,
+                returned: records.rows.returning(),
+            }),
+            RemoteCorrelationState::Admission(_) => None,
+        }
+    }
+
+    /// How many of the records whose return `returning` waits for are still out.
+    pub(super) fn records_out(&self, returning: &RecordsReturn) -> usize {
+        let slot = self.slots[self.position(returning.record)].lock();
+        let CorrelationSlot::Open {
+            correlation: Some(correlation),
+            ..
+        } = &*slot
+        else {
+            return 0;
+        };
+        if correlation.route != returning.record / ROW_POSITIONS {
+            return 0;
+        }
+        match &correlation.state {
+            RemoteCorrelationState::Records(records) => records.remaining,
+            RemoteCorrelationState::Admission(_) => 0,
+        }
     }
 
     /// Records that the receiver run with process epoch `receiver_run` admitted the record `id`.
@@ -1284,6 +1373,10 @@ mod model;
 #[cfg(all(test, not(any(feature = "loom", feature = "shuttle"))))]
 #[path = "remote_ack_owner_properties.rs"]
 mod properties;
+
+#[cfg(all(test, not(any(feature = "loom", feature = "shuttle"))))]
+#[path = "remote_ack_owner_part_properties.rs"]
+pub(super) mod part_properties;
 
 #[cfg(all(test, not(any(feature = "loom", feature = "shuttle"))))]
 #[path = "remote_ack_owner_tests.rs"]

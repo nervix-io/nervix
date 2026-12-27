@@ -5,9 +5,9 @@
 //!
 //! - **Owns.** The references the decimal rules are held to: the canonical text built digit by digit
 //!   from a big integer, a separate reading of the decimal grammar bigdecimal reads into a big
-//!   integer and a power of ten, and big-integer comparison and rescaling; and the values and texts
-//!   drawn near the edges of every precision and scale, so that each reading meets text it reads as
-//!   often as text it refuses.
+//!   integer and a power of ten, and big-integer comparison, rescaling, arithmetic and rounding; and
+//!   the values and texts drawn near the edges of every precision and scale, so that each reading
+//!   meets text it reads as often as text it refuses.
 //! - **Depends on.** The public API of this crate and big integers.
 //! - **Must not know.** Anything in Nervix.
 
@@ -26,7 +26,9 @@ use bolero::TypeGenerator;
 use meticulous::{OptionExt as _, ResultExt as _};
 
 use crate::{
-    BytesRefusal, DecimalDigits, DecimalValue, RescaleRefusal, ScaleComparison, TextRefusal, i256,
+    Addition, BytesRefusal, DecimalDigits, DecimalValue, Division, Multiplication, ProductRefusal,
+    Remainder, RescaleRefusal, Rounding, RoundingRule, ScaleComparison, TextRefusal, Unscaled,
+    ValueRefusal, i256,
 };
 
 /// Digits drawn from any byte pair: a precision of 1 to 76 and a scale of 0 to it.
@@ -470,6 +472,390 @@ fn bolero_unscaled_bytes_read_back_as_the_value_or_are_refused() {
                         precision: digits.precision()
                     })
                 );
+            }
+        });
+}
+
+/// An operand of an operation: a value drawn near the edges of its digits, or what the last few of
+/// those digits hold, so that small numbers are drawn as often as ones that fill their digits.
+#[derive(Debug, Clone, Copy, Default, TypeGenerator)]
+struct OperandCase {
+    value: ValueCase,
+    last_digits: u8,
+}
+
+impl OperandCase {
+    fn value(self) -> DecimalValue {
+        let value = self.value.value();
+        let digits = value.digits();
+        let kept = u32::from(self.last_digits) % (u32::from(digits.precision()) + 1);
+        if kept == 0 {
+            return value;
+        }
+        let last_digits = value
+            .unscaled()
+            .checked_rem(ten_to(kept))
+            .assured("a remainder by a positive power of ten never overflows");
+        DecimalValue::new(last_digits, digits)
+            .assured("a remainder is no farther from zero than the value it is taken from")
+    }
+}
+
+/// An operation between two decimals.
+#[derive(Debug, Clone, Copy)]
+enum Operation {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Remainder,
+}
+
+/// The precision and the scale the reference gives a result, before they are held within the most
+/// digits a decimal has.
+#[derive(Debug, Clone, Copy)]
+struct ReferenceDigits {
+    precision: u32,
+    scale: u32,
+}
+
+impl Operation {
+    const ALL: [Self; 5] = [
+        Self::Add,
+        Self::Subtract,
+        Self::Multiply,
+        Self::Divide,
+        Self::Remainder,
+    ];
+
+    fn reference_digits(self, left: DecimalDigits, right: DecimalDigits) -> ReferenceDigits {
+        let (left_precision, left_scale) = (u32::from(left.precision()), u32::from(left.scale()));
+        let (right_precision, right_scale) =
+            (u32::from(right.precision()), u32::from(right.scale()));
+        let larger_scale = left_scale.max(right_scale);
+        let whole_digits = [left_precision - left_scale, right_precision - right_scale];
+        let [left_whole, right_whole] = whole_digits;
+        match self {
+            Self::Add | Self::Subtract => ReferenceDigits {
+                precision: larger_scale + left_whole.max(right_whole) + 1,
+                scale: larger_scale,
+            },
+            Self::Multiply => ReferenceDigits {
+                precision: left_precision + right_precision + 1,
+                scale: left_scale + right_scale,
+            },
+            Self::Divide => ReferenceDigits {
+                precision: left_precision + right_scale + 4,
+                scale: left_scale + 4,
+            },
+            Self::Remainder => ReferenceDigits {
+                precision: larger_scale + left_whole.min(right_whole),
+                scale: larger_scale,
+            },
+        }
+    }
+
+    fn digits(
+        self,
+        left: DecimalDigits,
+        right: DecimalDigits,
+    ) -> Result<DecimalDigits, ProductRefusal> {
+        match self {
+            Self::Add | Self::Subtract => Ok(DecimalDigits::of_sum(left, right)),
+            Self::Multiply => DecimalDigits::of_product(left, right),
+            Self::Divide => Ok(DecimalDigits::of_quotient(left, right)),
+            Self::Remainder => Ok(DecimalDigits::of_remainder(left, right)),
+        }
+    }
+
+    /// The exact result as units of the last digit of a result with `scale` digits after the point,
+    /// a quotient cut toward zero, or none for a divisor of zero.
+    fn reference(self, left: DecimalValue, right: DecimalValue, scale: u32) -> Option<BigInt> {
+        let left_scale = u32::from(left.digits().scale());
+        let right_scale = u32::from(right.digits().scale());
+        let (left, right) = (big(left.unscaled()), big(right.unscaled()));
+        let ten = BigInt::from(10_u8);
+        match self {
+            Self::Add => {
+                Some(left * ten.pow(scale - left_scale) + right * ten.pow(scale - right_scale))
+            }
+            Self::Subtract => {
+                Some(left * ten.pow(scale - left_scale) - right * ten.pow(scale - right_scale))
+            }
+            Self::Multiply => Some(left * right),
+            Self::Divide if right.is_zero() => None,
+            Self::Divide => Some(left * ten.pow(scale + right_scale - left_scale) / right),
+            Self::Remainder if right.is_zero() => None,
+            Self::Remainder => {
+                let dividend = left * ten.pow(scale - left_scale);
+                let divisor = right * ten.pow(scale - right_scale);
+                Some(dividend % divisor)
+            }
+        }
+    }
+
+    /// The result the operation under test gives in `N`.
+    fn calculate<N: Unscaled>(
+        self,
+        left: DecimalDigits,
+        right: DecimalDigits,
+        left_unscaled: N,
+        right_unscaled: N,
+    ) -> Option<N> {
+        match self {
+            Self::Add => Addition::new(left, right).sum(left_unscaled, right_unscaled),
+            Self::Subtract => Addition::new(left, right).difference(left_unscaled, right_unscaled),
+            Self::Multiply => Multiplication::new(left, right)
+                .verified("the digits of the product were named before it is calculated")
+                .product(left_unscaled, right_unscaled),
+            Self::Divide => Division::new(left, right).quotient(left_unscaled, right_unscaled),
+            Self::Remainder => Remainder::new(left, right).remainder(left_unscaled, right_unscaled),
+        }
+    }
+}
+
+#[test]
+fn bolero_two_values_calculate_as_big_integers_do() {
+    bolero::check!()
+        .with_iterations(512)
+        .with_max_len(128)
+        .with_type::<(OperandCase, OperandCase)>()
+        .for_each(|(left, right)| {
+            let (left, right) = (left.value(), right.value());
+            let widest = left.digits().precision().max(right.digits().precision());
+            let limit = if widest <= 38 { 38 } else { 76 };
+            for operation in Operation::ALL {
+                let reference = operation.reference_digits(left.digits(), right.digits());
+                let digits = match operation.digits(left.digits(), right.digits()) {
+                    Ok(digits) => digits,
+                    Err(ProductRefusal::TooManyDigitsAfterPoint {
+                        scale,
+                        limit: stated_limit,
+                    }) => {
+                        assert!(matches!(operation, Operation::Multiply));
+                        assert!(reference.scale > limit, "{left} times {right}");
+                        assert_eq!(u32::from(scale), reference.scale);
+                        assert_eq!(u32::from(stated_limit), limit);
+                        continue;
+                    }
+                };
+                assert_eq!(
+                    u32::from(digits.precision()),
+                    reference.precision.min(limit)
+                );
+                assert_eq!(u32::from(digits.scale()), reference.scale.min(limit));
+
+                let exact = operation.reference(left, right, u32::from(digits.scale()));
+                let bound = big_ten_to(u64::from(digits.precision()));
+                let expected = exact.filter(|exact| exact.abs() < bound);
+                let wide = operation.calculate(
+                    left.digits(),
+                    right.digits(),
+                    left.unscaled(),
+                    right.unscaled(),
+                );
+                assert_eq!(wide.map(big), expected, "{operation:?} {left} and {right}");
+                if limit == 38
+                    && let (Some(narrow_left), Some(narrow_right)) =
+                        (left.unscaled_i128(), right.unscaled_i128())
+                {
+                    let narrow = operation.calculate(
+                        left.digits(),
+                        right.digits(),
+                        narrow_left,
+                        narrow_right,
+                    );
+                    assert_eq!(
+                        narrow.map(BigInt::from),
+                        expected,
+                        "{operation:?} {left} and {right} in 128 bits"
+                    );
+                }
+            }
+        });
+}
+
+/// A value to round to `kept` digits after the point, on a multiple of the power of ten the
+/// rounding keeps, exactly between two of them, or one unit beside either.
+#[derive(Debug, Clone, Copy, Default, TypeGenerator)]
+struct RoundingCase {
+    value: ValueCase,
+    kept: i16,
+    /// Whether `kept` is any 16-bit count, or one near the digits a decimal has.
+    any_kept: bool,
+    place: u8,
+}
+
+impl RoundingCase {
+    fn kept(self) -> i16 {
+        if self.any_kept {
+            self.kept
+        } else {
+            self.kept % 80
+        }
+    }
+
+    fn value(self) -> DecimalValue {
+        let value = self.value.value();
+        let digits = value.digits();
+        let dropped = i32::from(digits.scale()) - i32::from(self.kept());
+        let step = match u32::try_from(dropped) {
+            Ok(dropped) if (1..=u32::from(digits.precision())).contains(&dropped) => {
+                ten_to(dropped)
+            }
+            _ => return value,
+        };
+        let half = step
+            .checked_div(i256::from_i128(2))
+            .assured("dividing by two never overflows");
+        let distance = match self.place % 7 {
+            0 => return value,
+            1 => i256::ZERO,
+            2 => i256::ONE,
+            3 => half.wrapping_sub(i256::ONE),
+            4 => half,
+            5 => half.wrapping_add(i256::ONE),
+            _ => step.wrapping_sub(i256::ONE),
+        };
+        let past_multiple = value
+            .unscaled()
+            .checked_rem(step)
+            .assured("a remainder by a positive power of ten never overflows");
+        let multiple = value.unscaled().wrapping_sub(past_multiple);
+        let placed = if value.unscaled().is_negative() {
+            multiple.wrapping_sub(distance)
+        } else {
+            multiple.wrapping_add(distance)
+        };
+        DecimalValue::new(placed, digits).assured(
+            "ten to the precision is a multiple of the step, so a value less than a step past a \
+             smaller multiple is below it",
+        )
+    }
+}
+
+const ROUNDING_RULES: [RoundingRule; 5] = [
+    RoundingRule::Up,
+    RoundingRule::Down,
+    RoundingRule::TowardZero,
+    RoundingRule::HalfAwayFromZero,
+    RoundingRule::HalfToEven,
+];
+
+/// How many steps of ten to the power `dropped` the reference rounds `value` to by `rule`: the two
+/// whole numbers of steps around the value are found by a division cut downward, and the rule picks
+/// one by how far each is.
+fn reference_steps(value: &BigInt, dropped: u64, rule: RoundingRule) -> BigInt {
+    let step = big_ten_to(dropped);
+    let mut lesser = value / &step;
+    if (value % &step).is_negative() {
+        lesser -= 1;
+    }
+    let above_lesser = value - &lesser * &step;
+    if above_lesser.is_zero() {
+        return lesser;
+    }
+    let greater = &lesser + 1;
+    let below_greater = &greater * &step - value;
+    let closer_to_zero = if value.is_negative() {
+        &greater
+    } else {
+        &lesser
+    };
+    let farther_from_zero = if value.is_negative() {
+        &lesser
+    } else {
+        &greater
+    };
+    let nearer = match above_lesser.cmp(&below_greater) {
+        Ordering::Less => Some(&lesser),
+        Ordering::Greater => Some(&greater),
+        Ordering::Equal => None,
+    };
+    let rounded = match rule {
+        RoundingRule::Up => &greater,
+        RoundingRule::Down => &lesser,
+        RoundingRule::TowardZero => closer_to_zero,
+        RoundingRule::HalfAwayFromZero => nearer.unwrap_or(farther_from_zero),
+        RoundingRule::HalfToEven => {
+            let even = if (&lesser % 2_u8).is_zero() {
+                &lesser
+            } else {
+                &greater
+            };
+            nearer.unwrap_or(even)
+        }
+    };
+    rounded.clone()
+}
+
+/// `value` moved from `from` digits after the point to `to` of them by the reference, rounded by
+/// `rule` where digits are dropped.
+fn reference_moved(value: &BigInt, from: i64, to: i64, rule: RoundingRule) -> BigInt {
+    match u64::try_from(from - to) {
+        Ok(dropped) => reference_steps(value, dropped, rule),
+        Err(_) => value * big_ten_to((to - from).unsigned_abs()),
+    }
+}
+
+#[test]
+fn bolero_a_value_rounds_to_the_multiple_its_rule_names() {
+    bolero::check!()
+        .with_iterations(512)
+        .with_max_len(96)
+        .with_type::<(RoundingCase, DigitsCase)>()
+        .for_each(|(case, target)| {
+            let (value, kept) = (case.value(), case.kept());
+            let (digits, target) = (value.digits(), target.digits());
+            let unscaled = big(value.unscaled());
+            let bound = big_ten_to(u64::from(digits.precision()));
+            let target_bound = big_ten_to(u64::from(target.precision()));
+            let scale = i64::from(digits.scale());
+            for rule in ROUNDING_RULES {
+                // Rounded to so many digits that every value is below half of the step, the count
+                // no longer matters, so the reference raises ten to no larger power.
+                let kept_or_none = i64::from(kept).max(-100);
+                let expected = if kept_or_none >= scale {
+                    unscaled.clone()
+                } else {
+                    let dropped = (scale - kept_or_none).unsigned_abs();
+                    reference_steps(&unscaled, dropped, rule) * big_ten_to(dropped)
+                };
+                let expected = Some(expected).filter(|expected| expected.abs() < bound);
+                let wide = Rounding::new(digits, kept).round(value.unscaled(), rule);
+                assert_eq!(
+                    wide.map(big),
+                    expected,
+                    "{value} to {kept} digits, {rule:?}"
+                );
+                if digits.precision() <= 38
+                    && let Some(narrow) = value.unscaled_i128()
+                {
+                    let narrow = Rounding::new(digits, kept).round(narrow, rule);
+                    assert_eq!(
+                        narrow.map(BigInt::from),
+                        expected,
+                        "{value} to {kept} digits in 128 bits, {rule:?}"
+                    );
+                }
+
+                let moved = reference_moved(&unscaled, scale, i64::from(target.scale()), rule);
+                let expected = if moved.abs() < target_bound {
+                    Ok(moved)
+                } else {
+                    Err(ValueRefusal::TooManyDigits {
+                        precision: target.precision(),
+                    })
+                };
+                let rescaled = value.rescale_rounded(target, rule);
+                assert_eq!(
+                    rescaled.map(|rescaled| big(rescaled.unscaled())),
+                    expected,
+                    "{value} into {target:?}, {rule:?}"
+                );
+                if let Ok(exact) = value.rescale(target) {
+                    assert_eq!(rescaled, Ok(exact), "{value} moves exactly into {target:?}");
+                }
             }
         });
 }

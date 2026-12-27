@@ -2167,7 +2167,7 @@ test-deadlock-probes features="deloxide" *args:
 # The packages whose `shuttle_` checks `test-shuttle` explores, as the Shuttle inventory lists them,
 # and whose test builds `shuttle-clippy-targets` lints. scripts/tests/test_shuttle_checks.py holds
 # this list to the inventory.
-shuttle_test_packages := ["nervix-tls", "nervix-execution", "nervix-interconnect", "nervix-client-core", "nervix-connector", "nervix-connector-kafka", "nervix-connector-mqtt", "nervix-connector-rabbitmq", "nervix-connector-redis", "nervix-connector-sqs", "nervix-connector-syslog", "nervix-connector-websockets", "nervix-consensus", "nervix-server", "nervix-deadlock", "nervix-rate-limit", "nervix-relay-channel", "nervix-storage-keys"]
+shuttle_test_packages := ["nervix-tls", "nervix-execution", "nervix-interconnect", "nervix-client-core", "nervix-connector", "nervix-connector-kafka", "nervix-connector-mqtt", "nervix-connector-prometheus", "nervix-connector-rabbitmq", "nervix-connector-redis", "nervix-connector-sqs", "nervix-connector-syslog", "nervix-connector-websockets", "nervix-consensus", "nervix-server", "nervix-deadlock", "nervix-rate-limit", "nervix-relay-channel", "nervix-storage-keys"]
 
 # Explore every registered Shuttle check of a production owner, each in its own process: under the
 # exploration it declares, then under the uncontrolled-nondeterminism detector. The inventory in
@@ -2543,6 +2543,10 @@ test-turmoil-sweep first="1000" count="64" budget_seconds="1500" filter="":
 # Run the expression VM unit tests, which live in the nervix-vm crate rather than the server lib.
 test-vm *args:
     cargo test --package nervix-vm --lib -- {{ args }}
+
+# Run Roto column and function tests through the same host used by expression calls.
+test-roto *args:
+    cargo test --package nervix-roto --lib -- {{ args }}
 
 # Verify list shape semantics through the public graph and session subscription, including the
 # multidimensional ONNX mapping, without preparing unrelated host simulation packages.
@@ -4843,7 +4847,7 @@ clippy_messaging_connector_packages_1 := ["nervix-connector-kafka", "nervix-conn
 clippy_messaging_connector_packages_2 := ["nervix-connector-redis", "nervix-connector-sqs", "nervix-connector-syslog", "nervix-connector-websockets", "nervix-connector-zeromq"]
 
 # The libraries linted under the Shuttle mode, by lane: the connectors, and the runtime below them.
-clippy_shuttle_connector_packages_1 := ["nervix-connector-fake", "nervix-connector", "nervix-connector-http", "nervix-connector-otel", "nervix-connector-sentry", "nervix-connector-clickhouse"]
+clippy_shuttle_connector_packages_1 := ["nervix-connector-fake", "nervix-connector", "nervix-connector-http", "nervix-connector-otel", "nervix-connector-prometheus", "nervix-connector-sentry", "nervix-connector-clickhouse"]
 
 clippy_shuttle_connector_packages_2 := ["nervix-connector-iceberg", "nervix-connector-mongodb", "nervix-connector-mysql", "nervix-connector-postgres", "nervix-connector-mqtt", "nervix-connector-nats"]
 
@@ -4867,6 +4871,7 @@ clippy_shuttle_test_packages_2 := [
     "nervix-connector",
     "nervix-connector-kafka",
     "nervix-connector-mqtt",
+    "nervix-connector-prometheus",
     "nervix-connector-rabbitmq",
     "nervix-connector-redis",
     "nervix-connector-sqs",
@@ -6173,9 +6178,10 @@ test-chaos-window-terminal:
 test-chaos-returning-branch:
     exec bash scripts/chaos/tests/returning-branch-self-test.sh
 
-# Run the moved-branch option checks, its record generator, its placement, its expected results, the
-# readings it names as lost, the moves it waits for, the branches it names as having come back, the
-# losses it counts and its strict verdict without the other external harness checks.
+# Run the moved-branch option checks, its record generator, its placement, the node it loses for good
+# and the replica that takes over, its expected results, the readings it names as lost, the moves it
+# waits for, the branches it names as having come back, the losses it counts and its strict verdict
+# without the other external harness checks.
 test-chaos-moved-branch:
     exec bash scripts/chaos/tests/moved-branch-self-test.sh
 
@@ -6206,6 +6212,12 @@ test-chaos-replaced-owner:
 test-chaos-returned-replica:
     exec bash scripts/chaos/tests/returned-replica-self-test.sh
 
+# Run the restarted-replica option checks, its deployment, its record generator, the parts it gives
+# the nodes, the answers it requires in the owner's log, its expected results and its strict verdict
+# without the other external harness checks.
+test-chaos-restarted-replica:
+    exec bash scripts/chaos/tests/restarted-replica-self-test.sh
+
 # Run the replaced-state option checks, its record generator, the parts it gives the nodes, the
 # statements that place its graph and replace every state, its expected results and its strict verdict
 # without the other external harness checks.
@@ -6217,6 +6229,21 @@ test-chaos-replaced-state:
 test-chaos-held-rows:
     exec bash scripts/chaos/tests/held-rows-self-test.sh
 
+# Run the resumed-owner option checks, its burst generator, when its orders count as held and its
+# junction as moved, and its strict verdict without the other external harness checks.
+test-chaos-resumed-owner:
+    exec bash scripts/chaos/tests/resumed-owner-self-test.sh
+
+# Run the lost-relay-owner option checks, its burst generator, its placement checks and its strict
+# verdict without the other external harness checks.
+test-chaos-lost-relay-owner:
+    exec bash scripts/chaos/tests/lost-relay-owner-self-test.sh
+
+# Run the moved-relay-order option checks, its wave generator, and its per-branch ordering verdict
+# without the other external harness checks.
+test-chaos-moved-relay-order:
+    exec bash scripts/chaos/tests/moved-relay-order-self-test.sh
+
 # Run the relocated-chain option checks, its burst generator, its expected results, the readings it
 # names as lost and its strict verdict without the other external harness checks.
 test-chaos-relocated-chain:
@@ -6226,6 +6253,17 @@ test-chaos-relocated-chain:
 # windows that fell due during a move and its strict verdict without the other external harness checks.
 test-chaos-moved-timers:
     exec bash scripts/chaos/tests/moved-timers-self-test.sh
+
+# Run the stopped-timers option checks, its load generator, its node placement, its target STOP
+# timing, its expected results, its count of windows due during round STOPs and its strict verdict
+# without the other external harness checks.
+test-chaos-stopped-timers:
+    exec bash scripts/chaos/tests/stopped-timers-self-test.sh
+
+# Run the unplaced-reader option checks, its fixture generator and its strict verdict without the
+# other external harness checks.
+test-chaos-unplaced-reader:
+    exec bash scripts/chaos/tests/unplaced-reader-self-test.sh
 
 # Run the credential-renewal option checks, its in-place file replacement, its certificate probe
 # against local TLS 1.3 servers that ask for a client certificate, and its verdict over passing,
@@ -6264,6 +6302,21 @@ test-chaos-moved-rows:
 test-chaos-interrupted-copy:
     exec bash scripts/chaos/tests/interrupted-copy-self-test.sh
 
+# Run the stale-claim option checks, its record generator, the parts it gives the nodes, how it
+# reads partition placement and its strict verdict without the other external harness checks.
+test-chaos-stale-claim:
+    exec bash scripts/chaos/tests/stale-claim-self-test.sh
+
+# Run the interrupted-takeover four-node option checks, its record generator, node roles, budget
+# installation check, placement/recovery parser, cut exercise rules and strict verdict without Docker.
+test-chaos-interrupted-takeover:
+    exec bash scripts/chaos/tests/interrupted-takeover-self-test.sh
+
+# Run the long-catalog option checks, its record generator, the parts it gives the nodes, its
+# placement checks and its strict verdict without the other external harness checks.
+test-chaos-long-catalog:
+    exec bash scripts/chaos/tests/long-catalog-self-test.sh
+
 # Run the traded-keys option checks, its record generator, its expected pairs, the end of a change it
 # reads and its strict verdict without the other external harness checks.
 test-chaos-traded-keys:
@@ -6273,6 +6326,23 @@ test-chaos-traded-keys:
 # the steps it records and its strict verdict without the other external harness checks.
 test-chaos-new-keys:
     exec bash scripts/chaos/tests/new-keys-self-test.sh
+
+# Run the late-switch option checks, its record generator, its answer summaries, its change-ended
+# parsing and its strict verdict without the other external harness checks.
+test-chaos-late-switch:
+    exec bash scripts/chaos/tests/late-switch-self-test.sh
+
+# Run the grown-topic option checks, its record generator, its deployment overlay, how it places a
+# burst, what it reads from a description of the parametrizer and its strict verdict without the other
+# external harness checks; rendering the overlay needs the Compose plugin but no daemon.
+test-chaos-grown-topic:
+    exec bash scripts/chaos/tests/grown-topic-self-test.sh
+
+# Run the reset-moving-keys option checks, its records and what it waits for, how it holds its readings
+# until the reset begins, how its rounds correct that time, which rounds without a reset follow, and its
+# strict verdict without the other external harness checks.
+test-chaos-reset-moving-keys:
+    exec bash scripts/chaos/tests/reset-moving-keys-self-test.sh
 
 # Run the backup-moving-keys option checks, its record generator and expected orders, the placement
 # it relies on, the end of the change it reads and its strict verdict without the other external
@@ -6295,6 +6365,11 @@ test-chaos-stopped-requests:
 # external harness checks.
 test-chaos-stopped-confirmations:
     exec bash scripts/chaos/tests/stopped-confirmations-self-test.sh
+
+# Run the stopped-retry option checks, its record generator, its placement and retrying checks, its
+# reading of statements and its verdict without the other external harness checks.
+test-chaos-stopped-retry:
+    exec bash scripts/chaos/tests/stopped-retry-self-test.sh
 
 # Run the iceberg-commit-drop option checks, its record generator, its summaries of the endpoint's
 # answers and the drop's answer, its verdict, its Iceberg catalog client against a stub catalog and
@@ -6345,6 +6420,11 @@ test-chaos-many-rows:
 test-chaos-crowded-links:
     PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts.chaos.tests.test_crowded_links
     bash scripts/chaos/tests/crowded-links-self-test.sh
+
+# Run the crowded-sender option checks, its record generator, its graph and placement, its readings of
+# the two small servers and its verdict without the other external harness checks.
+test-chaos-crowded-sender:
+    exec bash scripts/chaos/tests/crowded-sender-self-test.sh
 
 # Run the hostname-handover option checks, its record generator, its client's routes mode and its
 # verdict without the other external harness checks.

@@ -48,9 +48,11 @@ use tracing::debug;
 pub(in crate::runtime) struct RelayDispatchGate {
     /// Whether any engagement holds producers back.
     closed: AtomicBool,
-    /// Whether any engagement also holds back the hand-on of what the relay already accepted:
-    /// an owner's fan-out and a routed delivery from another node's owner.
+    /// Whether any engagement also holds back the hand-on of what the relay already accepted: an
+    /// owner's fan-out and, at the gate of one partition, a batch another node's owner routed here.
     fanout_closed: AtomicBool,
+    /// Whether any engagement holds back reads of the state the relay keeps.
+    state_reads_closed: AtomicBool,
     in_flight_dispatches: AtomicUsize,
     state: Mutex<RelayDispatchGateState>,
     /// Wakes every waiter when an engagement begins, is released, or expires.
@@ -80,18 +82,50 @@ struct RelayDispatchGateEngagement {
 
 /// What one engagement of a dispatch gate holds back.
 ///
-/// Producers always wait at an engaged gate. What the relay already accepted is held back only
-/// by an engagement that changes the routes its hand-on reads: a hold that waits for the relay
-/// to empty must let that hand-on through, so the relay empties by delivering, never by refusing
-/// what it accepted.
+/// What the relay already accepted is held back only by an engagement that changes the routes its
+/// hand-on reads: a hold that waits for the relay to empty must let that hand-on through, so the
+/// relay empties by delivering, never by refusing what it accepted.
+///
+/// A read of the state the relay keeps finds nothing while it is held back. A swap has parts to
+/// stop that need such a read to finish what they hold, so it holds reads back apart from the
+/// relay, and only while the state changes hands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) enum RelayDispatchGateHold {
-    /// Producers wait; an owner's fan-out, a routed delivery and a batch another node delivered to
-    /// the owner here go on with the current routes.
+    /// Producers and reads of the relay's state wait. An owner's fan-out, a batch another node's
+    /// owner routed here and a batch another node delivered to the owner here go on with the
+    /// current routes.
     Producers,
-    /// Producers, an owner's fan-out and a routed delivery all wait, so the routes they read
-    /// can change.
+    /// Producers, an owner's fan-out and, at the gate of one partition, a routed batch wait, so the
+    /// routes they read can change. Reads of the relay's state go on.
     ProducersAndHandOn,
+    /// Only reads of the relay's state wait, so that state can change hands.
+    StateReads,
+}
+
+/// What engagements of a gate hold back, each with a flag of its own, so whatever passes the gate
+/// looks at one flag alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelayGatePassage {
+    /// A producer's batch on its way into the relay.
+    Dispatch,
+    /// The hand-on of what the relay already accepted.
+    HandOn,
+    /// A read of the state the relay keeps.
+    StateRead,
+}
+
+impl RelayDispatchGateHold {
+    /// Whether an engagement with this hold keeps `passage` waiting.
+    const fn holds(self, passage: RelayGatePassage) -> bool {
+        match (self, passage) {
+            (Self::Producers, RelayGatePassage::Dispatch | RelayGatePassage::StateRead)
+            | (Self::ProducersAndHandOn, RelayGatePassage::Dispatch | RelayGatePassage::HandOn)
+            | (Self::StateReads, RelayGatePassage::StateRead) => true,
+            (Self::Producers, RelayGatePassage::HandOn)
+            | (Self::ProducersAndHandOn, RelayGatePassage::StateRead)
+            | (Self::StateReads, RelayGatePassage::Dispatch | RelayGatePassage::HandOn) => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -165,6 +199,7 @@ impl RelayDispatchGate {
         Self {
             closed: AtomicBool::new(false),
             fanout_closed: AtomicBool::new(false),
+            state_reads_closed: AtomicBool::new(false),
             in_flight_dispatches: AtomicUsize::new(0),
             state: Mutex::new(RelayDispatchGateState::default()),
             changed: Notify::new(),
@@ -196,6 +231,40 @@ impl RelayDispatchGate {
         reason: impl Into<String>,
         hold: RelayDispatchGateHold,
     ) -> u64 {
+        let phase = RelayDispatchGateEngagementPhase::Fencing { deadline };
+        self.engage_in(phase, reason, hold)
+    }
+
+    /// Engages the gate for reads of the relay's state alone. No read is counted, so there is no
+    /// fence to complete: the engagement holds its lease from the start.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the caller supplies the gate reason or a delivery callback; local callback \
+                      bodies remain analyzed"
+        )
+    )]
+    pub(super) fn engage_state_reads(&self, reason: impl Into<String>) -> u64 {
+        self.engage_in(
+            RelayDispatchGateEngagementPhase::Leased,
+            reason,
+            RelayDispatchGateHold::StateReads,
+        )
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the caller supplies the gate reason or a delivery callback; local callback \
+                      bodies remain analyzed"
+        )
+    )]
+    fn engage_in(
+        &self,
+        phase: RelayDispatchGateEngagementPhase,
+        reason: impl Into<String>,
+        hold: RelayDispatchGateHold,
+    ) -> u64 {
         let mut state = self.state.lock();
         loop {
             state.generation = state
@@ -210,17 +279,23 @@ impl RelayDispatchGate {
         state.engagements.insert(
             generation,
             RelayDispatchGateEngagement {
-                phase: RelayDispatchGateEngagementPhase::Fencing { deadline },
+                phase,
                 hold,
                 reason: reason.into(),
             },
         );
         // Relaxed: the fence reads the dispatch count with a read-modify-write after these
         // stores, and a dispatch whose own read-modify-write of the count comes later acquires
-        // that one, which orders these stores before the dispatch's look at either flag.
-        self.closed.store(true, Ordering::Relaxed);
-        if hold == RelayDispatchGateHold::ProducersAndHandOn {
+        // that one, which orders these stores before the dispatch's look at either flag. No fence
+        // counts a read of the relay's state: one that misses its flag reads the state as it is.
+        if hold.holds(RelayGatePassage::Dispatch) {
+            self.closed.store(true, Ordering::Relaxed);
+        }
+        if hold.holds(RelayGatePassage::HandOn) {
             self.fanout_closed.store(true, Ordering::Relaxed);
+        }
+        if hold.holds(RelayGatePassage::StateRead) {
+            self.state_reads_closed.store(true, Ordering::Relaxed);
         }
         drop(state);
         self.changed.notify_waiters();
@@ -237,16 +312,16 @@ impl RelayDispatchGate {
         self.changed.notify_waiters();
     }
 
-    /// Reopens the gate once no engagement is left, which releases what the protected mutation
-    /// changed while the gate was closed to every dispatch that observes it open.
+    /// Reopens the gate for everything no engagement holds back any more, which releases what the
+    /// protected mutation changed meanwhile to whatever observes the gate open.
     fn reopen_unless_engaged(&self, state: &RelayDispatchGateState) {
-        let holds_hand_on = state
-            .engagements
-            .values()
-            .any(|engagement| engagement.hold == RelayDispatchGateHold::ProducersAndHandOn);
+        let holds_state_reads = state.holds(RelayGatePassage::StateRead);
+        self.state_reads_closed
+            .store(holds_state_reads, Ordering::Release);
+        let holds_hand_on = state.holds(RelayGatePassage::HandOn);
         self.fanout_closed.store(holds_hand_on, Ordering::Release);
-        self.closed
-            .store(!state.engagements.is_empty(), Ordering::Release);
+        let holds_dispatch = state.holds(RelayGatePassage::Dispatch);
+        self.closed.store(holds_dispatch, Ordering::Release);
     }
 
     pub(in crate::runtime) async fn acquire_dispatch(&self) -> RelayDispatchPermit<'_> {
@@ -254,9 +329,10 @@ impl RelayDispatchGate {
         RelayDispatchPermit { gate: self }
     }
 
-    /// Admits the hand-on of a batch the relay already accepted, an owner's fan-out or a routed
-    /// delivery, unless an engagement holds hand-on back. A hold that only holds producers lets
-    /// it through, so a hold waiting for the relay to empty sees it empty by delivery.
+    /// Admits the hand-on of a batch the relay already accepted, an owner's fan-out or, at the gate
+    /// of one partition, a routed batch, unless an engagement holds hand-on back. A hold that only
+    /// holds producers lets it through, so a hold waiting for the relay to empty sees it empty by
+    /// delivery.
     pub(in crate::runtime) fn try_acquire_hand_on(&self) -> Option<RelayDispatchPermit<'_>> {
         if self.try_enter_hand_on() {
             Some(RelayDispatchPermit { gate: self })
@@ -284,29 +360,45 @@ impl RelayDispatchGate {
         Some(OwnedRelayDispatchPermit { gate: gate.clone() })
     }
 
-    /// Waits until no engagement holds hand-on back. It takes no permit, so a fence never waits
-    /// for it: the caller takes its permit with [`Self::try_acquire_hand_on`] once this returns.
+    /// Admits a hand-on whatever holds this gate, for an owner that whoever holds it has told to
+    /// hand on what it has.
+    ///
+    /// The hold it passes has completed its fence, so it learns from the owner when the hand-on is
+    /// done. The hand-on counts like any other for every fence that begins while it runs.
+    pub(in crate::runtime) fn enter_ordered_hand_on(gate: &Arc<Self>) -> OwnedRelayDispatchPermit {
+        gate.enter();
+        OwnedRelayDispatchPermit { gate: gate.clone() }
+    }
+
+    /// Waits until no engagement holds hand-on back. The caller takes its permit with
+    /// [`Self::try_acquire_hand_on`] once this returns.
     pub(in crate::runtime) async fn wait_hand_on_open(&self) {
+        self.wait_until_open_for(RelayGatePassage::HandOn).await;
+    }
+
+    /// Waits until no engagement holds back reads of the state the relay keeps.
+    pub(in crate::runtime) async fn wait_state_reads_open(&self) {
+        self.wait_until_open_for(RelayGatePassage::StateRead).await;
+    }
+
+    /// Waits until no engagement holds `passage` back. It takes no permit, so a fence never waits
+    /// for whoever waits here, and it waits for no engagement that holds back something else.
+    async fn wait_until_open_for(&self, passage: RelayGatePassage) {
+        let closed = match passage {
+            RelayGatePassage::Dispatch => &self.closed,
+            RelayGatePassage::HandOn => &self.fanout_closed,
+            RelayGatePassage::StateRead => &self.state_reads_closed,
+        };
         loop {
             nervix_primitives::task::consume_budget().await;
             self.clear_if_expired();
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if !self.fanout_closed.load(Ordering::Acquire) {
+            if !closed.load(Ordering::Acquire) {
                 return;
             }
-            let deadline = {
-                let state = self.state.lock();
-                state
-                    .engagements
-                    .values()
-                    .filter(|engagement| {
-                        engagement.hold == RelayDispatchGateHold::ProducersAndHandOn
-                    })
-                    .filter_map(RelayDispatchGateEngagement::fence_deadline)
-                    .min()
-            };
+            let deadline = self.state.lock().first_fence_deadline(passage);
             if let Some(deadline) = deadline {
                 if nervix_primitives::declare_timer!(
                     deadline,
@@ -335,37 +427,7 @@ impl RelayDispatchGate {
             if self.try_enter() {
                 return;
             }
-
-            self.clear_if_expired();
-            let changed = self.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            let deadline = {
-                let state = self.state.lock();
-                if state.engagements.is_empty() {
-                    drop(state);
-                    continue;
-                }
-                state
-                    .engagements
-                    .values()
-                    .filter_map(RelayDispatchGateEngagement::fence_deadline)
-                    .min()
-            };
-            if let Some(deadline) = deadline {
-                if nervix_primitives::declare_timer!(
-                    deadline,
-                    "Bounds the wait by the operation's deadline",
-                    timeout_at(deadline, changed.as_mut())
-                )
-                .await
-                .is_err()
-                {
-                    self.clear_if_expired();
-                }
-            } else {
-                changed.await;
-            }
+            self.wait_until_open_for(RelayGatePassage::Dispatch).await;
         }
     }
 
@@ -397,9 +459,16 @@ impl RelayDispatchGate {
         false
     }
 
-    /// Whether an ownership or lifecycle operation currently fences this relay.
+    /// Whether an ownership or lifecycle operation currently holds this relay's producers back.
     pub(in crate::runtime) fn is_engaged(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+
+    /// Whether an engagement currently holds back reads of the state this relay keeps.
+    pub(in crate::runtime) fn holds_state_reads(&self) -> bool {
+        // Acquire: a read that observes the flag cleared by the last release also observes what the
+        // protected mutation changed while reads were held.
+        self.state_reads_closed.load(Ordering::Acquire)
     }
 
     /// Waits for all dispatch permits acquired before `generation` was engaged to be dropped.
@@ -479,45 +548,9 @@ impl RelayDispatchGate {
         self.closed.load(Ordering::Acquire)
     }
 
+    /// Waits until no engagement holds producers back.
     pub(in crate::runtime) async fn wait_open(&self) {
-        if !self.closed.load(Ordering::Acquire) {
-            return;
-        }
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let changed = self.changed.notified();
-            let (is_open, deadline) = {
-                let state = self.state.lock();
-                (
-                    state.engagements.is_empty(),
-                    state
-                        .engagements
-                        .values()
-                        .filter_map(RelayDispatchGateEngagement::fence_deadline)
-                        .min(),
-                )
-            };
-            if is_open {
-                return;
-            }
-            if let Some(deadline) = deadline {
-                if nervix_primitives::declare_timer!(
-                    deadline,
-                    "Bounds the wait by the operation's deadline",
-                    timeout_at(deadline, changed)
-                )
-                .await
-                .is_err()
-                {
-                    self.clear_if_expired();
-                }
-            } else {
-                changed.await;
-            }
-            if !self.closed.load(Ordering::Acquire) {
-                return;
-            }
-        }
+        self.wait_until_open_for(RelayGatePassage::Dispatch).await;
     }
 
     pub(in crate::runtime) async fn wait_closed(&self) {
@@ -617,6 +650,25 @@ impl RelayDispatchGate {
     }
 }
 
+impl RelayDispatchGateState {
+    /// Whether an engagement holds `passage` back.
+    fn holds(&self, passage: RelayGatePassage) -> bool {
+        self.engagements
+            .values()
+            .any(|engagement| engagement.hold.holds(passage))
+    }
+
+    /// When the first of the engagements that hold `passage` back gives up its fence, if one of
+    /// them still waits for its fence.
+    fn first_fence_deadline(&self, passage: RelayGatePassage) -> Option<Instant> {
+        self.engagements
+            .values()
+            .filter(|engagement| engagement.hold.holds(passage))
+            .filter_map(RelayDispatchGateEngagement::fence_deadline)
+            .min()
+    }
+}
+
 impl RelayDispatchGateEngagement {
     fn fence_deadline(&self) -> Option<Instant> {
         match self.phase {
@@ -658,6 +710,23 @@ impl RelayDispatchGateLease {
         reason: impl Into<String>,
     ) -> Self {
         let generation = gate.engage_holding(deadline, reason, RelayDispatchGateHold::Producers);
+        Self { gate, generation }
+    }
+
+    /// Engages `gate` for reads of the state its relay keeps, and for nothing else: while the lease
+    /// lasts such a read finds nothing. The lease has no fence to wait for.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the caller supplies the gate reason or a delivery callback; local callback \
+                      bodies remain analyzed"
+        )
+    )]
+    pub(in crate::runtime) fn engage_state_reads(
+        gate: Arc<RelayDispatchGate>,
+        reason: impl Into<String>,
+    ) -> Self {
+        let generation = gate.engage_state_reads(reason);
         Self { gate, generation }
     }
 
@@ -767,6 +836,69 @@ mod gate_tests {
 
         assert!(!lease.wait_quiescent().await);
         assert!(!gate.is_closed());
+    }
+
+    #[nervix_primitives::test]
+    async fn a_swaps_hold_lets_reads_of_the_relays_state_go_on_until_it_holds_them_too() {
+        let gate = Arc::new(RelayDispatchGate::new());
+        let mut swap = engage(&gate, Instant::now() + Duration::from_secs(1), "node swap");
+        assert!(swap.wait_quiescent().await);
+        assert!(gate.is_engaged());
+        assert!(!gate.holds_state_reads());
+
+        let mut state_change = RelayDispatchGateLease::engage_state_reads(gate.clone(), "swap");
+        assert!(
+            state_change.wait_quiescent().await,
+            "a hold of reads alone waits for nothing"
+        );
+        assert!(gate.holds_state_reads());
+
+        drop(state_change);
+        gate.wait_state_reads_open().await;
+        assert!(!gate.holds_state_reads());
+        assert!(gate.is_engaged(), "the swap still holds producers");
+    }
+
+    #[nervix_primitives::test]
+    async fn a_hold_of_reads_alone_holds_back_nothing_that_dispatches() {
+        let gate = Arc::new(RelayDispatchGate::new());
+        let swap = engage(&gate, Instant::now() + Duration::from_secs(1), "node swap");
+        let _state_change = RelayDispatchGateLease::engage_state_reads(gate.clone(), "swap");
+        let dispatch = nervix_primitives::task::spawn({
+            let gate = gate.clone();
+            async move {
+                let _permit = gate.acquire_dispatch().await;
+            }
+        });
+        nervix_primitives::task::yield_now().await;
+        assert!(!dispatch.is_finished(), "the swap holds producers");
+
+        drop(swap);
+        nervix_primitives::time::timeout(Duration::from_secs(1), dispatch)
+            .await
+            .expect("the hold that is left should not keep a dispatch waiting")
+            .expect("dispatch task should join");
+        gate.wait_open().await;
+        gate.wait_hand_on_open().await;
+        assert!(gate.try_acquire_hand_on().is_some());
+        assert!(!gate.is_engaged());
+        assert!(gate.holds_state_reads());
+    }
+
+    #[nervix_primitives::test]
+    async fn a_hold_of_producers_holds_reads_of_the_relays_state_until_its_fence_expires() {
+        let gate = Arc::new(RelayDispatchGate::new());
+        let _permit = gate.acquire_dispatch().await;
+        let _drain = RelayDispatchGateLease::engage_producers(
+            gate.clone(),
+            Instant::now() + Duration::from_millis(10),
+            "coordinated drain",
+        );
+        assert!(gate.holds_state_reads());
+
+        gate.wait_state_reads_open().await;
+        assert!(!gate.holds_state_reads());
+        assert!(!gate.is_engaged());
     }
 
     #[nervix_primitives::test]
@@ -979,6 +1111,86 @@ impl<T> RelayConsumerSet<T> {
 #[derive(Clone, Copy)]
 pub(in crate::runtime) struct AllRelayConsumers;
 
+/// Which consumers a turn on a [`RelayFanout`] orders against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum RelayTurnScope {
+    /// Global consumers only (an unpartitioned relay or whole-relay broadcast).
+    All,
+    /// Global consumers plus one fixed partition audience.
+    Audience(RelayAudienceId),
+}
+
+impl RelayTurnScope {
+    /// Whether a publication in `self` delivers to a consumer belonging to `consumer_audience`.
+    const fn includes(self, consumer_audience: Option<RelayAudienceId>) -> bool {
+        match (self, consumer_audience) {
+            // Every publication delivers to global consumers.
+            (_, None) => true,
+            (Self::Audience(turn_audience), Some(audience)) => turn_audience.0 == audience.0,
+            (Self::All, Some(_)) => false,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct FanoutTurns {
+    next_ticket: u64,
+    /// Active turns in ascending ticket order, from before transport admission is acknowledged
+    /// (or the start of a local publication) until the batch has been pushed into every selected
+    /// consumer's queue or the turn is dropped.
+    active: BTreeMap<u64, RelayTurnScope>,
+}
+
+/// A publisher's place in line at a relay fan-out, taken before the receiving node confirms
+/// transport admission and held until the batch has been pushed into every selected consumer's
+/// queue. Dropping it early removes the turn and wakes later publishers.
+pub(in crate::runtime) struct RelayTurn<T> {
+    fanout: Arc<RelayFanout<T>>,
+    ticket: u64,
+}
+
+impl<T> fmt::Debug for RelayTurn<T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RelayTurn")
+            .field("ticket", &self.ticket)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T> Drop for RelayTurn<T> {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "every confirmed routed batch releases its turn once delivery finishes or \
+                      cancels"
+        )
+    )]
+    fn drop(&mut self) {
+        self.fanout.release_turn(self.ticket);
+    }
+}
+
+struct BorrowedRelayTurn<'fanout, T> {
+    fanout: &'fanout RelayFanout<T>,
+    ticket: u64,
+}
+
+impl<T> Drop for BorrowedRelayTurn<'_, T> {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "every local relay publication releases its turn once delivery finishes or \
+                      cancels"
+        )
+    )]
+    fn drop(&mut self) {
+        self.fanout.release_turn(self.ticket);
+    }
+}
+
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -989,11 +1201,16 @@ pub(in crate::runtime) struct AllRelayConsumers;
 )]
 pub(in crate::runtime) trait RelayConsumerSelection<T>: Copy {
     fn select(self, registrations: &RelayConsumerSet<T>) -> &[Arc<RelayConsumerQueue<T>>];
+    fn turn_scope(self) -> RelayTurnScope;
 }
 
 impl<T> RelayConsumerSelection<T> for AllRelayConsumers {
     fn select(self, registrations: &RelayConsumerSet<T>) -> &[Arc<RelayConsumerQueue<T>>] {
         &registrations.global
+    }
+
+    fn turn_scope(self) -> RelayTurnScope {
+        RelayTurnScope::All
     }
 }
 
@@ -1008,6 +1225,10 @@ impl<T> RelayConsumerSelection<T> for RelayAudienceId {
             .get(&self)
             .assured("an audience remains installed until its fan-out ends")
             .publication
+    }
+
+    fn turn_scope(self) -> RelayTurnScope {
+        RelayTurnScope::Audience(self)
     }
 }
 
@@ -1031,9 +1252,12 @@ struct RelayFanout<T> {
     /// is admitted, and when the publisher's comes first the consumer's acquires it and reads this
     /// count raised, so it wakes the publisher.
     waiting_publishers: AtomicUsize,
-    /// Wakes waiting publishers when a consumer frees admission, capacity changes, or a consumer
-    /// leaves.
+    /// Wakes waiting publishers when a consumer frees admission, capacity changes, a turn ends,
+    /// or a consumer leaves.
     admission: Notify,
+    /// Active delivery turns in confirmation order. Always a leaf lock: never held across an
+    /// await and never nested with another lock or notification call.
+    turns: Mutex<FanoutTurns>,
 }
 
 /// One consumer's share of a relay fan-out.
@@ -1051,6 +1275,8 @@ pub(in crate::runtime) struct RelayConsumerQueue<T> {
     /// batch as done, and the batches delivered before the close go back to the departing
     /// consumer, which releases them.
     released_on_departure: AtomicBool,
+    /// Which fixed audience owns this consumer, or `None` for a common consumer.
+    audience: Option<RelayAudienceId>,
 }
 
 /// The consumers one publication selected that left the fan-out releasing their share as done, as
@@ -1178,13 +1404,19 @@ impl<T> RelayBroadcast<T> {
                 capacity: AtomicUsize::new(capacity.get()),
                 waiting_publishers: AtomicUsize::new(0),
                 admission: Notify::new(),
+                turns: Mutex::new(FanoutTurns::default()),
             }),
         }
     }
 
+    /// Takes a turn for a future whole-relay publication before transport admission is confirmed.
+    pub(in crate::runtime) fn take_turn(&self) -> RelayTurn<T> {
+        RelayFanout::take_owned_turn(&self.fanout, RelayTurnScope::All)
+    }
+
     /// Adds a consumer that receives every batch whose publishing begins after this call.
     pub(crate) fn new_receiver(&self) -> RelayReceiver<T> {
-        let consumer = Arc::new(RelayConsumerQueue::new());
+        let consumer = Arc::new(RelayConsumerQueue::new(None));
         self.fanout.register(&consumer, None);
         RelayReceiver {
             consumer,
@@ -1295,7 +1527,7 @@ impl<T> RelayAudience<T> {
     }
 
     pub(in crate::runtime) fn new_receiver(&self) -> RelayReceiver<T> {
-        let consumer = Arc::new(RelayConsumerQueue::new());
+        let consumer = Arc::new(RelayConsumerQueue::new(Some(self.id)));
         self.fanout.register(&consumer, Some(self.id));
         if !self.fanout.audience_registration_is_live() {
             consumer.batches.close();
@@ -1304,6 +1536,12 @@ impl<T> RelayAudience<T> {
             consumer,
             fanout: self.fanout.clone(),
         }
+    }
+
+    /// Takes a turn for a future publication to this audience before transport admission is
+    /// confirmed.
+    pub(in crate::runtime) fn take_turn(&self) -> RelayTurn<T> {
+        RelayFanout::take_owned_turn(&self.fanout, RelayTurnScope::Audience(self.id))
     }
 
     pub(in crate::runtime) fn publication(&self) -> RelayPublication<'_, T, RelayAudienceId> {
@@ -1430,7 +1668,7 @@ impl<T: Clone, Selection: RelayConsumerSelection<T>> RelayPublication<'_, T, Sel
         let capacity = fanout.capacity.load(Ordering::Acquire);
         let mut first_full = None;
         for (index, consumer) in selected.iter().enumerate() {
-            if !consumer.try_admit(capacity) {
+            if fanout.has_pending_turn(consumer.audience) || !consumer.try_admit(capacity) {
                 first_full = Some(index);
                 break;
             }
@@ -1459,7 +1697,7 @@ impl<T: Clone, Selection: RelayConsumerSelection<T>> RelayPublication<'_, T, Sel
                 departures.count(consumer.departure());
                 continue;
             }
-            if !consumer.try_admit(capacity) {
+            if fanout.has_pending_turn(consumer.audience) || !consumer.try_admit(capacity) {
                 return Err(RelayTryBroadcast::Full);
             }
             admitted.consumers.push(consumer);
@@ -1472,15 +1710,48 @@ impl<T: Clone, Selection: RelayConsumerSelection<T>> RelayPublication<'_, T, Sel
         .map_err(|batch| RelayTryBroadcast::Closed(RelayFanoutClosed { batch }))
     }
 
-    /// Delivers `batch` to every consumer this publication counted.
+    /// Delivers `batch` to every consumer this publication counted, as [`Self::broadcast_with`]
+    /// does.
+    pub(in crate::runtime) fn broadcast(
+        self,
+        batch: T,
+    ) -> impl Future<Output = Result<RelayDepartures, RelayFanoutClosed<T>>> {
+        self.broadcast_with(|| batch)
+    }
+
+    /// Delivers the batch `build` makes to every consumer this publication counted.
     ///
     /// Waits while any of those consumers is at capacity. A consumer that leaves during the wait is
     /// skipped, and the batch comes back only when no consumer is left to take it. The answer
     /// counts the consumers that left releasing their share as done without taking the batch,
     /// whose shares the caller resolves.
-    pub(in crate::runtime) async fn broadcast(
+    ///
+    /// The batch is built once the wait is over. A publisher that gives the wait up has built
+    /// nothing, delivered nothing, and given back the room it had reserved.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies the batch it delivers; local callback \
+                                   bodies remain analyzed")
+    )]
+    pub(in crate::runtime) async fn broadcast_with(
         self,
-        batch: T,
+        build: impl FnOnce() -> T,
+    ) -> Result<RelayDepartures, RelayFanoutClosed<T>> {
+        self.broadcast_with_turn(None, build).await
+    }
+
+    /// Delivers the batch `build` makes to every consumer this publication counted, honouring a
+    /// pre-acquired [`RelayTurn`] (taken before transport admission was acknowledged) or taking a
+    /// new turn for the duration of this publication.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies the batch it delivers; local callback \
+                                   bodies remain analyzed")
+    )]
+    pub(in crate::runtime) async fn broadcast_with_turn(
+        self,
+        turn: Option<&RelayTurn<T>>,
+        build: impl FnOnce() -> T,
     ) -> Result<RelayDepartures, RelayFanoutClosed<T>> {
         let Self {
             fanout,
@@ -1488,10 +1759,28 @@ impl<T: Clone, Selection: RelayConsumerSelection<T>> RelayPublication<'_, T, Sel
             selection,
         } = self;
         let selected = selection.select(&consumers);
+        if selected.is_empty() {
+            return Err(RelayFanoutClosed { batch: build() });
+        }
+        let local_turn;
+        let ticket = match turn {
+            Some(pre_acquired) => {
+                debug_assert!(
+                    std::ptr::eq(Arc::as_ptr(&pre_acquired.fanout), fanout),
+                    "a relay turn must belong to the fan-out being published to"
+                );
+                pre_acquired.ticket
+            }
+            None => {
+                local_turn = fanout.take_borrowed_turn(selection.turn_scope());
+                local_turn.ticket
+            }
+        };
         let capacity = fanout.capacity.load(Ordering::Acquire);
         let mut first_full = None;
         for (index, consumer) in selected.iter().enumerate() {
-            if !consumer.try_admit(capacity) {
+            if !fanout.is_turn_at_front(ticket, consumer.audience) || !consumer.try_admit(capacity)
+            {
                 first_full = Some(index);
                 break;
             }
@@ -1499,14 +1788,14 @@ impl<T: Clone, Selection: RelayConsumerSelection<T>> RelayPublication<'_, T, Sel
         let Some(first_full) = first_full else {
             return RelayConsumerQueue::deliver_each(
                 selected.iter(),
-                batch,
+                build(),
                 RelayDepartures::default(),
             )
             .map_err(|batch| RelayFanoutClosed { batch });
         };
 
-        // A consumer is at capacity and the wait may be long, so the consumer list is held by
-        // reference count rather than through the short-lived load guard. Admissions already
+        // A consumer is at capacity or an earlier turn is still ahead, so the consumer list is held
+        // by reference count rather than through the short-lived load guard. Admissions already
         // reserved stay held while the remaining consumers are admitted in registration order.
         let consumers = Guard::into_inner(consumers);
         let (reserved, remaining) = selection.select(&consumers).split_at(first_full);
@@ -1516,14 +1805,18 @@ impl<T: Clone, Selection: RelayConsumerSelection<T>> RelayPublication<'_, T, Sel
         };
         let mut departures = RelayDepartures::default();
         for consumer in remaining {
-            if fanout.admit(consumer).await {
+            if fanout.admit_with_turn(consumer, ticket).await {
                 admitted.consumers.push(consumer);
             } else {
                 departures.count(consumer.departure());
             }
         }
-        RelayConsumerQueue::deliver_each(std::mem::take(&mut admitted.consumers), batch, departures)
-            .map_err(|batch| RelayFanoutClosed { batch })
+        RelayConsumerQueue::deliver_each(
+            std::mem::take(&mut admitted.consumers),
+            build(),
+            departures,
+        )
+        .map_err(|batch| RelayFanoutClosed { batch })
     }
 }
 
@@ -1544,6 +1837,79 @@ impl<T> RelayFanout<T> {
         self.capacity.fetch_add(0, Ordering::AcqRel) != 0
     }
 
+    fn allocate_turn(&self, scope: RelayTurnScope) -> u64 {
+        let mut turns = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "bounded leaf mutex assigns one monotonic turn ticket and inserts it; never nested \
+             and never held across an await",
+            self.turns.lock(),
+        );
+        let ticket = turns.next_ticket;
+        turns.next_ticket = ticket
+            .checked_add(1)
+            .assured("a relay fan-out cannot issue 2^64 turns on one node");
+        turns.active.insert(ticket, scope);
+        ticket
+    }
+
+    fn take_owned_turn(fanout: &Arc<Self>, scope: RelayTurnScope) -> RelayTurn<T> {
+        let ticket = fanout.allocate_turn(scope);
+        RelayTurn {
+            fanout: Arc::clone(fanout),
+            ticket,
+        }
+    }
+
+    fn take_borrowed_turn(&self, scope: RelayTurnScope) -> BorrowedRelayTurn<'_, T> {
+        let ticket = self.allocate_turn(scope);
+        BorrowedRelayTurn {
+            fanout: self,
+            ticket,
+        }
+    }
+
+    fn release_turn(&self, ticket: u64) {
+        let wake = {
+            let mut turns = nervix_primitives::expect_lint!(
+                nervix::sync_acquisition,
+                "bounded leaf mutex removes one finished turn before notifying waiters; never \
+                 nested and never held across an await",
+                self.turns.lock(),
+            );
+            let removed = turns.active.remove(&ticket).is_some();
+            removed && !turns.active.is_empty()
+        };
+        if wake {
+            self.admission.notify_waiters();
+        }
+    }
+
+    fn is_turn_at_front(&self, ticket: u64, consumer_audience: Option<RelayAudienceId>) -> bool {
+        let turns = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "bounded leaf mutex checks whether any earlier active turn shares this consumer's \
+             audience; never nested and never held across an await",
+            self.turns.lock(),
+        );
+        !turns
+            .active
+            .range(..ticket)
+            .any(|(_, scope)| scope.includes(consumer_audience))
+    }
+
+    fn has_pending_turn(&self, consumer_audience: Option<RelayAudienceId>) -> bool {
+        let turns = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "bounded leaf mutex checks whether any active turn targets this consumer's audience \
+             before fast-path admission; never nested and never held across an await",
+            self.turns.lock(),
+        );
+        turns
+            .active
+            .values()
+            .any(|scope| scope.includes(consumer_audience))
+    }
+
     /// Reserves one admission on `consumer`, waiting while it is at capacity.
     ///
     /// Returns `false` once the consumer has left the fan-out. The wait keeps every admission the
@@ -1559,6 +1925,32 @@ impl<T> RelayFanout<T> {
                 return false;
             }
             if consumer.try_admit_while_waiting(&wait, self.capacity.load(Ordering::Acquire)) {
+                return true;
+            }
+            admission.await;
+        }
+    }
+
+    /// Reserves one admission on `consumer` once `ticket` is at the front of the turn order for
+    /// `consumer` and `consumer` has capacity.
+    ///
+    /// Returns `false` once the consumer has left the fan-out. Because `admission.enable()` runs
+    /// before inspecting `self.turns`, any earlier turn that finishes afterwards acquires
+    /// `self.turns` after this check and calls `self.admission.notify_waiters()`, so this waiter
+    /// cannot miss its turn.
+    async fn admit_with_turn(&self, consumer: &RelayConsumerQueue<T>, ticket: u64) -> bool {
+        let wait = RelayAdmissionWait::begin(self);
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let admission = self.admission.notified();
+            tokio::pin!(admission);
+            admission.as_mut().enable();
+            if consumer.batches.is_closed() {
+                return false;
+            }
+            if self.is_turn_at_front(ticket, consumer.audience)
+                && consumer.try_admit_while_waiting(&wait, self.capacity.load(Ordering::Acquire))
+            {
                 return true;
             }
             admission.await;
@@ -1594,12 +1986,13 @@ impl<T> RelayFanout<T> {
 }
 
 impl<T> RelayConsumerQueue<T> {
-    fn new() -> Self {
+    fn new(audience: Option<RelayAudienceId>) -> Self {
         Self {
             batches: ConcurrentQueue::unbounded(),
             admitted: AtomicUsize::new(0),
             delivered: AtomicWaker::new(),
             released_on_departure: AtomicBool::new(false),
+            audience,
         }
     }
 
@@ -2248,6 +2641,42 @@ mod tests {
         assert_eq!(returned.batch, 8);
     }
 
+    /// Whoever builds a batch for a publication attaches acknowledgement shares to it, so one that
+    /// is given up while it waits must not have built it, and leaves the room it had to others.
+    #[nervix_primitives::test]
+    async fn a_publication_given_up_while_it_waits_for_room_builds_nothing_and_keeps_no_room() {
+        let channel = RelayBroadcast::with_capacity(capacity(1));
+        let mut full = channel.new_receiver();
+        let mut empty = channel.new_receiver();
+        channel
+            .broadcast(1)
+            .await
+            .assured("both consumers have room");
+        assert_eq!(empty.try_recv(), RelayTryRecv::Batch(1));
+
+        let mut built = false;
+        {
+            let publication = channel.publication().broadcast_with(|| {
+                built = true;
+                2
+            });
+            tokio::pin!(publication);
+            assert!(futures_util::poll!(publication.as_mut()).is_pending());
+        }
+        assert!(
+            !built,
+            "the batch is built only once every consumer has room"
+        );
+
+        assert_eq!(full.try_recv(), RelayTryRecv::Batch(1));
+        channel
+            .broadcast(3)
+            .await
+            .assured("both consumers have their room again");
+        assert_eq!(full.try_recv(), RelayTryRecv::Batch(3));
+        assert_eq!(empty.try_recv(), RelayTryRecv::Batch(3));
+    }
+
     #[nervix_primitives::test]
     async fn dropping_the_fanout_closes_receivers_after_they_drain() {
         let channel = RelayBroadcast::with_capacity(capacity(2));
@@ -2410,6 +2839,109 @@ mod tests {
             assert_eq!(receiver.recv().await, Some(expected));
         }
         assert_eq!(channel.len(), 0);
+    }
+
+    #[nervix_primitives::test]
+    async fn pre_acquired_turns_deliver_in_turn_order_while_consumer_is_full_or_open() {
+        let channel = RelayBroadcast::with_capacity(capacity(1));
+        let mut receiver = channel.new_receiver();
+
+        // Fill the single slot with batch 0.
+        channel.broadcast(0).await.assured("consumer has room");
+
+        // Take two turns before either publication reaches the queue (as two owners confirmed
+        // before and after a relay move do).
+        let first_turn = channel.take_turn();
+        let second_turn = channel.take_turn();
+
+        // Free the slot, then poll the later turn first: it must wait for the earlier turn even
+        // though the consumer now has room.
+        assert_eq!(receiver.try_recv(), RelayTryRecv::Batch(0));
+        let third_pub = channel.broadcast(3);
+        tokio::pin!(third_pub);
+        {
+            let second_pub = channel
+                .publication()
+                .broadcast_with_turn(Some(&second_turn), || 2);
+            tokio::pin!(second_pub);
+            assert!(
+                futures_util::poll!(second_pub.as_mut()).is_pending(),
+                "a later turn must wait for an earlier turn even when the queue has room"
+            );
+
+            // An unconfirmed local broadcast racing behind both turns also waits.
+            assert!(futures_util::poll!(third_pub.as_mut()).is_pending());
+
+            // Deliver the earlier turn and release it.
+            channel
+                .publication()
+                .broadcast_with_turn(Some(&first_turn), || 1)
+                .await
+                .assured("the first turn enters the free slot");
+            drop(first_turn);
+
+            assert_eq!(receiver.try_recv(), RelayTryRecv::Batch(1));
+            second_pub
+                .await
+                .assured("the second turn enters once the first finishes and room opens");
+        }
+        drop(second_turn);
+
+        assert_eq!(receiver.try_recv(), RelayTryRecv::Batch(2));
+        third_pub
+            .await
+            .assured("the local broadcast enters after both earlier turns");
+        assert_eq!(receiver.try_recv(), RelayTryRecv::Batch(3));
+    }
+
+    #[nervix_primitives::test]
+    async fn dropping_an_earlier_turn_wakes_and_admits_the_next_turn() {
+        let channel = RelayBroadcast::with_capacity(capacity(1));
+        let mut receiver = channel.new_receiver();
+
+        let abandoned = channel.take_turn();
+        let follower = channel.take_turn();
+        {
+            let delivery = channel
+                .publication()
+                .broadcast_with_turn(Some(&follower), || 42);
+            tokio::pin!(delivery);
+            assert!(futures_util::poll!(delivery.as_mut()).is_pending());
+
+            drop(abandoned);
+            delivery
+                .await
+                .assured("dropping the earlier turn unblocks the follower");
+        }
+        drop(follower);
+        assert_eq!(receiver.try_recv(), RelayTryRecv::Batch(42));
+    }
+
+    #[nervix_primitives::test]
+    async fn audience_turns_do_not_block_unrelated_audiences_on_dedicated_consumers() {
+        let channel = RelayBroadcast::with_capacity(capacity(1));
+        let audience_a = channel.new_audience().assured("first audience");
+        let audience_b = channel.new_audience().assured("second audience");
+        let mut dedicated_a = audience_a.new_receiver();
+        let mut dedicated_b = audience_b.new_receiver();
+
+        let held_a = audience_a.take_turn();
+        let turn_b = audience_b.take_turn();
+        audience_b
+            .publication()
+            .broadcast_with_turn(Some(&turn_b), || 200)
+            .await
+            .assured("audience B is not blocked by an active turn on unrelated audience A");
+        drop(turn_b);
+        assert_eq!(dedicated_b.try_recv(), RelayTryRecv::Batch(200));
+
+        audience_a
+            .publication()
+            .broadcast_with_turn(Some(&held_a), || 100)
+            .await
+            .assured("audience A delivers when ready");
+        drop(held_a);
+        assert_eq!(dedicated_a.try_recv(), RelayTryRecv::Batch(100));
     }
 }
 

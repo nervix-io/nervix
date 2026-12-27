@@ -22,11 +22,14 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use meticulous::ResultExt as _;
+use std::num::NonZeroU32;
+
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_model_harness::{
     InvariantId,
     loom::{explore, spawn},
 };
+use nervix_models::{ClientProcessingFailure, ClientRowResult, ClientSubmissionOutcome};
 use nervix_primitives::sync::{Arc, atomic::Ordering};
 
 use super::{AckConfirmationReading, AckRootTracker, AckSet, RootCounts};
@@ -36,6 +39,8 @@ const CONFIRMED_AFTER_RESOLVED: InvariantId =
     InvariantId::new("runtime.acknowledgement.confirmed-after-resolved");
 const ANSWERED_BEFORE_LET_GO: InvariantId =
     InvariantId::new("runtime.acknowledgement.answered-before-let-go");
+const CLIENT_ROWS_BEFORE_COMPLETION: InvariantId =
+    InvariantId::new("runtime.acknowledgement.client-rows-before-completion");
 
 /// The source confirms a root as soon as it resolved. The reading takes the confirmed total first,
 /// so one that counts the confirmation has to count the resolution too: it refuses the pair itself
@@ -91,5 +96,40 @@ fn loom_a_reader_that_finds_a_rows_holder_at_rest_finds_the_answer_on_its_way() 
         }
         // The source confirms the row only now, after both sides are done.
         drop(completion);
+    });
+}
+
+#[test]
+fn loom_a_completed_batch_has_already_published_its_rejected_row() {
+    explore(CLIENT_ROWS_BEFORE_COMPLETION, || {
+        let (root, _completion) = AckSet::tracked_root(Arc::new(AckRootTracker::default()));
+        let rows =
+            root.attach_client_batch(NonZeroU32::new(2).assured("the model tracks two rows"));
+        let [first, second]: [AckSet; 2] = rows
+            .row_sets()
+            .try_into()
+            .assured("the graph receives one share per row");
+        root.ack_success();
+
+        let rejecting = spawn(move || first.no_ack("the first row was rejected"));
+        second.ack_success();
+        // The pending count is the completion witness. The join must not publish the rejected
+        // row to this reader before it observes the root.
+        if root.parts().0[0].is_resolved() {
+            assert_eq!(
+                rows.completed(),
+                ClientSubmissionOutcome::from_row_results(
+                    [
+                        Some(ClientRowResult::failed(ClientProcessingFailure::Rejected)),
+                        None,
+                    ]
+                    .into_iter()
+                ),
+                "a completed batch lost its published row rejection",
+            );
+        }
+        rejecting
+            .join()
+            .assured("the modeled row resolver finishes");
     });
 }

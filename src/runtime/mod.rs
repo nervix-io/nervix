@@ -187,7 +187,7 @@ use crate::{
         PulsarIngestorStartPlan, PulsarTopicIngestorStartPlan, RabbitMqIngestorStartPlan,
         RabbitMqQueueIngestorStartPlan, RedisIngestorStartPlan, RedisPubSubIngestorStartPlan,
         ReingestorInputPlan, ReingestorPlan, SqsIngestorStartPlan, SqsQueueIngestorStartPlan,
-        SwapStopOrder, SyslogIngestorStartPlan, SyslogListenerIngestorStartPlan,
+        SwapStopStage, SyslogIngestorStartPlan, SyslogListenerIngestorStartPlan,
         TransportInputPlan, WasmModulePlan, WebsocketsConnectionIngestorStartPlan,
         WebsocketsEndpointIngestorStartPlan, WebsocketsIngestorStartPlan, ZeroMqIngestorStartPlan,
         ZeroMqPullIngestorStartPlan,
@@ -226,6 +226,7 @@ mod branch_runtime;
 #[doc(hidden)]
 pub mod branch_table_benchmark;
 mod capacity_attempt;
+mod claimed_key_forgets;
 mod claimed_lifecycle;
 mod client_emitter;
 mod client_ingestor;
@@ -300,6 +301,8 @@ mod inferencer_state_inspection;
 pub(crate) use inferencer_archive::CapturedInferencer;
 #[cfg(test)]
 mod held_memory_tests;
+#[cfg(test)]
+mod idle_branch_memory_tests;
 mod ingest_decoding;
 mod ingest_group;
 mod ingest_metadata;
@@ -311,6 +314,8 @@ mod ingestion_time;
 mod ingestor_quiesce;
 mod ingestor_start;
 mod ingestors;
+#[cfg(test)]
+mod installed_revision_fixtures;
 mod internal_batch;
 mod internal_batch_packing;
 mod internal_batch_payloads;
@@ -322,6 +327,7 @@ mod local_drain;
 mod local_save;
 mod lookup_hash_map;
 mod lookup_loading;
+mod lost_owners;
 mod lsm_sequence;
 mod materialized_partition_moves;
 mod materialized_read;
@@ -356,6 +362,7 @@ mod ownership_handoff_error;
 mod parametrizer_partition;
 mod partition_claims;
 mod partition_holdings;
+mod partition_key_handover;
 mod partition_key_offers;
 mod partition_retirement;
 mod planning;
@@ -380,14 +387,17 @@ mod reconnect_backoff;
 mod record_metadata;
 mod reingestor;
 mod relay_batch;
+mod relay_batch_delivery;
+mod relay_batch_parts;
 mod relay_boundary;
 mod relay_channel;
+mod relay_delivery_charge;
 mod relay_held_messages;
 mod relay_interaction;
 #[cfg(feature = "benchmarks")]
 #[doc(hidden)]
 pub mod relay_interaction_benchmark;
-mod relay_memory_hold;
+mod relay_owner_order;
 mod relay_processor_node;
 mod relay_refusal;
 mod relay_repartition;
@@ -398,11 +408,13 @@ mod relay_subscription;
 mod relay_transit;
 mod remote_ack_owner;
 mod remote_ack_registrar;
+mod remote_ack_watcher;
 mod remote_dispatch;
 mod remote_unit_watch;
 mod reorderer;
 mod reorderer_state;
 mod replicated_branch_state;
+mod required_wait_queue;
 mod resources;
 #[cfg(feature = "testing")]
 #[doc(hidden)]
@@ -419,6 +431,7 @@ mod schedule_apply;
 mod snapshot_staging;
 pub(crate) mod state_inspection_exchange;
 mod state_inspection_read;
+mod state_left_behind;
 pub(crate) mod state_row_update;
 pub(crate) mod state_table_filter;
 pub(crate) mod state_table_read;
@@ -479,12 +492,13 @@ pub(crate) use branch_key_order::BranchKeyOrder;
 use branch_lifecycle_state::{BranchLifecycleCheckpoint, ReplicatedBranchLifecycle};
 use branch_listing::{ContinuedCopy, ListConfirmation, ListedLifetime, UnitBranchLists};
 use branch_lru_state::{
-    BranchLruSnapshotError, decode_branch_lru_snapshot, encode_branch_lru_snapshot,
+    BranchLruSnapshotError, ClaimedCopy, ListedBranch, StoredBranch, StoredLifecycle,
+    StoredTransition, decode_branch_lru_snapshot, encode_branch_lru_snapshot,
 };
 use branch_runtime::{
-    BranchRuntime, BranchRuntimeMetrics, IngestorRouteRuntime, MaterializedBatchWaitContext,
-    MaterializedDomainHandles, PendingMaterializedBatch, RouteStop, branch_lru_placement,
-    flush_branch_junction, persist_branch_lru_snapshot, publish_branch_lru_snapshot,
+    BranchRuntime, BranchRuntimeMetrics, IngestorRouteRuntime, MaterializedDomainHandles,
+    PendingMaterializedBatch, RouteStop, branch_lru_placement, flush_branch_junction,
+    persist_branch_lru_snapshot, publish_branch_lru_snapshot,
 };
 use capacity_attempt::AttemptProgress;
 #[cfg(test)]
@@ -527,6 +541,8 @@ use domain_execution::{
     DomainExecution, DomainRoutingError, DomainRoutingSnapshot, MessageErrorCounters,
     ObservedDomainTick, RelayUnitRef, RuntimeDomainState,
 };
+#[cfg(all(test, feature = "shuttle"))]
+pub(crate) use domain_stop::ShuttleStoppingEmitter;
 use emitter_buffer::{
     DeliveredAcknowledgements, EmitterBatchBuffer, EmitterBufferedMessages, EmitterHeldMessages,
     EmitterPublication, EmitterPublishBatch, ErrorRouteInputs, PublishReport, RouteSourceRows,
@@ -726,10 +742,11 @@ use reingestor::{
 };
 use relay_batch::build_stream_record_batch_preserving_acks;
 use relay_boundary::{
-    BranchRelayDispatchGateLease, ConcreteRelayRuntime, ConcreteRelayRuntimeBuild, OwnerDelivery,
-    OwnerEntry, RelayBoundaryBuilder, RelayBoundaryFanout, RelayBoundaryFanoutMap,
-    RelayBoundaryServices, RelayOutboundSlot, RelayOwnerRoutes, RelayOwnerTask, RelayRuntimeFanIn,
-    RemoteRuntimeConsumer, addressable_count,
+    BranchRelayDispatchGateLease, ConcreteRelayRuntime, ConcreteRelayRuntimeBuild,
+    LostOwnerHandoffGuard, OwnerDelivery, OwnerEntry, RelayBoundaryBuilder, RelayBoundaryFanout,
+    RelayBoundaryFanoutMap, RelayBoundaryServices, RelayOutboundSlot, RelayOwnerRoutes,
+    RelayOwnerTask, RelayRuntimeFanIn, RemoteRuntimeConsumer, UnplacedRuntimeConsumers,
+    addressable_count,
 };
 pub(in crate::runtime) use relay_channel::{
     OwnedRelayDispatchPermit, RelayDispatchGate, RelayDispatchGateHold, RelayDispatchGateLease,
@@ -739,15 +756,16 @@ use relay_interaction::{
     RelayInteraction, RelayInteractionCommand, RelayInteractionEvent, RelayInteractionFailure,
     RelayInteractionInput,
 };
+use relay_owner_order::{RelayOwnerHandOn, RelayOwnerOrder};
 use relay_processor_node::RelayProcessorError;
 pub(in crate::runtime) use relay_refusal::{RelayDispatchResult, RelayRefusal, RelayRejection};
 use relay_state_task::{RelayStateTask, RelayStateTaskSpec};
 use relay_transit::{
-    RelayAdmissions, RelayOwnerAdmission, RelayOwnerBatchCompletion, RelayReceivedAdmission,
-    RelayTransit,
+    RelayAdmissions, RelayDeferredAdmission, RelayOwnerAdmission, RelayOwnerBatchCompletion,
+    RelayOwnerSend, RelayReceivedAdmission, RelayTransit,
 };
 use remote_ack_owner::RemoteDispatchRegistry;
-use remote_dispatch::{RemoteAckStorage, RemoteDispatcher, SharedRemoteAckTiming};
+use remote_dispatch::{RemoteDispatcher, SharedRemoteAckTiming};
 use reorderer::{
     HeldRowsCopy, ReordererFlushContext, ResumedRowTarget, RowKey, flush_branch_reorderer_output,
 };
@@ -765,7 +783,7 @@ pub(crate) use snapshot_staging::{
 use state_replication::{
     ActivatedRuntimeStateHandoff, CheckpointWriter, PreparedForcedRuntimeStateRecovery,
     PreparedRuntimeStateHandoff, PreparedRuntimeStateSnapshot, PublishedBranchState,
-    RestorableBranchLifecycle, ResumedCopy,
+    ReplicaAcknowledgementGates, RestorableBranchLifecycle, ResumedCopy,
 };
 pub(in crate::runtime) use state_store::{
     ForcedRuntimeStateRecoveryAuthorization, ForcedRuntimeStateRecoveryIdentity,
@@ -790,9 +808,9 @@ use test_fixtures::{
     named, nonzero_capacity, offloaded_route_program, offloaded_vm_settings, paced_domain_state,
     parametrized_by, parametrizer_model, planned_entrypoints_for_test, processor_parametrized_by,
     publish_state_identity, publish_test_relay_routing, quiesce_test_batch, receiving_relay,
-    row_value, runtime_with_dns, scheduled_model, scheduled_statement,
-    scheduled_unit_without_reads, single_unit_base, single_unit_target, string_branch_key,
-    tenant_parametrizer_schedule, test_correlation_key_plan, test_domain_clock,
+    row_value, runtime_with_dns, scheduled_model, scheduled_statement, scheduled_statements,
+    scheduled_unit_without_reads, single_unit_base, single_unit_target, staying_unit,
+    string_branch_key, tenant_parametrizer_schedule, test_correlation_key_plan, test_domain_clock,
     test_domain_clock_authority, test_event_relays, test_execution_revision,
     test_ingestor_quiesce_control, test_inherited_key_plan, test_junction, test_key_declaration,
     test_key_plan, test_named_parametrization, test_optional_schema, test_parametrization,
@@ -809,7 +827,10 @@ use test_fixtures::{
 pub(crate) use test_fixtures::{FilledCpuPlace, RecordInMotion, single_worker_executor};
 #[cfg(all(test, feature = "shuttle"))]
 pub(crate) use test_fixtures::{RowHolder, let_the_raced_work_go_on, picked};
-pub(in crate::runtime) use unit_course::{BranchCourse, OwedResults, UnitCourse};
+pub(in crate::runtime) use unit_course::{
+    BranchCourse, OwedResults, ProvisionalCourse, UnitCourse,
+};
+use unit_tenure::UnitTenure;
 pub(in crate::runtime) use vm_compile::{
     CompiledEmitterFilterMapProgram, CompiledParametrizationProgram, EmitterHeaders, KeyPartErrors,
     KeyProjectionKind, MaterializedFieldInterest, MaterializedLookupKeyMode,
@@ -892,6 +913,8 @@ use crate::registry::{PlannedModel, parametrized_node_specs_from_models};
 )]
 pub(crate) mod report_observer;
 mod unit_course;
+mod unit_tenure;
+mod units_taken_away;
 mod vm_compile;
 mod vm_input;
 mod wasm_checkpoint;

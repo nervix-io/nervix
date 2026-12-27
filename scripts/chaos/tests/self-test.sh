@@ -666,6 +666,7 @@ CHAOS_BINDING_IMAGE="${test_image_id}" \
 CHAOS_POSTGRES_IMAGE="${chaos_postgres_image}" \
 CHAOS_ENDPOINT_DIR="${tmp_dir}" \
 CHAOS_ANSWERS_DIR="${tmp_dir}" \
+CHAOS_RETRY_DIR="${tmp_dir}" \
 CHAOS_LIFE_LOAD_FILE="${expected}" \
 CHAOS_LIFE_LOAD_INTERVAL_MS="500" \
 CHAOS_SUBSCRIBED_LOAD_FILE="${expected}" \
@@ -679,9 +680,9 @@ CHAOS_NODE_1_ADDRESS="10.213.7.11" \
 CHAOS_NODE_2_ADDRESS="10.213.7.12" \
 CHAOS_NODE_3_ADDRESS="10.213.7.13" \
     docker compose -f "${chaos_dir}/compose.yaml" --profile tools --profile three-node --profile rolling \
-    --profile stateful --profile paced --profile endpoints --profile paused-endpoint \
+    --profile stateful --profile paced --profile endpoints --profile paused-endpoint --profile late-switch \
     --profile stopped-requests --profile kept-connections --profile hostname-handover \
-    --profile lifetimes --profile paused-subscriber --profile events --profile stopped-poll \
+    --profile lifetimes --profile paused-subscriber --profile events --profile stopped-poll --profile stopped-retry \
     --profile credential-renewal config --format json \
     >"${compose_json}"
 
@@ -711,12 +712,15 @@ jq -e --arg image "${placeholder_image}" \
     and .services["endpoint-load"].labels["io.nervix.chaos.role"] == "load"
     and .services["endpoint-websocket"].labels["io.nervix.chaos.role"] == "load"
     and .services["paused-endpoint-load"].labels["io.nervix.chaos.role"] == "load"
+    and .services["late-switch-load"].labels["io.nervix.chaos.role"] == "load"
+    and .services["late-switch-repeat"].labels["io.nervix.chaos.role"] == "load"
     and .services["stopped-requests-load"].labels["io.nervix.chaos.role"] == "load"
     and .services["kept-connections-load"].labels["io.nervix.chaos.role"] == "load"
     and .services["hostname-handover-held-load"].labels["io.nervix.chaos.role"] == "load"
     and .services["hostname-handover-connected-load"].labels["io.nervix.chaos.role"] == "load"
     and .services.prometheus.labels["io.nervix.chaos.role"] == "load"
     and ([.services["endpoint-load"], .services["endpoint-websocket"], .services["paused-endpoint-load"],
+          .services["late-switch-load"], .services["late-switch-repeat"],
           .services["stopped-requests-load"], .services["kept-connections-load"],
           .services["hostname-handover-held-load"], .services["hostname-handover-connected-load"],
           .services.prometheus]
@@ -751,11 +755,12 @@ jq -e --arg nervix "${placeholder_image}" \
         == [$kcat, $kcat, $kcat, $kcat, $kcat, $kcat]
     and [.services.probe.image, .services.observer.image] == [$probe, $probe]
     and [.services["endpoint-load"].image, .services["endpoint-websocket"].image,
-         .services["paused-endpoint-load"].image, .services["stopped-requests-load"].image,
+         .services["paused-endpoint-load"].image, .services["late-switch-load"].image,
+         .services["late-switch-repeat"].image, .services["stopped-requests-load"].image,
          .services["kept-connections-load"].image, .services["hostname-handover-held-load"].image,
          .services["hostname-handover-connected-load"].image, .services.prometheus.image,
          .services["certificate-probe"].image]
-        == [$python, $python, $python, $python, $python, $python, $python, $python, $python]
+        == [$python, $python, $python, $python, $python, $python, $python, $python, $python, $python, $python]
     and .services.postgres.image == $postgres
     and ([.services[].image] | all(. == $nervix or . == $kafka or . == $kcat or . == $probe or . == $python or . == $postgres))
 ' "${compose_json}" >/dev/null || fail "Compose does not start every tool service from its pinned image"
@@ -801,6 +806,7 @@ CHAOS_ICEBERG_CATALOG_IMAGE="${chaos_iceberg_catalog_image}" \
 CHAOS_STORAGE_DIR="${tmp_dir}/storage" \
 CHAOS_ENDPOINT_DIR="${tmp_dir}" \
 CHAOS_ANSWERS_DIR="${tmp_dir}" \
+CHAOS_RETRY_DIR="${tmp_dir}" \
 CHAOS_ENDPOINT_INTERVAL_MS="250" \
 CHAOS_STATE_LOAD_FILE="${expected}" \
 CHAOS_STATE_LOAD_INTERVAL_MS="1000" \
@@ -868,6 +874,7 @@ CHAOS_BINDING_IMAGE="${test_image_id}" \
 CHAOS_POSTGRES_IMAGE="${chaos_postgres_image}" \
 CHAOS_ENDPOINT_DIR="${tmp_dir}" \
 CHAOS_ANSWERS_DIR="${tmp_dir}" \
+CHAOS_RETRY_DIR="${tmp_dir}" \
 CHAOS_ENDPOINT_INTERVAL_MS="250" \
 CHAOS_STATE_LOAD_FILE="${expected}" \
 CHAOS_STATE_LOAD_INTERVAL_MS="1000" \
@@ -1107,20 +1114,33 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/wasm-reset-owner-loss-self-test.sh"
 "${script_dir}/replaced-owner-self-test.sh"
 "${script_dir}/returned-replica-self-test.sh"
+"${script_dir}/restarted-replica-self-test.sh"
 "${script_dir}/replaced-state-self-test.sh"
 "${script_dir}/held-rows-self-test.sh"
+"${script_dir}/resumed-owner-self-test.sh"
+"${script_dir}/lost-relay-owner-self-test.sh"
+"${script_dir}/moved-relay-order-self-test.sh"
 "${script_dir}/relocated-chain-self-test.sh"
 "${script_dir}/moved-timers-self-test.sh"
+"${script_dir}/unplaced-reader-self-test.sh"
 "${script_dir}/observed-handoff-self-test.sh"
 "${script_dir}/moved-partition-self-test.sh"
 "${script_dir}/moved-rows-self-test.sh"
 "${script_dir}/interrupted-copy-self-test.sh"
+"${script_dir}/stale-claim-self-test.sh"
+"${script_dir}/interrupted-takeover-self-test.sh"
+"${script_dir}/long-catalog-self-test.sh"
 "${script_dir}/traded-keys-self-test.sh"
 "${script_dir}/new-keys-self-test.sh"
+"${script_dir}/late-switch-self-test.sh"
+"${script_dir}/grown-topic-self-test.sh"
+"${script_dir}/reset-moving-keys-self-test.sh"
 "${script_dir}/backup-moving-keys-self-test.sh"
 "${script_dir}/paused-endpoint-self-test.sh"
 "${script_dir}/stopped-requests-self-test.sh"
 "${script_dir}/stopped-confirmations-self-test.sh"
+"${script_dir}/stopped-timers-self-test.sh"
+"${script_dir}/stopped-retry-self-test.sh"
 "${script_dir}/iceberg-commit-drop-self-test.sh"
 "${script_dir}/paused-subscriber-self-test.sh"
 "${script_dir}/state-defaults-self-test.sh"
@@ -1130,6 +1150,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/crowded-relays-self-test.sh"
 "${script_dir}/many-rows-self-test.sh"
 "${script_dir}/crowded-links-self-test.sh"
+"${script_dir}/crowded-sender-self-test.sh"
 "${script_dir}/hostname-handover-self-test.sh"
 "${script_dir}/backup-fault-self-test.sh"
 "${script_dir}/restore-self-test.sh"

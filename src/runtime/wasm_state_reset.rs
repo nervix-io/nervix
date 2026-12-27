@@ -134,8 +134,12 @@ pub(super) struct PreparedWasmStateReset {
     pub(super) scope: WasmStateResetScope,
     pub(super) published: bool,
     /// The branches whose fresh guests have not started, in the order the reset reached them. The
-    /// commit takes each one out as it starts it, so a reset applied again starts none twice.
+    /// commit takes each one out as it starts it, so a reset applied again starts none twice. Until
+    /// then the unit keeps the key of each branch the reset stopped, as one that changes.
     pub(super) unstarted: VecDeque<PreparedWasmStateResetBranch>,
+    /// Whether the unit committed the reset. A reset that found no branch here has nothing left to
+    /// start either, and still replaces guest state until this node applied its publication.
+    pub(super) committed: bool,
 }
 
 impl PreparedWasmStateReset {
@@ -147,10 +151,25 @@ impl PreparedWasmStateReset {
         &self.request == request && self.scope == scope
     }
 
-    /// Whether the reset keeps branches out of their unit, which a lifecycle taken now would leave
-    /// out too.
-    pub(super) fn keeps_branches_out(&self) -> bool {
-        !self.unstarted.is_empty()
+    /// The scope whose guest state the reset is still replacing in its unit, until the unit
+    /// committed it.
+    pub(super) fn uncommitted_scope(&self) -> Option<WasmStateResetScope> {
+        if self.committed {
+            return None;
+        }
+        Some(self.scope)
+    }
+
+    /// What the branches handed over that the reset stopped and has not started again, for a unit
+    /// that is handed over itself.
+    pub(super) fn into_handoffs(self) -> Vec<ProcessorBranchHandoff> {
+        let mut handoffs = Vec::with_capacity(self.unstarted.len());
+        for branch in self.unstarted {
+            if let Some(previous) = branch.previous {
+                handoffs.push(previous);
+            }
+        }
+        handoffs
     }
 }
 

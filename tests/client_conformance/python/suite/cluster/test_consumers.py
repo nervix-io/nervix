@@ -109,7 +109,10 @@ def test_a_rejected_delivery_is_handled_by_the_emitters_error_policy(
         assert settlement == nx.Settlement.CONFIRMED
         # ANCHOR_END: reject
         outcome = producer.rejoin(submission, cancel=deadline())
-        assert outcome.failure == nx.ProcessingFailure.REJECTED
+        assert outcome.row_count == 1
+        assert [(entry.row, entry.result) for entry in outcome.incomplete] == [
+            (0, nx.SubmissionRowResult.REJECTED),
+        ]
 
 
 def test_a_consumer_wait_ends_at_its_deadline_and_by_cancellation(

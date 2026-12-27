@@ -141,8 +141,9 @@ def test_every_submission_outcome_class_reads_its_cause(cluster: Cluster, sessio
             print(refused.refusal, refused.message)
             if refused.refusal == nx.SubmissionRefusal.INVALID_BATCH:
                 print(refused.defect)
-        elif refused.result == nx.SubmissionResult.PROCESSING_FAILED:
-            print(refused.failure)
+        elif refused.result == nx.SubmissionResult.ROW_OUTCOMES:
+            for entry in refused.incomplete:
+                print(entry.row, entry.result, entry.message)
         elif refused.result == nx.SubmissionResult.OUTCOME_UNKNOWN:
             print(refused.uncertainty)
         # ANCHOR_END: outcome_classes
@@ -154,15 +155,19 @@ def test_every_submission_outcome_class_reads_its_cause(cluster: Cluster, sessio
         rejected = producer.submit(build(producer.schema, [Row(122)]))
         next_of(consumer, [122]).reject("refused by the application", cancel=deadline())
         failed = producer.rejoin(rejected, cancel=deadline())
-        assert failed.result == nx.SubmissionResult.PROCESSING_FAILED
-        assert failed.failure == nx.ProcessingFailure.REJECTED
+        assert failed.result == nx.SubmissionResult.ROW_OUTCOMES
+        assert failed.row_count == 1
+        assert [(entry.row, entry.result) for entry in failed.incomplete] == [
+            (0, nx.SubmissionRowResult.REJECTED),
+        ]
+        assert failed.incomplete[0].message
         # A cause an outcome's class does not carry is not read.
         with pytest.raises(nx.TypeMismatchError):
             failed.refusal
         with pytest.raises(nx.TypeMismatchError):
             failed.uncertainty
-        with pytest.raises(nx.TypeMismatchError):
-            refused.failure
+        assert refused.incomplete == []
+        assert refused.row_count is None
 
 
 def test_a_submission_let_go_is_no_longer_held(cluster: Cluster, session: nx.Session) -> None:

@@ -272,6 +272,46 @@ fn offered_client_key_literals_complete_the_config_grammar() {
 }
 
 #[test]
+fn offered_emitter_property_keywords_complete_the_properties_grammar() {
+    let grammar = Grammar::Client;
+    let materializer = Materializer::new();
+    for (prefix, suffix) in [
+        (
+            "CREATE RABBITMQ QUEUE EMITTER nx_emitter FROM nx_relay TO nx_client QUEUE 'orders' \
+             MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND ENCODE USING \
+             nx_codec PROPERTIES {",
+            "FLUSH IMMEDIATE;",
+        ),
+        (
+            "CREATE MQTT TOPIC EMITTER nx_emitter FROM nx_relay TO nx_client TOPIC 'orders' QOS 1 \
+             MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING \
+             nx_codec PROPERTIES {",
+            "FLUSH IMMEDIATE;",
+        ),
+    ] {
+        let suggestions = grammar.suggest(prefix);
+        assert!(!suggestions.is_empty(), "{prefix}");
+        for label in suggestions {
+            assert_eq!(
+                SuggestionClass::classify(&label),
+                Some(SuggestionClass::Keyword),
+                "{label}"
+            );
+            let key = materializer
+                .materialize(&label, 0)
+                .expect("declared property keyword materializes");
+            assert_eq!(key.text, label);
+            let statement = format!("{prefix} {} = 'nx_value' }} {suffix}", key.text);
+            assert_eq!(
+                grammar.parse(&statement),
+                ParseOutcome::Accepted,
+                "{statement}"
+            );
+        }
+    }
+}
+
+#[test]
 fn repeated_label_keys_are_distinct_literals_that_complete_the_metadata_grammar() {
     let materializer = Materializer::new();
     let first = materializer

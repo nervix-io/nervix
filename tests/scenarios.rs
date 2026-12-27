@@ -326,6 +326,7 @@ mod rabbitmq_no_ack_window;
 mod rabbitmq_properties;
 mod redis_tls;
 mod relay_partitions;
+mod replica_refusals;
 mod restarted_voter;
 mod runtime_settings;
 mod schedule_records;
@@ -13236,6 +13237,71 @@ async fn given_node_has_unreadable_generated_column_wasm_processor_fixture_resou
 }
 
 #[given(
+    expr = "node {string} has a WASM fixture emitting prices for two outputs in resource \
+            directory {string}"
+)]
+async fn given_node_has_decimal_output_wasm_processor_fixture(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    placeholder: String,
+) {
+    use arrow_array::Decimal128Array;
+
+    let price_type = ArrowDataType::Decimal128(5, 2);
+    let audit_type = ArrowDataType::Decimal128(6, 2);
+    let schema = StdArc::new(ArrowSchema::new(vec![
+        ArrowField::new("", price_type.clone(), false),
+        ArrowField::new("", audit_type.clone(), false),
+    ]));
+    let prices = Decimal128Array::from(vec![1_999, 100_000]).with_data_type(price_type);
+    let audit = Decimal128Array::from(vec![2_599, 100_000]).with_data_type(audit_type);
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![StdArc::new(prices), StdArc::new(audit)],
+    )
+    .expect("Arrow accepts the overflowing coefficient in the first generated column");
+    let mut writer =
+        StreamWriter::try_new(Vec::new(), &schema).expect("the generated column stream must open");
+    writer.write(&batch).expect("the guest must emit its batch");
+    let stream = writer.into_inner().expect("the stream must close");
+    // One input produces both rows at both destinations. Each output holds its share until that
+    // row arrives or its destination handles the validation error.
+    let source = WasmAckToken(1);
+    let sidecar = WasmAckSidecar {
+        rows: vec![
+            WasmOutputRow {
+                tokens: vec![source],
+                source_token: Some(source),
+            };
+            2
+        ],
+        ..WasmAckSidecar::default()
+    };
+    let output = WasmEnvelope::output(
+        stream,
+        vec![
+            WasmRoutedOutput::new(
+                "prices",
+                vec![WasmOutputColumnRef::generated(0)],
+                sidecar.clone(),
+            ),
+            WasmRoutedOutput::new(
+                "audited_prices",
+                vec![WasmOutputColumnRef::generated(1)],
+                sidecar,
+            ),
+        ],
+    );
+    place_generated_wasm_processor_fixture(
+        world,
+        &node_id,
+        &placeholder,
+        static_wasm_output_fixture(&output),
+    )
+    .await;
+}
+
+#[given(
     expr = "node {string} has a WASM fixture returning an uninitialized column to relay {string} \
             in resource directory {string}"
 )]
@@ -13785,7 +13851,7 @@ fn unreadable_generated_column_wasm_fixture(
     defect: GeneratedColumnDefect,
 ) -> Vec<u8> {
     let generated_arrow_ipc_batch = defect.stream();
-    let encoded = WasmEnvelope::output(
+    let envelope = WasmEnvelope::output(
         generated_arrow_ipc_batch,
         vec![WasmRoutedOutput::new(
             output_relay,
@@ -13795,9 +13861,15 @@ fn unreadable_generated_column_wasm_fixture(
                 ..WasmAckSidecar::default()
             },
         )],
-    )
-    .encode()
-    .expect("the WASM output fixture must encode");
+    );
+    static_wasm_output_fixture(&envelope)
+}
+
+/// Emits a prepared output once per guest callback.
+fn static_wasm_output_fixture(envelope: &WasmEnvelope) -> Vec<u8> {
+    let encoded = envelope
+        .encode()
+        .expect("the WASM output fixture must encode");
     let encoded_wat = encoded
         .iter()
         .map(|byte| format!("\\{byte:02x}"))
@@ -15983,6 +16055,60 @@ fn when_background_reconciliation_is_released(world: &mut ScenarioWorld, node_id
         .release_background_reconciliation_hold(&crate::common::cluster::node_name(&node_id));
 }
 
+#[given(expr = "the stop of domain {string} holds at its settle step on node {string}")]
+fn given_stop_holds_at_settle_on_node(world: &mut ScenarioWorld, domain: String, node_id: String) {
+    let domain = expand_placeholders(world, &domain);
+    let domain = nervix_models::DomainName::try_from(domain.as_str())
+        .assured("the scenario domain is an identifier-shaped name");
+    let node_id = expand_placeholders(world, &node_id);
+    world.fault_injection.pause_domain_question_on(
+        crate::common::cluster::node_name(&node_id),
+        domain,
+        nervix_server::HeldDomainQuestion::StopDrain(
+            nervix_interconnect::domain_stop::StopDrainStep::Settle,
+        ),
+    );
+}
+
+#[then(expr = "the stop of domain {string} reaches its settle hold on node {string}")]
+async fn then_stop_reaches_settle_hold_on_node(
+    world: &mut ScenarioWorld,
+    domain: String,
+    node_id: String,
+) {
+    let domain = expand_placeholders(world, &domain);
+    let domain = nervix_models::DomainName::try_from(domain.as_str())
+        .assured("the scenario domain is an identifier-shaped name");
+    let node_id = expand_placeholders(world, &node_id);
+    nervix_primitives::time::timeout(
+        Duration::from_secs(60),
+        world.fault_injection.wait_for_domain_question_pause(
+            &crate::common::cluster::node_name(&node_id),
+            &domain,
+            nervix_server::HeldDomainQuestion::StopDrain(
+                nervix_interconnect::domain_stop::StopDrainStep::Settle,
+            ),
+        ),
+    )
+    .await
+    .expect("the stop did not reach its settle hold");
+}
+
+#[when(expr = "the stop of domain {string} settles on node {string}")]
+fn when_stop_settle_hold_is_released(world: &mut ScenarioWorld, domain: String, node_id: String) {
+    let domain = expand_placeholders(world, &domain);
+    let domain = nervix_models::DomainName::try_from(domain.as_str())
+        .assured("the scenario domain is an identifier-shaped name");
+    let node_id = expand_placeholders(world, &node_id);
+    world.fault_injection.release_domain_question_pause(
+        &crate::common::cluster::node_name(&node_id),
+        &domain,
+        nervix_server::HeldDomainQuestion::StopDrain(
+            nervix_interconnect::domain_stop::StopDrainStep::Settle,
+        ),
+    );
+}
+
 /// Holds the next runtime installation every node begins. A held installation keeps its node's
 /// installation sequence, so no later installation on that node proceeds until it is released.
 #[when("runtime installation on every node is paused")]
@@ -16370,6 +16496,42 @@ fn then_link_broke_under_request(world: &mut ScenarioWorld, node_id: String, req
         ),
         "no node broke its link to node '{node_id}' under a {request}, as the scenario armed"
     );
+}
+
+#[when(expr = "the next state transfer on node {string} pauses after its first chunk")]
+fn when_state_transfer_pauses_after_first_chunk(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .pause_state_transfer_after_first_chunk_on(crate::common::cluster::node_name(&node_id));
+}
+
+#[then(expr = "within {string} the state transfer pause on node {string} is reached")]
+async fn then_state_transfer_pause_is_reached(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node_id: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let bound = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    nervix_primitives::time::timeout(
+        bound,
+        world
+            .fault_injection
+            .wait_for_state_transfer_chunk_pause(&crate::common::cluster::node_name(&node_id)),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("node '{node_id}' did not reach its state transfer pause within {duration}")
+    });
+}
+
+#[when(expr = "the state transfer pause on node {string} is released")]
+fn when_state_transfer_pause_is_released(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .release_state_transfer_chunk_pause(&crate::common::cluster::node_name(&node_id));
 }
 
 #[then(expr = "node {string} refused a subscription interest visibility check")]
@@ -17958,6 +18120,8 @@ fn held_command_write(name: &str) -> nervix_consensus::CommandWrite {
     match name {
         "admission" => nervix_consensus::CommandWrite::Admission,
         "outcome" => nervix_consensus::CommandWrite::Finalization,
+        "WASM reset publication" => nervix_consensus::CommandWrite::WasmResetPublication,
+        "WASM reset readiness" => nervix_consensus::CommandWrite::WasmResetReadiness,
         _ => panic!("undeclared command write {name}"),
     }
 }
@@ -19347,6 +19511,14 @@ async fn when_remote_relay_branch_admission_pause_is_released(
 async fn given_remote_relay_dispatch_pause(world: &mut ScenarioWorld, domain: String) {
     let domain = expand_placeholders(world, &domain);
     world.fault_injection.pause_remote_relay_dispatch(domain);
+}
+
+#[given(expr = "the next admitted remote relay dispatch for domain {string} is paused")]
+async fn given_next_remote_relay_dispatch_pause(world: &mut ScenarioWorld, domain: String) {
+    let domain = expand_placeholders(world, &domain);
+    world
+        .fault_injection
+        .pause_next_remote_relay_dispatch(domain);
 }
 
 #[then(expr = "the admitted remote relay dispatch pause for domain {string} is reached")]
@@ -27226,52 +27398,6 @@ async fn then_restoring_window_processor_receives_drained_input(
     });
 }
 
-/// The window processor's next claim of a moved key stops once the key's holder released it and
-/// before the claiming unit installs its state, wherever that unit runs.
-#[when(expr = "the next partition install of window processor {string} is held")]
-async fn when_window_processor_partition_install_is_held(
-    world: &mut ScenarioWorld,
-    processor: String,
-) {
-    let processor = window_processor_ref(world, &processor);
-    world
-        .fault_injection
-        .pause_processor_partition_install(processor);
-}
-
-#[then(
-    expr = "within {string} the partition install of window processor {string} reaches its hold"
-)]
-async fn then_window_processor_partition_install_reaches_its_hold(
-    world: &mut ScenarioWorld,
-    duration: String,
-    processor: String,
-) {
-    let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
-    let processor = window_processor_ref(world, &processor);
-    nervix_primitives::time::timeout(
-        duration,
-        world
-            .fault_injection
-            .wait_for_processor_partition_install(&processor),
-    )
-    .await
-    .unwrap_or_else(|_| {
-        panic!("the partition install of {processor:?} did not reach its hold within {duration:?}")
-    });
-}
-
-#[when(expr = "the held partition install of window processor {string} is released")]
-async fn when_held_window_processor_partition_install_is_released(
-    world: &mut ScenarioWorld,
-    processor: String,
-) {
-    let processor = window_processor_ref(world, &processor);
-    world
-        .fault_injection
-        .release_processor_partition_install(&processor);
-}
-
 /// Hold every byte of `class` memory on every node but `room`, so a charge that needs more room
 /// than that waits until the scenario releases the hold.
 fn hold_memory_on_every_node(
@@ -33787,6 +33913,35 @@ impl ReportedTakeover {
     }
 }
 
+/// The guest state of this scheduled unit must continue from the former owner. A different unit's
+/// status line may say `unverified` even when this guest actually reset.
+#[then(
+    expr = "within {string} node {string} eventually reports scheduled {string} {string} taken \
+            over from {string} without resetting"
+)]
+async fn then_within_duration_node_eventually_reports_scheduled_takeover_without_reset(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node_id: String,
+    kind: String,
+    name: String,
+    source: String,
+) {
+    let takeover = ReportedTakeover::new(world, &duration, &node_id, [&kind, &name], &source);
+    takeover
+        .fields(
+            world,
+            "with state_recovery=unverified and no reset",
+            |fields| {
+                fields
+                    .iter()
+                    .any(|field| field == "state_recovery=unverified")
+                    && ReportedTakeover::resets(fields).is_empty()
+            },
+        )
+        .await;
+}
+
 /// Waits until the scheduled unit's `SHOW CLUSTER STATUS` line reports that its failover from the
 /// lost owner reset its state and names `reset`, one `component:cause` entry, among the resets.
 #[then(
@@ -39047,6 +39202,141 @@ async fn assert_empty_prometheus_exposition(
         );
         let body = response.bytes().await.expect("the scrape body can be read");
         assert!(body.is_empty(), "{node} answered with {body:?}");
+    }
+}
+
+async fn scrape_all_nodes_prometheus_exposition(
+    world: &ScenarioWorld,
+    host: &str,
+    path: &str,
+) -> Vec<(String, String)> {
+    let mut results = Vec::new();
+    for node in world.cluster().node_ids() {
+        let response = world
+            .cluster()
+            .request_endpoint(&node, reqwest::Method::GET, host, path, None)
+            .await
+            .unwrap_or_else(|error| panic!("could not scrape {node}: {error}"));
+        assert_eq!(response.status(), reqwest::StatusCode::OK, "{node}");
+        assert_eq!(
+            response.headers()[reqwest::header::CONTENT_TYPE],
+            "text/plain; version=0.0.4; charset=utf-8",
+            "{node}"
+        );
+        let body = response.text().await.expect("the scrape body is UTF-8");
+        results.push((node, body));
+    }
+    results
+}
+
+#[then(
+    expr = "within {string} exactly one node serves Prometheus exposition lines for host {string} \
+            path {string} and all other nodes serve empty exposition"
+)]
+async fn then_exactly_one_node_serves_prometheus_exposition(
+    world: &mut ScenarioWorld,
+    timeout: String,
+    host: String,
+    path: String,
+    #[step] step: &Step,
+) {
+    let duration = parse_duration_text(&timeout).expect("valid timeout duration");
+    let deadline = Instant::now() + duration;
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let expected: Vec<String> = expand_placeholders(world, docstring(step))
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    loop {
+        let scrapes = scrape_all_nodes_prometheus_exposition(world, &host, &path).await;
+        let non_empty: Vec<&(String, String)> = scrapes
+            .iter()
+            .filter(|(_, body)| !body.is_empty())
+            .collect();
+        if non_empty.len() == 1
+            && expected
+                .iter()
+                .all(|line| non_empty[0].1.lines().any(|actual| actual == line))
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Prometheus exposition for host '{host}' path '{path}' did not match within \
+             {timeout}; expected single non-empty owner with {expected:?}, got {scrapes:?}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[then(
+    expr = "within {string} the Prometheus exposition across all nodes for host {string} path \
+            {string} serves each series on one owning node"
+)]
+async fn then_prometheus_exposition_across_nodes_serves_each_series_once(
+    world: &mut ScenarioWorld,
+    timeout: String,
+    host: String,
+    path: String,
+    #[step] step: &Step,
+) {
+    let duration = parse_duration_text(&timeout).expect("valid timeout duration");
+    let deadline = Instant::now() + duration;
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let expected: Vec<String> = expand_placeholders(world, docstring(step))
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    loop {
+        let scrapes = scrape_all_nodes_prometheus_exposition(world, &host, &path).await;
+        let all_matched = expected.iter().all(|line| {
+            let matches = scrapes
+                .iter()
+                .filter(|(_, body)| body.lines().any(|actual| actual == line))
+                .count();
+            if line.starts_with('#') {
+                matches >= 1
+            } else {
+                matches == 1
+            }
+        });
+        if all_matched {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Prometheus exposition across nodes for host '{host}' path '{path}' did not match \
+             within {timeout}; expected {expected:?}, got {scrapes:?}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[then(
+    expr = "the Prometheus exposition across all nodes for host {string} path {string} does not \
+            contain {string}"
+)]
+async fn then_prometheus_exposition_does_not_contain(
+    world: &mut ScenarioWorld,
+    host: String,
+    path: String,
+    forbidden: String,
+) {
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let forbidden = expand_placeholders(world, &forbidden);
+    let scrapes = scrape_all_nodes_prometheus_exposition(world, &host, &path).await;
+    for (node, body) in scrapes {
+        assert!(
+            !body.contains(&forbidden),
+            "node '{node}' unexpectedly exposed '{forbidden}' in:\n{body}"
+        );
     }
 }
 

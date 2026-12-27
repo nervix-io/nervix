@@ -113,7 +113,7 @@ impl Arbitrary<'_> {
     /// one for every entity.
     pub fn emitter_instances_of(&mut self, kind: EmitterEntityKind) -> EmitterInstances {
         let single = matches!(
-            kind.capabilities().instancing,
+            EmitterEntityCapabilities::of(kind).instancing,
             EmitterInstancingCapability::Single { .. }
         );
         if single && self.domain == Domain::Plexus {
@@ -137,9 +137,10 @@ impl Arbitrary<'_> {
     /// envelope, which a stored form must carry back, so its domain draws every clause kind and
     /// properties of any name.
     pub fn emitter_envelope_of(&mut self, kind: EmitterEntityKind) -> EmitterEnvelope {
-        let declared = kind.capabilities();
+        let declared = EmitterEntityCapabilities::of(kind);
+        let properties = defined_names(kind.connector()).properties_for(kind);
         if self.domain == Domain::Plexus {
-            return self.emitter_envelope(declared.envelope, declared.properties);
+            return self.emitter_envelope(declared.envelope, properties);
         }
         let clauses = EnvelopeClauseKind::iter().collect::<Vec<_>>();
         let mut envelope = self.emitter_envelope(&clauses, &[]);
@@ -366,24 +367,38 @@ impl Arbitrary<'_> {
                 }))
             }
             EmitterEntityKind::Otel(OtelEmitterEntity::Logs) => {
+                let fields = defined_names(ConnectorKind::Otel)
+                    .values_for(kind)
+                    .assured("OTEL LOGS declares its closed VALUES")
+                    .shapes[0]
+                    .fields;
                 EmitterEntity::from(OtelLogsEmitter {
                     mode: self.otel_logs_publication(),
                     client: self.name(),
-                    mappings: self.otel_mappings(OTEL_LOG_VALUE_FIELDS, false),
+                    mappings: self.otel_mappings(fields, false),
                 })
             }
             EmitterEntityKind::Otel(OtelEmitterEntity::Traces) => {
+                let fields = defined_names(ConnectorKind::Otel)
+                    .values_for(kind)
+                    .assured("OTEL TRACES declares its closed VALUES")
+                    .shapes[0]
+                    .fields;
                 EmitterEntity::from(OtelTracesEmitter {
                     mode: self.otel_traces_publication(),
                     client: self.name(),
-                    mappings: self.otel_mappings(OTEL_TRACE_VALUE_FIELDS, false),
+                    mappings: self.otel_mappings(fields, false),
                 })
             }
             EmitterEntityKind::Otel(OtelEmitterEntity::Metrics) => {
                 let metric = self.otel_metric();
+                let shapes = defined_names(ConnectorKind::Otel)
+                    .values_for(kind)
+                    .assured("OTEL METRICS declares its closed VALUES")
+                    .shapes;
                 let fields = match metric.kind {
-                    OtelMetricKind::Gauge | OtelMetricKind::Sum { .. } => OTEL_NUMBER_VALUE_FIELDS,
-                    OtelMetricKind::Histogram { .. } => OTEL_HISTOGRAM_VALUE_FIELDS,
+                    OtelMetricKind::Gauge | OtelMetricKind::Sum { .. } => shapes[0].fields,
+                    OtelMetricKind::Histogram { .. } => shapes[1].fields,
                 };
                 let mappings = self.otel_mappings(fields, metric.kind.is_delta());
                 EmitterEntity::from(OtelMetricsEmitter {
@@ -459,11 +474,99 @@ impl Arbitrary<'_> {
                     max_commit_size: self.payload_size_limit(),
                 }))
             }
+            EmitterEntityKind::Prometheus(PrometheusEmitterEntity::Exposition) => {
+                let labels = if self.entropy.flag() {
+                    self.prometheus_label_mappings(1)
+                } else {
+                    Vec::new()
+                };
+                EmitterEntity::Prometheus(PrometheusEmitter::Exposition(
+                    PrometheusExpositionEmitter {
+                        endpoint: self.name(),
+                        metric: self.prometheus_exposition_metric(),
+                        max_series: NonZeroU64::new(self.entropy.boundary_biased(1..=u64::MAX))
+                            .verified("the range above starts at one"),
+                        values: vec![EmitterValueMapping {
+                            column: "value".to_owned(),
+                            expression: self.expression(),
+                        }],
+                        labels,
+                    },
+                ))
+            }
         }
     }
 
+    /// A Prometheus exposition metric declaration: name, optional non-empty help, and kind.
+    pub fn prometheus_exposition_metric(&mut self) -> PrometheusExpositionMetric {
+        let help = if self.entropy.flag() {
+            let mut text = self.string();
+            if self.domain == Domain::Plexus && text.is_empty() {
+                text.push('h');
+            }
+            Some(text)
+        } else {
+            None
+        };
+        let kind = match self.entropy.byte() % 3 {
+            0 => PrometheusMetricKind::Counter,
+            1 => PrometheusMetricKind::Gauge,
+            _ => PrometheusMetricKind::Histogram {
+                buckets: self.prometheus_histogram_buckets(),
+            },
+        };
+        PrometheusExpositionMetric {
+            name: self.prometheus_metric_name(),
+            help,
+            kind,
+        }
+    }
+
+    /// One to six strictly increasing finite Prometheus histogram bucket upper bounds.
+    pub fn prometheus_histogram_buckets(&mut self) -> PrometheusHistogramBuckets {
+        let palette = [
+            -10.0_f64, -0.5, 0.0, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+            100.0, 1e6,
+        ];
+        let count = (usize::from(self.entropy.byte()) % 6) + 1;
+        let mut selected = BTreeSet::new();
+        for _ in 0..count {
+            let index = usize::from(self.entropy.byte()) % palette.len();
+            selected.insert(index);
+        }
+        let bounds: Vec<f64> = selected.into_iter().map(|index| palette[index]).collect();
+        PrometheusHistogramBuckets::parse(bounds)
+            .assured("distinct palette indices yield strictly increasing finite bounds")
+    }
+
+    /// At least `minimum` Prometheus label mappings with valid, distinct label names.
+    pub fn prometheus_label_mappings(&mut self, minimum: usize) -> Vec<EmitterValueMapping> {
+        let count = self.bounded_count(minimum);
+        let mut seen = BTreeSet::new();
+        let mut mappings = Vec::with_capacity(count);
+        for index in 0..count {
+            let mut column = self.prometheus_label_name().as_str().to_owned();
+            if !seen.insert(column.clone()) {
+                let mut suffix = index;
+                loop {
+                    let candidate = format!("label_{suffix}");
+                    if seen.insert(candidate.clone()) {
+                        column = candidate;
+                        break;
+                    }
+                    suffix += 1;
+                }
+            }
+            mappings.push(EmitterValueMapping {
+                column,
+                expression: self.expression(),
+            });
+        }
+        mappings
+    }
+
     /// The mappings every OTEL signal shares, with an optional instrumentation scope.
-    fn otel_mappings(&mut self, fields: &[OtelValueField], delta: bool) -> OtelMappings {
+    fn otel_mappings(&mut self, fields: &[ClosedValueField], delta: bool) -> OtelMappings {
         let mut values = Vec::new();
         for field in fields {
             if field.presence.is_required(delta) || self.entropy.flag() {
@@ -669,7 +772,10 @@ macro_rules! publication_generators {
                 let mut policy = $arbitrary.entropy.pick(policies);
                 let declaration = <$Entity as EmitterDeclaration>::CAPABILITIES.lost_in_flight;
                 if let LostInFlightDeclaration::Partial(partial) = declaration
-                    && partial.modes.contains(&policy.publishing().kind())
+                    && policy
+                        .publishing()
+                        .kind()
+                        .is_some_and(|kind| partial.modes.contains(&kind))
                 {
                     let action = match partial.transports {
                         LostInFlightTransports::Any => {

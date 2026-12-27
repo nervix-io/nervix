@@ -297,6 +297,9 @@ fn claim_through_hold_and_partition(run: ScenarioRun) -> Result<(), SimulationEr
                                                 },
                                             )
                                         }
+                                        PartitionTransitionRequest::Takeover { .. } => {
+                                            panic!("a holder asks this of its claimant")
+                                        }
                                     };
                                     PartitionTransitionResponse { result: Ok(answer) }
                                 }

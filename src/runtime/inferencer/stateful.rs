@@ -178,7 +178,13 @@ struct CarriedInitial(Arc<PreparedInitial>);
 
 impl CarriedInitial {
     fn new(initial: &Arc<PreparedInitial>) -> Self {
-        let mut users = initial.users.lock();
+        let mut users = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one short leaf lock updates the shared initial generation refcount and held-memory \
+             resize when a branch restores or resets to INITIALIZE, without nesting another lock \
+             or awaiting",
+            initial.users.lock(),
+        );
         users.generations = users
             .generations
             .checked_add(1)
@@ -242,7 +248,7 @@ impl NativeGeneration {
     }
 
     /// The successor a model run produced, one validated state output per `STATE` entry.
-    pub(super) fn from_successors(tensors: Vec<DynValue>) -> Self {
+    pub(in crate::runtime) fn from_successors(tensors: Vec<DynValue>) -> Self {
         Self {
             tensors: GenerationTensors::Owned(tensors),
             held: None,
@@ -362,6 +368,13 @@ impl NativeGeneration {
 /// branch's snapshots, replicas, handoffs and inspection read them from.
 pub(in crate::runtime) struct CarriedState {
     generation: Arc<NativeGeneration>,
+    /// The revision's prepared `INITIALIZE` generation, reused when an operator deletes a branch's
+    /// carried record so the branch's next accepted message starts from `INITIALIZE` again.
+    initial: Arc<PreparedInitial>,
+    /// Whether this branch currently holds a carried record (from restore, a model call, or an
+    /// operator `UPDATE`), as opposed to an unpopulated or deleted state waiting for its next
+    /// accepted message to initialize.
+    has_record: bool,
     publication: Arc<ReplicatedInferencerState>,
     incarnation: u64,
     snapshot_bytes: u64,
@@ -411,6 +424,8 @@ impl CarriedState {
         metrics.initialized(restored);
         Self {
             generation,
+            initial: prepared.initial.clone(),
+            has_record: restored,
             publication,
             incarnation,
             snapshot_bytes,
@@ -420,6 +435,12 @@ impl CarriedState {
 
     pub(in crate::runtime) fn generation(&self) -> Arc<NativeGeneration> {
         self.generation.clone()
+    }
+
+    /// The carried record this branch holds for state-table operations, or `None` when the branch
+    /// has not populated one yet or an operator deleted it.
+    pub(in crate::runtime) fn carried_record(&self) -> Option<Arc<NativeGeneration>> {
+        self.has_record.then(|| self.generation.clone())
     }
 
     pub(in crate::runtime) fn publication(&self) -> &Arc<ReplicatedInferencerState> {
@@ -434,6 +455,42 @@ impl CarriedState {
     /// generation.
     pub(super) fn install(&mut self, successor: Arc<NativeGeneration>) {
         self.generation = successor;
+        self.has_record = true;
+    }
+
+    /// Remove this branch's carried record (unless a newer generation replaced `expected`) and
+    /// publish `None`, so the branch's next accepted message starts from `INITIALIZE`. Returns 1
+    /// when a carried record was removed, 0 otherwise.
+    pub(in crate::runtime) fn clear(&mut self, expected: Option<&Arc<NativeGeneration>>) -> u64 {
+        if !self.has_record {
+            return 0;
+        }
+        if let Some(expected) = expected
+            && !Arc::ptr_eq(&self.generation, expected)
+        {
+            return 0;
+        }
+        self.has_record = false;
+        self.generation = Arc::new(NativeGeneration::carry_initial(&self.initial));
+        self.publication.publish(None);
+        1
+    }
+
+    /// Replace this branch's carried record with `replacement` when it still holds `expected`, and
+    /// publish the new generation. Returns 1 when replaced, 0 when a newer generation or deletion
+    /// intervened.
+    pub(in crate::runtime) fn replace(
+        &mut self,
+        expected: &Arc<NativeGeneration>,
+        replacement: Arc<NativeGeneration>,
+    ) -> u64 {
+        if !self.has_record || !Arc::ptr_eq(&self.generation, expected) {
+            return 0;
+        }
+        self.generation = replacement;
+        self.has_record = true;
+        self.publish();
+        1
     }
 
     /// The lifetime of the branch key this branch belongs to.
@@ -470,9 +527,13 @@ impl CarriedState {
     }
 
     /// Publish the carried generation for a checkpoint that a handoff or a backup cut asks for. A
-    /// branch that left tensors a later incarnation published as they were, and so has published
-    /// none of its own since, publishes nothing over them.
+    /// branch without a carried record (fresh or cleared by `DELETE`) keeps its `None` publication
+    /// intact. A branch that left tensors a later incarnation published as they were, and so has
+    /// published none of its own since, publishes nothing over them.
     pub(in crate::runtime) fn checkpoint(&self) {
+        if !self.has_record {
+            return;
+        }
         if let Some(published) = self.published_lifetime()
             && self.lifetime().sees(published) == PublishedLifetime::Later
         {

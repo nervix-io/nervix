@@ -21,6 +21,7 @@ use nervix_connector::{
     BackoffHint, BackoffHintSource, BodyChunk, BoundedBody, EmitterWriteError, EmitterWriteResult,
     HeldBytes, HeldLine,
 };
+use nervix_connector_otel_declarations::COMPRESSION_GZIP;
 use nervix_models::OTEL_EXPORT_RESPONSE_BYTES;
 use prost::bytes::{BufMut as _, Bytes};
 use reqwest::{
@@ -269,7 +270,7 @@ impl OtelTransport {
             .headers(headers.clone())
             .header(CONTENT_TYPE, OTLP_PROTOBUF_CONTENT_TYPE);
         if compression == OtelCompression::Gzip {
-            request = request.header(CONTENT_ENCODING, "gzip");
+            request = request.header(CONTENT_ENCODING, COMPRESSION_GZIP);
         }
         let response = match request.body(body).send().await {
             Ok(response) => response,

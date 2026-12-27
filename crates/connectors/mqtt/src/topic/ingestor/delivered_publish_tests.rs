@@ -22,7 +22,10 @@ use nervix_connector::{
     IngestMessageHeaders as _, IngestorMessage as _, RetainedIngestHeaders, RetainedIngestMetadata,
     RetainedIngestMetadataValue as Value,
 };
-use nervix_models::{ClientConfigEntry, IngestorEntityKind, MqttClientConfig, MqttIngestorEntity};
+use nervix_models::{
+    ClientConfigEntry, IngestorEntityCapabilities, IngestorEntityKind, MqttClientConfig,
+    MqttIngestorEntity,
+};
 use rumqttc::{AckMode, Packet, Publish, PublishProperties, QoS};
 
 use super::super::{MqttTopicIngestorMessage, driver::IngestorPacket};
@@ -75,9 +78,9 @@ fn headers(message: &MqttTopicIngestorMessage) -> Vec<(String, String)> {
 
 /// Every value holds its field's declared type, field by field in declared order, or is absent.
 fn assert_fits_the_declaration(row: &[Value]) {
-    let declared = IngestorEntityKind::Mqtt(MqttIngestorEntity::Topic)
-        .capabilities()
-        .metadata;
+    let declared =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Mqtt(MqttIngestorEntity::Topic))
+            .metadata;
     assert_eq!(row.len(), declared.fields().len());
     for (value, field) in row.iter().zip(declared.fields()) {
         if let Some(ty) = value.ty() {

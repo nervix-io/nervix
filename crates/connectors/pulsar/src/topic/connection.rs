@@ -31,13 +31,16 @@ use std::{fmt, num::NonZeroU32, time::Duration};
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use nervix_connector::{
-    ClientReceiveLimitExceeded, ClientReceiveStop, OfflineClientConfigError,
-    RustlsClientConfigProvider, ServerCertificateTrust, client_config_value, client_tls_paths,
-    optional_bool_client_config_value, optional_client_config_value,
+    ClientConfigReader, ClientConfigReaderExt as _, ClientReceiveLimitExceeded, ClientReceiveStop,
+    OfflineClientConfigError, RustlsClientConfigProvider, ServerCertificateTrust, client_tls_paths,
+};
+use nervix_connector_pulsar_declarations::{
+    ADDR, AUTH_TOKEN, MAX_MESSAGE_SIZE, PULSAR_TLS_SCHEME, PulsarDeclarations,
+    TLS_ALLOW_INSECURE_CONNECTION, TLS_HOSTNAME_VERIFICATION_ENABLED,
 };
 use nervix_models::{
     ClientConfigEntry, ConnectorKind, ConnectorOutcome, ExternalOutcomeDeclaration,
-    ExternalResponseCode, PULSAR_MAX_MESSAGE_SIZE_KEY,
+    ExternalResponseCode,
 };
 use pulsar::{
     Authentication, ConnectionRetryOptions, Error as PulsarError, OperationRetryOptions, Pulsar,
@@ -53,10 +56,6 @@ use url::Url;
 
 use super::outbound_capacity;
 
-const PULSAR: ConnectorKind = ConnectorKind::Pulsar;
-
-/// The address scheme of a TLS connection to a broker, under which the TLS keys mean something.
-const TLS_SCHEME: &str = "pulsar+ssl";
 /// The method a broker authenticates a token under.
 const TOKEN_AUTHENTICATION: &str = "token";
 /// The method a broker authenticates a client certificate under. The certificate itself is the
@@ -191,7 +190,7 @@ impl PulsarClientError {
 #[derive(Debug, Error)]
 #[error(
     "'{key}' must be a positive byte count of at most {maximum}",
-    key = PULSAR_MAX_MESSAGE_SIZE_KEY,
+    key = MAX_MESSAGE_SIZE.name,
     maximum = u32::MAX
 )]
 pub struct PulsarReceiveSizeError;
@@ -199,9 +198,10 @@ pub struct PulsarReceiveSizeError;
 /// The largest message, in bytes, a client's connections take from a broker: its required
 /// `max_message_size`, which the driver's frame lengths and announced sizes count in.
 pub(super) fn receive_size(
-    config: &[ClientConfigEntry],
+    reader: ClientConfigReader<'_>,
 ) -> error_stack::Result<NonZeroU32, PulsarReceiveSizeError> {
-    let value = client_config_value(config, PULSAR_MAX_MESSAGE_SIZE_KEY, PULSAR)
+    let value = reader
+        .required_config(&MAX_MESSAGE_SIZE)
         .change_context(PulsarReceiveSizeError)?;
     value
         .parse::<NonZeroU32>()
@@ -213,8 +213,8 @@ pub(super) fn receive_size(
 pub fn validate_client_configuration(
     config: &[ClientConfigEntry],
 ) -> error_stack::Result<(), OfflineClientConfigError> {
-    receive_size(config)
-        .change_context(OfflineClientConfigError::key(PULSAR_MAX_MESSAGE_SIZE_KEY))?;
+    let reader = ClientConfigReader::for_connector::<PulsarDeclarations>(config);
+    receive_size(reader).change_context(OfflineClientConfigError::key(MAX_MESSAGE_SIZE.name))?;
     Ok(())
 }
 
@@ -254,7 +254,7 @@ fn client_failure(exceeded: ReceiveLimitExceeded) -> ClientReceiveLimitExceeded 
 /// cannot disagree on how.
 pub(super) struct PulsarClientConnection<'a> {
     tls_policy: &'a nervix_connector::OutwardTlsPolicy,
-    config: &'a [ClientConfigEntry],
+    reader: ClientConfigReader<'a>,
     /// The time the driver gives one operation, or the driver's own 30 seconds when absent.
     operation_timeout: Option<Duration>,
     /// Told of every connection the client's receive limit refuses.
@@ -304,7 +304,7 @@ impl<'a> PulsarClientConnection<'a> {
     ) -> Self {
         Self {
             tls_policy,
-            config,
+            reader: ClientConfigReader::for_connector::<PulsarDeclarations>(config),
             operation_timeout,
             receive_stop,
         }
@@ -321,12 +321,14 @@ impl<'a> PulsarClientConnection<'a> {
     }
 
     pub(super) fn prepare(&self) -> Result<PreparedPulsarClient, Report<PulsarClientError>> {
-        let address = client_config_value(self.config, "addr", PULSAR)
+        let address = self
+            .reader
+            .required_config(&ADDR)
             .change_context(PulsarClientError::Configuration)?;
-        let parsed = Url::parse(&address).change_context(PulsarClientError::Configuration)?;
-        let tls = if parsed.scheme() == TLS_SCHEME {
+        let parsed = Url::parse(address).change_context(PulsarClientError::Configuration)?;
+        let tls = if parsed.scheme() == PULSAR_TLS_SCHEME {
             Some(
-                RustlsClientConfigProvider::new(self.config, self.tls_policy)
+                RustlsClientConfigProvider::new(self.reader, self.tls_policy)
                     .build_with_server_trust(self.server_certificate_trust()?)
                     .change_context(PulsarClientError::Configuration)?,
             )
@@ -334,9 +336,9 @@ impl<'a> PulsarClientConnection<'a> {
             None
         };
         let max_message_size =
-            receive_size(self.config).change_context(PulsarClientError::Configuration)?;
+            receive_size(self.reader).change_context(PulsarClientError::Configuration)?;
         Ok(PreparedPulsarClient {
-            address,
+            address: address.to_owned(),
             authentication: self.authentication(),
             tls,
             operation_timeout: self.operation_timeout,
@@ -374,13 +376,13 @@ impl<'a> PulsarClientConnection<'a> {
     /// does too, under the method a broker reads the TLS session for. Beside a token, a certificate
     /// only satisfies a broker that requires one on connect.
     fn authentication(&self) -> Option<Authentication> {
-        if let Some(token) = optional_client_config_value(self.config, "auth_token") {
+        if let Some(token) = self.reader.optional(&AUTH_TOKEN) {
             return Some(Authentication {
                 name: TOKEN_AUTHENTICATION.to_string(),
                 data: token.as_bytes().to_vec(),
             });
         }
-        let presents_certificate = client_tls_paths(self.config).cert_file.is_some();
+        let presents_certificate = client_tls_paths(self.reader).cert_file.is_some();
         if !presents_certificate {
             return None;
         }
@@ -394,15 +396,17 @@ impl<'a> PulsarClientConnection<'a> {
     fn server_certificate_trust(
         &self,
     ) -> Result<ServerCertificateTrust, Report<PulsarClientError>> {
-        let allow_insecure =
-            optional_bool_client_config_value(self.config, "tls_allow_insecure_connection")
-                .change_context(PulsarClientError::Configuration)?;
+        let allow_insecure = self
+            .reader
+            .optional_bool_config(&TLS_ALLOW_INSECURE_CONNECTION)
+            .change_context(PulsarClientError::Configuration)?;
         if allow_insecure == Some(true) {
             return Ok(ServerCertificateTrust::Unconfirmed);
         }
-        let verifies_hostname =
-            optional_bool_client_config_value(self.config, "tls_hostname_verification_enabled")
-                .change_context(PulsarClientError::Configuration)?;
+        let verifies_hostname = self
+            .reader
+            .optional_bool_config(&TLS_HOSTNAME_VERIFICATION_ENABLED)
+            .change_context(PulsarClientError::Configuration)?;
         if verifies_hostname == Some(false) {
             return Ok(ServerCertificateTrust::Anchored);
         }

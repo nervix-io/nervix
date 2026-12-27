@@ -19,7 +19,7 @@ mod shuttle_tests;
 #[cfg(test)]
 mod tests;
 
-use std::ops::Bound;
+use std::{collections::BTreeSet, ops::Bound};
 
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
@@ -520,11 +520,15 @@ impl Runtime {
             epoch,
             current: RelayPartitioning::of_partitions(count),
             previous: None,
+            holding: BTreeSet::new(),
         };
         if let Some(committed) = revision.partition_epochs.get(parametrizer)
             && let Some(transition) = &committed.transition
         {
             divided.previous = Some(RelayPartitioning::of_partitions(transition.previous));
+        }
+        if let Some(transition) = &applied.partition_transition {
+            divided.holding = transition.holding.iter().copied().collect();
         }
         Ok(TableBranches {
             divided: Some(divided),
@@ -541,6 +545,9 @@ struct DividedBranches {
     current: RelayPartitioning,
     /// The partitioning keys still move from.
     previous: Option<RelayPartitioning>,
+    /// Units beyond the current count's that stay scheduled for keys from the previous count or an
+    /// earlier layout.
+    holding: BTreeSet<Unit>,
 }
 
 impl TableBranches {
@@ -750,6 +757,13 @@ impl DividedBranches {
         if let StateTableCopies::PlacedIn(target) = read.copies {
             units.retain(|unit| previous.may_move(*unit, self.current, target));
         }
+        if self.current.is_inherited() || !matches!(read.copies, StateTableCopies::PlacedIn(_)) {
+            for &unit in &self.holding {
+                if !units.contains(&unit) {
+                    units.push(unit);
+                }
+            }
+        }
         for unit in match read.copies {
             StateTableCopies::PlacedIn(target) => vec![target],
             _ => self.current.units(),
@@ -763,7 +777,7 @@ impl DividedBranches {
 
     /// The table that lists the branches of partition `unit`. The page has waited until it was
     /// settled, but since then a move can have put another partition in place, or a unit can have
-    /// restored branches that the table may lack.
+    /// got a branch that the table may lack.
     fn view(
         &self,
         runtime: &Runtime,

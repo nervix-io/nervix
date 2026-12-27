@@ -22,7 +22,7 @@ set -euo pipefail
 usage() {
     cat >&2 <<'EOF'
 usage: verify-diagnostic-evidence.sh --recording EVENTS_NDJSON --recording-covered true|false
-         --qualification QUALIFICATION_NDJSON --selection SELECTION --nodes 1|3
+         --qualification QUALIFICATION_NDJSON --selection SELECTION --nodes 1|3|4
          [--extra-node NAME=SERVICE]... --max-files-per-node N --max-bytes N --output RESULT_JSON
 EOF
     exit 2
@@ -58,7 +58,7 @@ while [[ "$#" -gt 0 ]]; do
 done
 [[ -n "${recording}" && -n "${qualification}" && -n "${output}" ]] || usage
 [[ "${recording_covered}" == true || "${recording_covered}" == false ]] || usage
-[[ "${node_count}" == 1 || "${node_count}" == 3 ]] || usage
+[[ "${node_count}" == 1 || "${node_count}" == 3 || "${node_count}" == 4 ]] || usage
 [[ "${max_files_per_node}" =~ ^[1-9][0-9]*$ && "${max_bytes}" =~ ^[1-9][0-9]*$ ]] || usage
 
 # The selection a diagnostic image declares, and the one its nodes record in their evidence.

@@ -172,6 +172,7 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
         epoch: nervix_models::PartitionEpochNumber::FIRST.next(),
         current: RelayPartitioning::of_partitions(partitions(8)),
         previous: RelayPartitioning::of_partitions(partitions(4)),
+        holding: Default::default(),
         unit,
     };
     fixture.template.owner = NodeUnitRef::new(fixture.template.owner.node.clone(), unit);
@@ -453,10 +454,10 @@ async fn settle_batch(
 }
 
 /// A WASM reset's preparation stays held for longer than the unit's lifecycle snapshot interval,
-/// and a sibling branch's batch arrives meanwhile. The unit takes no lifecycle snapshot of its own
-/// while a reset holds it, so that snapshot sets no wake: a due wake comes before the unit's input,
-/// and one the unit could not act on kept it from taking any input until the reset ended. The unit
-/// takes the sibling's batch while the preparation is still held.
+/// and a sibling branch's batch arrives meanwhile. The unit goes on storing its lifecycle, which
+/// still names the branch the reset is changing. A due snapshot comes before the unit's input, so
+/// one that the unit could not take would keep it from taking any input until the reset ended. The
+/// unit takes the sibling's batch while the preparation is still held.
 #[cfg(feature = "testing")]
 #[nervix_primitives::test]
 async fn a_reset_held_past_the_lifecycle_snapshot_interval_leaves_its_unit_taking_sibling_input() {

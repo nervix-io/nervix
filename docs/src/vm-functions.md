@@ -3,7 +3,7 @@
 *Plexus, the Nervix graph definition language.*
 
 Every Plexus expression runs through one expression VM. That covers a route's `SET`, `WHERE`, and
-`INVOKE`, a source or processor filter, a key or ordering expression, an emitter mapping, and a
+`INVOKE`, a source or processor filter, a processor key assignment, an emitter mapping, and a
 window aggregate's arguments. This chapter is the implementation reference for that VM and its
 function catalog. It covers:
 
@@ -478,6 +478,7 @@ All paths are relative to the repository root.
 | `crates/nervix-vm/src/semantics.rs` | The semantic catalog: lowerings, semantics, signatures, arm execution, and shared value contracts |
 | `crates/nervix-vm/src/semantics/catalog.rs` | Exhaustive builtin registration, preserving the root descriptor API |
 | `crates/nervix-vm/src/semantics/temporal.rs` | `TemporalArithmetic`, the six binary forms of `DURATION` and `DATETIME` arithmetic that typing and dispatch both classify through |
+| `crates/nervix-vm/src/semantics/numeric.rs`, `semantics/decimal.rs` | The argument and result types of the numeric builtins; the operators a `DECIMAL` takes, the type of each result, and why one refuses its operands |
 | `crates/nervix-vm/src/compiler.rs` | Type and sensitivity checking, folding, sharing, register allocation, instruction emission, and optimization |
 | `crates/nervix-vm/src/ir.rs` | `CompiledProgram`, `CompiledPredicate`, instructions, registers, and bindings |
 | `crates/nervix-vm/src/runtime.rs` | Execution, register banks, scalar sharing, conditional arms, the builtin dispatch, and the list and most string kernels |
@@ -490,8 +491,8 @@ All paths are relative to the repository root.
 | `crates/simd-kernels/src/checked.rs`, `benches/checked_lanes.rs` | Checked integer addition, subtraction and multiplication in vector registers at the selected SIMD level, returning each lane's value together with the failure words, and their measurement beside the lane loop they replaced |
 | `crates/simd-kernels/src/division.rs`, `division/lanes.rs`, `benches/constant_division.rs` | Constant integer divisors prepared once per call, exact reciprocal quotient and remainder kernels, and comparisons with scalar reciprocal and checked division loops |
 | `crates/nervix-vm/src/datetime.rs` and `datetime/` | Fixed-unit datetime kernels, calendar arithmetic, time zones, formats, and the `DURATION` operators and conversions in `datetime/duration.rs` |
-| `crates/nervix-vm/src/decimal.rs` | The comparison of two `DECIMAL` operands of any digits and either width, and the members of an `IN` set moved to the digits of its operand |
-| `crates/decimal/src/lib.rs` | A decimal's digits, its value, canonical text and stored bytes, and how two values of any digits compare and a value moves to other digits |
+| `crates/nervix-vm/src/decimal.rs` and `decimal/`, `runtime/decimal_arithmetic.rs` | The kernels over `DECIMAL` operands of any digits and either width: comparison, arithmetic, and the functions that keep the type of their argument; the members of an `IN` set moved to the digits of its operand; the dispatch of those kernels and the row error of each failed lane |
+| `crates/decimal/src/lib.rs`, `arithmetic.rs`, `rounding.rs`, `unscaled.rs` | A decimal's digits, its value, canonical text and stored bytes; how two values of any digits compare; the digits and the value of a sum, difference, product, quotient and remainder; rounding, a change of digits, exact or rounded, and the sign; the 128-, 256- and 512-bit integers all of it calculates in |
 | `crates/nervix-vm/src/text_column.rs` | The bounded builder for `STRING` and `BYTES` values whose length an argument chooses |
 | `crates/nervix-vm/src/text_search.rs`, `regexp.rs` | Splitting, joining, `LIKE`, `contains_any`, NFC normalization, and regular expressions with their caches |
 | `crates/nervix-vm/src/membership.rs`, `extremum.rs`, `count.rs` | `IN` sets, `greatest`, `least`, and `clamp`, and integer counts read without narrowing |
@@ -878,9 +879,9 @@ about vector instructions it supports.
 | --- | --- | --- |
 | Arrow compute kernel | Boolean logic, `STRING`/`BYTES`/`DATETIME`/`DURATION` comparisons, `LIKE`/`ILIKE`, `contains`/`starts_with`/`ends_with`, `CASE`/`coalesce`/`nullif` selection, filter/take/zip/interleave, UTC `date_part`, `bitwise_and`/`or`/`xor`, list `sum` of floats in their own type per row | Whatever Arrow 58.4's kernels do; Nervix adds none of its own |
 | Explicit SIMD lanes | Checked `+` and `-` over `I8`, `U8`, `I16`, `U16`, `I32`, `U32`, `I64`, and `U64`, and through the `I64` lanes over `DURATION` and `DATETIME`, checked `*` below 64 bits, integer column-by-scalar `/` and `%` below 64 bits, and `I64` column-by-scalar `/` | `nervix-simd-kernels` selects the vector instructions once per process, with a scalar fallback, and every level computes the same lanes; the [SIMD kernels 07 report](https://app.clickup.com/t/86bc85vc3) and [08 report](https://app.clickup.com/t/86bc85vcf) inspect the generated code |
-| One pass over value buffers | Conversions between numbers, `BOOL` and `DATETIME`, integer division by a column, `U64` column-by-scalar `/` and `%` and `I64` column-by-scalar `%` with a prepared reciprocal, checked `*` over `I64` and `U64`, checked float arithmetic, numeric comparisons, fixed-width `IN`, `DECIMAL` comparisons, `abs`/`sign`/negation, `ceil`/`floor`/`round`/`trunc`, `sqrt`, shifts, classification, fixed-unit `date_trunc`/`date_bin`/`date_add`/`date_diff`, `to_unix`/`from_unix`, `DURATION` negation, `duration_floor`/`duration_ceil`/`duration_round`/`to_duration`, `length`/`octet_length`/`bit_length`, ASCII `lower`/`upper`, list `count` | Written so LLVM may auto-vectorize the loop for the target CPU; no claim that it does |
+| One pass over value buffers | Conversions between numbers, `BOOL` and `DATETIME`, integer division by a column, `U64` column-by-scalar `/` and `%` and `I64` column-by-scalar `%` with a prepared reciprocal, checked `*` over `I64` and `U64`, checked float arithmetic, numeric comparisons, fixed-width `IN`, `DECIMAL` comparisons, arithmetic, and rounding, `abs`/`sign`/negation, `ceil`/`floor`/`round`/`round_half_even`/`trunc`, `sqrt`, shifts, classification, fixed-unit `date_trunc`/`date_bin`/`date_add`/`date_diff`, `to_unix`/`from_unix`, `DURATION` negation, `duration_floor`/`duration_ceil`/`duration_round`/`to_duration`, `length`/`octet_length`/`bit_length`, ASCII `lower`/`upper`, list `count` | Written so LLVM may auto-vectorize the loop for the target CPU; no claim that it does |
 | Library with runtime SIMD dispatch | JSON structure (simd-json), base64 (base64-simd), hexadecimal (faster-hex), `sha256` (AWS-LC through the [cryptography boundary](cryptography.md#digests-and-randomness), with CPU instruction detection) | The library selects instructions at run time; `xxh3_64` selects them when the binary is built |
-| Irregular, per row | Transcendental math, `round(value, digits)`, zoned and calendar datetimes, datetime formatting and parsing, conversions that read or write text, Unicode case mapping and NFC, regular expressions, Aho-Corasick, substring and padding functions, `md5`, IP and URL parsing, JSON path walk and conversion, most list functions, UUIDs | Batch API with optimized substeps; scalar work per row |
+| Irregular, per row | Transcendental math, `round(value, digits)` and `round_half_even(value, digits)` over floats and integers, zoned and calendar datetimes, datetime formatting and parsing, conversions that read or write text, Unicode case mapping and NFC, regular expressions, Aho-Corasick, substring and padding functions, `md5`, IP and URL parsing, JSON path walk and conversion, most list functions, UUIDs | Batch API with optimized substeps; scalar work per row |
 
 ### Arrow Kernel Reuse
 
@@ -973,8 +974,9 @@ validity one 64-lane word at a time: a word without a valid lane computes nothin
 lane, a fully valid word runs the ordinary lane loop over its 64 lanes, and any other word computes
 its valid lanes alone with the failure bytes of its null lanes cleared. The words' failure bytes
 fill the same blocks the other kernels pack, so a null lane never fails, no lane writes a failure
-word, and a word with few valid lanes pays for no packing call of its own. `round(value, digits)` rounds exactly in integer arithmetic
-on the value's significand, and a digit count beyond ±400 rounds as ±400 does. A shift reads its
+word, and a word with few valid lanes pays for no packing call of its own. `round(value, digits)` and
+`round_half_even(value, digits)` round exactly in integer arithmetic on the value's significand, and a
+digit count beyond ±400 rounds as ±400 does. A shift reads its
 count from any integer type and fails a negative one. A count at or beyond the value's width moves
 every bit out, and the lanes stay branch-free.
 
@@ -1176,11 +1178,13 @@ the second time would give a literal another type than the one the statement was
 The reference owns each family's contract. These notes describe its implementation.
 
 - **Numeric.** Checked lanes cover arithmetic, comparison, `abs`, `sign`, and rounding.
-  - `round(value, digits)` rounds exactly, with halves away from zero, using integer arithmetic on
-    the significand. Its unchanged-value shortcut checks the distance to both neighbors: a normal
-    power of two has a neighbor toward zero only half a unit away. A decimal step near that gap
-    uses the exact decimal expansion, for positive and negative digit counts alike. Integer
-    rounding to negative digits computes in 128 bits.
+  - `round` and `round_half_even` share every kernel. A call carries its rule for an exact half,
+    `Halves`, which only the lanes that hold one consult.
+  - With `digits` they round exactly, using integer arithmetic on the significand. The unchanged-value
+    shortcut checks the distance to both neighbors: a normal power of two has a neighbor toward zero
+    only half a unit away. A decimal step near that gap uses the exact decimal expansion, for
+    positive and negative digit counts alike. Integer rounding to negative digits computes in 128
+    bits.
   - Bit operations reuse Arrow's `binary` and `unary` for `and`, `or`, `xor`, and `not`, and
     branch-free lanes for shifts.
   - Classification never fails.
@@ -1223,15 +1227,35 @@ The reference owns each family's contract. These notes describe its implementati
     other's scale and by which power of ten. A row then costs one integer comparison, after one
     multiplication where the scales differ. A product that overflows 256 bits lies beyond every
     number the other side holds, so its sign decides and no comparison fails.
+  - `+`, `-`, `*`, `/` and `%` take two decimals of any digits. `nervix-decimal` names the digits of
+    the result, which the compiler gives the result register and the kernel gives its column, so
+    the two cannot differ. Arrow's kernels give the same digits, but there one overflow or zero
+    divisor fails the whole batch and a result of one digit more than 38 passes unseen, so the VM
+    has kernels of its own. They run the checked lanes: a lane whose result has more digits than
+    its type, or whose divisor is zero, is null and fails its own row.
+  - Two operands of at most 38 digits calculate in 128 bits, and an operand of more in 256. Bringing
+    two scales together, and the product or dividend of large values, can leave that width while the
+    result still fits it. Such a lane alone repeats its calculation in 256 or 512 bits, so a lane
+    fails only where its exact result does not fit. Whatever follows from the digits, such as powers
+    of ten and the largest result, is prepared once per batch.
+  - `ceil`, `floor`, `trunc`, `round` and `round_half_even` round to a multiple of a power of ten
+    prepared once per batch, or once per lane where `digits` is a column. They, `abs`, `sign` and
+    unary `-` keep the type of their argument.
+  - A function that returns `F64` reads a decimal through the conversion owner, so it calculates on
+    the value `CAST::<F64>` gives. An `F64` holds every integer up to 2^53 and every power of ten up
+    to the 22nd. While the unscaled integer and ten to the scale are among them, dividing one by the
+    other gives the closest float in a single rounding. Any other value is read from its text.
+  - No claim is made that a decimal lane vectorizes: x86-64 has no vector multiplication or division
+    of 128-bit integers.
   - An `IN` set moves each member to the operand's digits when it is prepared. A member the operand's
     digits cannot hold equals no value of it and is left out.
   - `CASE`, `IF`, `coalesce`, `nullif`, `greatest`, `least`, `clamp` and the list functions of any
     element type take one exact decimal type, whose unscaled integers order as its numbers do.
-  - The compiler refuses everything else: arithmetic, conversions to and from every type, a
-    `JSON_VALUE` or `TRY_JSON_VALUE` read of one, whether its type argument writes the type or the
-    field it fills declares it, and every numeric function, aggregate and sketch. Arrow counts a
-    decimal as a number, so each of those rules decides it by name before it asks
-    `DataType::is_numeric`.
+  - The compiler refuses a decimal beside a number of another kind, naming the `CAST` and `PARSE`
+    that convert it, a product whose digits after the point no decimal holds, and a decimal argument
+    of a bit function, `to_hex`, a floating-point classification, a list arithmetic function, an
+    aggregate or a sketch. Arrow counts a decimal as a number, so each of those rules decides it by
+    name before it asks `DataType::is_numeric`.
 - **Strings.**
   - `length`, `bit_length`, `octet_length`, and `trim` read or copy contiguous slices.
   - `LIKE` and `ILIKE` are Arrow kernels behind a pattern-length bound.
@@ -1815,8 +1839,8 @@ Treat this as the checklist for a new builtin, or for a new family.
    - volatility and dependency scope
    - sensitivity and eligible contexts
 
-   A new type shape, such as a general decimal or a map payload, is a product change that needs
-   its own contract, not a scalar function name.
+   A new type shape, such as a map payload, is a product change that needs its own contract, not a
+   scalar function name.
 2. **Register it.** Add the following:
    - a `FunctionName` variant with its `parse` and `as_str` arms, plus aliases only when they are
      part of the contract

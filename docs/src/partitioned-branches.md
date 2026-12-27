@@ -43,7 +43,7 @@ claims publish, wait and recover.
   `INSTANCES PER TRANSPORT PARTITION` names it, and `DESCRIBE PARAMETRIZER` counts transport
   partitions as `external partitions`.
 - A **shard** is an external system's unit that is not a transport partition, such as one of
-  several queues an operator splits a stream into, or one server of a sharded database. Nervix
+  several queues an operator splits records across, or one server of a sharded database. Nervix
   observes no shard and never follows one.
 - An **execution unit** is one independently placed execution of a graph node: its single unit,
   one of its partitions or one of its instances.
@@ -574,9 +574,10 @@ domain the epoch begins at the commit, and the next `START` builds the new parti
 
 Keys then move one at a time, when they are needed:
 
-- While keys placed under the previous count may still lie outside their partition, the epoch keeps
-  a **transition**. A unit the previous count scheduled and the new one does not stays scheduled as
-  a **holding unit**, which takes no input.
+- While keys placed under the previous count or an earlier retained layout may still lie outside
+  their partition, the epoch keeps a **transition**. A unit an earlier count scheduled and the new
+  one does not stays scheduled as a **holding unit**, which takes no input and needs no share of
+  `MAX BRANCHES` once neither the current nor the previous count schedules it.
 - Every unit that keeps state per key publishes its **key catalog**: the keys it holds that the
   current count places in another unit, a key it gave away included until it has saved that, the
   keys it claimed in the epoch, the claims it has in flight and the keys whose input waits in it.
@@ -586,15 +587,29 @@ Keys then move one at a time, when they are needed:
   it in, the first time that unit receives one of the key's records. The record waits, and so do the
   key's later records, while the holder drains the key's pending work, checkpoints its state and
   releases it. The claimant installs the state and saves its own list of branches with the key in
-  it. Then it runs the waiting records in arrival order and tells the holder to forget the key.
-  Until that save the holder's copy is the one a crash goes back to, and after it the claimant's is,
-  so a server of either side that crashes and starts again loses nothing. The holder confirms that
-  it forgot the key only once it has saved that as well, so its server never comes back with an
-  outdated copy that nobody asks for any more. The copies other nodes keep for the holder go with
-  its next regular save, as when any other branch ends, and not with the save the confirmation waits
-  for. A holder that is itself being moved to another node forgets no key until that move is over.
-  Release and forget can be repeated. A forget that comes late leaves a key that an older record
-  has brought back to its former unit since.
+  it. Then it runs the waiting records in arrival order. Until that save the holder's copy is the
+  one a crash goes back to, and after it the claimant's is, so a server of either side that crashes
+  and starts again loses nothing.
+- The holder keeps its copy until every replica of the claimant has the key too, which takes a
+  second or two with the default settings and holds up no record. Only then does the claimant tell
+  the holder to **forget** the key. So the key also survives when the claimant's server is lost for
+  good right after the move. A graph node that has a key's state already keeps it as well when only
+  the server of the key's parametrizer partition is lost: the partition takes the key over again
+  from its former partition. The holder confirms that it forgot the key only once it has saved that
+  as well, so its server never comes back with an outdated copy that nobody asks for any more. The
+  copies other nodes keep for the holder go with its next regular save, as when any other branch
+  ends, and not with the save the confirmation waits for. A holder that is itself being moved to
+  another node forgets no key until that move is over. Release and forget can be repeated. A forget
+  that comes late leaves a key that an older record has brought back to its former unit since.
+- After a topic grew, older records of a key can still arrive in its former partition while newer ones
+  already go to another. The first record that either partition reads decides where the key's branch
+  goes on. If it is a newer one, the branch moves with its state, and an older record begins a branch
+  of its own in the former partition. That record waits there until the state has left (without
+  waiting for replicas once the claimant's own node has stored it). If it is an older one, the
+  branch and its state stay, and a newer record begins a branch of its own in the new partition. So
+  a deduplicator drops a repeated record in the partition that has the key's state and accepts it in
+  the other one. [Records of one key in two
+  partitions](data-plane-concurrency.md#records-of-one-key-in-two-partitions) gives the protocol.
 - A backup that pauses the domain can be made at any moment of the change and does not wait for it.
   From the moment a node copies its state for the backup until the domain runs again, the node begins
   to take over only keys that a record needs, and leaves every key it takes over in its former unit
@@ -603,6 +618,11 @@ Keys then move one at a time, when they are needed:
   when the domain runs again.
 - A materialized relay's unit claims every row its catalog names as soon as it starts, since a row
   is read far more often than it is written.
+- A generator unit pauses behind the gate of the materialized relay it samples during the count
+  change — after every writer of that relay has drained — and flushes what its routes buffered
+  before the swap. While a transition remains open, whenever a key leaves its former partition, that
+  partition's generator unit flushes any rows it had already buffered for the key before removing
+  the key's route buffers.
 - A record that `REQUIRED WAIT` held in the old partition when its key moved is refused, and its
   source sends it again to the new partition.
 - A key that never reappears expires by its TTL, and its state leaves the unit that holds it. An
@@ -611,12 +631,24 @@ Keys then move one at a time, when they are needed:
   the change reached its partition or that partition last started again, and not while other keys are
   still being claimed from there, since a record of it may be on its way to its new partition.
 - An inherited key is found by its origin and epoch. Holding units stay scheduled across later
-  topology changes, and a claim takes the newest copy of the key.
+  topology changes (including a lingering unit such as the original single partition after a topic
+  grows from 1 to 4 to 8 partitions), keep their existing keys without accepting new placements or
+  requiring a branch-limit share, remain included in key lookup, branch-listing checks, state
+  table reads and transition retirement, and a claim takes the newest copy of the key. The outdated
+  copies in other units are forgotten with it, the oldest first.
+- When a topic grew, the external partition that a key has left can still hold older records of it.
+  Such a record waits until the key's new partition has the branch. Then it begins a branch of its
+  own in the former partition. See [Older Records Of A Moved
+  Key](data-plane-concurrency.md#older-records-of-a-moved-key).
 
 What moves with a key is its branch's lifetime, its deduplicator keys, its window, its WASM guest
 state, the declared state of its inferencer and its materialized row. The parametrizer's own
 partitions hold the lifetimes, so every count change begins a transition, even when no graph node
 keeps state per key.
+
+A [reset of a WASM processor's state](wasm-state.md#coordinated-reset) can run while keys move. A reset
+of every branch also covers a key that is on its way at that moment, and the key's waiting records run
+after it ([Branches That Are Moving](wasm-state.md#branches-that-are-moving)).
 
 Once no unit holds or claims a key outside its partition, the leader retires the transition: the
 holding units end and `previous partitions` disappears from `DESCRIBE PARAMETRIZER`. Every partition
@@ -631,7 +663,9 @@ gives the protocol and its bounds.
 
 - **One owner.** Each unit has one primary owner at a time, and each key has one partition at a
   time. During a repartition exactly one unit may hold a direct parametrizer's key outside its
-  partition. An inherited key can lie in several, and a claim takes its newest copy.
+  partition. An inherited key can lie in several, and a claim takes its newest copy. Its producer can
+  also place the key in another partition while older records of it still wait. Both partitions then
+  have a branch of the key, and exactly one of the two goes on with its state.
 - **Order.** One key's records pass through one owner on each relay and one emitter instance, in
   order, with the publishing exceptions [Emitter instances](emitters.md#emitter-instances) lists.
   Records of different partitions have no order between them.
@@ -644,10 +678,12 @@ gives the protocol and its bounds.
   unit keeps its owner, state and tasks. A unit's replicated state, such as materialized rows,
   processor state and domain-owned Kafka offsets, continues from its replicas. A relay owner's
   buffered batches and relay metrics are not replicated and are lost with the owner; a source that
-  acknowledges sends those records again. A key that has just moved in a repartition is exposed for
-  a moment: its new unit's replicas fetch its state after the unit it left has given its copy up, so
-  a new owner whose node is lost for good before that [loses the key's
-  state](https://app.clickup.com/t/1k5v1m7944m).
+  acknowledges sends those records again. A key that has just moved in a repartition survives as
+  well: the unit it left keeps its copy until every replica of the new one has the key. The unit's
+  next owner goes on with the key from a replica, or takes it over from there once more. Without
+  replicas a key is on one server, like everything else its unit keeps, and is lost with it. One
+  kind of key stays exposed for a moment also with replicas: an inherited one of which its former
+  partition still reads [older records](data-plane-concurrency.md#older-records-of-a-moved-key).
 - **Disagreeing sources.** Co-producing topics whose counts disagree suspend their readers, which
   keep their offsets and lifecycles until the counts agree.
 - **Failed publications.** A topology publication that fails leaves the readers running on the

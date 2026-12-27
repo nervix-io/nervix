@@ -1,0 +1,32 @@
+# The overlay of the moved-relay-order scenario: an HTTP target that holds the emitter's first
+# request open while the relay moves across servers, and records every delivered event in exact
+# arrival order. Runs inside the pinned Python tool image.
+x-run-labels: &run-labels
+  io.nervix.chaos.run: ${CHAOS_RUN_ID:?CHAOS_RUN_ID is required}
+
+services:
+  moved-relay-order-target:
+    image: ${CHAOS_PYTHON_IMAGE:?CHAOS_PYTHON_IMAGE is required}
+    profiles:
+      - moved-relay-order
+    hostname: moved-relay-order-target
+    restart: "no"
+    entrypoint:
+      - python3
+      - -I
+      - /opt/chaos/moved-relay-order-target.py
+      - --port
+      - "8080"
+    init: true
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: load
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/moved-relay-order-target.py:/opt/chaos/moved-relay-order-target.py:ro
+    logging:
+      driver: local
+      options:
+        max-file: "2"
+        max-size: 8m
+    networks:
+      - chaos

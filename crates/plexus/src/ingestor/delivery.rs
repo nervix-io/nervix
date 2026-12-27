@@ -23,8 +23,8 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     ChoiceRequirement, DeclaredQuiesce, EndpointPauseResponse, IngestAcknowledgement,
     IngestDeliveryKind, IngestQuiesceKind, IngestQuiesceMode, IngestQuiesceOverflow,
-    IngestStartPosition, IngestorEntityModel, IngestorInstances, RateLimit, RateLimits,
-    RateQuantity, RetryPolicy,
+    IngestStartPosition, IngestorEntityCapabilities, IngestorEntityModel, IngestorInstances,
+    RateLimit, RateLimits, RateQuantity, RetryPolicy,
 };
 use strum::IntoEnumIterator as _;
 
@@ -121,7 +121,7 @@ fn transport_partition_form<'src>()
 pub(super) fn instances<'src, S: IngestorEntityModel>()
 -> impl Parser<'src, &'src [Token], IngestorInstances, extra::Err<ParseError<'src>>> + Clone {
     let count = instance_count();
-    let capability = S::KIND.capabilities().instancing;
+    let capability = IngestorEntityCapabilities::of(S::KIND).instancing;
     let grammar = match capability {
         nervix_models::IngestorInstancingCapability::PerTransportPartition { .. } => {
             choice((transport_partition_form(), count)).boxed()
@@ -206,7 +206,7 @@ where
             }))
         );
         let count_written = matches!(next, Some(Token::NumberLiteral(_)));
-        let capability = S::KIND.capabilities().instancing;
+        let capability = IngestorEntityCapabilities::of(S::KIND).instancing;
         let chosen = |option: &str| input.ctx().chosen(option);
         let partition_offered = capability.permits(IngestorInstances::PerTransportPartition)
             && ChoiceRequirement::all_met(
@@ -229,9 +229,11 @@ where
         .ignore_then(form)
         .try_map_with(|instances, extra| {
             let choices: &C = extra.ctx();
-            let unmet = S::KIND
-                .capabilities()
-                .unmet_instancing(S::KIND, instances, &|option| choices.chosen(option));
+            let unmet = IngestorEntityCapabilities::of(S::KIND).unmet_instancing(
+                S::KIND,
+                instances,
+                &|option| choices.chosen(option),
+            );
             if let Some(unmet) = unmet {
                 return Err(Rich::custom(extra.span(), unmet.to_string()));
             }
@@ -465,7 +467,10 @@ where
 pub(super) fn rate_limits_in<'src, S: IngestorEntityModel>(
     delivery: IngestDeliveryKind,
 ) -> Boxed<'src, 'src, &'src [Token], RateLimits, extra::Err<ParseError<'src>>> {
-    match S::KIND.capabilities().rate_limit.refusal(S::KIND, delivery) {
+    match IngestorEntityCapabilities::of(S::KIND)
+        .rate_limit
+        .refusal(S::KIND, delivery)
+    {
         None => rate_limit_clause()
             .repeated()
             .collect::<Vec<_>>()
