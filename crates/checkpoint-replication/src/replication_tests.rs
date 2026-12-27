@@ -52,11 +52,11 @@ fn a_new_owner_history_discards_high_old_progress_and_late_acknowledgements() {
         Some(50)
     );
     let former_announcer = take_for(replication.offer(51, || nodes(&["node-2"])), "node-2");
-    assert!(!former_announcer.ended().is_cancelled());
+    assert!(!former_announcer.is_ended());
 
     replication.set_lineage(current);
     assert!(
-        former_announcer.ended().is_cancelled(),
+        former_announcer.is_ended(),
         "a later owner history cancels running announcers from the history before"
     );
     replication.record_in_line(&replica, CheckpointRevision::new(former, 51));
@@ -92,7 +92,7 @@ fn an_earlier_owner_history_leaves_the_later_ones_offers_and_progress_in_place()
 
     replication.set_lineage(CheckpointLineage::new(10));
 
-    assert!(!announcer.ended().is_cancelled());
+    assert!(!announcer.is_ended());
     assert_eq!(
         replication.with_progress(|progress| progress.held(&node("node-3"))),
         Some(2)
@@ -463,10 +463,10 @@ fn a_cancelled_announcer_hands_its_slot_and_undelivered_offer_back() {
 fn a_retired_replication_offers_nothing_and_ends_its_announcers() {
     let replication = CheckpointReplication::new();
     let mut announcer = take_for(replication.offer(1, || nodes(&["node-2"])), "node-2");
-    assert!(!announcer.ended().is_cancelled());
+    assert!(!announcer.is_ended());
     drop(replication);
     assert!(
-        announcer.ended().is_cancelled(),
+        announcer.is_ended(),
         "dropping the replication cancels every active announcer's end token"
     );
     assert_eq!(
@@ -552,7 +552,7 @@ fn a_task_that_waits_beside_a_state_does_not_keep_the_state() {
     let confirmations = replication.confirmations();
     drop(replication);
     assert!(
-        announcer.ended().is_cancelled(),
+        announcer.is_ended(),
         "dropping the state cancels the announcer's end signal"
     );
     assert_eq!(
@@ -962,7 +962,7 @@ impl ReplicationProperty {
         for slot in &mut self.announcers {
             if let Some(mut former) = slot.take() {
                 assert!(
-                    former.ended().is_cancelled(),
+                    former.is_ended(),
                     "a later history cancels every earlier announcer's end token"
                 );
                 assert_eq!(
@@ -1040,7 +1040,7 @@ impl ReplicationProperty {
         self.retired = true;
         for announcer in self.announcers.iter().flatten() {
             assert!(
-                announcer.ended().is_cancelled(),
+                announcer.is_ended(),
                 "retiring the replication cancels every active announcer's end token"
             );
         }

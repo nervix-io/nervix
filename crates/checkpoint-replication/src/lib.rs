@@ -24,6 +24,7 @@ mod takeover;
 
 pub use progress::ReplicaProgress;
 pub use replication::{
-    Announcer, AnnouncerStep, CheckpointReplication, ReadinessSwitch, ReplicaConfirmations,
+    Announcer, AnnouncerEnd, AnnouncerStep, CheckpointReplication, ReadinessSwitch,
+    ReplicaConfirmations,
 };
 pub use takeover::taken_over_revision;

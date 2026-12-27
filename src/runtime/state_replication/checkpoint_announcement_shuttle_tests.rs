@@ -254,7 +254,7 @@ fn a_new_copy_send_end_return_and_schedule_change() {
         ) {
             active.fetch_add(1, Ordering::SeqCst);
             let _active_guard = CounterGuard(active);
-            let ended = announcer.ended().clone();
+            let ended = announcer.end_signal();
 
             loop {
                 let step = announcer.next(|| *assigned_tx.borrow());
@@ -275,7 +275,7 @@ fn a_new_copy_send_end_return_and_schedule_change() {
                     };
                     nervix_primitives::select! {
                         biased;
-                        () = ended.cancelled() => return,
+                        () = ended.until_ended() => return,
                         () = wait_unassigned => {
                             announcer.undelivered();
                             continue;
@@ -301,7 +301,7 @@ fn a_new_copy_send_end_return_and_schedule_change() {
                     };
                     nervix_primitives::select! {
                         biased;
-                        () = ended.cancelled() => return,
+                        () = ended.until_ended() => return,
                         () = wait_unassigned => continue,
                         () = target_returned => {}
                     }
@@ -443,7 +443,7 @@ fn an_absent_replicas_return_wait_ends_when_unassigned_or_retired() {
                 .offer(1, || BTreeSet::from([replica()]))
                 .pop()
                 .assured("first offer starts one announcer");
-            let ended = announcer.ended().clone();
+            let ended = announcer.end_signal();
             let waiting = tasks.spawn({
                 let assigned_tx = assigned_tx.clone();
                 async move {
@@ -456,7 +456,7 @@ fn an_absent_replicas_return_wait_ends_when_unassigned_or_retired() {
                         let mut assigned_rx = assigned_tx.subscribe();
                         nervix_primitives::select! {
                             biased;
-                            () = ended.cancelled() => return,
+                            () = ended.until_ended() => return,
                             _ = assigned_rx.wait_for(|assigned| !*assigned) => continue,
                             () = std::future::pending::<()>() => {}
                         }

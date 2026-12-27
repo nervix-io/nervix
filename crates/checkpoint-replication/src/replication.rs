@@ -9,7 +9,7 @@ use nervix_models::{
     CheckpointLineage, CheckpointRevision, ClusterNodeIncarnation, ClusterNodeName,
 };
 use nervix_primitives::sync::{
-    Arc, CancellationToken, Notify,
+    Arc, Notify,
     blocking::{Mutex, MutexGuard},
 };
 
@@ -29,7 +29,7 @@ mod kani_proofs;
 /// owner announces a newer checkpoint.
 ///
 /// The state this replicates holds it for as long as that state lives. Dropping it retires the
-/// replication: nothing is offered any more, and every running announcer's end token cancels and
+/// replication: nothing is offered any more, and every running announcer's end signal wakes and
 /// its next step finishes.
 #[derive(Debug)]
 pub struct CheckpointReplication {
@@ -58,16 +58,19 @@ struct Shared {
     /// Signals the owner's announcement of a newer checkpoint to the replica task that keeps this
     /// node's copy current. One that arrives while that task is busy is kept as its permit.
     announced: Notify,
+    /// Signals every running announcer when a later owner history begins or the replicated state
+    /// goes away.
+    ended: Notify,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct ReplicationState {
     lineage: Option<CheckpointLineage>,
-    /// Cancelled when a later history begins or the replicated state goes away, ending any
-    /// announcer waiting on a send or a replica's return.
-    lineage_end: CancellationToken,
     /// True once the replicated state goes away, so nothing is offered any more.
     retired: bool,
+    /// True once an [`AnnouncerEnd`] handle was created for the current history, so `set_lineage`
+    /// and `Drop` wake waiting observers even if all announcers already finished.
+    has_end_observer: bool,
     progress: ReplicaProgress,
     /// The newest revision the owner offered in its current history, which a replica that says it
     /// can take offers again or joins the schedule later is offered.
@@ -79,20 +82,6 @@ struct ReplicationState {
     /// that said anything or was offered anything. A replica without an entry can take offers and
     /// was offered nothing.
     replicas: BTreeMap<ClusterNodeName, ReplicaOffers>,
-}
-
-impl Default for ReplicationState {
-    fn default() -> Self {
-        Self {
-            lineage: None,
-            lineage_end: CancellationToken::new(),
-            retired: false,
-            progress: ReplicaProgress::default(),
-            newest: None,
-            offering: BTreeSet::new(),
-            replicas: BTreeMap::new(),
-        }
-    }
 }
 
 /// What one replica said about taking offers, and the newest revision it was offered since.
@@ -224,7 +213,6 @@ impl ReplicationState {
             shared: shared.clone(),
             replica: replica.clone(),
             lineage: self.lineage,
-            ended: self.lineage_end.clone(),
             in_flight: None,
             finished: false,
         })
@@ -238,6 +226,7 @@ impl CheckpointReplication {
                 state: Mutex::new(ReplicationState::default()),
                 progressed: Notify::new(),
                 announced: Notify::new(),
+                ended: Notify::new(),
             }),
         }
     }
@@ -246,7 +235,7 @@ impl CheckpointReplication {
     ///
     /// A later history has no progress or outstanding offers in common with the preceding one, even
     /// if its first local revision is smaller. Any announcer from the preceding history has its end
-    /// token cancelled and finishes at its next step. An earlier one changes nothing: the
+    /// signal woken and finishes at its next step. An earlier one changes nothing: the
     /// installation of a history and the publication of a state that carries one can reach this in
     /// either order.
     ///
@@ -254,30 +243,35 @@ impl CheckpointReplication {
     /// can still arrive, and only the newest one on record tells it from a newer one. A replica
     /// that takes offers in the later history, and refused those of the one before, says so itself.
     pub fn set_lineage(&self, lineage: CheckpointLineage) {
-        let mut state = self.shared.state();
-        if state.retired {
-            return;
-        }
-        if let Some(current) = state.lineage
-            && current >= lineage
-        {
-            return;
-        }
-        state.lineage_end.cancel();
-        let mut replicas = std::mem::take(&mut state.replicas);
-        for offers in replicas.values_mut() {
-            offers.offered = None;
-        }
-        *state = ReplicationState {
-            lineage: Some(lineage),
-            lineage_end: CancellationToken::new(),
-            retired: false,
-            progress: ReplicaProgress::default(),
-            newest: None,
-            offering: BTreeSet::new(),
-            replicas,
+        let notify_ended = {
+            let mut state = self.shared.state();
+            if state.retired {
+                return;
+            }
+            if let Some(current) = state.lineage
+                && current >= lineage
+            {
+                return;
+            }
+            let notify_ended = state.has_end_observer || !state.offering.is_empty();
+            let mut replicas = std::mem::take(&mut state.replicas);
+            for offers in replicas.values_mut() {
+                offers.offered = None;
+            }
+            *state = ReplicationState {
+                lineage: Some(lineage),
+                retired: false,
+                has_end_observer: false,
+                progress: ReplicaProgress::default(),
+                newest: None,
+                offering: BTreeSet::new(),
+                replicas,
+            };
+            notify_ended
         };
-        drop(state);
+        if notify_ended {
+            self.shared.ended.notify_waiters();
+        }
         self.shared.progressed.notify_waiters();
         self.shared.announced.notify_one();
     }
@@ -665,9 +659,14 @@ impl Default for CheckpointReplication {
 
 impl Drop for CheckpointReplication {
     fn drop(&mut self) {
-        let mut state = self.shared.state();
-        state.retired = true;
-        state.lineage_end.cancel();
+        let notify_ended = {
+            let mut state = self.shared.state();
+            state.retired = true;
+            state.has_end_observer || !state.offering.is_empty()
+        };
+        if notify_ended {
+            self.shared.ended.notify_waiters();
+        }
     }
 }
 
@@ -710,6 +709,48 @@ impl ReplicaConfirmations {
     }
 }
 
+/// Signals when an [`Announcer`]'s owner history has been superseded or its replicated state has
+/// gone away.
+#[derive(Debug, Clone)]
+pub struct AnnouncerEnd {
+    shared: Arc<Shared>,
+    lineage: Option<CheckpointLineage>,
+}
+
+impl AnnouncerEnd {
+    /// Whether a later history has begun or the replicated state has gone away.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the retained checkpoint replication handle serializes progress and \
+                      announcement state",
+            key = "checkpoint placement and revision",
+            bound = "one synchronous state read; no state guard crosses a wait"
+        )
+    )]
+    pub fn is_ended(&self) -> bool {
+        let state = self.shared.state();
+        state.retired || state.lineage != self.lineage
+    }
+
+    /// Wait until a later history begins or the replicated state goes away.
+    ///
+    /// Registers for the next end notification before reading the state, so a retirement or
+    /// lineage advance landing between the check and the wait is never missed.
+    pub async fn until_ended(&self) {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let mut notified = pin!(self.shared.ended.notified());
+            notified.as_mut().enable();
+            if self.is_ended() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 /// The announcer for one replica of a placement, offering the placement's newest revision to that
 /// replica until it holds or was offered the newest revision, refuses offers, leaves the schedule,
 /// a later history begins, or the replicated state goes away.
@@ -722,7 +763,6 @@ pub struct Announcer {
     shared: Arc<Shared>,
     replica: ClusterNodeName,
     lineage: Option<CheckpointLineage>,
-    ended: CancellationToken,
     in_flight: Option<u64>,
     finished: bool,
 }
@@ -749,9 +789,44 @@ impl Announcer {
         self.lineage
     }
 
-    /// Cancelled when a later history begins or the replicated state goes away.
-    pub fn ended(&self) -> &CancellationToken {
-        &self.ended
+    /// Whether a later history has begun or the replicated state has gone away.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the retained checkpoint replication handle serializes progress and \
+                      announcement state",
+            key = "checkpoint placement and revision",
+            bound = "one synchronous state read; no state guard crosses a wait"
+        )
+    )]
+    pub fn is_ended(&self) -> bool {
+        let state = self.shared.state();
+        state.retired || state.lineage != self.lineage
+    }
+
+    /// A cloneable end signal that resolves when a later history begins or the replicated state
+    /// goes away.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the retained checkpoint replication handle serializes progress and \
+                      announcement state",
+            key = "checkpoint placement and revision",
+            bound = "one synchronous state transition; no state guard crosses a wait"
+        )
+    )]
+    pub fn end_signal(&self) -> AnnouncerEnd {
+        let mut state = self.shared.state();
+        if !state.retired && state.lineage == self.lineage {
+            state.has_end_observer = true;
+        }
+        drop(state);
+        AnnouncerEnd {
+            shared: self.shared.clone(),
+            lineage: self.lineage,
+        }
     }
 
     /// The next step for this announcer's replica, checking whether it is still assigned via

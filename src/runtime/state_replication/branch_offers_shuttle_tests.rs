@@ -28,7 +28,7 @@ use nervix_primitives::{
     task::TaskTracker,
 };
 
-use super::{BranchOfferLedger, report_first_replica};
+use super::{BranchOfferHooks, BranchOfferLedger, report_first_replica};
 use crate::runtime::remote_dispatch::RemoteDispatchError;
 
 const MODEL_TASK_JOINS: &str =
@@ -126,50 +126,57 @@ fn changed_branch_offers_across_return_and_schedule_change() {
                         &ledger,
                         &target,
                         &ended,
-                        &route_ended,
-                        || false,
-                        || {
-                            if !*assigned_tx.borrow() {
-                                return None;
-                            }
-                            Some(catalog_seq.load(Ordering::SeqCst))
-                        },
-                        |seq| {
-                            let member_tx = member_tx.clone();
-                            let delivered_seq = delivered_seq.clone();
-                            let in_flight = in_flight.clone();
-                            let max_in_flight = max_in_flight.clone();
-                            let target = target.clone();
-                            async move {
-                                let concurrent = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                                max_in_flight.fetch_max(concurrent, Ordering::SeqCst);
-                                let _send_guard = CounterGuard(in_flight);
-                                nervix_primitives::task::yield_now().await;
-                                if !*member_tx.borrow() {
-                                    return Err(Report::new(RemoteDispatchError::TargetLeft {
-                                        target,
-                                    }));
+                        BranchOfferHooks {
+                            is_stopped: || route_ended.is_cancelled(),
+                            wait_route_ended: || {
+                                let route_ended = route_ended.clone();
+                                async move {
+                                    route_ended.cancelled().await;
                                 }
-                                delivered_seq.fetch_max(seq, Ordering::SeqCst);
-                                Ok(())
-                            }
-                        },
-                        || {
-                            let mut rx = assigned_tx.subscribe();
-                            async move {
-                                let _ = rx.wait_for(|assigned| !*assigned).await;
-                            }
-                        },
-                        || {
-                            let mut rx = member_tx.subscribe();
-                            let in_flight = in_flight.clone();
-                            let max_in_flight = max_in_flight.clone();
-                            async move {
-                                let concurrent = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                                max_in_flight.fetch_max(concurrent, Ordering::SeqCst);
-                                let _wait_guard = CounterGuard(in_flight);
-                                let _ = rx.wait_for(|member| *member).await;
-                            }
+                            },
+                            next_offer: || {
+                                if !*assigned_tx.borrow() {
+                                    return None;
+                                }
+                                Some(catalog_seq.load(Ordering::SeqCst))
+                            },
+                            send: |seq: u64| {
+                                let member_tx = member_tx.clone();
+                                let delivered_seq = delivered_seq.clone();
+                                let in_flight = in_flight.clone();
+                                let max_in_flight = max_in_flight.clone();
+                                let target = target.clone();
+                                async move {
+                                    let concurrent = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                                    max_in_flight.fetch_max(concurrent, Ordering::SeqCst);
+                                    let _send_guard = CounterGuard(in_flight);
+                                    nervix_primitives::task::yield_now().await;
+                                    if !*member_tx.borrow() {
+                                        return Err(Report::new(RemoteDispatchError::TargetLeft {
+                                            target,
+                                        }));
+                                    }
+                                    delivered_seq.fetch_max(seq, Ordering::SeqCst);
+                                    Ok(())
+                                }
+                            },
+                            wait_unassigned: || {
+                                let mut rx = assigned_tx.subscribe();
+                                async move {
+                                    let _ = rx.wait_for(|assigned| !*assigned).await;
+                                }
+                            },
+                            target_returned: || {
+                                let mut rx = member_tx.subscribe();
+                                let in_flight = in_flight.clone();
+                                let max_in_flight = max_in_flight.clone();
+                                async move {
+                                    let concurrent = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                                    max_in_flight.fetch_max(concurrent, Ordering::SeqCst);
+                                    let _wait_guard = CounterGuard(in_flight);
+                                    let _ = rx.wait_for(|member| *member).await;
+                                }
+                            },
                         },
                     )
                     .await
@@ -257,26 +264,33 @@ fn changed_branch_return_wait_ends_when_unassigned_or_ended() {
                     BranchOfferLedger::deliver_until_settled(
                         &ledger,
                         &target,
-                            &ended,
-                            &route_ended,
-                            || false,
-                            || (*assigned_tx.borrow()).then_some(1_u64),
-                            |_| {
+                        &ended,
+                        BranchOfferHooks {
+                            is_stopped: || route_ended.is_cancelled(),
+                            wait_route_ended: || {
+                                let route_ended = route_ended.clone();
+                                async move {
+                                    route_ended.cancelled().await;
+                                }
+                            },
+                            next_offer: || (*assigned_tx.borrow()).then_some(1_u64),
+                            send: |_: u64| {
                                 let target = target.clone();
                                 async move {
                                     Err(Report::new(RemoteDispatchError::TargetLeft { target }))
                                 }
                             },
-                            || {
+                            wait_unassigned: || {
                                 let mut rx = assigned_tx.subscribe();
                                 async move {
                                     let _ = rx.wait_for(|assigned| !*assigned).await;
                                 }
                             },
-                            || std::future::pending::<()>(),
-                        )
-                        .await
-                        .assured("only TargetLeft is injected in this model");
+                            target_returned: std::future::pending::<()>,
+                        },
+                    )
+                    .await
+                    .assured("only TargetLeft is injected in this model");
                 }
             });
             for _ in 0..5 {

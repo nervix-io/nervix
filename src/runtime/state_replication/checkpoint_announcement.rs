@@ -139,8 +139,7 @@ impl Runtime {
         route: Arc<routing::StateReplicationRoute>,
         mut announcer: Announcer,
     ) {
-        let route_ended = route.ended();
-        let announcer_ended = announcer.ended().clone();
+        let announcer_ended = announcer.end_signal();
         let mut assignments = assignment_watch::AssignmentWatch::new(
             route.assignment(),
             self.state_assignment_publications(),
@@ -150,8 +149,8 @@ impl Runtime {
             // A stopping runtime closes the tracker this task runs under and waits for it, so an
             // announcer ends there. Dropping it hands its replica's slot back.
             if self.inner.state_replication_tasks.is_closed()
-                || announcer_ended.is_cancelled()
-                || route_ended.is_cancelled()
+                || announcer_ended.is_ended()
+                || route.is_ended()
             {
                 return;
             }
@@ -179,8 +178,8 @@ impl Runtime {
             };
             let outcome = nervix_primitives::select! {
                 biased;
-                () = announcer_ended.cancelled() => return,
-                () = route_ended.cancelled() => return,
+                () = announcer_ended.until_ended() => return,
+                () = route.until_ended() => return,
                 () = wait_until_unassigned(&route, local, &replica, &mut assignments) => {
                     announcer.undelivered();
                     continue;
@@ -214,8 +213,8 @@ impl Runtime {
                     // the schedule stops naming the replica or the state goes away.
                     nervix_primitives::select! {
                         biased;
-                        () = announcer_ended.cancelled() => return,
-                        () = route_ended.cancelled() => return,
+                        () = announcer_ended.until_ended() => return,
+                        () = route.until_ended() => return,
                         () = wait_until_unassigned(&route, local, &replica, &mut assignments) => continue,
                         () = dispatcher.target_returned(&replica) => {
                             if let Some(state) = route.state()

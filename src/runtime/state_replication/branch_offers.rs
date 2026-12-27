@@ -63,6 +63,24 @@ impl Drop for BranchOfferGuard {
     }
 }
 
+/// Hooks driving a single replica's changed-branch offer loop without holding the ledger lock
+/// across snapshots, sends, or membership/assignment waits.
+pub(super) struct BranchOfferHooks<
+    IsStopped,
+    WaitRouteEnded,
+    NextOffer,
+    Send,
+    WaitUnassigned,
+    TargetReturned,
+> {
+    pub(super) is_stopped: IsStopped,
+    pub(super) wait_route_ended: WaitRouteEnded,
+    pub(super) next_offer: NextOffer,
+    pub(super) send: Send,
+    pub(super) wait_unassigned: WaitUnassigned,
+    pub(super) target_returned: TargetReturned,
+}
+
 impl BranchOfferLedger {
     /// Note that `replica` needs the entity's newest changed-branch offer. Returns `true` when no
     /// task is currently working on `replica`, so the caller must spawn one; returns `false` when
@@ -120,18 +138,39 @@ impl BranchOfferLedger {
         nervix::dispatch(reason = "the caller supplies the synchronous offer snapshot, \
                                    transport send, assignment wait and return wait")
     )]
-    pub(super) async fn deliver_until_settled<Offer, Sent, Unassigned, Returned>(
+    pub(super) async fn deliver_until_settled<
+        Offer,
+        RouteEnded,
+        Sent,
+        Unassigned,
+        Returned,
+        IsStopped,
+        WaitRouteEnded,
+        NextOffer,
+        Send,
+        WaitUnassigned,
+        TargetReturned,
+    >(
         ledger: &Arc<Self>,
         replica: &ClusterNodeName,
         ended: &CancellationToken,
-        route_ended: &CancellationToken,
-        mut is_stopped: impl FnMut() -> bool,
-        mut next_offer: impl FnMut() -> Option<Offer>,
-        mut send: impl FnMut(Offer) -> Sent,
-        mut wait_unassigned: impl FnMut() -> Unassigned,
-        mut target_returned: impl FnMut() -> Returned,
+        mut hooks: BranchOfferHooks<
+            IsStopped,
+            WaitRouteEnded,
+            NextOffer,
+            Send,
+            WaitUnassigned,
+            TargetReturned,
+        >,
     ) -> Result<(), Report<RemoteDispatchError>>
     where
+        IsStopped: FnMut() -> bool,
+        WaitRouteEnded: FnMut() -> RouteEnded,
+        NextOffer: FnMut() -> Option<Offer>,
+        Send: FnMut(Offer) -> Sent,
+        WaitUnassigned: FnMut() -> Unassigned,
+        TargetReturned: FnMut() -> Returned,
+        RouteEnded: Future<Output = ()>,
         Sent: Future<Output = Result<(), Report<RemoteDispatchError>>>,
         Unassigned: Future<Output = ()>,
         Returned: Future<Output = ()>,
@@ -143,25 +182,25 @@ impl BranchOfferLedger {
         };
         loop {
             nervix_primitives::task::consume_budget().await;
-            if is_stopped() || ended.is_cancelled() || route_ended.is_cancelled() {
+            if (hooks.is_stopped)() || ended.is_cancelled() {
                 return Ok(());
             }
             if !ledger.take_pending(replica) {
                 guard.finished = true;
                 return Ok(());
             }
-            let Some(offer) = next_offer() else {
+            let Some(offer) = (hooks.next_offer)() else {
                 continue;
             };
             let outcome = nervix_primitives::select! {
                 biased;
                 () = ended.cancelled() => return Ok(()),
-                () = route_ended.cancelled() => return Ok(()),
-                () = wait_unassigned() => {
+                () = (hooks.wait_route_ended)() => return Ok(()),
+                () = (hooks.wait_unassigned)() => {
                     ledger.mark_pending(replica);
                     continue;
                 }
-                result = send(offer) => result,
+                result = (hooks.send)(offer) => result,
             };
             match outcome {
                 Ok(()) => continue,
@@ -175,12 +214,12 @@ impl BranchOfferLedger {
                     nervix_primitives::select! {
                         biased;
                         () = ended.cancelled() => return Ok(()),
-                        () = route_ended.cancelled() => return Ok(()),
-                        () = wait_unassigned() => {
+                        () = (hooks.wait_route_ended)() => return Ok(()),
+                        () = (hooks.wait_unassigned)() => {
                             ledger.mark_pending(replica);
                             continue;
                         }
-                        () = target_returned() => {
+                        () = (hooks.target_returned)() => {
                             ledger.mark_pending(replica);
                             continue;
                         }
@@ -394,74 +433,85 @@ impl Runtime {
         let ended = lifecycle.offers_ended();
         let runtime = self.clone();
         drop(self.inner.state_replication_tasks.spawn(async move {
-            let route_ended = route.ended();
             let result = BranchOfferLedger::deliver_until_settled(
                 &ledger,
                 &replica,
                 &ended,
-                &route_ended,
-                || runtime.inner.state_replication_tasks.is_closed(),
-                || {
-                    let dispatcher = runtime.inner.remote_dispatcher.load_full()?;
-                    if !route.offers_to(dispatcher.local_node_id(), &replica) {
-                        return None;
-                    }
-                    let state = route.state()?;
-                    let ReplicatedState::BranchLru(lifecycle) = state.as_ref() else {
-                        return None;
-                    };
-                    if !lifecycle.replication().is_replica_ready(&replica) {
-                        return None;
-                    }
-                    let changed = Self::changed_branches_offer(route.placement(), lifecycle);
-                    Some((dispatcher, changed))
-                },
-                |(dispatcher, changed)| {
-                    let replica = replica.clone();
-                    async move {
-                        dispatcher
-                            .dispatch(
-                                &replica,
-                                Envelope::Control(
-                                    nervix_interconnect::ControlEnvelope::BranchCheckpointsChanged(
-                                        changed,
+                BranchOfferHooks {
+                    is_stopped: || {
+                        runtime.inner.state_replication_tasks.is_closed() || route.is_ended()
+                    },
+                    wait_route_ended: || {
+                        let route = Arc::clone(&route);
+                        async move {
+                            route.until_ended().await;
+                        }
+                    },
+                    next_offer: || {
+                        let dispatcher = runtime.inner.remote_dispatcher.load_full()?;
+                        if !route.offers_to(dispatcher.local_node_id(), &replica) {
+                            return None;
+                        }
+                        let state = route.state()?;
+                        let ReplicatedState::BranchLru(lifecycle) = state.as_ref() else {
+                            return None;
+                        };
+                        if !lifecycle.replication().is_replica_ready(&replica) {
+                            return None;
+                        }
+                        let changed = Self::changed_branches_offer(route.placement(), lifecycle);
+                        Some((dispatcher, changed))
+                    },
+                    send: |(dispatcher, changed): (
+                        StdArc<RemoteDispatcher>,
+                        nervix_interconnect::BranchCheckpointsChanged,
+                    )| {
+                        let replica = replica.clone();
+                        async move {
+                            dispatcher
+                                .dispatch(
+                                    &replica,
+                                    Envelope::Control(
+                                        nervix_interconnect::ControlEnvelope::BranchCheckpointsChanged(
+                                            changed,
+                                        ),
                                     ),
-                                ),
+                                )
+                                .await
+                        }
+                    },
+                    wait_unassigned: || {
+                        let route = Arc::clone(&route);
+                        let replica = replica.clone();
+                        let dispatcher = runtime.inner.remote_dispatcher.load_full();
+                        let publications = runtime.state_assignment_publications();
+                        async move {
+                            let Some(dispatcher) = dispatcher else {
+                                return;
+                            };
+                            let mut assignments = assignment_watch::AssignmentWatch::new(
+                                route.assignment(),
+                                publications,
+                            );
+                            wait_until_unassigned(
+                                &route,
+                                dispatcher.local_node_id(),
+                                &replica,
+                                &mut assignments,
                             )
-                            .await
-                    }
-                },
-                || {
-                    let route = Arc::clone(&route);
-                    let replica = replica.clone();
-                    let dispatcher = runtime.inner.remote_dispatcher.load_full();
-                    let publications = runtime.state_assignment_publications();
-                    async move {
-                        let Some(dispatcher) = dispatcher else {
-                            return;
-                        };
-                        let mut assignments = assignment_watch::AssignmentWatch::new(
-                            route.assignment(),
-                            publications,
-                        );
-                        wait_until_unassigned(
-                            &route,
-                            dispatcher.local_node_id(),
-                            &replica,
-                            &mut assignments,
-                        )
-                        .await;
-                    }
-                },
-                || {
-                    let replica = replica.clone();
-                    let dispatcher = runtime.inner.remote_dispatcher.load_full();
-                    async move {
-                        let Some(dispatcher) = dispatcher else {
-                            return;
-                        };
-                        dispatcher.target_returned(&replica).await;
-                    }
+                            .await;
+                        }
+                    },
+                    target_returned: || {
+                        let replica = replica.clone();
+                        let dispatcher = runtime.inner.remote_dispatcher.load_full();
+                        async move {
+                            let Some(dispatcher) = dispatcher else {
+                                return;
+                            };
+                            dispatcher.target_returned(&replica).await;
+                        }
+                    },
                 },
             )
             .await;
