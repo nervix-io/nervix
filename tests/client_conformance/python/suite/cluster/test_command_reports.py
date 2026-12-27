@@ -396,5 +396,9 @@ def test_a_sync_report_says_how_far_each_partition_came(
                     assert (wait.states, wait.nodes) == (None, None)
                 return True
 
-            wait_until(waits_for_more_servers, "every partition waiting for more servers")
+            completed(owner, "ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 8;")
+            try:
+                wait_until(waits_for_more_servers, "every partition waiting for more servers")
+            finally:
+                completed(owner, "ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 0;")
             assert completed(owner, "STOP;").sync_report is None

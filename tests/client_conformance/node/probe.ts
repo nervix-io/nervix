@@ -1936,7 +1936,11 @@ const run = corpusMode ? Promise.resolve().then(() => corpus(process.argv[3] ?? 
 run.then(
   () => {
     clearTimeout(deadline);
-    process.exit(0);
+    if (corpusMode) {
+      process.exitCode = 0;
+      return;
+    }
+    process.stdout.write('', () => process.exit(0));
   },
   (error: unknown) => {
     process.stderr.write(`probe failed: ${error instanceof Error ? error.stack : String(error)}\n`);

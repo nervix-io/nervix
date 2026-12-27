@@ -384,7 +384,12 @@ public final class CommandReportTests {
                     assertNull(partition.failure());
                 }
                 assertEquals(List.of("EMITTER " + emitter, "INGESTOR readings_in_" + reorderer, "REORDERER " + reorderer), entities);
-                waitUntil(() -> everyPartitionWaitsForMoreServers(owner), "no partition waited for more servers");
+                completed(owner, "ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 8;");
+                try {
+                    waitUntil(() -> everyPartitionWaitsForMoreServers(owner), "no partition waited for more servers");
+                } finally {
+                    completed(owner, "ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 0;");
+                }
                 try (var outcome = owner.command("STOP;", cancel)) {
                     assertEquals(Nervix.Disposition.COMPLETED, outcome.disposition(), outcome.message());
                     assertNull(outcome.syncReport());

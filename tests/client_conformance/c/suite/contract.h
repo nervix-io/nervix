@@ -2169,9 +2169,11 @@ static void test_sync_report_says_how_far_each_partition_came(void) {
     REQUIRE(!nx_sync_report_unsaved_state(report, 0, 1, &state));
     REQUIRE(!nx_sync_report_unsaved(report, 1, &kind, &kind_len, &text, &text_len, &states));
     suite_drop(report);
+    suite_completed(owner, "ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 8;");
     bool servers = false;
     for (int attempt = 0; attempt < 60 && !servers; ++attempt)
         servers = suite_sync_waits_for_more_servers(owner);
+    suite_completed(owner, "ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 0;");
     suite_require(servers, "every partition waited for more servers within 60 statements");
     nx_sync_report *no_sync = NULL;
     suite_kind(nx_outcome_sync_report(suite_completed(owner, "STOP;"), &no_sync),

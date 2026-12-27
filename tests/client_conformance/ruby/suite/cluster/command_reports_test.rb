@@ -263,8 +263,13 @@ module RubySuite
             [partition.entity_kind, partition.entity]
           end
           assert_equal [['EMITTER', emitter], ['INGESTOR', "readings_in_#{reorderer}"], ['REORDERER', reorderer]], entities
-          RubySuite.wait_until('no partition waited for more servers') do
-            every_partition_waits_for_more_servers?(owner)
+          completed('ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 8;', owner)
+          begin
+            RubySuite.wait_until('no partition waited for more servers') do
+              every_partition_waits_for_more_servers?(owner)
+            end
+          ensure
+            completed('ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 0;', owner)
           end
           assert_nil completed('STOP;', owner).sync_report
         end
