@@ -833,13 +833,9 @@ impl Exchange {
             mpsc::channel(connector.capabilities().request_frame_capacity().get());
         let mut request = Request::new(ReceiverStream::new(outbound));
         connector.authentication.check()?;
-        connector.authorize(&mut request).map_err(|status| {
-            if connector.authentication.refused(&status) {
-                Report::new(ClientError::AuthenticationRevoked)
-            } else {
-                Report::new(ClientError::StartSession(Box::new(status)))
-            }
-        })?;
+        connector
+            .authorize(&mut request)
+            .map_err(|status| connector.authentication.open_error(status))?;
         let opened = nervix_primitives::declare_timer!(
             deadline,
             "Bounds the wait by the operation's deadline",
@@ -854,13 +850,7 @@ impl Exchange {
                     crate::session_open::OutboundBounds::Announced,
                 )
                 .await
-                .map_err(|status| {
-                    if connector.authentication.refused(&status) {
-                        Report::new(ClientError::AuthenticationRevoked)
-                    } else {
-                        Report::new(ClientError::StartSession(Box::new(status)))
-                    }
-                })
+                .map_err(|status| connector.authentication.open_error(status))
             })
         )
         .await

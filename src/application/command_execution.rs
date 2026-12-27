@@ -1022,18 +1022,21 @@ impl SessionServiceImpl {
                 "sign in to change a password".to_owned(),
             )));
         };
-        let password = UserPassword::try_from(change.password.clone()).map_err(|error| {
-            let refusal = match error.current_context() {
-                PasswordProfileError::TooShort { .. } => PasswordProfileRefusal::TooShort,
-                PasswordProfileError::TooLong { .. } => PasswordProfileRefusal::TooLong,
-            };
-            let mut result = command_error(format!(
-                "could not change the password for user '{}': {error:#}",
-                change.name.as_str()
-            ));
-            result.disposition = CommandDisposition::PasswordProfileRefused(refusal);
-            Box::new(result)
-        })?;
+        let password = match UserPassword::try_from(change.password.clone()) {
+            Ok(password) => password,
+            Err(error) => {
+                let refusal = match error.current_context() {
+                    PasswordProfileError::TooShort { .. } => PasswordProfileRefusal::TooShort,
+                    PasswordProfileError::TooLong { .. } => PasswordProfileRefusal::TooLong,
+                };
+                let mut result = command_error(format!(
+                    "could not change the password for user '{}': {error:#}",
+                    change.name.as_str()
+                ));
+                result.disposition = CommandDisposition::PasswordProfileRefused(refusal);
+                return Err(Box::new(result));
+            }
+        };
         if self
             .inner
             .consensus
@@ -1046,7 +1049,7 @@ impl SessionServiceImpl {
         let cost = self.password_creation_cost();
         let password_credential = hash_password(self.inner.runtime.executor(), password, cost)
             .await
-            .map_err(|error| Box::new(command_error(error.to_string())))?;
+            .map_err(|error| Box::new(command_error(format!("{error:#}"))))?;
         Ok(CommandExecutionEffect::SetUserPassword {
             name: change.name.clone(),
             password_credential,

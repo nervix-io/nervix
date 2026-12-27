@@ -419,6 +419,13 @@ impl SessionAuthentication {
         false
     }
 
+    pub(crate) fn open_error(&self, status: Status) -> Report<ClientError> {
+        if self.refused(&status) {
+            return Report::new(ClientError::AuthenticationRevoked);
+        }
+        Report::new(ClientError::StartSession(Box::new(status)))
+    }
+
     pub(crate) async fn revoked(&self) {
         let mut state = self.0.subscribe();
         state
