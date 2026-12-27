@@ -8960,6 +8960,7 @@ dependencies = [
  "nervix-crypto-policy",
  "nervix-dataflow-graph",
  "nervix-deadlock",
+ "nervix-decimal",
  "nervix-dns",
  "nervix-duration-interchange",
  "nervix-execution",

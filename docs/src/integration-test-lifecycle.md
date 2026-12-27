@@ -2530,8 +2530,8 @@ expiration, and the exact recreated keys and payloads on one- and three-node clu
 belong to the fixture and its observations; product retention and deadline policies keep their own
 contracts.
 
-The remote materialized reuse scenario requires the generator node's relay memory to read zero while
-that node retains the generation it reuses. Relay memory is a node-wide class: a delivery the node
+The remote materialized reuse scenario requires the generator node's work in motion to read zero
+while that node retains the generation it reuses. The node's total is node-wide: a delivery the node
 sends keeps its encoded body charged until the receiving owner admits it and its record storage
 until the outcomes of its records return, and a fan-out grant the node issues for one of its
 sessions' subscriptions reserves the body, the largest decoded batch and decode scratch. While the
@@ -2539,9 +2539,9 @@ generator delivered each 100-millisecond occurrence to an output relay on anothe
 200-millisecond poll read zero only between two deliveries, and a loaded runner can stretch each
 delivery until no poll falls between them. The scenario therefore makes the node idle before it
 reads the gauge: the output relay is relocated onto the generator's node, its last subscription is
-deleted, and the source owner fills its relay memory so that it refuses every relay grant, which
-keeps any delivery the generator's node still sends charged. Zero is then the steady state unless
-something retains relay memory, and the scenario also requires the retained generation's charge in
+deleted, and the source owner fills its Data so that it refuses every relay grant, which keeps any
+delivery the generator's node still sends charged. Zero is then the steady state unless something
+retains work in motion, and the scenario also requires the retained generation's charge in
 `state_read_cache`. The 30-second waits and the five complete observations of each round are
 unchanged.
 
@@ -3750,7 +3750,7 @@ The front also serves a second token endpoint, `{{kafka_unexplained_token_url}}`
 admitted clients. It issues an admitted client the same token, and refuses any other client with
 an error body whose first byte is a zero byte, so the refusal's text is empty. A scenario admits
 its client only after it has started against that endpoint, to show that a client reports a
-refusal that gives no reason and signs in by itself, without `ALTER CLIENT`, once it is admitted.
+refusal that gives no reason and signs in by itself, without `ALTER KAFKA CLIENT`, once it is admitted.
 
 The attached- and detached-window Kafka acknowledgement scenarios create their input topic before
 `START` and observe the consumer group's membership and the ingestor's readiness before injecting

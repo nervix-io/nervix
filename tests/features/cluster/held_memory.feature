@@ -12,6 +12,8 @@ Feature: A node counts the batches its graphs hold and shows the total
   bytes the batch's columns carry, so the relay's line lies between 32 KiB and 36 KiB. The total
   counts the memory those columns were allocated in, which Arrow rounds up and a builder may have
   grown to twice what it holds, so the relay's share of the total lies between 32 KiB and 72 KiB.
+  Once the domain stops, a node that received deliveries still keeps a relay channel watermark for
+  each channel until its retention passes, so each total returns to what those watermarks hold.
 
   A client producer sends the batch encoded, 32 KiB to 36 KiB, under a credit of exactly that size.
   The credit's memory counts in the ingest line and the total of the node serving the producer from
@@ -85,9 +87,9 @@ Feature: A node counts the batches its graphs hold and shows the total
       STOP;
       """
     Then every node eventually reports held memory "branches" between 0 and 0 bytes
-    And every node eventually reports held memory "total" between 0 and 0 bytes
-    And node "node-1" eventually describes every node holding "total" between 0 and 0 bytes
-    And node "node-1" eventually shows every node holding "total" between 0 and 0 bytes
+    And every node eventually holds nothing in its total but the relay channel watermarks it retains
+    And node "node-1" eventually describes every node holding nothing in its total but the relay channel watermarks it retains
+    And node "node-1" eventually shows every node holding nothing in its total but the relay channel watermarks it retains
 
     # On one node, that node also serves the producer and runs its ingestor, so it holds the
     # producer's one credit beside the relay's batch. On three, the producer is served by node-3 and

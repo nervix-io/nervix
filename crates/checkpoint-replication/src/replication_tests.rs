@@ -302,6 +302,96 @@ fn what_a_replica_said_goes_on_in_a_later_owner_history() {
 }
 
 #[test]
+fn a_continuing_owner_history_reoffers_the_newest_revision_and_keeps_it_for_ready_replicas() {
+    let replication = CheckpointReplication::new();
+    let replicas = nodes(&["node-2", "node-3"]);
+    let former = CheckpointLineage::new(10);
+    let later = CheckpointLineage::new(11);
+    replication.set_lineage(former);
+    replication.replica_not_ready(&node("node-3"), switch(7, 1), live(7));
+    let mut former_announcer = replication
+        .offer(5)
+        .assured("an idle replication starts an announcer");
+    assert_eq!(
+        former_announcer.next(|| replicas.clone()),
+        offered(5, &["node-2"])
+    );
+    replication.record_in_line(&node("node-2"), CheckpointRevision::new(former, 5));
+
+    let mut continued = replication
+        .continue_lineage(later, None)
+        .assured("a continuing owner re-offers its newest revision in the later history");
+    assert_eq!(continued.lineage(), Some(later));
+    assert_eq!(
+        former_announcer.next(|| replicas.clone()),
+        AnnouncerStep::Finished,
+        "an announcer from the earlier history ends once the later history begins"
+    );
+    assert_eq!(
+        replication.with_progress(|progress| progress.held(&node("node-2"))),
+        None,
+        "confirmations of the earlier history do not count in the later one"
+    );
+    assert_eq!(
+        continued.next(|| replicas.clone()),
+        offered(5, &["node-2"]),
+        "ready replicas are offered the newest revision once in the later history"
+    );
+    assert_eq!(continued.next(|| replicas.clone()), AnnouncerStep::Finished);
+    drop(continued);
+
+    assert!(replication.replica_ready(&node("node-3"), switch(7, 2)));
+    let mut resumed = replication
+        .offer_again(&node("node-3"))
+        .assured("a replica ready again after the change is offered the newest revision");
+    assert_eq!(resumed.lineage(), Some(later));
+    assert_eq!(resumed.next(|| replicas.clone()), offered(5, &["node-3"]));
+    assert_eq!(resumed.next(|| replicas.clone()), AnnouncerStep::Finished);
+}
+
+#[test]
+fn a_continuing_owner_history_offers_a_held_revision_and_ignores_earlier_or_empty_ones() {
+    let replication = CheckpointReplication::new();
+    let replicas = nodes(&["node-2"]);
+    let first = CheckpointLineage::new(10);
+    let second = CheckpointLineage::new(11);
+    let third = CheckpointLineage::new(12);
+    replication.set_lineage(first);
+
+    assert!(
+        replication.continue_lineage(second, None).is_none(),
+        "a state that neither offered nor holds a revision offers nothing"
+    );
+    assert!(
+        replication.offer_again(&node("node-2")).is_none(),
+        "nothing is on record to offer again"
+    );
+
+    let mut held = replication
+        .continue_lineage(third, Some(4))
+        .assured("a continuing owner offers a held revision that had not been offered yet");
+    assert_eq!(held.lineage(), Some(third));
+    assert_eq!(held.next(|| replicas.clone()), offered(4, &["node-2"]));
+    assert!(
+        replication.continue_lineage(second, Some(9)).is_none(),
+        "an earlier continuing history changes nothing"
+    );
+    assert!(
+        replication.continue_lineage(third, Some(9)).is_none(),
+        "the same history changes nothing"
+    );
+    assert_eq!(held.next(|| replicas.clone()), AnnouncerStep::Finished);
+    drop(held);
+
+    // Starting anew (`set_lineage`) discards `newest` so an earlier revision is never offered.
+    replication.set_lineage(CheckpointLineage::new(13));
+    assert!(
+        replication.offer_again(&node("node-2")).is_none(),
+        "a state starting anew in a later history never offers an earlier revision"
+    );
+}
+
+#[test]
 fn a_ready_replica_that_holds_the_newest_revision_is_offered_nothing() {
     let replication = CheckpointReplication::new();
     let replicas = nodes(&["node-2"]);

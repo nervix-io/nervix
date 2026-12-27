@@ -38,6 +38,8 @@ use crate::runtime::{
 const COUNTED_MESSAGE: RelayMessagePosition = RelayMessagePosition::new([0; 16], 0);
 
 impl RelayBoundaryServices {
+    /// Delivers `batch` to each runtime consumer of `unit` on another node, encoding the body and
+    /// storing the records through `executor`, the relay unit's.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -56,11 +58,12 @@ impl RelayBoundaryServices {
         domain: &DomainName,
         unit: Unit,
         batch: &RelayRecordBatch,
+        executor: &Executor,
     ) -> RelayDispatchResult {
         let Some(channels) = self.take_remote_delivery_channels(unit, batch).await else {
             return Ok(());
         };
-        self.deliver_through_channels(domain, unit, batch, channels, None)
+        self.deliver_through_channels(domain, unit, batch, channels, executor, None)
             .await
     }
 
@@ -233,7 +236,8 @@ impl RelayBoundaryServices {
         }
     }
 
-    /// Delivers `batch` to the remote consumers whose channels `channels` holds, in order. When it is
+    /// Delivers `batch` to the remote consumers whose channels `channels` holds, in order,
+    /// encoding the body and storing the records through `executor`, the relay unit's. When it is
     /// a part of a batch in parts, `part` gets what each destination was sent and has to answer.
     pub(super) async fn deliver_through_channels(
         &self,
@@ -241,6 +245,7 @@ impl RelayBoundaryServices {
         unit: Unit,
         batch: &RelayRecordBatch,
         channels: RemoteDeliveryChannels,
+        executor: &Executor,
         part: Option<&mut SentPart>,
     ) -> RelayDispatchResult {
         // A consumer's node reports the batch's records alive to their sources once it has admitted
@@ -248,7 +253,7 @@ impl RelayBoundaryServices {
         // takes its work by value, and an `async fn` keeps a future handed to it twice, so it borrows
         // the deliveries where this call keeps them.
         let deliveries = std::pin::pin!(
-            self.deliver_to_remote_runtime_consumers(domain, unit, batch, channels, part)
+            self.deliver_to_remote_runtime_consumers(domain, unit, batch, channels, executor, part)
         );
         self.remote_ack_timing
             .keep_alive_while_pending(batch, deliveries)
@@ -261,6 +266,7 @@ impl RelayBoundaryServices {
         unit: Unit,
         batch: &RelayRecordBatch,
         channels: RemoteDeliveryChannels,
+        executor: &Executor,
         mut part: Option<&mut SentPart>,
     ) -> RelayDispatchResult {
         let RemoteDeliveryChannels {
@@ -313,7 +319,7 @@ impl RelayBoundaryServices {
             let deadline = dispatcher.delivery_deadline(timing);
             let course = DeliveryCourse {
                 node: &consumer.node_id,
-                channel: RelayDeliveryChannel::new(&outbound_slot, None),
+                channel: RelayDeliveryChannel::new(&outbound_slot, None, executor),
                 deadline,
                 timing,
                 parts_memory: part

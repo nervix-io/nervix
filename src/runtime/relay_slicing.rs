@@ -19,7 +19,7 @@ use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{
-    AdmissionError, ChargeReturn, ChargedBytes, Executor, MemoryClass, Reservation,
+    AdmissionError, Charge, ChargeReturn, ChargedBytes, DataKind, Executor, Reservation,
 };
 use nervix_interconnect::{RelayDelivery, RelayPayload};
 use nervix_models::ClusterNodeName;
@@ -114,11 +114,12 @@ impl<'a> OutboundRelayBody<'a> {
     pub(super) async fn encode_within(
         &self,
         dispatcher: &RemoteDispatcher,
+        executor: &Executor,
         room: Reservation,
     ) -> Result<RelayBodyWrite, Report<ArrowBodyError>> {
         let written = self
             .rows
-            .encode_arrow_ipc_within(dispatcher.executor(), room, RelayRoom::Exact)
+            .encode_arrow_ipc_within(executor, room, RelayRoom::Exact)
             .await?;
         Ok(match written {
             RelayBodyWrite::Written { body, room } => RelayBodyWrite::Written {
@@ -372,7 +373,8 @@ impl RemoteDispatcher {
         let room = course
             .room_back(part_room.returned(), delivery.sequence)
             .await?;
-        let encoding = selected.encode_arrow_ipc_within(self.executor(), room, RelayRoom::Whole);
+        let encoding =
+            selected.encode_arrow_ipc_within(course.channel.executor(), room, RelayRoom::Whole);
         let written = course
             .channel
             .while_producer_lives(encoding)
@@ -385,9 +387,9 @@ impl RemoteDispatcher {
             RelayBodyWrite::Written { body, room } => (body.held_as(&self.held_deliveries), room),
             RelayBodyWrite::Short { needed } => {
                 // A part encodes into no more than the whole body, so this is a part the writer
-                // laid out larger than its batch, which the class had no room for at once.
+                // laid out larger than its batch, which transfer work had no room for at once.
                 let exhausted = AdmissionError::BudgetExhausted {
-                    class: MemoryClass::Relay.as_str(),
+                    class: Charge::Data(DataKind::Transfer).as_str(),
                     requested: needed,
                 };
                 return Err(
@@ -478,7 +480,7 @@ mod description_tests;
 mod tests {
     use std::net::SocketAddr;
 
-    use nervix_execution::{Executor, MemoryClass, OperationLimits};
+    use nervix_execution::{DataKind, Executor, OperationLimits};
     use nervix_interconnect::{
         Envelope, PeerReceiveSettings, RelayAdmissionDecision, TransportOptions,
     };
@@ -580,14 +582,16 @@ mod tests {
         } = prepare(&dispatcher, parts_course, &mut outbound, None).await;
         let whole_bytes = payload.batch_ipc.len();
 
-        // Other work takes every byte the delivery does not hold.
+        // Other work takes every byte transfer work has left.
         let executor = dispatcher.executor();
+        let available = executor
+            .data_limits()
+            .ceiling(DataKind::Transfer)
+            .expect("Data and Transfer Extra fit u64")
+            .saturating_sub(executor.data_memory().total_bytes);
         let others = executor
-            .try_reserve(
-                MemoryClass::Relay,
-                executor.memory(MemoryClass::Relay).available_bytes(),
-            )
-            .expect("the relay budget admits its own free room");
+            .try_reserve(DataKind::Transfer, available)
+            .expect("transfer work admits its own free room");
 
         let mut part_rows = Vec::new();
         timeout(HANG_GUARD, async {
@@ -727,10 +731,7 @@ mod tests {
                 AckOutcome::NoAck("remote delivery ended before admission".to_string())
             );
         }
-        assert_eq!(
-            dispatcher.executor.snapshot().relay_memory.reserved_bytes,
-            0
-        );
+        assert_eq!(dispatcher.executor.snapshot().data.total_bytes, 0);
         runtime.shutdown().await;
     }
 }

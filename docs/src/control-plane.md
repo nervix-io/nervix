@@ -430,7 +430,7 @@ valid retroactively.
 Within a transaction, each consecutive run of model mutations can mix `CREATE`,
 `ALTER SCHEMA`, `ALTER WIRE ... SCHEMA`, `ALTER RELAY`, `ALTER JUNCTION`, `ALTER DEDUPLICATOR`,
 `ALTER REORDERER`, `ALTER <CONNECTOR> <ENTITY> EMITTER`, `ALTER <CONNECTOR> <ENTITY> INGESTOR`, `ALTER REINGESTOR`,
-`ALTER GENERATOR`, `ALTER PLACEMENT`, `ALTER CLIENT`, and `DROP`. Nervix applies that run as one registry
+`ALTER GENERATOR`, `ALTER PLACEMENT`, `ALTER <CONNECTOR> CLIENT`, and `DROP`. Nervix applies that run as one registry
 mutation: all operations are applied in written order to one candidate model map, the complete
 domain graph is built and validated once, from the result, and one atomic storage batch persists the
 base-to-final result. The order of the operations never decides whether that graph is accepted.
@@ -772,7 +772,7 @@ alteration remains `DYNAMIC`. The gate keeps the admitted request with its origi
 and prepared bytes until the old task drains. If it cannot drain, the mutation remains unapplied.
 A transaction that drops and recreates the same emitter evaluates its complete candidate as one
 model change and still drains the old emitter before replacement. Changes to a client's own
-definition, including an `ALTER CLIENT` configuration patch, use the configuration-entity
+definition, including an `ALTER <CONNECTOR> CLIENT` configuration patch, use the configuration-entity
 `DOMAIN_PAUSE` above.
 
 An entity-paused model change also gates everything downstream of the affected model, so a
@@ -1596,7 +1596,13 @@ refusal known to precede the log, or one the applied state decided, releases the
 the outcome of the write is unknown, because the leadership ended or the coordinating task was
 cancelled while the write was in flight, the hold stays until the outcome is settled: the coordinator
 records the same barrier after the write, or waits until it applied what a later leadership wrote,
-and only then releases the hold, naming that revision.
+and only then releases the hold, naming that revision. Consensus may refuse the barrier, and a
+refused barrier is never proposed while its refusal is known to hold. One refused for an unconfirmed
+lease is proposed again once a majority confirmed the lease anew, one refused for a full log once
+the log has room, and one refused because another node leads, or none is known, only if the
+coordinator still leads after the next change of leadership or membership ([Waiting To
+Write](consensus-storage-and-replication.md#waiting-to-write)). A refusal no later proposal avoids
+leaves the settlement to the next leadership's first entry.
 
 ## Cluster Identity Bootstrap
 
