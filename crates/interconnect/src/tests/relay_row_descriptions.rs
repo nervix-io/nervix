@@ -109,7 +109,7 @@ async fn a_batch_its_sender_cannot_describe_at_once_reaches_nobody_and_leaves_it
         "nothing of the batch was sent"
     );
     assert_eq!(
-        small.memory(MemoryClass::Relay).reserved_bytes,
+        small.data_memory().total_bytes,
         0,
         "the description that did not fit keeps no memory"
     );

@@ -292,7 +292,25 @@ depends on the build that created or checks it.
 | Iterations | 1,000 through 1,000,000, 210,000 by default | Section 2.7 approves PBKDF2 from 1,000 iterations. The upper bound limits the work one credential can request. |
 | Pseudorandom function | HMAC-SHA-512 | An approved PRF of [SP 800-132](https://csrc.nist.gov/pubs/sp/800/132/final). |
 
-`UserPassword` holds one password inside the profile, and its debug form never shows the password.
+`UserPassword` holds one password inside the profile, clears its buffer when dropped, and its debug
+form never shows the password. Likewise `CreateUser`, client `ExecutionHandle`, `ConnectOptions`,
+and parse-error reports redact user password material from debug output and clear transient
+password buffers on release.
+
+The shared Plexus grammar marks user password positions so that `nervix-cli`, `nervix-plexus-format`,
+the web console, and the server keep user passwords out of saved CLI and browser command history,
+history search, hints, autocomplete, diagnostic frames, previews, ordinary request digests, and
+telemetry — protecting the whole submission whenever a password boundary cannot be cleanly
+recovered. A masked rendering (`<redacted>`) is not a valid literal and can never execute as a
+password or retry; retrying an uncertain `CREATE USER` under its execution reference still verifies
+the submitted password against the admitted credential. Any later credential command must register
+its password position in that same grammar owner in the change that introduces it.
+
+Use interactive credential entry over TLS for non-local clusters. Shell arguments (`--password`,
+`--command`), Plexus source files on disk, prior `.nervix_client_history` files written by earlier
+releases (which Nervix never rewrites), and browser login URLs (`?auth=...`) remain separate
+exposure surfaces outside Nervix's own output.
+
 It refuses an input longer than 128 bytes before counting its characters. The boundary's
 `nervix_crypto::password` takes `Iterations`, `Salt` and `Password` values that can only be built
 inside the module's own approval conditions: at least 1,000 iterations, a salt of at least 16 bytes

@@ -873,6 +873,9 @@ struct ScenarioWorld {
     /// What each node's runtime state store held for the counted domain when the cluster last
     /// stopped for a counted restart.
     stopped_revision_indexes: BTreeMap<String, StoredRevisionIndex>,
+    /// Where the lists that name the branches of a processor are kept, by the processor's name, as
+    /// a backup taken earlier in the scenario named them.
+    archived_branches: BTreeMap<String, backup::snapshot_receive::ArchivedBranches>,
     /// The last node start a scenario attempted without requiring it to succeed.
     node_start_attempt: Option<NodeStartAttempt>,
     browser_page: Option<playwright_rs::Page>,
@@ -1039,6 +1042,7 @@ impl fmt::Debug for ScenarioWorld {
                 &self.last_cluster_operation_elapsed,
             )
             .field("stopped_revision_indexes", &self.stopped_revision_indexes)
+            .field("archived_branches", &self.archived_branches)
             .field("node_start_attempt", &self.node_start_attempt)
             .field("clickhouse_table", &self.clickhouse_table)
             .field("clickhouse_tls", &self.clickhouse_tls)
@@ -12209,6 +12213,36 @@ fn given_node_starts_with_setting(
     }
 }
 
+/// Has the platform of `node_id` report no memory from its next start, as a platform that exposes
+/// neither a control-group limit nor its physical memory does.
+#[given(expr = "node {string} reports no memory")]
+fn given_node_reports_no_memory(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    match world.cluster.as_mut() {
+        Some(cluster) => cluster.report_no_memory(&node_id),
+        None => {
+            world
+                .cluster_config
+                .nodes_reporting_no_memory
+                .insert(node_id);
+        }
+    }
+}
+
+/// Names one setting every node the scenario starts begins with, as the step for one node names it;
+/// a setting named for one node applies over it.
+#[given(regex = r"^every node starts with (\S+) = (\S+)$")]
+fn given_every_node_starts_with_setting(world: &mut ScenarioWorld, name: String, value: String) {
+    assert!(
+        world.cluster.is_none(),
+        "a scenario names every node's settings before it starts the cluster"
+    );
+    world
+        .cluster_config
+        .every_node_setting_overrides
+        .push(SettingOverride { name, value });
+}
+
 /// Gives every node `timeout` for its moves. The cluster's domain drain timeout and entity gate
 /// deadline, which may not exceed a node's shutdown timeout, are seeded no longer than it, through
 /// the same first-bootstrap path.
@@ -16391,6 +16425,9 @@ fn link_break_request(request: &str) -> LinkBreakRequest {
         "domain clock progress" => LinkBreakRequest::DomainClockProgress,
         "record acknowledgement" => LinkBreakRequest::RecordAcknowledgement,
         "application progress report" => LinkBreakRequest::ApplicationProgressReport,
+        "entity gate engagement" => LinkBreakRequest::EntityGateEngagement,
+        "entity gate release" => LinkBreakRequest::EntityGateRelease,
+        "ownership handoff confirmation" => LinkBreakRequest::OwnershipHandoffConfirmation,
         "state copy" => LinkBreakRequest::StateCopy,
         "moved key state" => LinkBreakRequest::MovedKeyState,
         other => panic!("no scenario breaks a link under a request named '{other}'"),
@@ -19809,19 +19846,20 @@ async fn then_remote_acknowledgement_send_failed(
     });
 }
 
-/// Arms a node to take all of its free relay memory just before it decodes the next delivery
-/// another node sends it, so that delivery finds nothing of the relay budget beyond what its grant
-/// took. The fill waits for a delivery whose rows the node reports the acknowledgements of.
-#[when(expr = "node {string} fills its relay memory before it decodes its next delivery")]
-async fn when_node_fills_relay_memory_before_decoding(world: &mut ScenarioWorld, node_id: String) {
+/// Arms a node to take all of the room its relay work may use, Data and the Transfer Extra that
+/// transfer work goes on into once Data is full, just before it decodes the next delivery another
+/// node sends it, so that delivery finds nothing beyond what its grant took. The fill waits for a
+/// delivery whose rows the node reports the acknowledgements of.
+#[when(expr = "node {string} fills the room for its transfers before it decodes its next delivery")]
+async fn when_node_fills_transfer_room_before_decoding(world: &mut ScenarioWorld, node_id: String) {
     let node_id = expand_placeholders(world, &node_id);
     world
         .fault_injection
-        .fill_relay_memory_before_next_decoding_on(crate::common::cluster::node_name(&node_id));
+        .fill_transfer_room_before_next_decoding_on(crate::common::cluster::node_name(&node_id));
 }
 
-#[then(expr = "within {string} node {string} has filled its relay memory")]
-async fn then_node_has_filled_relay_memory(
+#[then(expr = "within {string} node {string} has filled the room for its transfers")]
+async fn then_node_has_filled_transfer_room(
     world: &mut ScenarioWorld,
     duration: String,
     node_id: String,
@@ -19832,66 +19870,76 @@ async fn then_node_has_filled_relay_memory(
         + parse_duration_text(&duration).expect("step duration must be a valid duration");
     loop {
         nervix_primitives::task::consume_budget().await;
-        if world.fault_injection.relay_memory_fill_holds_on(&node) {
+        if world.fault_injection.room_fill_holds_on(&node) {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "node '{node_id}' did not fill its relay memory within {duration}"
+            "node '{node_id}' did not fill the room for its transfers within {duration}"
         );
         nervix_primitives::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
-#[when(expr = "node {string} releases its filled relay memory")]
-async fn when_node_releases_filled_relay_memory(world: &mut ScenarioWorld, node_id: String) {
+#[when(expr = "node {string} releases the room it filled")]
+async fn when_node_releases_filled_room(world: &mut ScenarioWorld, node_id: String) {
     let node_id = expand_placeholders(world, &node_id);
     world
         .fault_injection
-        .release_relay_memory_fill_on(&crate::common::cluster::node_name(&node_id));
+        .release_room_fill_on(&crate::common::cluster::node_name(&node_id));
 }
 
-/// Takes all of a node's free relay memory now, except the little the node needs to read and
-/// answer the relay grant requests it receives, so every grant another node asks it for finds no
-/// room for its delivery.
-#[when(expr = "node {string} fills its relay memory, leaving room for no relay grant")]
-async fn when_node_fills_relay_memory_leaving_room_for_no_grant(
+/// Takes all of a node's free room in Data now, except the little the node needs to read and answer
+/// the relay grant requests it receives, so every grant another node asks it for, which reserves
+/// within Data, finds no room for its delivery.
+#[when(expr = "node {string} fills its Data, leaving room for no relay grant")]
+async fn when_node_fills_data_leaving_room_for_no_grant(
     world: &mut ScenarioWorld,
     node_id: String,
 ) {
     let node_id = expand_placeholders(world, &node_id);
     world
         .fault_injection
-        .fill_relay_memory_leaving_room_for_no_grant_on(&crate::common::cluster::node_name(
-            &node_id,
-        ));
+        .fill_data_leaving_room_for_no_grant_on(&crate::common::cluster::node_name(&node_id));
 }
 
-/// Arms a node to take all of its free relay memory just before it stores the acknowledgement
-/// records of the next delivery it sends another node, so that delivery finds its own relay
-/// budget full exactly when it needs room for them.
+/// Takes all of a node's free room in Data now and holds it: every source and every batch arriving
+/// from another node then waits for room, while work the node has accepted goes on within its
+/// extras.
+#[when(expr = "node {string} fills its Data")]
+async fn when_node_fills_its_data(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .fill_data_on(&crate::common::cluster::node_name(&node_id));
+}
+
+/// Arms a node to take all of the room its relay work may use, Data and the Transfer Extra, just
+/// before it stores the acknowledgement records of the next delivery it sends another node, so that
+/// delivery finds no room on its own node exactly when it needs room for them.
 #[when(
-    expr = "node {string} fills its relay memory before it stores the records of its next delivery"
+    expr = "node {string} fills the room for its transfers before it stores the records of its \
+            next delivery"
 )]
-async fn when_node_fills_relay_memory_before_record_storage(
+async fn when_node_fills_transfer_room_before_record_storage(
     world: &mut ScenarioWorld,
     node_id: String,
 ) {
     let node_id = expand_placeholders(world, &node_id);
     world
         .fault_injection
-        .fill_relay_memory_before_next_record_storage_on(crate::common::cluster::node_name(
+        .fill_transfer_room_before_next_record_storage_on(crate::common::cluster::node_name(
             &node_id,
         ));
 }
 
-/// Keeps the relay memory a node's fill took for `duration` longer and then returns it.
+/// Keeps the room a node's fill took for `duration` longer and then returns it.
 ///
 /// The duration is the length of the shortage the scenario imposes, not a wait for anything to
 /// happen: a shortage that outlasts the sender's five-second dispatch bound is what tells a
 /// delivery held back apart from one its sender gave up on.
-#[when(expr = "node {string} keeps its relay memory filled for {string} before releasing it")]
-async fn when_node_keeps_relay_memory_filled_before_releasing(
+#[when(expr = "node {string} keeps the room it filled for {string} before releasing it")]
+async fn when_node_keeps_room_filled_before_releasing(
     world: &mut ScenarioWorld,
     node_id: String,
     duration: String,
@@ -19900,11 +19948,11 @@ async fn when_node_keeps_relay_memory_filled_before_releasing(
     let node = crate::common::cluster::node_name(&node_id);
     let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
     assert!(
-        world.fault_injection.relay_memory_fill_holds_on(&node),
-        "node '{node_id}' holds no filled relay memory to keep"
+        world.fault_injection.room_fill_holds_on(&node),
+        "node '{node_id}' holds no room it filled to keep"
     );
     nervix_primitives::time::sleep(duration).await;
-    world.fault_injection.release_relay_memory_fill_on(&node);
+    world.fault_injection.release_room_fill_on(&node);
 }
 
 #[given(expr = "relay owner fan-out for domain {string} is paused before dispatch")]
@@ -21301,6 +21349,37 @@ async fn when_emitter_leaves_fault_mode(world: &mut ScenarioWorld, emitter: Stri
         world.background_plexus_unblocked_at = Some(Instant::now());
     }
     world.cluster().clear_emitter_fault_on_all_nodes(&emitter);
+}
+
+/// Holds an emitter once, just before it reserves room for its next encoding behind the data
+/// path, so the scenario can change its node's memory while that batch is the next work there.
+#[given(expr = "emitter {string} pauses before its next encoding")]
+async fn given_emitter_pauses_before_its_next_encoding(world: &mut ScenarioWorld, emitter: String) {
+    let emitter = expand_placeholders(world, &emitter);
+    world.fault_injection.pause_emitter_encoding(&emitter);
+}
+
+#[then(expr = "emitter {string} reaches its encoding pause")]
+async fn then_emitter_reaches_its_encoding_pause(world: &mut ScenarioWorld, emitter: String) {
+    let emitter = expand_placeholders(world, &emitter);
+    nervix_primitives::time::timeout(
+        Duration::from_secs(60),
+        world
+            .fault_injection
+            .wait_for_emitter_encoding_pause(&emitter),
+    )
+    .await
+    .unwrap_or_else(|error| {
+        panic!("emitter '{emitter}' did not reach its encoding pause: {error}")
+    });
+}
+
+#[when(expr = "emitter {string} leaves its encoding pause")]
+async fn when_emitter_leaves_its_encoding_pause(world: &mut ScenarioWorld, emitter: String) {
+    let emitter = expand_placeholders(world, &emitter);
+    world
+        .fault_injection
+        .release_emitter_encoding_pause(&emitter);
 }
 
 #[when(expr = "emitter client for emitter {string} enters unavailable fault mode")]
@@ -34001,6 +34080,36 @@ async fn then_within_duration_node_eventually_reports_scheduled_takeover_without
     );
 }
 
+/// Waits until the scheduled unit's `SHOW CLUSTER STATUS` line reports its failover from the lost
+/// owner, and requires that the failover did not reset the state `component`, for whatever cause.
+#[then(
+    expr = "within {string} node {string} eventually reports scheduled {string} {string} taken \
+            over from {string} with no reset of {string}"
+)]
+async fn then_within_duration_node_eventually_reports_scheduled_takeover_without_component(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node_id: String,
+    kind: String,
+    name: String,
+    source: String,
+    component: String,
+) {
+    let takeover = ReportedTakeover::new(world, &duration, &node_id, [&kind, &name], &source);
+    let component = format!("{}:", expand_placeholders(world, &component));
+    let fields = takeover.fields(world, "with any resets", |_| true).await;
+    let reset = ReportedTakeover::resets(&fields)
+        .into_iter()
+        .filter(|reset| reset.starts_with(&component))
+        .collect::<Vec<_>>();
+    assert!(
+        reset.is_empty(),
+        "the failover of scheduled {} {} names resets of {component} {reset:?}",
+        takeover.kind,
+        takeover.name
+    );
+}
+
 #[then(
     expr = "within {string} node {string} eventually reports scheduled {string} {string} replicas \
             without placeholder {string}"
@@ -39337,6 +39446,230 @@ async fn then_prometheus_exposition_does_not_contain(
             !body.contains(&forbidden),
             "node '{node}' unexpectedly exposed '{forbidden}' in:\n{body}"
         );
+    }
+}
+
+async fn scrape_running_nodes_prometheus_exposition(
+    world: &ScenarioWorld,
+    host: &str,
+    path: &str,
+) -> Vec<(String, String)> {
+    let mut results = Vec::new();
+    for node in world.cluster().running_node_ids() {
+        let response = world
+            .cluster()
+            .request_endpoint(&node, reqwest::Method::GET, host, path, None)
+            .await
+            .unwrap_or_else(|error| panic!("could not scrape {node}: {error}"));
+        assert_eq!(response.status(), reqwest::StatusCode::OK, "{node}");
+        assert_eq!(
+            response.headers()[reqwest::header::CONTENT_TYPE],
+            "text/plain; version=0.0.4; charset=utf-8",
+            "{node}"
+        );
+        let body = response.text().await.expect("the scrape body is UTF-8");
+        results.push((node, body));
+    }
+    results
+}
+
+#[then(
+    expr = "node {string} serves an empty Prometheus exposition for host {string} path {string}"
+)]
+async fn then_node_serves_an_empty_prometheus_exposition(
+    world: &mut ScenarioWorld,
+    node: String,
+    host: String,
+    path: String,
+) {
+    let node = expand_placeholders(world, &node);
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let response = world
+        .cluster()
+        .request_endpoint(&node, reqwest::Method::GET, &host, &path, None)
+        .await
+        .unwrap_or_else(|error| panic!("could not scrape {node}: {error}"));
+    assert_eq!(response.status(), reqwest::StatusCode::OK, "{node}");
+    assert_eq!(
+        response.headers()[reqwest::header::CONTENT_TYPE],
+        "text/plain; version=0.0.4; charset=utf-8",
+        "{node}"
+    );
+    let body = response.bytes().await.expect("the scrape body can be read");
+    assert!(body.is_empty(), "{node} answered with {body:?}");
+}
+
+#[then(
+    expr = "within {string} node {string} serves an empty Prometheus exposition for host {string} \
+            path {string}"
+)]
+async fn then_within_node_serves_an_empty_prometheus_exposition(
+    world: &mut ScenarioWorld,
+    timeout: String,
+    node: String,
+    host: String,
+    path: String,
+) {
+    let duration = parse_duration_text(&timeout).expect("valid timeout duration");
+    let deadline = Instant::now() + duration;
+    let node = expand_placeholders(world, &node);
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let last = match world
+            .cluster()
+            .request_endpoint(&node, reqwest::Method::GET, &host, &path, None)
+            .await
+        {
+            Ok(response) => {
+                let status = response.status();
+                let content_type = response
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .map(ToOwned::to_owned);
+                let body = response.text().await.unwrap_or_default();
+                if status == reqwest::StatusCode::OK
+                    && content_type.as_deref() == Some("text/plain; version=0.0.4; charset=utf-8")
+                    && body.is_empty()
+                {
+                    return;
+                }
+                format!("status={status} content_type={content_type:?} body={body:?}")
+            }
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            Instant::now() < deadline,
+            "node '{node}' did not serve an empty Prometheus exposition for host '{host}' path \
+             '{path}' within {timeout}; last answer: {last}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[then(
+    expr = "every running node serves an empty Prometheus exposition for host {string} path \
+            {string}"
+)]
+async fn then_every_running_node_serves_an_empty_prometheus_exposition(
+    world: &mut ScenarioWorld,
+    host: String,
+    path: String,
+) {
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    for (node, body) in scrape_running_nodes_prometheus_exposition(world, &host, &path).await {
+        assert!(body.is_empty(), "{node} answered with {body:?}");
+    }
+}
+
+#[then(
+    expr = "within {string} node {string} serves Prometheus exposition lines for host {string} \
+            path {string} and all other running nodes serve empty exposition"
+)]
+async fn then_specific_node_serves_prometheus_exposition_and_others_empty(
+    world: &mut ScenarioWorld,
+    timeout: String,
+    owner: String,
+    host: String,
+    path: String,
+    #[step] step: &Step,
+) {
+    let duration = parse_duration_text(&timeout).expect("valid timeout duration");
+    let deadline = Instant::now() + duration;
+    let owner = expand_placeholders(world, &owner);
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let expected: Vec<String> = expand_placeholders(world, docstring(step))
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let scrapes = scrape_running_nodes_prometheus_exposition(world, &host, &path).await;
+        let owner_matches = scrapes.iter().any(|(node, body)| {
+            node == &owner
+                && expected
+                    .iter()
+                    .all(|line| body.lines().any(|actual| actual == line))
+        });
+        let others_empty = scrapes
+            .iter()
+            .filter(|(node, _)| node != &owner)
+            .all(|(_, body)| body.is_empty());
+        if owner_matches && others_empty {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Prometheus exposition for host '{host}' path '{path}' did not match owner '{owner}' \
+             within {timeout}; expected {expected:?}, got {scrapes:?}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[then(expr = "node {string} answers {string} for host {string} path {string} with status {int}")]
+async fn then_node_answers_an_endpoint_request_with_status(
+    world: &mut ScenarioWorld,
+    node: String,
+    method: String,
+    host: String,
+    path: String,
+    status: u16,
+) {
+    let node = expand_placeholders(world, &node);
+    let method = method
+        .parse::<reqwest::Method>()
+        .expect("valid HTTP method");
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let response = world
+        .cluster()
+        .request_endpoint(&node, method.clone(), &host, &path, None)
+        .await
+        .unwrap_or_else(|error| panic!("could not send {method} to {node}: {error}"));
+    assert_eq!(response.status().as_u16(), status, "{method} on {node}");
+}
+
+#[then(
+    expr = "within {string} DESCRIBE EMITTER {string} on the leader node reports an owner other \
+            than {string} saved as placeholder {string}"
+)]
+async fn then_describe_emitter_reports_new_owner(
+    world: &mut ScenarioWorld,
+    timeout: String,
+    emitter: String,
+    previous_owner: String,
+    placeholder: String,
+) {
+    let duration = parse_duration_text(&timeout).expect("valid timeout duration");
+    let deadline = Instant::now() + duration;
+    let emitter = expand_placeholders(world, &emitter);
+    let previous_owner = expand_placeholders(world, &previous_owner);
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let leader = running_leader_node(world).await;
+        if let Ok(output) =
+            run_plexus_commands_on_node(world, &leader, &format!("DESCRIBE EMITTER {emitter};"))
+                .await
+            && let Some(owner) = described_owner(&output)
+            && owner != previous_owner
+        {
+            world.placeholders.insert(placeholder, owner.to_string());
+            world.last_command_output = Some(output);
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "DESCRIBE EMITTER {emitter} did not move off '{previous_owner}' within {timeout}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
     }
 }
 

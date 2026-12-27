@@ -52,13 +52,16 @@ pub(super) use routed::{
     RemoteRuntimeConsumer, RoutedDelivery, UnplacedRuntimeConsumers, routed_payload,
 };
 
+#[path = "relay_boundary_delivery_channel.rs"]
+mod delivery_channel;
+pub(super) use delivery_channel::RelayDeliveryChannel;
 #[path = "relay_boundary_owner_delivery.rs"]
 mod owner_delivery;
-pub(super) use owner_delivery::{OwnerDelivery, OwnerEntry};
+pub(super) use owner_delivery::{DeliveryProducer, OwnerDelivery, OwnerEntry};
 #[path = "relay_boundary_swap_handoff.rs"]
 mod swap_handoff;
 pub(super) use swap_handoff::{
-    DeferredLocalAdmission, DeferredOwnerDeliveries, LostOwnerHandoffGuard,
+    DeferredLocalAdmission, DeferredOwnerDeliveries, PlannedHoldRelease, SwapHandoffGuard,
 };
 #[path = "relay_boundary_hand_on.rs"]
 mod hand_on;
@@ -83,11 +86,14 @@ struct OwnerHandOnPermits {
 
 /// How one attempt to admit a batch to an owner buffer under the relay's gates ended.
 enum OwnerBatchAdmission {
-    /// The buffer admitted the batch, the batch counts as done, or it was refused; the delivery
-    /// answers this.
-    Done(RelayDispatchResult),
+    /// The buffer admitted the batch, the batch counts as done, it was refused, or the unit moved
+    /// off this node while waiting at the gates; the delivery answers this.
+    Done(OwnerDelivery),
     /// The owner's buffer was full, so the batch waits for room in it outside the gates.
     Full(StdArc<RelayOwnerBuffer>),
+    /// Earlier deferred swap-handoff batches for the same branch still wait to drain; release the
+    /// gates and wait outside them to preserve per-branch FIFO ordering.
+    WaitForDeferred,
 }
 
 pub(super) const RELAY_BUFFER_DIRECTION_CONCRETE: &str = "concrete";
@@ -118,6 +124,9 @@ pub(super) struct ConcreteRelayRuntime {
     unit: Result<Unit, RelayPartitionError>,
     channels: RelayProducerChannels,
     delivery_lifetime: CancellationToken,
+    /// The producing unit's executor, bound to its quiesce scope, which this producer's deliveries
+    /// to another node reserve through.
+    executor: Executor,
 }
 
 enum RelayProducerChannels {
@@ -132,6 +141,8 @@ pub(super) struct ConcreteRelayRuntimeBuild {
     pub(super) relay: RelayName,
     pub(super) services: Arc<RelayBoundaryServices>,
     pub(super) delivery_lifetime: CancellationToken,
+    /// The producing unit's executor, bound to its quiesce scope.
+    pub(super) executor: Executor,
 }
 
 #[derive(Debug)]
@@ -635,6 +646,9 @@ pub(super) struct RelayOwnerBranchState {
     pub(super) orders: watch::Receiver<RelayOwnerOrder>,
     /// Whether the state the relay's rows end in here is left behind, asked for each batch.
     pub(super) tenure: watch::Receiver<UnitTenure>,
+    /// The relay unit's executor, bound to its quiesce scope, which the owner's deliveries to the
+    /// relay's consumers on other nodes reserve through.
+    pub(super) executor: Executor,
 }
 
 /// The branch one batch reaching a relay owner belongs to.
@@ -1585,7 +1599,9 @@ impl RelayBoundaryServices {
             self.deferred_owner_deliveries.clone(),
             epoch,
         );
-        services.replace_owner_routes(self.owners.load().as_ref().clone());
+        services
+            .owners
+            .store(StdArc::new(self.owners.load().as_ref().clone()));
         services
     }
 
@@ -1790,6 +1806,7 @@ impl RelayBoundaryServices {
     /// and the swap waits for every dispatch inside the gates: a dispatch waiting there for the owner
     /// would wait for the swap that waits for it. A batch that finds the buffer full leaves the gates,
     /// waits for room outside them and enters again.
+    #[cfg(test)]
     pub(super) async fn enqueue_owner_batch(
         &self,
         batch: &RelayRecordBatch,
@@ -1801,30 +1818,84 @@ impl RelayBoundaryServices {
 
     /// Admits `batch` to this node's owner buffer of `unit` as `entry` passes the relay's gates,
     /// as [`Self::enqueue_owner_batch`] does for a producer's batch.
+    #[cfg(test)]
     pub(super) async fn enqueue_owner_batch_as(
         &self,
         batch: &RelayRecordBatch,
         unit: Unit,
         entry: OwnerEntry,
     ) -> RelayDispatchResult {
+        match self
+            .deliver_to_local_owner_inner(None, batch, unit, entry)
+            .await
+        {
+            OwnerDelivery::Admitted => Ok(()),
+            OwnerDelivery::Failed(rejection) => Err(rejection),
+            OwnerDelivery::Rerouted(_) => {
+                RelayRejection::refuse(batch, RelayRefusal::OwnerBufferUnavailable)
+            }
+        }
+    }
+
+    /// Delivers `batch` to this node's local owner buffer of `unit`, handing it off to
+    /// [`DeferredOwnerDeliveries`] before the relay's gates when a planned-move swap holds the
+    /// unit closed, preserving per-branch FIFO order behind earlier deferred batches, and
+    /// returning [`OwnerDelivery::Rerouted`] if a swap moves the unit off this node while this
+    /// delivery waits at the gates.
+    pub(super) async fn deliver_to_local_owner(
+        &self,
+        domain: &DomainName,
+        relay: &RelayName,
+        batch: &RelayRecordBatch,
+        unit: Unit,
+        entry: OwnerEntry,
+    ) -> OwnerDelivery {
+        self.deliver_to_local_owner_inner(Some((domain, relay)), batch, unit, entry)
+            .await
+    }
+
+    async fn deliver_to_local_owner_inner(
+        &self,
+        target: Option<(&DomainName, &RelayName)>,
+        batch: &RelayRecordBatch,
+        unit: Unit,
+        entry: OwnerEntry,
+    ) -> OwnerDelivery {
         if entry == OwnerEntry::Produced {
-            // Preserve per-branch FIFO order after a dead-owner swap without holding any relay
-            // gate permit while deferred batches drain into the replacement owner.
+            // Preserve per-branch FIFO order after a swap handoff without holding any relay gate
+            // permit while deferred batches drain into the replacement owner.
             self.deferred_owner_deliveries
-                .wait_until_drained(&batch.key)
+                .wait_until_drained_or_handoff(unit, &batch.key)
                 .await;
+            if let Some((domain, relay)) = target
+                && self.try_defer_for_planned_move(domain, relay, unit, batch)
+            {
+                return OwnerDelivery::Admitted;
+            }
         }
         // Counted from the first time the batch finds no room until the relay takes it or the
         // attempt ends.
         let mut waiting = None;
         loop {
             nervix_primitives::task::consume_budget().await;
+            if entry == OwnerEntry::Produced
+                && let Some((domain, relay)) = target
+                && self.try_defer_for_planned_move(domain, relay, unit, batch)
+            {
+                return OwnerDelivery::Admitted;
+            }
             let full = match self
-                .admit_owner_batch_without_waiting(batch, unit, entry)
+                .admit_owner_batch_without_waiting(batch, unit, entry, target.is_some())
                 .await
             {
-                OwnerBatchAdmission::Done(result) => return result,
+                OwnerBatchAdmission::Done(delivery) => return delivery,
                 OwnerBatchAdmission::Full(buffer) => buffer,
+                OwnerBatchAdmission::WaitForDeferred => {
+                    self.deferred_owner_deliveries
+                        .wait_until_drained_or_handoff(unit, &batch.key)
+                        .await;
+                    continue;
+                }
             };
             waiting.get_or_insert_with(|| self.fanout.held_messages().wait_for_room(batch));
             // The gates are left: the room this batch waits for is freed by an owner that may be
@@ -1840,21 +1911,35 @@ impl RelayBoundaryServices {
         batch: &RelayRecordBatch,
         unit: Unit,
         entry: OwnerEntry,
+        reroute_if_moved: bool,
     ) -> OwnerBatchAdmission {
         let dispatch_gate = self.fanout.dispatch_gate();
         let _permits = self
             .pass_owner_gates(&dispatch_gate, unit, &batch.key, entry)
             .await;
+        if entry == OwnerEntry::Produced
+            && self.deferred_owner_deliveries.has_batch_for(&batch.key)
+            && (!self.deferred_owner_deliveries.has_active_handoff(unit)
+                || (reroute_if_moved
+                    && self
+                        .deferred_owner_deliveries
+                        .has_planned_move_handoff(unit)))
+        {
+            return OwnerBatchAdmission::WaitForDeferred;
+        }
         let Some(buffer) = self.fanout.owner_buffer(unit) else {
             // A drop that removed the relay stopped its owner after this delivery last read the
             // mark: the batch counts as done, as everything the owner held does.
             if self.is_dropped() {
-                return OwnerBatchAdmission::Done(Ok(()));
+                return OwnerBatchAdmission::Done(OwnerDelivery::Admitted);
             }
-            return OwnerBatchAdmission::Done(RelayRejection::refuse(
+            if reroute_if_moved && !self.is_owned_locally(unit) {
+                return OwnerBatchAdmission::Done(OwnerDelivery::Rerouted(Box::new(batch.clone())));
+            }
+            return OwnerBatchAdmission::Done(OwnerDelivery::from(RelayRejection::refuse(
                 batch,
                 RelayRefusal::OwnerBufferUnavailable,
-            ));
+            )));
         };
         let admission = RelayOwnerAdmission::new(self.transit_for_unit(unit).clone());
         // The batch's acknowledgement share is built only once the buffer has room for it, so a
@@ -1875,18 +1960,26 @@ impl RelayBoundaryServices {
             Err(RelayTryBroadcast::Closed(closed)) => {
                 if self.is_dropped() {
                     closed.batch.ack_success();
-                    return OwnerBatchAdmission::Done(Ok(()));
+                    return OwnerBatchAdmission::Done(OwnerDelivery::Admitted);
                 }
-                return OwnerBatchAdmission::Done(Err(RelayRejection::returned(
-                    batch,
-                    &closed.batch,
-                    RelayRefusal::OwnerBufferUnavailable,
+                if reroute_if_moved && !self.is_owned_locally(unit) {
+                    closed.batch.ack_success();
+                    return OwnerBatchAdmission::Done(OwnerDelivery::Rerouted(Box::new(
+                        batch.clone(),
+                    )));
+                }
+                return OwnerBatchAdmission::Done(OwnerDelivery::from(Err(
+                    RelayRejection::returned(
+                        batch,
+                        &closed.batch,
+                        RelayRefusal::OwnerBufferUnavailable,
+                    ),
                 )));
             }
         }
         admission.accept();
         buffer.observe_length();
-        OwnerBatchAdmission::Done(Ok(()))
+        OwnerBatchAdmission::Done(OwnerDelivery::Admitted)
     }
 
     #[cfg(test)]
@@ -2387,10 +2480,16 @@ impl RelayBoundaryServices {
         orders: &watch::Receiver<RelayOwnerOrder>,
         domain_stopping: Option<&mut watch::Receiver<DomainStopping>>,
     ) -> OwnerFanoutOutcome {
+        let executor = self
+            .remote_dispatcher
+            .as_deref()
+            .map(|dispatcher| dispatcher.executor().clone())
+            .unwrap_or_default();
         let tenure = crate::runtime::test_fixtures::staying_unit();
         let told = hand_on::ToldOwner {
             orders,
             tenure: &tenure,
+            executor: &executor,
         };
         let batch = hand_on::RowsToHandOn::Batch(batch.clone());
         let hand_on = self
@@ -2451,6 +2550,7 @@ impl ConcreteRelayRuntime {
             relay,
             services,
             delivery_lifetime,
+            executor,
         } = build;
         let unit = services
             .partitioning
@@ -2469,6 +2569,7 @@ impl ConcreteRelayRuntime {
             unit,
             channels,
             delivery_lifetime,
+            executor,
         }
     }
 
@@ -2564,10 +2665,16 @@ impl ConcreteRelayRuntime {
                     if self.runtime.owns_relay_unit(&self.services, unit) {
                         let enqueued = self
                             .delivery_lifetime
-                            .run_until_cancelled(self.services.enqueue_owner_batch(pending, unit))
+                            .run_until_cancelled(self.services.deliver_to_local_owner(
+                                &self.domain,
+                                &self.relay,
+                                pending,
+                                unit,
+                                OwnerEntry::Produced,
+                            ))
                             .await;
                         return match enqueued {
-                            Some(result) => OwnerDelivery::from(result),
+                            Some(delivery) => delivery,
                             None => OwnerDelivery::Failed(RelayRejection::refused(
                                 pending,
                                 RelayRefusal::ProducerLifetimeEnded,
@@ -2581,7 +2688,10 @@ impl ConcreteRelayRuntime {
                             unit,
                             pending,
                             channels,
-                            Some(&self.delivery_lifetime),
+                            DeliveryProducer {
+                                lifetime: Some(&self.delivery_lifetime),
+                                executor: &self.executor,
+                            },
                         )
                         .await
                 });
@@ -2807,63 +2917,6 @@ impl Runtime {
                     relay: relay.clone(),
                 }))
             }
-        }
-    }
-}
-
-/// The ordered channel shared by senders and the optional lifetime of this particular sender.
-#[derive(Clone, Copy)]
-pub(super) struct RelayDeliveryChannel<'a> {
-    pub(super) slot: &'a RelayOutboundSlot,
-    producer_lifetime: Option<&'a CancellationToken>,
-}
-
-impl<'a> RelayDeliveryChannel<'a> {
-    pub(super) fn new(
-        slot: &'a RelayOutboundSlot,
-        producer_lifetime: Option<&'a CancellationToken>,
-    ) -> Self {
-        Self {
-            slot,
-            producer_lifetime,
-        }
-    }
-
-    pub(super) fn producer_ended(self) -> bool {
-        self.producer_lifetime
-            .is_some_and(|token| token.is_cancelled())
-    }
-
-    pub(super) fn has_producer(self) -> bool {
-        self.producer_lifetime.is_some()
-    }
-
-    fn cancellation_refusal(self) -> RelayRefusal {
-        if self.producer_ended() {
-            RelayRefusal::ProducerLifetimeEnded
-        } else {
-            RelayRefusal::ChannelRetired
-        }
-    }
-
-    pub(super) async fn while_producer_lives<T>(
-        self,
-        work: impl std::future::Future<Output = T>,
-    ) -> Option<T> {
-        match self.producer_lifetime {
-            Some(lifetime) => lifetime.run_until_cancelled(work).await,
-            None => Some(work.await),
-        }
-    }
-
-    pub(super) async fn cancelled(self) {
-        if let Some(lifetime) = self.producer_lifetime {
-            nervix_primitives::select! {
-                () = lifetime.cancelled() => {},
-                () = self.slot.cancellation().cancelled() => {},
-            }
-        } else {
-            self.slot.cancellation().cancelled().await;
         }
     }
 }

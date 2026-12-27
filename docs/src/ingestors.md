@@ -692,7 +692,7 @@ A payload stays in its buffer, counted in the buffered records and bytes and wit
 until its messages enter their ingest group, and overflow never discards it while it drains. With a
 `JAQ JSON` or `JAQ CBOR` codec, that is as soon as its first messages are decoded. Its sender was
 already answered or its ingestor has moved past it, so when its codec's `ON INGESTION`
-transformation finds every data-path permit held, or no room in the relay class, the payload waits
+transformation finds every data-path permit held, or no room in Data, the payload waits
 for them. It stays ahead of work that asks later and keeps its place at the front of the buffer. A
 new quiesce, or the end of the ingestor's run, before its first messages enter their group ends the
 wait and leaves the payload there. From then on the payload has left the buffer and finishes as work
@@ -855,10 +855,10 @@ its quiesce buffer retained.
 ## When Every Data-Path Permit Is Held
 
 A codec with an `ON INGESTION` transformation takes a data-path permit to
-[unfold](schemas-and-codecs.md#unfolding-payloads) each payload, and charges the node's relay memory
-for the part of the payload it reads and what it holds. The node makes one permit available per CPU
+[unfold](schemas-and-codecs.md#unfolding-payloads) each payload, and reserves in Data, as a source's
+new work, the part of the payload it reads and what it holds. The node makes one permit available per CPU
 by default and shares those permits with UDF calls, model runs and WASM state renders. When every
-permit is held, or the relay class has no room, the ingestor keeps the payload it has accepted and
+permit is held, or Data has no room, the ingestor keeps the payload it has accepted and
 waits its turn, holding nothing, before decoding it. The payload is never refused: a busy node
 delivers late. With a `JAQ JSON` or `JAQ CBOR` codec, a payload's first messages move on before the
 rest of it is read, so a large payload waits between the parts it reads, and each wait follows the
@@ -876,7 +876,7 @@ rules below.
   while its request lasts. The sender still holds the body and waits for an answer. A sender
   that gives up the request gives up its place in line. Only a node that is stopping is answered
   503 without `Retry-After`, counted in `nervix_ingestor_unfolding_refused_total` and left for the
-  sender to send again. A body with a value larger than the whole relay class is a decode
+  sender to send again. A body with a value larger than the whole of Data is a decode
   rejection: `MODE ACK` answers 400 once the messages before that value were acknowledged. A
   WebSocket frame in `MODE NO ACK` has no answer its sender waits for, so it waits for a permit
   like an ingestor's payload, and its connection reads nothing further meanwhile. The frame counts
@@ -914,7 +914,7 @@ the ingestor's in-flight input; see [Shutdown And Recovery](shutdown.md#connecto
 quiesce decides on the payload again, as on input that arrives while quiesced: `BUFFER` retains it,
 `DROP` drops it and counts it in `nervix_ingestor_quiesce_dropped_total`, and a suspension, under
 which a payload the ingestor already handed over still dispatches, lets it wait until a permit and
-room in the relay class are available.
+room in Data are available.
 
 With a `JAQ JSON` or `JAQ CBOR` codec all of that holds only until the batch's first messages are
 decoded. From then on they move on, and the batch is work in motion, which a new quiesce lets
@@ -2178,7 +2178,7 @@ ingestor starts. Until it exists, `DESCRIBE INGESTOR` reports
 `misconfigured: KAFKA topic '<topic>' does not exist`, and the ingestor starts reading once the
 topic becomes available. A refused login, denied access to the topic or
 consumer group, or an unknown partition also appears under `misconfigured`. Use
-[`ALTER CLIENT`](plexus-overview.md#altering-client-settings) to correct the client's credentials.
+[`ALTER KAFKA CLIENT`](plexus-overview.md#altering-client-settings) to correct the client's credentials.
 A client that signs in with an OIDC token (`sasl.mechanism = 'OAUTHBEARER'` with
 `sasl.oauthbearer.method = 'oidc'`) treats a token request that its token endpoint refuses, or that
 fails before an answer, as a refused login, even when the refusal gives no reason. librdkafka asks
@@ -3419,7 +3419,7 @@ Creating a `NATS SUBJECT` ingestor that reads through `orders_writer` fails with
 in the same way when it moves such an entity to a client that sets the key, and when it adds the key
 to a client such an entity already uses. Give the ingestor a client of its own without the key. A
 second client opens no additional connection, because every NATS ingestor instance and emitter
-connects by itself. `ALTER CLIENT` cannot remove a key, so to take a limit away from an entity, move
+connects by itself. `ALTER NATS CLIENT` cannot remove a key, so to take a limit away from an entity, move
 the entity to another client with `SET CLIENT`.
 
 Both ingestors preserve header order, including repeated names separated by other headers.
@@ -4349,7 +4349,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | not used |
 | Position class | none |
 | Acknowledgement confirmation | none |
-| Buffers | a request head: set by node setting `--public-listener-http1-max-header-bytes`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>the header lines of a request head: set by node setting `--public-listener-http1-max-headers`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>a request body: set by node setting `--endpoint-http-max-request-body-bytes`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>the request input of every HTTP endpoint connection on the node together, read buffers included: set by node setting `--execution-intake-memory-bytes`; when full, immediately refuses the request for its sender to retry<br>unresolved requests under MODE ACK, per node and ingestor: set by MODE ACK MAX; when full, immediately refuses the request for its sender to retry<br>request bodies and their metadata retained during a pause, per node and ingestor: set by ON QUIESCE BUFFER MAX SIZE; when full, immediately refuses the request for its sender to retry |
+| Buffers | a request head: set by node setting `--public-listener-http1-max-header-bytes`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>the header lines of a request head: set by node setting `--public-listener-http1-max-headers`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>a request body: set by node setting `--endpoint-http-max-request-body-bytes`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>the request input of every HTTP endpoint connection on the node together, read buffers included: set by node setting `--execution-data-memory-bytes`; when full, immediately refuses the request for its sender to retry<br>unresolved requests under MODE ACK, per node and ingestor: set by MODE ACK MAX; when full, immediately refuses the request for its sender to retry<br>request bodies and their metadata retained during a pause, per node and ingestor: set by ON QUIESCE BUFFER MAX SIZE; when full, immediately refuses the request for its sender to retry |
 | Network waits | a client's request head: node setting `--public-listener-http1-request-head-timeout`; at the bound, closes the connection without an answer<br>a client's request body: node setting `--endpoint-http-request-body-timeout`; at the bound, refuses the request as timed out<br>graph acknowledgement under MODE ACK: `ACK TIMEOUT from complete body arrival, client disconnect, or intake ending`<br>HTTP MODE NO ACK response under RESPOND AFTER RESUME, or for a restarting ingestor: `resume, the ingestor's next run, client disconnect, or intake ending` |
 | Driver limits | None declared. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |

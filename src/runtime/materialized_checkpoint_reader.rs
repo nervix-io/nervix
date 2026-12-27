@@ -77,7 +77,7 @@ impl CapturedMaterializedCheckpoint {
         let header = source.take_header(executor).await?;
         let _layout = header.metadata_layout(
             super::RestoredRows::Relay,
-            executor.memory(MemoryClass::Relay).capacity_bytes,
+            executor.data_limits().data.as_u64(),
         )?;
         Ok(MaterializedCheckpointReader {
             source,

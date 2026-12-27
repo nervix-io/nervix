@@ -104,7 +104,7 @@ pub use connection::{
     AcknowledgementUnderWay, ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver,
     DuplexResponses, DuplexSendProgress, DuplexSender, EncodedMessage, IncomingByteStream,
     IncomingEnvelopes, MemberLink, RelayAdmission, RelayCancellationGuard, RelayQuestion,
-    RelayQuestionWrite, RelaySendProgress, RelayUndecidedRun,
+    RelayQuestionWrite, RelaySendProgress, RelayUndecidedRun, relay_channel_watermark_bytes,
 };
 pub use entropy::TransportEntropy;
 pub use handoff_releases::{
@@ -393,7 +393,7 @@ impl RelayAdmissionStatus {
 )]
 #[strum(serialize_all = "snake_case")]
 pub enum RelayGrantRefusal {
-    /// The receiver had no room for the grant within the wait its sender declared: relay memory for
+    /// The receiver had no room for the grant within the wait its sender declared: room in Data for
     /// the request, or for the body, the largest decoded batch, the decode scratch and the
     /// acknowledgement watches a grant reserves together, or a worker to decode the request.
     Memory,
@@ -1590,7 +1590,7 @@ impl Transport {
             .install_relay_retention(RelayChannelRetention::committed(&values));
     }
 
-    /// What one relay channel watermark a receiver retains is charged to its relay memory class,
+    /// What one relay channel watermark a receiver retains is reserved in its total,
     /// besides the text of a rejection reason it keeps. The grant that opens a channel reserves it
     /// with the delivery's own memory, and the receiver holds it for the watermark's retention.
     pub fn relay_channel_watermark_bytes() -> u64 {

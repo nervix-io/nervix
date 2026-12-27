@@ -274,6 +274,7 @@ impl StoredWindowState {
                 _identity: None,
                 branch: index.identities[position].branch.clone(),
                 row: row.clone(),
+                standing: Default::default(),
             });
         }
         let generation = MaterializedGeneration::new(

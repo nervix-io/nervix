@@ -211,6 +211,8 @@ use crate::{
 #[cfg(feature = "benchmarks")]
 #[doc(hidden)]
 pub mod admitted_work_benchmark;
+#[cfg(test)]
+mod arrow_column_cases;
 mod backup_capture_fence;
 mod backup_state;
 mod branch_aggregated_state;
@@ -231,6 +233,7 @@ mod claimed_lifecycle;
 mod client_emitter;
 mod client_ingestor;
 mod correlator;
+mod correlator_state;
 mod deduplicator;
 mod deduplicator_archive;
 mod described_copies;
@@ -515,9 +518,12 @@ pub(crate) use client_ingestor::{
 use correlator::{
     ArrivingKeys, CorrelationKeyValue, CorrelatorBranchState, CorrelatorError,
     CorrelatorMatchedBatch, CorrelatorOutputCompileContext, CorrelatorOutputContext,
-    CorrelatorPendingMessage, CorrelatorSide, CorrelatorTimeoutContext,
+    CorrelatorPendingMessage, CorrelatorSide, CorrelatorSideInputs, CorrelatorTimeoutContext,
     compile_correlator_key_programs, correlator_arriving_keys, enqueue_correlator_output,
     evaluate_correlator_output_batch, handle_correlator_timeout_action,
+};
+use correlator_state::{
+    CorrelatorStateLayout, ObservedRelay, ReplicatedCorrelatorState, WaitingRecordsPublisher,
 };
 use deduplicator::{
     AdmittedKey, CompiledDeduplicatorKeyProgram, DeduplicatorKey, DeduplicatorKeyspace,
@@ -742,11 +748,10 @@ use reingestor::{
 };
 use relay_batch::build_stream_record_batch_preserving_acks;
 use relay_boundary::{
-    BranchRelayDispatchGateLease, ConcreteRelayRuntime, ConcreteRelayRuntimeBuild,
-    LostOwnerHandoffGuard, OwnerDelivery, OwnerEntry, RelayBoundaryBuilder, RelayBoundaryFanout,
-    RelayBoundaryFanoutMap, RelayBoundaryServices, RelayOutboundSlot, RelayOwnerRoutes,
-    RelayOwnerTask, RelayRuntimeFanIn, RemoteRuntimeConsumer, UnplacedRuntimeConsumers,
-    addressable_count,
+    BranchRelayDispatchGateLease, ConcreteRelayRuntime, ConcreteRelayRuntimeBuild, OwnerDelivery,
+    OwnerEntry, RelayBoundaryBuilder, RelayBoundaryFanout, RelayBoundaryFanoutMap,
+    RelayBoundaryServices, RelayOutboundSlot, RelayOwnerRoutes, RelayOwnerTask, RelayRuntimeFanIn,
+    RemoteRuntimeConsumer, SwapHandoffGuard, UnplacedRuntimeConsumers, addressable_count,
 };
 pub(in crate::runtime) use relay_channel::{
     OwnedRelayDispatchPermit, RelayDispatchGate, RelayDispatchGateHold, RelayDispatchGateLease,
@@ -824,7 +829,9 @@ use test_fixtures::{
     with_inherit_all,
 };
 #[cfg(test)]
-pub(crate) use test_fixtures::{FilledCpuPlace, RecordInMotion, single_worker_executor};
+pub(crate) use test_fixtures::{
+    FilledCpuPlace, RecordInMotion, fill_room_for, single_worker_executor,
+};
 #[cfg(all(test, feature = "shuttle"))]
 pub(crate) use test_fixtures::{RowHolder, let_the_raced_work_go_on, picked};
 pub(in crate::runtime) use unit_course::{

@@ -18,7 +18,10 @@ use ubyte::ByteUnit;
 
 use super::*;
 use crate::{
-    runtime::snapshot_staging::{SnapshotStaging, SnapshotStagingLimits},
+    runtime::{
+        arrow_column_cases::{generated_columns, generated_schema_type},
+        snapshot_staging::{SnapshotStaging, SnapshotStagingLimits},
+    },
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
 
@@ -64,6 +67,7 @@ fn indexed_records(
             _identity: None,
             branch: Some(tenant_branch(&tenant(index))),
             row: test_runtime_row([("index".to_string(), RuntimeValue::I64(test_index(index)))]),
+            standing: Default::default(),
         });
     }
     records
@@ -169,11 +173,8 @@ async fn an_open_waits_for_state_read_room_while_it_holds_no_bulk_charge() {
         records: summary.records,
         groups: summary.groups,
     }
-    .metadata_layout(
-        RestoredRows::Relay,
-        executor.memory(MemoryClass::Relay).capacity_bytes,
-    )
-    .assured("the header's records fit the relay budget")
+    .metadata_layout(RestoredRows::Relay, executor.data_limits().data.as_u64())
+    .assured("the header's records fit Data")
     .metadata_bytes
     .max(1);
     let capacity = executor.memory(MemoryClass::StateRead).capacity_bytes;
@@ -269,6 +270,7 @@ async fn a_container_in_memory_declares_what_its_opening_keeps() {
                 "payload".to_string(),
                 RuntimeValue::String("p".repeat(200 * 1024)),
             )]),
+            standing: Default::default(),
         });
     }
     let schema = records[0].row.arrow_schema();
@@ -369,165 +371,6 @@ async fn snapshot_decoder_refuses_bulk_wait_while_retaining_its_metadata_input()
     assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
 }
 
-/// A schema type of any scalar kind, or, while `depth` remains, a list of one.
-fn generated_schema_type(
-    arbitrary: &mut nervix_arbitrary::Arbitrary<'_>,
-    depth: u8,
-) -> nervix_models::ParseAsType {
-    use nervix_models::{ParseAsType, ScalarKind};
-
-    let Some(element_depth) = depth.checked_sub(1) else {
-        return arbitrary.scalar_type();
-    };
-    // Each of the two lists is drawn about as often as one scalar kind.
-    let choice = usize::from(arbitrary.entropy().byte()) % (ScalarKind::ALL.len() + 2);
-    match choice {
-        0 => ParseAsType::Vec {
-            element: Box::new(generated_schema_type(arbitrary, element_depth)),
-        },
-        1 => ParseAsType::Array {
-            element: Box::new(generated_schema_type(arbitrary, element_depth)),
-            len: NonZeroU32::new(u32::from(arbitrary.entropy().byte() % 4) + 1)
-                .assured("generated fixed-size lists contain one to four elements"),
-        },
-        _ => arbitrary.scalar_type(),
-    }
-}
-
-fn generated_columns(
-    arbitrary: &mut nervix_arbitrary::Arbitrary<'_>,
-    ty: &nervix_models::ParseAsType,
-    valid: &[bool],
-) -> arrow_array::ArrayRef {
-    use arrow_array::*;
-    use nervix_models::ParseAsType as T;
-    macro_rules! primitive {
-        ($array:ty, $value:expr) => {
-            StdArc::new(<$array>::from(
-                valid
-                    .iter()
-                    .map(|valid| valid.then(|| $value))
-                    .collect::<Vec<_>>(),
-            ))
-        };
-    }
-    match ty {
-        T::U8 => primitive!(UInt8Array, arbitrary.entropy().byte()),
-        T::I8 => primitive!(Int8Array, i8::from_le_bytes([arbitrary.entropy().byte()])),
-        T::U16 => primitive!(
-            UInt16Array,
-            u16::from_le_bytes(std::array::from_fn(|_| arbitrary.entropy().byte()))
-        ),
-        T::I16 => primitive!(
-            Int16Array,
-            i16::from_le_bytes(std::array::from_fn(|_| arbitrary.entropy().byte()))
-        ),
-        T::U32 => primitive!(
-            UInt32Array,
-            u32::from_le_bytes(std::array::from_fn(|_| arbitrary.entropy().byte()))
-        ),
-        T::I32 => primitive!(
-            Int32Array,
-            i32::from_le_bytes(std::array::from_fn(|_| arbitrary.entropy().byte()))
-        ),
-        T::U64 => primitive!(UInt64Array, arbitrary.entropy().any_u64()),
-        T::I64 => primitive!(Int64Array, arbitrary.entropy().any_i64()),
-        T::Bool => primitive!(BooleanArray, arbitrary.entropy().flag()),
-        T::String => StdArc::new(StringArray::from_iter(
-            valid.iter().map(|valid| valid.then(|| arbitrary.string())),
-        )),
-        T::Datetime => StdArc::new(
-            TimestampNanosecondArray::from(
-                valid
-                    .iter()
-                    .map(|valid| valid.then(|| arbitrary.entropy().any_i64()))
-                    .collect::<Vec<_>>(),
-            )
-            .with_timezone("+00:00"),
-        ),
-        T::F32 => primitive!(
-            Float32Array,
-            f32::from_bits(u32::from_le_bytes(std::array::from_fn(|_| arbitrary
-                .entropy()
-                .byte())))
-        ),
-        T::F64 => primitive!(Float64Array, f64::from_bits(arbitrary.entropy().any_u64())),
-        T::Duration => primitive!(DurationNanosecondArray, arbitrary.entropy().any_i64()),
-        T::Decimal(decimal) => {
-            let values = valid
-                .iter()
-                .map(|valid| valid.then(|| arbitrary.decimal_value(*decimal).unscaled()))
-                .collect::<Vec<_>>();
-            match decimal.width() {
-                nervix_models::DecimalWidth::Bits128 => StdArc::new(
-                    Decimal128Array::from(
-                        values
-                            .into_iter()
-                            .map(|value| value.map(|value| value.as_i128()))
-                            .collect::<Vec<_>>(),
-                    )
-                    .with_data_type(decimal.arrow_data_type()),
-                ),
-                nervix_models::DecimalWidth::Bits256 => StdArc::new(
-                    Decimal256Array::from(values).with_data_type(decimal.arrow_data_type()),
-                ),
-            }
-        }
-        T::Bytes => {
-            StdArc::new(BinaryArray::from_iter(valid.iter().map(|valid| {
-                valid.then(|| arbitrary.entropy().any_u64().to_le_bytes())
-            })))
-        }
-        T::Array { element, len } => {
-            let child_count = valid
-                .len()
-                .checked_mul(usize::try_from(len.get()).verified("generated array length fits"))
-                .assured("bounded generated array fits");
-            let child = generated_columns(arbitrary, element, &vec![true; child_count]);
-            let arrow_schema::DataType::FixedSizeList(field, length) = ty.arrow_data_type() else {
-                unreachable!("a fixed-array type has a fixed-list carrier")
-            };
-            StdArc::new(
-                FixedSizeListArray::try_new(
-                    field,
-                    length,
-                    child,
-                    Some(arrow_buffer::NullBuffer::from(valid.to_vec())),
-                )
-                .assured("generated fixed-list columns match their type"),
-            )
-        }
-        T::Vec { element } => {
-            let mut offsets = vec![0_i32];
-            let mut count = 0_usize;
-            for present in valid {
-                let length = if *present {
-                    usize::from(arbitrary.entropy().byte() % 4)
-                } else {
-                    0
-                };
-                count = count
-                    .checked_add(length)
-                    .assured("bounded vector count fits");
-                offsets.push(i32::try_from(count).verified("bounded vector offsets fit"));
-            }
-            let child = generated_columns(arbitrary, element, &vec![true; count]);
-            let arrow_schema::DataType::List(field) = ty.arrow_data_type() else {
-                unreachable!("a vector type has a list carrier")
-            };
-            StdArc::new(
-                ListArray::try_new(
-                    field,
-                    arrow_buffer::OffsetBuffer::new(offsets.into()),
-                    child,
-                    Some(arrow_buffer::NullBuffer::from(valid.to_vec())),
-                )
-                .assured("generated list columns match their type"),
-            )
-        }
-    }
-}
-
 #[test]
 fn bolero_materialized_archive_columns_preserve_the_exact_schema_and_rows() {
     use nervix_arbitrary::{Arbitrary, Domain};
@@ -609,12 +452,18 @@ fn bolero_materialized_archive_columns_preserve_the_exact_schema_and_rows() {
                     low.max(high),
                 ),
             });
+            let standings = [
+                nervix_models::InheritedCopyStanding::Retained,
+                nervix_models::InheritedCopyStanding::Begun,
+                nervix_models::InheritedCopyStanding::Claimed,
+            ];
             let records = (0..2)
                 .map(|index| MaterializedGenerationRecord {
                     _identity: None,
                     branch: Some(tenant_branch(if index == 0 { "alpha" } else { "beta" })),
                     row: RuntimeRow::new(batch.clone(), index, metadata.clone())
                         .assured("row exists"),
+                    standing: standings[arbitrary.entropy().index(nonzero_ext::nonzero!(3usize))],
                 })
                 .collect();
             let generation = MaterializedGeneration::new(
@@ -846,6 +695,7 @@ fn wide_generation() -> MaterializedGeneration {
                 _identity: None,
                 branch: Some(tenant_branch(&format!("tenant-{index:02}"))),
                 row,
+                standing: Default::default(),
             }
         })
         .collect::<Vec<_>>();
@@ -875,6 +725,7 @@ async fn admitted_handoff_preserves_the_generation_and_validates_its_frames() {
             _identity: None,
             branch: branch.clone(),
             row,
+            standing: nervix_models::InheritedCopyStanding::Claimed,
         }],
     )
     .seal(&executor, &staging)
@@ -912,6 +763,10 @@ async fn admitted_handoff_preserves_the_generation_and_validates_its_frames() {
     .await
     .assured("the handoff opens against the installed schema");
     assert_eq!(restored.records[0].branch, branch);
+    assert_eq!(
+        restored.records[0].standing,
+        nervix_models::InheritedCopyStanding::Claimed
+    );
     assert_eq!(restored.records[0].row.metadata().to_remote(), metadata);
     assert_eq!(
         restored.records[0].row.value_at(0).assured("value loads"),
@@ -1231,6 +1086,7 @@ fn a_column_seal_charges_at_least_what_gathering_rows_from_their_own_batches_hol
                 ("value".to_string(), RuntimeValue::I64(test_index(index))),
                 ("message".to_string(), RuntimeValue::String("m".repeat(16))),
             ]),
+            standing: Default::default(),
         })
         .collect::<Vec<_>>();
     let schema = records[0].row.arrow_schema();
@@ -1290,6 +1146,7 @@ async fn opening_a_container_takes_less_than_four_times_its_bytes() {
             "payload".to_string(),
             RuntimeValue::String("p".repeat(1024 * 1024)),
         )]),
+        standing: Default::default(),
     }];
     let schema = records[0].row.arrow_schema();
     let container = MaterializedGeneration::new(7, 3, 5, StdArc::clone(&schema), records)

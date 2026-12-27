@@ -222,7 +222,12 @@ impl Runtime {
             return Ok(());
         };
 
-        self.install_checkpoint_lineages(facts.checkpoint_lineages, revision_plan, local_node_id);
+        self.install_checkpoint_lineages_for_domains(
+            facts.checkpoint_lineages,
+            revision_plan,
+            Some(facts.domains),
+            local_node_id,
+        );
 
         Box::pin(self.capture_stop_teardowns(facts.domains)).await;
         self.sync_committed_domains(revision, facts.domains, facts.domain_clock_authorities);
@@ -1254,10 +1259,10 @@ impl Runtime {
         // A forced recovery went on without this node, so from here on nothing here may confirm a
         // row into state the change leaves behind, or send a result that the next owner sends.
         let told = self.tell_of_state_left_behind(domain, &revision, &change.state_left_behind);
-        // Arm deferred lost-owner handoff before stopping sources or closing stage holds so any
-        // delivery to a departed remote relay owner hands off immediately without stalling the
-        // swap.
-        let lost_owner_handoffs = self.begin_lost_owner_handoffs(domain, &revision, stops);
+        // Arm deferred swap handoffs before stopping sources or closing stage holds so any
+        // delivery to a departed remote relay owner or a relay closed by this move's pre-commit
+        // OwnershipHandoff gate hands off immediately without stalling the swap.
+        let swap_handoffs = self.begin_swap_handoffs(domain, &revision, stops);
         self.withdraw_receivers_of_leaving_owners(domain, &revision, stops);
         let mut stopped =
             Box::pin(self.stop_swap_sources(domain, &revision, stops, &mut journal)).await;
@@ -1277,7 +1282,7 @@ impl Runtime {
                 domain,
                 journal,
                 told,
-                lost_owner_handoffs,
+                swap_handoffs,
                 fenced_routes,
                 holds,
                 error,
@@ -1314,7 +1319,7 @@ impl Runtime {
                     domain,
                     journal,
                     told,
-                    lost_owner_handoffs,
+                    swap_handoffs,
                     fenced_routes,
                     holds,
                     error,
@@ -1330,7 +1335,7 @@ impl Runtime {
                 domain,
                 journal,
                 told,
-                lost_owner_handoffs,
+                swap_handoffs,
                 fenced_routes,
                 holds,
                 error,
@@ -1372,6 +1377,11 @@ impl Runtime {
                         unplaced_consumers.get(relay).cloned().unwrap_or_default(),
                     );
                 }
+            } else {
+                for services in execution.relay_services.values() {
+                    RelayBoundaryServices::adopt_deferred_owner_deliveries(services);
+                    services.notify_swap_published();
+                }
             }
             execution
                 .mqtt_ingestor_clients
@@ -1395,9 +1405,10 @@ impl Runtime {
             self.bump_relay_state_epoch(domain);
         }
         drop(told);
-        // Routes are published; disarm lost-owner handoffs before opening holds so drainers wake
-        // onto the newly published owner immediately as the gates release.
-        drop(lost_owner_handoffs);
+        // Routes are published; disarm swap handoffs before opening holds so drainers wake
+        // onto the newly published owner (and wait on any coordinated planned-move release)
+        // immediately as the gates release.
+        drop(swap_handoffs);
         for hold in holds {
             hold.release();
         }
@@ -1406,7 +1417,7 @@ impl Runtime {
 
     /// Puts back what a failed swap changed, from `journal`, takes back what it `told` the parts
     /// that go on, reopens fresh routing generations for any units fenced during the failed pass,
-    /// and disarms the swap's lost-owner handoff guards (leaving any deferred batches safely held
+    /// and disarms the swap's deferred handoff guards (leaving any deferred batches safely held
     /// until the next swap publishes replacement routes). Only then does it open every hold the
     /// swap engaged, so nothing reaches a part between its replacement and its restore. Returns
     /// the swap's failure, marked when the restore could not put everything back.
@@ -1416,7 +1427,7 @@ impl Runtime {
         domain: &DomainName,
         journal: EntitySwapJournal,
         told: ToldOfStateLeftBehind,
-        lost_owner_handoffs: Vec<LostOwnerHandoffGuard>,
+        swap_handoffs: Vec<SwapHandoffGuard>,
         fenced_routes: Vec<(RelayName, Vec<Unit>)>,
         holds: Vec<EntityGateHold>,
         error: Report<RuntimeError>,
@@ -1430,7 +1441,7 @@ impl Runtime {
             }
         }
         drop(told);
-        drop(lost_owner_handoffs);
+        drop(swap_handoffs);
         for hold in holds {
             hold.release();
         }

@@ -1039,11 +1039,6 @@ pub(super) enum PartitionClaimError {
     TopologyChanged { entity: NodeRef },
     #[error("locating a retained key of {entity:?} could not obtain bounded memory")]
     LookupAdmission { entity: NodeRef },
-    #[error("units of {entity:?} hold indistinguishable copies of key {fingerprint}")]
-    AmbiguousHolders {
-        entity: NodeRef,
-        fingerprint: BranchKeyFingerprint,
-    },
     #[error("unit {unit:?} of {entity:?} has no owner in the installed schedule")]
     UnitUnowned { entity: NodeRef, unit: Unit },
     #[error("the owner of unit {unit:?} of {entity:?} did not answer")]
@@ -1366,23 +1361,20 @@ impl Runtime {
             holder,
             ..
         } = subject;
-        let unread = match self
+        let (unit, unread) = match self
             .copy_stays_with(domain, transition, *holder, key, copy)
             .await
         {
             Ok(stays) => return Ok(stays),
-            Err(error) => error,
+            Err(failed) => failed,
         };
         let entity = entity.clone();
-        let failure = if self.table_is_lost(domain, transition, *holder) {
+        let failure = if self.table_is_lost(domain, transition, unit) {
             // Nobody can say any more which partition goes on with the copy's branch, so the copy
             // stays where it is.
             PartitionClaimError::OwnerLost { entity }
         } else {
-            PartitionClaimError::HolderTable {
-                entity,
-                unit: *holder,
-            }
+            PartitionClaimError::HolderTable { entity, unit }
         };
         Err(unread.change_context(failure))
     }
@@ -1798,18 +1790,6 @@ impl Runtime {
                 }
                 RemoteOperationFailure::Failed { .. } => ClaimStepWait::Never,
             },
-            PartitionClaimError::AmbiguousHolders { .. } => {
-                // Any unit of the entity may hold a copy of the key, so the step waits for what
-                // any of them publishes.
-                let Some(execution) = self.inner.executions.get(domain) else {
-                    // No revision of the domain is installed here: the next one names the units.
-                    return ClaimStepWait::Revision;
-                };
-                let Some(node) = execution.revision.nodes.get(entity) else {
-                    return ClaimStepWait::Revision;
-                };
-                ClaimStepWait::Holders(node.units.keys().copied().collect())
-            }
             PartitionClaimError::HolderTable { .. } => ClaimStepWait::Table,
             PartitionClaimError::OwnerLost { .. }
             | PartitionClaimError::LookupAdmission { .. }

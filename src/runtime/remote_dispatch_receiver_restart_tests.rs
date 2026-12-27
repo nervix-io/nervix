@@ -30,7 +30,7 @@ use std::{
     time::Duration,
 };
 
-use nervix_execution::{Executor, MemoryClass};
+use nervix_execution::Executor;
 use nervix_interconnect::{
     ConnectionDirection, ControlEnvelope, Envelope, HealthProbeAnswer, PoolClass,
     RelayAdmissionOutcome, RelayAdmissionStatus, RelayDelivery, RelayMessagePosition, RelayPayload,
@@ -128,8 +128,8 @@ impl RelaySender {
             batch_ipc: self
                 .dispatcher
                 .executor()
-                .try_charge_owned(MemoryClass::Relay, vec![7; 8])
-                .expect("an eight-byte body fits the relay budget"),
+                .try_charge_owned(nervix_execution::DataKind::Transfer, vec![7; 8])
+                .expect("an eight-byte body fits the node's total"),
             metadata: Vec::new(),
             acks: Vec::new(),
             admission: None,
@@ -159,7 +159,7 @@ impl RelaySender {
                 &self.receiver,
                 &mut payload,
                 &mut question,
-                RelayDeliveryChannel::new(&self.slot, None),
+                RelayDeliveryChannel::new(&self.slot, None, self.dispatcher.executor()),
                 deadline,
             )
             .await
@@ -1241,7 +1241,7 @@ async fn a_withdrawn_owner_does_not_end_a_producers_delivery_before_its_route_en
     withdrawing.cancel();
     silence_receiver(&fixture, 1);
     let gives_up = |kind: RelayPayloadKind| {
-        let channel = RelayDeliveryChannel::new(&sender.slot, None);
+        let channel = RelayDeliveryChannel::new(&sender.slot, None, sender.dispatcher.executor());
         sender
             .dispatcher
             .sender_gives_up(&sender.receiver, 0, kind, channel)

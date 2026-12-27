@@ -1241,6 +1241,8 @@ impl CreateSignals {
     }
 
     fn close(self) {
+        self.user
+            .update(|draft| zeroize::Zeroize::zeroize(&mut draft.password));
         self.open.set(None);
         self.advance_revision();
         let focus_id = self.return_focus.get_untracked();
@@ -2647,14 +2649,14 @@ fn CreateKindFields(
         <Show when=move || signals.open.get() == Some(CreateKind::User) fallback=|| ()>
             <label class="create-field">
                 <span>"User name"</span>
-                <input node_ref=name_input class="create-name" type="text" autocomplete="off" prop:value=move || signals.user.get().name disabled=move || signals.progress.get().is_pending() on:input=move |event| {
+                <input node_ref=name_input class="create-name" type="text" autocomplete="off" prop:value=move || signals.user.with(|draft| draft.name.clone()) disabled=move || signals.progress.get().is_pending() on:input=move |event| {
                     signals.user.update(|draft| draft.name = event_target_value(&event));
                     signals.edit();
                 } />
             </label>
             <label class="create-field">
                 <span>"Password"</span>
-                <input class="create-password" type="password" autocomplete="new-password" prop:value=move || signals.user.get().password disabled=move || signals.progress.get().is_pending() on:input=move |event| {
+                <input class="create-password" type="password" autocomplete="new-password" prop:value=move || signals.user.with(|draft| draft.password.clone()) disabled=move || signals.progress.get().is_pending() on:input=move |event| {
                     signals.user.update(|draft| draft.password = event_target_value(&event));
                     signals.edit();
                 } />

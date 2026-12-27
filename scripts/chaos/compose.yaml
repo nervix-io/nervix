@@ -896,6 +896,47 @@ services:
     networks:
       - chaos
 
+  # The interval Prometheus exposition scraper for the prometheus-exposition scenario.
+  prometheus-exposition-scraper:
+    image: ${CHAOS_PYTHON_IMAGE:?CHAOS_PYTHON_IMAGE is required}
+    profiles:
+      - prometheus-exposition
+    entrypoint:
+      - python3
+      - -I
+      - /opt/chaos/prometheus_exposition_scraper.py
+      - --host
+      - chaos-prom.example
+      - --path
+      - /metrics
+      - --targets
+      - ${CHAOS_ENDPOINT_TARGETS:-node-1=nervix-1:8080}
+      - --metric
+      - chaos_orders_total
+      - --domain
+      - chaos_prometheus_exposition
+      - --emitter
+      - chaos_prom_orders
+      - --region
+      - us
+      - --interval-ms
+      - ${CHAOS_PROM_SCRAPE_INTERVAL_MS:-250}
+      - --control
+      - /opt/chaos/endpoints/control
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: observer
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/prometheus_exposition_scraper.py:/opt/chaos/prometheus_exposition_scraper.py:ro
+      - ${CHAOS_ENDPOINT_DIR:?CHAOS_ENDPOINT_DIR is required}:/opt/chaos/endpoints:ro
+    logging:
+      driver: local
+      options:
+        max-file: "2"
+        max-size: 16m
+    networks:
+      - chaos
+
 networks:
   # Node addresses are fixed per run so peer-side partition rules keep matching a node across its
   # restart. Dynamic addresses for every other container come from a range that excludes them.

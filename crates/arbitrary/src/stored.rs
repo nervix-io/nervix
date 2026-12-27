@@ -153,6 +153,22 @@ impl Arbitrary<'_> {
         }
     }
 
+    /// A complete current Data claim: Data and every extra positive, with the record's full positive
+    /// range.
+    pub fn node_data_memory_capabilities(&mut self) -> nervix_models::DataMemoryCapabilities {
+        let mut bytes = || {
+            std::num::NonZeroU64::new(self.entropy.boundary_biased(1..=u64::MAX))
+                .assured("the generated size is positive")
+        };
+        nervix_models::DataMemoryCapabilities {
+            data: bytes(),
+            completion_extra: bytes(),
+            transfer_extra: bytes(),
+            emitting_extra: bytes(),
+            quiesce_extra: bytes(),
+        }
+    }
+
     pub fn node_membership_capabilities(&mut self) -> nervix_models::MembershipCapabilities {
         let queue = std::num::NonZeroU64::new(self.entropy.boundary_biased(1..=65_536))
             .assured("the generated gossip queue is positive");
@@ -438,6 +454,7 @@ impl Arbitrary<'_> {
                 connector_host: self.node_connector_host_capabilities(),
                 membership: self.node_membership_capabilities(),
                 cpu_permits: self.node_cpu_permit_capabilities(),
+                data_memory: self.node_data_memory_capabilities(),
                 cpu_count: cpu,
                 memory_bytes: memory,
                 receive,
@@ -1099,8 +1116,9 @@ impl Arbitrary<'_> {
         ])
     }
 
-    /// What a cluster status says of any node: any revision loaded or none, and any newer revision
-    /// refused for any domain and reason, or none.
+    /// What a cluster status says of any node: any revision loaded or none, any newer revision
+    /// refused for any domain and reason or none, and any sorted set of under-replicated stateful
+    /// units whose assigned replica counts stay strictly below their requested counts.
     pub fn cluster_status(&mut self) -> ClusterStatus {
         let node = self.cluster_node();
         let loaded_revision = if self.entropy.flag() {
@@ -1117,12 +1135,40 @@ impl Arbitrary<'_> {
         } else {
             None
         };
+        let count = usize::from(self.entropy.byte() % 5);
+        let mut units = std::collections::BTreeMap::new();
+        for _ in 0..count {
+            let domain: nervix_models::DomainName = self.name();
+            let node_ref = NodeRef::new(self.model_kind(), self.name::<nervix_models::ModelName>());
+            let unit = self.unit();
+            let requested_replicas =
+                u32::try_from(self.entropy.boundary_biased(1..=u64::from(u32::MAX)))
+                    .assured("the generated requested replica count fits in u32");
+            let max_replicas = u64::from(
+                requested_replicas
+                    .checked_sub(1)
+                    .assured("requested_replicas is at least 1"),
+            );
+            let replicas = u32::try_from(self.entropy.boundary_biased(0..=max_replicas))
+                .assured("the generated replica count fits in u32");
+            units.insert(
+                (domain.clone(), node_ref.clone(), unit),
+                nervix_models::UnderReplicatedUnit {
+                    domain,
+                    node: node_ref,
+                    unit,
+                    replicas,
+                    requested_replicas,
+                },
+            );
+        }
         ClusterStatus {
             node,
             graphs: NodeGraphs {
                 loaded_revision,
                 refused,
             },
+            under_replicated_units: units.into_values().collect(),
         }
     }
 

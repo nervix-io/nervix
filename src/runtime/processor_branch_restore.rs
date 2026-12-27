@@ -42,10 +42,8 @@ use error_stack::ResultExt as _;
 use nervix_execution::CapacityWaits;
 
 use super::{
-    branch_runtime::branch_lru_snapshot,
-    capacity_attempt::CapacityAttempt,
-    reorderer::held_copy::{report_continued_branches, report_lost_branches},
-    *,
+    branch_runtime::branch_lru_snapshot, capacity_attempt::CapacityAttempt, correlator_state,
+    reorderer::held_copy, *,
 };
 
 /// Whether a processor task runs every branch it restores.
@@ -153,7 +151,8 @@ struct InstalledBranches {
     /// node cannot say. It is the one the branches resumed, or an earlier one.
     offered: Option<u64>,
     /// Whether any of them continued from a copy whose rows the partition's list of branches
-    /// decides about: a window's running copy, or the rows a reorderer held.
+    /// decides about: a window's running copy, the rows a reorderer held or the records a
+    /// correlator kept waiting.
     copies_await_list: bool,
 }
 
@@ -312,8 +311,10 @@ impl PendingProcessorBranchRestore {
                             key: handoff.key.clone(),
                             last_ingestion: handoff.restored_at,
                             incarnation: handoff.incarnation,
+                            claimed_in: handoff.claimed_in,
                         },
                         claimed_copy: handoff.claimed_copy.clone(),
+                        given: None,
                     });
                 }
                 let plan = RestorePlan {
@@ -442,7 +443,12 @@ pub(super) fn report_lost_copies(
 ) {
     let processor = ModelName::from(&template.owner.node.identifier);
     match template.owner.node.kind {
-        ModelKind::Reorderer => report_lost_branches(&context.domain, &processor, branches),
+        ModelKind::Reorderer => {
+            held_copy::report_lost_branches(&context.domain, &processor, branches);
+        }
+        ModelKind::Correlator => {
+            correlator_state::report_lost_branches(&context.domain, &processor, branches);
+        }
         _ => WindowRecoveries::report_lost_branches(
             &context.runtime_handle,
             &context.domain,
@@ -519,6 +525,7 @@ impl RestorePlan {
             let StoredBranch {
                 lifetime,
                 claimed_copy,
+                given: _,
             } = branch;
             let branch = PreparedProcessorBranch::prepare(
                 context.clone(),
@@ -562,7 +569,7 @@ impl BuiltBranches {
             }
         };
         // A window reports once for the restore every branch that continued from a running copy,
-        // and a reorderer every branch that continued with the rows of its copy.
+        // and a reorderer or a correlator every branch that continued with the rows of its copy.
         let mut recoveries = WindowRecoveries::default();
         let mut continued_with_rows = 0_usize;
         for mut built in branches {
@@ -593,16 +600,34 @@ impl BuiltBranches {
                 template.parametrizer.as_ref(),
                 &built.lifetime.key,
             );
-            instances.insert_restored(
+            instances.insert_restored_claimed(
                 built.lifetime.key,
                 built.lifetime.last_ingestion,
                 built.lifetime.incarnation,
+                built.lifetime.claimed_in,
                 ProcessorBranchSlot::Live(task),
             );
         }
         let processor = ModelName::from(&template.owner.node.identifier);
         recoveries.report(runtime, &context.domain, &processor);
-        report_continued_branches(&context.domain, &processor, continued_with_rows);
+        match template.owner.node.kind {
+            ModelKind::Reorderer => {
+                held_copy::report_continued_branches(
+                    &context.domain,
+                    &processor,
+                    continued_with_rows,
+                );
+            }
+            ModelKind::Correlator => {
+                correlator_state::report_continued_branches(
+                    &context.domain,
+                    &processor,
+                    continued_with_rows,
+                );
+            }
+            // No other kind continues with rows that wait for the list.
+            _ => {}
+        }
         let offered = lifecycle.offered_lsm(template.may_have_given_keys_away());
         instances.set_version(lifecycle.lsm());
         if !still_form(&lifecycle, template, instances) {

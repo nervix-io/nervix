@@ -113,6 +113,7 @@ impl DrivenClaims<'_> {
             &clock,
             HolderKeyRequest {
                 epoch: self.unit.transition.epoch,
+                claimant: CLAIMANT,
                 key: Some(key.clone()),
                 step: HolderStep::Forget(reply),
             },
@@ -423,7 +424,8 @@ async fn a_key_confirmed_while_a_forget_waits_for_its_save_is_found_here_no_long
         epoch,
         named("node-1"),
     );
-    own_partition.replace(1, [(inherited_tenant_key("kept", 1, epoch), 4)]);
+    let kept_now = inherited_tenant_key("kept", 1, epoch);
+    own_partition.replace(1, [(kept_now.clone(), 4)]);
     let [given_away, kept] = ["given_away", "kept"]
         .map(|name| inherited_tenant_key(name, 1, PartitionEpochNumber::FIRST));
     let restored = unit
@@ -438,11 +440,11 @@ async fn a_key_confirmed_while_a_forget_waits_for_its_save_is_found_here_no_long
     );
 
     assert!(
-        holder.admit(&kept, 20).is_none(),
+        holder.admit(&kept_now, 20).is_none(),
         "the record waits until the holder knows where its key lies"
     );
     let located = holder.progress(ClaimProgress::Located {
-        key: kept.clone(),
+        key: kept_now,
         result: Ok(Some(LocatedKey::only_in(HOLDER))),
         offer: None,
     });
@@ -554,6 +556,7 @@ async fn a_forget_of_a_key_the_holder_lacks_waits_for_a_stored_list_that_lacks_i
                 key: Some(gamma.clone()),
                 last_ingestion: Timestamp::from_unix_nanos(1_000),
                 incarnation: 4,
+                claimed_in: None,
             }],
             None,
         )

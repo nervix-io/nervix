@@ -282,6 +282,7 @@ impl MessageErrorRouteTask {
                     &self.route.error_relay,
                     &self.target.services,
                     &batch,
+                    self.runtime.executor(),
                     OwnerEntry::Produced,
                 ),
             )
@@ -699,6 +700,7 @@ impl Runtime {
                     &route.key.error_relay,
                     services,
                     &delivery.batch,
+                    self.executor(),
                     OwnerEntry::Produced,
                 ),
             )

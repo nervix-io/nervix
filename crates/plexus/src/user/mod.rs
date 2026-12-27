@@ -1,6 +1,13 @@
+mod secret;
+
 use chumsky::prelude::*;
 use meticulous::OptionExt as _;
 use nervix_models::{CreateStatement, CreateUser, EntityLabels};
+pub use secret::{
+    CompletionRedaction, REDACTED_USER_PASSWORD_MARKER, RedactedSource, SecretSourceProtection,
+    classify_user_password_source, contains_user_password, redact_user_passwords,
+    redact_user_passwords_for_completion, should_omit_from_history,
+};
 
 use crate::{
     labels::finish_creation,
@@ -62,7 +69,7 @@ pub fn parse_create_user(
 mod tests {
     use nervix_models::Statement;
 
-    use super::parse_create_user;
+    use super::{REDACTED_USER_PASSWORD_MARKER, parse_create_user};
     use crate::statement::{parse_statement, suggest_statement};
 
     #[test]
@@ -108,6 +115,37 @@ mod tests {
         assert!(
             suggest_statement("CREATE USER app WITH ", "CREATE USER app WITH ".len())
                 .contains(&"PASSWORD".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_and_lex_errors_on_user_passwords_never_echo_secret_in_text_message_or_debug() {
+        let parse_err =
+            parse_statement("CREATE USER app WITH PASSWORD 'secret-parse-leak-77' EXTRA;")
+                .expect_err("unexpected trailing token must fail");
+        let debug = format!("{parse_err:?}");
+        let display = format!("{parse_err:#}");
+        assert!(!debug.contains("secret-parse-leak-77"));
+        assert!(!display.contains("secret-parse-leak-77"));
+
+        let lex_err = parse_statement("CREATE USER app WITH PASSWORD 'secret-lex-leak-88")
+            .expect_err("unterminated password must fail");
+        let lex_debug = format!("{lex_err:?}");
+        let lex_display = format!("{lex_err:#}");
+        assert!(!lex_debug.contains("secret-lex-leak-88"));
+        assert!(!lex_display.contains("secret-lex-leak-88"));
+
+        let label_err = parse_statement(
+            "CREATE USER app WITH PASSWORD 'secret-label-leak-99' LABELS { bad = };",
+        )
+        .expect_err("malformed labels must fail");
+        let label_debug = format!("{label_err:?}");
+        assert!(!label_debug.contains("secret-label-leak-99"));
+        assert!(
+            label_err
+                .current_context()
+                .source_text()
+                .contains(REDACTED_USER_PASSWORD_MARKER)
         );
     }
 }

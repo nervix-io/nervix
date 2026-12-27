@@ -601,14 +601,34 @@ Keys then move one at a time, when they are needed:
   ends, and not with the save the confirmation waits for. A holder that is itself being moved to
   another node forgets no key until that move is over. Release and forget can be repeated. A forget
   that comes late leaves a key that an older record has brought back to its former unit since.
+- A server deletes the state of a key that it finds in no partition any more. So with `PARTITIONS n`
+  the former partition also keeps a key until every server that may have such state has learned
+  where the key is now. These servers run the units of the key's former and new partition for the
+  graph nodes that keep state per key. While one of them is out of reach, only this last step of the
+  claim waits: the key and its records go on in the new partition, and so do all other keys. The
+  step is taken once the server is back, or once its units run on another server that knows where
+  the key is. No time limit ends the wait. Nobody waits for a server that only brings records in,
+  runs graph nodes without such state or keeps replicas.
+- With inherited partitions this last step waits only for the servers within reach (and for the
+  claimant's replicas). Older records of a key can still be unread in the Kafka or Pulsar partition
+  it came from, and its former partition takes them only after the step, when they begin a new branch
+  there. Until then everything the same ingestor instance reads after them waits too, which is the
+  whole topic with one instance, the default. So nobody waits there for a server out of reach. When
+  that server is back, it can hear that the key left its former partition before it hears where the
+  key went. It then [asks the partitions' owners](#guarantees-and-failures) and keeps the key's
+  state until they have answered.
 - After a topic grew, older records of a key can still arrive in its former partition while newer ones
-  already go to another. The first record that either partition reads decides where the key's branch
-  goes on. If it is a newer one, the branch moves with its state, and an older record begins a branch
-  of its own in the former partition. That record waits there until the state has left (without
-  waiting for replicas once the claimant's own node has stored it). If it is an older one, the
-  branch and its state stay, and a newer record begins a branch of its own in the new partition. So
-  a deduplicator drops a repeated record in the partition that has the key's state and accepts it in
-  the other one. [Records of one key in two
+  already go to another. Only a record read from a partition after the change — carrying the
+  partition's current epoch — decides where the key's branch goes on; the first such record either
+  partition reads keeps the branch or moves it. If it is a newer one, the branch moves with its state,
+  and an older record begins a branch of its own in the former partition. That record waits there until
+  the state has left (without waiting for replicas once the claimant's own node has stored it). If it
+  is an older one, the branch and its state stay, and a newer record begins a branch of its own in the
+  new partition. Output that a branch in the former partition sends on its own timer (such as a closing
+  time window or a WASM guest timeout) carries the earlier epoch: it runs and counts as activity,
+  leaves the key free to move to its new partition, never downgrades a newer stored origin, and does
+  not keep the change open past expiry. So a deduplicator drops a repeated record in the partition that
+  has the key's state and accepts it in the other one. [Records of one key in two
   partitions](data-plane-concurrency.md#records-of-one-key-in-two-partitions) gives the protocol.
 - A backup that pauses the domain can be made at any moment of the change and does not wait for it.
   From the moment a node copies its state for the backup until the domain runs again, the node begins
@@ -634,17 +654,34 @@ Keys then move one at a time, when they are needed:
   topology changes (including a lingering unit such as the original single partition after a topic
   grows from 1 to 4 to 8 partitions), keep their existing keys without accepting new placements or
   requiring a branch-limit share, remain included in key lookup, branch-listing checks, state
-  table reads and transition retirement, and a claim takes the newest copy of the key. The outdated
-  copies in other units are forgotten with it, the oldest first.
+  table reads and transition retirement, and a claim takes the newest copy of the key.
+- When a topic grows a second time while a key is active in both its former and its new partition
+  from the first growth, both copies carry the same partition epoch. Rather than waiting for one
+  copy to expire, the lookup ranks same-epoch copies by their **standing** in that epoch —
+  **claimed** ahead of **begun** ahead of **retained** — with the higher partition number as a
+  final deterministic tie-breaker:
+  - A copy that its unit **claimed** from another partition during that epoch outranks one that
+    **begun** afresh in that epoch (the case where a newer record moved the branch after the first
+    growth and an older record later began a fresh branch in the former partition).
+  - A copy that **begun** afresh in that epoch outranks one that its unit **retained** in place from
+    an earlier epoch (the case where an older record confirmed the former partition first and a
+    newer record began a fresh branch in the new partition).
+  In both cases the third partition continues immediately from the new-partitioning branch of the
+  first growth, and the parametrizer partition, every processor and every materialized relay apply
+  this same rule. The outdated copy (and any older copies in other units) stays in its holder until
+  the third partition and its replicas hold the chosen copy, and is then forgotten in oldest-first
+  order — unless an older record has already confirmed that copy in the new epoch, in which case
+  the holder keeps it. No record is refused, lost or emitted again because of the other copy.
 - When a topic grew, the external partition that a key has left can still hold older records of it.
   Such a record waits until the key's new partition has the branch. Then it begins a branch of its
   own in the former partition. See [Older Records Of A Moved
   Key](data-plane-concurrency.md#older-records-of-a-moved-key).
 
 What moves with a key is its branch's lifetime, its deduplicator keys, its window, its WASM guest
-state, the declared state of its inferencer and its materialized row. The parametrizer's own
-partitions hold the lifetimes, so every count change begins a transition, even when no graph node
-keeps state per key.
+state, the declared state of its inferencer and its materialized row. The records a correlator holds
+never move: the change first waits until each of them has paired or timed out, so a key starts in
+its new partition with none waiting. The parametrizer's own partitions hold the lifetimes, so every
+count change begins a transition, even when no graph node keeps state per key.
 
 A [reset of a WASM processor's state](wasm-state.md#coordinated-reset) can run while keys move. A reset
 of every branch also covers a key that is on its way at that moment, and the key's waiting records run
@@ -671,9 +708,26 @@ gives the protocol and its bounds.
   Records of different partitions have no order between them.
 - **Planned moves.** A drain, a colocation consolidation, `RELOCATE`, a count change and a topology
   change drain admitted work before an owner changes, and lose nothing.
-- **Restarts while keys move.** A server that crashes and starts again on its node brings back every
-  key its partitions have taken over, and none whose deletion they have confirmed. So the change
-  still finishes once the remaining keys have moved.
+- **Restarts while keys move.** A server that restarts, moves a partition, or fails over inside an
+  open partition transition brings back every key its partitions have taken over, and none whose
+  deletion they have confirmed. For `PARTITIONS INHERITED`, any key that a partition (or a
+  processor or materialized-relay unit) already claimed or confirmed in the current partition epoch
+  stays settled there after the restart: it is not listed as pending in `DESCRIBE PARAMETRIZER`, and
+  an older record arriving in the former partition starts its own branch instead of taking the key
+  back. If the new partition restarts after storing a claimed key and before the former partition
+  forgot its copy, its catalog read still finds and forgets the former copy. If the former partition
+  restarts after giving a key away and before the forget arrives, it restores the branch as draining
+  and given to that claimant so an older record or third partition cannot reclaim the moved
+  lifetime. So the change still finishes once the remaining keys have moved.
+- **A server out of reach while keys move.** A server that missed that a key moved still has the
+  key's state when it comes back, and the key's new unit goes on with it. With `PARTITIONS n`, the
+  key's former partition keeps the key until then, so the change stays open. `DESCRIBE PARAMETRIZER`
+  counts the key as `held` in that partition and names the units that do not answer with their
+  servers. The key neither expires in that time nor makes room for another one. With inherited
+  partitions no key waits for the server. Under both counts, a server that hears that a key left its
+  partition, but not which partition took it over, keeps what it holds of the key and asks the
+  owners of the partitions. Once they answer, the key's new unit takes the state over as usual, or
+  the server drops the state because the key has ended.
 - **Owner loss.** Failover moves only the lost node's units, each with its hard group. Every other
   unit keeps its owner, state and tasks. A unit's replicated state, such as materialized rows,
   processor state and domain-owned Kafka offsets, continues from its replicas. A relay owner's

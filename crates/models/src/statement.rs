@@ -650,13 +650,45 @@ pub struct CreateDomain {
     pub labels: crate::EntityLabels,
 }
 
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize)]
 pub struct CreateUser {
     pub name: UserName,
     pub password: String,
     pub labels: crate::EntityLabels,
+}
+
+impl std::fmt::Debug for CreateUser {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CreateUser")
+            .field("name", &self.name)
+            .field("password", &"<redacted>")
+            .field("labels", &self.labels)
+            .finish()
+    }
+}
+
+impl Drop for CreateUser {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.password);
+    }
+}
+
+#[cfg(test)]
+mod create_user_secret_tests {
+    use super::*;
+
+    #[test]
+    fn create_user_debug_redacts_password() {
+        let user = CreateUser {
+            name: UserName::parse("sam").expect("valid user name"),
+            password: "never-log-this-password".to_string(),
+            labels: crate::EntityLabels::default(),
+        };
+        let rendered = format!("{user:?}");
+        assert!(!rendered.contains("never-log-this-password"));
+        assert!(rendered.contains("<redacted>"));
+    }
 }
 
 #[derive(
@@ -1598,9 +1630,12 @@ impl Model {
 
     /// Whether this model keeps durable state per branch key that a change of its parametrizer's
     /// partition count moves between the model's units: a deduplicator, window or WASM processor,
-    /// an inferencer that declares state, or a materialized relay. The rows a reorderer holds are
-    /// durable too, but such a change cuts them, as every planned operation does until Graceful
-    /// Lifecycle 05 (<https://app.clickup.com/t/86bd1jrzn>) carries them along.
+    /// an inferencer that declares state, or a materialized relay.
+    ///
+    /// The rows a reorderer holds and the records a correlator holds are durable too, but such a
+    /// change moves neither. It cuts a reorderer's rows, as every planned operation does until
+    /// Graceful Lifecycle 05 (<https://app.clickup.com/t/86bd1jrzn>) carries them along, and it
+    /// waits until no correlator holds a record, so none is left to move.
     pub fn keeps_state_per_key(&self) -> bool {
         match self {
             Self::Deduplicator(_)

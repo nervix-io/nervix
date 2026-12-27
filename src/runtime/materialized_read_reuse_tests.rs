@@ -16,7 +16,10 @@ use nervix_interconnect::{
     PoolClass, TlsConfigBundle, TransferDirection, Transport, TransportClock,
 };
 use nervix_models::{CreateSchema, ParseAsType, SchemaField, SchemaName};
-use nervix_primitives::sync::watch;
+use nervix_primitives::sync::{
+    atomic::{AtomicUsize, Ordering},
+    watch,
+};
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
     SanType,
@@ -249,6 +252,7 @@ impl RemoteGenerationFixture {
             expected.push(MaterializedGenerationRecord {
                 branch,
                 row,
+                standing: nervix_models::InheritedCopyStanding::Begun,
                 _identity: None,
             });
         }
@@ -661,6 +665,7 @@ async fn a_replaced_described_generation_is_refetched_without_losing_its_rows() 
             _identity: None,
             branch: record.branch.clone(),
             row: record.row.clone(),
+            standing: record.standing,
         })
         .collect::<Vec<_>>();
     fixture.assert_records(&actual, &expected);
@@ -752,14 +757,9 @@ async fn unchanged_remote_generations_transfer_once_and_replaced_contents_are_re
     drop(repeated);
 
     assert_eq!(
-        fixture
-            .reader
-            .inner
-            .executor
-            .memory(MemoryClass::Relay)
-            .reserved_bytes,
+        fixture.reader.inner.executor.data_memory().total_bytes,
         0,
-        "an idle retained read leaves live relay capacity available"
+        "an idle retained read leaves Data available"
     );
     let memory = fixture
         .reader
@@ -893,20 +893,13 @@ async fn unchanged_remote_generations_transfer_once_and_replaced_contents_are_re
             > 0,
         "an active uncached view retains its independent source-read admission"
     );
-    let relay_capacity = fixture
-        .reader
-        .inner
-        .executor
-        .memory(MemoryClass::Relay)
-        .capacity_bytes;
+    let data = fixture.reader.inner.executor.data_limits().data.as_u64();
     let live_work = fixture
         .reader
         .inner
         .executor
-        .try_reserve(MemoryClass::Relay, relay_capacity)
-        .expect(
-            "an active uncached source read leaves relay admission for evaluation and dispatch",
-        );
+        .try_reserve(nervix_execution::DataKind::Source, data)
+        .expect("an active uncached source read leaves Data for evaluation and dispatch");
     drop(live_work);
     drop(uncached);
     assert_eq!(
@@ -928,14 +921,9 @@ async fn unchanged_remote_generations_transfer_once_and_replaced_contents_are_re
             "cache pressure leaves a complete uncached read"
         );
         assert_eq!(
-            fixture
-                .reader
-                .inner
-                .executor
-                .memory(MemoryClass::Relay)
-                .reserved_bytes,
+            fixture.reader.inner.executor.data_memory().total_bytes,
             0,
-            "consuming an uncached read returns its transient relay charge"
+            "consuming an uncached read returns its transient charge in the node's total"
         );
     }
     assert!(
@@ -998,5 +986,710 @@ async fn unchanged_remote_generations_transfer_once_and_replaced_contents_are_re
             .reserved_bytes,
         0
     );
+    fixture.shutdown().await;
+}
+
+/// A loopback TCP forwarder whose cancellation drops every open connection between two test
+/// transports while both transports keep running, mirroring a broken inter-node link.
+struct LoopbackCable {
+    port: u16,
+    cut: nervix_primitives::sync::CancellationToken,
+}
+
+impl LoopbackCable {
+    async fn to(target: std::net::SocketAddr) -> Self {
+        let listener = nervix_primitives::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .assured("the loopback cable binds an ephemeral port");
+        let port = listener
+            .local_addr()
+            .assured("the bound loopback cable reports its port")
+            .port();
+        let cut = nervix_primitives::sync::CancellationToken::new();
+        let is_cut = cut.clone();
+        nervix_primitives::task::spawn(is_cut.run_until_cancelled_owned(async move {
+            let mut connections = nervix_primitives::task::JoinSet::new();
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                let Ok((mut near, _)) = listener.accept().await else {
+                    break;
+                };
+                connections.spawn(async move {
+                    let mut far = nervix_primitives::net::TcpStream::connect(target).await?;
+                    tokio::io::copy_bidirectional(&mut near, &mut far).await
+                });
+            }
+        }));
+        Self { port, cut }
+    }
+
+    fn endpoint(&self) -> nervix_models::NodeEndpoint {
+        nervix_models::NodeEndpoint::new("127.0.0.1", self.port)
+    }
+}
+
+/// How the first remote exchange of [`CabledRemoteReadFixture`] stalls so the test can cut its
+/// link at a deterministic boundary without relying on `--features testing` hooks.
+#[derive(Clone, Copy)]
+enum FirstReadStall {
+    /// Hold the first `DescribeStateSnapshot` request before answering, mirroring a lost
+    /// `Commands` connection during description.
+    Describe,
+    /// Hold the first `FetchStateSnapshot` opening before sending response headers, mirroring a
+    /// lost `Bulk` connection at `OpenTransfer`.
+    FetchBeforeHeaders,
+    /// Stream one chunk of the first `FetchStateSnapshot` transfer and then stall before the rest,
+    /// mirroring a lost `Bulk` connection midway through `Receive`.
+    FetchAfterFirstChunk,
+}
+
+struct CabledRemoteReadFixture {
+    reader: Runtime,
+    owner_name: ClusterNodeName,
+    owner_transport: Transport,
+    owner_runtime: Runtime,
+    cable: LoopbackCable,
+    domain: DomainName,
+    relay: RelayName,
+    schema: CompiledSchema,
+    expected: Vec<MaterializedGenerationRecord>,
+    describe_attempts: StdArc<AtomicUsize>,
+    fetch_attempts: StdArc<AtomicUsize>,
+    stalled: StdArc<nervix_primitives::sync::Notify>,
+}
+
+impl CabledRemoteReadFixture {
+    async fn new(stall: FirstReadStall, rows: usize) -> Self {
+        let reader = Runtime::new();
+        attach_loopback_cluster(&reader, &named("reader")).await;
+        let owner_name = named("owner");
+        let owner_transport =
+            crate::application::test_fixtures::test_interconnect("test", &owner_name).await;
+        let dispatcher = reader
+            .inner
+            .remote_dispatcher
+            .load_full()
+            .assured("the reader fixture attaches its dispatcher");
+        let authority = ReadAuthority::new();
+        dispatcher
+            .interconnect
+            .replace_tls(authority.issue(&named("reader")))
+            .await
+            .assured("the reader installs the shared fixture authority");
+        owner_transport
+            .replace_tls(authority.issue(&owner_name))
+            .await
+            .assured("the owner installs the shared fixture authority");
+        let cable = LoopbackCable::to(owner_transport.local_addr()).await;
+        dispatcher
+            .interconnect
+            .register_outbound_target(owner_name.clone(), cable.endpoint());
+        dispatcher
+            .interconnect
+            .replace_live_nodes(&BTreeSet::from([named("reader"), owner_name.clone()]));
+
+        let domain = domain("materialized_link_recovery");
+        let relay = named::<RelayName>("profiles");
+        install_unpaced_test_domain(&reader, &domain);
+        publish_state_identity(&reader, &domain, ModelKind::Relay, ModelName::from(&relay));
+        let placement = reader
+            .state_placement(
+                &domain,
+                RuntimeStateKind::MaterializedRelay,
+                ModelKind::Relay,
+                &relay,
+                None,
+            )
+            .assured("the reader has the relay's published identity");
+        let schema = compile_schema(&CreateSchema {
+            labels: Default::default(),
+            name: named::<SchemaName>("profile"),
+            fields: vec![
+                SchemaField {
+                    name: named("value"),
+                    ty: ParseAsType::I64,
+                    optional: false,
+                    sensitive: false,
+                },
+                SchemaField {
+                    name: named("payload"),
+                    ty: ParseAsType::String,
+                    optional: true,
+                    sensitive: true,
+                },
+            ],
+        });
+        let owner_runtime = Runtime::new();
+        let mut assignment = owner_runtime.replicated_materialized_stream_state(
+            placement,
+            schema.arrow_schema(),
+            Some(owner_name.clone()),
+            Vec::new(),
+            Some(&owner_name),
+        );
+        let mut writer = assignment
+            .originator
+            .take()
+            .assured("the selected owner originates this assignment");
+        let mut expected = Vec::with_capacity(rows);
+        for index in 0..rows {
+            let branch = string_branch_key("tenant", &format!("tenant-{index}"));
+            let index_i64 = i64::try_from(index).assured("the fixture row count fits in i64");
+            let row = schema
+                .batch_from_test_rows([[
+                    ("value".to_string(), RuntimeValue::I64(70 + index_i64)),
+                    (
+                        "payload".to_string(),
+                        RuntimeValue::String(format!("row-{index}:{}", "x".repeat(32 * 1024))),
+                    ),
+                ]])
+                .assured("the fixture row matches the declared schema")
+                .runtime_row(
+                    0,
+                    RuntimeRecordMetadata::from_ingested_at_watermarks(
+                        Timestamp::from_unix_nanos(70 + index_i64),
+                        Timestamp::from_unix_nanos(71 + index_i64),
+                    ),
+                )
+                .assured("the fixture batch holds one row");
+            writer
+                .update_last_by_timestamp(&branch, row.clone())
+                .assured("each branch publishes its row on the owner");
+            expected.push(MaterializedGenerationRecord {
+                branch,
+                row,
+                standing: nervix_models::InheritedCopyStanding::Begun,
+                _identity: None,
+            });
+        }
+
+        let describe_attempts = StdArc::new(AtomicUsize::new(0));
+        let fetch_attempts = StdArc::new(AtomicUsize::new(0));
+        let stalled = StdArc::new(nervix_primitives::sync::Notify::new());
+        let describe_owner = owner_runtime.clone();
+        owner_transport
+            .register_handler::<DescribeStateSnapshot, _, _>({
+                let describe_attempts = StdArc::clone(&describe_attempts);
+                let stalled = StdArc::clone(&stalled);
+                move |_context, request| {
+                    let owner = describe_owner.clone();
+                    let attempt = describe_attempts.fetch_add(1, Ordering::SeqCst);
+                    let stalled = StdArc::clone(&stalled);
+                    async move {
+                        if attempt == 0 && matches!(stall, FirstReadStall::Describe) {
+                            stalled.notify_one();
+                            return std::future::pending().await;
+                        }
+                        let placement = RuntimeStatePlacement::from_remote(request.placement)
+                            .assured("the request carries the fixture placement");
+                        owner
+                            .describe_sealed_materialized_snapshot(
+                                &placement,
+                                request.after_revision,
+                            )
+                            .await
+                    }
+                }
+            })
+            .assured("the snapshot description handler registers");
+
+        let fetch_owner = owner_runtime.clone();
+        owner_transport
+            .register_stream_handler::<FetchStateSnapshot, _, _>({
+                let fetch_attempts = StdArc::clone(&fetch_attempts);
+                let stalled = StdArc::clone(&stalled);
+                move |_context, request| {
+                    let owner = fetch_owner.clone();
+                    let attempt = fetch_attempts.fetch_add(1, Ordering::SeqCst);
+                    let stalled = StdArc::clone(&stalled);
+                    async move {
+                        if attempt == 0 {
+                            match stall {
+                                FirstReadStall::Describe => {}
+                                FirstReadStall::FetchBeforeHeaders => {
+                                    stalled.notify_one();
+                                    return std::future::pending().await;
+                                }
+                                FirstReadStall::FetchAfterFirstChunk => {
+                                    let placement =
+                                        RuntimeStatePlacement::from_remote(request.placement)
+                                            .assured("the request carries the fixture placement");
+                                    let state = match owner
+                                        .inner
+                                        .state_replication_routing
+                                        .resolve(&placement)
+                                        .and_then(|route| route.state())
+                                        .as_deref()
+                                    {
+                                        Some(
+                                            state_replication::routing::ReplicatedState::MaterializedRelay(
+                                                state,
+                                            ),
+                                        ) => ReplicatedMaterializedRelayState::read(state),
+                                        _ => panic!("the fixture owner holds its materialized state"),
+                                    };
+                                    let sealed = state
+                                        .sealed_at(request.revision)
+                                        .assured("the described generation is sealed on the owner");
+                                    let length = sealed.descriptor.length;
+                                    let mut reader = sealed
+                                        .artifact
+                                        .open_reader()
+                                        .await
+                                        .assured("the sealed snapshot opens for reading");
+                                    let first = reader
+                                        .next_chunk(16 * 1024)
+                                        .await
+                                        .assured("reading the first chunk succeeds")
+                                        .assured("the snapshot contains at least one chunk");
+                                    assert!(
+                                        u64::try_from(first.len())
+                                            .assured("chunk len fits in u64")
+                                            < length,
+                                        "the mid-transfer fixture snapshot must span multiple chunks"
+                                    );
+                                    let chunks = futures_util::StreamExt::chain(
+                                        futures_util::stream::iter([Ok(first)]),
+                                        futures_util::stream::once(async move {
+                                            stalled.notify_one();
+                                            std::future::pending().await
+                                        }),
+                                    );
+                                    return Ok(nervix_interconnect::StreamingResponse::new(
+                                        length, chunks,
+                                    ));
+                                }
+                            }
+                        }
+                        owner.stream_sealed_materialized_snapshot(request).await
+                    }
+                }
+            })
+            .assured("the snapshot transfer handler registers");
+
+        Self {
+            reader,
+            owner_name,
+            owner_transport,
+            owner_runtime,
+            cable,
+            domain,
+            relay,
+            schema,
+            expected,
+            describe_attempts,
+            fetch_attempts,
+            stalled,
+        }
+    }
+
+    fn dispatcher(&self) -> StdArc<super::remote_dispatch::RemoteDispatcher> {
+        self.reader
+            .inner
+            .remote_dispatcher
+            .load_full()
+            .assured("the reader fixture retains its dispatcher")
+    }
+
+    /// Cuts the current cable and immediately exposes a replacement cable to the same live owner.
+    async fn replace_cable(&mut self) {
+        let mended = LoopbackCable::to(self.owner_transport.local_addr()).await;
+        self.dispatcher()
+            .interconnect
+            .register_outbound_target(self.owner_name.clone(), mended.endpoint());
+        self.cable.cut.cancel();
+        self.cable = mended;
+    }
+
+    /// Cuts the current cable without bringing a replacement up, so the owner stays unreachable.
+    fn sever_cable(&self) {
+        self.cable.cut.cancel();
+    }
+
+    fn read_branch(&self, index: usize) -> Option<BranchKey> {
+        self.expected[index].branch.clone()
+    }
+
+    fn install_routing_owner(&self, owner: ClusterNodeName) {
+        let snapshot = DomainRoutingSnapshot {
+            materialized_stream_owner_nodes: [(
+                self.relay.clone(),
+                RelayOwnerRoutes::new(BTreeMap::from([(Unit::SINGLE, owner)])),
+            )]
+            .into_iter()
+            .collect(),
+            materialized_stream_specs: [(
+                self.relay.clone(),
+                RuntimeMaterializedRelaySpec::new(
+                    self.schema.arrow_schema(),
+                    VmSchemaSensitivity::default(),
+                    test_parametrization(&[("tenant", ParseAsType::String)]),
+                ),
+            )]
+            .into_iter()
+            .collect(),
+            ..DomainRoutingSnapshot::default()
+        };
+        let mut routing = self.reader.stage_domain_routing(&self.domain, snapshot);
+        routing.publish();
+        self.reader
+            .inner
+            .domain_routings
+            .insert(self.domain.clone(), routing.shared());
+        self.reader.announce_installed_revision(&self.domain);
+    }
+
+    async fn shutdown(self) {
+        self.cable.cut.cancel();
+        self.owner_transport
+            .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+            .await;
+        if let Some(dispatcher) = self.reader.inner.remote_dispatcher.load_full() {
+            dispatcher
+                .interconnect
+                .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+                .await;
+        }
+        drop(self.owner_runtime);
+    }
+}
+
+#[nervix_primitives::test]
+async fn remote_materialized_record_retries_when_bulk_link_breaks_at_opening() {
+    let mut fixture = CabledRemoteReadFixture::new(FirstReadStall::FetchBeforeHeaders, 2).await;
+    let reader = fixture.reader.clone();
+    let owner = fixture.owner_name.clone();
+    let domain = fixture.domain.clone();
+    let relay = fixture.relay.clone();
+    let schema = fixture.schema.arrow_schema();
+    let branch_key = fixture.read_branch(0);
+    let read = nervix_primitives::task::spawn(async move {
+        reader
+            .remote_materialized_record(&RemoteBranchRead {
+                owner: &owner,
+                unit: Unit::SINGLE,
+                domain: &domain,
+                relay: &relay,
+                branch_key: &branch_key,
+                schema: &schema,
+            })
+            .await
+    });
+
+    nervix_primitives::time::timeout(
+        std::time::Duration::from_secs(10),
+        fixture.stalled.notified(),
+    )
+    .await
+    .assured("the first bulk opening reached the owner");
+    fixture.replace_cable().await;
+
+    let record = nervix_primitives::time::timeout(std::time::Duration::from_secs(15), read)
+        .await
+        .assured("the read finished after the link recovered")
+        .assured("the read task did not panic")
+        .assured("a lost bulk connection at opening retries over the replacement link")
+        .assured("the saved row was read from the owner");
+    assert_eq!(record.branch, fixture.expected[0].branch);
+    assert_eq!(
+        record.row.value_at(0).assured("value column is present"),
+        Some(RuntimeValue::I64(70))
+    );
+    assert_eq!(fixture.fetch_attempts.load(Ordering::SeqCst), 2);
+    fixture.shutdown().await;
+}
+
+#[nervix_primitives::test]
+async fn remote_materialized_record_retries_when_bulk_link_breaks_mid_transfer() {
+    let mut fixture = CabledRemoteReadFixture::new(FirstReadStall::FetchAfterFirstChunk, 6).await;
+    let reader = fixture.reader.clone();
+    let owner = fixture.owner_name.clone();
+    let domain = fixture.domain.clone();
+    let relay = fixture.relay.clone();
+    let schema = fixture.schema.arrow_schema();
+    let branch_key = fixture.read_branch(3);
+    let read = nervix_primitives::task::spawn(async move {
+        reader
+            .remote_materialized_record(&RemoteBranchRead {
+                owner: &owner,
+                unit: Unit::SINGLE,
+                domain: &domain,
+                relay: &relay,
+                branch_key: &branch_key,
+                schema: &schema,
+            })
+            .await
+    });
+
+    nervix_primitives::time::timeout(
+        std::time::Duration::from_secs(10),
+        fixture.stalled.notified(),
+    )
+    .await
+    .assured("the first bulk chunk was sent before stalling");
+    // Let the first chunk cross the loopback socket so the reader is mid-receive.
+    nervix_primitives::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let received = fixture
+                .dispatcher()
+                .interconnect
+                .snapshot()
+                .counters
+                .bulk_bytes[PoolClass::Bulk.index()][TransferDirection::Received.index()];
+            if received > 0 {
+                break;
+            }
+            nervix_primitives::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .assured("the reader received the first chunk");
+    fixture.replace_cable().await;
+
+    let record = nervix_primitives::time::timeout(std::time::Duration::from_secs(15), read)
+        .await
+        .assured("the mid-transfer read finished after the link recovered")
+        .assured("the read task did not panic")
+        .assured("a lost bulk connection mid-transfer retries from the start")
+        .assured("the saved row was read from the owner");
+    assert_eq!(record.branch, fixture.expected[3].branch);
+    assert_eq!(
+        record.row.value_at(0).assured("value column is present"),
+        Some(RuntimeValue::I64(73))
+    );
+    assert_eq!(fixture.fetch_attempts.load(Ordering::SeqCst), 2);
+    fixture.shutdown().await;
+}
+
+#[nervix_primitives::test]
+async fn remote_materialized_record_retries_when_describe_link_breaks() {
+    let mut fixture = CabledRemoteReadFixture::new(FirstReadStall::Describe, 2).await;
+    let reader = fixture.reader.clone();
+    let owner = fixture.owner_name.clone();
+    let domain = fixture.domain.clone();
+    let relay = fixture.relay.clone();
+    let schema = fixture.schema.arrow_schema();
+    let branch_key = fixture.read_branch(1);
+    let read = nervix_primitives::task::spawn(async move {
+        reader
+            .remote_materialized_record(&RemoteBranchRead {
+                owner: &owner,
+                unit: Unit::SINGLE,
+                domain: &domain,
+                relay: &relay,
+                branch_key: &branch_key,
+                schema: &schema,
+            })
+            .await
+    });
+
+    nervix_primitives::time::timeout(
+        std::time::Duration::from_secs(10),
+        fixture.stalled.notified(),
+    )
+    .await
+    .assured("the first describe request reached the owner");
+    fixture.replace_cable().await;
+
+    let record = nervix_primitives::time::timeout(std::time::Duration::from_secs(15), read)
+        .await
+        .assured("the describe retry finished after reconnecting")
+        .assured("the read task did not panic")
+        .assured("a lost commands connection during describe retries over the replacement link")
+        .assured("the saved row was read from the owner");
+    assert_eq!(record.branch, fixture.expected[1].branch);
+    assert_eq!(
+        record.row.value_at(0).assured("value column is present"),
+        Some(RuntimeValue::I64(71))
+    );
+    assert_eq!(fixture.describe_attempts.load(Ordering::SeqCst), 2);
+    fixture.shutdown().await;
+}
+
+#[nervix_primitives::test]
+async fn remote_materialized_record_ends_when_owner_leaves_membership_during_retry() {
+    let fixture = CabledRemoteReadFixture::new(FirstReadStall::FetchBeforeHeaders, 2).await;
+    let reader = fixture.reader.clone();
+    let owner = fixture.owner_name.clone();
+    let domain = fixture.domain.clone();
+    let relay = fixture.relay.clone();
+    let schema = fixture.schema.arrow_schema();
+    let branch_key = fixture.read_branch(0);
+    let read = nervix_primitives::task::spawn(async move {
+        reader
+            .remote_materialized_record(&RemoteBranchRead {
+                owner: &owner,
+                unit: Unit::SINGLE,
+                domain: &domain,
+                relay: &relay,
+                branch_key: &branch_key,
+                schema: &schema,
+            })
+            .await
+    });
+
+    nervix_primitives::time::timeout(
+        std::time::Duration::from_secs(10),
+        fixture.stalled.notified(),
+    )
+    .await
+    .assured("the first bulk opening reached the owner");
+    fixture.sever_cable();
+    fixture
+        .dispatcher()
+        .interconnect
+        .replace_live_nodes(&BTreeSet::from([named("reader")]));
+
+    let error = nervix_primitives::time::timeout(std::time::Duration::from_secs(10), read)
+        .await
+        .assured("owner departure ended the waiting read promptly")
+        .assured("the read task did not panic")
+        .expect_err("a departed owner remains a transport failure");
+    assert!(matches!(
+        error.current_context(),
+        MaterializedReadError::RemoteSnapshot { .. }
+    ));
+    fixture.shutdown().await;
+}
+
+#[nervix_primitives::test]
+async fn remote_materialized_record_yields_when_routing_moves_unit_away_from_unreachable_owner() {
+    let fixture = CabledRemoteReadFixture::new(FirstReadStall::FetchBeforeHeaders, 2).await;
+    fixture.install_routing_owner(fixture.owner_name.clone());
+    let reader = fixture.reader.clone();
+    let owner = fixture.owner_name.clone();
+    let domain = fixture.domain.clone();
+    let relay = fixture.relay.clone();
+    let schema = fixture.schema.arrow_schema();
+    let branch_key = fixture.read_branch(0);
+    let read = nervix_primitives::task::spawn(async move {
+        reader
+            .remote_materialized_record(&RemoteBranchRead {
+                owner: &owner,
+                unit: Unit::SINGLE,
+                domain: &domain,
+                relay: &relay,
+                branch_key: &branch_key,
+                schema: &schema,
+            })
+            .await
+    });
+
+    nervix_primitives::time::timeout(
+        std::time::Duration::from_secs(10),
+        fixture.stalled.notified(),
+    )
+    .await
+    .assured("the first bulk opening reached the owner");
+    fixture.sever_cable();
+    // The old owner stays in live membership, while relocation assigns the unit to another node.
+    fixture.install_routing_owner(named("new-owner"));
+
+    let outcome = nervix_primitives::time::timeout(std::time::Duration::from_secs(10), read)
+        .await
+        .assured("relocating the unit ended the retry against the unreachable old owner")
+        .assured("the read task did not panic")
+        .assured("moving the unit away from the old owner becomes handoff absence");
+    assert!(
+        outcome.is_none(),
+        "handoff absence returns None so REQUIRED WAIT re-reads from the new owner"
+    );
+    fixture.shutdown().await;
+}
+
+#[nervix_primitives::test]
+async fn remote_materialized_record_ends_when_domain_stops_during_retry() {
+    let fixture = CabledRemoteReadFixture::new(FirstReadStall::FetchBeforeHeaders, 2).await;
+    fixture.install_routing_owner(fixture.owner_name.clone());
+    let reader = fixture.reader.clone();
+    let owner = fixture.owner_name.clone();
+    let domain = fixture.domain.clone();
+    let relay = fixture.relay.clone();
+    let schema = fixture.schema.arrow_schema();
+    let branch_key = fixture.read_branch(0);
+    let read = nervix_primitives::task::spawn(async move {
+        reader
+            .remote_materialized_record(&RemoteBranchRead {
+                owner: &owner,
+                unit: Unit::SINGLE,
+                domain: &domain,
+                relay: &relay,
+                branch_key: &branch_key,
+                schema: &schema,
+            })
+            .await
+    });
+
+    nervix_primitives::time::timeout(
+        std::time::Duration::from_secs(10),
+        fixture.stalled.notified(),
+    )
+    .await
+    .assured("the first bulk opening reached the owner");
+    fixture.sever_cable();
+    install_test_domain_status(
+        &fixture.reader,
+        &fixture.domain,
+        nervix_models::DomainStatus::Stopped,
+    );
+
+    let error = nervix_primitives::time::timeout(std::time::Duration::from_secs(10), read)
+        .await
+        .assured("stopping the domain ended the retry against the unreachable owner")
+        .assured("the read task did not panic")
+        .expect_err("a stopped domain never turns an unreadable remote row into absence");
+    assert!(matches!(
+        error.current_context(),
+        MaterializedReadError::RemoteSnapshot { .. }
+    ));
+    assert!(matches!(
+        error.downcast_ref::<MaterializedSnapshotExchangeError>(),
+        Some(MaterializedSnapshotExchangeError::DomainStopped { .. })
+    ));
+    fixture.shutdown().await;
+}
+
+#[nervix_primitives::test]
+async fn cached_unit_read_retries_when_bulk_link_breaks_at_opening() {
+    let mut fixture = CabledRemoteReadFixture::new(FirstReadStall::FetchBeforeHeaders, 2).await;
+    fixture.install_routing_owner(fixture.owner_name.clone());
+    let reader = fixture.reader.clone();
+    let domain = fixture.domain.clone();
+    let relay = fixture.relay.clone();
+    let routing = fixture
+        .reader
+        .domain_routing(&fixture.domain)
+        .assured("the fixture installed the domain routing");
+    let read = nervix_primitives::task::spawn(async move {
+        let mut cache = MaterializedGenerationReadCache::default();
+        let records: Vec<_> = reader
+            .materialized_unit_records_from_owner(
+                &routing.load(),
+                &mut cache,
+                &domain,
+                &relay,
+                Unit::SINGLE,
+            )
+            .await?
+            .collect();
+        Ok::<_, Report<MaterializedReadError>>(records)
+    });
+
+    nervix_primitives::time::timeout(
+        std::time::Duration::from_secs(10),
+        fixture.stalled.notified(),
+    )
+    .await
+    .assured("the first bulk opening reached the owner");
+    fixture.replace_cable().await;
+
+    let records = nervix_primitives::time::timeout(std::time::Duration::from_secs(15), read)
+        .await
+        .assured("the cached unit read finished after the link recovered")
+        .assured("the read task did not panic")
+        .assured("a lost bulk connection retries for generator unit reads too");
+    assert_eq!(records.len(), fixture.expected.len());
+    assert_eq!(fixture.fetch_attempts.load(Ordering::SeqCst), 2);
     fixture.shutdown().await;
 }
