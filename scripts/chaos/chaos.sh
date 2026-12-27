@@ -72,6 +72,7 @@ Usage:
   just chaos run interrupted-copy --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stale-claim --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run interrupted-takeover --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run long-catalog --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run traded-keys --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run new-keys --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run late-switch --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -380,6 +381,11 @@ interrupted-takeover  A deduplicator's owner dies via SIGKILL and a fourth node 
                       mid-transfer inside OWNERSHIP_FORCED_RECOVERY_BUDGET, then every payment a
                       second time, judged strictly: no state reset, the first payment of each number
                       exactly once and no second one (four-node)
+long-catalog      A quiet branch-keyed deduplicator whose branch checkpoint catalog spans five pages
+                  loses its replica, a third node replaces it at one catalog page per catch-up round
+                  with no new input, then a SIGKILL of the owner and every payment a second time,
+                  judged strictly: each customer's first payment and new sentinels once, no repeat
+                  (three-node)
 traded-keys  Changes of a partition count in which two partitions take keys over from each other,
              fed by an acknowledged and an unacknowledged Kafka source, judged strictly: every
              reading delivered exactly once from its own partition, every window whole across a
@@ -516,7 +522,7 @@ case "${command_name}" in
             stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows | crowded-links | crowded-sender)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            slow-replica | interrupted-copy | stale-claim | interrupted-takeover)
+            slow-replica | interrupted-copy | stale-claim | interrupted-takeover | long-catalog)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             restarted-replica)

@@ -321,6 +321,18 @@ async fn a_unit_goes_by_its_own_list_while_another_owner_is_away() {
         named("node-3"),
         &[(&other_key, PRESENT)],
     );
+    // This node owns the partition that had every key before.
+    let former = node
+        .node
+        .runtime
+        .install_test_owned_branch_partition_of_epoch(
+            &node.node.domain,
+            &node.node.parametrizer,
+            Unit::SINGLE,
+            node.transition.epoch,
+            named("node-1"),
+        );
+    former.enter_transition(&node.node.runtime, &node.transition);
     let says = |confirmation: &ListConfirmation, key: &BranchKey, incarnation| {
         node.says(confirmation, key, incarnation)
     };

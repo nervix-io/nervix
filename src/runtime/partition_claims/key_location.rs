@@ -27,12 +27,16 @@
 
 use error_stack::{Report, ResultExt as _};
 use nervix_interconnect::{
-    PartitionClaimSubject, PartitionTransitionAnswer, PartitionTransitionRequest,
+    PartitionClaimSubject, PartitionKeyLocation, PartitionTransitionAnswer,
+    PartitionTransitionRequest,
 };
 use nervix_models::{DomainName, NodeRef, PartitionEpochNumber, Unit};
 
 use super::{
-    super::{BranchKey, Runtime},
+    super::{
+        BranchKey, Runtime,
+        parametrizer_partition::copy_home::{CopyHome, HeldCopy, UsedBranch},
+    },
     CatalogedKey, ClaimRequestKind, PartitionClaimError, ReadCatalog, UnitPartitionTransition,
 };
 
@@ -132,34 +136,17 @@ impl Runtime {
         let mut candidates = Vec::new();
         for peer in peers {
             nervix_primitives::task::consume_budget().await;
-            let request = PartitionTransitionRequest::Locate {
-                subject: PartitionClaimSubject {
-                    domain: domain.clone(),
-                    entity: entity.clone(),
-                    epoch: transition.epoch,
-                    holder: peer,
-                    claimant: transition.unit,
-                },
-                fingerprint: key.fingerprint(),
-            };
-            let kind = ClaimRequestKind::reading(entity);
-            match self.send_partition_request(request, kind).await? {
-                PartitionTransitionAnswer::Located(Some(location)) => {
-                    candidates.push(Candidate {
-                        unit: peer,
-                        age: CopyAge {
-                            current: !transition.current.is_inherited() && peer == transition.unit,
-                            epoch: location.origin.map(|origin| origin.epoch),
-                        },
-                    });
-                }
-                PartitionTransitionAnswer::Located(None) => {}
-                _ => {
-                    return Err(Report::new(PartitionClaimError::UnexpectedAnswer {
-                        entity: entity.clone(),
-                        unit: peer,
-                    }));
-                }
+            if let Some(location) = self
+                .locate_copy_at(domain, entity, transition, key, peer)
+                .await?
+            {
+                candidates.push(Candidate {
+                    unit: peer,
+                    age: CopyAge {
+                        current: !transition.current.is_inherited() && peer == transition.unit,
+                        epoch: location.origin.map(|origin| origin.epoch),
+                    },
+                });
             }
         }
         candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.age));
@@ -179,6 +166,98 @@ impl Runtime {
             holder: newest.unit,
             outdated: candidates.map(|older| older.unit).collect(),
         }))
+    }
+
+    /// Locates the saved row of the branch that caused a relay offer. A different branch can have
+    /// a row of the same key from a previous change. Only copies the tables place with this branch
+    /// enter the comparison, and an equally recent copy of uncertain placement stops the offer.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(lifecycle, reason = "an accepted offer finds its branch once")
+    )]
+    pub(in crate::runtime) async fn locate_offered_row(
+        &self,
+        domain: &DomainName,
+        entity: &NodeRef,
+        transition: &UnitPartitionTransition,
+        key: &BranchKey,
+        branch: UsedBranch,
+    ) -> error_stack::Result<Option<LocatedKey>, PartitionClaimError> {
+        if !self.goes_on(domain, transition, key, branch) {
+            return Ok(None);
+        }
+        let mut newest: Option<(Unit, Option<PartitionEpochNumber>, bool)> = None;
+        let mut uncertain = None;
+        let mut holder = transition.clone();
+        for peer in self.scheduled_partition_units(domain, entity, transition)? {
+            nervix_primitives::task::consume_budget().await;
+            let Some(location) = self
+                .locate_copy_at(domain, entity, transition, key, peer)
+                .await?
+            else {
+                continue;
+            };
+            let age = location.origin.map(|origin| origin.epoch);
+            holder.unit = peer;
+            let copy = HeldCopy::of_origin(location.origin, transition.epoch);
+            match self.copy_home(domain, &holder, key, copy) {
+                CopyHome::Here if peer == branch.unit => {}
+                CopyHome::Elsewhere(used) if used == branch => {}
+                CopyHome::Here | CopyHome::Elsewhere(_) => continue,
+                CopyHome::Unread(_) | CopyHome::Unplaced => {
+                    uncertain = uncertain.max(Some(age));
+                    continue;
+                }
+            }
+            match &mut newest {
+                Some((_, latest, tied)) if age == *latest => *tied = true,
+                Some((_, latest, _)) if age < *latest => {}
+                _ => newest = Some((peer, age, false)),
+            }
+        }
+        let Some((holder, age, tied)) = newest else {
+            return Ok(None);
+        };
+        if tied {
+            return Err(Report::new(PartitionClaimError::AmbiguousHolders {
+                entity: entity.clone(),
+                fingerprint: key.fingerprint(),
+            }));
+        }
+        if uncertain >= Some(age) {
+            return Ok(None);
+        }
+        // The other holders keep their copies and can offer them separately.
+        Ok(Some(LocatedKey::only_in(holder)))
+    }
+
+    /// Asks one scheduled unit whether it has a row or processor state for this key.
+    async fn locate_copy_at(
+        &self,
+        domain: &DomainName,
+        entity: &NodeRef,
+        transition: &UnitPartitionTransition,
+        key: &BranchKey,
+        peer: Unit,
+    ) -> error_stack::Result<Option<PartitionKeyLocation>, PartitionClaimError> {
+        let request = PartitionTransitionRequest::Locate {
+            subject: PartitionClaimSubject {
+                domain: domain.clone(),
+                entity: entity.clone(),
+                epoch: transition.epoch,
+                holder: peer,
+                claimant: transition.unit,
+            },
+            fingerprint: key.fingerprint(),
+        };
+        let kind = ClaimRequestKind::reading(entity);
+        match self.send_partition_request(request, kind).await? {
+            PartitionTransitionAnswer::Located(location) => Ok(location),
+            _ => Err(Report::new(PartitionClaimError::UnexpectedAnswer {
+                entity: entity.clone(),
+                unit: peer,
+            })),
+        }
     }
 
     /// Every unit of `entity` that the installed schedule holds in the epoch of `transition`, those

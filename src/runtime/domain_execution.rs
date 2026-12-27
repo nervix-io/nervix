@@ -29,7 +29,10 @@ use nervix_models::ScheduledUnit;
 #[cfg(test)]
 use super::domain_rebuild::ActivatedDomainSurfaces;
 use super::{signaling_protocols::DomainSignalingProtocols, state_change::StateChangeCounters, *};
-use crate::runtime_schema::{ArrowBackings, HeldArrowPool};
+use crate::{
+    registry::NodePartitionTransition,
+    runtime_schema::{ArrowBackings, HeldArrowPool},
+};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub(super) enum DomainRoutingError {
@@ -73,10 +76,9 @@ pub(crate) struct DomainRoutingSnapshot {
     /// Where the owner of each unit of every materialized relay runs, which materialized reads ask
     /// for the state of a key's unit.
     pub(super) materialized_stream_owner_nodes: HashMap<RelayName, RelayOwnerRoutes>,
-    /// How the previous partition count placed the keys of every relay whose parametrizer is in a
-    /// partition transition, which materialized reads consult for a key's row that its unit has
-    /// not claimed yet.
-    pub(super) relay_transitions: HashMap<RelayName, RelayPartitioning>,
+    /// The partition transitions of relays in this routing revision. A materialized read consults
+    /// the previous layout and the epoch of its branch tables when its unit has not claimed a row.
+    pub(super) relay_transitions: HashMap<RelayName, NodePartitionTransition>,
     pub(super) codecs: HashMap<CodecName, Arc<CompiledCodec>>,
     pub(super) signaling_protocols: DomainSignalingProtocols,
     pub(super) processor_plans: HashMap<NodeUnitRef, StdArc<PublishedProcessorPlan>>,
@@ -140,7 +142,9 @@ impl DomainRoutingSnapshot {
         &self,
         relay: &RelayName,
     ) -> Option<RelayPartitioning> {
-        self.relay_transitions.get(relay).copied()
+        self.relay_transitions
+            .get(relay)
+            .map(|transition| RelayPartitioning::of_partitions(transition.previous))
     }
 
     /// Where the schedule places the owner of `unit` of the materialized relay `relay`, if it

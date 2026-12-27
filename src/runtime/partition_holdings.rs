@@ -1166,6 +1166,7 @@ impl Runtime {
                 let stored = ask_holder(&commands, subject, |reply| {
                     RelayStateCommand::PartitionKey(RowHolderRequest {
                         epoch: subject.epoch,
+                        claimant: subject.claimant,
                         step: RowHolderStep::Forget { keys, reply },
                     })
                 })
