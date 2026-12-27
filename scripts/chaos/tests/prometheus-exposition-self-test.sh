@@ -47,7 +47,7 @@ jq -e -s 'length == 5 and all(.[]; .region == "us" and .count == 1) and (map(.ev
 
 # --- Exposition parser ---------------------------------------------------------------------------
 
-python3 - "${chaos_dir}" <<'PY' || fail 'exposition parser check failed'
+python3 -B -I - "${chaos_dir}" <<'PY' || fail 'exposition parser check failed'
 import importlib.util, pathlib, sys
 spec = importlib.util.spec_from_file_location(
     "scraper", pathlib.Path(sys.argv[1]) / "prometheus_exposition_scraper.py"
@@ -82,7 +82,7 @@ run_verdict() {
     local ledger="$1"
     local result="$2"
     local status=0
-    python3 "${chaos_dir}/verify_prometheus_exposition.py" \
+    python3 -B -I "${chaos_dir}/verify_prometheus_exposition.py" \
         --ledger "${ledger}" --meta "${tmp_dir}/meta.json" \
         --negative-outcomes "${tmp_dir}/neg-before.json" "${tmp_dir}/neg-after.json" \
         --result "${result}" >/dev/null 2>&1 || status=$?

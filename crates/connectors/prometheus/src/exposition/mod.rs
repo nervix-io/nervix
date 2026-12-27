@@ -345,9 +345,7 @@ impl PrometheusExpositionRegistry {
                     slot.insert(family);
                 }
                 std::collections::btree_map::Entry::Occupied(mut slot) => {
-                    slot.get_mut()
-                        .mut_metric()
-                        .extend(family.take_metric().into_iter());
+                    slot.get_mut().mut_metric().extend(family.take_metric());
                 }
             }
         }

@@ -270,7 +270,7 @@ run_prometheus_exposition() {
         }' >"${case_dir}/meta.json"
 
     local status=0
-    python3 "${script_dir}/verify_prometheus_exposition.py" \
+    python3 -B -I "${script_dir}/verify_prometheus_exposition.py" \
         --ledger "$(prom_expo_ledger)" \
         --meta "${case_dir}/meta.json" \
         --negative-outcomes "${case_dir}/negative-outcomes-before.json" "${case_dir}/negative-outcomes-after.json" \

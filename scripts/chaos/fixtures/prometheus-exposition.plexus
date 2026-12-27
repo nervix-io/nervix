@@ -28,10 +28,7 @@ CREATE VHOST chaos_prom_edge chaos-prom.example;
 CREATE PROMETHEUS ENDPOINT chaos_prom_metrics ON chaos_prom_edge PATH '/metrics';
 
 CREATE KAFKA TOPIC INGESTOR chaos_prom_in
-  FROM chaos_prom_kafka TOPIC 'chaos_prom_exposition_input'
-  OFFSET BY CONSUMER GROUP 'chaos_prom_exposition' START AT EARLIEST
-  MODE ACK PARALLEL MAX 64 BATCH TIMEOUT 100ms ACK TIMEOUT 5m RETRY POLICY BACKOFF 200ms MAX 1s
-  ON QUIESCE SUSPEND
+  FROM chaos_prom_kafka TOPIC 'chaos_prom_exposition_input' OFFSET BY CONSUMER GROUP 'chaos_prom_exposition' START AT EARLIEST MODE ACK PARALLEL MAX 64 BATCH TIMEOUT 100ms ACK TIMEOUT 5m RETRY POLICY BACKOFF 200ms MAX 1s ON QUIESCE SUSPEND
   DECODE USING chaos_prom_json
   TO prom_events
     INHERIT ALL
@@ -41,11 +38,13 @@ CREATE KAFKA TOPIC INGESTOR chaos_prom_in
 CREATE PROMETHEUS EXPOSITION EMITTER chaos_prom_orders
   FROM prom_events
   ATTACHED
-  TO chaos_prom_metrics
-  METRIC 'chaos_orders_total' HELP 'Chaos Prometheus exposition orders' COUNTER
-  MAX SERIES 100
-  VALUES { value = input.count }
-  LABELS { 'region' = input.region }
+  TO chaos_prom_metrics METRIC 'chaos_orders_total' HELP 'Chaos Prometheus exposition orders' COUNTER MAX SERIES 100
+    VALUES {
+      value = input.count
+    }
+    LABELS {
+      'region' = input.region
+    }
   FLUSH IMMEDIATE
   ON ANY ERROR LOG;
 
