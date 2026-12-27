@@ -3621,13 +3621,18 @@ offer describes whole without describing it first. Replica request diagnostics r
 the typed transport cause beneath the target and placement context, so a departed owner can be
 distinguished from capacity, connection and framing failures without inspecting checkpoint bytes.
 
-The owner of a placement offers its newest checkpoint once to each replica the committed schedule
-assigns that takes its offers and lacks the revision. The dispatcher sends the offer until it is
-delivered or the replica leaves; nothing offers it again on a timer. An offer that ends because
-membership dropped the replica is made again, with the newest checkpoint, once membership lists the
-replica as live again. An owner that installs a schedule offers its newest checkpoint once more to
-each replica the schedule names and the one before did not, because such a replica may have missed
-the schedule in between and asks for nothing.
+The owner of a placement offers its newest checkpoint independently to each replica the committed
+schedule assigns that takes its offers and lacks the revision, using one announcer task per
+replica so an unreachable replica never stalls offers to healthy replicas. At most one offer of a
+state is on its way to a given replica at a time. The dispatcher sends the offer until it is
+delivered or the replica leaves; nothing offers it again on a timer and no send carries a timeout.
+When an offer ends because membership dropped the replica (`TargetLeft`), the same per-replica
+task waits once for membership to list the replica as live again — coalescing any newer copies the
+replica missed while away — and ends immediately if the schedule stops naming the replica, a later
+owner history begins, or the state goes away. Once the replica is live again and still assigned,
+that task offers the newest checkpoint. An owner that installs a schedule offers its newest
+checkpoint once more to each replica the schedule names and the one before did not, because such a
+replica may have missed the schedule in between and asks for nothing.
 
 A replica that cannot take an offer answers `StateReplicaReadiness` saying it is not ready, and the
 owner offers it nothing more until a newer `StateReplicaReadiness` of that replica says it is ready,
@@ -3649,12 +3654,15 @@ list begins to name another run of that node. A replica keeps what it refused in
 next run would never take it back. [Whether a replica takes
 offers](./data-plane-concurrency.md#whether-a-replica-takes-offers) owns this protocol.
 
-An announcement ends once nobody is left to offer the revision to, the node stops being the
-placement's primary, the placement's state goes away, or the node stops. A newer checkpoint taken
-meanwhile raises the revision on offer instead of starting a second offer. Each announcer retains
-the installed route
+Each replica's announcer ends once that replica holds or has been offered the newest revision,
+refuses offers, leaves the schedule, the node stops being the placement's primary, a later owner
+history begins, the placement's state goes away, or the node stops. A newer checkpoint taken
+meanwhile raises the revision on offer instead of starting a second announcer for the same
+replica, and starts announcers only for ready lagging replicas that do not already have one
+running. Each announcer retains the installed route
 and reads its primary and replica set from the same assignment slot used by checkpoint execution.
-Removal, a replaced identity or loss of primary ownership ends its next step. Terminal runtime
+Removal, a replaced identity or loss of primary ownership ends its next step (and cancels an
+in-progress return wait immediately via the assignment watch). Terminal runtime
 teardown cancels a pending announcement dispatch after domain drain, then joins the announcers
 before withdrawing their routes; a replica whose offer a stopping owner cancelled synchronizes with
 the placement's next owner when its replica task starts. The owner records
@@ -3673,8 +3681,10 @@ start of its next round and fetches or acknowledges each announced revision then
 offers `BranchCheckpointsChanged`, the revision of the lifecycle it tells its replicas of and how
 far its catalog of the entity's branch checkpoints reached, to each replica that takes the entity's
 offers, at most once every `--runtime-state-publication-interval` while the entity's branches
-change or it begins to wait for its replicas to have one; a round it alone starts asks for the
-lifecycle or reads the catalog only when the replica
+change or it begins to wait for its replicas to have one, keeping at most one in-flight offer and
+at most one return-wait per `(entity, replica)` so repeated publications coalesce onto the newest
+offer and end when the replica leaves the schedule or the lifecycle ends; a round it alone starts
+asks for the lifecycle or reads the catalog only when the replica
 lacks what the offer names. The branch states of an entity share the readiness of its lifecycle
 placement.
 

@@ -32,7 +32,7 @@ Usage:
   just chaos run node-file-failure --image IMAGE [--records N]
   just chaos run endpoints --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N]
   just chaos run binding-endpoints --image IMAGE --binding-image IMAGE [--nodes 1|3] [--fault FAULT]
-  just chaos run lifetimes --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N]
+  just chaos run lifetimes --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N] [--fill-data]
   just chaos run domain-time --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N]
   just chaos run graceful-stop --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-intake --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -59,6 +59,7 @@ Usage:
   just chaos run replaced-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run returned-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run restarted-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run blocked-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run replaced-state --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run wasm-replica-loss --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run wasm-reset-owner-loss --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -246,6 +247,8 @@ lifetimes  Interleaved branches through a junction that waits for materialized s
            force-flushed by an alteration; an emitter recovering from a missing topic; then one fault
            faults: none (default), owner-crash, owner-partition, cluster-restart
            topologies: one-node (--nodes 1: none, cluster-restart), three-node (--nodes 3, default)
+           --fill-data with --fault owner-crash also fills the node of the ingestors before the
+           crash and holds it full through it: its sources wait for room, then read on
 domain-time  A paced domain's clock, authority and logical deadlines followed by independent
              observers through faults of every voter in turn
              faults: none (default), voter-crash, voter-pause, voter-partition, voter-stop,
@@ -340,6 +343,9 @@ restarted-replica  A replica that starts without a link to the leader, tells the
                    and of a source's position that it can't take their copies yet, and is
                    restarted before it can take that back, and the loss of the owner after that,
                    judged by exact ledgers of the window and of the source (three-node)
+blocked-replica  A materialized relay with two replicas whose link to one replica is cut while the
+                 other replica still reaches both, followed by new rows and SIGKILL of the owner,
+                 judged strictly on the newest row recalled after failover (three-node)
 replaced-state  A window whose readings get a field and lose it again while the domain runs, a
                 deduplicator that gets another key, an inferencer bound to another version of its
                 model and a guest whose state is reset, whose node is killed after that, so their
@@ -566,7 +572,7 @@ case "${command_name}" in
             slow-replica | interrupted-copy | stale-claim | interrupted-takeover | long-catalog)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            restarted-replica)
+            restarted-replica | blocked-replica)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             hostname-handover)

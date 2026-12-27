@@ -89,6 +89,10 @@ pub(super) struct UnfoldingDomain {
 
 impl UnfoldingDomain {
     pub(super) async fn start() -> Self {
+        Self::start_with_format(unfolding_wire_format()).await
+    }
+
+    pub(super) async fn start_with_format(wire_format: nervix_models::CodecWireFormat) -> Self {
         let domain = domain("default");
         let ingestor = named::<IngestorName>("event_source");
         let executor = single_worker_executor();
@@ -100,8 +104,7 @@ impl UnfoldingDomain {
             &ClusterNodeName::parse("node-1").expect("valid name"),
         )
         .await;
-        let runtime =
-            start_endpoint_ingestor(runtime, &domain, &ingestor, unfolding_wire_format()).await;
+        let runtime = start_endpoint_ingestor(runtime, &domain, &ingestor, wire_format).await;
         let subscriber = RelaySubscriptionDefinition::new(
             Arc::new(compile_schema(&CreateSchema {
                 labels: Default::default(),

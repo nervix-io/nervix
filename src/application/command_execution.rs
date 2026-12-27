@@ -324,11 +324,20 @@ impl PersistentCommandRequest {
             .map_err(|_| Report::new(PersistentCommandRequestError::SemanticsTooLarge))?;
         hasher.update(&encoded_length.to_le_bytes());
         hasher.update(encoded_bytes);
+        let retained_source = match &statement {
+            Statement::CreateUser(_) => nervix_plexus::user::redact_user_passwords(&source)
+                .text()
+                .to_string(),
+            _ => source,
+        };
         Ok(Some(Self {
             domain,
             expected_transaction_position: None,
             digest: *hasher.finalize().as_bytes(),
-            body: PersistentCommandRequestBody::Statement { source, statement },
+            body: PersistentCommandRequestBody::Statement {
+                source: retained_source,
+                statement,
+            },
         }))
     }
 
