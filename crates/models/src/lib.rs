@@ -154,7 +154,10 @@ pub use client_producer::{
 };
 pub use cluster_node::{ClusterNodeIdentity, ClusterNodeIncarnation, CoordinationIdentity};
 pub use cluster_parameters::*;
-pub use cluster_status::{ClusterStatus, NodeGraphs, RefusedGraphs};
+pub use cluster_status::{
+    ClusterStatus, NodeGraphs, RefusedGraphs, UnderReplicatedUnit, domain_under_replicated_units,
+    under_replicated_units,
+};
 pub use command::{
     CommandExecutionReference, CommandExecutionReferenceError,
     CommandExecutionReferenceTimestampError,
@@ -409,9 +412,10 @@ pub use names::{
 };
 pub use nervix_licensing_vocabulary::ActivationKind;
 pub use node_capabilities::{
-    ConnectorHostCapabilities, ConsensusCapabilities, CpuPermitCapabilities, DnsAddressFamilies,
-    DnsCapabilities, EngineCapabilities, InterconnectCapabilities, MembershipCapabilities,
-    NodeCapabilities, NodeCapabilityRecord, PeerReceiveBounds, ShutdownCapabilities,
+    ConnectorHostCapabilities, ConsensusCapabilities, CpuPermitCapabilities,
+    DataMemoryCapabilities, DnsAddressFamilies, DnsCapabilities, EngineCapabilities,
+    InterconnectCapabilities, MembershipCapabilities, NodeCapabilities, NodeCapabilityRecord,
+    PeerReceiveBounds, ShutdownCapabilities,
 };
 pub use node_definition::NodeDefinitionFingerprint;
 pub use node_endpoint::{

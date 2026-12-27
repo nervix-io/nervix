@@ -16,7 +16,7 @@
 
 use meticulous::ResultExt as _;
 use nervix_arbitrary::Entropy;
-use nervix_execution::{Executor, MemoryClass};
+use nervix_execution::{Charge, DataKind, Executor};
 
 use super::{
     JointAnswer, JointAsk, JointRequestNumber, RelayAdmissionRequest, decode_rkyv_payload,
@@ -228,7 +228,7 @@ fn bolero_joint_stream_frames_reach_the_other_end_whole() {
         .for_each(|input| {
             let executor = Executor::default();
             let case = JointFrameCase::draw(&mut Entropy::new(input));
-            let memory = case.class.memory_class();
+            let memory = case.class.charge();
             let limit = case.class.control_body_limit(&executor);
             runtime.block_on(async {
                 match case.frame {
@@ -255,11 +255,11 @@ fn bolero_joint_stream_frames_reach_the_other_end_whole() {
                         assert_eq!(decoded.into_value(), answer);
                     }
                 }
-                assert_eq!(
-                    executor.memory(memory).reserved_bytes,
-                    0,
-                    "no charge outlives its frame"
-                );
+                let reserved = match memory {
+                    Charge::Class(class) => executor.memory(class).reserved_bytes,
+                    Charge::Data(_) => executor.data_memory().total_bytes,
+                };
+                assert_eq!(reserved, 0, "no charge outlives its frame");
             });
         });
 }
@@ -283,28 +283,29 @@ fn bolero_damaged_joint_stream_frames_fail_typed_or_decode_to_a_frame() {
                 let limit = executor.limits().relay_encoded_bytes.as_u64();
                 match frame {
                     JointFrame::Ask(ask) => {
-                        let valid = encode_rkyv(&executor, MemoryClass::Relay, limit, ask)
+                        let valid = encode_rkyv(&executor, DataKind::Transfer.into(), limit, ask)
                             .await
                             .assured("a bounded frame encodes");
                         let damaged = damage.apply(valid.to_vec());
                         drop(valid);
                         let damaged = executor
-                            .try_charge_owned(MemoryClass::Relay, damaged)
-                            .assured("a bounded frame fits the relay budget");
+                            .try_charge_owned(DataKind::Transfer, damaged)
+                            .assured("a bounded frame fits Data");
                         check_damaged::<JointAsk>(&executor, damaged, |decoded, again| {
                             assert_same_joint_ask(again, decoded);
                         })
                         .await;
                     }
                     JointFrame::Answer(answer) => {
-                        let valid = encode_rkyv(&executor, MemoryClass::Relay, limit, answer)
-                            .await
-                            .assured("a bounded frame encodes");
+                        let valid =
+                            encode_rkyv(&executor, DataKind::Transfer.into(), limit, answer)
+                                .await
+                                .assured("a bounded frame encodes");
                         let damaged = damage.apply(valid.to_vec());
                         drop(valid);
                         let damaged = executor
-                            .try_charge_owned(MemoryClass::Relay, damaged)
-                            .assured("a bounded frame fits the relay budget");
+                            .try_charge_owned(DataKind::Transfer, damaged)
+                            .assured("a bounded frame fits Data");
                         check_damaged::<JointAnswer>(&executor, damaged, |decoded, again| {
                             assert_eq!(again, decoded);
                         })
@@ -312,7 +313,7 @@ fn bolero_damaged_joint_stream_frames_fail_typed_or_decode_to_a_frame() {
                     }
                 }
                 assert_eq!(
-                    executor.memory(MemoryClass::Relay).reserved_bytes,
+                    executor.data_memory().total_bytes,
                     0,
                     "no charge outlives its bytes"
                 );

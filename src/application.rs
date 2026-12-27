@@ -195,6 +195,7 @@ mod node_settings;
 mod observability_http;
 mod observation;
 mod operation;
+mod owed_request;
 mod ownership_handoff;
 mod ownership_hold;
 mod partition_transition;
@@ -314,6 +315,10 @@ pub struct Application {
     pub detection: NodeDetection,
     #[builder(default)]
     pub cpu_detection: crate::capacity::CpuDetection,
+    /// Detects the node's memory from its host unless the composition root supplies what the
+    /// platform reported.
+    #[builder(default)]
+    pub memory_detection: crate::capacity::MemoryDetection,
     #[builder(default)]
     #[doc(hidden)]
     pub fault_injection: ConfiguredFaultInjection,
@@ -438,6 +443,7 @@ impl Application {
             temp_dir: &temp_dir,
             dns: &dns_configuration,
             cpu_detection: self.cpu_detection,
+            memory_detection: self.memory_detection,
             detection: &self.detection,
             shutdown: &shutdown_coordinator,
         }
@@ -1449,12 +1455,17 @@ impl Application {
             let mut missing_init_default_user_password_warned = false;
             let mut node_rule_observation =
                 crate::application::node_rule_observation::NodeRuleObservation::default();
+            let mut under_replicated_observation =
+                crate::application::cluster_status::UnderReplicatedObservation::default();
             loop {
                 nervix_primitives::task::consume_budget().await;
                 // A pass waits on consensus writes and on requests to peers, and neither completes
                 // once the peers have stopped. The pass therefore ends with drain support rather
                 // than holding terminal teardown until the grace period aborts the whole task.
                 let reconcile_pass = async {
+                    service_for_reconcile
+                        .observe_under_replicated_units(&mut under_replicated_observation)
+                        .await;
                     if consensus_for_reconcile.current_leader().await.as_ref()
                         != Some(consensus_for_reconcile.local_node_id())
                     {

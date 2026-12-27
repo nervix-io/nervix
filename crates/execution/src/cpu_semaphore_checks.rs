@@ -30,8 +30,8 @@ use nervix_model_harness::shuttle::check_random_and_pct;
 use nervix_primitives::sync::{StdArc, blocking::Mutex, oneshot};
 
 use crate::{
-    CapacityWaits, CpuPermitCounts, CpuSemaphore, ExecutionConfig, ExecutionError, Executor,
-    MemoryClass, Reservation,
+    CapacityWaits, Charge, CpuPermitCounts, CpuSemaphore, DataKind, ExecutionConfig,
+    ExecutionError, Executor, MemoryClass, Reservation,
 };
 
 /// Every semaphore, so a check holds for each of them.
@@ -57,10 +57,10 @@ fn executor() -> Executor {
     .assured("one permit for each semaphore keeps the default budgets and operation limits")
 }
 
-/// The charge a job behind `semaphore` runs under in production: operator code charges the relay
-/// class, password work the credentials class and heavy control work, such as a compile, the bulk
-/// class. Shuttle's semaphores refuse a charge of no
-/// bytes, so each job is charged some.
+/// The charge a job behind `semaphore` runs under in production: operator code reserves accepted
+/// work in the node's total, password work charges the credentials class and heavy control work,
+/// such as a compile, the bulk class. Shuttle's semaphores refuse a charge of no bytes, so each job
+/// is charged some.
 fn charge(executor: &Executor, semaphore: CpuSemaphore) -> Reservation {
     let class = charged_class(semaphore);
     executor
@@ -68,11 +68,11 @@ fn charge(executor: &Executor, semaphore: CpuSemaphore) -> Reservation {
         .assured("the check's few charges fit in every class")
 }
 
-fn charged_class(semaphore: CpuSemaphore) -> MemoryClass {
+fn charged_class(semaphore: CpuSemaphore) -> Charge {
     match semaphore {
-        CpuSemaphore::DataPath => MemoryClass::Relay,
-        CpuSemaphore::Password => MemoryClass::Credentials,
-        CpuSemaphore::Control => MemoryClass::Bulk,
+        CpuSemaphore::DataPath => DataKind::Completion.into(),
+        CpuSemaphore::Password => MemoryClass::Credentials.into(),
+        CpuSemaphore::Control => MemoryClass::Bulk.into(),
     }
 }
 
@@ -82,7 +82,7 @@ const CHARGE_BYTES: u64 = 64;
 fn reserved_bytes(executor: &Executor, semaphore: CpuSemaphore) -> u64 {
     let snapshot = executor.snapshot();
     match semaphore {
-        CpuSemaphore::DataPath => snapshot.relay_memory.reserved_bytes,
+        CpuSemaphore::DataPath => snapshot.data.total_bytes,
         CpuSemaphore::Password => snapshot.credentials_memory.reserved_bytes,
         CpuSemaphore::Control => snapshot.bulk_memory.reserved_bytes,
     }
@@ -475,7 +475,7 @@ fn running_job_cancellation_invariant() {
                         let at_exit = observer.snapshot();
                         exited
                             .send((
-                                at_exit.relay_memory.reserved_bytes,
+                                at_exit.data.total_bytes,
                                 at_exit.semaphore(CpuSemaphore::DataPath).running,
                             ))
                             .assured("the check waits for the job's exit point");
@@ -495,7 +495,7 @@ fn running_job_cancellation_invariant() {
         );
         let withdrawn = executor.snapshot();
         assert_eq!(withdrawn.semaphore(CpuSemaphore::DataPath).running, 1);
-        assert_eq!(withdrawn.relay_memory.reserved_bytes, CHARGE_BYTES);
+        assert_eq!(withdrawn.data.total_bytes, CHARGE_BYTES);
 
         continue_job
             .send(())
@@ -512,11 +512,11 @@ fn running_job_cancellation_invariant() {
             "a running job keeps its permit until it actually exits"
         );
 
-        // Both come back once the job exits: the whole relay class can be charged and the
-        // semaphore runs another job.
-        let capacity = executor.snapshot().relay_memory.capacity_bytes;
+        // Both come back once the job exits: all of Data can be reserved and the semaphore runs
+        // another job.
+        let data = executor.data_limits().data.as_u64();
         let whole_class = executor
-            .reserve(MemoryClass::Relay, capacity)
+            .reserve(DataKind::Completion, data)
             .await
             .assured("the withdrawn job eventually returns its whole charge");
         executor

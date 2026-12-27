@@ -17,17 +17,22 @@
 use std::cmp::Ordering;
 
 use arrow_array::{
-    DurationNanosecondArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
-    Int64Array, TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array,
+    Decimal128Array, Decimal256Array, DurationNanosecondArray, Float32Array, Float64Array,
+    Int8Array, Int16Array, Int32Array, Int64Array, TimestampNanosecondArray, UInt8Array,
+    UInt16Array, UInt32Array,
     cast::AsArray as _,
     types::{
-        DurationNanosecondType, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
-        Int64Type, TimestampNanosecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+        Decimal128Type, Decimal256Type, DurationNanosecondType, Float32Type, Float64Type, Int8Type,
+        Int16Type, Int32Type, Int64Type, TimestampNanosecondType, UInt8Type, UInt16Type,
+        UInt32Type, UInt64Type,
     },
 };
 use arrow_schema::{Field as ArrowField, Schema as ArrowSchema, TimeUnit as ArrowTimeUnit};
 use error_stack::ResultExt as _;
+use nervix_decimal::ExactTotal;
+use nervix_models::{DecimalDigits, DecimalType, i256};
 use nervix_simd_kernels::{RunCoMoments, RunMoments, RunSum, RunValidity};
+use nervix_vm::ClosestFloat;
 
 use super::*;
 
@@ -51,6 +56,8 @@ enum ArgumentValues {
     Int64(Int64Array),
     Float32(Float32Array),
     Float64(Float64Array),
+    Decimal128(Decimal128Array, DecimalDigits),
+    Decimal256(Decimal256Array, DecimalDigits),
     Boolean(BooleanArray),
     Utf8(StringArray),
     Timestamp(TimestampNanosecondArray),
@@ -71,6 +78,8 @@ pub(super) enum NumberRun<'a> {
     Int64(&'a [i64], RunValidity<'a>),
     Float32(&'a [f32], RunValidity<'a>),
     Float64(&'a [f64], RunValidity<'a>),
+    Decimal128(&'a [i128], DecimalDigits, RunValidity<'a>),
+    Decimal256(&'a [i256], DecimalDigits, RunValidity<'a>),
 }
 
 macro_rules! number_run {
@@ -86,6 +95,14 @@ macro_rules! number_run {
             NumberRun::Int64(values, valid) => nervix_simd_kernels::$function(values, valid, |value| value.approx_into() $(, $argument)*),
             NumberRun::Float32(values, valid) => nervix_simd_kernels::$function(values, valid, |value| f64::from(value) $(, $argument)*),
             NumberRun::Float64(values, valid) => nervix_simd_kernels::$function(values, valid, |value| value $(, $argument)*),
+            NumberRun::Decimal128(values, digits, valid) => {
+                let closest = ClosestFloat::new(digits);
+                nervix_simd_kernels::$function(values, valid, |value| closest.convert_i128(value) $(, $argument)*)
+            }
+            NumberRun::Decimal256(values, digits, valid) => {
+                let closest = ClosestFloat::new(digits);
+                nervix_simd_kernels::$function(values, valid, |value| closest.convert_f64(value) $(, $argument)*)
+            }
         }
     };
 }
@@ -173,6 +190,28 @@ macro_rules! second_run {
                 valid,
                 |value| value,
             ),
+            NumberRun::Decimal128(values, digits, valid) => {
+                let closest = ClosestFloat::new(digits);
+                nervix_simd_kernels::co_moments(
+                    $first,
+                    $first_valid,
+                    $first_value,
+                    values,
+                    valid,
+                    |value| closest.convert_i128(value),
+                )
+            }
+            NumberRun::Decimal256(values, digits, valid) => {
+                let closest = ClosestFloat::new(digits);
+                nervix_simd_kernels::co_moments(
+                    $first,
+                    $first_valid,
+                    $first_value,
+                    values,
+                    valid,
+                    |value| closest.convert_f64(value),
+                )
+            }
         }
     };
 }
@@ -210,6 +249,8 @@ impl NumberRun<'_> {
             Self::Float64(values, valid) => {
                 nervix_simd_kernels::min_max(values, valid).map(|(low, high)| (low.0, high.0))
             }
+            Self::Decimal128(values, _, valid) => ordered_extreme_offsets(values, valid),
+            Self::Decimal256(values, _, valid) => ordered_extreme_offsets(values, valid),
         }
     }
 
@@ -223,7 +264,7 @@ impl NumberRun<'_> {
             Self::Int32(values, valid) => nervix_simd_kernels::sum_integer(values, valid),
             Self::UInt64(values, valid) => nervix_simd_kernels::sum_u64(values, valid),
             Self::Int64(values, valid) => nervix_simd_kernels::sum_i64(values, valid),
-            Self::Float32(..) | Self::Float64(..) => {
+            Self::Float32(..) | Self::Float64(..) | Self::Decimal128(..) | Self::Decimal256(..) => {
                 None.verified("integer sums are chosen only for integer arguments")
             }
         }
@@ -267,6 +308,14 @@ impl NumberRun<'_> {
                 second_run!(values, valid, f64::from, second)
             }
             Self::Float64(values, valid) => second_run!(values, valid, |value| value, second),
+            Self::Decimal128(values, digits, valid) => {
+                let closest = ClosestFloat::new(digits);
+                second_run!(values, valid, |value| closest.convert_i128(value), second)
+            }
+            Self::Decimal256(values, digits, valid) => {
+                let closest = ClosestFloat::new(digits);
+                second_run!(values, valid, |value| closest.convert_f64(value), second)
+            }
         }
     }
 
@@ -285,6 +334,35 @@ impl NumberRun<'_> {
     }
 }
 
+fn ordered_extreme_offsets<T: Copy + Ord>(
+    values: &[T],
+    valid: RunValidity<'_>,
+) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, T, usize, T)> = None;
+    for (offset, &value) in values.iter().enumerate() {
+        if !valid.contains(offset) {
+            continue;
+        }
+        best = match best {
+            None => Some((offset, value, offset, value)),
+            Some((min_i, min_v, max_i, max_v)) => {
+                let (min_i, min_v) = if value < min_v {
+                    (offset, value)
+                } else {
+                    (min_i, min_v)
+                };
+                let (max_i, max_v) = if value > max_v {
+                    (offset, value)
+                } else {
+                    (max_i, max_v)
+                };
+                Some((min_i, min_v, max_i, max_v))
+            }
+        };
+    }
+    best.map(|(min_i, _, max_i, _)| (min_i, max_i))
+}
+
 const DOWNCAST: &str = "the arm matched the array's own data type";
 const NUMERIC_ARGUMENT: &str = "numeric structures compile only over numeric arguments, and every \
                                 argument column was checked against its compiled type";
@@ -293,17 +371,17 @@ const SAME_ARGUMENT_TYPE: &str = "keys of one demand argument share the type the
 
 impl ArgumentColumn {
     /// The bytes the reusable sketch key buffer starts with: the longest fixed-width key, one tag
-    /// byte and an eight-byte value, rounded up to the allocator's size class.
+    /// byte and a 32-byte 256-bit decimal unscaled value, rounded up to the allocator's size class.
     #[cfg_attr(
         nervix_lint,
         nervix::constant(
             fixed,
-            reason = "the longest fixed-width sketch key is one tag byte and an eight-byte value, \
-                      rounded up to the allocator's power-of-two size class"
+            reason = "the longest fixed-width sketch key is one tag byte and a 32-byte 256-bit \
+                      decimal value, rounded up to the allocator's power-of-two size class"
         )
     )]
     const FIXED_WIDTH_SKETCH_KEY_BYTES: usize =
-        (size_of::<u8>() + size_of::<u64>()).next_power_of_two();
+        (size_of::<u8>() + size_of::<i256>()).next_power_of_two();
 
     fn new(array: ArrayRef) -> Self {
         let values = match array.data_type() {
@@ -367,6 +445,30 @@ impl ArgumentColumn {
                     .verified(DOWNCAST)
                     .clone(),
             ),
+            ArrowDataType::Decimal128(_, _) => {
+                let digits = DecimalType::of_arrow(array.data_type())
+                    .verified("validated Arrow decimal columns hold valid precision and scale")
+                    .digits();
+                ArgumentValues::Decimal128(
+                    array
+                        .as_primitive_opt::<Decimal128Type>()
+                        .verified(DOWNCAST)
+                        .clone(),
+                    digits,
+                )
+            }
+            ArrowDataType::Decimal256(_, _) => {
+                let digits = DecimalType::of_arrow(array.data_type())
+                    .verified("validated Arrow decimal columns hold valid precision and scale")
+                    .digits();
+                ArgumentValues::Decimal256(
+                    array
+                        .as_primitive_opt::<Decimal256Type>()
+                        .verified(DOWNCAST)
+                        .clone(),
+                    digits,
+                )
+            }
             ArrowDataType::Boolean => {
                 ArgumentValues::Boolean(array.as_boolean_opt().verified(DOWNCAST).clone())
             }
@@ -431,6 +533,16 @@ impl ArgumentColumn {
             ArgumentValues::Float64(values) => {
                 Some(NumberRun::Float64(&values.values()[rows.clone()], valid))
             }
+            ArgumentValues::Decimal128(values, digits) => Some(NumberRun::Decimal128(
+                &values.values()[rows.clone()],
+                *digits,
+                valid,
+            )),
+            ArgumentValues::Decimal256(values, digits) => Some(NumberRun::Decimal256(
+                &values.values()[rows.clone()],
+                *digits,
+                valid,
+            )),
             ArgumentValues::Boolean(_)
             | ArgumentValues::Utf8(_)
             | ArgumentValues::Timestamp(_)
@@ -483,6 +595,54 @@ impl ArgumentColumn {
         self.array.is_valid(row)
     }
 
+    /// Adds every present decimal value in `rows` into `total`.
+    pub(super) fn admit_decimal_sum(&self, rows: std::ops::Range<usize>, total: &mut ExactTotal) {
+        let valid = self.validity(&rows);
+        match &self.values {
+            ArgumentValues::Decimal128(values, _) => {
+                let slice = &values.values()[rows];
+                for (offset, &value) in slice.iter().enumerate() {
+                    if valid.contains(offset) {
+                        total.add_i128(value);
+                    }
+                }
+            }
+            ArgumentValues::Decimal256(values, _) => {
+                let slice = &values.values()[rows];
+                for (offset, &value) in slice.iter().enumerate() {
+                    if valid.contains(offset) {
+                        total.add_i256(value);
+                    }
+                }
+            }
+            _ => None::<()>.verified("decimal sums are chosen only for decimal arguments"),
+        }
+    }
+
+    /// Subtracts every present decimal value in `rows` from `total`.
+    pub(super) fn retract_decimal_sum(&self, rows: std::ops::Range<usize>, total: &mut ExactTotal) {
+        let valid = self.validity(&rows);
+        match &self.values {
+            ArgumentValues::Decimal128(values, _) => {
+                let slice = &values.values()[rows];
+                for (offset, &value) in slice.iter().enumerate() {
+                    if valid.contains(offset) {
+                        total.sub_i128(value);
+                    }
+                }
+            }
+            ArgumentValues::Decimal256(values, _) => {
+                let slice = &values.values()[rows];
+                for (offset, &value) in slice.iter().enumerate() {
+                    if valid.contains(offset) {
+                        total.sub_i256(value);
+                    }
+                }
+            }
+            _ => None::<()>.verified("decimal sums are chosen only for decimal arguments"),
+        }
+    }
+
     /// The present numeric value at `row`, converted to the nearest F64.
     pub(super) fn number_at(&self, row: usize) -> Option<f64> {
         if self.array.is_null(row) {
@@ -499,6 +659,12 @@ impl ArgumentColumn {
             ArgumentValues::Int64(values) => Some(values.value(row).approx_into()),
             ArgumentValues::Float32(values) => Some(f64::from(values.value(row))),
             ArgumentValues::Float64(values) => Some(values.value(row)),
+            ArgumentValues::Decimal128(values, digits) => {
+                Some(ClosestFloat::new(*digits).convert_i128(values.value(row)))
+            }
+            ArgumentValues::Decimal256(values, digits) => {
+                Some(ClosestFloat::new(*digits).convert_f64(values.value(row)))
+            }
             ArgumentValues::Boolean(_)
             | ArgumentValues::Utf8(_)
             | ArgumentValues::Timestamp(_)
@@ -558,6 +724,12 @@ impl ArgumentColumn {
             }
             (ArgumentValues::Float64(left), ArgumentValues::Float64(right)) => {
                 Some(OrderedFloat(left.value(row)).cmp(&OrderedFloat(right.value(other_row))))
+            }
+            (ArgumentValues::Decimal128(left, _), ArgumentValues::Decimal128(right, _)) => {
+                Some(left.value(row).cmp(&right.value(other_row)))
+            }
+            (ArgumentValues::Decimal256(left, _), ArgumentValues::Decimal256(right, _)) => {
+                Some(left.value(row).cmp(&right.value(other_row)))
             }
             (ArgumentValues::Boolean(left), ArgumentValues::Boolean(right)) => {
                 Some(left.value(row).cmp(&right.value(other_row)))
@@ -666,6 +838,14 @@ impl ArgumentColumn {
                 key.push(14);
                 key.extend_from_slice(&values.value(row).to_le_bytes());
             }
+            ArgumentValues::Decimal128(values, _) => {
+                key.push(15);
+                key.extend_from_slice(&values.value(row).to_le_bytes());
+            }
+            ArgumentValues::Decimal256(values, _) => {
+                key.push(16);
+                key.extend_from_slice(&values.value(row).to_le_bytes());
+            }
             ArgumentValues::Passthrough => return None,
         }
         Some(key)
@@ -762,6 +942,12 @@ impl ArgumentColumn {
             }
             ArgumentValues::Duration(values) => {
                 fixed_keys!(values, 14, |value: i64| value.to_le_bytes())
+            }
+            ArgumentValues::Decimal128(values, _) => {
+                fixed_keys!(values, 15, |value: i128| value.to_le_bytes())
+            }
+            ArgumentValues::Decimal256(values, _) => {
+                fixed_keys!(values, 16, |value: i256| value.to_le_bytes())
             }
             ArgumentValues::Passthrough => {}
         }
@@ -1144,6 +1330,18 @@ mod sketch_key_tests {
             StdArc::new(Int64Array::from(vec![Some(1), None, Some(3)])),
             StdArc::new(Float32Array::from(vec![Some(1.0), None, Some(3.0)])),
             StdArc::new(Float64Array::from(vec![Some(1.0), None, Some(3.0)])),
+            StdArc::new(
+                Decimal128Array::from(vec![Some(100), None, Some(300)])
+                    .with_data_type(ArrowDataType::Decimal128(10, 2)),
+            ),
+            StdArc::new(
+                Decimal256Array::from(vec![
+                    Some(i256::from_i128(10_000)),
+                    None,
+                    Some(i256::from_i128(30_000)),
+                ])
+                .with_data_type(ArrowDataType::Decimal256(40, 4)),
+            ),
         ];
         let columns = arrays
             .into_iter()

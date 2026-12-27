@@ -235,6 +235,8 @@ fn current_guest_state(
 pub(super) struct HolderKeyRequest {
     /// The epoch the claimant claims in; a holder in another epoch is not ready for it.
     pub(super) epoch: PartitionEpochNumber,
+    /// The partition unit asking for the key.
+    pub(super) claimant: Unit,
     pub(super) key: Option<BranchKey>,
     pub(super) step: HolderStep,
 }
@@ -1574,37 +1576,6 @@ impl ProcessorPartitionMoves {
         }
     }
 
-    /// Whether the branch of `key` in `slot` stays in this unit although a claimant takes `step` for
-    /// it. A branch that runs is then the unit's own, so no further claimant finds it; one the unit
-    /// released earlier stays listed until input or an offer of the key resumes it.
-    fn keeps_branch(
-        &mut self,
-        context: &ProcessorRuntimeContext,
-        instances: &ProcessorBranches,
-        key: &Option<BranchKey>,
-        slot: &ProcessorBranchSlot,
-        step: PartitionClaimStep,
-    ) -> bool {
-        let (Some(branch), Some(incarnation)) = (key, instances.incarnation_of(key)) else {
-            return false;
-        };
-        let kept = self.holdings.keeps(
-            &context.runtime_handle,
-            &context.domain,
-            &self.transition,
-            branch,
-            HeldCopy::Branch(incarnation),
-            step,
-        );
-        // Input of the key that waits here confirms it once it is located.
-        let unconfirmed = self.holdings.needs_confirmation(key) && !self.claimant.is_moving(branch);
-        if kept && unconfirmed && slot.live().is_some() {
-            self.holdings.confirmed_here(key);
-            self.publish();
-        }
-        kept
-    }
-
     /// Settles the claims that installed their keys' branches, for a unit that ends once its stored
     /// lifecycle names them, and returns the input they parked, in the order each key's input must
     /// be delivered.
@@ -1665,7 +1636,9 @@ impl ProcessorPartitionMoves {
         let mut released = Vec::new();
         match self.claimant.located(key, holder) {
             CatalogResolution::Begin { key, inputs } => {
-                self.holdings.confirmed_here(&Some(key.clone()));
+                if self.confirms_located(&key, &inputs) {
+                    self.holdings.confirmed_here(&Some(key.clone()));
+                }
                 released.extend(inputs);
                 self.spawn_outdated_forgets(runtime, domain, instances, key, outdated);
                 TakenOffer::keep(offer);
@@ -2283,13 +2256,17 @@ pub(super) fn begin_holder_step(
     let stays = match slot.as_ref() {
         ProcessorBranchSlot::Changing { .. } => false,
         ProcessorBranchSlot::Live(_) if moves.is_replacing(&request.key) => false,
-        _ => moves.keeps_branch(
-            context,
-            instances,
-            &request.key,
-            slot.as_ref(),
-            request.step.kind(),
-        ),
+        _ => {
+            let live = slot.live().is_some();
+            moves.keeps_branch(
+                context,
+                instances,
+                request.claimant,
+                &request.key,
+                live,
+                request.step.kind(),
+            )
+        }
     };
     if stays {
         return nothing_to_take(moves, instances, request.step);

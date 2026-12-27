@@ -50,8 +50,13 @@ public final class InspectionTests {
             assertNull(refused, () -> "revision " + Long.toUnsignedString(refused.revision())
                 + ", domain " + refused.domain() + ": " + refused.reason());
             assertNotNull(status.loadedRevision());
+            for (var unit : status.underReplicatedUnits()) {
+                fail("unexpected under-replicated unit " + unit.domain() + " " + unit.entityKind() + " " + unit.entity()
+                    + " " + unit.unitKind() + " " + unit.unitIndex() + " " + unit.replicas() + "/" + unit.requestedReplicas());
+            }
+            assertTrue(status.underReplicatedUnits().isEmpty());
             assertEquals("{\"node\":\"" + status.node() + "\",\"graphs\":{\"loaded_revision\":"
-                + Long.toUnsignedString(status.loadedRevision()) + ",\"refused\":null}}", status.json());
+                + Long.toUnsignedString(status.loadedRevision()) + ",\"refused\":null},\"under_replicated_units\":[]}", status.json());
             // ANCHOR_END: cluster_status
             assertTrue(message.contains("- node=" + status.node() + " loaded_revision=" + Long.toUnsignedString(status.loadedRevision())));
             try (var outcome = session.command("DESCRIBE LICENSE;", cancel)) {
