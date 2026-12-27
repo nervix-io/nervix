@@ -89,6 +89,7 @@ impl HoldingNode {
         let request = PartitionTransitionRequest::Forget {
             subject: self.subject.clone(),
             keys: keys.clone(),
+            confirmation: nervix_interconnect::PartitionForgetConfirmation::Replicated,
         };
         let answer = self.runtime.answer_partition_transition(request).await;
         if answer.is_ok() {

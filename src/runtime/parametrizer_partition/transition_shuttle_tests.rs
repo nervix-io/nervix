@@ -143,6 +143,7 @@ fn a_leaving_partition_answers_its_claimant(
             .answer_partition_transition(PartitionTransitionRequest::Forget {
                 subject,
                 keys: vec![PartitionCatalogKey::from(&key)],
+                confirmation: nervix_interconnect::PartitionForgetConfirmation::Replicated,
             })
             .await;
         assert_eq!(forgotten, Ok(PartitionTransitionAnswer::Forgotten));
@@ -233,8 +234,12 @@ fn shuttle_a_claim_never_takes_the_branch_an_older_record_got() {
                 nervix_primitives::task::spawn(async move {
                     for step in [
                         PartitionClaimStep::Release,
-                        PartitionClaimStep::Forget,
-                        PartitionClaimStep::Forget,
+                        PartitionClaimStep::Forget(
+                            nervix_interconnect::PartitionForgetConfirmation::Replicated,
+                        ),
+                        PartitionClaimStep::Forget(
+                            nervix_interconnect::PartitionForgetConfirmation::Replicated,
+                        ),
                     ] {
                         let mut guard = service.owner.lock().await;
                         let owner = guard.as_mut().assured(OWNED);
@@ -242,7 +247,7 @@ fn shuttle_a_claim_never_takes_the_branch_an_older_record_got() {
                             PartitionClaimStep::Release => {
                                 owner.release(&claimed, Unit::partition(5));
                             }
-                            PartitionClaimStep::Forget => {
+                            PartitionClaimStep::Forget(_) => {
                                 owner.forget(&claimed);
                             }
                         }

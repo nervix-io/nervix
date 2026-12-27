@@ -684,6 +684,7 @@ async fn a_third_partition_cannot_take_or_forget_a_branch_that_belongs_to_the_se
         .answer_partition_transition(PartitionTransitionRequest::Forget {
             subject: third_subject.clone(),
             keys: vec![PartitionCatalogKey::from(&former.beta)],
+            confirmation: nervix_interconnect::PartitionForgetConfirmation::Replicated,
         })
         .await
         .expect("the holder answers the third partition's forget");

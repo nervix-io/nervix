@@ -4509,6 +4509,9 @@ it in. Its key is `(domain, entity, epoch, branch key)`.
    its transport partition while a claimant replica is unavailable: the claimant asks once its own
    node stored the key. The holder keeps the removal in its published holdings until its assigned
    replicas store it, while the older record continues after the holder saves the local removal.
+   The request names which confirmation its caller needs: the local save for the older record, or
+   that save and replica confirmation for settling a claim. The local answer leaves the removed key
+   published until the replica confirmation arrives.
    The partition's maintenance also watches that saved removal, so it clears the published
    holding after replica confirmation even if the claimant no longer owes another forget.
    A processor claimant begins to wait for its replicas once its lifecycle is persisted, a
@@ -4525,8 +4528,9 @@ it in. Its key is `(domain, entity, epoch, branch key)`.
    one save of a materialized claimant stored, or the keys that a restarted processor claimant still
    has to have forgotten and that its replicas have. A holder [frozen for a planned
    move](#a-planned-move-of-a-holder-keeps-its-released-keys) refuses it. Otherwise the holder drops
-   the slots or the rows and the keys' state, and confirms the request once its own node has stored
-   that and its assigned replicas have confirmed it; [Confirming a forget](#confirming-a-forget)
+   the slots or the rows and the keys' state. It confirms a transition-settling request once its
+   own node and assigned replicas have stored the removal; an older-input request only needs the
+   local save. [Confirming a forget](#confirming-a-forget)
    describes that save and offer.
 
 Release and forget are idempotent, and the holder keeps a released key's state until it is told to

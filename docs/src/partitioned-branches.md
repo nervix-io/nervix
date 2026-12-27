@@ -597,9 +597,10 @@ Keys then move one at a time, when they are needed:
   holder to **forget** the key. In an ordinary claim, this also protects the key when the claimant's
   server is lost for good right after the move. A graph node that has a key's state already keeps
   it as well when only the server of the key's parametrizer partition is lost: the partition takes
-  the key over again from its former partition. The holder confirms that it forgot the key only
-  once its own node and assigned replicas have stored the removal, so a promoted replica never
-  resumes an outdated copy that nobody asks for any more. The holder offers that removal promptly,
+  the key over again from its former partition. An older record waiting at the holder can continue
+  once that holder stores the removal locally. Settling the claim waits until the holder and its
+  assigned replicas have stored it, so a promoted replica never resumes an outdated copy that
+  nobody asks for any more. The holder offers that removal promptly,
   before its next regular save. A holder that is itself being moved to another node forgets no key
   until that move is over.
   If the claimant already has an outdated copy of the key, it first saves the removal of that copy

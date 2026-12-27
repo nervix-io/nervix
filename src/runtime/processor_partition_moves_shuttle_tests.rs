@@ -958,6 +958,7 @@ impl HoldingUnit {
         let request = PartitionTransitionRequest::Forget {
             subject: self.claim(),
             keys: named.clone(),
+            confirmation: nervix_interconnect::PartitionForgetConfirmation::Replicated,
         };
         let runtime = self.moving.context.runtime_handle.clone();
         let stored = Arc::clone(&self.stored);

@@ -38,10 +38,10 @@ use imbl::{GenericOrdMap, shared_ptr::DefaultSharedPtr};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_interconnect::{
     AwaitedUnitHoldings, ChangedUnitHoldings, PartitionCatalogKey, PartitionCatalogShard,
-    PartitionClaimSubject, PartitionHoldingsAwaitedRequest, PartitionHoldingsAwaitedResponse,
-    PartitionReleaseTime, PartitionTransitionAnswer, PartitionTransitionDrainStatus,
-    PartitionTransitionRequest, RemoteOperationFailure, RemoteOperationSubject,
-    UnitHoldingsRevision, UnitPartitionHoldings,
+    PartitionClaimSubject, PartitionForgetConfirmation, PartitionHoldingsAwaitedRequest,
+    PartitionHoldingsAwaitedResponse, PartitionReleaseTime, PartitionTransitionAnswer,
+    PartitionTransitionDrainStatus, PartitionTransitionRequest, RemoteOperationFailure,
+    RemoteOperationSubject, UnitHoldingsRevision, UnitPartitionHoldings,
 };
 use nervix_models::{
     BranchKeyFingerprint, DomainName, DomainNodeUnitRef, HolderStart, ModelKind, NodeUnitRef,
@@ -876,7 +876,7 @@ impl HoldingsTracker {
             Ok(None) => return HeldCopyDisposition::ForClaimant,
             Err(_) => {
                 return match claim.step {
-                    PartitionClaimStep::Forget => HeldCopyDisposition::KeptForAnother,
+                    PartitionClaimStep::Forget(_) => HeldCopyDisposition::KeptForAnother,
                     PartitionClaimStep::Release => HeldCopyDisposition::ForClaimant,
                 };
             }
@@ -1198,8 +1198,13 @@ impl Runtime {
             PartitionTransitionRequest::Release { subject, key, time } => {
                 self.answer_partition_release(&subject, key, time).await
             }
-            PartitionTransitionRequest::Forget { subject, keys } => {
-                self.answer_partition_forget(&subject, keys).await
+            PartitionTransitionRequest::Forget {
+                subject,
+                keys,
+                confirmation,
+            } => {
+                self.answer_partition_forget(&subject, keys, confirmation)
+                    .await
             }
             PartitionTransitionRequest::Takeover { subject, key } => {
                 let key = claimed_key(&subject, key)?;
@@ -1248,7 +1253,7 @@ impl Runtime {
     }
 
     /// Asks the owner of the holding unit `subject` names to forget every key of `keys`, and
-    /// returns once the unit and its assigned replicas store that it gave all of them away.
+    /// returns after the local save or after its assigned replicas save too, as requested.
     ///
     /// The unit forgets the keys in memory at once and hands back the wait for the store, which
     /// this request waits out by itself, so the unit's loop goes on meanwhile. A unit that ends
@@ -1257,6 +1262,7 @@ impl Runtime {
         &self,
         subject: &PartitionClaimSubject,
         keys: Vec<PartitionCatalogKey>,
+        confirmation: PartitionForgetConfirmation,
     ) -> Result<PartitionTransitionAnswer, RemoteOperationFailure> {
         match subject.entity.kind {
             ModelKind::Parametrizer => {
@@ -1267,7 +1273,7 @@ impl Runtime {
                     self.answer_parametrizer_partition_claim(
                         subject,
                         key,
-                        PartitionClaimStep::Forget,
+                        PartitionClaimStep::Forget(confirmation),
                     )
                     .await?;
                 }
@@ -1285,8 +1291,11 @@ impl Runtime {
                 })
                 .await?;
                 let revision = stored.revision();
-                if self.inner.state_store.is_some() && !stored.reached().await {
+                if !stored.reached().await {
                     return Err(RemoteOperationFailure::not_ready(subject.operation()));
+                }
+                if confirmation == PartitionForgetConfirmation::Stored {
+                    return Ok(PartitionTransitionAnswer::Forgotten);
                 }
                 let held = match placement {
                     Some(placement) => {
@@ -1310,7 +1319,7 @@ impl Runtime {
                 }
             }
             _ => {
-                self.answer_processor_partition_forget(subject, keys)
+                self.answer_processor_partition_forget(subject, keys, confirmation)
                     .await?;
             }
         }
@@ -1325,6 +1334,7 @@ impl Runtime {
         &self,
         subject: &PartitionClaimSubject,
         keys: Vec<PartitionCatalogKey>,
+        confirmation: PartitionForgetConfirmation,
     ) -> Result<(), RemoteOperationFailure> {
         let placement = self.holder_state_placement(subject, RuntimeStateKind::BranchLru)?;
         let holder = self.asked_processor(subject, subject.holder)?;
@@ -1339,7 +1349,7 @@ impl Runtime {
         for stored in forgotten {
             nervix_primitives::task::consume_budget().await;
             let waiting_for = stored.revision();
-            if self.inner.state_store.is_some() && !stored.reached().await {
+            if !stored.reached().await {
                 return Err(RemoteOperationFailure::not_ready(subject.operation()));
             }
             revision = Some(match revision {
@@ -1350,9 +1360,11 @@ impl Runtime {
         let Some(revision) = revision else {
             return Ok(());
         };
-        if subject.holder == subject.claimant {
-            // This is the claimant ending its own outdated copy. Its new branch will withdraw
-            // the old publication; the previous holder keeps the newer copy until then.
+        if subject.holder == subject.claimant || confirmation == PartitionForgetConfirmation::Stored
+        {
+            // The claimant's own outdated copy cannot wait for its replica before installing the
+            // newer branch. An older input also needs only this save; the former holder remains
+            // published until its replicas store the removal.
             return Ok(());
         }
         let held = match placement {

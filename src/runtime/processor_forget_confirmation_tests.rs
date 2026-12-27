@@ -234,6 +234,7 @@ impl Holder {
         self.ask(PartitionTransitionRequest::Forget {
             subject: self.unit.subject(),
             keys: named,
+            confirmation: nervix_interconnect::PartitionForgetConfirmation::Replicated,
         })
     }
 

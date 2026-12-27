@@ -257,7 +257,9 @@ impl HolderStep {
     fn kind(&self) -> PartitionClaimStep {
         match self {
             Self::Release { .. } => PartitionClaimStep::Release,
-            Self::Forget(_) => PartitionClaimStep::Forget,
+            Self::Forget(_) => PartitionClaimStep::Forget(
+                nervix_interconnect::PartitionForgetConfirmation::Replicated,
+            ),
         }
     }
 }

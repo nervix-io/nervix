@@ -40,9 +40,10 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::Executor;
 use nervix_interconnect::{
     BranchClaimRequest, InterconnectRequest, KeyTakeover, PartitionCatalogKey,
-    PartitionClaimOutcome, PartitionClaimSubject, PartitionReleaseTime, PartitionTransitionAnswer,
-    PartitionTransitionRequest, PartitionTransitionResponse, ProcessorClaimRequest,
-    ProcessorForgetRequest, RemoteOperationFailure, RequestError, RetryEnd, StateClaimRequest,
+    PartitionClaimOutcome, PartitionClaimSubject, PartitionForgetConfirmation,
+    PartitionReleaseTime, PartitionTransitionAnswer, PartitionTransitionRequest,
+    PartitionTransitionResponse, ProcessorClaimRequest, ProcessorForgetRequest,
+    RemoteOperationFailure, RequestError, RetryEnd, StateClaimRequest,
 };
 use nervix_models::{
     BranchKeyFingerprint, ClusterNodeName, DomainName, DomainNodeUnitRef, InheritedPartitionOrigin,
@@ -1414,8 +1415,8 @@ impl Runtime {
         Some(())
     }
 
-    /// Asks the holder `subject` names to forget the keys of `page`, and returns once the holder's
-    /// node has stored that the unit gave all of them away. `awaited_by` says what goes on then.
+    /// Asks the holder `subject` names to forget the keys of `page`. Input waiting for its former
+    /// copy continues after the holder's local save; transition settlement waits for replicas.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1433,6 +1434,12 @@ impl Runtime {
         let request = PartitionTransitionRequest::Forget {
             subject: subject.clone(),
             keys: page.keys.clone(),
+            confirmation: match awaited_by {
+                ForgetAwaitedBy::HolderInput => PartitionForgetConfirmation::Stored,
+                ForgetAwaitedBy::Claim | ForgetAwaitedBy::Transition => {
+                    PartitionForgetConfirmation::Replicated
+                }
+            },
         };
         let kind = ClaimRequestKind::forgetting(&subject.entity, awaited_by);
         match self.send_partition_request(request, kind).await? {
@@ -1513,8 +1520,8 @@ impl Runtime {
         if awaited_by == ForgetAwaitedBy::HolderInput {
             // An older record of a grown topic waits in the holder until the holder drops this
             // copy, and holds up everything behind it on that external partition. The claimant's
-            // own node has stored the key by now. The holder confirms its removal only after its
-            // own assigned replicas stored it, so this step waits for no claimant replica.
+            // own node has stored the key by now. This input waits only for the holder's local
+            // save; the holder keeps the removal published until its own replicas store it.
             return self
                 .forget_held_keys(subject, page, &HeldBy::Nobody, awaited_by, ended)
                 .await

@@ -193,7 +193,9 @@ impl Runtime {
             return Err(RemoteOperationFailure::not_ready(subject));
         };
         let Some(transition) = owner.transition.as_mut() else {
-            return Err(RemoteOperationFailure::not_ready(subject));
+            // The partition already retired this transition while the replica wait ran. Its
+            // claimant no longer needs a pending holding from this owner.
+            return Ok(());
         };
         if transition.start() != forgotten.start || !self.is_still_held(&held) {
             return Err(RemoteOperationFailure::not_ready(subject));

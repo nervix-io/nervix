@@ -365,6 +365,7 @@ impl ChangingRelay {
         let request = PartitionTransitionRequest::Forget {
             subject: self.claim(holder, claimant),
             keys: vec![PartitionCatalogKey::from(&key)],
+            confirmation: nervix_interconnect::PartitionForgetConfirmation::Replicated,
         };
         assert_eq!(
             self.runtime.answer_partition_transition(request).await,

@@ -177,6 +177,16 @@ pub struct UnitPartitionHoldings {
     pub counts: UnitPartitionCounts,
 }
 
+/// How far a holder must save a forgotten key before answering its claimant.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum PartitionForgetConfirmation {
+    /// The holder stored the removal locally so an older input can continue. Its published
+    /// holdings still name the key until its assigned replicas confirm the removal.
+    Stored,
+    /// The holder and every assigned replica stored the removal, so the transition can settle.
+    Replicated,
+}
+
 /// What the owner of one of two units is asked about the keys that move between them during a
 /// parametrizer's partition transition. The claimant asks the holder, except for
 /// [`Self::Takeover`], which the claimant is asked. What the units hold, and what waits for the
@@ -198,12 +208,13 @@ pub enum PartitionTransitionRequest {
         time: PartitionReleaseTime,
     },
     /// Forget keys at their holding unit, once the claimant has stored what it installed of each.
-    /// The holder confirms all of them at once, and only when its own node has stored that it
-    /// gave them away, so no restart of it brings back a key whose forget it confirmed. One save
-    /// there can serve every key of a request, which is why a request can name several.
+    /// One save there can serve every key of a request, which is why a request can name several.
+    /// The confirmation says whether an older input may continue after the local save or the
+    /// claimant must wait until the holder's replicas also save the removal.
     Forget {
         subject: PartitionClaimSubject,
         keys: Vec<PartitionCatalogKey>,
+        confirmation: PartitionForgetConfirmation,
     },
     /// The keys one holding unit holds that land in the claimant's unit, after the cursor a
     /// previous page returned.
@@ -654,6 +665,12 @@ mod properties {
                 PartitionTransitionRequest::Forget {
                     subject: self.subject(),
                     keys: self.named_keys(),
+                    confirmation: PartitionForgetConfirmation::Replicated,
+                },
+                PartitionTransitionRequest::Forget {
+                    subject: self.subject(),
+                    keys: self.named_keys(),
+                    confirmation: PartitionForgetConfirmation::Stored,
                 },
                 PartitionTransitionRequest::CatalogShard {
                     subject: self.subject(),

@@ -134,14 +134,14 @@ pub use operation::{RemoteOperationFailure, RemoteOperationFailureKind, RemoteOp
 pub use partition_transition::{
     AwaitedUnitHoldings, BranchClaimRequest, ChangedUnitHoldings, KeyTakeover, PartitionCatalogKey,
     PartitionCatalogShard, PartitionClaimOutcome, PartitionClaimSubject,
-    PartitionHoldingsAwaitedRequest, PartitionHoldingsAwaitedResponse, PartitionHoldingsRequest,
-    PartitionHoldingsResponse, PartitionKeyDemandRequest, PartitionKeyDemandResponse,
-    PartitionKeyLocation, PartitionKeyOfferEnd, PartitionKeyOfferRequest,
-    PartitionKeyOfferResponse, PartitionReleaseTime, PartitionTransitionAnswer,
-    PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PartitionTransitionRequest,
-    PartitionTransitionResponse, ProcessorClaimRequest, ProcessorForgetRequest, ReleasedBranch,
-    ReleasedCheckpoint, ReleasedKey, ReleasedRow, StateClaimRequest, UnitHoldingsRevision,
-    UnitPartitionHoldings,
+    PartitionForgetConfirmation, PartitionHoldingsAwaitedRequest, PartitionHoldingsAwaitedResponse,
+    PartitionHoldingsRequest, PartitionHoldingsResponse, PartitionKeyDemandRequest,
+    PartitionKeyDemandResponse, PartitionKeyLocation, PartitionKeyOfferEnd,
+    PartitionKeyOfferRequest, PartitionKeyOfferResponse, PartitionReleaseTime,
+    PartitionTransitionAnswer, PartitionTransitionDrainRequest, PartitionTransitionDrainStatus,
+    PartitionTransitionRequest, PartitionTransitionResponse, ProcessorClaimRequest,
+    ProcessorForgetRequest, ReleasedBranch, ReleasedCheckpoint, ReleasedKey, ReleasedRow,
+    StateClaimRequest, UnitHoldingsRevision, UnitPartitionHoldings,
 };
 pub use peer_resolver::PeerResolver;
 pub use peer_target::PeerTarget;

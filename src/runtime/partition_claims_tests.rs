@@ -205,6 +205,7 @@ async fn every_kind_of_step_reaches_the_holders_node_as_its_own_request() {
         let step = PartitionTransitionRequest::Forget {
             subject: subject.clone(),
             keys: Vec::new(),
+            confirmation: nervix_interconnect::PartitionForgetConfirmation::Replicated,
         };
         let answer = nodes
             .owner

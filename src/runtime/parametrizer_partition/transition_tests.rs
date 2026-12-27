@@ -775,6 +775,7 @@ impl KeyToMove {
         PartitionTransitionRequest::Forget {
             subject: self.claim_subject(),
             keys: vec![PartitionCatalogKey::from(&self.key)],
+            confirmation: nervix_interconnect::PartitionForgetConfirmation::Replicated,
         }
     }
 
@@ -1056,6 +1057,7 @@ async fn an_owner_that_ended_its_transition_holds_nothing_for_a_late_claimant() 
             .ask(PartitionTransitionRequest::Forget {
                 subject,
                 keys: vec![PartitionCatalogKey::from(&demanded)],
+                confirmation: nervix_interconnect::PartitionForgetConfirmation::Replicated,
             })
             .await;
         assert_eq!(forgotten, Ok(PartitionTransitionAnswer::Forgotten));

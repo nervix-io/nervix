@@ -238,6 +238,7 @@ impl StoredHolder {
         let request = PartitionTransitionRequest::Forget {
             subject: self.subject.clone(),
             keys,
+            confirmation: nervix_interconnect::PartitionForgetConfirmation::Replicated,
         };
         let runtime = self.runtime.clone();
         spawn(async move { runtime.answer_partition_transition(request).await })

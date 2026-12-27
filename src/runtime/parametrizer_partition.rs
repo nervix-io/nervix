@@ -116,7 +116,7 @@ pub(super) enum PartitionClaimStep {
     /// Drain the key's branch and describe its lifetime, which the holder keeps until the forget.
     Release,
     /// Drop the key, whose lifetime the claimant has stored.
-    Forget,
+    Forget(nervix_interconnect::PartitionForgetConfirmation),
 }
 
 /// The only mutable branch registry for one scheduled partition. Its value is unit because the
@@ -2591,7 +2591,7 @@ impl Runtime {
                 PartitionClaimStep::Release => {
                     PartitionTransitionAnswer::Claim(PartitionClaimOutcome::NotHeld)
                 }
-                PartitionClaimStep::Forget => PartitionTransitionAnswer::Forgotten,
+                PartitionClaimStep::Forget(_) => PartitionTransitionAnswer::Forgotten,
             });
         };
         if transition.unit.epoch != subject.epoch || !owner.may_give(&key, subject.claimant) {
@@ -2611,11 +2611,13 @@ impl Runtime {
                 }
                 Ok(PartitionTransitionAnswer::Claim(outcome))
             }
-            PartitionClaimStep::Forget => {
+            PartitionClaimStep::Forget(confirmation) => {
                 let forgotten = self.forget_moved_key(&service, owner, &key).await?;
                 drop(installed);
-                self.confirm_parametrizer_forget(&service, forgotten)
-                    .await?;
+                if confirmation == nervix_interconnect::PartitionForgetConfirmation::Replicated {
+                    self.confirm_parametrizer_forget(&service, forgotten)
+                        .await?;
+                }
                 Ok(PartitionTransitionAnswer::Forgotten)
             }
         }

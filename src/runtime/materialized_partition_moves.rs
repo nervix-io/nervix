@@ -1438,7 +1438,15 @@ impl MaterializedPartitionMoves {
                 RemoteOperationFailure::failed(self.operation(), format!("{error:#}"))
             })?;
             self.require_moving(&key)?;
-            if self.keeps(runtime, state, claimant, &key, PartitionClaimStep::Forget)? {
+            if self.keeps(
+                runtime,
+                state,
+                claimant,
+                &key,
+                PartitionClaimStep::Forget(
+                    nervix_interconnect::PartitionForgetConfirmation::Replicated,
+                ),
+            )? {
                 continue;
             }
             state.forget_key(&key).map_err(|error| {

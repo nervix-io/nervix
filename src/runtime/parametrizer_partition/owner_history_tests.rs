@@ -540,7 +540,10 @@ async fn a_replaced_partition_answers_no_claim_of_its_keys() {
     partition.learn_owner(OTHER, LATER_HISTORY);
     partition.keep_new_owners_registry(&["alpha", "beta"]);
     for _ in 0..2 {
-        let forgotten = answer(PartitionClaimStep::Forget).await;
+        let forgotten = answer(PartitionClaimStep::Forget(
+            nervix_interconnect::PartitionForgetConfirmation::Replicated,
+        ))
+        .await;
         assert!(
             matches!(forgotten, Err(RemoteOperationFailure::NotReady { .. })),
             "the claimant asks the key's present owner, found {forgotten:?}"

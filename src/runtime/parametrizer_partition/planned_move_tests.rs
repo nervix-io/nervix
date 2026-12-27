@@ -2666,7 +2666,14 @@ async fn a_partition_forgets_no_key_once_its_registry_was_copied_for_a_move() {
         .expect("the partition releases the key before the move");
     let copied = planned.copy().await;
 
-    let answered = planned.claim(&moved, PartitionClaimStep::Forget).await;
+    let answered = planned
+        .claim(
+            &moved,
+            PartitionClaimStep::Forget(
+                nervix_interconnect::PartitionForgetConfirmation::Replicated,
+            ),
+        )
+        .await;
     assert_eq!(
         Registry::of(&holder).await,
         copied,
@@ -2678,7 +2685,14 @@ async fn a_partition_forgets_no_key_once_its_registry_was_copied_for_a_move() {
     );
 
     planned.give_up().await;
-    let forgotten = planned.claim(&moved, PartitionClaimStep::Forget).await;
+    let forgotten = planned
+        .claim(
+            &moved,
+            PartitionClaimStep::Forget(
+                nervix_interconnect::PartitionForgetConfirmation::Replicated,
+            ),
+        )
+        .await;
     assert!(
         matches!(forgotten, Ok(PartitionTransitionAnswer::Forgotten)),
         "the owner that stays forgets the key: {forgotten:?}"
