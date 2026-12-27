@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 
-# Starts a node of the node-settings scenarios in place of the image's own command, inside the node's
-# container: node-launch.sh SETTINGS_FILE SERVER. Every line of SETTINGS_FILE is one
+# Starts a node whose settings the controller chooses in place of the image's own command, inside the
+# node's container: node-launch.sh SETTINGS_FILE SERVER. Every line of SETTINGS_FILE is one
 # NERVIX_NAME=VALUE assignment that replaces the deployment's value of that environment setting for
 # this process only, and an empty or absent file starts the server with the deployment's settings.
 # The controller rewrites the file only while the node is stopped, so each start of the same

@@ -1,0 +1,12 @@
+{
+  "emulator": {
+    "repository": "ghcr.io/goccy/bigquery-emulator",
+    "tag": "0.8.1",
+    "digest": "sha256:f4e428d265a93dc5ce36c294e1c584c7c9b384117d47ab8ddbb63d8d50b7f393"
+  },
+  "proxy": {
+    "repository": "nginx",
+    "tag": "1.27-alpine",
+    "digest": "sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10"
+  }
+}

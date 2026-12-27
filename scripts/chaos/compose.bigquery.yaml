@@ -1,0 +1,39 @@
+# Opt in when a packaged-image run needs the local BigQuery fixture.
+x-bigquery-labels: &bigquery-labels
+  io.nervix.chaos.run: ${CHAOS_RUN_ID:?CHAOS_RUN_ID is required}
+  io.nervix.chaos.role: bigquery-fixture
+
+services:
+  bigquery-emulator:
+    image: ${CHAOS_BIGQUERY_EMULATOR_IMAGE:?load the BigQuery image pins first}
+    profiles: [bigquery]
+    command: [--project, nervix-test]
+    labels: *bigquery-labels
+    networks:
+      - bigquery-private
+
+  bigquery:
+    image: ${CHAOS_BIGQUERY_PROXY_IMAGE:?load the BigQuery image pins first}
+    profiles: [bigquery]
+    depends_on: [bigquery-emulator]
+    labels: *bigquery-labels
+    ports:
+      - target: 9050
+        published: "0"
+        host_ip: 127.0.0.1
+      - target: 9060
+        published: "0"
+        host_ip: 127.0.0.1
+    volumes:
+      - ${CHAOS_BIGQUERY_FILES:?load the BigQuery fixture first}/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${CHAOS_BIGQUERY_TLS_DIR:?issue the BigQuery fixture certificate first}/node.pem:/etc/nginx/certs/node.pem:ro
+      - ${CHAOS_BIGQUERY_TLS_DIR:?issue the BigQuery fixture certificate first}/node-key.pem:/etc/nginx/certs/node-key.pem:ro
+    networks:
+      - bigquery-private
+      - chaos
+
+networks:
+  bigquery-private:
+    internal: true
+    labels: *bigquery-labels
+  chaos: {}
