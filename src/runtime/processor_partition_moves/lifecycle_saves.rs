@@ -19,7 +19,6 @@
     )
 )]
 
-use error_stack::ResultExt as _;
 use nervix_models::DomainName;
 use tracing::debug;
 
