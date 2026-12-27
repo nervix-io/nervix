@@ -5096,6 +5096,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/nervix-vm/src/runtime/__fuzz__/runtime__list_total_tests__bolero_decimal_list_totals_and_dot_match_a_big_integer_reference/corpus"
+domain_version = 1
+features = []
+id = "vm-list-decimal-totals"
+invariant = "Over generated null, empty, nullable and nonempty lists of DECIMAL128 and DECIMAL256 elements of valid precision and scale with values near zero and both ends of the type, sum into any decimal with at least source scale, mean into any decimal with digits truncated toward zero, and dot into the product decimal type each equal an independent arbitrary-precision integer reference when the result fits and fail only their own row with overflow otherwise."
+manifest = "Cargo.toml"
+max_input_bytes = 2048
+package = "nervix-vm"
+random_iterations = 256
+source = "crates/nervix-vm/src/runtime/list_total_tests.rs"
+test = "runtime::list_total_tests::bolero_decimal_list_totals_and_dot_match_a_big_integer_reference"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/nervix-vm/src/runtime/__fuzz__/runtime__list_statistics__tests__bolero_list_statistics_match_a_reference_over_fixed_ragged_sliced_and_null_lists/corpus"
 domain_version = 1
 features = []
@@ -6292,6 +6307,21 @@ package = "nervix-server"
 random_iterations = 128
 source = "src/runtime/window_accumulator/total_properties.rs"
 test = "runtime::window_accumulator::total_properties::bolero_window_totals_and_averages_match_a_reference_in_every_result_type"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/window_accumulator/__fuzz__/runtime__window_accumulator__total_properties__bolero_decimal_window_totals_and_averages_match_a_big_integer_reference/corpus"
+domain_version = 1
+features = ["testing"]
+id = "runtime-window-decimal-totals"
+invariant = "Over up to 21 admissions, prefix steps and snapshot restores of at most 64 optional rows of a DECIMAL128 or DECIMAL256 argument with values near zero and both ends of the type, SUM into any decimal with at least source scale and AVG into any decimal share one DecimalSum structure, match an independent arbitrary-precision integer reference (exact sum and truncated quotient) or fail with SumOverflow/StatisticOverflow when the result does not fit, and equal the result of admitting all surviving rows in a single batch."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 128
+source = "src/runtime/window_accumulator/total_properties.rs"
+test = "runtime::window_accumulator::total_properties::bolero_decimal_window_totals_and_averages_match_a_big_integer_reference"
 test_target = "lib"
 
 [[target]]

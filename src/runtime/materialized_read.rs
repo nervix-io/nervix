@@ -883,6 +883,17 @@ impl Runtime {
         }
         let partitioning = routing.relay_partitioning(relay);
         let current = partitioning.unit_of(key).ok();
+        let reader_origin = key.as_ref().and_then(BranchKey::inherited_origin);
+        let parametrizer = routing
+            .relay_parametrizations
+            .get(relay)
+            .and_then(|parametrization| match parametrization {
+                nervix_models::ResolvedParametrization::Parametrized { parametrizer, .. } => {
+                    Some(parametrizer)
+                }
+                nervix_models::ResolvedParametrization::Unparametrized
+                | nervix_models::ResolvedParametrization::AwaitingTopology { .. } => None,
+            });
         let mut transition = if partitioning.is_inherited()
             && let Some(unit) = current
             && let Some(plan) = routing.relay_transitions.get(relay)
@@ -931,6 +942,22 @@ impl Runtime {
                 return Ok(Some(record));
             }
             let origin = record.branch.as_ref().and_then(BranchKey::inherited_origin);
+            if let (Some(branch_key), Some(reader_unit), Some(reader_origin), Some(parametrizer)) =
+                (key.as_ref(), current, reader_origin, parametrizer)
+                && self.row_belongs_to_another_branch(
+                    super::parametrizer_partition::copy_home::MaterializedRowCandidate {
+                        domain,
+                        parametrizer,
+                        reader_unit,
+                        reader_epoch: reader_origin.epoch,
+                        key: branch_key,
+                        candidate_unit: unit,
+                        candidate_origin: origin,
+                    },
+                )
+            {
+                continue;
+            }
             let home = if let (Some(transition), Some(stored)) =
                 (transition.as_mut(), record.branch.as_ref())
             {

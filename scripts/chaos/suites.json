@@ -494,6 +494,13 @@
           "run": ["grown-topic", "--nodes", "3"]
         },
         {
+          "id": "twice-grown-topic",
+          "shard": 2,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Branch Ownership 34; budget estimated before the first CI measurement",
+          "run": ["twice-grown-topic", "--nodes", "3"]
+        },
+        {
           "id": "mixed-rotating-temporary",
           "shard": 5,
           "budget_minutes": 60,
