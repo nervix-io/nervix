@@ -940,17 +940,23 @@ impl HoldingsTracker {
     /// Publishes the unit's holdings with `claiming` claims in flight and `waiting` keys whose input
     /// it parks.
     pub(super) fn publish(&self, claiming: usize, waiting: usize) {
-        self.publish_with_key(None, claiming, waiting);
+        self.publish_with_keys(&[], claiming, waiting);
     }
 
     /// Publishes one newly held or newly given key beside removals whose replicas are still behind.
     /// Only one key changes before each such publication, so it updates the persistent map by key
     /// without scanning every branch in the unit.
     pub(super) fn publish_key(&self, key: &BranchKey, claiming: usize, waiting: usize) {
-        self.publish_with_key(Some(key), claiming, waiting);
+        self.publish_with_keys(std::slice::from_ref(key), claiming, waiting);
     }
 
-    fn publish_with_key(&self, changed: Option<&BranchKey>, claiming: usize, waiting: usize) {
+    /// Publishes several changed keys together when a continuing transition brings earlier claims
+    /// forward. The keys the previous publication retains for replica confirmation stay visible.
+    pub(super) fn publish_keys(&self, keys: &[BranchKey], claiming: usize, waiting: usize) {
+        self.publish_with_keys(keys, claiming, waiting);
+    }
+
+    fn publish_with_keys(&self, changed: &[BranchKey], claiming: usize, waiting: usize) {
         let claiming =
             u64::try_from(claiming).assured("a unit claims fewer keys at once than it can address");
         let waiting =
@@ -958,7 +964,7 @@ impl HoldingsTracker {
         let misplaced = match self.unreplicated {
             Some(_) => {
                 let mut visible = self.publication.misplaced();
-                if let Some(key) = changed {
+                for key in changed {
                     let fingerprint = key.fingerprint();
                     if let Some(current) = self.misplaced.get(&fingerprint) {
                         visible.insert(fingerprint, current.clone());
@@ -1693,14 +1699,15 @@ mod tests {
     };
     use nervix_models::{
         CheckpointLineage, ClusterSchedule, DomainName, DomainNodeRef, DomainNodeUnitRef,
-        ModelKind, ModelName, NodeRef, ParametrizerName, PartitionEpochNumber, Unit,
+        FieldName, ModelKind, ModelName, NodeRef, ParametrizerName, PartitionEpochNumber, Unit,
     };
     use nervix_primitives::sync::mpsc;
     use nervix_recovery::NoReceiver as _;
 
     use super::{
-        AskedProcessor, ClaimStepTurn, HolderStart, HolderStep, MisplacedKeys,
-        ProcessorNodeCommand, Runtime, UnitHoldings, UnitHoldingsPublication,
+        AskedProcessor, BranchKey, ClaimStepTurn, GivenKey, HolderStart, HolderStep,
+        HoldingsTracker, KeyPartitionTarget, MisplacedKeys, ProcessorNodeCommand, Runtime,
+        UnitHoldings, UnitHoldingsPublication,
     };
     use crate::{
         registry::PlannedClusterRevision,
@@ -1709,7 +1716,16 @@ mod tests {
             relay_interaction::RELAY_INTERACTION_COMMAND_CAPACITY,
             test_fixtures::{named, scheduled_single_partition},
         },
+        runtime_schema::RuntimeValue,
     };
+
+    fn branch_key(name: &str) -> BranchKey {
+        BranchKey::from_fields([(
+            FieldName::parse("branch").assured("the test field name is valid"),
+            RuntimeValue::String(name.to_owned()),
+        )])
+        .assured("one field forms a branch key")
+    }
 
     /// The unit that holds a key outside its partition, as another node names it.
     fn holding_unit() -> DomainNodeUnitRef {
@@ -1743,6 +1759,66 @@ mod tests {
                 revision: 0,
             },
         )
+    }
+
+    /// A later inherited partition change may bring several destinations forward while a
+    /// different key's removal still waits for replicas. One publication must show those new
+    /// destinations and keep the forgotten key visible until its removal is replicated.
+    #[test]
+    fn a_pending_forget_does_not_hide_destinations_of_continuing_claims() {
+        let runtime = Runtime::new();
+        let publication = publish_holding_unit(&runtime);
+        let mut tracker = HoldingsTracker {
+            parametrizer: named("by_tenant"),
+            epoch: PartitionEpochNumber::FIRST.next(),
+            start: HolderStart {
+                lineage: CheckpointLineage::new(1),
+                sequence: 0,
+            },
+            misplaced: MisplacedKeys::new(),
+            unreplicated: None,
+            claimed: 0,
+            publication,
+        };
+        let forgotten = branch_key("forgotten");
+        let first = branch_key("first");
+        let second = branch_key("second");
+        for key in [&forgotten, &first, &second] {
+            tracker.hold_unplaced(key);
+        }
+        tracker.publish(0, 0);
+        tracker.leave_once_replicated(12, |key| key != &forgotten);
+
+        let given_first = GivenKey {
+            claimant: Unit::partition(2),
+            asked_for: None,
+        };
+        let given_second = GivenKey {
+            claimant: Unit::partition(3),
+            asked_for: None,
+        };
+        assert!(tracker.gave(&first, given_first));
+        assert!(tracker.gave(&second, given_second));
+        tracker.publish_keys(&[first.clone(), second.clone()], 0, 0);
+
+        let published = tracker.publication.misplaced();
+        assert!(published.contains_key(&forgotten.fingerprint()));
+        assert_eq!(
+            published.get(&first.fingerprint()).map(|key| key.target),
+            Some(KeyPartitionTarget::Given(given_first))
+        );
+        assert_eq!(
+            published.get(&second.fingerprint()).map(|key| key.target),
+            Some(KeyPartitionTarget::Given(given_second))
+        );
+        assert!(tracker.observe_replicated(12));
+        tracker.publish(0, 0);
+        assert!(
+            !tracker
+                .publication
+                .misplaced()
+                .contains_key(&forgotten.fingerprint())
+        );
     }
 
     /// What another node asks that knows that [`holding_unit`] publishes nothing, and waits until

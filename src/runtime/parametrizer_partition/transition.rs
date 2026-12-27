@@ -264,7 +264,7 @@ impl ParametrizerPartition {
             transition.catalog_done = true;
         }
         let current_units = transition.unit.current.units();
-        let mut gave = false;
+        let mut given_keys = Vec::new();
         for (key, entry) in former.table.branches.iter() {
             let given = former
                 .given(key)
@@ -278,11 +278,13 @@ impl ParametrizerPartition {
             self.table.owe_forget(key, entry.pending_forget.clone());
             if let Some(given) = given {
                 self.table.drain(key);
-                gave |= transition.holdings.gave(key, given);
+                if transition.holdings.gave(key, given) {
+                    given_keys.push(key.clone());
+                }
             }
         }
-        if gave {
-            transition.holdings.publish(0, 0);
+        if !given_keys.is_empty() {
+            transition.holdings.publish_keys(&given_keys, 0, 0);
         }
     }
 }
