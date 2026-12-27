@@ -441,3 +441,252 @@ fn a_total_refuses_a_result_type_its_elements_cannot_return() {
         RuntimeError::CollectionResultType { .. }
     ));
 }
+
+fn decimal_list_power_of_ten(exponent: u8) -> bigdecimal::num_bigint::BigInt {
+    bigdecimal::num_bigint::BigInt::from(10_u8).pow(u32::from(exponent))
+}
+
+fn decimal_list_fits(value: &bigdecimal::num_bigint::BigInt, precision: u8) -> bool {
+    use bigdecimal::num_traits::Signed as _;
+    value.abs() < decimal_list_power_of_ten(precision)
+}
+
+fn build_decimal_lists(
+    ty: DecimalType,
+    rows: &[Option<Vec<Option<bigdecimal::num_bigint::BigInt>>>],
+) -> ArrayRef {
+    use arrow_array::{Decimal128Array, Decimal256Array};
+    use nervix_models::{DecimalWidth, i256};
+
+    let mut lengths = Vec::with_capacity(rows.len());
+    let mut nulls = Vec::with_capacity(rows.len());
+    let mut flat = Vec::new();
+    for row in rows {
+        match row {
+            Some(values) => {
+                nulls.push(true);
+                lengths.push(values.len());
+                flat.extend(values.iter().cloned());
+            }
+            None => {
+                nulls.push(false);
+                lengths.push(0);
+            }
+        }
+    }
+    let data_type = ty.arrow_data_type();
+    let child: ArrayRef = match ty.width() {
+        DecimalWidth::Bits128 => {
+            let cells = flat
+                .iter()
+                .map(|v| {
+                    v.as_ref()
+                        .map(|big| i128::try_from(big).assured("128-bit decimal fits i128"))
+                })
+                .collect::<Vec<_>>();
+            StdArc::new(Decimal128Array::from(cells).with_data_type(data_type.clone()))
+        }
+        DecimalWidth::Bits256 => {
+            let cells = flat
+                .iter()
+                .map(|v| {
+                    v.as_ref().map(|big| {
+                        let signed = big.to_signed_bytes_le();
+                        let fill = if big.sign() == bigdecimal::num_bigint::Sign::Minus {
+                            0xFF_u8
+                        } else {
+                            0x00_u8
+                        };
+                        let mut bytes = [fill; 32];
+                        bytes[..signed.len()].copy_from_slice(&signed);
+                        i256::from_le_bytes(bytes)
+                    })
+                })
+                .collect::<Vec<_>>();
+            StdArc::new(Decimal256Array::from(cells).with_data_type(data_type.clone()))
+        }
+    };
+    let field = StdArc::new(Field::new("item", data_type, true));
+    StdArc::new(ListArray::new(
+        field,
+        OffsetBuffer::from_lengths(lengths),
+        child,
+        Some(NullBuffer::from(nulls)),
+    ))
+}
+
+fn decimal_column_bigints(output: &TypedArray) -> Vec<Option<bigdecimal::num_bigint::BigInt>> {
+    use bigdecimal::num_bigint::BigInt;
+
+    match output {
+        TypedArray::Decimal128(array) => (0..array.len())
+            .map(|row| (!array.is_null(row)).then(|| BigInt::from(array.value(row))))
+            .collect(),
+        TypedArray::Decimal256(array) => (0..array.len())
+            .map(|row| {
+                (!array.is_null(row))
+                    .then(|| BigInt::from_signed_bytes_le(&array.value(row).to_le_bytes()))
+            })
+            .collect(),
+        other => panic!("expected decimal column, found {other:?}"),
+    }
+}
+
+type GeneratedDecimalRow = Option<Vec<Option<(u8, i16)>>>;
+
+#[derive(Debug, bolero::TypeGenerator)]
+struct GeneratedDecimalListCase {
+    wide: bool,
+    precision_seed: u8,
+    scale_seed: u8,
+    sum_scale_extra: u8,
+    sum_precision_seed: u8,
+    avg_precision_seed: u8,
+    avg_scale_seed: u8,
+    rows: Vec<GeneratedDecimalRow>,
+}
+
+#[test]
+fn bolero_decimal_list_totals_and_dot_match_a_big_integer_reference() {
+    use bigdecimal::{num_bigint::BigInt, num_traits::Signed as _};
+
+    bolero::check!()
+        .with_iterations(256)
+        .with_max_len(2048)
+        .with_type::<GeneratedDecimalListCase>()
+        .for_each(|case| {
+            let precision = if case.wide {
+                39 + (case.precision_seed % 38)
+            } else {
+                1 + (case.precision_seed % 38)
+            };
+            let scale = case.scale_seed % (precision + 1);
+            let source = DecimalType::new(u64::from(precision), u64::from(scale))
+                .assured("valid source decimal");
+            let max_sum_extra = 76 - scale;
+            let sum_scale = scale + (case.sum_scale_extra % (max_sum_extra + 1));
+            let min_sum_prec = sum_scale.max(1);
+            let sum_precision = min_sum_prec + (case.sum_precision_seed % (77 - min_sum_prec));
+            let sum_target = DecimalType::new(u64::from(sum_precision), u64::from(sum_scale))
+                .assured("valid sum decimal");
+            let avg_precision = 1 + (case.avg_precision_seed % 76);
+            let avg_scale = case.avg_scale_seed % (avg_precision + 1);
+            let avg_target = DecimalType::new(u64::from(avg_precision), u64::from(avg_scale))
+                .assured("valid avg decimal");
+
+            let limit = decimal_list_power_of_ten(precision) - BigInt::from(1_u8);
+            let rows: Vec<Option<Vec<Option<BigInt>>>> = case
+                .rows
+                .iter()
+                .take(16)
+                .map(|row| {
+                    row.as_ref().map(|items| {
+                        items
+                            .iter()
+                            .take(16)
+                            .map(|item| {
+                                item.map(|(mode, offset)| {
+                                    let offset = BigInt::from(offset);
+                                    let value = match mode % 3 {
+                                        0 => offset,
+                                        1 => -limit.clone() + offset.abs(),
+                                        _ => limit.clone() - offset.abs(),
+                                    };
+                                    value.clamp(-limit.clone(), limit.clone())
+                                })
+                            })
+                            .collect()
+                    })
+                })
+                .collect();
+            let lists = TypedArray::Generic(build_decimal_lists(source, &rows));
+
+            let mut sum_errors = RowErrors::new(rows.len());
+            let sums =
+                execute_list_sum(&lists, &sum_target.arrow_data_type(), &mut sum_errors, SPAN)
+                    .verified("decimal list sum runs");
+            let actual_sums = decimal_column_bigints(&sums);
+
+            let mut avg_errors = RowErrors::new(rows.len());
+            let avgs =
+                execute_list_mean(&lists, &avg_target.arrow_data_type(), &mut avg_errors, SPAN)
+                    .verified("decimal list mean runs");
+            let actual_avgs = decimal_column_bigints(&avgs);
+
+            for (row_idx, row) in rows.iter().enumerate() {
+                let Some(items) = row else {
+                    assert_eq!(actual_sums[row_idx], None);
+                    assert!(sum_errors.row(row_idx).is_empty());
+                    assert_eq!(actual_avgs[row_idx], None);
+                    assert!(avg_errors.row(row_idx).is_empty());
+                    continue;
+                };
+                let mut total = BigInt::from(0_u8);
+                let mut count = 0_u64;
+                for value in items.iter().flatten() {
+                    total += value;
+                    count += 1;
+                }
+                if count == 0 {
+                    assert_eq!(actual_sums[row_idx], None);
+                    assert!(sum_errors.row(row_idx).is_empty());
+                    assert_eq!(actual_avgs[row_idx], None);
+                    assert!(avg_errors.row(row_idx).is_empty());
+                    continue;
+                }
+                let scaled_sum = &total * decimal_list_power_of_ten(sum_scale - scale);
+                if decimal_list_fits(&scaled_sum, sum_precision) {
+                    assert_eq!(actual_sums[row_idx].as_ref(), Some(&scaled_sum));
+                    assert!(sum_errors.row(row_idx).is_empty());
+                } else {
+                    assert_eq!(actual_sums[row_idx], None);
+                    assert_eq!(sum_errors.row(row_idx)[0].code(), ErrorCode::Overflow);
+                }
+                let quotient = if avg_scale >= scale {
+                    (&total * decimal_list_power_of_ten(avg_scale - scale)) / BigInt::from(count)
+                } else {
+                    &total / (BigInt::from(count) * decimal_list_power_of_ten(scale - avg_scale))
+                };
+                if decimal_list_fits(&quotient, avg_precision) {
+                    assert_eq!(actual_avgs[row_idx].as_ref(), Some(&quotient));
+                    assert!(avg_errors.row(row_idx).is_empty());
+                } else {
+                    assert_eq!(actual_avgs[row_idx], None);
+                    assert_eq!(avg_errors.row(row_idx)[0].code(), ErrorCode::Overflow);
+                }
+            }
+
+            // Also check dot(list, list) when the product scale fits the decimal limit.
+            if let Ok(product_digits) =
+                nervix_models::DecimalDigits::of_product(source.digits(), source.digits())
+            {
+                let mut dot_errors = RowErrors::new(rows.len());
+                let dots = execute_list_dot(&lists, &lists, &mut dot_errors, SPAN)
+                    .verified("decimal list dot runs");
+                let actual_dots = decimal_column_bigints(&dots);
+                for (row_idx, row) in rows.iter().enumerate() {
+                    let Some(items) = row else {
+                        assert_eq!(actual_dots[row_idx], None);
+                        assert!(dot_errors.row(row_idx).is_empty());
+                        continue;
+                    };
+                    if items.iter().any(Option::is_none) {
+                        assert_eq!(actual_dots[row_idx], None);
+                        assert!(dot_errors.row(row_idx).is_empty());
+                        continue;
+                    }
+                    let mut total = BigInt::from(0_u8);
+                    for value in items.iter().flatten() {
+                        total += value * value;
+                    }
+                    if decimal_list_fits(&total, product_digits.precision()) {
+                        assert_eq!(actual_dots[row_idx].as_ref(), Some(&total));
+                        assert!(dot_errors.row(row_idx).is_empty());
+                    } else {
+                        assert_eq!(actual_dots[row_idx], None);
+                        assert_eq!(dot_errors.row(row_idx)[0].code(), ErrorCode::Overflow);
+                    }
+                }
+            }
+        });
+}
