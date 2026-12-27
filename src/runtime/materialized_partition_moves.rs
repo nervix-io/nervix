@@ -53,7 +53,10 @@ use super::{
     RelayInteractionCommand, RelayRecordBatch, Runtime,
     lost_owners::LOST_OWNER_REFUSAL,
     materialized_state::{PublishedMaterializedRow, RecordMove, SaveProgress},
-    parametrizer_partition::{PartitionClaimStep, copy_home::HeldCopy},
+    parametrizer_partition::{
+        PartitionClaimStep,
+        copy_home::{HeldCopy, UsedBranch},
+    },
     partition_claims::{
         CatalogResolution, CatalogedKey, ClaimAdmission, ClaimStart, ForgetAwaitedBy, ForgetPage,
         ForgetPages, LocatedKey, PartitionClaimError, PartitionClaimant, ReadCatalog,
@@ -61,13 +64,17 @@ use super::{
     },
     partition_holdings::{ForgetAdmission, HolderReply, HoldingsTracker, ask_holder},
     partition_key_handover::{DemandedKey, EndedHandover, KeyHandovers},
+    partition_key_offers::{HeldBranchQuestion, OfferedKey, PartitionKeyOffers},
     state_change::records::RecordsChange,
     state_replication::TakenOver,
     stored_revision::{StoredRevision, StoredRevisions},
 };
 use crate::runtime_schema::{RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeRow};
 
+mod offered_rows;
 mod row_handover;
+
+use offered_rows::AcceptedRowOffer;
 
 /// What a materialized relay unit's state task is asked while its parametrizer moves keys, and by a
 /// statement that changes the records it keeps.
@@ -79,6 +86,10 @@ pub(super) enum RelayStateCommand {
     PartitionClaim(RowClaimProgress),
     /// The holder of a row that belongs to this unit now waits until this unit took it over.
     PartitionDemand(DemandedKey),
+    /// The offering task asks where a row this unit holds belongs.
+    PartitionOfHeldRow(HeldBranchQuestion),
+    /// A holder offers a row of a key that is in use, independently of a write to this relay.
+    PartitionOffer(OfferedKey),
     /// The partition transition of the relay's parametrizer retired: every row lies in its
     /// partition, so the unit stops claiming rows and applies the batches it parked.
     TransitionRetired,
@@ -291,6 +302,8 @@ struct UnofferedClaim {
     key: BranchKey,
     copies: LocatedKey,
     revision: u64,
+    /// An offer without waiting input holds its slot until the holder's forget ends.
+    offer_end: Option<DropGuard>,
 }
 
 /// The materialized relay unit whose keys move, as its state task knows it.
@@ -308,10 +321,9 @@ pub(super) struct MovingRelayUnit {
 
 /// A materialized relay unit's moves while its parametrizer is in a partition transition.
 ///
-/// A unit of the current count claims every row its catalog names, without waiting for a batch of
-/// the row's key: a materialized row is read far more often than it is written, so a row moved
-/// only by its next write could hold its transition open until its TTL. At most as many claims as
-/// the unit parks batches are in flight at once.
+/// A unit of the current count claims the rows its catalog names or that holders offer once their
+/// keys are in use. A materialized row is read far more often than it is written, so waiting for a
+/// write can hold the transition open. A unit starts such claims only when its claim bound allows.
 ///
 /// A backup that paused the domain copies its nodes one beside the other. So a row this unit takes
 /// over once its node began to copy can miss that copy, and must be in the copy of its holder.
@@ -331,6 +343,10 @@ pub(super) struct MaterializedPartitionMoves {
     /// How many claims may be in flight at once.
     claims_bound: usize,
     holdings: HoldingsTracker,
+    offers: Option<PartitionKeyOffers>,
+    accepted_offer: Option<AcceptedRowOffer>,
+    /// Whether the unit still owes the forget of a row it took through a background offer.
+    offer_forget: Option<CancellationToken>,
     /// Refuses the forgets that come while a planned move has the unit frozen.
     forgets: ForgetAdmission,
     /// The rows claimed into this unit, in the order they were installed, while its replicas were
@@ -389,6 +405,9 @@ impl MaterializedPartitionMoves {
         let forgets = ForgetAdmission::of(runtime, unit.clone());
         let holdings =
             HoldingsTracker::begin(runtime, unit, &transition, held.into_iter().cloned());
+        let offers = (transition.current.is_inherited() && holdings.holds_misplaced()).then(|| {
+            PartitionKeyOffers::begin(runtime, &domain, entity.clone(), transition.clone(), None)
+        });
         let claims_catalog = transition.is_current_unit() && !transition.needs_key_lookup();
         let claimant = PartitionClaimant::for_transition(capacity, &transition);
         let handovers = KeyHandovers::of(domain.clone(), entity.clone(), transition.clone());
@@ -405,6 +424,9 @@ impl MaterializedPartitionMoves {
             queued: VecDeque::new(),
             claims_bound: capacity.max(1),
             holdings,
+            offers,
+            accepted_offer: None,
+            offer_forget: None,
             forgets,
             unoffered: Vec::new(),
             holder_waits: false,
@@ -421,6 +443,15 @@ impl MaterializedPartitionMoves {
             moves.spawn_catalog_read(runtime);
         }
         moves
+    }
+
+    /// After a scan, the holder can offer a row whose key is named in the current epoch.
+    pub(super) fn offer_after_scan(&self) {
+        if self.holdings.holds_misplaced()
+            && let Some(offers) = &self.offers
+        {
+            offers.offer_after_scan();
+        }
     }
 
     /// Whether this node's capture holds the domain, for a step the unit leaves undone then. The
@@ -569,13 +600,35 @@ impl MaterializedPartitionMoves {
         let transition = self.transition.clone();
         let commands = self.commands.clone();
         let ended = self.releases.clone();
+        let offered = if let Some(offer) = &self.accepted_offer
+            && offer.key == key
+        {
+            Some(UsedBranch {
+                unit: transition.unit,
+                incarnation: offer.incarnation,
+            })
+        } else {
+            None
+        };
         nervix_primitives::task::spawn(async move {
-            let Some(result) = runtime
-                .until_partition_step(&domain, &entity, &ended, || {
-                    runtime.locate_partition_key(&domain, &entity, &transition, &key)
-                })
-                .await
-            else {
+            let result = if let Some(branch) = offered {
+                ended
+                    .run_until_cancelled(std::pin::pin!(runtime.locate_offered_row(
+                        &domain,
+                        &entity,
+                        &transition,
+                        &key,
+                        branch
+                    )))
+                    .await
+            } else {
+                runtime
+                    .until_partition_step(&domain, &entity, &ended, || {
+                        runtime.locate_partition_key(&domain, &entity, &transition, &key)
+                    })
+                    .await
+            };
+            let Some(result) = result else {
                 return;
             };
             commands
@@ -620,13 +673,18 @@ impl MaterializedPartitionMoves {
         let schema = self.schema.clone();
         let commands = self.commands.clone();
         let ended = self.releases.clone();
+        let is_offered = self.is_offered(&key);
         nervix_primitives::task::spawn(async move {
-            let Some(result) = runtime
-                .until_partition_step(&subject.domain, &subject.entity, &ended, || {
-                    runtime.claim_materialized_row(&subject, &transition, schema.clone(), &key)
-                })
-                .await
-            else {
+            let claim =
+                || runtime.claim_materialized_row(&subject, &transition, schema.clone(), &key);
+            let result = if is_offered {
+                ended.run_until_cancelled(std::pin::pin!(claim())).await
+            } else {
+                runtime
+                    .until_partition_step(&subject.domain, &subject.entity, &ended, claim)
+                    .await
+            };
+            let Some(result) = result else {
                 return;
             };
             commands
@@ -652,6 +710,7 @@ impl MaterializedPartitionMoves {
         pages: Vec<ForgetPage>,
         taken: TakenOver,
         awaited_by: ForgetAwaitedBy,
+        offer_end: Option<DropGuard>,
     ) {
         let runtime = runtime.clone();
         let claims = pages
@@ -661,6 +720,7 @@ impl MaterializedPartitionMoves {
         let commands = self.commands.clone();
         let ended = self.releases.clone();
         nervix_primitives::task::spawn(async move {
+            let _offer_end = offer_end;
             for (subject, page) in claims {
                 nervix_primitives::task::consume_budget().await;
                 let Some(result) = runtime
@@ -833,8 +893,28 @@ impl MaterializedPartitionMoves {
         let covered = std::mem::replace(&mut self.unoffered, later);
         let awaited_by = ForgetAwaitedBy::after_claim(self.holder_waits);
         let mut pages = ForgetPages::new(runtime.executor());
-        for UnofferedClaim { key, copies, .. } in covered {
+        for UnofferedClaim {
+            key,
+            copies,
+            revision,
+            offer_end,
+        } in covered
+        {
             nervix_primitives::task::consume_budget().await;
+            // An unrelated key's input can wait in a holder while an offer finishes. It
+            // must not make the offered row's holder forget before the replicas have that row.
+            if let Some(end) = offer_end {
+                let taken = TakenOver::within(state.placement().clone(), revision);
+                let page = ForgetPage::of(&key, copies.holder);
+                self.spawn_forgets(
+                    runtime,
+                    vec![page],
+                    taken,
+                    ForgetAwaitedBy::Transition,
+                    Some(end),
+                );
+                continue;
+            }
             if copies.outdated.is_empty() {
                 pages.add(&key, copies.holder);
                 continue;
@@ -844,10 +924,10 @@ impl MaterializedPartitionMoves {
             for holder in copies.into_forget_order(self.transition.unit) {
                 in_order.push(ForgetPage::of(&key, holder));
             }
-            self.spawn_forgets(runtime, in_order, taken.clone(), awaited_by);
+            self.spawn_forgets(runtime, in_order, taken.clone(), awaited_by, None);
         }
         for page in pages.into_pages() {
-            self.spawn_forgets(runtime, vec![page], taken.clone(), awaited_by);
+            self.spawn_forgets(runtime, vec![page], taken.clone(), awaited_by, None);
         }
         if self.unoffered.is_empty()
             && self.claimant.claiming() == 0
@@ -889,13 +969,37 @@ impl MaterializedPartitionMoves {
         newest: NewestRow,
         revision: u64,
     ) {
-        self.offer_restored(runtime, state.read(), revision);
         let NewestRow { key, copies } = newest;
-        self.unoffered.push(UnofferedClaim {
+        let offer = self.take_accepted_offer(&key);
+        let offer_end = if let Some(offer) = &offer
+            && !offer.demanded
+        {
+            Some(self.reserve_offer_forget())
+        } else {
+            None
+        };
+        let claim = UnofferedClaim {
             key,
             copies,
             revision,
-        });
+            offer_end,
+        };
+        self.record_takeover(runtime, state, claim).await;
+        if let Some(offer) = offer {
+            offer.keep();
+        }
+    }
+
+    /// Records which holders can forget a row after its revision is offered to the replicas.
+    async fn record_takeover(
+        &mut self,
+        runtime: &Runtime,
+        state: &MaterializedRelayStateOriginator,
+        claim: UnofferedClaim,
+    ) {
+        let revision = claim.revision;
+        self.offer_restored(runtime, state.read(), revision);
+        self.unoffered.push(claim);
         if self.holder_waits {
             state.request_offer(revision);
         }
@@ -991,13 +1095,18 @@ impl MaterializedPartitionMoves {
                 result: Err(error),
                 ..
             } if error.current_context().is_a_lost_owner() => {
+                let offer = self.take_accepted_offer(&key);
                 let batches = self.claimant.claim_abandoned(&key);
                 self.refuse_waiting(runtime, batches, LOST_OWNER_REFUSAL);
+                drop(offer);
             }
             RowClaimProgress::Located {
                 key,
                 result: Err(error),
             } => {
+                if self.abandon_offer(runtime, &key) {
+                    return settled;
+                }
                 // Nothing announces the end of the failure: the key's batches stay parked.
                 error!(
                     domain = self.domain.as_str(),
@@ -1070,6 +1179,9 @@ impl MaterializedPartitionMoves {
                 copies,
                 result: Err(error),
             } => {
+                if self.abandon_offer(runtime, &key) {
+                    return settled;
+                }
                 error!(
                     domain = self.domain.as_str(),
                     relay = self.entity.identifier.as_str(),
@@ -1563,7 +1675,7 @@ impl Runtime {
 mod tests {
     use futures_util::FutureExt as _;
     use meticulous::OptionExt as _;
-    use nervix_branches::{KeyHold, StateOrigin};
+    use nervix_branches::{EpochLifetimes, KeyHold, StateOrigin};
     use nervix_interconnect::RuntimeState;
     #[cfg(feature = "shuttle")]
     use nervix_models::CheckpointRevision;
@@ -1571,6 +1683,7 @@ mod tests {
         DomainStatus, ModelKind, ModelName, ParametrizerName, ResolvedParametrizerPartitions,
         SchemaFingerprint, Timestamp,
     };
+    use nervix_primitives::sync::oneshot;
 
     use super::{super::RuntimeStatePlacement, *};
     use crate::{
@@ -1579,6 +1692,7 @@ mod tests {
             materialized_state::{
                 CorrectedRecord, MaterializedRelayStatePersistence, PublishedMaterializedRow,
             },
+            parametrizer_partition::copy_home::CopyHome,
             state_change::{
                 lookup::{StateKeeper as _, UnitRecords},
                 records::{RecordEnd, SelectedRecords},
@@ -2306,6 +2420,161 @@ mod tests {
     }
 
     #[nervix_primitives::test]
+    async fn a_repeat_offer_waits_until_the_claimed_row_is_offered_to_replicas() {
+        let mut claimant = Holder::new().await;
+        claimant.moves.transition = following_a_topic(claimant.moves.transition.unit);
+        let key = beta();
+        let holder = Unit::partition(5);
+        let offer_end = claimant.moves.reserve_offer_forget();
+        claimant.moves.unoffered.push(UnofferedClaim {
+            key: key.clone(),
+            copies: LocatedKey::only_in(holder),
+            revision: claimant.state.read().current_lsm(),
+            offer_end: Some(offer_end),
+        });
+        let (end, _ended) = oneshot::channel();
+        let offered = OfferedKey {
+            epoch: claimant.moves.transition.epoch,
+            key: key.clone(),
+            holder,
+            end,
+        };
+        let work = NodeQuiesceWorkGuard::begin(Arc::new(Default::default()));
+        claimant
+            .moves
+            .take_offer(&claimant.runtime, &mut claimant.state, offered, 1, work)
+            .await
+            .expect("a repeated offer does not touch the assignment");
+        assert!(claimant.moves.accepted_offer.is_none());
+        assert!(claimant.moves.claimant.claim_holder(&key).is_none());
+    }
+
+    #[nervix_primitives::test]
+    async fn only_a_demand_for_the_offered_key_lets_its_holder_forget_after_storage_alone() {
+        let key = beta();
+        let holder = transition().unit;
+        for (demanded, offer_only) in [(second_moving_tenant(), true), (key.clone(), false)] {
+            let mut claimant = Claimant::following_a_topic().await;
+            let (end, ended) = oneshot::channel();
+            claimant.moves.claimant.claim_offered(key.clone(), holder);
+            claimant.moves.accepted_offer = Some(AcceptedRowOffer {
+                key: key.clone(),
+                incarnation: 1,
+                demanded: false,
+                end,
+                _work: NodeQuiesceWorkGuard::begin(Arc::new(Default::default())),
+            });
+            let epoch = claimant.moves.transition.epoch;
+            claimant.demand_from(holder, epoch, demanded).await;
+            assert!(claimant.moves.holder_waits);
+
+            claimant.install().await;
+            let claim = claimant
+                .moves
+                .unoffered
+                .last()
+                .assured("no save has offered the claimant's row to its replicas");
+            assert_eq!(claim.offer_end.is_some(), offer_only);
+            assert_eq!(claimant.moves.is_forgetting_offer(), offer_only);
+            assert!(ended.await.is_ok());
+            claimant.end().await;
+        }
+    }
+
+    #[nervix_primitives::test]
+    async fn a_branch_started_during_the_change_declines_a_saved_row() {
+        let mut claimant = Holder::new().await;
+        claimant.moves.transition = following_a_topic(claimant.moves.transition.unit);
+        let key = beta();
+        let epoch = claimant.moves.transition.epoch;
+        let (end, ended) = oneshot::channel();
+        let offered = OfferedKey {
+            epoch,
+            key: key.clone(),
+            holder: Unit::partition(5),
+            end,
+        };
+        let work = NodeQuiesceWorkGuard::begin(Arc::new(Default::default()));
+        claimant
+            .moves
+            .take_offer(
+                &claimant.runtime,
+                &mut claimant.state,
+                offered,
+                EpochLifetimes::of(epoch).first(),
+                work,
+            )
+            .await
+            .expect("an offer for a new branch does not touch the assignment");
+        assert!(claimant.moves.accepted_offer.is_none());
+        assert!(claimant.moves.claimant.claim_holder(&key).is_none());
+        assert!(ended.await.is_err());
+    }
+
+    #[nervix_primitives::test]
+    async fn a_lost_holder_releases_an_accepted_offer() {
+        let mut claimant = Holder::new().await;
+        let key = beta();
+        let holder = Unit::partition(5);
+        let (end, ended) = oneshot::channel();
+        claimant.moves.claimant.claim_offered(key.clone(), holder);
+        claimant.moves.accepted_offer = Some(AcceptedRowOffer {
+            key: key.clone(),
+            incarnation: 1,
+            demanded: false,
+            end,
+            _work: NodeQuiesceWorkGuard::begin(Arc::new(Default::default())),
+        });
+        let progress = RowClaimProgress::Claimed {
+            key: key.clone(),
+            copies: LocatedKey::only_in(holder),
+            result: Err(Report::new(PartitionClaimError::OwnerLost {
+                entity: claimant.moves.entity.clone(),
+            })),
+        };
+        let settled = claimant
+            .moves
+            .settle_offer_progress(&claimant.runtime, &mut claimant.state, progress)
+            .assured("a claim whose holder is lost has nothing to install");
+        assert!(settled.claimed.is_none());
+        assert!(claimant.moves.accepted_offer.is_none());
+        assert!(claimant.moves.claimant.claim_holder(&key).is_none());
+        assert!(ended.await.is_err());
+    }
+
+    #[nervix_primitives::test]
+    async fn an_offered_row_does_not_install_after_its_branch_leaves() {
+        let mut claimant = Holder::new().await;
+        let key = string_branch_key("tenant", "beta").assured("this test key is parametrized");
+        let holder = Unit::partition(5);
+        let (end, _ended) = oneshot::channel();
+        claimant.moves.claimant.claim_offered(key.clone(), holder);
+        claimant.moves.accepted_offer = Some(AcceptedRowOffer {
+            key: key.clone(),
+            incarnation: 1,
+            demanded: false,
+            end,
+            _work: NodeQuiesceWorkGuard::begin(Arc::new(Default::default())),
+        });
+        let progress = RowClaimProgress::Claimed {
+            key: key.clone(),
+            copies: LocatedKey::only_in(holder),
+            result: Ok(Some(TakenRow {
+                row: claimant.released.clone(),
+                start: claimant.moves.start(),
+            })),
+        };
+        assert!(claimant.moves.progress_for_offer(&progress));
+        let settled = claimant
+            .moves
+            .settle_offer_progress(&claimant.runtime, &mut claimant.state, progress)
+            .assured("a completed offer without a current branch has nothing to install");
+        assert!(settled.claimed.is_none());
+        assert!(claimant.moves.accepted_offer.is_none());
+        assert!(claimant.moves.claimant.claim_holder(&key).is_none());
+    }
+
+    #[nervix_primitives::test]
     async fn a_released_row_stays_with_its_holder_until_forgotten_and_travels_whole() {
         let mut holder = Holder::new().await;
         let beta = string_branch_key("tenant", "beta");
@@ -2389,6 +2658,73 @@ mod tests {
             .await
             .assured("a forgotten key is answered");
         assert_eq!(after, PartitionClaimOutcome::NotHeld);
+    }
+
+    #[nervix_primitives::test]
+    async fn a_holder_keeps_a_row_when_a_different_branch_asks_for_it() {
+        let transition = following_a_topic(Unit::partition(1));
+        let epoch = transition.epoch;
+        let mut holder = Holder::in_transition(transition.clone()).await;
+        let inherited_key = |partition| {
+            BranchKey::from_inherited_fields(
+                [(
+                    nervix_models::FieldName::parse("tenant").assured("valid field"),
+                    RuntimeValue::String("beta".into()),
+                )],
+                nervix_models::InheritedPartitionOrigin {
+                    partition: nervix_models::ExternalPartition::new(partition),
+                    epoch,
+                    unit: Unit::partition(partition),
+                },
+            )
+            .assured("the inherited fixture key validates")
+        };
+        let new_branch = Unit::partition(5);
+        let continued_branch = Unit::partition(6);
+        for unit in transition.current.units() {
+            let branch = if unit == new_branch {
+                Some((inherited_key(5), EpochLifetimes::of(epoch).first()))
+            } else if unit == continued_branch {
+                Some((inherited_key(6), 1))
+            } else {
+                None
+            };
+            holder
+                .runtime
+                .install_test_branch_partition_of_epoch(
+                    &holder.moves.domain,
+                    &transition.parametrizer,
+                    unit,
+                    epoch,
+                    named("node-1"),
+                )
+                .replace(1, branch);
+        }
+        let key = beta();
+        assert_eq!(
+            holder
+                .runtime
+                .copy_home(&holder.moves.domain, &transition, &key, HeldCopy::Former),
+            CopyHome::Elsewhere(UsedBranch {
+                unit: continued_branch,
+                incarnation: 1
+            }),
+        );
+        let branch = Some(key);
+        assert_eq!(
+            holder
+                .release(epoch, &branch)
+                .await
+                .assured("the holder answers the other partition"),
+            PartitionClaimOutcome::NotHeld,
+        );
+        let saved = holder
+            .forget(epoch, &[&branch])
+            .await
+            .assured("the holder answers the forget");
+        assert!(saved.reached().await);
+        assert_eq!(holder.status(&branch), "ready");
+        assert_eq!(holder.pending(), 1);
     }
 
     #[nervix_primitives::test]

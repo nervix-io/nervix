@@ -19,6 +19,7 @@
 )]
 
 use nervix_branches::EpochLifetimes;
+use nervix_models::InheritedPartitionOrigin;
 use tracing::debug;
 
 use super::*;
@@ -155,8 +156,16 @@ impl HeldCopy {
     /// A row, which names no lifetime, that the unit of `transition` holds under `key`. The key
     /// carries the origin of the last record that reached the row.
     pub(in crate::runtime) fn under(key: &BranchKey, transition: &UnitPartitionTransition) -> Self {
-        match key.inherited_origin() {
-            Some(origin) if origin.epoch == transition.epoch => Self::Reached,
+        Self::of_origin(key.inherited_origin(), transition.epoch)
+    }
+
+    /// Classifies the saved row's origin without needing its full key.
+    pub(in crate::runtime) fn of_origin(
+        origin: Option<InheritedPartitionOrigin>,
+        epoch: PartitionEpochNumber,
+    ) -> Self {
+        match origin {
+            Some(origin) if origin.epoch == epoch => Self::Reached,
             Some(_) | None => Self::Former,
         }
     }

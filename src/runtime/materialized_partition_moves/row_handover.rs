@@ -25,29 +25,47 @@
 )]
 
 use error_stack::Report;
+use nervix_models::Unit;
 use nervix_primitives::sync::Arc;
 use nervix_recovery::NoReceiver as _;
 
 use super::{
     super::{
         BranchKey, MaterializedRelayStateOriginator, MaterializedRelayStateRead, Runtime,
-        StateAuthorityError, Unit,
+        StateAuthorityError,
         parametrizer_partition::{
             PartitionClaimStep,
             copy_home::{HeldCopy, HeldCopyDisposition},
         },
         partition_claims::LocatedKey,
         partition_key_handover::{DemandedKey, KeyHandover},
+        partition_key_offers::HeldBranchQuestion,
     },
     MaterializedPartitionMoves, RelayStateCommand, RowClaimProgress, UnofferedClaim,
 };
 
 impl MaterializedPartitionMoves {
     /// What the row this unit has for `key` tells about its branch, when the unit has one.
-    fn held_copy(&self, state: &MaterializedRelayStateRead, key: &BranchKey) -> Option<HeldCopy> {
+    pub(super) fn held_copy(
+        &self,
+        state: &MaterializedRelayStateRead,
+        key: &BranchKey,
+    ) -> Option<HeldCopy> {
         let published = state.published_record(&Some(key.clone()))?;
         let stored = published.branch().as_ref()?;
         Some(HeldCopy::under(stored, &self.transition))
+    }
+
+    /// Finds where the branch of a saved row goes on using the origin of the row we hold.
+    pub(in crate::runtime) fn answer_held_row(
+        &self,
+        runtime: &Runtime,
+        state: &MaterializedRelayStateRead,
+        question: HeldBranchQuestion,
+    ) {
+        if let Some(copy) = self.held_copy(state, question.key()) {
+            question.answer_copy(runtime, &self.domain, &self.transition, copy);
+        }
     }
 
     /// The row this unit has for `key`, when it belongs to another unit, or may as far as this node
@@ -104,6 +122,7 @@ impl MaterializedPartitionMoves {
             && !self.holdings.needs_confirmation(&branch)
             && !self.claimant.is_moving(&key);
         if !has_row {
+            self.note_offer_demand(&key);
             self.holder_waits = true;
             self.demand(runtime, &key);
             return;
@@ -116,6 +135,7 @@ impl MaterializedPartitionMoves {
             key,
             copies: LocatedKey::only_in(holder),
             revision,
+            offer_end: None,
         });
         state.request_offer(revision);
         // A revision that was offered before, or that no node stores, is followed by no save that
