@@ -116,7 +116,10 @@ impl BlockingRuntime {
             };
             Ok(Self {
                 protected: Some(protected),
-                shared: SharedBlockingPool { owned },
+                shared: SharedBlockingPool {
+                    owned,
+                    outstanding: Arc::default(),
+                },
                 capacity,
             })
         }
@@ -129,6 +132,12 @@ impl BlockingRuntime {
 
     pub(crate) fn capacity(&self) -> BlockingCapacity {
         self.capacity
+    }
+
+    /// Whether a job handed to the shared threads now finds one free, going by the jobs this owner
+    /// handed them.
+    pub(crate) fn has_free_shared_thread(&self) -> bool {
+        self.shared.outstanding() < self.capacity.shared_threads().get()
     }
 
     /// Join outstanding jobs from the native process entry point, outside its async runtime.
@@ -195,10 +204,38 @@ impl BlockingRuntime {
 pub(crate) struct SharedBlockingPool {
     #[cfg(not(any(feature = "shuttle", feature = "loom", feature = "turmoil")))]
     owned: Option<Arc<NativePool>>,
+    /// The jobs handed to the pool that hold one of its threads or wait for one. A count that
+    /// orders nothing else.
+    outstanding: Arc<AtomicUsize>,
+}
+
+/// One job in a pool's count, from the moment it is handed over until it ran or was withdrawn.
+struct OutstandingJob(Arc<AtomicUsize>);
+
+impl OutstandingJob {
+    fn count(outstanding: &Arc<AtomicUsize>) -> Self {
+        outstanding.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(outstanding))
+    }
+}
+
+impl Drop for OutstandingJob {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl SharedBlockingPool {
+    fn outstanding(&self) -> usize {
+        self.outstanding.load(Ordering::Relaxed)
+    }
+
     fn spawn<T: Send + 'static>(&self, job: impl FnOnce() -> T + Send + 'static) -> JoinHandle<T> {
+        let outstanding = OutstandingJob::count(&self.outstanding);
+        let job = move || {
+            let _outstanding = outstanding;
+            job()
+        };
         #[cfg(not(any(feature = "shuttle", feature = "loom", feature = "turmoil")))]
         if let Some(pool) = &self.owned {
             return task::spawn_blocking_on(&pool.handle, job);

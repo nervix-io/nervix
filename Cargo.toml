@@ -243,6 +243,7 @@ nix = { workspace = true, features = ["fs"] }
 nonzero_ext = { workspace = true }
 num-rational = { workspace = true }
 nvml-wrapper = { workspace = true }
+nvml-wrapper-sys = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic", "trace"] }
 opentelemetry_sdk = { workspace = true, features = ["trace"] }
@@ -258,6 +259,7 @@ ort = { workspace = true, features = [
   "webgpu",
 ] }
 petgraph = { workspace = true }
+procfs-core = { workspace = true }
 prometheus = { workspace = true }
 prost = { workspace = true }
 prost-reflect = { workspace = true, features = ["serde"] }
@@ -845,6 +847,7 @@ nix = "0.32.0"
 # compiler rather than by a runtime guard.
 nonzero_ext = "0.3"
 nvml-wrapper = "0.13.0"
+nvml-wrapper-sys = "0.10.0"
 opendal = "0.58"
 # The Reqwest transport an Iceberg object-store operator carries in its context, built over the
 # emitter's own client. Its TLS features stay off: that client brings its AWS-LC configuration.
@@ -873,6 +876,7 @@ playwright-rs = { version = "0.22.0", default-features = false, features = [
   "rustls-tls-webpki-roots",
   "aws-lc",
 ] }
+procfs-core = { version = "0.18", default-features = false }
 prometheus = "0.14.0"
 prost = "0.14.6"
 prost-reflect = "0.16.5"

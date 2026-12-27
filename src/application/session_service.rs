@@ -59,6 +59,7 @@ use super::{
     configured_choices::{ConfiguredChoices, ConfiguredQuery},
     describe_output::placement_runtime_node_ref_suggestions,
     model_mutation::command_error,
+    node_memory::NodeMemoryReader,
     observability_http::ObservedNode,
     resource::{
         ResourceUploadExecutions, completed_resource_version_suggestions,
@@ -207,6 +208,8 @@ pub(in crate::application) struct SessionServiceInner {
     /// the schedule task that installs every admitted revision.
     pub(in crate::application) https_certificates: HttpsListenerCertificates,
     pub(in crate::application) runtime: Runtime,
+    /// Also read by the metrics listener, which reads this node's memory for each scrape.
+    pub(in crate::application) node_memory: NodeMemoryReader,
     /// Also read by configured endpoint admission and the readiness listener.
     pub(in crate::application) initialization: Arc<super::node_initialization::NodeInitialization>,
     /// Also held by the initial schedule reconciliation task until process shutdown.
@@ -305,6 +308,7 @@ impl SessionServiceInner {
             initialization: self.initialization.clone(),
             runtime_admission: self.runtime_admission.clone(),
             runtime: self.runtime.clone(),
+            node_memory: self.node_memory.clone(),
         }
     }
 }

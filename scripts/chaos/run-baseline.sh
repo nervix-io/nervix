@@ -1872,6 +1872,9 @@ fi
 if [[ "${node_settings_scenario}" == true ]]; then
     compose_args+=(--file "${script_dir}/compose.node-settings.yaml")
 fi
+if [[ "${scenario}" == capability-roll ]]; then
+    compose_args+=(--file "${script_dir}/compose.capability-roll.yaml")
+fi
 if [[ "${scenario}" == acknowledgements ]]; then
     compose_args+=(--file "${script_dir}/compose.acknowledgements.yaml")
 elif [[ "${scenario}" == crowded-relays || "${scenario}" == many-rows ]]; then
