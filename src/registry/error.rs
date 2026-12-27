@@ -218,6 +218,8 @@ pub(crate) enum ConnectorDeclarationIssue {
     EmptyPrometheusHelp,
     #[error("invalid Prometheus label name '{key}'")]
     InvalidPrometheusLabelName { key: String },
+    #[error("Prometheus histogram label name '{key}' is reserved for bucket upper bounds")]
+    ReservedPrometheusHistogramLabel { key: String },
     #[error("{} VALUES key {key:?} contains a NUL byte", ConnectorKind::MongoDb)]
     MongoDbFieldName { key: String },
     #[error(
@@ -1073,6 +1075,18 @@ pub(crate) enum RegistryError {
         arm: ErrorArmPosition,
         scope: &'static str,
         class: MessageErrorClass,
+    },
+    /// An ingestor writes an `ON THROTTLED ERROR` arm without any `RATE LIMIT ... SKIP` clause
+    /// that could raise a `THROTTLED` error.
+    #[error(
+        "ingestor '{node}'{list} in domain '{domain}' error arm {arm} handles THROTTLED errors, \
+         which only a RATE LIMIT ... SKIP clause raises"
+    )]
+    ThrottledErrorArmRequiresSkip {
+        domain: DomainName,
+        node: ModelName,
+        list: ErrorArmList,
+        arm: ErrorArmPosition,
     },
     #[error(
         "emitter '{emitter}' in domain '{domain}' VALUES target '{target}' for {connector} would \

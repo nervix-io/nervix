@@ -111,7 +111,10 @@ async fn assert_waits_while_its_exchange_lives(frame: ControlEnvelope) {
             &executor_b,
             memory,
             class.control_body_limit(&executor_b),
-            frame.clone(),
+            wire::JointAsk::Control {
+                number: wire::JointRequestNumber::FIRST,
+                control: frame.clone(),
+            },
         )
         .await
         .expect("a test frame fits its class's control body limit");

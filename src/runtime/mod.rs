@@ -226,6 +226,7 @@ mod branch_runtime;
 #[doc(hidden)]
 pub mod branch_table_benchmark;
 mod capacity_attempt;
+mod claimed_key_forgets;
 mod claimed_lifecycle;
 mod client_emitter;
 mod client_ingestor;
@@ -300,6 +301,8 @@ mod inferencer_state_inspection;
 pub(crate) use inferencer_archive::CapturedInferencer;
 #[cfg(test)]
 mod held_memory_tests;
+#[cfg(test)]
+mod idle_branch_memory_tests;
 mod ingest_decoding;
 mod ingest_group;
 mod ingest_metadata;
@@ -311,6 +314,8 @@ mod ingestion_time;
 mod ingestor_quiesce;
 mod ingestor_start;
 mod ingestors;
+#[cfg(test)]
+mod installed_revision_fixtures;
 mod internal_batch;
 mod internal_batch_packing;
 mod internal_batch_payloads;
@@ -322,6 +327,7 @@ mod local_drain;
 mod local_save;
 mod lookup_hash_map;
 mod lookup_loading;
+mod lost_owners;
 mod lsm_sequence;
 mod materialized_partition_moves;
 mod materialized_read;
@@ -356,6 +362,7 @@ mod ownership_handoff_error;
 mod parametrizer_partition;
 mod partition_claims;
 mod partition_holdings;
+mod partition_key_handover;
 mod partition_key_offers;
 mod partition_retirement;
 mod planning;
@@ -380,6 +387,8 @@ mod reconnect_backoff;
 mod record_metadata;
 mod reingestor;
 mod relay_batch;
+mod relay_batch_delivery;
+mod relay_batch_parts;
 mod relay_boundary;
 mod relay_channel;
 mod relay_delivery_charge;
@@ -483,7 +492,8 @@ pub(crate) use branch_key_order::BranchKeyOrder;
 use branch_lifecycle_state::{BranchLifecycleCheckpoint, ReplicatedBranchLifecycle};
 use branch_listing::{ContinuedCopy, ListConfirmation, ListedLifetime, UnitBranchLists};
 use branch_lru_state::{
-    BranchLruSnapshotError, decode_branch_lru_snapshot, encode_branch_lru_snapshot,
+    BranchLruSnapshotError, ClaimedCopy, ListedBranch, StoredBranch, StoredLifecycle,
+    StoredTransition, decode_branch_lru_snapshot, encode_branch_lru_snapshot,
 };
 use branch_runtime::{
     BranchRuntime, BranchRuntimeMetrics, IngestorRouteRuntime, MaterializedDomainHandles,
@@ -531,6 +541,8 @@ use domain_execution::{
     DomainExecution, DomainRoutingError, DomainRoutingSnapshot, MessageErrorCounters,
     ObservedDomainTick, RelayUnitRef, RuntimeDomainState,
 };
+#[cfg(all(test, feature = "shuttle"))]
+pub(crate) use domain_stop::ShuttleStoppingEmitter;
 use emitter_buffer::{
     DeliveredAcknowledgements, EmitterBatchBuffer, EmitterBufferedMessages, EmitterHeldMessages,
     EmitterPublication, EmitterPublishBatch, ErrorRouteInputs, PublishReport, RouteSourceRows,
@@ -729,10 +741,11 @@ use reingestor::{
 };
 use relay_batch::build_stream_record_batch_preserving_acks;
 use relay_boundary::{
-    BranchRelayDispatchGateLease, ConcreteRelayRuntime, ConcreteRelayRuntimeBuild, OwnerDelivery,
-    OwnerEntry, RelayBoundaryBuilder, RelayBoundaryFanout, RelayBoundaryFanoutMap,
-    RelayBoundaryServices, RelayOutboundSlot, RelayOwnerRoutes, RelayOwnerTask, RelayRuntimeFanIn,
-    RemoteRuntimeConsumer, addressable_count,
+    BranchRelayDispatchGateLease, ConcreteRelayRuntime, ConcreteRelayRuntimeBuild,
+    LostOwnerHandoffGuard, OwnerDelivery, OwnerEntry, RelayBoundaryBuilder, RelayBoundaryFanout,
+    RelayBoundaryFanoutMap, RelayBoundaryServices, RelayOutboundSlot, RelayOwnerRoutes,
+    RelayOwnerTask, RelayRuntimeFanIn, RemoteRuntimeConsumer, UnplacedRuntimeConsumers,
+    addressable_count,
 };
 pub(in crate::runtime) use relay_channel::{
     OwnedRelayDispatchPermit, RelayDispatchGate, RelayDispatchGateHold, RelayDispatchGateLease,
@@ -747,8 +760,8 @@ use relay_processor_node::RelayProcessorError;
 pub(in crate::runtime) use relay_refusal::{RelayDispatchResult, RelayRefusal, RelayRejection};
 use relay_state_task::{RelayStateTask, RelayStateTaskSpec};
 use relay_transit::{
-    RelayAdmissions, RelayOwnerAdmission, RelayOwnerBatchCompletion, RelayOwnerSend,
-    RelayReceivedAdmission, RelayTransit,
+    RelayAdmissions, RelayDeferredAdmission, RelayOwnerAdmission, RelayOwnerBatchCompletion,
+    RelayOwnerSend, RelayReceivedAdmission, RelayTransit,
 };
 use remote_ack_owner::RemoteDispatchRegistry;
 use remote_dispatch::{RemoteDispatcher, SharedRemoteAckTiming};
@@ -773,7 +786,7 @@ use snapshot_staging::{SnapshotStagingLimits, StagingAttempt};
 use state_replication::{
     ActivatedRuntimeStateHandoff, CheckpointWriter, PreparedForcedRuntimeStateRecovery,
     PreparedRuntimeStateHandoff, PreparedRuntimeStateSnapshot, PublishedBranchState,
-    RestorableBranchLifecycle, ResumedCopy,
+    ReplicaAcknowledgementGates, RestorableBranchLifecycle, ResumedCopy,
 };
 pub(in crate::runtime) use state_store::{
     ForcedRuntimeStateRecoveryAuthorization, ForcedRuntimeStateRecoveryIdentity,
@@ -801,13 +814,13 @@ use test_fixtures::{
     parametrized_by, parametrizer_model, planned_entrypoints_for_test, processor_parametrized_by,
     publish_state_identity, publish_test_relay_routing, quiesce_test_batch, receiving_relay,
     row_value, runtime_with_dns, scheduled_model, scheduled_statement, scheduled_statements,
-    scheduled_unit_without_reads, single_unit_base, single_unit_target, staying_unit,
-    string_branch_key, tenant_parametrizer_schedule, test_correlation_key_plan, test_domain_clock,
-    test_domain_clock_authority, test_event_relays, test_execution_revision,
-    test_ingestor_quiesce_control, test_inherited_key_plan, test_junction, test_key_declaration,
-    test_key_plan, test_named_parametrization, test_optional_schema, test_parametrization,
-    test_relay_boundary_services, test_repartitioning_revision, test_schema, test_tenant_relay,
-    test_topology_revision, u32_branch_key, unpaced_domain_state,
+    scheduled_unit_without_reads, single_unit_base, single_unit_forced_recovery_base,
+    single_unit_target, staying_unit, string_branch_key, tenant_parametrizer_schedule,
+    test_correlation_key_plan, test_domain_clock, test_domain_clock_authority, test_event_relays,
+    test_execution_revision, test_ingestor_quiesce_control, test_inherited_key_plan, test_junction,
+    test_key_declaration, test_key_plan, test_named_parametrization, test_optional_schema,
+    test_parametrization, test_relay_boundary_services, test_repartitioning_revision, test_schema,
+    test_tenant_relay, test_topology_revision, u32_branch_key, unpaced_domain_state,
     unparametrized_subscription_definition, validate_wasm_test_output_groups,
     validate_wasm_test_outputs, vm_input_from_schema_rows, vm_input_from_test_rows,
     wait_for_persisted_runtime_state_lsm, wasm_generated_pool, wasm_guest_column,
@@ -906,6 +919,7 @@ use crate::registry::{PlannedModel, parametrized_node_specs_from_models};
 pub(crate) mod report_observer;
 mod unit_course;
 mod unit_tenure;
+mod units_taken_away;
 mod vm_compile;
 mod vm_input;
 mod wasm_checkpoint;

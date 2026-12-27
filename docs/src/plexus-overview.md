@@ -111,7 +111,7 @@ CREATE [IF NOT EXISTS] JAQ JSON|YAML|TOML|XML|CBOR CODEC <name>
 
 CREATE [IF NOT EXISTS] PROTOBUF CODEC <name>
   USING RESOURCE <resource> VERSION <n> | LATEST
-  CONFIG {'file' = '<path.proto>', 'include' = '.'}
+  CONFIG {file = '<path.proto>', include = '.'}
   MESSAGE '<package.Message>'
   [BATCH MESSAGE '<package.BatchMessage>']
   TO SCHEMA <schema>
@@ -326,7 +326,7 @@ Operations in one `ALTER RELAY`, `ALTER JUNCTION`, `ALTER DEDUPLICATOR`, `ALTER 
 processor's own list directly, and a route's inside `ALTER ROUTE TO <relay>`. An ingestor or emitter
 `ALTER` repeats its stored connector and entity, such as `ALTER KAFKA TOPIC INGESTOR` or `ALTER OTEL
 METRICS EMITTER`, and preserves that pair. Its replacement body uses the same entity's grammar. See
-[Streams And State](relay.md#altering-relays) for relay operations and [Relay
+[Relays And State](relay.md#altering-relays) for relay operations and [Relay
 Partitions](relay.md#changing-the-partition-count) for `ALTER PARAMETRIZER ... SET PARTITIONS`,
 which moves each key's state to its new partition on a running domain, [Processors](processors.md)
 for the full processor operation shapes, and [Emitters](emitters.md#altering-emitters) and
@@ -364,10 +364,9 @@ reference, locator and options; for example a `KAFKA TOPIC` body names its clien
 The generated [Connector Capabilities](./connector-capabilities.md) catalog lists the current pairs,
 and the [Ingestors](./ingestors.md) and [Emitters](./emitters.md) manuals give each complete body.
 Completion offers each composed head as one item. Inspection and addressing use the named Model
-kind: `DESCRIBE INGESTOR`, `SHOW CREATE EMITTER` and `DROP CLIENT`. An ingestor body whose entity
-holds its source back or throttles excess payloads may write repeatable
-`RATE LIMIT <count> [OF <measure>] PER <duration> BURST <count>` clauses between its `MODE` and `ON QUIESCE`; see
-[Rate Limits](./ingestors.md#rate-limits).
+kind: `DESCRIBE INGESTOR`, `SHOW CREATE EMITTER` and `DROP CLIENT`. An ingestor body whose entity accepts rate limits may write repeatable
+`RATE LIMIT <count> [OF <measure>] PER <duration> BURST <count> PAUSE | SKIP` clauses between its
+`MODE` and `ON QUIESCE`; see [Rate Limits](./ingestors.md#rate-limits).
 
 An endpoint ingestor's pause buffer writes when to respond after its size, using
 `RESPOND IMMEDIATE` or `RESPOND AFTER RESUME` where its delivery mode supports that choice.
@@ -963,7 +962,7 @@ WebSocket clients and endpoints may also reference a signaling protocol:
 CREATE [IF NOT EXISTS] SIGNALING PROTOCOL <name>
   FORMAT JSON | YAML | TOML | XML | CBOR | RAW
        | PROTOBUF USING RESOURCE <resource> VERSION <n> | LATEST
-         CONFIG { '<key>' = '<value>' }
+         CONFIG { file = '<path.proto>', include = '.' }
          SEND MESSAGE '<message_type>' WAIT MESSAGE '<message_type>'
   ON CONNECT
   ( SEND JAQ '<program>'[, '<program>'...]

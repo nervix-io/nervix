@@ -5,7 +5,7 @@ use std::num::NonZeroU32;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     ClientConfig, ClientConfigEntry, ClientName, ClientPoolBounds, ClientResourceMount,
-    CreateClientWebsockets, RequestedResourceVersion,
+    CreateClientWebsockets, ProtobufConfigKey, RequestedResourceVersion,
 };
 
 use crate::Arbitrary;
@@ -56,6 +56,20 @@ impl Arbitrary<'_> {
         for _ in 0..count {
             entries.push(ClientConfigEntry {
                 key: self.string(),
+                value: self.string(),
+            });
+        }
+        entries
+    }
+
+    /// Protobuf `CONFIG` entries whose keys come from the declared [`ProtobufConfigKey`] set.
+    pub fn protobuf_config_entries(&mut self) -> Vec<ClientConfigEntry> {
+        let count = self.entropy.count(CONFIG_ENTRIES);
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            let key = self.entropy.pick(ProtobufConfigKey::ALL);
+            entries.push(ClientConfigEntry {
+                key: key.as_str().to_string(),
                 value: self.string(),
             });
         }

@@ -515,7 +515,7 @@ async fn stopped_wasm_ownership_recovery_preserves_the_complete_checkpoint_inven
     let entity = processor.identity();
     nodes.push(processor);
     let schedule = ScheduledDomain::new(domain.clone(), nodes, Vec::new());
-    let base_schedule_fingerprint = single_unit_base(&schedule, &entity);
+    let base_schedule_fingerprint = single_unit_forced_recovery_base(&schedule, &entity);
     let target_schedule_fingerprint = single_unit_target(&schedule, &entity);
     runtime
         .rebuild_domain_from_schedule(&destination, &domain, Some(schedule), false)
@@ -535,7 +535,8 @@ async fn stopped_wasm_ownership_recovery_preserves_the_complete_checkpoint_inven
     for (kind, payload) in [
         (
             RuntimeStateKind::BranchLru,
-            encode_branch_lru_snapshot(&entries).expect("the complete lifecycle should encode"),
+            encode_branch_lru_snapshot(&entries, None)
+                .expect("the complete lifecycle should encode"),
         ),
         (
             RuntimeStateKind::WasmProcessor,
@@ -2143,7 +2144,7 @@ async fn an_owner_reads_storage_only_for_a_placement_it_holds_no_state_for() {
         .publish(PersistedRuntimeStateEntry {
             lineage: nervix_models::CheckpointLineage::new(0),
             lsm: 2,
-            payload: encode_branch_lru_snapshot(&[]).expect("an empty lifecycle encodes"),
+            payload: encode_branch_lru_snapshot(&[], None).expect("an empty lifecycle encodes"),
         });
     store
         .persist_latest_snapshot(&lifecycle, 7, &[7])
@@ -2210,7 +2211,12 @@ async fn a_returning_former_owner_serves_its_stored_history_as_a_replica() {
     assert_eq!(described.lineage, former);
     assert_eq!(described.lsm, 50);
     let recovered = runtime
-        .forced_recovery_checkpoint(&placement, &[], Instant::now() + Duration::from_secs(5))
+        .forced_recovery_checkpoint(
+            &placement,
+            None,
+            &[],
+            Instant::now() + Duration::from_secs(5),
+        )
         .await
         .expect("local recovery can inspect the saved former-owner copy");
     assert_eq!(
@@ -2303,7 +2309,7 @@ async fn forced_recovery_reads_a_durable_lifecycle_before_the_replica_task_loads
         None,
     );
     let revision = 7;
-    let payload = encode_branch_lru_snapshot(&[]).expect("the lifecycle checkpoint encodes");
+    let payload = encode_branch_lru_snapshot(&[], None).expect("the lifecycle checkpoint encodes");
     runtime
         .inner
         .state_store
@@ -2315,7 +2321,12 @@ async fn forced_recovery_reads_a_durable_lifecycle_before_the_replica_task_loads
     assert!(lifecycle.latest().is_none());
 
     let recovered = runtime
-        .forced_recovery_checkpoint(&placement, &[], Instant::now() + Duration::from_secs(5))
+        .forced_recovery_checkpoint(
+            &placement,
+            None,
+            &[],
+            Instant::now() + Duration::from_secs(5),
+        )
         .await
         .expect("the forced recovery can read this replica's state");
     let copy = recovered
@@ -2382,6 +2393,7 @@ fn an_owner_lists_the_branch_checkpoints_of_the_states_it_owns(#[case] kind: Mod
             state: state_kind,
             lineage: nervix_models::CheckpointLineage::new(0),
             lsm: 0,
+            awaited: false,
         }]
     );
 
@@ -2427,6 +2439,7 @@ fn an_owner_lists_the_branch_checkpoints_of_the_states_it_owns(#[case] kind: Mod
             state: state_kind,
             lineage: nervix_models::CheckpointLineage::new(0),
             lsm: revision,
+            awaited: false,
         }]
     );
 }

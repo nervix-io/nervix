@@ -29,7 +29,7 @@ Feature: Protobuf codec
       );
         CREATE PROTOBUF CODEC notification_codec
         USING RESOURCE proto_bundle VERSION 1
-        CONFIG {'file' = 'notification.proto', 'include' = '.'}
+        CONFIG {file = 'notification.proto', include = '.'}
         MESSAGE 'nervix.test.Notification'
         TO SCHEMA notification
         WITH JAQ TRANSFORMATIONS ON INGESTION '{user_id: .user_id, payload: .payload}';
@@ -90,7 +90,7 @@ Feature: Protobuf codec
       CREATE WIRE JSON CODEC exact_reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE PROTOBUF CODEC transforming_reading_codec
         USING RESOURCE proto_bundle VERSION 1
-        CONFIG {'file' = 'reading.proto', 'include' = '.'}
+        CONFIG {file = 'reading.proto', include = '.'}
         MESSAGE 'nervix.test.Reading'
         TO SCHEMA reading
         WITH JAQ TRANSFORMATIONS
@@ -141,3 +141,102 @@ Feature: Protobuf codec
       | cluster_size | levels_type |
       | 1            | VEC<F64>    |
       | 3            | VEC<F64>    |
+
+  Scenario Outline: Protobuf codec CONFIG uses unquoted lower-case keys and rejects invalid keys
+    Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And node "node-1" has resource directory "proto_dir" containing
+      """
+      {
+        "notification.proto": "syntax = \"proto3\";\npackage nervix.test;\n\nmessage Notification {\n  uint32 user_id = 1;\n  string tenant = 2;\n  string payload = 3;\n}\n"
+      }
+      """
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE RESOURCE proto_bundle;
+      UPLOAD RESOURCE proto_bundle VERSION '{{proto_dir}}';
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA notification (
+        user_id I64,
+        payload STRING
+      );
+      CREATE PROTOBUF CODEC notification_codec
+        USING RESOURCE proto_bundle VERSION 1
+        CONFIG { file = 'notification.proto', include = '.' }
+        MESSAGE 'nervix.test.Notification'
+        TO SCHEMA notification
+        WITH JAQ TRANSFORMATIONS ON INGESTION '{user_id: .user_id, payload: .payload}';
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE VHOST edge http-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT http_notifications_endpoint
+        ON edge
+        PATH '/ingest';
+      CREATE HTTP ENDPOINT INGESTOR http_notifications
+        FROM http_notifications_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
+        TO notifications
+        INHERIT ALL
+        UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION notifications_subscription TO notifications;
+      START;
+      """
+    And these Plexus commands are executed on the active session
+      """
+      SHOW CREATE CODEC notification_codec;
+      """
+    Then the last command output contains
+      """
+      CREATE PROTOBUF CODEC notification_codec
+        USING RESOURCE proto_bundle VERSION 1
+        CONFIG {
+          file = 'notification.proto',
+          include = '.'
+        }
+      """
+    When protobuf payload fixture "notification" is posted to host "http-{{test_id}}.example.com" path "/ingest"
+    Then the relay subscription receives a payload
+      """
+      {"payload":"aligned","user_id":42}
+      """
+    And the current leader node is saved as placeholder "leader"
+    When the CLI suggests for "CREATE PROTOBUF CODEC next_codec USING RESOURCE proto_bundle VERSION 1 CONFIG { |" on node "{{leader}}"
+    Then the CLI offers exactly "file, files, include, includes, }"
+    When these Plexus commands fail with "found inlcude"
+      """
+      CREATE PROTOBUF CODEC bad_unknown
+        USING RESOURCE proto_bundle VERSION 1
+        CONFIG { inlcude = '.' }
+        MESSAGE 'nervix.test.Notification'
+        TO SCHEMA notification
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.';
+      """
+    And these Plexus commands fail with "found FILE"
+      """
+      CREATE PROTOBUF CODEC bad_upper
+        USING RESOURCE proto_bundle VERSION 1
+        CONFIG { FILE = 'notification.proto' }
+        MESSAGE 'nervix.test.Notification'
+        TO SCHEMA notification
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.';
+      """
+    And these Plexus commands fail with "found \"file\""
+      """
+      CREATE PROTOBUF CODEC bad_quoted
+        USING RESOURCE proto_bundle VERSION 1
+        CONFIG { 'file' = 'notification.proto' }
+        MESSAGE 'nervix.test.Notification'
+        TO SCHEMA notification
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.';
+      """
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 0             |

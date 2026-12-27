@@ -26,11 +26,20 @@ const INCARNATION: u64 = 4;
 
 type OfferEnd = oneshot::Receiver<PartitionKeyOfferEnd>;
 
+impl RepartitionedUnit {
+    /// Has the table of the unit's partition name each of `keys` as the lifetime [`INCARNATION`],
+    /// as it does while the keys are in use.
+    pub(super) fn use_keys(&mut self, keys: &[&BranchKey]) -> TestBranchPartition {
+        let partition = self.follow_partition();
+        partition.replace(1, keys.iter().map(|key| ((*key).clone(), INCARNATION)));
+        partition
+    }
+}
+
 /// The claimant, whose partition's table names each of `keys` as the lifetime [`INCARNATION`].
 fn unit_using(keys: &[&BranchKey]) -> (RepartitionedUnit, TestBranchPartition) {
     let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
-    let partition = unit.follow_partition();
-    partition.replace(1, keys.iter().map(|key| ((*key).clone(), INCARNATION)));
+    let partition = unit.use_keys(keys);
     (unit, partition)
 }
 
@@ -47,7 +56,7 @@ fn offer_in(epoch: PartitionEpochNumber, key: &BranchKey) -> (OfferedKey, OfferE
 }
 
 /// How an offer ended, which it must have by now or do soon.
-async fn end_of(offer: OfferEnd) -> PartitionKeyOfferEnd {
+pub(super) async fn end_of(offer: OfferEnd) -> PartitionKeyOfferEnd {
     timeout(WAIT, offer)
         .await
         .expect("the offer ends")
@@ -69,7 +78,7 @@ impl RepartitionedUnit {
 
 impl DrivenClaims<'_> {
     /// Offers the unit `key`, as the unit's loop hands an offer over.
-    fn offer(&mut self, key: &BranchKey) -> OfferEnd {
+    pub(super) fn offer(&mut self, key: &BranchKey) -> OfferEnd {
         let (offered, ended) = offer_in(self.unit.transition.epoch, key);
         self.take(offered);
         ended
@@ -112,7 +121,10 @@ impl DrivenClaims<'_> {
 
     /// The report of the next claim as a holder that gave the key away would have caused it.
     async fn answered_claim(&mut self) -> ClaimProgress {
-        let ClaimProgress::Claimed { key, offer, .. } = self.failed_claim().await else {
+        let ClaimProgress::Claimed {
+            key, copies, offer, ..
+        } = self.failed_claim().await
+        else {
             panic!("a claim reports as one");
         };
         ClaimProgress::Claimed {
@@ -124,13 +136,16 @@ impl DrivenClaims<'_> {
                 },
                 incarnation: INCARNATION,
                 last_activity: Timestamp::from_unix_nanos(1_000),
+                claimed_copy: None,
+                checkpoint: None,
             }),
+            copies,
             offer,
         }
     }
 
     /// Reports the claim of the offered key as answered, and installs its branch.
-    async fn install_offered(&mut self) {
+    pub(super) async fn install_offered(&mut self) {
         let answered = self.answered_claim().await;
         let outcome = self.progress(answered);
         assert!(outcome.released.is_empty());
@@ -149,6 +164,13 @@ impl DrivenClaims<'_> {
         assert!(released.is_empty());
     }
 
+    /// Hands the unit `report` while a step of the unit holds it back. Returns it when it has to
+    /// wait for that step.
+    fn give_way(&mut self, report: ClaimProgress) -> Option<ClaimProgress> {
+        self.moves
+            .give_way(&self.context, &self.template, &self.instances, report)
+    }
+
     /// Takes a report that ends an offered claim, which then leaves nothing behind.
     fn assert_given_up(&mut self, report: ClaimProgress) {
         let outcome = self.progress(report);
@@ -157,7 +179,7 @@ impl DrivenClaims<'_> {
     }
 }
 
-const NOTHING: UnitPartitionCounts = UnitPartitionCounts {
+pub(super) const NOTHING: UnitPartitionCounts = UnitPartitionCounts {
     held: 0,
     claiming: 0,
     waiting: 0,
@@ -407,17 +429,21 @@ async fn an_offered_copy_of_an_ended_lifetime_is_not_installed() {
     assert_eq!(end_of(offer).await, PartitionKeyOfferEnd::Keep);
 }
 
-/// A WASM state reset gives up the offered claims it finds in flight, and only those.
+/// A WASM state reset gives up the offered claims it finds in flight, and only those: a key that is
+/// offered once the unit let go of the reset is claimed again.
 #[nervix_primitives::test]
 async fn a_reset_gives_up_the_offered_claims_in_flight() {
     let beta = tenant("beta");
     let (unit, _partition) = unit_using(&[&beta]);
     let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
     let offer = claims.offer(&beta);
-    claims.moves.give_up_offered_claims();
+    claims
+        .moves
+        .follow_reset(Some(WasmStateResetScope::AllBranches));
     let answered = claims.answered_claim().await;
     claims.assert_given_up(answered);
     assert_eq!(end_of(offer).await, PartitionKeyOfferEnd::Keep);
+    claims.moves.follow_reset(None);
 
     let after = claims.offer(&beta);
     claims.install_offered().await;
@@ -433,12 +459,7 @@ async fn an_offered_claim_gives_way_to_a_step_of_the_unit_unless_a_record_waits(
     let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
     let offer = claims.offer(&beta);
     let answered = claims.answered_claim().await;
-    assert!(
-        claims
-            .moves
-            .give_way(&claims.context, &claims.template, answered)
-            .is_none()
-    );
+    assert!(claims.give_way(answered).is_none());
     assert_eq!(end_of(offer).await, PartitionKeyOfferEnd::Keep);
     assert_eq!(unit.counts(), Some(NOTHING));
 
@@ -446,10 +467,7 @@ async fn an_offered_claim_gives_way_to_a_step_of_the_unit_unless_a_record_waits(
     assert!(claims.admit(&beta, 20).is_none());
     let answered = claims.answered_claim().await;
     assert!(
-        claims
-            .moves
-            .give_way(&claims.context, &claims.template, answered)
-            .is_some(),
+        claims.give_way(answered).is_some(),
         "the report a record waits for is taken once the step ended"
     );
 }
@@ -532,7 +550,7 @@ async fn a_unit_frozen_by_a_planned_move_takes_no_offered_key() {
         PartitionKeyOfferEnd::Keep,
         "the unit took the key up, and its claim failed without a holder"
     );
-    drop_unit(processor).await;
+    processor.discard().await;
 }
 
 /// The unit's task takes no key while its domain is paused, and takes it once the domain runs.
@@ -568,5 +586,12 @@ async fn a_unit_of_a_paused_domain_takes_no_offered_key() {
         PartitionKeyOfferEnd::Keep,
         "the unit took the key up, and its claim failed without a holder"
     );
-    drop_unit(processor).await;
+    processor.discard().await;
 }
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_key_demand_tests.rs"]
+mod key_demands;

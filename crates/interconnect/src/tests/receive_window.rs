@@ -33,7 +33,6 @@ struct WindowedBulkStream;
 
 impl InterconnectStreamRequest for WindowedBulkStream {
     const NAME: &'static str = "test_windowed_bulk_stream";
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Snapshot;
 }
 
 #[nervix_primitives::test]
@@ -95,7 +94,6 @@ struct ExactReadStream;
 
 impl InterconnectStreamRequest for ExactReadStream {
     const NAME: &'static str = "test_exact_read_stream";
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Snapshot;
 }
 
 /// A reader that admitted the memory a bulk response's bytes take reads them in exact lengths
@@ -411,7 +409,6 @@ struct UnbackedBulkStream;
 
 impl InterconnectStreamRequest for UnbackedBulkStream {
     const NAME: &'static str = "test_unbacked_bulk_stream";
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Snapshot;
 }
 
 /// A node whose windows are all held sends no further bulk request: the request waits for a

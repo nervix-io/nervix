@@ -24,7 +24,7 @@ use nervix_models::{
     IngestorInstances, IngestorInstancingCapability, IngestorReferenceKind, LocatorDeclaration,
     LocatorName, LostInFlightAction, LostInFlightDeclaration, LostInFlightTransports,
     OmittedDeadline, OptionDeclaration, OptionForm, OptionPresence, OptionValue, PollIntakeBatch,
-    RateLimitDeclaration, RateLimitHandling, SYSLOG_FRAME_LIMITS, SyslogEmitterEntity, WaitBound,
+    RateLimitBehavior, RateLimitDeclaration, SYSLOG_FRAME_LIMITS, SyslogEmitterEntity, WaitBound,
     defined_names,
 };
 use serde_json::{Value, json};
@@ -224,27 +224,34 @@ fn ingestor(kind: IngestorEntityKind) -> Value {
         .map(|field| format!("metadata.{}: {} OPTIONAL", field.name(), field.ty()))
         .collect();
     let options: Vec<_> = declared_options.iter().map(option).collect();
-    let mut held = Vec::new();
-    let mut throttled = Vec::new();
+    let mut pause = Vec::new();
+    let mut skip = Vec::new();
     let mut refused = Vec::new();
     for declared in delivery {
-        match rate_limit.handling(declared.kind) {
-            Some(RateLimitHandling::Hold) => held.push(declared.kind.phrase()),
-            Some(RateLimitHandling::Throttle) => throttled.push(declared.kind.phrase()),
-            None => refused.push(declared.kind.phrase()),
+        let behaviors = rate_limit.allowed_behaviors(declared.kind);
+        if behaviors.is_empty() {
+            refused.push(declared.kind.phrase());
+            continue;
+        }
+        if behaviors.contains(&RateLimitBehavior::Pause) {
+            pause.push(declared.kind.phrase());
+        }
+        if behaviors.contains(&RateLimitBehavior::Skip) {
+            skip.push(declared.kind.phrase());
         }
     }
     let rate_limit = json!({
         "class": match rate_limit {
-            RateLimitDeclaration::Held => "held",
-            RateLimitDeclaration::HeldIn(_) => "held_or_throttled",
-            RateLimitDeclaration::Throttled => "throttled",
+            RateLimitDeclaration::PauseAndSkip => "pause_and_skip",
+            RateLimitDeclaration::PauseIn { .. } => "pause_in",
+            RateLimitDeclaration::SkipOnly { .. } => "skip_only",
             RateLimitDeclaration::Unheld => "unheld",
             RateLimitDeclaration::Paced => "paced",
         },
-        "held": held,
-        "throttled": throttled,
+        "pause": pause,
+        "skip": skip,
         "refused": refused,
+        "pause_refusal": rate_limit.pause_refusal().map(|reason| reason.reason()),
     });
     let mut payload_facts = Vec::new();
     for field in payload.fields() {
@@ -543,7 +550,13 @@ fn emitter(kind: EmitterEntityKind) -> Value {
     let body = match body {
         EmitterBodyForm::Codec => "ENCODE USING <codec>",
         EmitterBodyForm::CodecOrWithoutBody => "ENCODE USING <codec> | WITHOUT BODY",
-        EmitterBodyForm::Values => "VALUES { '<field>' = <expression>, ... }",
+        EmitterBodyForm::Values => {
+            if defined_names(kind.connector()).values_for(kind).is_some() {
+                "VALUES { <field> = <expression>, ... }"
+            } else {
+                "VALUES { '<field>' = <expression>, ... }"
+            }
+        }
         EmitterBodyForm::Native => "native Arrow output; no codec",
     };
     json!({
@@ -744,7 +757,7 @@ fn emitter_template(kind: EmitterEntityKind, body: &str) -> String {
         .properties_for(kind)
         .is_empty()
     {
-        body_clause.push_str("\n    [PROPERTIES { '<key>' = <expression>, ... }]");
+        body_clause.push_str("\n    [PROPERTIES { <key> = <expression>, ... }]");
     }
     let batch = match declared.batch {
         EmitterBatchLegality::Required { .. } => "\n  BATCH MAX MESSAGES <count> MAX SIZE <bytes>",

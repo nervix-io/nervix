@@ -31,10 +31,11 @@ mod sample;
 
 pub use error_type::PrometheusErrorType;
 pub use exposition::{
-    PROMETHEUS_DOMAIN_LABEL, PROMETHEUS_EMITTER_LABEL, PROMETHEUS_RESERVED_LABELS,
-    PrometheusEmitter, PrometheusEmitterChange, PrometheusEmitterMode, PrometheusExpositionEmitter,
-    PrometheusExpositionEmitterChange, PrometheusExpositionMetric,
-    PrometheusExpositionPublishingMode, PrometheusLabelName, PrometheusMetricKind,
+    PROMETHEUS_DOMAIN_LABEL, PROMETHEUS_EMITTER_LABEL, PROMETHEUS_HISTOGRAM_BUCKET_LABEL,
+    PROMETHEUS_RESERVED_LABELS, PrometheusEmitter, PrometheusEmitterChange, PrometheusEmitterMode,
+    PrometheusExpositionEmitter, PrometheusExpositionEmitterChange, PrometheusExpositionMetric,
+    PrometheusExpositionPublishingMode, PrometheusHistogramBuckets,
+    PrometheusHistogramBucketsError, PrometheusLabelName, PrometheusMetricKind,
     PrometheusMetricName,
 };
 pub(super) use exposition::{

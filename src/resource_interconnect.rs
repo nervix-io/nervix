@@ -54,7 +54,7 @@ pub(crate) struct FetchResourceArchive {
 impl InterconnectStreamRequest for FetchResourceArchive {
     const NAME: &'static str = "fetch_resource_archive";
     const CLASS: PoolClass = PoolClass::Bulk;
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Resource;
+    const SUBQUOTA: RequestSubquota = RequestSubquota::Transfer;
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]

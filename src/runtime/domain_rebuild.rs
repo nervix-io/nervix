@@ -500,6 +500,10 @@ impl Runtime {
         self.clear_parametrizer_partitions(domain).await;
         self.retire_previous_parametrizer_partitions(Some(domain))
             .await;
+        self.clear_carried_route_items_for_domain(
+            domain,
+            branch_runtime::UNNAMED_BRANCH_AT_ROUTE_STOP,
+        );
 
         let Some(revision) = revision else {
             self.withdraw_undeclared_relay_subscriptions(domain, |_| false);
@@ -850,6 +854,8 @@ impl Runtime {
         // seeds a freshly built domain and re-points the relays of an incrementally moved node.
         let remote_runtime_consumers =
             Self::remote_runtime_consumers_for_revision(&revision, local_node_id);
+        let unplaced_runtime_consumers =
+            Self::unplaced_runtime_consumers_for_revision(&revision, local_node_id);
         for (relay, builder) in relay_builders.iter_mut() {
             builder.remote_runtime_consumers = remote_runtime_consumers
                 .get(relay)
@@ -899,6 +905,12 @@ impl Runtime {
                 None => RelayOwnerRoutes::default(),
             };
             services.replace_owner_routes(routes.at_revision(revision.runtime_revision));
+            services.replace_unplaced_runtime_consumers(
+                unplaced_runtime_consumers
+                    .get(relay)
+                    .cloned()
+                    .unwrap_or_default(),
+            );
         }
         let mut relay_owner_tasks = BTreeMap::new();
         for node in revision.nodes.values() {
@@ -1132,6 +1144,10 @@ impl Runtime {
                 endpoint_routes,
                 node_tasks,
                 units_run_on_since: None,
+                units_rest_since: self
+                    .domain_clock_lifecycle(domain)
+                    .ok()
+                    .and_then(|clock| clock.stop_units_rest()),
                 emitter_tasks,
                 generator_tasks,
                 reingestor_tasks,
@@ -1342,6 +1358,7 @@ impl Runtime {
             endpoint_routes,
             node_tasks: HashMap::default(),
             units_run_on_since: None,
+            units_rest_since: None,
             emitter_tasks: HashMap::default(),
             generator_tasks: HashMap::default(),
             reingestor_tasks: HashMap::default(),

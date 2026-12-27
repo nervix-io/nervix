@@ -12,7 +12,7 @@
 
 use std::time::Duration;
 
-use nervix_model_harness::shuttle::{check_dfs, check_random};
+use nervix_model_harness::shuttle::{check_dfs, check_interleavings, check_random};
 use nervix_primitives::{
     sync::{oneshot, watch},
     time::Instant,
@@ -24,6 +24,7 @@ use crate::{
     runtime::{
         branch_buffering::RuntimeWake,
         processor_branch_task::ProcessorNodeCommand,
+        relay_batch::CutRelayBatch,
         relay_interaction::{RelayInteraction, RelayInteractionEvent, RelayInteractionInput},
         relay_owner_order::RelayOwnerHandOnOutcome,
     },
@@ -52,6 +53,44 @@ fn shuttle_drop_captures_a_consumer_departure_racing_relay_destruction() {
         },
         Some(128),
     );
+}
+
+/// A DROP reads what its relay holds while the relay's owner cuts a batch in two and lets go of the
+/// rows that went first. Whichever holds the DROP finds, together they name every message of the
+/// batch once: all of them, or the later rows alone once the first ones are gone. A half cut after
+/// the DROP is held no more.
+#[test]
+fn shuttle_a_drop_racing_a_cut_batch_counts_each_message_once() {
+    check_interleavings(|| {
+        shuttle::future::block_on(async {
+            let held = Arc::new(RelayHeldMessages::new(
+                &super::relay_boundary::test_held_memory(),
+            ));
+            let rows = (0..3).map(|_| quiesce_test_batch()).collect();
+            let mut batch = RelayRecordBatch::concat(rows).expect("the rows share a schema");
+            let hold = RelayHeldMessages::admit_local(&held, 3, 0).expect("the relay is active");
+            let all = hold.first().span(3).expect("the test span fits");
+            let rest = hold
+                .first()
+                .offset(1)
+                .and_then(|second| second.span(2))
+                .expect("the test span fits");
+            batch.relay_hold = Some(hold);
+            let cutting = nervix_primitives::task::spawn(async move {
+                let CutRelayBatch { first, rest } = batch.cut_after(1);
+                drop(first);
+                rest
+            });
+            let discarded = held.discard();
+            assert!(
+                discarded == [all] || discarded == [rest],
+                "the drop finds each message once: {discarded:?}"
+            );
+            let rest = cutting.await.expect("the owner cuts its batch");
+            assert_eq!(rest.message_count(), 2);
+            assert!(held.discard().is_empty(), "nothing is held after the drop");
+        });
+    });
 }
 
 #[test]
@@ -1310,5 +1349,100 @@ fn shuttle_an_owner_delivery_counts_from_its_admission_and_enters_under_a_drain_
             });
         },
         1_000,
+    );
+}
+
+#[test]
+fn shuttle_unplaced_and_replaced_consumer_races_owner_fanout() {
+    check_dfs(
+        || {
+            shuttle::future::block_on(async {
+                let services = test_relay_boundary_services();
+                let mut old_consumer = services.add_local_runtime_consumer(AckMode::Attached);
+                let (root, completion) = AckSet::root();
+                let mut batch = quiesce_test_batch();
+                batch.acks = vec![root];
+                let (_owner_runs, orders) = watch::channel(RelayOwnerOrder::Serve);
+
+                let handing_on = services.clone();
+                let owner = nervix_primitives::task::spawn(async move {
+                    handing_on
+                        .fanout_owner_batch(
+                            &domain("default"),
+                            &named("events"),
+                            Unit::SINGLE,
+                            &batch,
+                            &ConfiguredFaultInjection::default(),
+                            &orders,
+                        )
+                        .await
+                        .assured("the batch reaches either the old consumer or the restored one");
+                });
+
+                let swapping = services.clone();
+                let swap = nervix_primitives::task::spawn(async move {
+                    // First schedule update retires the local consumer and leaves it unplaced.
+                    let mut unplace_lease = RelayDispatchGateLease::engage(
+                        swapping.fanout.dispatch_gate(),
+                        Instant::now() + Duration::from_secs(86_400),
+                        "consumer becomes unplaced",
+                    );
+                    assert!(unplace_lease.wait_quiescent().await);
+                    let old_received = match old_consumer.try_recv() {
+                        RelayTryRecv::Batch(batch) => Some(batch),
+                        RelayTryRecv::Empty | RelayTryRecv::Closed => None,
+                    };
+                    drop(old_consumer);
+                    swapping.remove_local_runtime_consumer(AckMode::Attached);
+                    let mut unplaced = UnplacedRuntimeConsumers::default();
+                    unplaced.record(None);
+                    swapping.replace_unplaced_runtime_consumers(unplaced);
+                    drop(unplace_lease);
+
+                    // Second schedule update places the consumer onto a node again.
+                    let mut place_lease = RelayDispatchGateLease::engage(
+                        swapping.fanout.dispatch_gate(),
+                        Instant::now() + Duration::from_secs(86_400),
+                        "consumer placed onto a node",
+                    );
+                    assert!(place_lease.wait_quiescent().await);
+                    let new_consumer = swapping.add_local_runtime_consumer(AckMode::Attached);
+                    swapping
+                        .replace_unplaced_runtime_consumers(UnplacedRuntimeConsumers::default());
+                    drop(place_lease);
+                    (old_received, new_consumer)
+                });
+
+                let (old_received, mut new_consumer) = swap
+                    .await
+                    .assured("schedule updates complete without deadlock");
+                owner.await.assured("owner fan-out completes");
+
+                let new_received = match new_consumer.try_recv() {
+                    RelayTryRecv::Batch(batch) => Some(batch),
+                    RelayTryRecv::Empty | RelayTryRecv::Closed => None,
+                };
+                let delivered_count =
+                    usize::from(old_received.is_some()) + usize::from(new_received.is_some());
+                assert_eq!(
+                    delivered_count, 1,
+                    "the batch must be delivered to exactly one consumer and never dropped or \
+                     falsely acknowledged while unplaced"
+                );
+                let mut completion = std::pin::pin!(completion.wait());
+                assert!(
+                    futures_util::poll!(&mut completion).is_pending(),
+                    "the batch must not be acknowledged before a consumer completes it"
+                );
+                if let Some(delivered) = old_received {
+                    delivered.ack_success();
+                }
+                if let Some(delivered) = new_received {
+                    delivered.ack_success();
+                }
+                assert_eq!(completion.await, AckOutcome::Ack);
+            });
+        },
+        Some(256),
     );
 }

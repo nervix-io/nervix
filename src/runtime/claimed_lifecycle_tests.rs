@@ -127,6 +127,7 @@ impl SavingUnit {
             self.placement.clone(),
             revision,
             lifecycle_of(count),
+            None,
             reach,
         );
         let end = timeout(WAIT, save.until_ended())
@@ -236,7 +237,7 @@ fn stored_lifecycle(
     PersistedRuntimeStateEntry {
         lineage: history,
         lsm: revision,
-        payload: encode_branch_lru_snapshot(&lifecycle_of(count))
+        payload: encode_branch_lru_snapshot(&lifecycle_of(count), None)
             .expect("the owner's lifecycle encodes"),
     }
 }
@@ -387,6 +388,7 @@ async fn a_save_leaves_the_same_lifecycle_in_the_store_and_in_the_nodes_memory()
         unit.placement.clone(),
         7,
         lifecycle_of(2),
+        None,
         LifecycleReach::Replicas,
     );
     assert!(save.runs());
@@ -485,6 +487,7 @@ async fn a_save_never_replaces_a_newer_lifecycle_and_settles_its_claims_all_the_
             unit.placement.clone(),
             revision,
             lifecycle_of(branches),
+            None,
             LifecycleReach::Replicas,
         );
         let end = timeout(WAIT, save.until_ended())
@@ -513,6 +516,7 @@ async fn a_save_that_still_waits_for_memory_is_withdrawn_as_its_unit_ends() {
         unit.placement.clone(),
         7,
         lifecycle_of(2),
+        None,
         LifecycleReach::Replicas,
     );
     full.until_a_save_waits().await;
@@ -549,6 +553,7 @@ async fn a_save_that_waits_while_a_later_owner_history_begins_ends_up_in_it() {
         unit.placement.clone(),
         7,
         lifecycle_of(2),
+        None,
         LifecycleReach::Replicas,
     );
     full.until_a_save_waits().await;
@@ -593,6 +598,7 @@ async fn a_save_settles_nothing_when_the_store_keeps_another_owners_lifecycle() 
         unit.placement.clone(),
         7,
         lifecycle_of(2),
+        None,
         LifecycleReach::Replicas,
     );
     let end = timeout(WAIT, save.until_ended())
@@ -629,6 +635,7 @@ async fn a_save_that_exceeds_the_whole_bulk_class_says_that_its_lifecycle_is_too
         unit.placement.clone(),
         BRANCHES,
         lifecycle_of(BRANCHES),
+        None,
         LifecycleReach::Replicas,
     );
     let end = timeout(WAIT, save.until_ended())
@@ -659,6 +666,7 @@ async fn a_node_without_a_state_store_settles_its_claims_at_once() {
         unit.placement.clone(),
         7,
         lifecycle_of(2),
+        None,
         LifecycleReach::Replicas,
     );
     let end = timeout(WAIT, save.until_ended())

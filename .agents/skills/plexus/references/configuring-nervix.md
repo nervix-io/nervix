@@ -323,6 +323,10 @@ connection, retry and deadline limits.
   unfolds into several messages is acknowledged and redelivered as a whole; a `JAQ JSON` or
   `JAQ CBOR` payload's messages move on while the rest of it is read, and a failure ends it there,
   keeping the messages before it.
+- Protobuf codecs (`CREATE PROTOBUF CODEC`) and protobuf signaling protocols (`FORMAT PROTOBUF`)
+  write their `CONFIG { ... }` keys unquoted in lower case using only `file`, `files`, `include`,
+  and `includes`; quoted keys, other letter cases, and unknown names fail at parse time. See
+  [Schemas And Codecs](../../../../docs/src/schemas-and-codecs.md#codecs).
 - Every codec using the SYSLOG wire schema uses a `SYSLOG CODEC` head and only the exact fixed fields
   documented in `Common` → `Syslog`; keep the format separate from the `SYSLOG CLIENT` transport,
   use only `MODE NO ACK` on a `SYSLOG LISTENER` ingestor and a `SYSLOG COLLECTOR` emitter,
@@ -339,10 +343,10 @@ connection, retry and deadline limits.
   per-branch or per-consumer bound; nonowner producer and remote consumer nodes each have one
   additional fixed dispatch slot. `ALTER PARAMETRIZER <parametrizer> SET PARTITIONS <n>` changes the count on a
   running domain and moves each key's state to its new partition; confirm with `DESCRIBE PARAMETRIZER`
-  that no previous count is still moving before changing it again; read `Streams And State` →
+  that no previous count is still moving before changing it again; read `Relays And State` →
   `Changing the partition count`. `MAX BRANCHES` is the parametrizer's total, which its partitions
   share, so it must be at least the partition count; `ALTER PARAMETRIZER <parametrizer> SET MAX
-  BRANCHES <n>` changes it, and `DESCRIBE PARAMETRIZER` shows each partition's share; read `Streams
+  BRANCHES <n>` changes it, and `DESCRIBE PARAMETRIZER` shows each partition's share; read `Relays
   And State` → `The Branch Maximum`.
   For automatic or grouped transport partition inheritance, source agreement and Kafka/Pulsar
   reader placement, read `Partitioned Branches` → `Inherited Partitions` before choosing a
@@ -359,7 +363,8 @@ connection, retry and deadline limits.
   supplies the complete retry policy plus the confirmation window and timeout when that mode
   confirms asynchronously. No operational mode variable is inferred.
 - Write an envelope clause or `PROPERTIES` key only where the emitter's entity declares it, after
-  the payload and before the construction, in the documented order; see
+  the payload and before the construction, in the documented order; write declared `PROPERTIES`
+  keys without quotes in lower case (exact declared spelling); see
   [Emitters → Envelope clauses](../../../../docs/src/emitters.md#envelope-clauses).
 - For Pulsar subscription ownership and the required creation position of an owned subscription,
   read [Ingestors → Pulsar](../../../../docs/src/ingestors.md#pulsar). Distinguish creation policy
@@ -859,16 +864,21 @@ Choose checks relevant to the configured graph:
   and `state.<column>`, masking `SENSITIVE` payload fields and branch-key fields in returned rows.
   `FOR ALL BRANCHES`, `FOR UNPARAMETRIZED`, and `FOR BRANCH KEY` apply only to `SHOW WASM PROCESSOR`
   and `RESET WASM PROCESSOR`.
-- `DELETE DEDUPLICATOR <name> STATE keys [WHERE <condition>] [CANCEL AFTER <duration>];` and
-  `DELETE RELAY <name> MATERIALIZED STATE record [WHERE <condition>] [CANCEL AFTER <duration>];`
-  remove the rows the same condition lists in a `SHOW`. Check the reply per partition, and run the
-  `SHOW` again to see what a cancelled or failed statement left.
+- `DELETE DEDUPLICATOR <name> STATE keys [WHERE <condition>] [CANCEL AFTER <duration>];`,
+  `DELETE RELAY <name> MATERIALIZED STATE record [WHERE <condition>] [CANCEL AFTER <duration>];`,
+  and `DELETE INFERENCER <name> STATE state [WHERE <condition>] [CANCEL AFTER <duration>];`
+  remove the rows the same condition lists in a `SHOW`. For an inferencer, deleting a branch's
+  carried record resets it so its next accepted message starts from `INITIALIZE`. Check the reply
+  per partition, and run the `SHOW` again to see what a cancelled or failed statement left.
 - `UPDATE RELAY <name> MATERIALIZED STATE record SET <field> = <expression>[, ...] [WHERE <condition>] [CANCEL AFTER <duration>];`
-  corrects fields of the records the condition selects. An expression reads `state.<field>`,
+  and `UPDATE INFERENCER <name> STATE state SET <field> = <expression>[, ...] [WHERE <condition>] [CANCEL AFTER <duration>];`
+  correct fields of the records the condition selects. An expression reads `state.<field>`,
   `branch.<field>` and constants. The rules for types, `OPTIONAL` and `SENSITIVE` fields are those of a
-  route's `SET`, and functions must be deterministic. A branch key field and the watermarks cannot be
-  set. Look at the values with a `SHOW` before you repeat an `UPDATE` whose answer was lost: no client
-  sends it again by itself, because a second `SET quota = state.quota + 1` raises a quota twice.
+  route's `SET`, and functions must be deterministic (for an inferencer, results keep exact `F32`
+  bits and declared shapes, and unadorned numeric literals take `F32`). A branch key field and the
+  watermarks cannot be set, and `header` stays read-only. Look at the values with a `SHOW` before
+  you repeat an `UPDATE` whose answer was lost: no client sends it again by itself, because a
+  second `SET quota = state.quota + 1` raises a quota twice.
 - `SHOW WASM PROCESSOR <processor> STATE;` reads guest-state lifetimes, resets, recoveries and, at
   each unit's owner, how far every selected branch's newest save has been copied to the owner's disk
   and to each replica, with the same selection and paging clauses, and the guest's own description

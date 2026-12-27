@@ -14,6 +14,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
     num::NonZeroUsize,
 };
 
@@ -88,6 +89,15 @@ pub(super) fn scheduled_unit_without_reads(
 ) -> ScheduledNodeTask {
     let (reads, _unread) =
         mpsc::channel(crate::runtime::processor_branch_task::PROCESSOR_UNIT_READ_CAPACITY);
+    scheduled_unit(commands, reads, task)
+}
+
+/// A processor unit's scheduled handle around `commands`, `reads` and `task`.
+pub(super) fn scheduled_unit(
+    commands: mpsc::Sender<ProcessorNodeCommand>,
+    reads: mpsc::Sender<crate::runtime::processor_branch_task::ProcessorUnitRead>,
+    task: JoinHandle<()>,
+) -> ScheduledNodeTask {
     let (_restoring, restore) = watch::channel(UnitRestore::Finished);
     let (course, _unit) = watch::channel(UnitCourse::RunsOn);
     let (tenure, _unit) = watch::channel(UnitTenure::Stays);
@@ -419,7 +429,7 @@ pub(super) fn branch_lifecycle_snapshot(
     PersistedRuntimeStateEntry {
         lineage: nervix_models::CheckpointLineage::new(0),
         lsm,
-        payload: encode_branch_lru_snapshot(&entries)
+        payload: encode_branch_lru_snapshot(&entries, None)
             .expect("a current branch lifecycle checkpoint encodes"),
     }
 }
@@ -542,10 +552,23 @@ pub(super) async fn attach_loopback_cluster_over(
     node_id: &ClusterNodeName,
     interconnect: Transport,
 ) -> ClusterNodeIncarnation {
+    let cluster = start_loopback_member(node_id, &interconnect, None).await;
+    let incarnation = cluster.local_incarnation();
+    runtime.attach_remote_dispatcher(Arc::new(cluster), interconnect);
+    incarnation
+}
+
+/// Starts `node_id` as a member of the loopback cluster that the member listening at `seed` belongs
+/// to, or of one of its own without a seed. It gossips over `interconnect`, its transport.
+pub(super) async fn start_loopback_member(
+    node_id: &ClusterNodeName,
+    interconnect: &Transport,
+    seed: Option<SocketAddr>,
+) -> crate::cluster::ClusterHandle {
     // Nothing serves gRPC or the web console in a runtime test. Gossip only announces these
     // addresses, so they name the interconnect listener.
     let interconnect_addr = interconnect.local_addr();
-    let cluster = crate::cluster::start_cluster(crate::cluster::ClusterSettings {
+    crate::cluster::start_cluster(crate::cluster::ClusterSettings {
         cluster_id: "test".to_string(),
         node_id: node_id.clone(),
         grpc_listen_addr: interconnect_addr,
@@ -556,7 +579,7 @@ pub(super) async fn attach_loopback_cluster_over(
             interconnect_addr,
         ),
         interconnect_advertise_addr: interconnect_addr.into(),
-        bootstrap_host: None,
+        bootstrap_host: seed.map(|seed| seed.to_string()),
         recovered_members: Default::default(),
         interconnect: interconnect.clone(),
         membership: crate::cluster::MembershipSettings::default(),
@@ -565,10 +588,25 @@ pub(super) async fn attach_loopback_cluster_over(
         fault_injection: Default::default(),
     })
     .await
-    .expect("a loopback cluster of one node should start");
-    let incarnation = cluster.local_incarnation();
-    runtime.attach_remote_dispatcher(Arc::new(cluster), interconnect);
-    incarnation
+    .expect("a member of a loopback cluster should start")
+}
+
+/// Tells the node of `sender` that the committed record of `receiver`'s node takes no relay batch
+/// whose body is longer than `relay_batch_bytes`.
+pub(super) fn commit_relay_batch_bound(
+    sender: &Transport,
+    receiver: &Transport,
+    relay_batch_bytes: u64,
+) {
+    let node = receiver.node_id().clone();
+    let mut bounds = receiver.local_receive_bounds();
+    bounds.relay_batch_bytes =
+        std::num::NonZeroU64::new(relay_batch_bytes).expect("a committed bound is not zero");
+    let mut record = nervix_arbitrary::Arbitrary::new(&[], nervix_arbitrary::Domain::Vocabulary)
+        .node_capability_record();
+    record.identity = ClusterNodeIdentity::new(node.clone(), ClusterNodeIncarnation::new(1));
+    record.capabilities.receive = bounds;
+    sender.publish_peer_capabilities(&BTreeMap::from([(node, record)]));
 }
 
 /// Makes each of two loopback transports dial the other, as membership does for the nodes of one
@@ -614,7 +652,9 @@ impl RelayOffers {
     /// The newest revision offered since this was last asked, or `None` when nothing newer was.
     pub(super) fn newest(&mut self) -> Option<u64> {
         let mut newest = None;
-        while let AnnouncerStep::Offer { revision, .. } = self.announcer.next(&self.replicas) {
+        while let AnnouncerStep::Offer { revision, .. } =
+            self.announcer.next(|| self.replicas.clone())
+        {
             newest = Some(revision);
         }
         // An announcement ends once nobody is left to offer it to.
@@ -641,9 +681,19 @@ impl RestingOwner {
         domain: &DomainName,
         parametrizer: &ParametrizerName,
     ) -> Self {
+        Self::of_partition(runtime, domain, parametrizer, Unit::SINGLE).await
+    }
+
+    /// Holds the partition `unit` of `parametrizer` and copies its owner's registry, as the leader
+    /// of the move asks this node to.
+    pub(super) async fn of_partition(
+        runtime: &Runtime,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        unit: Unit,
+    ) -> Self {
         let partition = NodeRef::new(ModelKind::Parametrizer, ModelName::from(parametrizer));
-        let targets =
-            EntityGateTargets::Units(vec![NodeUnitRef::new(partition.clone(), Unit::SINGLE)]);
+        let targets = EntityGateTargets::Units(vec![NodeUnitRef::new(partition.clone(), unit)]);
         let coordination = CoordinationIdentity::new(named("node-1"), 1, 1);
         let held = runtime.freeze_drained_ownership_handoff(&coordination, domain, &[], &targets);
         assert!(
@@ -651,7 +701,7 @@ impl RestingOwner {
             "no relay feeds a parametrizer, so its hold has nothing to wait for"
         );
         runtime
-            .copy_parametrizer_partition_for_move(&coordination, domain, &partition, Unit::SINGLE)
+            .copy_parametrizer_partition_for_move(&coordination, domain, &partition, unit)
             .await
             .expect("the move holds the partition it copies");
         Self {
@@ -1930,6 +1980,7 @@ fn install_test_execution(
             endpoint_routes: HashMap::default(),
             node_tasks: HashMap::default(),
             units_run_on_since: None,
+            units_rest_since: None,
             emitter_tasks: HashMap::default(),
             generator_tasks: HashMap::default(),
             reingestor_tasks: HashMap::default(),
@@ -2028,6 +2079,17 @@ pub(super) fn single_unit_base(scheduled: &ScheduledDomain, node: &NodeRef) -> [
         .base(&NodeUnitRef::new(node.clone(), Unit::SINGLE))
 }
 
+/// What a forced recovery of the single unit of `node` is prepared against while `scheduled` is
+/// committed.
+pub(super) fn single_unit_forced_recovery_base(
+    scheduled: &ScheduledDomain,
+    node: &NodeRef,
+) -> [u8; 32] {
+    crate::registry::OwnershipFingerprints::of(scheduled)
+        .assured("the fixture schedule has ownership fingerprints")
+        .forced_recovery_base(&NodeUnitRef::new(node.clone(), Unit::SINGLE))
+}
+
 /// What a handoff of the single unit of `node` that commits `scheduled` leaves committed.
 pub(super) fn single_unit_target(scheduled: &ScheduledDomain, node: &NodeRef) -> [u8; 32] {
     crate::registry::OwnershipFingerprints::of(scheduled)
@@ -2056,6 +2118,24 @@ pub(super) fn test_repartitioning_revision(
         .assured("the test fixture schedules a complete domain revision")
 }
 
+/// The transition `unit` executes in while the partition count of `by_tenant` changes as `epoch`
+/// says, as the plan of a graph node that keeps state per key carries it.
+pub(super) fn test_unit_transition(
+    epoch: &nervix_models::ParametrizerPartitionEpoch,
+    unit: Unit,
+) -> super::partition_claims::UnitPartitionTransition {
+    let keeper = NodeRef::new(ModelKind::Relay, named::<ModelName>("profiles"));
+    let kept = nervix_models::MaterializedRelayState::LastByTimestamp;
+    let follower = test_tenant_relay("profiles", Some(kept));
+    let revision = test_repartitioning_revision(&domain("default"), epoch, [follower]);
+    let node = revision
+        .nodes
+        .get(&keeper)
+        .assured("the revision schedules the relay it was built with");
+    super::partition_claims::UnitPartitionTransition::of(node, unit)
+        .assured("the epoch changes the count of a relay that keeps state per key")
+}
+
 /// The relay `name` of the schema `event`, whose branches the parametrizer `by_tenant` divides.
 pub(super) fn test_tenant_relay(
     name: &str,
@@ -2072,44 +2152,62 @@ pub(super) fn test_tenant_relay(
 }
 
 /// Adds `entity` to `revision`, a revision built here and not yet installed, with each of `units`
-/// running on `node`. A partition claim step that asks one of those units then finds its owner.
+/// running on `node`. A partition claim step that asks one of those units then finds its owner. An
+/// entity that was added before keeps its other units where they run.
 pub(super) fn place_test_units(
     revision: &mut Arc<ExecutionRevision>,
     entity: &NodeRef,
     units: impl IntoIterator<Item = Unit>,
     node: &ClusterNodeName,
 ) {
-    let units = units
-        .into_iter()
-        .map(|unit| {
-            let placement = crate::registry::ExecutionUnit {
-                primary_node: Some(node.clone()),
-                assigned_nodes: vec![node.clone()],
-                ownership_transition: None,
-                wasm_state_generations: None,
-                wasm_state_reset: None,
-            };
-            (unit, placement)
-        })
-        .collect();
-    let placed = crate::registry::ExecutionNode {
-        identifier: entity.identifier.clone(),
-        identity: entity.clone(),
-        resolved_parametrization: None,
-        schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
-        inferencer_model: None,
-        units,
-        materialized_relay: false,
-        parametrizer: None,
-        ownership_state_components: Vec::new(),
-        gate_relays: Vec::new(),
-        executes_on_every_cluster_node: false,
-        partition_transition: None,
-    };
-    Arc::get_mut(revision)
+    add_test_units(revision, entity, units, Some(node));
+}
+
+/// Adds units of `entity` to `revision` as [`place_test_units`] does, but with no node to run them,
+/// as in a plan whose leader found none that could take them.
+pub(super) fn leave_test_units_unowned(
+    revision: &mut Arc<ExecutionRevision>,
+    entity: &NodeRef,
+    units: impl IntoIterator<Item = Unit>,
+) {
+    add_test_units(revision, entity, units, None);
+}
+
+fn add_test_units(
+    revision: &mut Arc<ExecutionRevision>,
+    entity: &NodeRef,
+    units: impl IntoIterator<Item = Unit>,
+    owner: Option<&ClusterNodeName>,
+) {
+    let units = units.into_iter().map(|unit| {
+        let placement = crate::registry::ExecutionUnit {
+            primary_node: owner.cloned(),
+            assigned_nodes: owner.into_iter().cloned().collect(),
+            ownership_transition: None,
+            wasm_state_generations: None,
+            wasm_state_reset: None,
+        };
+        (unit, placement)
+    });
+    let placed = Arc::get_mut(revision)
         .assured("the revision was built here and is not shared yet")
         .nodes
-        .insert(entity.clone(), placed);
+        .entry(entity.clone())
+        .or_insert_with(|| crate::registry::ExecutionNode {
+            identifier: entity.identifier.clone(),
+            identity: entity.clone(),
+            resolved_parametrization: None,
+            schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
+            inferencer_model: None,
+            units: Default::default(),
+            materialized_relay: false,
+            parametrizer: None,
+            ownership_state_components: Vec::new(),
+            gate_relays: Vec::new(),
+            executes_on_every_cluster_node: false,
+            partition_transition: None,
+        });
+    placed.units.extend(units);
 }
 
 pub(super) fn junction_branch_template(

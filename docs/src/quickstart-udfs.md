@@ -69,4 +69,4 @@ recreating it, and the drop is rejected while any node still references the func
 builtins and WASM processors, see
 [Choosing An Extension Tier](filter-map-functions.md#choosing-an-extension-tier).
 
-Next: aggregate the stream in [Window Aggregates](./quickstart-windows.md).
+Next: aggregate records in [Window Aggregates](./quickstart-windows.md).
