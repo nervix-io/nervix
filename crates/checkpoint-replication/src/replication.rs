@@ -257,6 +257,61 @@ impl CheckpointReplication {
         self.shared.announced.notify_one();
     }
 
+    /// Go on in the committed owner history `lineage` with the same state, offering its newest
+    /// revision once more in the later history.
+    ///
+    /// Progress and earlier offers belong to the history before, so they are cleared; what each
+    /// replica said about taking offers stays, as in [`Self::set_lineage`]. The newest revision
+    /// stays on record — raised to `revision` when the state holds a newer one than it last
+    /// offered — so a replica that says it can take offers again after the change is offered it in
+    /// the later history, and an announcer is returned when there is a revision to offer.
+    ///
+    /// An earlier or equal history changes nothing.
+    #[must_use = "an announcer that nothing drives offers nothing"]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the retained checkpoint replication handle serializes progress and \
+                      announcement state",
+            key = "checkpoint placement and owner history",
+            bound = "one synchronous history transition; no state guard crosses a wait"
+        )
+    )]
+    pub fn continue_lineage(
+        &self,
+        lineage: CheckpointLineage,
+        revision: Option<u64>,
+    ) -> Option<Announcer> {
+        let mut state = self.shared.state();
+        if let Some(current) = state.lineage
+            && current >= lineage
+        {
+            return None;
+        }
+        let newest = match (state.newest, revision) {
+            (Some(offered), Some(held)) => Some(offered.max(held)),
+            (Some(offered), None) => Some(offered),
+            (None, Some(held)) => Some(held),
+            (None, None) => None,
+        };
+        let mut replicas = std::mem::take(&mut state.replicas);
+        for offers in replicas.values_mut() {
+            offers.offered = None;
+        }
+        *state = ReplicationState {
+            lineage: Some(lineage),
+            replicas,
+            newest,
+            ..ReplicationState::default()
+        };
+        let announcer = newest.and_then(|revision| state.announce(revision, &self.shared));
+        drop(state);
+        self.shared.progressed.notify_waiters();
+        self.shared.announced.notify_one();
+        announcer
+    }
+
     /// Accept a replica report only for the history this owner currently publishes. The line
     /// check and progress update share one guard, so a late report cannot cross a line reset.
     pub fn record_in_line(&self, replica: &ClusterNodeName, revision: CheckpointRevision) {
