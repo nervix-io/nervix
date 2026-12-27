@@ -851,21 +851,52 @@ public final class Nervix {
         }
     }
     /**
-     * What a cluster status says of the node that answered it. A revision retains unsigned bits.
+     * What a cluster status says of the node that answered it and the cluster schedule. A revision
+     * retains unsigned bits.
      *
      * @param node the node that answered
      * @param loadedRevision the runtime revision whose graphs the node loaded last, or null while it
      *     has loaded none since it started and runs no graph
      * @param refused the newest revision whose graphs the node could not load, or null
+     * @param underReplicatedUnits scheduled stateful units with fewer assigned replicas than the
+     *     cluster asks for, in domain, entity and unit order
      * @param json one lossless JSON document of the same facts
      */
-    public record ClusterStatus(String node, Long loadedRevision, RefusedGraphs refused, String json) {
+    public record ClusterStatus(String node, Long loadedRevision, RefusedGraphs refused, List<UnderReplicatedUnit> underReplicatedUnits, String json) {
+        public ClusterStatus {
+            underReplicatedUnits = List.copyOf(underReplicatedUnits);
+        }
         ClusterStatus(Object[] fields) {
             this(
                 (String) fields[0],
                 fields[1] == null ? null : (Long) ((long[]) fields[1])[0],
                 fields[2] == null ? null : new RefusedGraphs((Object[]) fields[2]),
-                (String) fields[3]);
+                Arrays.stream((Object[]) fields[3]).map(unit -> new UnderReplicatedUnit((Object[]) unit)).toList(),
+                (String) fields[4]);
+        }
+    }
+    /**
+     * One scheduled stateful unit that currently has fewer assigned replicas than the cluster asks
+     * for.
+     *
+     * @param domain the domain that owns the unit
+     * @param entityKind the graph node's kind as Plexus names it, such as {@code DEDUPLICATOR}
+     * @param entity the graph node's name within its domain
+     * @param unitKind whether the unit is a single execution, a partition, or an instance
+     * @param unitIndex the partition or instance number, or null for a single unit
+     * @param replicas how many replicas the committed schedule currently assigns to the unit
+     * @param requestedReplicas how many replicas the cluster asks for
+     */
+    public record UnderReplicatedUnit(String domain, String entityKind, String entity, InspectionUnitKind unitKind, Long unitIndex, long replicas, long requestedReplicas) {
+        UnderReplicatedUnit(Object[] fields) {
+            this(
+                (String) fields[0],
+                (String) fields[1],
+                (String) fields[2],
+                InspectionUnitKind.of(Math.toIntExact(((long[]) fields[4])[0])),
+                (Long) fields[3],
+                ((long[]) fields[4])[1],
+                ((long[]) fields[4])[2]);
         }
     }
     /**

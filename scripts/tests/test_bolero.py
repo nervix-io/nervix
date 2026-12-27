@@ -792,7 +792,7 @@ class InventoryTests(unittest.TestCase):
             "client-wire-entity-labels": 12,
             "client-wire-node-inspection": 22,
             "client-wire-command-reports": 8,
-            "client-wire-cluster-status": 1,
+            "client-wire-cluster-status": 2,
             "client-wire-sync-report-malformed": 1,
             "client-host-command-reports": 4,
             "client-python-command-reports": 8,

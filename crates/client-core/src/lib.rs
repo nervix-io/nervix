@@ -101,7 +101,7 @@ pub use nervix_models::{
     SyncReplicas, SyncReport, SyncTarget, SyncWait, SyncedPartition, Timestamp,
     TransactionImpactReport, TransactionInspection, TransactionLifecycle,
     TransactionOperationAdmission, TransactionOperationNumber, TransactionPosition,
-    TransactionPreviewIdentity, TransactionStatus,
+    TransactionPreviewIdentity, TransactionStatus, UnderReplicatedUnit,
 };
 pub use outcome::{CommandOutcome, ResourceUploadOutcome};
 pub use producer::{

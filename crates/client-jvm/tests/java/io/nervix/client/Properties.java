@@ -190,9 +190,15 @@ public final class Properties {
         }
         require(status.node().equals("node-3") && status.loadedRevision() == null, "a node without graphs");
         require(status.refused().equals(new Nervix.RefusedGraphs(-1L, "orders", "relay 'paid' names no schema")), "every fact of the refusal");
-        require(status.json().equals("{\"node\":\"node-3\",\"graphs\":{\"loaded_revision\":null,\"refused\":{\"revision\":18446744073709551615,\"domain\":\"orders\",\"reason\":\"relay 'paid' names no schema\"}}}"), "the lossless projection");
+        require(status.underReplicatedUnits().equals(List.of(
+            new Nervix.UnderReplicatedUnit("orders", "DEDUPLICATOR", "ledger", Nervix.InspectionUnitKind.SINGLE, null, 0L, 1L),
+            new Nervix.UnderReplicatedUnit("orders", "RELAY", "latest", Nervix.InspectionUnitKind.PARTITION, 3L, 1L, 2L)
+        )), "every under-replicated unit");
+        require(status.json().equals(
+            "{\"node\":\"node-3\",\"graphs\":{\"loaded_revision\":null,\"refused\":{\"revision\":18446744073709551615,\"domain\":\"orders\",\"reason\":\"relay 'paid' names no schema\"}},\"under_replicated_units\":[{\"domain\":\"orders\",\"node\":{\"kind\":\"Deduplicator\",\"identifier\":\"ledger\"},\"unit\":\"Single\",\"replicas\":0,\"requested_replicas\":1},{\"domain\":\"orders\",\"node\":{\"kind\":\"Relay\",\"identifier\":\"latest\"},\"unit\":{\"Partition\":3},\"replicas\":1,\"requested_replicas\":2}]}"),
+            "the lossless projection");
         try (running) { status = running.clusterStatus(); }
-        require(status.loadedRevision() == -1L && status.refused() == null, "a node that runs its graphs");
+        require(status.loadedRevision() == -1L && status.refused() == null && status.underReplicatedUnits().isEmpty(), "a node that runs its graphs");
     }
     private static void synced(StringBuilder text, Nervix.SyncReport synced) {
         text.append("synced ").append(synced.domain()).append(' ').append(synced.level().code()).append(' ').append(synced.levelReplicas()).append(' ').append(synced.ending().code()).append(' ').append(unsigned(synced.cancelAfterNanos())).append('\n');

@@ -415,7 +415,8 @@ func entityText(entity *session.NodeRef) (string, error) {
 	return fmt.Sprintf("%s/%s", session.EnumNamesModelKind[*entity.Kind()], entity.Name()), nil
 }
 
-// clusterStatusLines renders the node that answered a cluster status and the graphs it loaded.
+// clusterStatusLines renders the node that answered a cluster status, the graphs it loaded, and
+// any under-replicated stateful units.
 func clusterStatusLines(status *session.ClusterStatus) ([]string, error) {
 	graphs := status.Graphs(nil)
 	if graphs == nil {
@@ -426,16 +427,35 @@ func clusterStatusLines(status *session.ClusterStatus) ([]string, error) {
 		loaded = fmt.Sprintf("%d", *revision)
 	}
 	lines := []string{fmt.Sprintf("CLUSTER_STATUS node=%s loaded_revision=%s", status.Node(), loaded)}
-	refused := graphs.Refused(nil)
-	if refused == nil {
-		return lines, nil
+	if refused := graphs.Refused(nil); refused != nil {
+		revision := refused.Revision()
+		if revision == nil {
+			return nil, errors.New("refused graphs lack their revision")
+		}
+		lines = append(lines, fmt.Sprintf("REFUSED_GRAPHS revision=%d domain=%s reason=%s",
+			*revision, refused.Domain(), text(refused.Reason())))
 	}
-	revision := refused.Revision()
-	if revision == nil {
-		return nil, errors.New("refused graphs lack their revision")
+	for index := 0; index < status.UnderReplicatedUnitsLength(); index++ {
+		entry := new(session.UnderReplicatedUnit)
+		if !status.UnderReplicatedUnits(entry, index) {
+			return nil, errors.New("an under-replicated unit entry is missing")
+		}
+		entity, err := entityText(entry.Node(nil))
+		if err != nil {
+			return nil, err
+		}
+		placement, err := statePlacement(entry.UnitType(), entry.Unit)
+		if err != nil {
+			return nil, err
+		}
+		if entry.Replicas() >= entry.RequestedReplicas() {
+			return nil, errors.New("an under-replicated unit must have replicas < requested_replicas")
+		}
+		lines = append(lines, fmt.Sprintf(
+			"UNDER_REPLICATED domain=%s entity=%s placement=%s replicas=%d requested_replicas=%d",
+			entry.Domain(), entity, placement, entry.Replicas(), entry.RequestedReplicas()))
 	}
-	return append(lines, fmt.Sprintf("REFUSED_GRAPHS revision=%d domain=%s reason=%s",
-		*revision, refused.Domain(), text(refused.Reason()))), nil
+	return lines, nil
 }
 
 // dropReportLines renders what dropping entities discarded, by entity and kind.

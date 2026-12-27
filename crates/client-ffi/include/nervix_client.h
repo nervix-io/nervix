@@ -1139,8 +1139,16 @@ void nx_sync_report_free(nx_sync_report *report);
 
 /* ---- Cluster status ----------------------------------------------------------------------- */
 
-/* Retain what SHOW CLUSTER STATUS says of the node that answered it, independently of outcome.
-   Every other outcome fails with NX_ERROR_INVALID_ARGUMENT. Free with nx_cluster_status_free. */
+/* Which execution-unit shape an under-replicated unit has. */
+typedef enum nx_unit_kind {
+    NX_UNIT_SINGLE = 1,
+    NX_UNIT_PARTITION = 2,
+    NX_UNIT_INSTANCE = 3
+} nx_unit_kind;
+
+/* Retain what SHOW CLUSTER STATUS says of the node that answered it and the cluster schedule,
+   independently of outcome. Every other outcome fails with NX_ERROR_INVALID_ARGUMENT. Free with
+   nx_cluster_status_free. */
 nx_error *nx_outcome_cluster_status(const nx_outcome *outcome, nx_cluster_status **out);
 /* The node that answered. All returned byte spans borrow status. */
 void nx_cluster_status_node(const nx_cluster_status *status, const uint8_t **data, size_t *len);
@@ -1152,6 +1160,20 @@ bool nx_cluster_status_loaded_revision(const nx_cluster_status *status, uint64_t
 bool nx_cluster_status_refused_graphs(const nx_cluster_status *status, uint64_t *revision,
                                       const uint8_t **domain, size_t *domain_len,
                                       const uint8_t **reason, size_t *reason_len);
+/* How many scheduled units that keep replicated state currently have fewer assigned replicas than
+   the cluster asks for. */
+size_t nx_cluster_status_under_replicated_unit_count(const nx_cluster_status *status);
+/* One under-replicated stateful unit, in domain, entity and unit order. Returns false when index
+   is outside the list. When unit_kind is NX_UNIT_SINGLE, has_unit_index is false and unit_index is
+   zero; otherwise has_unit_index is true and unit_index is the partition or instance number. All
+   returned byte spans borrow status. */
+bool nx_cluster_status_under_replicated_unit(const nx_cluster_status *status, size_t index,
+                                             const uint8_t **domain, size_t *domain_len,
+                                             const uint8_t **entity_kind, size_t *entity_kind_len,
+                                             const uint8_t **entity, size_t *entity_len,
+                                             nx_unit_kind *unit_kind, bool *has_unit_index,
+                                             uint64_t *unit_index, uint32_t *replicas,
+                                             uint32_t *requested_replicas);
 /* One lossless JSON document of the same facts. */
 void nx_cluster_status_json(const nx_cluster_status *status, const uint8_t **data, size_t *len);
 void nx_cluster_status_free(nx_cluster_status *status);

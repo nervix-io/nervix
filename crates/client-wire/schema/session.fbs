@@ -1998,8 +1998,21 @@ table NodeGraphs {
   /// that revision or of a later one.
   refused: RefusedGraphs;
 }
-/// What a cluster status says of the node that answered it.
-table ClusterStatus { node: string (required); graphs: NodeGraphs (required); }
+/// One scheduled unit that keeps replicated state and currently has fewer assigned replicas than
+/// the cluster asks for.
+table UnderReplicatedUnit {
+  domain: string (required);
+  node: NodeRef (required);
+  unit: PlacementUnit (required);
+  replicas: uint;
+  requested_replicas: uint;
+}
+/// What a cluster status says of the node that answered it and the cluster schedule.
+table ClusterStatus {
+  node: string (required);
+  graphs: NodeGraphs (required);
+  under_replicated_units: [UnderReplicatedUnit] (required);
+}
 
 // An exact metadata read under its captured committed acceptance policy.
 table LabelEntry { key: string (required); value: string (required); }

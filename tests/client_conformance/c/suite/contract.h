@@ -1450,8 +1450,12 @@ static void test_cluster_status_names_the_node_and_the_graphs_it_loaded(void) {
     nx_cluster_status_node(status, &node, &node_len);
     REQUIRE(nx_cluster_status_loaded_revision(status, &loaded));
     REQUIRE(!nx_cluster_status_refused_graphs(status, NULL, NULL, NULL, NULL, NULL));
+    REQUIRE(nx_cluster_status_under_replicated_unit_count(status) == 0);
+    REQUIRE(!nx_cluster_status_under_replicated_unit(status, 0, NULL, NULL, NULL, NULL, NULL, NULL,
+                                                     NULL, NULL, NULL, NULL, NULL));
     nx_cluster_status_json(status, &json, &json_len);
     REQUIRE(suite_contains(json, json_len, "\"refused\":null"));
+    REQUIRE(suite_contains(json, json_len, "\"under_replicated_units\":[]"));
     // ANCHOR_END: cluster_status
     const uint8_t *message = NULL;
     size_t message_len = 0;

@@ -2986,6 +2986,18 @@ fn render_cluster_status(status: &ClusterStatus, lines: &mut Vec<String>) {
             text(&refused.reason)
         ));
     }
+    for entry in &status.under_replicated_units {
+        lines.push(format!(
+            "UNDER_REPLICATED domain={} entity={:?}/{} placement={} replicas={} \
+             requested_replicas={}",
+            entry.domain,
+            entry.node.kind,
+            entry.node.identifier,
+            state_placement(entry.unit),
+            entry.replicas,
+            entry.requested_replicas,
+        ));
+    }
 }
 
 fn render_drop_report(report: &DropReport, lines: &mut Vec<String>) {

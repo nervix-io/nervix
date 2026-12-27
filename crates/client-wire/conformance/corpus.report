@@ -126,6 +126,9 @@ DIAGNOSTIC span=4294967295..4294967295 message=str:616e20656d707479207370616e206
 DIAGNOSTIC span=none message=str:
 CLUSTER_STATUS node=node-3 loaded_revision=7
 REFUSED_GRAPHS revision=18446744073709551615 domain=orders reason=str:72656c617920277061696427206e616d657320736368656d6120227061796d656e74222c20776869636820646f6573206e6f742065786973740ac2b5
+UNDER_REPLICATED domain=orders entity=Deduplicator/ledger placement=single replicas=0 requested_replicas=1
+UNDER_REPLICATED domain=orders entity=Ingestor/payments_in placement=instance:0 replicas=1 requested_replicas=2
+UNDER_REPLICATED domain=orders entity=Relay/latest placement=partition:3 replicas=0 requested_replicas=2
 FRAME server_command_cluster_status_unloaded.nxsm
 REPLY 37 COMMAND completed reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Recovered message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
 DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927
