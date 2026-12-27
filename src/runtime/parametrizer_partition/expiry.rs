@@ -339,24 +339,30 @@ fn work_of(report: BranchWorkReport) -> NodeWork {
 }
 
 impl ParametrizerPartition {
-    /// The living branches that took no input for their `TTL` at `now`, least recently active
-    /// first. A branch that a claim still depends on where it is is not among them. A key held
-    /// outside its partition that nothing claims leaves too, and a claimant that comes later finds
-    /// it gone and starts it afresh. Each call begins one scan of the owner's part in a change of
-    /// the partition count.
-    pub(in crate::runtime) fn quiet_branches(&mut self, now: Timestamp) -> Vec<NamedBranch> {
+    /// Whether cluster activation has completed and its post-activation TTL grace window has
+    /// elapsed at `now`.
+    fn activation_grace_elapsed(&mut self, now: Timestamp) -> bool {
         if self.awaiting_activation {
-            return Vec::new();
+            return false;
         }
         if let Some(floor) = self.activation_floor {
             if now
                 .duration_since(floor)
                 .is_none_or(|elapsed| elapsed < self.ttl)
             {
-                return Vec::new();
+                return false;
             }
             self.activation_floor = None;
         }
+        true
+    }
+
+    /// The living branches that took no input for their `TTL` at `now`, least recently active
+    /// first. A branch that a claim still depends on where it is is not among them. A key held
+    /// outside its partition that nothing claims leaves too, and a claimant that comes later finds
+    /// it gone and starts it afresh. Each call begins one scan of the owner's part in a change of
+    /// the partition count.
+    pub(in crate::runtime) fn quiet_branches(&mut self, now: Timestamp) -> Vec<NamedBranch> {
         let ttl = self.ttl;
         let held_keys_stay = self
             .transition
@@ -690,8 +696,8 @@ impl Runtime {
             draining = owner.draining_branches();
         }
         let quiet = match now {
-            Some(now) => owner.quiet_branches(now),
-            None => Vec::new(),
+            Some(now) if owner.activation_grace_elapsed(now) => owner.quiet_branches(now),
+            _ => Vec::new(),
         };
         // A node that does not follow this owner can have a table all the same, which the owner
         // told it before it started again. A record there can wait for what that table says, so the

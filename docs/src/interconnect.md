@@ -3418,14 +3418,22 @@ Checkpoint descriptions, replication requests and acknowledgements carry that un
 placement envelope. Ownership-handoff and forced-recovery requests carry the unit separately as
 part of their transition identity; a destination may prepare and activate one unit without
 replacing a sibling unit's checkpoints.
-A handoff or forced recovery of one unit is bound to two fingerprints of the unit's ownership. The
-base fingerprint covers the domain's Models with those schema fingerprints and the topology the
-leader observed for them, and that unit's committed placement and generations, so nothing is
-prepared against another schedule than the move was planned from. The target fingerprint covers what
-the unit's node is declared as with its schema fingerprint, and the unit's placement and generations
-as the move commits them, so a preparation staged against an earlier schema or generation cannot
-activate after a later one is committed, and a committed change of another unit or of another node's
-definition leaves it valid. So does a [topology the leader
+A handoff or forced recovery of one unit is bound to two fingerprints of the unit's ownership. For
+a planned handoff, the base fingerprint covers the domain's Models with those schema fingerprints
+and the topology the leader observed for them, and that unit's committed placement and generations,
+so nothing is prepared against another schedule than the move was planned from. For a forced
+recovery, the base fingerprint is scoped to the failing-over unit itself: its node definition with
+its schema fingerprint, its resolved parametrization (including an observed inherited partition
+count), its own parametrizer's partition epoch and node partition transition, and its committed
+placement, move history (`OwnershipTransition`) and guest-state generations — without covering
+unrelated graph nodes, placement groups or parametrizers. A destination or live source replica that
+lags behind an unrelated graph change can therefore still prepare the failover without stalling,
+while any change to the failing-over unit's own definition, replica set, move history,
+parametrization or partition transition still fails validation and retries. The target fingerprint
+covers what the unit's node is declared as with its schema fingerprint, and the unit's placement
+and generations as the move commits them, so a preparation staged against an earlier schema or
+generation cannot activate after a later one is committed, and a committed change of another unit
+or of another node's definition leaves it valid. So does a [topology the leader
 observes](partitioned-branches.md#topology-changes-and-state) after the move committed, whether the
 destination installs it after the move or together with it. An ingestor's units hand over one state,
 so each carries the fingerprints of all of them. Nodes that exchange a preparation compute the same
@@ -3434,8 +3442,8 @@ the fingerprints of the committed Models before runtime installation and carries
 complete typed execution revision used for activation and reconciliation; a node does not
 reconstruct them from a second schedule view.
 Before forced-recovery checkpoint selection, the destination waits for its local execution schedule
-to finish installing within the recovery's budget. It still validates the request's base
-ownership fingerprint and unit against that installed revision. A startup installation wait does not
+to finish installing within the recovery's budget. It still validates the request's unit-scoped
+forced-recovery base fingerprint and unit against that installed revision. A startup installation wait does not
 classify the replica's checkpoints as absent; expiry is an installation deadline failure carrying
 the domain and entity. The required request carries the coordinator's captured
 `ownership-forced-recovery-budget`; the destination validates it and uses that budget while waiting for
