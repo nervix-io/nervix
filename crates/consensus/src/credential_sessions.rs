@@ -246,8 +246,10 @@ mod shuttle_tests {
                 .assured("the next command has a valid execution reference");
             let password = PasswordCredential::from_parts(1000, [1; 16], [1; 64])
                 .assured("the fixture uses a valid credential shape");
-            let mut state = StateMachineData::default();
-            state.last_applied_log_id = Some(log_id(original));
+            let mut state = StateMachineData {
+                last_applied_log_id: Some(log_id(original)),
+                ..StateMachineData::default()
+            };
             state.install_user(UserRecord {
                 name: name.clone(),
                 password_credential: password,

@@ -783,7 +783,7 @@ async fn a_text_message_closes_a_console_session_with_its_close_code() {
         let service = service.clone();
         async move {
             service
-                .serve_console_session(user(), opening(), server)
+                .serve_console_session(authentication(&service).await, opening(), server)
                 .await;
         }
     });

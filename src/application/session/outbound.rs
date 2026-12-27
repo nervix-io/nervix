@@ -566,7 +566,6 @@ mod tests {
 
     use std::time::Duration;
 
-    use meticulous::ResultExt as _;
     use nervix_client_wire::{
         NoticeKind, NoticeLevel, ServerEvent, ServerMessage, ServerNotice, SessionLimits,
         VerifiedFrame,

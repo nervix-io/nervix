@@ -550,14 +550,14 @@ impl SessionServiceImpl {
                 return Err(AuthenticationRefusal::Unavailable);
             }
         };
-        if matched && let (Some(name), Some(revision)) = (user_name, revision) {
-            if let Some(authenticated) = self
+        if matched
+            && let (Some(name), Some(revision)) = (user_name, revision)
+            && let Some(authenticated) = self
                 .inner
                 .consensus
                 .authenticate_current_credential(name, revision)
-            {
-                return Ok(authenticated);
-            }
+        {
+            return Ok(authenticated);
         }
         Err(AuthenticationRefusal::Rejected)
     }

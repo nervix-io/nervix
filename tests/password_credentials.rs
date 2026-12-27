@@ -96,7 +96,7 @@ async fn keep_console_session(
     let Message::Binary(opening) = opening else {
         anyhow::bail!("the console did not start with its binary opening");
     };
-    let limits = SessionOpened::verify(opening)
+    let limits = SessionOpened::verify(opening.into())
         .map_err(|error| anyhow::anyhow!("{error:#}"))?
         .limits;
     let console = HeldCredentialConsole {
@@ -120,7 +120,7 @@ async fn held_console_ends(world: &mut ScenarioWorld, user: String) -> anyhow::R
                 continue;
             };
             let frame = codec
-                .decode(WebSocketData::Binary(payload))
+                .decode(WebSocketData::Binary(payload.into()))
                 .map_err(|error| anyhow::anyhow!("{error:#}"))?;
             let message =
                 ServerMessage::decode(&frame).map_err(|error| anyhow::anyhow!("{error:#}"))?;
@@ -395,9 +395,9 @@ async fn recover_self_restore(
         })?;
     assert_eq!(
         recovered.origin,
-        nervix_client_wire::OutcomeOrigin::Recovered
+        Some(nervix_client_wire::OutcomeOrigin::Recovered)
     );
-    assert_eq!(recovered.execution_reference, reference);
+    assert_eq!(recovered.execution_reference, Some(reference));
     assert!(
         recovered.succeeded(),
         "the retained restore failed: {}",
