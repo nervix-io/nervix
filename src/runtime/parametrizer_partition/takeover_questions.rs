@@ -144,11 +144,10 @@ impl Runtime {
         placement.checkpoint_lineage = owner.checkpoint_lineage.clone();
         let revision = owner.registry.version();
         self.announce_stored_checkpoint(&placement, revision);
-        let start = owner
-            .transition
-            .as_ref()
-            .map(OwnerTransition::start)
-            .ok_or_else(|| RemoteOperationFailure::not_ready(subject_failure(subject)))?;
+        let Some(transition) = owner.transition.as_ref() else {
+            return Err(RemoteOperationFailure::not_ready(subject_failure(subject)));
+        };
+        let start = transition.start();
         Ok(ForgottenPartition {
             placement,
             revision,
@@ -158,6 +157,14 @@ impl Runtime {
 
     /// Finish the forget only after each replica assigned to this partition stored the registry
     /// without the claimed key. The owner lock is free throughout that wait.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a holder checks the assigned replicas once per forgotten branch key during \
+                      a repartition epoch"
+        )
+    )]
     pub(super) async fn confirm_parametrizer_forget(
         &self,
         service: &ParametrizerPartitionService,
