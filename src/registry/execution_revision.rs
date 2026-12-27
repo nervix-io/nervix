@@ -754,7 +754,6 @@ pub(crate) struct PlannedClusterRevision {
 
 impl PlannedClusterRevision {
     /// The plans of `desired` for a node that runs none of its domains.
-    #[cfg(test)]
     pub(crate) fn of(
         desired: &ClusterSchedule,
     ) -> error_stack::Result<Self, ExecutionRevisionError> {
