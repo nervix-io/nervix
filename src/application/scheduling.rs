@@ -2172,11 +2172,15 @@ impl SessionServiceImpl {
             }
             // A planned move keeps the drained node as a replica of what it handed over, so a drain
             // counts only what the node still runs, for a group as for a unit outside one.
-            let runs_on_drained_node = group.members.iter().any(|member| {
-                scheduled
-                    .node(&member.node)
-                    .is_some_and(|placed| placed.unit_execution_node(member.unit) == Some(node_id))
-            });
+            let mut runs_on_drained_node = false;
+            for member in &group.members {
+                if let Some(placed) = scheduled.node(&member.node)
+                    && placed.unit_execution_node(member.unit) == Some(node_id)
+                {
+                    runs_on_drained_node = true;
+                    break;
+                }
+            }
             if runs_on_drained_node {
                 return Self::relocate_placement_group_assignment(
                     scheduled,
