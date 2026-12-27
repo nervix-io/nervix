@@ -226,6 +226,7 @@ mod branch_runtime;
 #[doc(hidden)]
 pub mod branch_table_benchmark;
 mod capacity_attempt;
+mod claimed_key_forgets;
 mod claimed_lifecycle;
 mod client_emitter;
 mod client_ingestor;
@@ -300,6 +301,8 @@ mod inferencer_state_inspection;
 pub(crate) use inferencer_archive::CapturedInferencer;
 #[cfg(test)]
 mod held_memory_tests;
+#[cfg(test)]
+mod idle_branch_memory_tests;
 mod ingest_decoding;
 mod ingest_group;
 mod ingest_metadata;
@@ -489,7 +492,8 @@ pub(crate) use branch_key_order::BranchKeyOrder;
 use branch_lifecycle_state::{BranchLifecycleCheckpoint, ReplicatedBranchLifecycle};
 use branch_listing::{ContinuedCopy, ListConfirmation, ListedLifetime, UnitBranchLists};
 use branch_lru_state::{
-    BranchLruSnapshotError, decode_branch_lru_snapshot, encode_branch_lru_snapshot,
+    BranchLruSnapshotError, ClaimedCopy, ListedBranch, StoredBranch, StoredLifecycle,
+    StoredTransition, decode_branch_lru_snapshot, encode_branch_lru_snapshot,
 };
 use branch_runtime::{
     BranchRuntime, BranchRuntimeMetrics, IngestorRouteRuntime, MaterializedDomainHandles,
@@ -738,10 +742,11 @@ use reingestor::{
 };
 use relay_batch::build_stream_record_batch_preserving_acks;
 use relay_boundary::{
-    BranchRelayDispatchGateLease, ConcreteRelayRuntime, ConcreteRelayRuntimeBuild, OwnerDelivery,
-    OwnerEntry, RelayBoundaryBuilder, RelayBoundaryFanout, RelayBoundaryFanoutMap,
-    RelayBoundaryServices, RelayOutboundSlot, RelayOwnerRoutes, RelayOwnerTask, RelayRuntimeFanIn,
-    RemoteRuntimeConsumer, UnplacedRuntimeConsumers, addressable_count,
+    BranchRelayDispatchGateLease, ConcreteRelayRuntime, ConcreteRelayRuntimeBuild,
+    LostOwnerHandoffGuard, OwnerDelivery, OwnerEntry, RelayBoundaryBuilder, RelayBoundaryFanout,
+    RelayBoundaryFanoutMap, RelayBoundaryServices, RelayOutboundSlot, RelayOwnerRoutes,
+    RelayOwnerTask, RelayRuntimeFanIn, RemoteRuntimeConsumer, UnplacedRuntimeConsumers,
+    addressable_count,
 };
 pub(in crate::runtime) use relay_channel::{
     OwnedRelayDispatchPermit, RelayDispatchGate, RelayDispatchGateHold, RelayDispatchGateLease,
@@ -756,8 +761,8 @@ use relay_processor_node::RelayProcessorError;
 pub(in crate::runtime) use relay_refusal::{RelayDispatchResult, RelayRefusal, RelayRejection};
 use relay_state_task::{RelayStateTask, RelayStateTaskSpec};
 use relay_transit::{
-    RelayAdmissions, RelayOwnerAdmission, RelayOwnerBatchCompletion, RelayOwnerSend,
-    RelayReceivedAdmission, RelayTransit,
+    RelayAdmissions, RelayDeferredAdmission, RelayOwnerAdmission, RelayOwnerBatchCompletion,
+    RelayOwnerSend, RelayReceivedAdmission, RelayTransit,
 };
 use remote_ack_owner::RemoteDispatchRegistry;
 use remote_dispatch::{RemoteDispatcher, SharedRemoteAckTiming};
@@ -804,13 +809,13 @@ use test_fixtures::{
     parametrized_by, parametrizer_model, planned_entrypoints_for_test, processor_parametrized_by,
     publish_state_identity, publish_test_relay_routing, quiesce_test_batch, receiving_relay,
     row_value, runtime_with_dns, scheduled_model, scheduled_statement, scheduled_statements,
-    scheduled_unit_without_reads, single_unit_base, single_unit_target, staying_unit,
-    string_branch_key, tenant_parametrizer_schedule, test_correlation_key_plan, test_domain_clock,
-    test_domain_clock_authority, test_event_relays, test_execution_revision,
-    test_ingestor_quiesce_control, test_inherited_key_plan, test_junction, test_key_declaration,
-    test_key_plan, test_named_parametrization, test_optional_schema, test_parametrization,
-    test_relay_boundary_services, test_repartitioning_revision, test_schema, test_tenant_relay,
-    test_topology_revision, u32_branch_key, unpaced_domain_state,
+    scheduled_unit_without_reads, single_unit_base, single_unit_forced_recovery_base,
+    single_unit_target, staying_unit, string_branch_key, tenant_parametrizer_schedule,
+    test_correlation_key_plan, test_domain_clock, test_domain_clock_authority, test_event_relays,
+    test_execution_revision, test_ingestor_quiesce_control, test_inherited_key_plan, test_junction,
+    test_key_declaration, test_key_plan, test_named_parametrization, test_optional_schema,
+    test_parametrization, test_relay_boundary_services, test_repartitioning_revision, test_schema,
+    test_tenant_relay, test_topology_revision, u32_branch_key, unpaced_domain_state,
     unparametrized_subscription_definition, validate_wasm_test_output_groups,
     validate_wasm_test_outputs, vm_input_from_schema_rows, vm_input_from_test_rows,
     wait_for_persisted_runtime_state_lsm, wasm_generated_pool, wasm_guest_column,

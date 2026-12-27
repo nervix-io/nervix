@@ -76,6 +76,9 @@ enum DepartedOwnerWait {
     /// The delivery's channel ended: the route change that replaces the owner retired it, or the
     /// delivery's producer ended.
     ChannelEnded,
+    /// A forced-recovery swap on this node armed lost-owner handoff for this unit, so the
+    /// delivery hands its unadmitted rows over to the relay's services and unblocks its producer.
+    HandOffToSwap,
     /// Membership lists the owner live again.
     OwnerReturned,
     /// This node is stopping. No route that replaces the owner is awaited: when every node stops,
@@ -114,7 +117,7 @@ pub(super) enum OwnerEntryPermits<'gate> {
 /// belongs only to a batch a producer here made, so a batch the relay already accepted never
 /// carries one.
 #[derive(Clone, Copy)]
-enum OwnerDeliverySource<'token> {
+pub(super) enum OwnerDeliverySource<'token> {
     /// A producer here made the batch. When the producer has a lifetime of its own, its end also
     /// ends the delivery's waits for the relay's gates and for its channel.
     Producer {
@@ -124,6 +127,10 @@ enum OwnerDeliverySource<'token> {
     /// route change moved the owner before this node's buffer took it in. No producer here can end
     /// the delivery's waits.
     Accepted,
+    /// The relay's own deferred-handoff drainer delivering a batch that a forced-recovery swap
+    /// handed off while the previous owner was gone. Passes gates as [`OwnerEntry::Accepted`] and
+    /// never appends a duplicate copy onto the back of the deferred queue.
+    Deferred,
 }
 
 impl<'token> OwnerDeliverySource<'token> {
@@ -131,7 +138,7 @@ impl<'token> OwnerDeliverySource<'token> {
     fn entry(self) -> OwnerEntry {
         match self {
             Self::Producer { .. } => OwnerEntry::Produced,
-            Self::Accepted => OwnerEntry::Accepted,
+            Self::Accepted | Self::Deferred => OwnerEntry::Accepted,
         }
     }
 
@@ -139,8 +146,14 @@ impl<'token> OwnerDeliverySource<'token> {
     fn producer_lifetime(self) -> Option<&'token CancellationToken> {
         match self {
             Self::Producer { lifetime } => lifetime,
-            Self::Accepted => None,
+            Self::Accepted | Self::Deferred => None,
         }
+    }
+
+    /// Whether this delivery may hand unadmitted rows over to [`DeferredOwnerDeliveries`] during
+    /// an active forced-recovery swap (every caller except the drainer itself).
+    fn can_defer(self) -> bool {
+        !matches!(self, Self::Deferred)
     }
 
     /// What `wait` resolves to, or `None` when the producer of the batch ends first.
@@ -159,12 +172,12 @@ impl<'token> OwnerDeliverySource<'token> {
 /// to, the channels of its branch incarnation and where it comes from. The owner is not among
 /// them, since a route change can move the unit between two parts.
 #[derive(Clone, Copy)]
-struct OwnerDeliveryRoute<'a> {
-    domain: &'a DomainName,
-    relay: &'a RelayName,
-    unit: Unit,
-    branch: &'a RelayBranchChannels,
-    source: OwnerDeliverySource<'a>,
+pub(super) struct OwnerDeliveryRoute<'a> {
+    pub(super) domain: &'a DomainName,
+    pub(super) relay: &'a RelayName,
+    pub(super) unit: Unit,
+    pub(super) branch: &'a RelayBranchChannels,
+    pub(super) source: OwnerDeliverySource<'a>,
 }
 
 impl OwnerDeliveryRoute<'_> {
@@ -336,6 +349,86 @@ impl RelayBoundaryServices {
         }
     }
 
+    /// Whether this node owns `unit` under the installed owner routes.
+    pub(super) fn is_owned_locally(&self, unit: Unit) -> bool {
+        self.is_owned_by(
+            self.remote_dispatcher
+                .as_deref()
+                .map(RemoteDispatcher::local_node_id),
+            unit,
+        )
+    }
+
+    /// Admits a deferred swap-handoff batch to this node's owner buffer of `unit` using
+    /// [`OwnerEntry::Accepted`]. Unlike [`Self::enqueue_owner_batch_as`], if a concurrent swap
+    /// moved `unit` off this node while this call waited at the relay's gates, it returns
+    /// [`DeferredLocalAdmission::MovedElsewhere`] without refusing the batch's acknowledgements so
+    /// the drainer forwards it to the new remote owner.
+    pub(super) async fn enqueue_deferred_owner_batch(
+        &self,
+        batch: &RelayRecordBatch,
+        unit: Unit,
+    ) -> DeferredLocalAdmission {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let full = {
+                let dispatch_gate = self.fanout.dispatch_gate();
+                let _permits = self
+                    .pass_owner_gates(&dispatch_gate, unit, &batch.key, OwnerEntry::Accepted)
+                    .await;
+                let Some(buffer) = self.fanout.owner_buffer(unit) else {
+                    if self.is_dropped() {
+                        return DeferredLocalAdmission::Dropped;
+                    }
+                    if !self.is_owned_locally(unit) {
+                        return DeferredLocalAdmission::MovedElsewhere;
+                    }
+                    let _rejection =
+                        RelayRejection::refused(batch, RelayRefusal::OwnerBufferUnavailable);
+                    return DeferredLocalAdmission::Failed;
+                };
+                let admission = RelayOwnerAdmission::new(self.transit_for_unit(unit).clone());
+                let held_messages = self.fanout.held_messages();
+                held_messages.claim_borrowed(batch);
+                let held_bytes = batch.held_bytes();
+                match buffer.batches.publication().try_broadcast_with(|| {
+                    let mut held = batch.attached();
+                    held.claimed = true;
+                    held.relay_hold = RelayHeldMessages::admit_local(
+                        held_messages,
+                        held.message_count(),
+                        held_bytes,
+                    );
+                    held
+                }) {
+                    Ok(_departures) => {
+                        admission.accept();
+                        buffer.observe_length();
+                        return DeferredLocalAdmission::Admitted;
+                    }
+                    Err(RelayTryBroadcast::Full) => buffer,
+                    Err(RelayTryBroadcast::Closed(closed)) => {
+                        if self.is_dropped() {
+                            closed.batch.ack_success();
+                            return DeferredLocalAdmission::Dropped;
+                        }
+                        if !self.is_owned_locally(unit) {
+                            closed.batch.ack_success();
+                            return DeferredLocalAdmission::MovedElsewhere;
+                        }
+                        let _rejection = RelayRejection::returned(
+                            batch,
+                            &closed.batch,
+                            RelayRefusal::OwnerBufferUnavailable,
+                        );
+                        return DeferredLocalAdmission::Failed;
+                    }
+                }
+            };
+            full.batches.publication().wait_for_room().await;
+        }
+    }
+
     /// Delivers `batch` to the owner of `unit` on another node.
     ///
     /// The owner reports the batch's records alive to their sources once it has admitted them, and
@@ -461,11 +554,22 @@ impl RelayBoundaryServices {
 
     /// Delivers `batch` as [`Self::deliver_to_owner`] says, round by round, and reports none of its
     /// rows.
-    async fn deliver_rounds_to_owner(
+    pub(super) async fn deliver_rounds_to_owner(
         &self,
         route: OwnerDeliveryRoute<'_>,
         batch: &RelayRecordBatch,
     ) -> OwnerDelivery {
+        if route.source.can_defer() {
+            // Wait outside the relay's gates for any earlier deferred batches of this branch to
+            // drain (or for a retry swap to arm handoff on this unit) so post-swap batches never
+            // overtake handed-off ones and never block a swap's gate fence.
+            let drained = self
+                .deferred_owner_deliveries
+                .wait_until_drained_or_handoff(route.unit, &batch.key);
+            if route.source.while_producer_lives(drained).await.is_none() {
+                return reject_owner_delivery(batch, RelayRefusal::ProducerLifetimeEnded);
+            }
+        }
         let send = RelayOwnerSend::begin(self.transit_for_unit(route.unit));
         let mut rest: Option<RelayRecordBatch> = None;
         let mut out: Option<PartsOut> = None;
@@ -545,6 +649,26 @@ impl RelayBoundaryServices {
             // node. Its owner buffer here takes the batch.
             return OwnerRound::Ended(OwnerDelivery::Rerouted(Box::new(batch.clone())));
         }
+        if self
+            .deferred_owner_deliveries
+            .matches_active_handoff(unit, &owner.node)
+        {
+            // A forced-recovery swap on this node is replacing `owner.node`. Hand the batch to
+            // this relay's deferred queue without attempting to contact the departed owner so the
+            // producer unblocks immediately and the swap can finish and publish the new owner.
+            if source.can_defer()
+                && self.try_defer_for_lost_owner(
+                    route.domain,
+                    route.relay,
+                    unit,
+                    &owner.node,
+                    batch,
+                )
+            {
+                return OwnerRound::Ended(OwnerDelivery::Admitted);
+            }
+            return OwnerRound::Ended(OwnerDelivery::Rerouted(Box::new(batch.clone())));
+        }
         // The channel is taken under the gates, so it belongs to the route the owner above was
         // read from, including a route change the gates held this delivery back for.
         let ingress_slot = branch.ingress();
@@ -554,7 +678,12 @@ impl RelayBoundaryServices {
             .await
             .flatten()
         else {
-            return OwnerRound::Ended(self.end_unsent_owner_delivery(unit, branch, batch, channel));
+            return OwnerRound::Ended(self.end_unsent_owner_delivery(
+                route,
+                &owner.node,
+                batch,
+                channel,
+            ));
         };
         let held = HeldOwnerRoute {
             _slot: slot,
@@ -612,9 +741,12 @@ impl RelayBoundaryServices {
             OwnerSend::Cancelled { admitted } => {
                 let after = rows_after(admitted);
                 let unsent = after.as_ref().unwrap_or(batch);
-                return OwnerRound::Ended(
-                    self.end_unsent_owner_delivery(unit, branch, unsent, channel),
-                );
+                return OwnerRound::Ended(self.end_unsent_owner_delivery(
+                    route,
+                    &owner.node,
+                    unsent,
+                    channel,
+                ));
             }
             OwnerSend::Unprepared {
                 admitted,
@@ -633,7 +765,7 @@ impl RelayBoundaryServices {
             OwnerSend::Refused(refused) => {
                 return OwnerRound::Ended(
                     dispatcher
-                        .settle_refused_send(route, batch, course, refused, held)
+                        .settle_refused_send(self, route, batch, course, refused, held)
                         .await,
                 );
             }
@@ -650,18 +782,36 @@ impl RelayBoundaryServices {
 
     /// Ends a delivery whose channel ended before the delivery sent the rows of `batch` on it. While
     /// a route change is being installed for the unit of a live branch, and the producer still
-    /// lives, the rows go to the owner that change installs: the change holds the unit's dispatch
-    /// gate, so the next delivery waits for it there. Otherwise the producer, the channel's branch
-    /// or its relay ended, and the rows fail.
+    /// lives, the rows hand off to the swap's deferred queue (if a lost-owner handoff is armed) or
+    /// go to the owner that change installs: the change holds the unit's dispatch gate, so the next
+    /// delivery waits for it there. Otherwise the producer, the channel's branch or its relay ended,
+    /// and the rows fail.
     fn end_unsent_owner_delivery(
         &self,
-        unit: Unit,
-        branch: &RelayBranchChannels,
+        route: OwnerDeliveryRoute<'_>,
+        owner_node: &ClusterNodeName,
         batch: &RelayRecordBatch,
         channel: RelayDeliveryChannel<'_>,
     ) -> OwnerDelivery {
-        if !channel.producer_ended() && branch.is_live() && self.dispatch_is_fenced(unit) {
-            return OwnerDelivery::Rerouted(Box::new(batch.clone()));
+        if !channel.producer_ended() && route.branch.is_live() {
+            if route.source.can_defer()
+                && self.try_defer_for_lost_owner(
+                    route.domain,
+                    route.relay,
+                    route.unit,
+                    owner_node,
+                    batch,
+                )
+            {
+                return OwnerDelivery::Admitted;
+            }
+            if self.dispatch_is_fenced(route.unit)
+                || self
+                    .deferred_owner_deliveries
+                    .matches_active_handoff(route.unit, owner_node)
+            {
+                return OwnerDelivery::Rerouted(Box::new(batch.clone()));
+            }
         }
         reject_owner_delivery(batch, channel.cancellation_refusal())
     }
@@ -715,9 +865,12 @@ impl RemoteDispatcher {
 
     /// Ends the delivery of `batch` along `route`, whose send along `course` ended before the owner
     /// admitted every row of it. The rows it did not admit fail, or go on to the unit's owner on
-    /// its current route. `held` is what the delivery still holds of the route it was sent on.
+    /// its current route (or hand off to the relay's services if a forced-recovery swap is
+    /// replacing a departed owner). `held` is what the delivery still holds of the route it was
+    /// sent on.
     async fn settle_refused_send(
         &self,
+        services: &RelayBoundaryServices,
         route: OwnerDeliveryRoute<'_>,
         batch: &RelayRecordBatch,
         course: DeliveryCourse<'_>,
@@ -735,6 +888,7 @@ impl RemoteDispatcher {
         let admitted = records.admitted_rows();
         let unadmitted = Box::new(batch.after(admitted));
         let mut owner_returned = false;
+        let mut handoff_to_swap = false;
         if error.current_context().leaves_rows_unadmitted()
             && !channel.slot.cancellation().is_cancelled()
             && RemoteDispatchError::receiver_left(&error)
@@ -742,16 +896,24 @@ impl RemoteDispatcher {
             // The owner the route names left the cluster before it was handed these rows, and this
             // node has not installed the route that replaces that owner yet, which failover
             // publishes and every node installs on its own. No run of the owner admitted the rows,
-            // so they wait for that route, or for the owner's return, within the delivery's
-            // admission bound, unless this node is stopping. The delivery gives its channel and its
-            // dispatch gates back first: the installation of that route, or of any other change,
-            // takes them without waiting for this delivery.
+            // so they wait for that route, for a forced-recovery swap to take them over into
+            // deferred handoff, or for the owner's return, within the delivery's admission bound,
+            // unless this node is stopping. The delivery gives its channel and its dispatch gates
+            // back first: the installation of that route, or of any other change, takes them
+            // without waiting for this delivery.
             drop(held);
             match self
-                .wait_for_departed_owner(owner_node, channel, deadline)
+                .wait_for_departed_owner(
+                    owner_node,
+                    channel,
+                    deadline,
+                    &services.deferred_owner_deliveries,
+                    route.unit,
+                )
                 .await
             {
                 DepartedOwnerWait::ChannelEnded => {}
+                DepartedOwnerWait::HandOffToSwap => handoff_to_swap = true,
                 DepartedOwnerWait::OwnerReturned => owner_returned = true,
                 DepartedOwnerWait::NodeStopping => {
                     error = error.change_context(RemoteDispatchError::ReceiverLeftWhileStopping {
@@ -767,25 +929,35 @@ impl RemoteDispatcher {
             }
         }
         if error.current_context().leaves_rows_unadmitted()
-            && (channel.slot.cancellation().is_cancelled() || owner_returned)
+            && (channel.slot.cancellation().is_cancelled() || owner_returned || handoff_to_swap)
             && !channel.producer_ended()
             && route.branch.is_live()
         {
             // A route change retired the channel before the owner the delivery had named admitted
-            // these rows: nothing of them reached that owner, or it gave them back unadmitted, as
-            // a node that runs no graph does with all it holds. Or that owner returned to the
-            // cluster it had left before it was handed the rows. The rows go to the unit's owner
-            // on its current route instead.
+            // these rows, a forced-recovery swap armed deferred lost-owner handoff for them, or
+            // that owner returned to the cluster it had left before it was handed the rows.
             debug!(
                 domain = route.domain.as_str(),
                 relay = route.relay.as_str(),
                 scope = %BranchScope::from(&batch.key),
                 named_owner = %owner_node,
                 owner_returned,
+                handoff_to_swap,
                 rows = unadmitted.acks.len(),
                 "relay batch no owner admitted goes to its unit's owner on the current route"
             );
             records.release_unadmitted();
+            if route.source.can_defer()
+                && services.try_defer_for_lost_owner(
+                    route.domain,
+                    route.relay,
+                    route.unit,
+                    owner_node,
+                    &unadmitted,
+                )
+            {
+                return OwnerDelivery::Admitted;
+            }
             return OwnerDelivery::Rerouted(unadmitted);
         }
         warn!(
@@ -806,19 +978,22 @@ impl RemoteDispatcher {
     }
 
     /// Waits, for a delivery that found `owner` gone from membership before that owner was handed
-    /// the delivery's rows, until the delivery can carry on or must end: `channel` ends,
-    /// as the route change that replaces the owner or the end of the delivery's producer ends it,
-    /// membership lists `owner` live again, this node is stopping, or `deadline`, the delivery's
-    /// admission bound, passes. A node already stopping ends the wait at once.
+    /// the delivery's rows, until the delivery can carry on or must end: `channel` ends, a
+    /// forced-recovery swap arms deferred handoff for `unit`, membership lists `owner` live again,
+    /// this node is stopping, or `deadline`, the delivery's admission bound, passes. A node
+    /// already stopping ends the wait at once.
     async fn wait_for_departed_owner(
         &self,
         owner: &ClusterNodeName,
         channel: RelayDeliveryChannel<'_>,
         deadline: nervix_primitives::time::Instant,
+        deferred: &DeferredOwnerDeliveries,
+        unit: Unit,
     ) -> DepartedOwnerWait {
         nervix_primitives::select! {
             biased;
             () = channel.cancelled() => DepartedOwnerWait::ChannelEnded,
+            () = deferred.until_handoff_for(unit, owner) => DepartedOwnerWait::HandOffToSwap,
             () = self.interconnect.target_returned(owner) => DepartedOwnerWait::OwnerReturned,
             () = self.node_stops() => DepartedOwnerWait::NodeStopping,
             () = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", nervix_primitives::time::sleep_until(deadline)) => DepartedOwnerWait::BoundPassed,
