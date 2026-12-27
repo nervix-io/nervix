@@ -953,9 +953,12 @@ mod tests {
         );
 
         filled.release().await;
+        let authenticated = waiting
+            .await
+            .assured("the waiting valid credentials authenticate once the password permit returns");
         assert_eq!(
-            waiting.await,
-            Ok(UserName::parse("busy_user").assured("the name parsed above"))
+            authenticated.user(),
+            &UserName::parse("busy_user").assured("the name parsed above")
         );
         let _ = std::fs::remove_dir_all(&path);
     }

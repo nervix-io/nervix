@@ -8,6 +8,7 @@ source "${script_dir}/recovery-scenario.sh"
 run_password_rotation() {
     local case_dir="${artifact_dir}/password-rotation"
     [[ "${node_count}" == 3 ]] || recovery_fail setup 'password rotation requires three nodes'
+    mkdir -p "${case_dir}/before" "${case_dir}/election" "${case_dir}/after"
     recovery_traffic_startup "${case_dir}"
 
     phase 'password rotation: open a clock with the original password'
@@ -36,7 +37,6 @@ run_password_rotation() {
     container_id="$(owned_service_container "${stopped}")"
     recovery_node_stopped "${container_id}"
     run_bounded 60 docker stop --time 45 "${container_id}" >"${case_dir}/leader-stop.txt"
-    mkdir -p "${case_dir}/election"
     wait_for 'the two remaining nodes agree on a new leader' 60 survivors_settled "${stopped}" "${case_dir}/election"
     local successor
     successor="$(<"${case_dir}/election/survivor-leader.txt")"

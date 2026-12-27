@@ -29,11 +29,16 @@ pub fn read(metadata: &MetadataMap) -> Result<Option<CredentialRevision>, Status
     let Some(value) = metadata.get(CREDENTIAL_REVISION_HEADER) else {
         return Ok(None);
     };
-    let revision = value
-        .to_str()
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .ok_or_else(|| Status::invalid_argument("the credential revision is invalid"))?;
+    let Ok(value) = value.to_str() else {
+        return Err(Status::invalid_argument(
+            "the credential revision is invalid",
+        ));
+    };
+    let Ok(revision) = value.parse() else {
+        return Err(Status::invalid_argument(
+            "the credential revision is invalid",
+        ));
+    };
     Ok(Some(CredentialRevision::at_revision(revision)))
 }
 

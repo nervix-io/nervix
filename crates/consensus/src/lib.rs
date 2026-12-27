@@ -2174,7 +2174,8 @@ impl StateMachineData {
         nervix_lint,
         nervix::error_boundary(
             outcome,
-            reason = "decides the typed consensus response for a proposed password change without I/O"
+            reason = "decides the typed consensus response for a proposed password change without \
+                      I/O"
         )
     )]
     fn finish_password_change(
