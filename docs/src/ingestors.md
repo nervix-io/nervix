@@ -5099,7 +5099,7 @@ direction:
 ```plexus,ignore
 CREATE SIGNALING PROTOCOL protobuf_subscribe
   FORMAT PROTOBUF USING RESOURCE proto_bundle VERSION 1
-    CONFIG {'file' = 'signaling.proto', 'include' = '.'}
+    CONFIG {file = 'signaling.proto', include = '.'}
     SEND MESSAGE 'nervix.test.Subscribe'
     WAIT MESSAGE 'nervix.test.Ack'
   ON CONNECT
@@ -5109,9 +5109,11 @@ CREATE SIGNALING PROTOCOL protobuf_subscribe
 ```
 
 `VERSION` is mandatory. `VERSION LATEST` binds the highest completed version when the statement is
-applied, and the protocol stores that number. `SHOW CREATE SIGNALING PROTOCOL` renders it. A version
-whose sources do not compile, or do not declare both messages, is refused before anything is stored,
-also by `REBIND RESOURCE`.
+applied, and the protocol stores that number. `SHOW CREATE SIGNALING PROTOCOL` renders it. `CONFIG`
+accepts only the four unquoted lower-case keys `file`, `files`, `include`, and `includes`; any
+other key, another letter case, or a quoted key is a syntax error when the statement is parsed. A
+version whose sources do not compile, or do not declare both messages, is refused before anything is
+stored, also by `REBIND RESOURCE`.
 
 Protobuf decoding is permissive: unknown fields are kept and missing fields take
 their proto3 defaults, so nearly any binary frame decodes as the `WAIT MESSAGE`

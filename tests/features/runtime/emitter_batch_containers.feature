@@ -54,14 +54,14 @@ Feature: Emitter batch containers
           ON EMITTING '{t: "event", a: {seq: (.seq | tostring), note: .note}}';
       CREATE PROTOBUF CODEC proto_codec
         USING RESOURCE proto_bundle VERSION 1
-        CONFIG {'file' = 'event.proto', 'include' = '.'}
+        CONFIG {file = 'event.proto', include = '.'}
         MESSAGE 'nervix.test.Event'
         BATCH MESSAGE 'nervix.test.EventBatch'
         TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON EMITTING '{seq: .seq, note: .note}';
       CREATE PROTOBUF CODEC proto_envelope_codec
         USING RESOURCE proto_bundle VERSION 1
-        CONFIG {'file' = 'event.proto', 'include' = '.'}
+        CONFIG {file = 'event.proto', include = '.'}
         MESSAGE 'nervix.test.Event'
         BATCH MESSAGE 'nervix.test.EventEnvelope'
         TO SCHEMA event
@@ -328,14 +328,14 @@ Feature: Emitter batch containers
         WITH JAQ TRANSFORMATIONS ON INGESTION '.' ON EMITTING '.';
       CREATE PROTOBUF CODEC proto_batch_codec
         USING RESOURCE proto_bundle VERSION 1
-        CONFIG {'file' = 'event.proto', 'include' = '.'}
+        CONFIG {file = 'event.proto', include = '.'}
         MESSAGE 'nervix.test.Event'
         BATCH MESSAGE 'nervix.test.EventBatch'
         TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON EMITTING '{seq: .seq, note: .note}';
       CREATE PROTOBUF CODEC proto_batch_reader
         USING RESOURCE proto_bundle VERSION 1
-        CONFIG {'file' = 'event.proto', 'include' = '.'}
+        CONFIG {file = 'event.proto', include = '.'}
         MESSAGE 'nervix.test.EventBatch'
         TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.events[] | {seq: .seq, note: .note}';

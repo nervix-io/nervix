@@ -4410,7 +4410,24 @@ it in. Its key is `(domain, entity, epoch, branch key)`.
    task reads its catalog when it starts and claims every row the catalog names, since a row is read
    far more often than it is written and a row moved only by its next write could hold the transition
    open until its TTL. At most as many of those claims as the unit parks batches are in flight at
-   once, and a batch for a key whose claim is in flight waits for that claim.
+   once, and a batch for a key whose claim is in flight waits for that claim. With an inherited
+   count, the holder uses the saved row's origin and the current branch tables to find which
+   partition continues that row's branch. Another partition may have started a branch for the same
+   key, and that branch does not get the saved row. The holder waits for the partition owner to
+   confirm that the chosen branch was announced to the other nodes. The branch expiration scan
+   paces the offers, which share the same one-at-a-time turn per node and domain as processor
+   offers. The relay state task accepts an offer when it has room and no write already needs the
+   same claim. The lookup and transfer use the ordinary claim path. The offer is valid only for
+   the branch lifetime the claimant saw when accepting it. An accepted offer counts as work until
+   it settles, so an ownership freeze waits for offers the unit already took. When the holder is
+   also the claimant, its state task checks that the row belongs there and updates its origin in
+   place before confirming the holding. For an offer without input waiting at the holder, the
+   claimant asks the holder to forget the row after storing it and hearing that each assigned
+   replica has it. Each receiving unit gives one background transfer a slot until its holder
+   finishes forgetting the row. That keeps repeated offers from starting more work while
+   replicas are catching up. Input of the offered key can join the existing transfer. If the
+   holder has input of that key waiting, the ordinary rule below allows it to continue once the
+   claimant has stored the row.
 2. The claimant asks the holder to release the key. A processor holder stops the key's branch with a
    handoff, which drains its pending work and persists its final state, keeps the key in its
    lifecycle as a released slot, and answers with the key's lifetime and the descriptor of each
