@@ -174,6 +174,7 @@ impl CountingUnit {
                 key: Some(key),
                 last_ingestion: Timestamp::from_unix_nanos(1_000),
                 incarnation,
+                claimed_in: None,
             });
         }
         let lifecycle = encode_branch_lru_snapshot(&lifetimes, None)

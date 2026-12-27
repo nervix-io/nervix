@@ -104,7 +104,7 @@ pub(crate) const LOCAL_STATEMENT_IN_TRANSACTION: &str =
 /// Their reference is not a durable identity. Repeating any of these requests may be refused after
 /// the first succeeded; for example, a repeated DELETE fails when the subscription is already
 /// absent. Inspect the current session state to learn their effect.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ExecutionHandle {
     query: String,
     route: StatementRoute,
@@ -113,6 +113,28 @@ pub struct ExecutionHandle {
     expectation: TransactionExpectation,
     upload_identity: ResourceUploadIdentity,
     observers: RequestObservers,
+}
+
+impl std::fmt::Debug for ExecutionHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_query = nervix_plexus::user::redact_user_passwords(&self.query);
+        formatter
+            .debug_struct("ExecutionHandle")
+            .field("query", &redacted_query.text())
+            .field("route", &self.route)
+            .field("reference", &self.reference)
+            .field("domain", &self.domain)
+            .field("expectation", &self.expectation)
+            .field("upload_identity", &self.upload_identity)
+            .field("observers", &self.observers)
+            .finish()
+    }
+}
+
+impl Drop for ExecutionHandle {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.query);
+    }
 }
 
 impl ExecutionHandle {

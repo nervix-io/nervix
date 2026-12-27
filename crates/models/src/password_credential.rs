@@ -108,6 +108,12 @@ impl TryFrom<String> for UserPassword {
     }
 }
 
+impl Drop for UserPassword {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+
 impl fmt::Debug for UserPassword {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter

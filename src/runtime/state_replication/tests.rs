@@ -302,6 +302,7 @@ async fn stopped_wasm_ownership_recovery_preserves_the_complete_checkpoint_inven
         key: None,
         last_ingestion: Timestamp::from_unix_nanos(42),
         incarnation: 7,
+        claimed_in: None,
     }];
     let store = runtime
         .inner

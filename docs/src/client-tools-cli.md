@@ -57,8 +57,13 @@ server options and their environment variables.
 There is no general CLI configuration file and no `--version` flag. `--server`, `--domain`, and the
 TLS options have no environment-variable equivalents. The DNS options select the resolver used by
 the native session; the system resolver and hosts files are the defaults, and
-[Name Resolution](name-resolution.md) describes how that resolver answers. The password can come
-from `NERVIX_PASSWORD` so it need not appear in shell history.
+[Name Resolution](name-resolution.md) describes how that resolver answers.
+
+Prefer interactive credential entry over TLS (`--server https://... --tls required`) for any
+non-local cluster. Passing `--password` or `--command "CREATE USER ... WITH PASSWORD '...'"` as a
+shell argument exposes the password to shell history and local process listings; reading statements
+from a source file leaves whatever that file holds on disk. Leave `--password` unset so the CLI
+prompts interactively, or supply `NERVIX_PASSWORD` when scripting.
 
 The table above is the short version. [nervix-cli Reference](nervix-cli-reference.md) is printed by
 the binary itself while this book is built, so it is the authoritative list of every option and
@@ -367,10 +372,21 @@ queued resource has no versions to suggest, because `UPLOAD RESOURCE` is not tra
 Submitted lines are stored in `.nervix_client_history`, relative to the directory the client was
 started in, capped at 200 entries. `ArrowUp` and `ArrowDown` walk it.
 
+Any submission that enters a user password position (such as `CREATE USER ... WITH PASSWORD ...`,
+including unfinished, multiline, pasted, malformed, or mixed-statement input) is omitted from
+`.nervix_client_history` completely so it never enters on-disk history, `ArrowUp`/`Ctrl-R` recall,
+or inline hints. `nervix-cli` does not rewrite an existing history file on disk; remove any
+passwords written by an earlier release from `.nervix_client_history` manually.
+
 ### Diagnostics
 
 Server-reported errors are rendered as annotated reports against the text you submitted, with the
-offending span highlighted in place rather than described by offset.
+offending span highlighted in place rather than described by offset. When a submitted statement
+contains a user password, the password literal is replaced with `<redacted>` before rendering (or
+the source excerpt is omitted altogether when a malformed or unfinished password boundary cannot be
+recovered), keeping the error message and bounds visible without echoing the password. The
+`<redacted>` marker is not a valid literal and cannot execute as a password or retry. Autocomplete
+requests likewise never transmit an in-progress password literal.
 
 ### Asynchronous Output
 
