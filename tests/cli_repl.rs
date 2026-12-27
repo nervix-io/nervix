@@ -30,6 +30,7 @@ async fn press_editing_key(world: &mut ScenarioWorld, key: String) {
         "Tab" => "\t",
         "Enter" => "\r",
         "Ctrl-R" => "\u{12}",
+        "Ctrl-D" => "\u{4}",
         _ => panic!("the scenario names an unsupported editing key: {key}"),
     };
     let terminal = world

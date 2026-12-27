@@ -133,4 +133,10 @@ pub fn split_query_statements(query: &str) -> error_stack::Result<Vec<&str>, Que
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
+mod password_privacy_tests;
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
 mod tests;

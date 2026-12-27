@@ -62,7 +62,7 @@ pub(super) use owner_delivery::{DeliveryProducer, OwnerDelivery, OwnerEntry};
 #[path = "relay_boundary_swap_handoff.rs"]
 mod swap_handoff;
 pub(super) use swap_handoff::{
-    DeferredLocalAdmission, DeferredOwnerDeliveries, LostOwnerHandoffGuard,
+    DeferredLocalAdmission, DeferredOwnerDeliveries, PlannedHoldRelease, SwapHandoffGuard,
 };
 #[path = "relay_boundary_hand_on.rs"]
 mod hand_on;
@@ -87,11 +87,14 @@ struct OwnerHandOnPermits {
 
 /// How one attempt to admit a batch to an owner buffer under the relay's gates ended.
 enum OwnerBatchAdmission {
-    /// The buffer admitted the batch, the batch counts as done, or it was refused; the delivery
-    /// answers this.
-    Done(RelayDispatchResult),
+    /// The buffer admitted the batch, the batch counts as done, it was refused, or the unit moved
+    /// off this node while waiting at the gates; the delivery answers this.
+    Done(OwnerDelivery),
     /// The owner's buffer was full, so the batch waits for room in it outside the gates.
     Full(StdArc<RelayOwnerBuffer>),
+    /// Earlier deferred swap-handoff batches for the same branch still wait to drain; release the
+    /// gates and wait outside them to preserve per-branch FIFO ordering.
+    WaitForDeferred,
 }
 
 pub(super) const RELAY_BUFFER_DIRECTION_CONCRETE: &str = "concrete";
@@ -1597,7 +1600,9 @@ impl RelayBoundaryServices {
             self.deferred_owner_deliveries.clone(),
             epoch,
         );
-        services.replace_owner_routes(self.owners.load().as_ref().clone());
+        services
+            .owners
+            .store(StdArc::new(self.owners.load().as_ref().clone()));
         services
     }
 
@@ -1802,6 +1807,7 @@ impl RelayBoundaryServices {
     /// and the swap waits for every dispatch inside the gates: a dispatch waiting there for the owner
     /// would wait for the swap that waits for it. A batch that finds the buffer full leaves the gates,
     /// waits for room outside them and enters again.
+    #[cfg(test)]
     pub(super) async fn enqueue_owner_batch(
         &self,
         batch: &RelayRecordBatch,
@@ -1813,30 +1819,84 @@ impl RelayBoundaryServices {
 
     /// Admits `batch` to this node's owner buffer of `unit` as `entry` passes the relay's gates,
     /// as [`Self::enqueue_owner_batch`] does for a producer's batch.
+    #[cfg(test)]
     pub(super) async fn enqueue_owner_batch_as(
         &self,
         batch: &RelayRecordBatch,
         unit: Unit,
         entry: OwnerEntry,
     ) -> RelayDispatchResult {
+        match self
+            .deliver_to_local_owner_inner(None, batch, unit, entry)
+            .await
+        {
+            OwnerDelivery::Admitted => Ok(()),
+            OwnerDelivery::Failed(rejection) => Err(rejection),
+            OwnerDelivery::Rerouted(_) => {
+                RelayRejection::refuse(batch, RelayRefusal::OwnerBufferUnavailable)
+            }
+        }
+    }
+
+    /// Delivers `batch` to this node's local owner buffer of `unit`, handing it off to
+    /// [`DeferredOwnerDeliveries`] before the relay's gates when a planned-move swap holds the
+    /// unit closed, preserving per-branch FIFO order behind earlier deferred batches, and
+    /// returning [`OwnerDelivery::Rerouted`] if a swap moves the unit off this node while this
+    /// delivery waits at the gates.
+    pub(super) async fn deliver_to_local_owner(
+        &self,
+        domain: &DomainName,
+        relay: &RelayName,
+        batch: &RelayRecordBatch,
+        unit: Unit,
+        entry: OwnerEntry,
+    ) -> OwnerDelivery {
+        self.deliver_to_local_owner_inner(Some((domain, relay)), batch, unit, entry)
+            .await
+    }
+
+    async fn deliver_to_local_owner_inner(
+        &self,
+        target: Option<(&DomainName, &RelayName)>,
+        batch: &RelayRecordBatch,
+        unit: Unit,
+        entry: OwnerEntry,
+    ) -> OwnerDelivery {
         if entry == OwnerEntry::Produced {
-            // Preserve per-branch FIFO order after a dead-owner swap without holding any relay
-            // gate permit while deferred batches drain into the replacement owner.
+            // Preserve per-branch FIFO order after a swap handoff without holding any relay gate
+            // permit while deferred batches drain into the replacement owner.
             self.deferred_owner_deliveries
-                .wait_until_drained(&batch.key)
+                .wait_until_drained_or_handoff(unit, &batch.key)
                 .await;
+            if let Some((domain, relay)) = target
+                && self.try_defer_for_planned_move(domain, relay, unit, batch)
+            {
+                return OwnerDelivery::Admitted;
+            }
         }
         // Counted from the first time the batch finds no room until the relay takes it or the
         // attempt ends.
         let mut waiting = None;
         loop {
             nervix_primitives::task::consume_budget().await;
+            if entry == OwnerEntry::Produced
+                && let Some((domain, relay)) = target
+                && self.try_defer_for_planned_move(domain, relay, unit, batch)
+            {
+                return OwnerDelivery::Admitted;
+            }
             let full = match self
-                .admit_owner_batch_without_waiting(batch, unit, entry)
+                .admit_owner_batch_without_waiting(batch, unit, entry, target.is_some())
                 .await
             {
-                OwnerBatchAdmission::Done(result) => return result,
+                OwnerBatchAdmission::Done(delivery) => return delivery,
                 OwnerBatchAdmission::Full(buffer) => buffer,
+                OwnerBatchAdmission::WaitForDeferred => {
+                    self.deferred_owner_deliveries
+                        .wait_until_drained_or_handoff(unit, &batch.key)
+                        .await;
+                    continue;
+                }
             };
             waiting.get_or_insert_with(|| self.fanout.held_messages().wait_for_room(batch));
             // The gates are left: the room this batch waits for is freed by an owner that may be
@@ -1852,21 +1912,35 @@ impl RelayBoundaryServices {
         batch: &RelayRecordBatch,
         unit: Unit,
         entry: OwnerEntry,
+        reroute_if_moved: bool,
     ) -> OwnerBatchAdmission {
         let dispatch_gate = self.fanout.dispatch_gate();
         let _permits = self
             .pass_owner_gates(&dispatch_gate, unit, &batch.key, entry)
             .await;
+        if entry == OwnerEntry::Produced
+            && self.deferred_owner_deliveries.has_batch_for(&batch.key)
+            && (!self.deferred_owner_deliveries.has_active_handoff(unit)
+                || (reroute_if_moved
+                    && self
+                        .deferred_owner_deliveries
+                        .has_planned_move_handoff(unit)))
+        {
+            return OwnerBatchAdmission::WaitForDeferred;
+        }
         let Some(buffer) = self.fanout.owner_buffer(unit) else {
             // A drop that removed the relay stopped its owner after this delivery last read the
             // mark: the batch counts as done, as everything the owner held does.
             if self.is_dropped() {
-                return OwnerBatchAdmission::Done(Ok(()));
+                return OwnerBatchAdmission::Done(OwnerDelivery::Admitted);
             }
-            return OwnerBatchAdmission::Done(RelayRejection::refuse(
+            if reroute_if_moved && !self.is_owned_locally(unit) {
+                return OwnerBatchAdmission::Done(OwnerDelivery::Rerouted(Box::new(batch.clone())));
+            }
+            return OwnerBatchAdmission::Done(OwnerDelivery::from(RelayRejection::refuse(
                 batch,
                 RelayRefusal::OwnerBufferUnavailable,
-            ));
+            )));
         };
         let admission = RelayOwnerAdmission::new(self.transit_for_unit(unit).clone());
         // The batch's acknowledgement share is built only once the buffer has room for it, so a
@@ -1894,18 +1968,26 @@ impl RelayBoundaryServices {
             Err(RelayTryBroadcast::Closed(closed)) => {
                 if self.is_dropped() {
                     closed.batch.ack_success();
-                    return OwnerBatchAdmission::Done(Ok(()));
+                    return OwnerBatchAdmission::Done(OwnerDelivery::Admitted);
                 }
-                return OwnerBatchAdmission::Done(Err(RelayRejection::returned(
-                    batch,
-                    &closed.batch,
-                    RelayRefusal::OwnerBufferUnavailable,
+                if reroute_if_moved && !self.is_owned_locally(unit) {
+                    closed.batch.ack_success();
+                    return OwnerBatchAdmission::Done(OwnerDelivery::Rerouted(Box::new(
+                        batch.clone(),
+                    )));
+                }
+                return OwnerBatchAdmission::Done(OwnerDelivery::from(Err(
+                    RelayRejection::returned(
+                        batch,
+                        &closed.batch,
+                        RelayRefusal::OwnerBufferUnavailable,
+                    ),
                 )));
             }
         }
         admission.accept();
         buffer.observe_length();
-        OwnerBatchAdmission::Done(Ok(()))
+        OwnerBatchAdmission::Done(OwnerDelivery::Admitted)
     }
 
     #[cfg(test)]
@@ -2629,10 +2711,16 @@ impl ConcreteRelayRuntime {
                     if self.runtime.owns_relay_unit(&self.services, unit) {
                         let enqueued = self
                             .delivery_lifetime
-                            .run_until_cancelled(self.services.enqueue_owner_batch(pending, unit))
+                            .run_until_cancelled(self.services.deliver_to_local_owner(
+                                &self.domain,
+                                &self.relay,
+                                pending,
+                                unit,
+                                OwnerEntry::Produced,
+                            ))
                             .await;
                         return match enqueued {
-                            Some(result) => OwnerDelivery::from(result),
+                            Some(delivery) => delivery,
                             None => OwnerDelivery::Failed(RelayRejection::refused(
                                 pending,
                                 RelayRefusal::ProducerLifetimeEnded,
@@ -2744,75 +2832,6 @@ impl Runtime {
             dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
             unit,
         )
-    }
-
-    #[cfg(test)]
-    pub(super) async fn fanout_relay_owner_batch(
-        &self,
-        domain: &DomainName,
-        relay: &RelayName,
-        unit: Unit,
-        services: &RelayBoundaryServices,
-        branches: &mut RelayOwnerBranchState,
-        batch: RelayRecordBatch,
-    ) -> RelayDispatchResult {
-        let hand_on = self
-            .hand_relay_owner_batch_on(domain, relay, unit, services, branches, batch)
-            .await;
-        match hand_on {
-            RelayOwnerBatchHandOn::Done(result) => result,
-            RelayOwnerBatchHandOn::Remote(remote) => remote.deliver(self, services).await,
-            RelayOwnerBatchHandOn::HoldWhileStopping(_) => {
-                unreachable!("without a domain stopping watcher, fan-out never yields to hold")
-            }
-        }
-    }
-
-    /// The part of `key`'s branch in this relay owner: the part it holds, or, on the branch's
-    /// first batch, a new part for the incarnation the table of the unit's parametrizer partition
-    /// on this node holds. Reading that table never waits for the network: a table that does not
-    /// hold the key makes the batch one of a removed branch, and a table this node cannot read
-    /// leaves the new part to learn its incarnation at the partition's next change.
-    pub(super) fn follow_relay_owner_branch(
-        &self,
-        domain: &DomainName,
-        relay: &RelayName,
-        unit: Unit,
-        branches: &mut RelayOwnerBranchState,
-        key: &BranchKey,
-    ) -> RelayOwnerBatchBranch {
-        if let Some(part) = branches.instances.get(key) {
-            return RelayOwnerBatchBranch::Held(part.recorders.clone());
-        }
-        let incarnation = match branches.parametrizer.as_ref() {
-            Some(parametrizer) => {
-                match self.branch_partition_view_for_unit(domain, parametrizer, unit) {
-                    Ok(view) => match view.entry(key) {
-                        Some(entry) => Some(entry.incarnation),
-                        None => return RelayOwnerBatchBranch::Removed,
-                    },
-                    Err(_) => None,
-                }
-            }
-            None => None,
-        };
-        let recorders = Arc::new(self.inner.metrics.resolve_relay_metric_recorders(
-            domain,
-            relay,
-            unit,
-            branches.physical_node_id.as_ref(),
-            RELAY_BUFFER_DIRECTION_CONCRETE,
-            Some(key.fingerprint()),
-        ));
-        branches.instances.insert(
-            key.clone(),
-            RelayOwnerBranch {
-                incarnation,
-                recorders: recorders.clone(),
-                _held: self.hold_relay_owner_branch(),
-            },
-        );
-        RelayOwnerBatchBranch::Held(recorders)
     }
 
     /// Whether `key`'s branch of a relay parametrized by `parametrizer` exists, as the

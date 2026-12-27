@@ -197,13 +197,11 @@ fn a_lifecycle_saved_as_a_later_owner_history_begins(held_before: HeldBefore) {
             .replication()
             .offer_again(&replica)
             .expect("the node offered the saved lifecycle in the later history");
+        assert_eq!(announcer.replica(), &replica);
         assert_eq!(announcer.lineage(), Some(LATER_HISTORY));
         assert_eq!(
-            announcer.next(|| BTreeSet::from([replica.clone()])),
-            AnnouncerStep::Offer {
-                revision: SAVED,
-                lagging: BTreeSet::from([replica]),
-            }
+            announcer.next(|| true),
+            AnnouncerStep::Offer { revision: SAVED }
         );
     });
 }
@@ -226,7 +224,11 @@ fn an_offer_made_as_a_later_owner_history_begins() {
                     .resolve(&unit.placement)
                     .expect("the unit's save published the route of its lifecycle");
                 let lifecycle = unit.lifecycle();
-                if let Some(announcer) = lifecycle.replication().offer(SAVED)
+                let replica = named::<ClusterNodeName>(REPLICA);
+                if let Some(announcer) = lifecycle
+                    .replication()
+                    .offer(SAVED, || BTreeSet::from([replica]))
+                    .pop()
                     && announcer.lineage() == Some(LATER_HISTORY)
                 {
                     assert_eq!(
