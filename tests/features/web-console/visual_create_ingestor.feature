@@ -445,13 +445,16 @@ Feature: Web console visual ingestor creation
     Then selector ".create-validation" contains "RATE LIMIT 1: enter a positive BURST count or byte size"
     When selector ".create-ingestor-rate-limit-burst" is filled with "100"
     And selector ".create-submit" is clicked
+    Then selector ".create-validation" contains "RATE LIMIT 1: choose PAUSE or SKIP"
+    When selector ".create-ingestor-rate-limit-behavior [data-behavior='pause']" is clicked
+    And selector ".create-submit" is clicked
     Then selector ".create-validation" contains "owns the subscription"
     When selector ".create-ingestor-subscription-ownership [data-choice='OWNED BY INGESTOR START AT <start_position>']" is clicked
     And selector ".create-submit" is clicked
     Then selector ".create-validation" contains "subscription's TYPE"
     When selector ".create-ingestor-subscription-type [data-choice='<type>']" is clicked
     Then selector ".create-preview" contains "SUBSCRIPTION 'visual_{{test_id}}' OWNED BY INGESTOR START AT <start_position> TYPE <type>"
-    And selector ".create-preview" contains "MODE NO ACK RATE LIMIT 100 PER 1s BURST 100 ON QUIESCE SUSPEND"
+    And selector ".create-preview" contains "MODE NO ACK RATE LIMIT 100 PER 1s BURST 100 PAUSE ON QUIESCE SUSPEND"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
