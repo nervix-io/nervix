@@ -227,6 +227,9 @@ declare -A scenario_verdict_symptoms=(
     [twice-grown-topic]='forgotten-orders forgotten-rows records-stalled change-not-ended misplaced-records
         duplicate-records missing-records changed-records unexpected-records
         negative-acknowledgements emitter-failures'
+    [grown-timers]='forgotten-orders forgotten-rows missing-window-totals records-stalled change-not-ended
+        misplaced-records misplaced-totals duplicate-records missing-records changed-records
+        unexpected-records negative-acknowledgements emitter-failures'
     [reset-moving-keys]='kept-state lost-state reset-failed records-stalled change-not-ended
         duplicate-records missing-records changed-records unexpected-records
         negative-acknowledgements emitter-failures'
@@ -433,7 +436,7 @@ while [[ "$#" -gt 0 ]]; do
                 || "${scenario}" == traded-keys || "${scenario}" == moved-timers \
                 || "${scenario}" == unplaced-reader || "${scenario}" == prometheus-exposition \
                 || "${scenario}" == new-keys || "${scenario}" == late-switch || "${scenario}" == grown-topic \
-                || "${scenario}" == twice-grown-topic \
+                || "${scenario}" == twice-grown-topic || "${scenario}" == grown-timers \
                 || "${scenario}" == paused-endpoint \
                 || "${scenario}" == paused-subscriber || "${scenario}" == crowded-relays \
                 || "${scenario}" == interrupted-copy || "${scenario}" == stale-claim \
@@ -785,7 +788,7 @@ case "${scenario}" in
     hostname-handover) ;;
     drained-expiry) ;;
     baseline | rolling-restart | leader-crash | follower-crash | ingestor-owner-crash | ingestor-instances-owner-crash | emitter-owner-crash | pause-resume | partition-recovery | degraded-links | backup | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | stopped-poll | alteration-handover | key-failures) ;;
-    correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | twice-grown-topic | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | crowded-sender) ;;
+    correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | twice-grown-topic | grown-timers | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | crowded-sender) ;;
     capability-roll | parameter-return | parameter-live | prerequisite-refusal | repartition | database-failure | credential-renewal) ;;
     slow-replica) ;;
     restarted-replica) ;;
@@ -896,7 +899,7 @@ case "${scenario}" in
     hostname-handover) recovery_scenario=true ;;
     drained-expiry) recovery_scenario=true ;;
     stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | stopped-poll | alteration-handover | key-failures) recovery_scenario=true ;;
-    correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | twice-grown-topic | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | crowded-sender) recovery_scenario=true ;;
+    correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | twice-grown-topic | grown-timers | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | crowded-sender) recovery_scenario=true ;;
     repartition | database-failure | node-file-failure | credential-renewal) recovery_scenario=true ;;
     slow-replica) recovery_scenario=true ;;
     restarted-replica) recovery_scenario=true ;;
@@ -939,7 +942,7 @@ esac
 # renewal only signals its nodes, through Docker itself.
 uses_pumba=true
 case "${scenario}" in
-    baseline | backup | backup-cycles | restore-fresh-cluster | restore-volume | stopped-intake | stopped-rate-limit | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | cbor-decimal | traded-keys | new-keys | grown-topic | twice-grown-topic | paused-endpoint | stopped-requests | iceberg-commit-drop | parameter-live | acknowledgements | inferencer-errors | state-defaults | credential-renewal | crowded-relays) uses_pumba=false ;;
+    baseline | backup | backup-cycles | restore-fresh-cluster | restore-volume | stopped-intake | stopped-rate-limit | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | cbor-decimal | traded-keys | new-keys | grown-topic | twice-grown-topic | grown-timers | paused-endpoint | stopped-requests | iceberg-commit-drop | parameter-live | acknowledgements | inferencer-errors | state-defaults | credential-renewal | crowded-relays) uses_pumba=false ;;
     slow-replica) uses_pumba=false ;;
     moved-timers) uses_pumba=false ;;
     unplaced-reader) uses_pumba=false ;;
@@ -948,7 +951,7 @@ case "${scenario}" in
     crowded-links) uses_pumba=false ;;
     kept-connections | node-file-failure | moved-relay-order) uses_pumba=false ;;
 esac
-if [[ "${scenario}" != baseline && "${scenario}" != backup && "${scenario}" != backup-cycles && "${scenario}" != rolling-restart && "${scenario}" != leader-crash && "${scenario}" != cluster-restart && "${scenario}" != stateful && "${scenario}" != endpoints && "${scenario}" != binding-endpoints && "${scenario}" != lifetimes && "${scenario}" != domain-time && "${scenario}" != stopped-intake && "${scenario}" != stopped-rate-limit && "${scenario}" != stopped-poll && "${scenario}" != alteration-handover && "${scenario}" != correlator-comparison && "${scenario}" != returning-branch && "${scenario}" != moved-branch && "${scenario}" != traded-keys && "${scenario}" != grown-topic && "${scenario}" != twice-grown-topic && "${scenario}" != reset-moving-keys && "${scenario}" != paused-endpoint && "${scenario}" != stopped-requests && "${scenario}" != iceberg-commit-drop && "${scenario}" != kept-connections \
+if [[ "${scenario}" != baseline && "${scenario}" != backup && "${scenario}" != backup-cycles && "${scenario}" != rolling-restart && "${scenario}" != leader-crash && "${scenario}" != cluster-restart && "${scenario}" != stateful && "${scenario}" != endpoints && "${scenario}" != binding-endpoints && "${scenario}" != lifetimes && "${scenario}" != domain-time && "${scenario}" != stopped-intake && "${scenario}" != stopped-rate-limit && "${scenario}" != stopped-poll && "${scenario}" != alteration-handover && "${scenario}" != correlator-comparison && "${scenario}" != returning-branch && "${scenario}" != moved-branch && "${scenario}" != traded-keys && "${scenario}" != grown-topic && "${scenario}" != twice-grown-topic && "${scenario}" != grown-timers && "${scenario}" != reset-moving-keys && "${scenario}" != paused-endpoint && "${scenario}" != stopped-requests && "${scenario}" != iceberg-commit-drop && "${scenario}" != kept-connections \
     && "${scenario}" != cbor-decimal && "${scenario}" != interrupted-takeover && "${node_count}" != 3 ]]; then
     setup_error "${scenario} requires --nodes 3"
 fi
@@ -1343,7 +1346,7 @@ case "${scenario}" in
         # One record a second keeps the bounded fixture flowing until the last statement.
         load_interval_ms=1000
         ;;
-    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | twice-grown-topic | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | crowded-sender | capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal | backup-moving-keys)
+    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | twice-grown-topic | grown-timers | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | crowded-sender | capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal | backup-moving-keys)
         # One record a second keeps the bounded fixture flowing through the slowest case.
         load_interval_ms=1000
         ;;
@@ -3796,6 +3799,12 @@ elif [[ "${scenario}" == twice-grown-topic ]]; then
     scenario_topics=(chaos_grown_input chaos_grown_output)
     scenario_topic_partitions[chaos_grown_input]=4
     scenario_topic_partitions[chaos_grown_output]=16
+elif [[ "${scenario}" == grown-timers ]]; then
+    # The input grows from four partitions to eight; orders and window totals leave on eight each.
+    scenario_topics=(chaos_grown_timers_input chaos_grown_timers_orders chaos_grown_timers_totals)
+    scenario_topic_partitions[chaos_grown_timers_input]=4
+    scenario_topic_partitions[chaos_grown_timers_orders]=8
+    scenario_topic_partitions[chaos_grown_timers_totals]=8
 elif [[ "${scenario}" == reset-moving-keys ]]; then
     scenario_topics=(chaos_reset_ack_input chaos_reset_no_ack_input chaos_reset_greeting_input
         chaos_reset_counts chaos_reset_greetings)
@@ -4422,6 +4431,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=twice-grown-topic-scenario.sh
         source "${script_dir}/twice-grown-topic-scenario.sh"
         run_twice_grown_topic
+    elif [[ "${scenario}" == grown-timers ]]; then
+        # shellcheck source=grown-timers-scenario.sh
+        source "${script_dir}/grown-timers-scenario.sh"
+        run_grown_timers
     elif [[ "${scenario}" == reset-moving-keys ]]; then
         # shellcheck source=reset-moving-keys-scenario.sh
         source "${script_dir}/reset-moving-keys-scenario.sh"
@@ -4631,7 +4644,8 @@ if [[ "${scenario}" == *-crash || "${scenario}" == pause-resume || "${scenario}"
         && "${scenario}" != inferencer-errors && "${scenario}" != state-defaults \
         && "${scenario}" != slow-replica && "${scenario}" != observed-handoff \
         && "${scenario}" != moved-partition && "${scenario}" != moved-rows && "${scenario}" != traded-keys \
-        && "${scenario}" != new-keys && "${scenario}" != late-switch && "${scenario}" != grown-topic && "${scenario}" != twice-grown-topic \
+        && "${scenario}" != new-keys && "${scenario}" != late-switch \
+        && "${scenario}" != grown-topic && "${scenario}" != twice-grown-topic && "${scenario}" != grown-timers \
         && "${scenario}" != paused-endpoint && "${scenario}" != stopped-requests \
         && "${scenario}" != stopped-confirmations && "${scenario}" != stopped-timers && "${scenario}" != stopped-retry && "${scenario}" != iceberg-commit-drop \
         && "${scenario}" != paused-subscriber \

@@ -189,6 +189,7 @@ impl Runtime {
         let restore_staging_max_bytes = restore_staging_max_bytes.as_u64();
         let events = RuntimeEvents::new(settings.data_plane.event_capacity().arch_into());
         let (domain_status_changed, _) = watch::channel(0);
+        let (installed_routing_revisions, _) = watch::channel(0);
         let state_store = db
             .map(|db| {
                 RuntimeStateStore::from_database(
@@ -285,7 +286,9 @@ impl Runtime {
                 test_installed_schedule: Mutex::new(crate::registry::InstalledSchedule::default()),
                 domain_instantiation_errors: DashMap::default(),
                 domains: DashMap::default(),
+                domain_statuses: domain_execution::DomainStatuses::default(),
                 domain_status_changed,
+                installed_routing_revisions,
                 local_intake: watch::channel(LocalIntake::Open).0,
                 node_save: watch::channel(NodeSave::Serving).0,
                 in_flight_by_domain: DashMap::default(),

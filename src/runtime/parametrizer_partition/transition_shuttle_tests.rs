@@ -223,6 +223,7 @@ fn shuttle_a_claim_never_takes_the_branch_an_older_record_got() {
                 let owner = guard.as_mut().assured(OWNED);
                 let acme = inherited_tenant("acme", 1, &first_epoch(inherited(4)));
                 owner.place(ordered(&acme), at(1));
+                owner.subject.epoch = epoch.number;
                 begin_transition(&runtime, owner, inherited(4), inherited(8));
             }
 
