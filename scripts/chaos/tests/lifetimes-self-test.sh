@@ -5,8 +5,10 @@ set -euo pipefail
 # verify-lifetimes-evidence.sh on passing evidence, on records enriched with another or a superseded
 # profile, on lost, repeated and altered records, on generated rows of a state never held or going
 # back, on malformed and missing windows, on unexercised evictions and expiry, on buffered records
-# that were not held or arrived only at their flush interval, and on pooled tables missing or
-# altering a row or a pool wait that went unreported or exceeded the pool.
+# that were not held or arrived only at their flush interval, on pooled tables missing or altering a
+# row or a pool wait that went unreported or exceeded the pool, and on a filled node (--fill-data)
+# whose sources did not wait, read on while it was full or not once it had room, that refused work,
+# or that lost, repeated or altered a fill record.
 
 chaos_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 verifier="${chaos_dir}/verify-lifetimes-evidence.sh"
@@ -53,6 +55,12 @@ expect_setup_rejection 'lifetimes fault is validated' '--fault for lifetimes mus
     "${chaos_dir}/run-baseline.sh" --scenario lifetimes --image fixture --fault owner-pause
 expect_setup_rejection 'one node supports only restart faults' 'owner-partition requires --nodes 3' \
     "${chaos_dir}/run-baseline.sh" --scenario lifetimes --image fixture --nodes 1 --fault owner-partition
+expect_setup_rejection 'only the lifetimes scenario fills a node' '--fill-data applies only to lifetimes' \
+    "${chaos_dir}/run-baseline.sh" --scenario stateful --image fixture --fault owner-crash --fill-data
+expect_setup_rejection 'a filled node needs a crashed owner' '--fill-data requires --nodes 3 and --fault owner-crash' \
+    "${chaos_dir}/run-baseline.sh" --scenario lifetimes --image fixture --fill-data
+expect_setup_rejection 'a filled node refuses another fault' '--fill-data requires --nodes 3 and --fault owner-crash' \
+    "${chaos_dir}/run-baseline.sh" --scenario lifetimes --image fixture --fault owner-partition --fill-data
 
 generate() {
     jq -nc --arg run_id run --arg kind "$1" --argjson first "$2" --argjson count "$3" \
@@ -282,6 +290,94 @@ jq '.pool.connections_while_waiting = []' "${boundaries}" >"${tmp_dir}/pool-unco
 expect_failure 'a wait without the connection it waited for' 'the pool held no connection while an emitter waited' \
     verdict pool "${traffic}" "${tmp_dir}/pool-unconnected.json"
 
+# A run that filled the node of the sources: the fill source confirmed two of its six records and the
+# life source its milestone while the node was full, and both read on once it had room.
+fill_content_bytes=2000
+jq -nc --arg run_id run --arg kind fill --argjson first 1 --argjson count 6 \
+    --argjson content_bytes "${fill_content_bytes}" -f "${chaos_dir}/fixtures/generate-lifetimes.jq" \
+    >"${traffic}/life-fill-accepted-input.ndjson"
+jq -se --argjson bytes "${fill_content_bytes}" \
+    'all(.[]; (.content | utf8bytelength) == $bytes) and (map(.content) | unique | length) == 6' \
+    "${traffic}/life-fill-accepted-input.ndjson" >/dev/null \
+    || fail 'the fill records do not each carry their own content of the requested size'
+jq -s 'map({event_id, sequence, content})' "${traffic}/life-fill-accepted-input.ndjson" \
+    >"${traffic}/chaos_life_fill.json"
+jq --argjson content_bytes "${fill_content_bytes}" '
+    def observed($moment; $at_ms; $held; $waiting; $waits; $fill; $life_accepted; $life):
+        {moment: $moment, at_ms: $at_ms,
+         memory: {data_limit_bytes: 6000, held_memory_bytes: $held, data_rejections_total: 0,
+                  held_memory_by_holder_bytes: {state: 40}, data_requests_waiting: {source: $waiting},
+                  data_waits_total: {source: $waits}},
+         fill: {accepted: (if $fill < 0 then 0 else 6 end), confirmed: $fill},
+         life: {accepted: $life_accepted, confirmed: $life}};
+    .fault = "owner-crash"
+    | .fill = {host: "nervix-1", limit_bytes: 6000, records: 6, content_bytes: $content_bytes, life_records: 8,
+               observations: [observed("before"; 1000; 700; 0; 0; -1; 88; 88),
+                              observed("held"; 20000; 6700; 2; 0; 2; 96; 88),
+                              observed("faulted"; 40000; 6800; 5; 0; 2; 130; 88),
+                              observed("recovered"; 60000; 6900; 5; 0; 2; 170; 88),
+                              observed("released"; 70000; 700; 0; 9; 6; 190; 189)]}
+' "${boundaries}" >"${tmp_dir}/filled.json"
+expect_pass 'a filled node whose sources waited and read on' verdict fill "${traffic}" "${tmp_dir}/filled.json"
+jq -e '.accepted == 6 and .written == 6 and [.moments[].sources_waiting] == [0, 2, 5, 5, 0]' "${tmp_dir}/result.json" \
+    >/dev/null || fail "the fill verdict summary is wrong: $(cat "${tmp_dir}/result.json")"
+
+# The change of the schedule after a fault lets the fill source ask again for its place, and a life
+# record that waited behind it passes.
+jq '(.fill.observations[] | select(.moment == "faulted" or .moment == "recovered") | .life.confirmed) = 90' \
+    "${tmp_dir}/filled.json" >"${tmp_dir}/passed.json"
+expect_pass 'a filled node that let two life records pass' verdict fill "${traffic}" "${tmp_dir}/passed.json"
+variant "${tmp_dir}/fill-lost" chaos_life_fill.json 'map(select(.sequence != 3))'
+expect_failure 'a lost fill record' 'fill records not written exactly once: [{"sequence":3,"count":0}]' \
+    verdict fill "${tmp_dir}/fill-lost" "${tmp_dir}/filled.json"
+variant "${tmp_dir}/fill-repeated" chaos_life_fill.json 'map(if .sequence == 1 then ., . else . end)'
+expect_failure 'a fill record written twice' 'fill records not written exactly once: [{"sequence":1,"count":2}]' \
+    verdict fill "${tmp_dir}/fill-repeated" "${tmp_dir}/filled.json"
+variant "${tmp_dir}/fill-altered" chaos_life_fill.json 'map(if .sequence == 5 then .content |= .[1:] else . end)'
+expect_failure 'a fill record that lost a part of its content' 'fill rows that differ from the accepted record: [5]' \
+    verdict fill "${tmp_dir}/fill-altered" "${tmp_dir}/filled.json"
+variant "${tmp_dir}/fill-short" life-fill-accepted-input.ndjson 'select(.sequence != 6)'
+expect_failure 'a fill source that missed a record' 'the fill source did not accept every record' \
+    verdict fill "${tmp_dir}/fill-short" "${tmp_dir}/filled.json"
+
+# Requires the fill verdict to report FAILURE once FILTER changed what the node showed. In FILTER,
+# at(MOMENT) is the observation of that moment.
+expect_unfilled() {
+    local case_name="$1"
+    local failure="$2"
+    local filter="$3"
+    jq "def at(\$moment): .fill.observations[] | select(.moment == \$moment); ${filter}" "${tmp_dir}/filled.json" \
+        >"${tmp_dir}/unfilled.json"
+    expect_failure "${case_name}" "${failure}" verdict fill "${traffic}" "${tmp_dir}/unfilled.json"
+}
+expect_unfilled 'a node not observed during the fault' 'the filled node was not observed at: ["faulted"]' \
+    'del(at("faulted"))'
+expect_unfilled 'a node with another Data' 'did not run with the Data it was given' \
+    'at("before").memory.data_limit_bytes = 8000'
+expect_unfilled 'a state larger than Data' 'the state alone filled the node' \
+    'at("recovered").memory.held_memory_by_holder_bytes.state = 6000'
+expect_unfilled 'a node that refused work' 'the node refused work for want of room: [0,0,1,1,1]' \
+    '(at("faulted", "recovered", "released") | .memory.data_rejections_total) = 1'
+expect_unfilled 'a source that waited before the fill' 'a source waited for room before the fill' \
+    'at("before").memory.data_requests_waiting.source = 1'
+expect_unfilled 'sources that did not wait through the fault' 'no source waited for room at: ["faulted","recovered"]' \
+    '(at("faulted", "recovered") | .memory.data_requests_waiting.source) = 0'
+expect_unfilled 'a source that waited beside free room' 'a source waited although the node had room for its record' \
+    'at("held").memory.held_memory_bytes = 4000'
+expect_unfilled 'a fill source that read on in a full node' \
+    'the fill source went on reading while the node was full: [2,2,3]' 'at("recovered").fill.confirmed = 3'
+expect_unfilled 'a life source that kept up in a full node' \
+    'the life source kept up with its load while the node was full, records behind: [8,42,2]' \
+    'at("recovered").life.confirmed = 168'
+expect_unfilled 'a source that waited on beside free room' 'a source still waited for room after the release' \
+    'at("released").memory.data_requests_waiting.source = 1'
+expect_unfilled 'sources that were never given room' 'no source that had waited was given room after the release' \
+    'at("released").memory.data_waits_total.source = 0'
+expect_unfilled 'a fill source that did not read on' 'the fill source did not read on after the release: 5 of 6' \
+    'at("released").fill.confirmed = 5'
+expect_unfilled 'a life source that did not read on' 'the life source did not read on after the release: 169 of 170' \
+    'at("released").life.confirmed = 169'
+
 expect_setup_rejection 'a verdict needs its boundaries' 'the observed boundaries are missing' \
     "${verifier}" enrich --traffic "${traffic}" --boundaries "${tmp_dir}/missing.json" --result "${tmp_dir}/result.json"
 expect_setup_rejection 'a verdict needs its ledger' 'a ledger is missing' \
@@ -295,5 +391,68 @@ source "${chaos_dir}/lifetimes-scenario.sh"
 # shellcheck source=materialized-profile-controls.sh
 source "${chaos_dir}/tests/materialized-profile-controls.sh"
 check_materialized_profile_reader lifetimes
+
+# A filled node's memory comes from its metrics page: only the families of Data and of the held
+# memory, one value for a family without a label and one for each label's value otherwise.
+# shellcheck source=../lifetimes-fill.sh
+source "${chaos_dir}/lifetimes-fill.sh"
+cat >"${tmp_dir}/metrics.txt" <<'EOF'
+# HELP nervix_data_limit_bytes Data, the limit on the held memory.
+# TYPE nervix_data_limit_bytes gauge
+nervix_data_limit_bytes 1048576
+nervix_data_requests_waiting{kind="accepted"} 0
+nervix_data_requests_waiting{kind="source"} 4
+nervix_data_wait_seconds_total{kind="source"} 1.5
+nervix_database_bytes{keyspace="state"} 77
+nervix_held_memory_by_holder_bytes{holder="waiting_for_room"} 12
+nervix_held_memory_bytes 1099000
+EOF
+lifetimes_fill_memory "${tmp_dir}/metrics.txt" | jq -e '
+    . == {data_limit_bytes: 1048576, data_requests_waiting: {accepted: 0, source: 4},
+          data_wait_seconds_total: {source: 1.5}, held_memory_by_holder_bytes: {waiting_for_room: 12},
+          held_memory_bytes: 1099000}
+' >/dev/null || fail "a filled node's memory was misread: $(lifetimes_fill_memory "${tmp_dir}/metrics.txt" | jq -c .)"
+
+# An observation of a full node waits for a waiting source, and records a node on which none waits
+# again as it is. The node answers with the number of waiting sources that the next line of WAITING
+# holds, and with the last one from then on.
+observe_full_node() (
+    local waiting="$1"
+    local case_dir="$2"
+    mkdir -p "${case_dir}"
+    printf '%s\n' "${waiting}" >"${case_dir}/waiting"
+    # shellcheck disable=SC2329
+    node_metrics() {
+        printf 'nervix_data_requests_waiting{kind="source"} %s\n' "$(head -n 1 "${case_dir}/waiting")" >"$2"
+        if [[ "$(wc -l <"${case_dir}/waiting")" -gt 1 ]]; then
+            sed -i 1d "${case_dir}/waiting"
+        fi
+    }
+    # shellcheck disable=SC2329
+    topic_end_offset() { printf '6\n'; }
+    # shellcheck disable=SC2329
+    lifetimes_source_end() { printf '96\n'; }
+    # shellcheck disable=SC2329
+    burst_load_committed() { printf '2\n'; }
+    # shellcheck disable=SC2329
+    epoch_ms() { printf '1000\n'; }
+    # shellcheck disable=SC2329
+    wait_for() {
+        shift 2
+        local attempt
+        for attempt in 1 2 3; do
+            "$@" && return 0
+        done
+        return 124
+    }
+    lifetimes_fill_host=nervix-1
+    lifetimes_fill_observe "${case_dir}" faulted 1
+    jq -c '[.moment, .memory.data_requests_waiting.source, .fill.accepted, .fill.confirmed, .life.accepted]' \
+        "${case_dir}/fill-observations.ndjson"
+)
+[[ "$(observe_full_node $'0\n0\n3' "${tmp_dir}/full-again")" == '["faulted",3,6,2,96]' ]] \
+    || fail 'a full node was not observed once a source waited again'
+[[ "$(observe_full_node 0 "${tmp_dir}/not-full")" == '["faulted",0,6,2,96]' ]] \
+    || fail 'a node on which no source waits was not observed as it is'
 
 printf '%s\n' 'lifetimes self-test passed'
