@@ -735,9 +735,23 @@ impl Runtime {
                 )
                 .await
                 {
-                    runtime.events().report_error(format!(
-                        "failed to resynchronize parametrizer partition followers: {error}"
-                    ));
+                    if matches!(
+                        error,
+                        RemoteOperationFailure::Unavailable { .. }
+                            | RemoteOperationFailure::NotReady { .. }
+                    ) {
+                        tracing::debug!(
+                            domain = owner.subject.domain.as_str(),
+                            parametrizer = owner.subject.parametrizer.as_str(),
+                            %error,
+                            "parametrizer partition follower is not ready for resynchronization \
+                             yet; will retry"
+                        );
+                    } else {
+                        runtime.events().report_error(format!(
+                            "failed to resynchronize parametrizer partition followers: {error}"
+                        ));
+                    }
                     // This owner takes no key over while a follower within reach lacks its table.
                     continue;
                 }

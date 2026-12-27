@@ -324,6 +324,7 @@ pub(in crate::application) struct ClusterEntityGate {
 
 enum EntityGateEngagementOutcome {
     Confirmed,
+    TargetLeft(String),
     Rejected(String),
     Uncertain(String),
 }
@@ -332,7 +333,9 @@ impl EntityGateEngagementOutcome {
     fn message(&self) -> &str {
         match self {
             Self::Confirmed => "entity gate engagement confirmed",
-            Self::Rejected(message) | Self::Uncertain(message) => message,
+            Self::TargetLeft(message) | Self::Rejected(message) | Self::Uncertain(message) => {
+                message
+            }
         }
     }
 }
@@ -398,6 +401,9 @@ pub(in crate::application) struct ClusterEntityGateScope<'a> {
     pub(in crate::application) purpose: EntityGatePurpose,
     pub(in crate::application) holder: GateHolder<'a>,
     pub(in crate::application) participants: EntityGateParticipants<'a>,
+    /// Participants whose departure from the cluster must fail the engagement rather than dropping
+    /// them from the hold, such as the former owners of a planned move's units.
+    pub(in crate::application) required_live_nodes: &'a [ClusterNodeName],
     /// Where the records of the ingestors the gate holds can wait to be finished. These nodes are
     /// asked to deliver them for as long as a participant waits for their acknowledgements.
     pub(in crate::application) carriers: &'a RecordCarriers,
@@ -861,6 +867,9 @@ impl SessionServiceImpl {
         };
         let response = match response {
             Ok(response) => response,
+            Err(error) if matches!(error.current_context(), RequestError::TargetLeft { .. }) => {
+                return EntityGateEngagementOutcome::TargetLeft(error.to_string());
+            }
             Err(error) => return EntityGateEngagementOutcome::Uncertain(error.to_string()),
         };
         match response.result {
@@ -1319,7 +1328,7 @@ impl SessionServiceImpl {
                 scope.relays,
                 scope.targets,
                 scope.purpose,
-                &[],
+                scope.required_live_nodes,
                 deadline,
             )
             .await
@@ -1387,6 +1396,7 @@ impl SessionServiceImpl {
             purpose,
             holder,
             participants,
+            required_live_nodes,
             carriers,
             engagement_order,
         } = scope;
@@ -1450,6 +1460,12 @@ impl SessionServiceImpl {
                     },
                 )
                 .await;
+            if matches!(engagement, EntityGateEngagementOutcome::TargetLeft(_))
+                && !required_live_nodes.contains(node)
+            {
+                gate.mark_released(node);
+                continue;
+            }
             if !matches!(engagement, EntityGateEngagementOutcome::Confirmed) {
                 if let (Some((impact, _)), Some(attempt)) = (impact.as_ref(), gate.impact_attempt())
                 {
@@ -1460,6 +1476,7 @@ impl SessionServiceImpl {
                             engagement.message(),
                         ),
                         EntityGateEngagementOutcome::Rejected(_)
+                        | EntityGateEngagementOutcome::TargetLeft(_)
                         | EntityGateEngagementOutcome::Uncertain(_) => impact.uncertain(
                             attempt,
                             nervix_models::ImpactDiagnosticKind::Quiescence,
@@ -1469,7 +1486,11 @@ impl SessionServiceImpl {
                     }
                 }
                 let may_have_engaged = engaged_node
-                    || matches!(&engagement, EntityGateEngagementOutcome::Uncertain(_));
+                    || matches!(
+                        &engagement,
+                        EntityGateEngagementOutcome::Uncertain(_)
+                            | EntityGateEngagementOutcome::TargetLeft(_)
+                    );
                 let error_message = engagement.message().to_string();
                 let attempt = gate.impact_attempt();
                 let released = self.release_cluster_entity_gates(gate).await;
@@ -1512,6 +1533,7 @@ impl SessionServiceImpl {
             targets,
             purpose,
             participants,
+            required_live_nodes,
             engagement_order,
             ..
         } = scope;
@@ -1534,6 +1556,12 @@ impl SessionServiceImpl {
                     },
                 )
                 .await;
+            if matches!(engagement, EntityGateEngagementOutcome::TargetLeft(_))
+                && !required_live_nodes.contains(node)
+            {
+                gate.mark_released(node);
+                continue;
+            }
             if !matches!(engagement, EntityGateEngagementOutcome::Confirmed) {
                 return Err(Report::new(DomainAlterError::EntityGate {
                     domain: domain.clone(),
@@ -2457,6 +2485,7 @@ mod tests {
                     purpose: EntityGatePurpose::OwnershipHandoff,
                     holder: GateHolder::Coordinator,
                     participants: EntityGateParticipants::AvailableAmong(&elsewhere),
+                    required_live_nodes: &[],
                     carriers: &RecordCarriers::default(),
                     engagement_order: &EntityGateEngagementOrder::default(),
                 },
@@ -2485,6 +2514,7 @@ mod tests {
                     participants: EntityGateParticipants::AvailableAmong(
                         &coordinator_and_elsewhere,
                     ),
+                    required_live_nodes: &[],
                     carriers: &RecordCarriers::default(),
                     engagement_order: &EntityGateEngagementOrder::default(),
                 },
@@ -2543,6 +2573,7 @@ mod tests {
                     purpose: EntityGatePurpose::OwnershipHandoff,
                     holder: GateHolder::Move(&step),
                     participants: EntityGateParticipants::AvailableAmong(&only_the_coordinator),
+                    required_live_nodes: &[],
                     carriers: &RecordCarriers::default(),
                     engagement_order: &EntityGateEngagementOrder::default(),
                 },
@@ -2586,6 +2617,52 @@ mod tests {
         std::fs::remove_dir_all(path).assured("the test database is removed after the test");
     }
 
+    /// Engaging a peer that already left the cluster reports `TargetLeft` rather than an uncertain
+    /// transport failure, so an engagement whose scope does not require that peer drops it cleanly.
+    #[nervix_primitives::test(start_paused = true)]
+    async fn engaging_a_departed_peer_reports_target_left() {
+        use meticulous::ResultExt as _;
+
+        use super::super::test_fixtures::named;
+
+        let TestService {
+            service,
+            registry,
+            path,
+        } = build_test_service(false).await;
+        let domain: DomainName = named("default");
+        let departed_peer: ClusterNodeName = named("departed_peer");
+        let deadline = nervix_primitives::time::Instant::now() + Duration::from_secs(30);
+        let step = leading_move_step(&service);
+        let held_for = GateOperation::Move(step);
+        let targets = EntityGateTargets::default();
+        super::super::test_fixtures::publish_membership_of_this_node_alone(&service);
+
+        let outcome = service
+            .engage_entity_gate_on_node(
+                &departed_peer,
+                EntityGateEngagement {
+                    held_for: &held_for,
+                    domain: &domain,
+                    relays: &[],
+                    targets: &targets,
+                    purpose: EntityGatePurpose::OwnershipHandoff,
+                    deadline,
+                    reason: "test",
+                },
+            )
+            .await;
+        assert!(
+            matches!(outcome, EntityGateEngagementOutcome::TargetLeft(_)),
+            "a peer absent from interconnect membership must report TargetLeft, got: {}",
+            outcome.message()
+        );
+
+        drop(service);
+        drop(registry);
+        std::fs::remove_dir_all(path).assured("the test database is removed after the test");
+    }
+
     /// The drain of a gate watches its required former owners through this node's gossip state,
     /// and reads that state once more when the last participant has answered. Another task can
     /// hold the state at that moment, as a gossip round or a status read briefly does, while the
@@ -2621,6 +2698,7 @@ mod tests {
                     purpose: EntityGatePurpose::OwnershipHandoff,
                     holder: GateHolder::Move(&step),
                     participants: EntityGateParticipants::AvailableAmong(&only_the_coordinator),
+                    required_live_nodes: &[],
                     carriers: &RecordCarriers::default(),
                     engagement_order: &EntityGateEngagementOrder::default(),
                 },
@@ -2802,6 +2880,7 @@ mod tests {
                     purpose: EntityGatePurpose::ModelAlteration,
                     holder: GateHolder::Coordinator,
                     participants: EntityGateParticipants::AvailableAmong(&only_the_coordinator),
+                    required_live_nodes: &[],
                     carriers: &RecordCarriers::default(),
                     engagement_order: &EntityGateEngagementOrder::default(),
                 },

@@ -753,6 +753,16 @@ test-endpoint-heads *args: build-deps build-plexus-format build-test-cli build-d
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- --input 'tests/features/runtime/{kinded_endpoint_heads,prometheus_exposition_endpoint}.feature' {{ quote(args) }}
 
+# Qualify all three Prometheus exposition features together (endpoint, emitter, lifecycle) with zero retries.
+[positional-arguments]
+test-prometheus-exposition *args: build-deps build-plexus-format build-test-cli build-deadlock-report
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- \
+        --input {{ quote(justfile_directory() / "tests/features/{runtime/prometheus_exposition_endpoint,runtime/prometheus_exposition_emitter,cluster/prometheus_exposition_lifecycle}.feature") }} \
+        --retry 0 "$@"
+
 # Qualify live outward TLS policy without preparing unrelated paced client drivers.
 test-outward-tls-policy *args: build-deps build-plexus-format build-test-cli build-deadlock-report
     #!/usr/bin/env bash

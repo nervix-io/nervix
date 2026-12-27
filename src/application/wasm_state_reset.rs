@@ -480,6 +480,7 @@ impl SessionServiceImpl {
                     purpose,
                     holder: GateHolder::Coordinator,
                     participants: EntityGateParticipants::EveryAvailableNode,
+                    required_live_nodes: &[],
                     // The gate fences dispatch only and waits for no ingestor's records.
                     carriers: &RecordCarriers::default(),
                     engagement_order: &EntityGateEngagementOrder::of(&plan.scheduled, &plan.relays),

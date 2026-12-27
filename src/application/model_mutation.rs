@@ -1495,6 +1495,7 @@ impl SessionServiceImpl {
                         purpose: gate_purpose,
                         holder: GateHolder::Coordinator,
                         participants: EntityGateParticipants::EveryAvailableNode,
+                        required_live_nodes: &[],
                         carriers: &carriers,
                         engagement_order: &engagement_order,
                     },

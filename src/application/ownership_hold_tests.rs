@@ -645,6 +645,7 @@ async fn a_dropped_gate_of_a_recorded_move_leaves_its_holds_to_the_moves_record(
                 participants: EntityGateParticipants::AvailableAmong(
                     &std::collections::BTreeSet::from([local]),
                 ),
+                required_live_nodes: &[],
                 carriers: &RecordCarriers::default(),
                 engagement_order: &EntityGateEngagementOrder::default(),
             },

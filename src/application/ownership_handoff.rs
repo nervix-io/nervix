@@ -1873,6 +1873,7 @@ impl SessionServiceImpl {
                             participants: EntityGateParticipants::AvailableAmong(
                                 &scope_participants,
                             ),
+                            required_live_nodes: former_owners,
                             carriers,
                             engagement_order,
                         },
@@ -2074,6 +2075,7 @@ impl SessionServiceImpl {
                         purpose: EntityGatePurpose::OwnershipHandoff,
                         holder: GateHolder::Move(&step),
                         participants: EntityGateParticipants::AvailableAmong(&first_participants),
+                        required_live_nodes: &former_owners,
                         carriers: &carriers,
                         engagement_order: &engagement_order,
                     },

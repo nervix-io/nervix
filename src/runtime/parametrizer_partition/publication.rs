@@ -318,9 +318,21 @@ impl FollowerNews for Runtime {
         };
         match dispatcher.request(follower, news).await {
             Ok(response) => response.result,
-            Err(error) => Err(BranchExchangeRefusal::Operation(
-                RemoteOperationFailure::failed(subject, format!("{error:#}")),
-            )),
+            Err(error) => {
+                let failure = match error.current_context() {
+                    nervix_interconnect::RequestError::TargetLeft { .. }
+                    | nervix_interconnect::RequestError::ShuttingDown { .. } => {
+                        RemoteOperationFailure::unavailable(subject)
+                    }
+                    nervix_interconnect::RequestError::RemoteRejected { failure, .. }
+                        if failure.later_send_may_avoid() =>
+                    {
+                        RemoteOperationFailure::not_ready(subject)
+                    }
+                    _ => RemoteOperationFailure::failed(subject, format!("{error:#}")),
+                };
+                Err(BranchExchangeRefusal::Operation(failure))
+            }
         }
     }
 }

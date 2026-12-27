@@ -400,6 +400,7 @@ impl SessionServiceImpl {
                     purpose,
                     holder: GateHolder::Coordinator,
                     participants: EntityGateParticipants::EveryAvailableNode,
+                    required_live_nodes: &[],
                     carriers: &plan.record_carriers(Some(existing)),
                     engagement_order: &plan.engagement_order(Some(existing)),
                 },

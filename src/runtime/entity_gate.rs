@@ -311,6 +311,9 @@ pub(super) struct EntityGateOperation {
     /// Taken while a planned move's next phase extends the hold, so a repeated engagement of that
     /// phase finds the hold extended and never fences the phase's relays a second time.
     extension: nervix_primitives::sync::Mutex<()>,
+    /// Becomes `true` once the hold has ended so deferred swap handoffs can wait on release
+    /// without touching `self.lease`.
+    ended: watch::Sender<bool>,
     /// The quiesce engagement of every unit of the domain on this node, held from the engagement
     /// until the hold ends, so the work the hold drains may go on into the Quiesce Extra.
     quiesce: Mutex<Vec<nervix_execution::QuiesceEngagement>>,
@@ -350,6 +353,7 @@ enum EntityGateLeaseState {
 
 impl EntityGateOperation {
     fn new(scope: EntityGateScope, lease_deadline: Instant) -> Self {
+        let (ended, _) = watch::channel(false);
         Self {
             scope: ArcSwap::from_pointee(scope),
             state: Mutex::new(EntityGateOperationState::Engaging),
@@ -359,8 +363,14 @@ impl EntityGateOperation {
             }),
             lease_changed: Notify::new(),
             extension: nervix_primitives::sync::Mutex::new(()),
+            ended,
             quiesce: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Lock-free handle that resolves once this hold has ended.
+    pub(super) fn release_signal(&self) -> super::relay_boundary::PlannedHoldRelease {
+        super::relay_boundary::PlannedHoldRelease::new(self.ended.subscribe())
     }
 
     /// Hold `engagements` until the hold ends.
@@ -440,6 +450,7 @@ impl EntityGateOperation {
     /// Ends the lease now, as a release, the runtime stopping or an engagement failing does.
     fn end_lease(&self) {
         *self.lease.lock() = EntityGateLeaseState::Ended;
+        self.ended.send_replace(true);
         self.end_quiesce();
         self.lease_changed.notify_waiters();
     }
@@ -460,6 +471,7 @@ impl EntityGateOperation {
                         if Instant::now() >= until {
                             *lease = EntityGateLeaseState::Ended;
                             drop(lease);
+                            self.ended.send_replace(true);
                             self.end_quiesce();
                             return;
                         }

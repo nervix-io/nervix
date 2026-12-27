@@ -299,7 +299,19 @@ placed_statements="${tmp_dir}/placed-statements.txt"
 : >"${placed_statements}"
 relocate_leader_loss_cli() {
     printf '%s %s %s\n' "$1" "$2" "$3" >>"${placed_statements}"
-    printf "relocated 1 of 1 execution unit(s) onto node 'node-3'\n"
+    case "$3" in
+        DRAIN\ NODE\ *)
+            local node="${3#DRAIN NODE }"
+            printf "drained node '%s' (moved 0 of 0 scheduled graph node(s))\n" "${node%;}"
+            ;;
+        UNCORDON\ NODE\ *)
+            local node="${3#UNCORDON NODE }"
+            printf "uncordoned node '%s'\n" "${node%;}"
+            ;;
+        *)
+            printf "relocated 1 of 1 execution unit(s) onto node 'node-3'\n"
+            ;;
+    esac
 }
 phase() { :; }
 wait_for() { shift 2; "$@"; }
@@ -317,6 +329,8 @@ cat >"${tmp_dir}/expected-statements.txt" <<'EOF'
 chaos_baseline nervix-3 RELOCATE INGESTOR chaos_ingestor ONTO NODE node-3 FOLLOW PREFERENCES;
 chaos_move nervix-3 RELOCATE EMITTER chaos_move_window_output, INGESTOR chaos_move_acked, WINDOW PROCESSOR chaos_move_window ONTO NODE node-3 FOLLOW PREFERENCES;
 chaos_observer nervix-3 RELOCATE RELAY chaos_observer_quiet ONTO NODE node-3 FOLLOW PREFERENCES;
+chaos_move nervix-3 DRAIN NODE node-1;
+chaos_move nervix-3 UNCORDON NODE node-1;
 EOF
 diff "${tmp_dir}/expected-statements.txt" "${placed_statements}" >"${tmp_dir}/statements.diff" \
     || fail "the placement relocated other units: $(cat "${tmp_dir}/statements.diff")"
@@ -328,12 +342,19 @@ jq -e -s 'length == 1 and .[0].host == "nervix-1" and (.[0].last | endswith("neg
     || fail 'the leader did not open a new lifetime after the placement'
 cmp -s "${tmp_dir}/after-placement.json" "${tmp_dir}/round/round-schedule.json" \
     || fail 'the round does not start from the schedule after the placement'
-# A round whose leader runs nothing and whose deduplicator and window processor share a follower
-# relocates nothing.
+# A round whose leader runs no reported unit and whose deduplicator and window processor share a
+# follower relocates nothing, and still drains and uncordons the leader to move any unreported
+# parametrizer partition off it.
 : >"${placed_statements}"
 snapshots_taken=()
 relocate_leader_loss_place "${tmp_dir}/round" node-1 "${tmp_dir}/after-placement.json"
-[[ ! -s "${placed_statements}" && "${#snapshots_taken[@]}" -eq 0 ]] || fail 'a settled placement was relocated again'
+cat >"${tmp_dir}/expected-drain-only.txt" <<'EOF'
+chaos_move nervix-3 DRAIN NODE node-1;
+chaos_move nervix-3 UNCORDON NODE node-1;
+EOF
+diff "${tmp_dir}/expected-drain-only.txt" "${placed_statements}" >"${tmp_dir}/drain-only.diff" \
+    || fail "a settled placement ran unexpected statements: $(cat "${tmp_dir}/drain-only.diff")"
+[[ "${#snapshots_taken[@]}" -eq 0 ]] || fail 'a settled placement snapshotted ingestor lifetimes'
 unset -f relocate_leader_loss_cli phase wait_for relocate_leader_loss_snapshot relocate_leader_loss_placed
 
 # --- The window verdict --------------------------------------------------------------------------

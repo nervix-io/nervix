@@ -363,11 +363,9 @@ relocate_leader_loss_place() {
         done
         statements+=("${domain}"$'\t'"RELOCATE ${selection} ONTO NODE ${source} FOLLOW PREFERENCES;")
     done
-    ((${#statements[@]} > 0)) || return 0
-
     phase "relocate leader loss: units off the leader ${leader} onto ${source}"
     local ingestor_withdrawn=false
-    if jq -e --arg domain "${relocate_leader_loss_domain}" --arg leader "${leader}" \
+    if ((${#statements[@]} > 0)) && jq -e --arg domain "${relocate_leader_loss_domain}" --arg leader "${leader}" \
         'any(.[]; .domain == $domain and .kind == "ingestor" and .owner == $leader)' "${schedule}" >/dev/null; then
         ingestor_withdrawn=true
         failure_category=controller
@@ -386,6 +384,18 @@ relocate_leader_loss_place() {
             && grep -Eq '^relocated [0-9]+ of [0-9]+ execution unit' "${round_dir}/place-${domain}.txt" \
             || relocate_leader_loss_fail product "the units of ${domain} could not be moved off the leader ${leader} onto ${source}; see ${round_dir#"${artifact_dir}/"}/place-${domain}.txt"
     done
+    # DESCRIBE CLUSTER omits parametrizer partitions and RELOCATE cannot name them, so the leader
+    # can still own a parametrizer partition after every reported unit left it. Draining and
+    # uncordoning the leader moves any remaining parametrizer partition onto a follower without
+    # disturbing the units RELOCATE already placed on SOURCE.
+    relocate_leader_loss_cli "${relocate_leader_loss_domain}" "${source_host}" "DRAIN NODE ${leader};" \
+        >"${round_dir}/drain-${leader}.txt" 2>&1 \
+        && grep -Eq "^drained node '${leader}' " "${round_dir}/drain-${leader}.txt" \
+        || relocate_leader_loss_fail product "the leader ${leader} could not be drained of remaining units; see ${round_dir#"${artifact_dir}/"}/drain-${leader}.txt"
+    relocate_leader_loss_cli "${relocate_leader_loss_domain}" "${source_host}" "UNCORDON NODE ${leader};" \
+        >"${round_dir}/uncordon-${leader}.txt" 2>&1 \
+        && grep -Eq "^uncordoned node '${leader}'" "${round_dir}/uncordon-${leader}.txt" \
+        || relocate_leader_loss_fail product "the leader ${leader} could not be uncordoned after drain; see ${round_dir#"${artifact_dir}/"}/uncordon-${leader}.txt"
     wait_for "nothing on the leader ${leader}, the moved units on ${source}" "${relocate_leader_loss_placement_bound}" \
         relocate_leader_loss_placed "${round_dir}/placed" "${leader}" "${source}" \
         || relocate_leader_loss_fail product "the units did not leave the leader ${leader} for ${source}; see ${round_dir#"${artifact_dir}/"}/placed"
