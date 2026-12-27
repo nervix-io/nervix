@@ -388,6 +388,7 @@ impl TransformedEncodingBenchmark {
                 client_stop: nervix_connector::ClientReceiveStop::default(),
                 cut_report: nervix_primitives::sync::Arc::default(),
                 lost_in_flight: None,
+                executor: node_runtime.executor().clone(),
                 exposition_registry: None,
                 runtime: node_runtime,
                 domain,

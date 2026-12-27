@@ -129,12 +129,29 @@ Feature: Node prerequisites
       | 3            | 4      | node-1,node-2,node-3,node-4 |
 
   @node_prerequisite_refusal @deloxide_stress
-  Scenario Outline: A node whose memory limit cannot hold its memory budgets refuses to start at preflight on a cluster of <cluster_size>
+  Scenario Outline: A node whose memory cannot hold Data, the four extras and the database caches refuses to start at preflight on a cluster of <cluster_size>
     Given a <cluster_size> node nervix cluster is started
     And node "node-<cluster_size>" is stopped
-    And node-<cluster_size> starts with node-memory-limit = 32MiB
+    # Data and the four extras are 70% of 200 MiB, 140 MiB, and the two database caches add 32 MiB
+    # each.
+    And node-<cluster_size> starts with node-memory-limit = 200MiB
     When node "node-<cluster_size>" attempts to start
-    Then node "node-<cluster_size>" refused to start because "the execution memory budgets of 229.27MiB exceed node memory 32MiB"
+    Then node "node-<cluster_size>" refused to start because "node-memory-limit (200MiB) cannot hold Data, the four extras and the database caches, 204MiB"
+    Given node-<cluster_size> starts with node-memory-limit = 4GiB
+    When node "node-<cluster_size>" is started
+    Then node "node-<cluster_size>" eventually observes a stable leader
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: A node whose platform reports no memory refuses to start until node-memory-limit names it, on a cluster of <cluster_size>
+    Given a <cluster_size> node nervix cluster is started
+    And node "node-<cluster_size>" is stopped
+    And node "node-<cluster_size>" reports no memory
+    When node "node-<cluster_size>" attempts to start
+    Then node "node-<cluster_size>" refused to start because "the node's memory is unknown: the platform reports none, so node-memory-limit must name it"
     Given node-<cluster_size> starts with node-memory-limit = 4GiB
     When node "node-<cluster_size>" is started
     Then node "node-<cluster_size>" eventually observes a stable leader

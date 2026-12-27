@@ -15,7 +15,7 @@ use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
 use error_stack::ResultExt as _;
 use indexmap::{Equivalent, IndexMap};
 use nervix_connector::{IngestMessageMetadata, IngestMetadataRow, IngestMetadataValues};
-use nervix_execution::{CpuForm, CpuSemaphore, MemoryClass};
+use nervix_execution::{CpuForm, CpuSemaphore, DataKind};
 use nervix_models::UserName;
 
 use super::*;
@@ -1544,7 +1544,7 @@ pub(super) async fn prepare_parametrized_entrypoint_input(
         None => decoded_limit,
     };
     let reservation = match ack_timing
-        .keep_alive_while_pending(&acks, executor.reserve(MemoryClass::Relay, charge))
+        .keep_alive_while_pending(&acks, executor.reserve(DataKind::Completion, charge))
         .await
     {
         Ok(reservation) => reservation,
@@ -1601,6 +1601,16 @@ pub(super) async fn prepare_parametrized_entrypoint_input(
     }
 }
 
+/// Target of one hand-off from an ingest boundary to its relay unit's current owner.
+struct UnitOwnerDelivery<'a> {
+    domain: &'a DomainName,
+    relay: &'a RelayName,
+    services: &'a RelayBoundaryServices,
+    unit: Unit,
+    entry: OwnerEntry,
+    executor: &'a Executor,
+}
+
 impl Runtime {
     #[cfg_attr(
         nervix_lint,
@@ -1621,6 +1631,9 @@ impl Runtime {
     /// has installed the route. Each further delivery follows another such change, so the rows go
     /// round at most once per route change that happens while they travel.
     ///
+    /// A delivery to another node encodes its body and stores its records through `executor`, the
+    /// executor of the unit that hands the batch on.
+    ///
     /// The former owner can have admitted the first rows of `batch`, and it reports them alive to
     /// their sources only until it answers them. Whoever handed `batch` over keeps a share of every
     /// row until the last one is in the relay. So once rows follow their unit, every row of `batch`
@@ -1631,6 +1644,7 @@ impl Runtime {
         relay: &RelayName,
         services: &RelayBoundaryServices,
         batch: &RelayRecordBatch,
+        executor: &Executor,
         entry: OwnerEntry,
     ) -> RelayDispatchResult {
         // A producer on another node sent this batch before it applied the drop that removed the
@@ -1657,9 +1671,17 @@ impl Runtime {
                 None => (batch, &[]),
             };
             let delivery = {
-                let delivery = std::pin::pin!(
-                    self.deliver_to_unit_owner(domain, relay, services, pending, unit, entry)
-                );
+                let delivery = std::pin::pin!(self.deliver_to_unit_owner(
+                    UnitOwnerDelivery {
+                        domain,
+                        relay,
+                        services,
+                        unit,
+                        entry,
+                        executor,
+                    },
+                    pending,
+                ));
                 services
                     .remote_ack_timing
                     .keep_alive_while_pending(reported, delivery)
@@ -1673,27 +1695,35 @@ impl Runtime {
         }
     }
 
-    /// Hands `batch` to the owner the route in force names for `unit`: to this node's owner buffer
-    /// of the unit, or in a delivery to the owner on another node.
+    /// Hands `batch` to the owner the route in force names for `target.unit`: to this node's owner
+    /// buffer of the unit, or in a delivery to the owner on another node.
     async fn deliver_to_unit_owner(
         &self,
-        domain: &DomainName,
-        relay: &RelayName,
-        services: &RelayBoundaryServices,
+        target: UnitOwnerDelivery<'_>,
         batch: &RelayRecordBatch,
-        unit: Unit,
-        entry: OwnerEntry,
     ) -> OwnerDelivery {
+        let UnitOwnerDelivery {
+            domain,
+            relay,
+            services,
+            unit,
+            entry,
+            executor,
+        } = target;
         if self.owns_relay_unit(services, unit) {
             return services
                 .deliver_to_local_owner(domain, relay, batch, unit, entry)
                 .await;
         }
         match entry {
-            OwnerEntry::Produced => services.dispatch_to_owner(domain, relay, batch, unit).await,
+            OwnerEntry::Produced => {
+                services
+                    .dispatch_to_owner(domain, relay, batch, unit, executor)
+                    .await
+            }
             OwnerEntry::Accepted => {
                 services
-                    .forward_accepted_to_owner(domain, relay, batch, unit)
+                    .forward_accepted_to_owner(domain, relay, batch, unit, executor)
                     .await
             }
         }

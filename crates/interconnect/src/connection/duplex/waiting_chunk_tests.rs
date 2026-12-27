@@ -13,7 +13,7 @@ use std::{fmt::Debug, pin::pin};
 
 use h2::{client, server};
 use http::Request;
-use nervix_execution::{ExecutionConfig, Executor, MemoryBudgets, MemoryClass};
+use nervix_execution::{DataKind, DataLimits, ExecutionConfig, Executor, MemoryClass};
 use nervix_primitives::{
     sync::oneshot,
     task::{spawn, yield_now},
@@ -76,7 +76,7 @@ async fn connected(executor: &Executor) -> (FrameWriter, FrameReader) {
         .send_request(request, false)
         .expect("the test opens one stream");
     let body = body.await.expect("the receiving end takes the stream");
-    let reader = FrameReader::open(executor, CLASS, FRAME_LIMIT, body)
+    let reader = FrameReader::open(executor, CLASS.into(), FRAME_LIMIT, body)
         .await
         .expect("an idle class admits what a reader opens with");
     (FrameWriter::new(stream), reader)
@@ -281,34 +281,41 @@ async fn a_reader_dropped_while_its_chunk_waits_for_memory_gives_up_its_place() 
 async fn a_chunk_its_class_could_never_hold_fails_instead_of_waiting() {
     let defaults = ExecutionConfig::default();
     let executor = Executor::new(ExecutionConfig {
-        budgets: MemoryBudgets {
-            intake: ByteUnit::Kibibyte(32),
-            ..defaults.budgets
+        data: DataLimits {
+            data: ByteUnit::Kibibyte(32),
+            ..defaults.data
+        },
+        limits: nervix_execution::OperationLimits {
+            relay_encoded_bytes: ByteUnit::Kibibyte(4),
+            relay_decoded_bytes: ByteUnit::Kibibyte(4),
+            relay_scratch_bytes: ByteUnit::Kibibyte(4),
+            ..defaults.limits
         },
         ..defaults
     })
-    .expect("the intake class may be smaller than a frame");
+    .expect("Data may be smaller than a frame");
     let (mut writer, reader) = connected(&executor).await;
-    let mut reader = FrameReader::open(&executor, MemoryClass::Intake, FRAME_LIMIT, reader.body)
-        .await
-        .expect("the class has room for what a reader opens with");
+    let mut reader =
+        FrameReader::open(&executor, DataKind::Source.into(), FRAME_LIMIT, reader.body)
+            .await
+            .expect("Data has room for what a reader opens with");
     write(&mut writer, FRAME_BYTES, true).await;
 
     let refusal = timeout(TEST_DEADLINE, reader.next_frame())
         .await
         .expect("the receive ends before the test deadline")
-        .expect_err("the frame is larger than its whole class");
+        .expect_err("the frame is larger than all of Data");
 
     assert!(
         matches!(
             refusal.downcast_ref::<AdmissionError>(),
             Some(AdmissionError::ExceedsBudget { .. })
         ),
-        "the refusal says that the class is too small: {refusal:#}"
+        "the refusal says that the limit is too small: {refusal:#}"
     );
-    assert_ne!(
-        executor.memory(MemoryClass::Intake).available_bytes(),
+    assert_eq!(
+        executor.data_memory().waiting.iter().sum::<u64>(),
         0,
-        "nobody waits in the queue of the class"
+        "nobody waits in line"
     );
 }

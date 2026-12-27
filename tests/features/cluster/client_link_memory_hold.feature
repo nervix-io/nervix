@@ -1,12 +1,12 @@
 @client_link_memory_hold
-Feature: Client links while a node's relay memory is full
+Feature: Client links while a node's Data is full
   A client may open a producer through any node. When its ingestor executes on another node, its
-  batches cross to that node on a link that stays open, and the node charges each of them to its
-  relay memory before it keeps it. While that memory is full, a batch that has arrived waits, and
+  batches cross to that node on a link that stays open, and the node reserves each of them in its
+  Data total before it keeps it. While Data is full, a batch that has arrived waits, and
   the link goes on with its heartbeats meanwhile. The batch keeps its place and gets its answer once
   room returns. See docs/src/interconnect.md#client-producer-links.
 
-  Scenario: Batches that reach a node whose relay memory is full complete once room returns
+  Scenario: Batches that reach a node whose Data is full complete once room returns
     Given Kafka is running
     And the production sticky scheduler is configured
     # The memory stays full for longer than one heartbeat and for much less than the five after which
@@ -82,21 +82,21 @@ Feature: Client links while a node's relay memory is full
       | event_id |
       | before-1 |
     Then batch "before" completes
-    # The delivery node-2 sends to node-3 finds node-2's own relay memory full and waits for room
+    # The delivery node-2 sends to node-3 finds node-2's own transfer room full and waits for room
     # first, so nothing behind it gets any.
-    When node "node-2" fills its relay memory before it stores the records of its next delivery
+    When node "node-2" fills the room for its transfers before it stores the records of its next delivery
     And these Kafka messages are rapidly published to topic "link_hold_in_{{test_id}}"
       """
       {"event_id":"sent-on-1"}
       """
-    Then within "60s" node "node-2" has filled its relay memory
+    Then within "60s" node "node-2" has filled the room for its transfers
     When producer "events" submits batch "first while full" with rows
       | event_id     |
       | while-full-1 |
     And producer "events" submits batch "second while full" with rows
       | event_id     |
       | while-full-2 |
-    And node "node-2" keeps its relay memory filled for "5s" before releasing it
+    And node "node-2" keeps the room it filled for "5s" before releasing it
     Then batch "first while full" completes
     And batch "second while full" completes
     When producer "events" submits batch "after" with rows
