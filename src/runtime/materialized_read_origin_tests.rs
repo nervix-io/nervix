@@ -396,11 +396,13 @@ async fn a_third_partitions_fresh_row_is_never_read_by_the_second_partition_or_v
             partition: 1,
             epoch: FORMER,
             value: 10,
+            standing: nervix_models::InheritedCopyStanding::Retained,
         },
         HeldRow {
             partition: 7,
             epoch: epoch_3,
             value: 30,
+            standing: nervix_models::InheritedCopyStanding::Begun,
         },
     ])
     .await;
@@ -447,6 +449,7 @@ async fn a_third_partitions_fresh_row_is_never_read_by_the_second_partition_or_v
         partition: 1,
         epoch: FORMER,
         value: 10,
+        standing: nervix_models::InheritedCopyStanding::Retained,
     }])
     .await;
     let owner = named::<ClusterNodeName>("node-1");
