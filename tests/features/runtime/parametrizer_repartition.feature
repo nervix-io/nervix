@@ -2022,11 +2022,11 @@ Feature: Changing a running parametrizer's partition count
       kind=window_processor name=remembered unit=partition:1 owner=node-3
       """
     Given window processor "remembered" partition 1 has complete checkpoints for both branches on its replica
-    # The replica holds both open windows. A settled claim must reach it before the next
-    # periodic checkpoint. Lambda keeps the transition open when beta alone finishes moving.
+    # The replica holds both open windows. A settled claim must reach it before the holder
+    # reports zero held keys. Lambda keeps the transition open when beta alone finishes moving.
     When these Plexus commands are executed on the leader node
       """
-      ALTER CLUSTER SET RUNTIME_STATE_SNAPSHOT_INTERVAL = 10m;
+      ALTER CLUSTER SET RUNTIME_STATE_SNAPSHOT_INTERVAL = 30s;
       ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
       RELOCATE WINDOW PROCESSOR remembered PARTITION 5 ONTO NODE <claimant_node> IGNORE PREFERENCES;
       """
