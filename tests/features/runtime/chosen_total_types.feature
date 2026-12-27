@@ -254,19 +254,19 @@ Feature: SUM, AVG, sum and mean return the type the author chooses
       """
 
     Examples:
-      | cluster_size | assignment                           | error                                                                             |
-      | 1            | busy = SUM(input.small) > 300        | sum needs a result type here. Write sum::<I64>(...) with the intended type        |
-      | 3            | busy = SUM(input.small) > 300        | sum needs a result type here. Write sum::<I64>(...) with the intended type        |
-      | 1            | averages = [AVG(input.precise)]      | avg needs a result type here. Write avg::<F64>(...) with the intended type        |
-      | 3            | averages = [AVG(input.precise)]      | avg needs a result type here. Write avg::<F64>(...) with the intended type        |
-      | 1            | total = SUM(input.precise)           | SUM of F64 values returns F32 or F64, not I64; convert the total with CAST        |
-      | 3            | total = SUM(input.precise)           | SUM of F64 values returns F32 or F64, not I64; convert the total with CAST        |
-      | 1            | label = SUM(input.small)             | SUM of U8 values returns an integer type, not STRING; convert the total with CAST |
-      | 3            | label = SUM(input.small)             | SUM of U8 values returns an integer type, not STRING; convert the total with CAST |
-      | 1            | total = AVG(input.small)             | AVG returns F32 or F64, not I64; convert the average with CAST                    |
-      | 3            | total = AVG(input.small)             | AVG returns F32 or F64, not I64; convert the average with CAST                    |
-      | 1            | busy = SUM::<F32>(input.small) > 1.0 | SUM of U8 values returns an integer type, not F32; convert the total with CAST    |
-      | 3            | busy = SUM::<F32>(input.small) > 1.0 | SUM of U8 values returns an integer type, not F32; convert the total with CAST    |
+      | cluster_size | assignment                           | error                                                                                  |
+      | 1            | busy = SUM(input.small) > 300        | sum needs a result type here. Write sum::<I64>(...) with the intended type             |
+      | 3            | busy = SUM(input.small) > 300        | sum needs a result type here. Write sum::<I64>(...) with the intended type             |
+      | 1            | averages = [AVG(input.precise)]      | avg needs a result type here. Write avg::<F64>(...) with the intended type             |
+      | 3            | averages = [AVG(input.precise)]      | avg needs a result type here. Write avg::<F64>(...) with the intended type             |
+      | 1            | total = SUM(input.precise)           | SUM of F64 values returns F32 or F64, not I64; convert the total with CAST             |
+      | 3            | total = SUM(input.precise)           | SUM of F64 values returns F32 or F64, not I64; convert the total with CAST             |
+      | 1            | label = SUM(input.small)             | SUM of U8 values returns an integer type, not STRING; convert the total with CAST      |
+      | 3            | label = SUM(input.small)             | SUM of U8 values returns an integer type, not STRING; convert the total with CAST      |
+      | 1            | total = AVG(input.small)             | AVG of U8 values returns a DECIMAL, F32 or F64, not I64; convert the average with CAST |
+      | 3            | total = AVG(input.small)             | AVG of U8 values returns a DECIMAL, F32 or F64, not I64; convert the average with CAST |
+      | 1            | busy = SUM::<F32>(input.small) > 1.0 | SUM of U8 values returns an integer type, not F32; convert the total with CAST         |
+      | 3            | busy = SUM::<F32>(input.small) > 1.0 | SUM of U8 values returns an integer type, not F32; convert the total with CAST         |
 
   Scenario Outline: A list total without a type to take, or with a type it cannot return, is refused when the junction is created, on <cluster_size> nodes
     Given a <cluster_size> node nervix cluster is started
@@ -285,17 +285,17 @@ Feature: SUM, AVG, sum and mean return the type the author chooses
       """
 
     Examples:
-      | cluster_size | filter                      | route                                | error                                                                             |
-      | 1            | WHERE sum(input.counts) > 0 | SET total = sum::<I64>(input.counts) | sum needs a result type here. Write sum::<I64>(...) with the intended type        |
-      | 3            | WHERE sum(input.counts) > 0 | SET total = sum::<I64>(input.counts) | sum needs a result type here. Write sum::<I64>(...) with the intended type        |
-      | 1            |                             | SET total = mean(input.counts) + 1   | mean needs a result type here. Write mean::<F64>(...) with the intended type      |
-      | 3            |                             | SET total = mean(input.counts) + 1   | mean needs a result type here. Write mean::<F64>(...) with the intended type      |
-      | 1            |                             | SET total = sum(input.levels)        | sum of F32 values returns F32 or F64, not I64; convert the total with CAST        |
-      | 3            |                             | SET total = sum(input.levels)        | sum of F32 values returns F32 or F64, not I64; convert the total with CAST        |
-      | 1            |                             | SET label = sum(input.counts)        | sum of U8 values returns an integer type, not STRING; convert the total with CAST |
-      | 3            |                             | SET label = sum(input.counts)        | sum of U8 values returns an integer type, not STRING; convert the total with CAST |
-      | 1            |                             | SET total = mean(input.counts)       | mean returns F32 or F64, not I64; convert the average with CAST                   |
-      | 3            |                             | SET total = mean(input.counts)       | mean returns F32 or F64, not I64; convert the average with CAST                   |
+      | cluster_size | filter                      | route                                | error                                                                                   |
+      | 1            | WHERE sum(input.counts) > 0 | SET total = sum::<I64>(input.counts) | sum needs a result type here. Write sum::<I64>(...) with the intended type              |
+      | 3            | WHERE sum(input.counts) > 0 | SET total = sum::<I64>(input.counts) | sum needs a result type here. Write sum::<I64>(...) with the intended type              |
+      | 1            |                             | SET total = mean(input.counts) + 1   | mean needs a result type here. Write mean::<F64>(...) with the intended type            |
+      | 3            |                             | SET total = mean(input.counts) + 1   | mean needs a result type here. Write mean::<F64>(...) with the intended type            |
+      | 1            |                             | SET total = sum(input.levels)        | sum of F32 values returns F32 or F64, not I64; convert the total with CAST              |
+      | 3            |                             | SET total = sum(input.levels)        | sum of F32 values returns F32 or F64, not I64; convert the total with CAST              |
+      | 1            |                             | SET label = sum(input.counts)        | sum of U8 values returns an integer type, not STRING; convert the total with CAST       |
+      | 3            |                             | SET label = sum(input.counts)        | sum of U8 values returns an integer type, not STRING; convert the total with CAST       |
+      | 1            |                             | SET total = mean(input.counts)       | mean of U8 values returns a DECIMAL, F32 or F64, not I64; convert the average with CAST |
+      | 3            |                             | SET total = mean(input.counts)       | mean of U8 values returns a DECIMAL, F32 or F64, not I64; convert the average with CAST |
 
   Scenario Outline: An evicted branch adds up only the rows it holds after it returns, on <cluster_size> nodes
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
