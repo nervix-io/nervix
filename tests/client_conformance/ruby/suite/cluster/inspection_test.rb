@@ -18,6 +18,67 @@ module RubySuite
       assert_nil execute('DESCRIBE LICENSE;').node_inspection
     end
 
+    def test_user_inspection_lists_and_describes_accounts_without_password
+      user = unique('inspected')
+      completed("CREATE USER #{user} WITH PASSWORD 'host-secret-password' LABELS { 'team' = 'Operations', 'empty' = '' };")
+      # ANCHOR: user_inspection
+      dir_outcome = execute('SHOW USERS LIMIT 1;')
+      assert_instance_of NX::Outcome, dir_outcome
+      paged = dir_outcome.user_inspection
+      assert_instance_of NX::UserInspection, paged
+      assert_equal NX::UserInspectionKind::DIRECTORY, paged.kind
+      assert_kind_of Integer, paged.revision
+      refute_nil paged.next_after
+
+      full_outcome = execute('SHOW USERS;')
+      assert_instance_of NX::Outcome, full_outcome
+      directory = full_outcome.user_inspection
+      assert_instance_of NX::UserInspection, directory
+      assert directory.users.any? { |entry| entry['name'] == user && entry['status'] == NX::UserAccessStatus::ENABLED }
+      refute_includes directory.json, 'host-secret-password'
+
+      cur_outcome = execute('SHOW CURRENT USER;')
+      assert_instance_of NX::Outcome, cur_outcome
+      current = cur_outcome.user_inspection
+      assert_instance_of NX::UserInspection, current
+      assert_equal NX::UserInspectionKind::CURRENT_USER, current.kind
+      assert_equal 'default', current.current_user
+      assert_nil current.name
+
+      desc_outcome = execute("DESCRIBE USER #{user};")
+      assert_instance_of NX::Outcome, desc_outcome
+      described = desc_outcome.user_inspection
+      assert_instance_of NX::UserInspection, described
+      assert_equal NX::UserInspectionKind::DESCRIPTION, described.kind
+      assert_equal user, described.name
+      assert_nil described.current_user
+      assert_equal NX::UserAccessStatus::ENABLED, described.status
+      assert_equal({ 'empty' => '', 'team' => 'Operations' }, described.labels)
+      assert_operator described.policy_revision, :>, 0
+      assert_equal [64, 128, 1024, 16_384], [described.max_count, described.max_key_bytes, described.max_value_bytes, described.max_bytes]
+      refute_includes described.json, 'host-secret-password'
+
+      create_outcome = execute("SHOW CREATE USER #{user};")
+      assert_instance_of NX::Outcome, create_outcome
+      created = create_outcome.user_inspection
+      assert_instance_of NX::UserInspection, created
+      assert_equal NX::UserInspectionKind::CREATE_DECLARATION, created.kind
+      assert_includes created.declaration, "CREATE USER #{user} WITH PASSWORD <redacted>"
+      refute_includes created.declaration, 'host-secret-password'
+
+      miss_outcome = execute("DESCRIBE USER missing_#{user};")
+      assert_instance_of NX::Outcome, miss_outcome
+      missing = miss_outcome.user_inspection
+      assert_instance_of NX::UserInspection, missing
+      assert_equal NX::UserInspectionKind::REFUSED, missing.kind
+      assert_equal NX::UserInspectionRefusal::USER_NOT_FOUND, missing.refusal
+      refute_equal NX::UserInspectionRefusal::INVALID_LIMIT, missing.refusal
+      refute_equal NX::UserInspectionRefusal::REPLY_TOO_LARGE, missing.refusal
+      assert_includes missing.refusal_detail, "missing_#{user}"
+      # ANCHOR_END: user_inspection
+      assert_nil execute('DESCRIBE LICENSE;').user_inspection
+    end
+
     def test_cluster_status_names_the_node_and_the_graphs_it_loaded
       # ANCHOR: cluster_status
       outcome = execute('SHOW CLUSTER STATUS;')

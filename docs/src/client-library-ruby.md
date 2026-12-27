@@ -142,6 +142,18 @@ each live node's held memory and committed records.
 {{#include ../../tests/client_conformance/ruby/suite/cluster/inspection_test.rb:node_inspection}}
 ```
 
+### Inspect Cluster Users
+
+`outcome.user_inspection` holds a `UserInspection` for `SHOW USERS`, `SHOW CURRENT USER`,
+`DESCRIBE USER`, `SHOW CREATE USER`, and their typed refusals (`UserInspectionRefusal`). It returns
+`nil` for unrelated commands. The object outlives the outcome and exposes `kind`, lossless `json`,
+ordered directory `users` and `next_after`, distinct `current_user` vs inspected `name`, `status`,
+exact `labels` with captured policy limits, password-redacted `declaration`, and refusal details.
+
+```ruby
+{{#include ../../tests/client_conformance/ruby/suite/cluster/inspection_test.rb:user_inspection}}
+```
+
 ### Read The Cluster Status
 
 `outcome.cluster_status` holds a `ClusterStatus` after `SHOW CLUSTER STATUS`, and is `nil`

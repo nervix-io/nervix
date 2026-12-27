@@ -133,6 +133,19 @@ node, each live node's held memory and the committed record data. Close the hand
 {{#include ../../tests/client_conformance/java/suite/cluster/InspectionTests.java:node_inspection}}
 ```
 
+### Inspect Cluster Users
+
+`outcome.userInspection()` returns an independently retained `UserInspection` for `SHOW USERS`,
+`SHOW CURRENT USER`, `DESCRIBE USER`, `SHOW CREATE USER`, and their typed refusals
+(`UserInspectionRefusal`), or `null` for unrelated commands. Close the handle when finished. It
+exposes `kind()`, lossless `json()`, ordered directory `users()` and `nextAfter()`, distinct
+`currentUser()` vs inspected `name()`, `status()`, exact `labels()`, `policyRevision()`,
+password-redacted `declaration()`, and `refusal()` / `refusalDetail()`.
+
+```java
+{{#include ../../tests/client_conformance/java/suite/cluster/InspectionTests.java:user_inspection}}
+```
+
 ### Read The Cluster Status
 
 `outcome.clusterStatus()` returns a `ClusterStatus` record after `SHOW CLUSTER STATUS`, and `null`

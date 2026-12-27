@@ -1452,6 +1452,11 @@ and [Cryptography → Password Credentials](../../../docs/src/cryptography.md#pa
 Use the committed cluster setting for creation cost; preserve the documented startup, replay and restore rules.
 Give `CREATE USER` and `--initial-user-password` a password of at least 15 characters and at most 128
 bytes, the [password profile](../../../docs/src/cryptography.md#the-password-profile); Nervix refuses any other.
+Inspect committed cluster accounts without selecting a domain using `SHOW USERS [LIMIT <n> [AFTER <name>]]`,
+`SHOW CURRENT USER`, `DESCRIBE USER <name>`, and `SHOW CREATE USER <name>` (all accepting optional
+`FORMAT TEXT | JSON`, defaulting to `TEXT`; see [Plexus Overview](../../../docs/src/plexus-overview.md)).
+`SHOW CREATE USER` prints an unquoted `<redacted>` password marker that must be replaced with a valid
+password before executing.
 
 For node CPU semaphore permits, memory ceilings, native runtime threads and derived
 watermarks, read [Node Settings → Execution Capabilities](../../../docs/src/node-settings.md#execution-capabilities)

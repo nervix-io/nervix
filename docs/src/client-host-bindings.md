@@ -259,6 +259,12 @@ node's held memory. Each held-memory line names its holder there by its schema n
 node's `State` line to the figure the text of the same reply shows, after a materialized relay keeps
 a row.
 
+`Outcome::user_inspection()` supplies an independently retained `UserInspection` for `SHOW USERS`,
+`SHOW CURRENT USER`, `DESCRIBE USER`, `SHOW CREATE USER`, and their typed refusals (`InvalidLimit`,
+`UserNotFound`, `ReplyTooLarge`). Every native binding exposes `kind`, lossless `json`, directory
+`users` and `next_after`, distinct `current_user` versus inspected `name`, `status`, exact `labels`
+and captured policy, redacted `declaration`, and refusal accessors without parsing display text.
+
 `Outcome::cluster_status()` supplies an independently retained `ClusterStatus` for
 `SHOW CLUSTER STATUS`: the node that answered, the revision whose graphs it loaded, the refused
 revision with its domain and reason, and the lossless JSON of the same envelope. An absent loaded

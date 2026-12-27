@@ -841,6 +841,8 @@ function commandLines(head: string, outcome: wire.CommandOutcome): string[] {
   if (state !== null) lines.push(...stateInspectionLines(state));
   const labels = outcome.entityLabels();
   if (labels !== null) lines.push(...entityLabelLines(labels));
+  const users = outcome.userInspection();
+  if (users !== null) lines.push(...userInspectionLines(users));
   const nodes = outcome.nodeInspection();
   if (nodes !== null) lines.push(...nodeInspectionLines(nodes));
   return lines;
@@ -2249,4 +2251,57 @@ function nodeInspectionLines(value: wire.NodeInspection): string[] {
     }
   }
   return lines;
+}
+
+function userInspectionLines(value: wire.UserInspection): string[] {
+  switch (value.bodyType()) {
+    case wire.UserInspectionBody.UserDirectoryPage: {
+      const page = member(value.body(new wire.UserDirectoryPage()) as wire.UserDirectoryPage | null);
+      const nextAfter = page.nextAfter() ?? 'none';
+      const lines = [`USER_DIRECTORY revision=${page.revision()} next_after=${nextAfter}`];
+      for (let index = 0; index < page.usersLength(); index += 1) {
+        const entry = member(page.users(index));
+        lines.push(`USER_ENTRY name=${member(entry.name())} status=${wire.UserAccessStatus[member(entry.status())]}`);
+      }
+      return lines;
+    }
+    case wire.UserInspectionBody.CurrentUserInspection: {
+      const current = member(value.body(new wire.CurrentUserInspection()) as wire.CurrentUserInspection | null);
+      return [`USER_CURRENT current_user=${member(current.currentUser())}`];
+    }
+    case wire.UserInspectionBody.UserDescription: {
+      const description = member(value.body(new wire.UserDescription()) as wire.UserDescription | null);
+      const policy = member(description.policy());
+      const limits = member(policy.limits());
+      const lines = [
+        `USER_DESCRIPTION name=${member(description.name())} status=${wire.UserAccessStatus[member(description.status())]} revision=${description.revision()} policy=${policy.revision()} limits=${limits.count()}/${limits.keyBytes()}/${limits.valueBytes()}/${limits.bytes()}`,
+      ];
+      for (let index = 0; index < description.labelsLength(); index += 1) {
+        const entry = member(description.labels(index));
+        lines.push(`USER_LABEL key=${text(bytesOf((encoding) => entry.key(encoding)))} value=${text(bytesOf((encoding) => entry.value(encoding)))}`);
+      }
+      return lines;
+    }
+    case wire.UserInspectionBody.UserCreateDeclaration: {
+      const created = member(value.body(new wire.UserCreateDeclaration()) as wire.UserCreateDeclaration | null);
+      const policy = member(created.policy());
+      const limits = member(policy.limits());
+      const lines = [
+        `USER_CREATE_DECLARATION name=${member(created.name())} status=${wire.UserAccessStatus[member(created.status())]} revision=${created.revision()} policy=${policy.revision()} limits=${limits.count()}/${limits.keyBytes()}/${limits.valueBytes()}/${limits.bytes()} declaration=${text(bytesOf((encoding) => created.declaration(encoding)))}`,
+      ];
+      for (let index = 0; index < created.labelsLength(); index += 1) {
+        const entry = member(created.labels(index));
+        lines.push(`USER_LABEL key=${text(bytesOf((encoding) => entry.key(encoding)))} value=${text(bytesOf((encoding) => entry.value(encoding)))}`);
+      }
+      return lines;
+    }
+    case wire.UserInspectionBody.UserInspectionRefused: {
+      const refused = member(value.body(new wire.UserInspectionRefused()) as wire.UserInspectionRefused | null);
+      const detailBytes = refused.detail(flatbuffers.Encoding.UTF8_BYTES);
+      const detail = detailBytes === null ? 'none' : text(detailBytes as Uint8Array);
+      return [`USER_REFUSED reason=${wire.UserInspectionRefusal[member(refused.reason())]} detail=${detail}`];
+    }
+    default:
+      throw new Error(`undeclared user inspection body ${value.bodyType()}`);
+  }
 }

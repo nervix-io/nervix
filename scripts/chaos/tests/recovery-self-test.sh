@@ -583,8 +583,27 @@ jq -e '.leaders_observed == [] and .failures == ["owners_kept_unless_recorded_lo
                 printf '1\n' >"${output_dir}/${name}.status"
                 continue
             fi
-            printf '{"entity":{},"labels":{"probe":"installed","restart":"before-crash"},"view":{"state":"committed","revision":41},"policy":{}}\n' \
-                >"${output_dir}/${name}.txt"
+            case "${name}" in
+                user-directory)
+                    printf '{"kind":"directory","revision":41,"users":[{"name":"%s","status":"enabled"},{"name":"default","status":"enabled"}],"next_after":null}\n' \
+                        "${label_probe_user}" >"${output_dir}/${name}.txt"
+                    ;;
+                user-current)
+                    printf '{"kind":"current_user","current_user":"default"}\n' >"${output_dir}/${name}.txt"
+                    ;;
+                user-describe)
+                    printf '{"kind":"description","name":"%s","status":"enabled","revision":41,"labels":{"probe":"installed","restart":"before-crash"},"policy":{"revision":1,"limits":{"count":64,"key_bytes":128,"value_bytes":256,"bytes":4096}}}\n' \
+                        "${label_probe_user}" >"${output_dir}/${name}.txt"
+                    ;;
+                user-create)
+                    printf '{"kind":"create_declaration","name":"%s","status":"enabled","revision":41,"declaration":"CREATE USER %s WITH PASSWORD <redacted>;","labels":{"probe":"installed","restart":"before-crash"},"policy":{"revision":1,"limits":{"count":64,"key_bytes":128,"value_bytes":256,"bytes":4096}}}\n' \
+                        "${label_probe_user}" "${label_probe_user}" >"${output_dir}/${name}.txt"
+                    ;;
+                *)
+                    printf '{"entity":{},"labels":{"probe":"installed","restart":"before-crash"},"view":{"state":"committed","revision":41},"policy":{}}\n' \
+                        >"${output_dir}/${name}.txt"
+                    ;;
+            esac
             printf '0\n' >"${output_dir}/${name}.status"
         done
     }

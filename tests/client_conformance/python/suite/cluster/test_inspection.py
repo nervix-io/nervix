@@ -26,6 +26,57 @@ def test_node_preview_retains_committed_facts(session: nx.Session) -> None:
     assert execute(session, "DESCRIBE LICENSE;").node_inspection is None
 
 
+def test_user_inspection_lists_and_describes_accounts_without_password(
+    session: nx.Session, unique: str
+) -> None:
+    user = f"inspected_{unique}"
+    completed(
+        session,
+        f"CREATE USER {user} WITH PASSWORD 'host-secret-password' LABELS {{ 'team' = 'Operations', 'empty' = '' }};",
+    )
+    # ANCHOR: user_inspection
+    directory = execute(session, "SHOW USERS LIMIT 1;").user_inspection
+    assert isinstance(directory, nx.UserInspection)
+    assert directory.kind == nx.UserInspectionKind.DIRECTORY
+    assert directory.revision is not None and directory.next_after is not None
+    full_dir = execute(session, "SHOW USERS;").user_inspection
+    assert isinstance(full_dir, nx.UserInspection)
+    assert any(entry.name == user and entry.status == nx.UserAccessStatus.ENABLED for entry in full_dir.users)
+    assert "host-secret-password" not in full_dir.json
+
+    current = execute(session, "SHOW CURRENT USER;").user_inspection
+    assert isinstance(current, nx.UserInspection)
+    assert current.kind == nx.UserInspectionKind.CURRENT_USER
+    assert current.current_user == "default" and current.name is None
+
+    described = execute(session, f"DESCRIBE USER {user};").user_inspection
+    assert isinstance(described, nx.UserInspection)
+    assert described.kind == nx.UserInspectionKind.DESCRIPTION
+    assert described.name == user and described.current_user is None
+    assert described.status == nx.UserAccessStatus.ENABLED
+    assert described.labels == {"empty": "", "team": "Operations"}
+    assert described.policy_revision is not None and described.policy_revision > 0
+    assert (described.max_count, described.max_key_bytes, described.max_value_bytes, described.max_bytes) == (64, 128, 1024, 16384)
+    assert "host-secret-password" not in described.json
+
+    created = execute(session, f"SHOW CREATE USER {user};").user_inspection
+    assert isinstance(created, nx.UserInspection)
+    assert created.kind == nx.UserInspectionKind.CREATE_DECLARATION
+    assert created.declaration is not None
+    assert f"CREATE USER {user} WITH PASSWORD <redacted>" in created.declaration
+    assert "host-secret-password" not in created.declaration
+
+    missing = execute(session, f"DESCRIBE USER missing_{unique};").user_inspection
+    assert isinstance(missing, nx.UserInspection)
+    assert missing.kind == nx.UserInspectionKind.REFUSED
+    assert missing.refusal == nx.UserInspectionRefusal.USER_NOT_FOUND
+    assert missing.refusal != nx.UserInspectionRefusal.INVALID_LIMIT
+    assert missing.refusal != nx.UserInspectionRefusal.REPLY_TOO_LARGE
+    assert missing.refusal_detail is not None and f"missing_{unique}" in missing.refusal_detail
+    # ANCHOR_END: user_inspection
+    assert execute(session, "DESCRIBE LICENSE;").user_inspection is None
+
+
 def test_cluster_status_names_the_node_and_the_graphs_it_loaded(session: nx.Session) -> None:
     # ANCHOR: cluster_status
     outcome = execute(session, "SHOW CLUSTER STATUS;")

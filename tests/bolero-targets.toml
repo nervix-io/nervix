@@ -8036,6 +8036,36 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/client-wire/src/user_inspection/__fuzz__/user_inspection__tests__bolero_user_inspection_round_trips_completely/corpus"
+domain_version = 1
+features = []
+id = "client-wire-user-inspection"
+invariant = "Every typed UserInspection variant (directory page, current session user, single-user description, redacted creation declaration and typed refusal) preserves exact names, status, revisions, cursor, labels, captured policy and redacted template through FlatBuffers wire and JSON round trips."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-client-wire"
+random_iterations = 256
+source = "crates/client-wire/src/user_inspection/tests.rs"
+test = "user_inspection::tests::bolero_user_inspection_round_trips_completely"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/client-wire/src/user_inspection/__fuzz__/user_inspection__tests__bolero_malformed_user_inspection_refuses_invalid_frames/corpus"
+domain_version = 1
+features = []
+id = "client-wire-user-inspection-malformed"
+invariant = "Arbitrary and malformed FlatBuffers UserInspection payloads never panic and refuse unordered pages, invalid cursors, out-of-policy labels, unknown enums and tampered declarations."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-client-wire"
+random_iterations = 256
+source = "crates/client-wire/src/user_inspection/tests.rs"
+test = "user_inspection::tests::bolero_malformed_user_inspection_refuses_invalid_frames"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/client-wire/src/node_inspection/__fuzz__/node_inspection__tests__bolero_node_inspection_preserves_every_committed_and_observed_fact/corpus"
 domain_version = 21
 features = []

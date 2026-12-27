@@ -1713,6 +1713,21 @@ identify a node the selector failed to evaluate. Follow the ordinary reply-trans
 a large result. The native bindings expose an independently retained node inspection with the
 ordered names and a JSON projection of the full verified envelope.
 
+## Reading Cluster Users
+
+Clients MUST preserve the typed `CommandOutcome.user_inspection` independently of the command's
+display message, including on a `Failed` outcome carrying `UserInspectionRefused`
+(`InvalidLimit`, `UserNotFound`, or `ReplyTooLarge`). Clients MUST NOT parse displayed text to
+extract user names, access statuses, labels, or declarations, and MUST keep `CurrentUserInspection`
+(`current_user`) distinct from an inspected target (`name`).
+
+Decoders MUST reject unordered or duplicate `UserDirectoryPage.users`, a `next_after` cursor that
+does not match the last entry of a non-empty page, unknown `UserAccessStatus` or
+`UserInspectionRefusal` values, labels violating the captured `EntityLabelPolicy`, and any
+`UserCreateDeclaration.declaration` that does not match the canonical redacted `CREATE USER`
+template for that user and label map. Reads may run on any ready node without a selected domain
+and beside an attached transaction without altering the transaction binding.
+
 ## Reading The Cluster Status
 
 Clients MUST preserve the typed `CommandOutcome.cluster_status` independently of the command's
