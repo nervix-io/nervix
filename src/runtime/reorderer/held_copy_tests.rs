@@ -641,7 +641,7 @@ async fn rows_whose_key_ended_leave_once_their_partition_lists_the_branch() {
     )
     .await
     .assured("the branch restores on the test domain")
-    .start(VecDeque::new());
+    .start(VecDeque::new(), None);
     let Some(ContinuedCopy::HeldRows(listing)) = &next.continued_copy else {
         panic!("the branch continued with rows and awaits its listing");
     };

@@ -373,8 +373,10 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         );
                         // The holder of a key the unit had claimed may not have heard that it can
                         // forget the key. The unit tells it once its partition's table names the
-                        // branch here, which this comparison finds out.
-                        if begun.may_owe_forgets() {
+                        // branch here, which this comparison finds out. A unit that restored
+                        // misplaced branches resting for a takeover check also runs this comparison
+                        // at once so unclaimed keys wake without waiting for a record.
+                        if begun.may_owe_forgets() || restored.has_resting_misplaced {
                             owner_removal_due = true;
                         }
                         if begun.holds_misplaced() {
@@ -497,6 +499,15 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         &mut instances,
                         &confirmation,
                     );
+                    if confirmation.every_list_decides() {
+                        moves.check_resting_misplaced(
+                            &runtime_handle,
+                            &domain,
+                            &template,
+                            &instances,
+                            &lists,
+                        );
+                    }
                 }
             }
             owner_removal_due = false;
@@ -785,6 +796,26 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 locating = Some(lookup);
                 continue;
             }
+            UnitEvent::Read(Some(ProcessorUnitRead::CheckTakenOver {
+                epoch,
+                fingerprints,
+                response,
+            })) => {
+                answer_taken_over_check(
+                    TakenOverView {
+                        domain: &domain,
+                        template: &template,
+                        restoring: pending_restore.is_some(),
+                        instances: &instances,
+                        moves: moves.as_ref(),
+                        pending_build: pending_build.as_ref(),
+                    },
+                    epoch,
+                    &fingerprints,
+                    response,
+                );
+                continue;
+            }
             UnitEvent::Read(None) => {
                 reads_open = false;
                 continue;
@@ -891,6 +922,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 // The key's branch, once its build succeeded, may take the unit over its limit.
                 if template.parametrizer.is_none() && instances.len() > branches {
                     eviction_due = template.parametrizer.is_none();
+                }
+                if let Some(moves) = moves.as_ref() {
+                    moves.publish();
                 }
                 continue;
             }
@@ -1169,6 +1203,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     // parked begins its key here, in arrival order. A claimant still in the
                     // transition elsewhere is told this unit is not ready until it retires too.
                     Arc::make_mut(&mut template).partition_transition = None;
+                    wake_all_resting_branches(&instances);
                     // Without claims the supervisor keeps no sender of its own commands, so they
                     // close with its handle as any supervisor's do.
                     claim_reports = None;
@@ -1694,4 +1729,61 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
         )
         .await;
     }
+}
+
+struct TakenOverView<'a> {
+    domain: &'a DomainName,
+    template: &'a BranchTemplate,
+    restoring: bool,
+    instances: &'a ProcessorBranches,
+    moves: Option<&'a ProcessorPartitionMoves>,
+    pending_build: Option<&'a PendingBranchBuild>,
+}
+
+/// Answers a moved holding unit's `CheckTakenOver` read immediately from this claimant unit's
+/// current state without waiting for lifecycle steps, checkpoints, resets, or input.
+fn answer_taken_over_check(
+    view: TakenOverView<'_>,
+    epoch: PartitionEpochNumber,
+    fingerprints: &[BranchKeyFingerprint],
+    response: oneshot::Sender<
+        Result<Vec<nervix_interconnect::PartitionKeyTakeover>, RemoteOperationFailure>,
+    >,
+) {
+    let subject = RemoteOperationSubject::entity(
+        view.domain,
+        view.template.owner.node.kind,
+        ModelName::from(&view.template.owner.node.identifier),
+    );
+    let Some(moves) = view
+        .moves
+        .filter(|moves| !view.restoring && moves.epoch() == epoch)
+    else {
+        response
+            .send(Err(RemoteOperationFailure::not_ready(subject)))
+            .means_peer_left("partition takeover check requester");
+        return;
+    };
+    let mut statuses = Vec::with_capacity(fingerprints.len());
+    for &fingerprint in fingerprints {
+        let taken = view.instances.branches().any(|(key, _)| {
+            key.as_ref()
+                .is_some_and(|concrete| concrete.fingerprint() == fingerprint)
+        });
+        let status = if taken {
+            nervix_interconnect::PartitionKeyTakeover::Taken
+        } else if moves.is_moving_fingerprint(fingerprint)
+            || view
+                .pending_build
+                .is_some_and(|build| build.matches_fingerprint(fingerprint))
+        {
+            nervix_interconnect::PartitionKeyTakeover::Claiming
+        } else {
+            nervix_interconnect::PartitionKeyTakeover::Absent
+        };
+        statuses.push(status);
+    }
+    response
+        .send(Ok(statuses))
+        .means_peer_left("partition takeover check requester");
 }

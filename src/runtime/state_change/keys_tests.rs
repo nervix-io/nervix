@@ -102,6 +102,7 @@ impl PlayedSupervisor {
             task: blocking::Mutex::new(None),
             continued_copy: None,
             claimed: None,
+            claim_rest: None,
         };
         self.instances.insert_restored(
             Some(key.clone()),

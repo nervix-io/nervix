@@ -37,7 +37,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::Executor;
 use nervix_interconnect::{
     BranchClaimRequest, InterconnectRequest, PartitionCatalogKey, PartitionClaimOutcome,
-    PartitionClaimSubject, PartitionReleaseTime, PartitionTransitionAnswer,
+    PartitionClaimSubject, PartitionKeyTakeover, PartitionReleaseTime, PartitionTransitionAnswer,
     PartitionTransitionRequest, PartitionTransitionResponse, ProcessorClaimRequest,
     ProcessorForgetRequest, RemoteOperationFailure, RequestError, RetryEnd, StateClaimRequest,
 };
@@ -423,6 +423,17 @@ impl<I> PartitionClaimant<I> {
     /// Whether the claimant is finding or claiming `key`, so where the key's state is settles soon.
     pub(super) fn is_moving(&self, key: &BranchKey) -> bool {
         self.parked.contains_key(key) || self.claiming.contains_key(key)
+    }
+
+    /// Whether the claimant is finding or claiming a key with `fingerprint`.
+    pub(super) fn is_moving_fingerprint(&self, fingerprint: BranchKeyFingerprint) -> bool {
+        self.parked
+            .keys()
+            .any(|key| key.fingerprint() == fingerprint)
+            || self
+                .claiming
+                .keys()
+                .any(|key| key.fingerprint() == fingerprint)
     }
 
     /// Decides what one input for `key`, a key this unit does not hold, does next.
@@ -982,19 +993,25 @@ impl Runtime {
         })
     }
 
-    /// Sends `request` to the owner of the holding unit its subject names as the request `kind`
+    /// Sends `request` to the owner of the peer unit its subject names as the request `kind`
     /// names, answering it here when this node owns the unit.
     async fn send_partition_request(
         &self,
         request: PartitionTransitionRequest,
         kind: ClaimRequestKind,
     ) -> error_stack::Result<PartitionTransitionAnswer, PartitionClaimError> {
-        let owner = self.claim_holder_owner(request.subject())?;
-        let PartitionClaimSubject {
-            entity,
-            holder: unit,
-            ..
-        } = request.subject().clone();
+        let (owner, entity, unit) = match &request {
+            PartitionTransitionRequest::ClaimStatus { subject, .. } => (
+                self.partition_unit_owner(&subject.domain, &subject.entity, subject.claimant)?,
+                subject.entity.clone(),
+                subject.claimant,
+            ),
+            _ => (
+                self.claim_holder_owner(request.subject())?,
+                request.subject().entity.clone(),
+                request.subject().holder,
+            ),
+        };
         let unsent = || PartitionClaimError::Request {
             entity: entity.clone(),
             unit,
@@ -1020,15 +1037,28 @@ impl Runtime {
                 answered.change_context_lazy(unsent)?.result
             }
             Some(_) => self.answer_partition_transition(request).await,
-            // A node in no cluster asks the units it runs itself. Nobody answers for any other, and
-            // nothing announces that somebody could.
-            None => match self.answer_partition_transition(request).await {
-                Err(
-                    RemoteOperationFailure::NotReady { .. }
-                    | RemoteOperationFailure::Unavailable { .. },
-                ) => return Err(Report::new(unsent())),
-                answer => answer,
-            },
+            // A node in no cluster asks the units it runs itself. When a peer unit runs locally in
+            // this process (e.g. single-node or in-process tests), transient NotReady/Unavailable
+            // waits on local holdings publications; when no local task runs for that unit, nothing
+            // will answer and the step ends at once.
+            None => {
+                let unit_runs_here = self
+                    .inner
+                    .executions
+                    .get(&request.subject().domain)
+                    .is_some_and(|execution| {
+                        execution
+                            .node_tasks
+                            .contains_key(&nervix_models::NodeUnitRef::new(entity.clone(), unit))
+                    });
+                match self.answer_partition_transition(request).await {
+                    Err(
+                        RemoteOperationFailure::NotReady { .. }
+                        | RemoteOperationFailure::Unavailable { .. },
+                    ) if !unit_runs_here => return Err(Report::new(unsent())),
+                    answer => answer,
+                }
+            }
         };
         answer.map_err(|failure| {
             Report::new(PartitionClaimError::Refused {
@@ -1064,10 +1094,44 @@ impl Runtime {
             PartitionTransitionAnswer::Claim(outcome) => Ok(outcome),
             PartitionTransitionAnswer::Located(_)
             | PartitionTransitionAnswer::Forgotten
-            | PartitionTransitionAnswer::CatalogShard(_) => {
+            | PartitionTransitionAnswer::CatalogShard(_)
+            | PartitionTransitionAnswer::ClaimStatus(_) => {
                 Err(Report::new(PartitionClaimError::UnexpectedAnswer {
                     entity: subject.entity.clone(),
                     unit: subject.holder,
+                }))
+            }
+        }
+    }
+
+    /// Asks the claimant unit `subject.claimant` whether it has taken over each key fingerprint.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a moved holding unit asks a claimant once per batch of resting misplaced \
+                      keys"
+        )
+    )]
+    pub(super) async fn request_partition_claim_status(
+        &self,
+        subject: &PartitionClaimSubject,
+        fingerprints: &[BranchKeyFingerprint],
+    ) -> error_stack::Result<Vec<PartitionKeyTakeover>, PartitionClaimError> {
+        let request = PartitionTransitionRequest::ClaimStatus {
+            subject: subject.clone(),
+            fingerprints: fingerprints.to_vec(),
+        };
+        let kind = ClaimRequestKind::reading(&subject.entity);
+        match self.send_partition_request(request, kind).await? {
+            PartitionTransitionAnswer::ClaimStatus(statuses) => Ok(statuses),
+            PartitionTransitionAnswer::Located(_)
+            | PartitionTransitionAnswer::Claim(_)
+            | PartitionTransitionAnswer::Forgotten
+            | PartitionTransitionAnswer::CatalogShard(_) => {
+                Err(Report::new(PartitionClaimError::UnexpectedAnswer {
+                    entity: subject.entity.clone(),
+                    unit: subject.claimant,
                 }))
             }
         }
@@ -1128,7 +1192,8 @@ impl Runtime {
             PartitionTransitionAnswer::Forgotten => Ok(()),
             PartitionTransitionAnswer::Located(_)
             | PartitionTransitionAnswer::Claim(_)
-            | PartitionTransitionAnswer::CatalogShard(_) => {
+            | PartitionTransitionAnswer::CatalogShard(_)
+            | PartitionTransitionAnswer::ClaimStatus(_) => {
                 Err(Report::new(PartitionClaimError::UnexpectedAnswer {
                     entity: subject.entity.clone(),
                     unit: page.holder,
@@ -1594,18 +1659,19 @@ impl Runtime {
                 continue;
             }
             let holding = DomainNodeUnitRef::new(entity.clone().in_domain(domain), *unit);
-            let wait = if self.is_local_node(&owner) {
-                HolderWait::Local(self.inner.partition_holdings.subscribe())
-            } else {
-                let Some(wait) = self.await_remote_unit::<PartitionHoldingsQuestion>(
-                    &owner,
-                    holding.clone(),
-                    holding,
-                ) else {
-                    continue;
+            let wait =
+                if self.inner.remote_dispatcher.load().is_none() || self.is_local_node(&owner) {
+                    HolderWait::Local(self.inner.partition_holdings.subscribe())
+                } else {
+                    let Some(wait) = self.await_remote_unit::<PartitionHoldingsQuestion>(
+                        &owner,
+                        holding.clone(),
+                        holding,
+                    ) else {
+                        continue;
+                    };
+                    HolderWait::Remote(wait)
                 };
-                HolderWait::Remote(wait)
-            };
             holders.insert(*unit, JoinedHolder { owner, wait });
             joined = true;
         }

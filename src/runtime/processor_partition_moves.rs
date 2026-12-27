@@ -36,12 +36,13 @@ use meticulous::OptionExt as _;
 use nervix_branches::ClaimOrigin;
 use nervix_execution::CapacityWaits;
 use nervix_interconnect::{
-    PartitionClaimOutcome, PartitionClaimSubject, PartitionReleaseTime, ReleasedBranch,
-    ReleasedCheckpoint, ReleasedKey, RemoteOperationFailure, RemoteOperationSubject,
+    PartitionClaimOutcome, PartitionClaimSubject, PartitionKeyTakeover, PartitionReleaseTime,
+    ReleasedBranch, ReleasedCheckpoint, ReleasedKey, RemoteOperationFailure,
+    RemoteOperationSubject,
 };
 use nervix_models::{
-    DomainName, DomainNodeRef, DomainNodeUnitRef, HolderStart, ModelKind, ModelName, NodeRef,
-    PartitionEpochNumber, Timestamp, Unit,
+    BranchKeyFingerprint, DomainName, DomainNodeRef, DomainNodeUnitRef, HolderStart, ModelKind,
+    ModelName, NodeRef, PartitionEpochNumber, Timestamp, Unit,
 };
 use nervix_primitives::sync::{Arc, CancellationToken, DropGuard};
 use nervix_recovery::NoReceiver as _;
@@ -73,6 +74,9 @@ use super::{
 mod offered_claims;
 use offered_claims::{OfferedClaims, claim_step};
 pub(super) use offered_claims::{OfferedKey, TakenOffer};
+
+mod takeover_check;
+use takeover_check::{RestedTakeoverChecks, TakeoverCheckContext};
 
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "processor_partition_moves_shuttle_tests.rs"]
@@ -239,6 +243,12 @@ pub(super) enum ClaimProgress {
         install: ClaimedBranchInstall,
         built: Box<ClaimedBranchBuild>,
     },
+    /// A claimant unit answered whether it took over, is still claiming, or does not hold each
+    /// resting misplaced key asked of it.
+    CheckedTakeover {
+        claimant: Unit,
+        checked: Vec<(BranchKeyFingerprint, PartitionKeyTakeover)>,
+    },
 }
 
 impl ClaimProgress {
@@ -259,7 +269,8 @@ impl ClaimProgress {
             | Self::Located { .. }
             | Self::CatalogRead(_)
             | Self::Recorded { .. }
-            | Self::Forgotten { .. } => false,
+            | Self::Forgotten { .. }
+            | Self::CheckedTakeover { .. } => false,
         }
     }
 }
@@ -296,6 +307,8 @@ pub(super) struct ProcessorPartitionMoves {
     may_owe_forgets: bool,
     /// The claims this unit began because a key's holder offered it.
     offers: OfferedClaims,
+    /// In-flight takeover checks sent to claimant units for resting misplaced branches.
+    takeovers: RestedTakeoverChecks,
     /// The parent of every install that waits beside the unit's commands, for capacity or for the
     /// end of the unit's ownership freeze, and of every claim step that waits for what can end its
     /// failure or for the end of a backup's copy of this node, so that the unit's stop, its handoff
@@ -361,6 +374,7 @@ impl ProcessorPartitionMoves {
             lifecycle: ClaimedLifecycle::new(),
             may_owe_forgets,
             offers: OfferedClaims::default(),
+            takeovers: RestedTakeoverChecks::default(),
             builds,
             _builds_end: builds_end,
         };
@@ -391,9 +405,42 @@ impl ProcessorPartitionMoves {
         self.holdings.start()
     }
 
+    /// The partition epoch these moves belong to.
+    pub(super) fn epoch(&self) -> PartitionEpochNumber {
+        self.transition.epoch
+    }
+
     /// Whether the unit is finding or claiming `key`, so where the key's branch is settles soon.
     pub(super) fn is_moving(&self, key: &BranchKey) -> bool {
         self.claimant.is_moving(key)
+    }
+
+    /// Whether the unit is finding or claiming a key with `fingerprint`.
+    pub(super) fn is_moving_fingerprint(&self, fingerprint: BranchKeyFingerprint) -> bool {
+        self.claimant.is_moving_fingerprint(fingerprint)
+    }
+
+    /// Checks whether any resting misplaced branch in `instances` has been taken over by its
+    /// claimant unit, once every partition list decides.
+    pub(super) fn check_resting_misplaced(
+        &mut self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        template: &BranchTemplate,
+        instances: &ProcessorBranches,
+        lists: &super::branch_listing::UnitBranchLists<'_>,
+    ) {
+        let context = TakeoverCheckContext {
+            runtime,
+            domain,
+            template,
+            transition: &self.transition,
+            entity: &self.entity,
+            commands: &self.commands,
+            ended: &self.builds,
+        };
+        self.takeovers
+            .check_resting_misplaced(&context, instances, lists);
     }
 
     /// Whether the branch this unit has for `key` is its own, whatever other units have for the key.
@@ -527,7 +574,7 @@ impl ProcessorPartitionMoves {
         );
     }
 
-    fn publish(&self) {
+    pub(super) fn publish(&self) {
         self.holdings
             .publish(self.claimant.claiming(), self.claimant.waiting());
     }
@@ -597,6 +644,11 @@ impl ProcessorPartitionMoves {
         {
             if self.transition.needs_key_lookup() {
                 self.holdings.confirmed_here(&key);
+                if let Some(slot) = instances.get(&key)
+                    && let Some(task) = slot.live()
+                {
+                    task.wake_claim_rest();
+                }
                 self.publish();
             }
             return Some(input);
@@ -1008,6 +1060,35 @@ impl ProcessorPartitionMoves {
                     error = %format_args!("{error:#}"),
                     "partition forget failed for good; the holder keeps its copies of the keys"
                 );
+            }
+            ClaimProgress::CheckedTakeover { claimant, checked } => {
+                if let Some(parametrizer) = template.parametrizer.as_ref()
+                    && confirmation.every_list_decides()
+                {
+                    let lists = super::branch_listing::UnitBranchLists::new(
+                        runtime,
+                        domain,
+                        parametrizer,
+                        template.partition_transition.as_ref(),
+                        confirmation,
+                    );
+                    let check_context = TakeoverCheckContext {
+                        runtime,
+                        domain,
+                        template,
+                        transition: &self.transition,
+                        entity: &self.entity,
+                        commands: &self.commands,
+                        ended: &self.builds,
+                    };
+                    self.takeovers.apply_checked(
+                        &check_context,
+                        instances,
+                        &lists,
+                        claimant,
+                        checked,
+                    );
+                }
             }
         }
         ClaimProgressOutcome {
@@ -1495,7 +1576,7 @@ fn install_built_branch(
         &context.domain,
         &ModelName::from(&template.owner.node.identifier),
     );
-    let task = prepared.start(VecDeque::new());
+    let task = prepared.start(VecDeque::new(), None);
     instances.insert_restored(
         branch.clone(),
         last_activity,
@@ -1956,6 +2037,32 @@ async fn describe_released_checkpoints(
             key.clone(),
         )
         .map_err(|error| RemoteOperationFailure::failed(subject(), format!("{error:#}")))?;
+    if runtime.inner.state_store.is_none() && template.owner.node.kind == ModelKind::WindowProcessor
+    {
+        let existing = runtime
+            .inner
+            .replicated_window_processor_states
+            .get(&placement)
+            .map(|state| state.clone());
+        let Some(existing) = existing else {
+            return Ok(Vec::new());
+        };
+        let snapshot = existing
+            .latest_snapshot(&runtime.inner.executor)
+            .await
+            .map_err(|error| RemoteOperationFailure::failed(subject(), format!("{error:#}")))?;
+        let length = u64::try_from(snapshot.payload.len())
+            .map_err(|error| RemoteOperationFailure::failed(subject(), format!("{error:#}")))?;
+        return Ok(vec![ReleasedCheckpoint {
+            placement: placement.to_remote(),
+            snapshot: nervix_interconnect::StateSnapshotEnvelope {
+                lineage: snapshot.lineage,
+                lsm: snapshot.lsm,
+                length,
+                digest: [0; 32],
+            },
+        }]);
+    }
     let Some(admitted) = runtime.resolve_state_replication_request(&placement) else {
         // A branch that never published state has nothing to move.
         return Ok(Vec::new());
@@ -2059,6 +2166,26 @@ impl Runtime {
                 .change_context_lazy(|| PartitionClaimError::Install {
                     branch: BranchScope::from(&branch),
                 })?;
+            if self.inner.state_store.is_none() && state == RuntimeStateKind::WindowProcessor {
+                let snapshot = self
+                    .replicated_window_processor_state(holder_placement)
+                    .change_context_lazy(|| PartitionClaimError::Fetch {
+                        unit: subject.holder,
+                        branch: BranchScope::from(&branch),
+                    })?
+                    .latest_snapshot(&self.inner.executor)
+                    .await
+                    .change_context_lazy(|| PartitionClaimError::Fetch {
+                        unit: subject.holder,
+                        branch: BranchScope::from(&branch),
+                    })?;
+                self.drop_retained_branch_state(&target);
+                self.resumed_window_processor_state(target, Some(snapshot))
+                    .change_context_lazy(|| PartitionClaimError::Install {
+                        branch: BranchScope::from(&branch),
+                    })?;
+                continue;
+            }
             let receive = || {
                 self.receive_released_checkpoint_into(
                     &holder_owner,

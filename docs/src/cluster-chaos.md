@@ -272,6 +272,7 @@ reference to one repository digest before shards start. A run builds and install
 | `fixtures/stopped-confirmations.plexus`, `fixtures/generate-stopped-confirmations.jq` | The [stopped-confirmations](#stopped-confirmations) domain's graph and its burst records: a Kafka source that waits for acknowledgements, one relay, and an emitter that holds its records until a `STOP` flushes them |
 | `fixtures/relocated-chain.plexus`, `fixtures/generate-relocated-chain.jq` | The [relocated-chain](#relocated-chain) domain's graph and its burst readings: a collecting junction that feeds a window from an acknowledged and an unacknowledged source, a second window with an unacknowledged source of its own, and six interleaved branches per source |
 | `fixtures/moved-timers.plexus`, `fixtures/generate-moved-timers.jq` | The [moved-timers](#moved-timers) domain's graph and its readings: a window three seconds wide behind a source without acknowledgements, and payloads that each hold the three readings of a branch of their own |
+| `fixtures/claimed-timers.plexus`, `fixtures/generate-claimed-timers.jq` | The [claimed-timers](#claimed-timers) domain's graph and its readings: a 28-second tumbling window over a 4-partition parametrizer grown to 8 partitions, with 60 claimed moving branches, 12 silent moving branches, and 12 silent staying branches |
 | `fixtures/observed-handoff.plexus`, `fixtures/generate-observed-handoff.jq` | The [observed-handoff](#observed-handoff) domain's graph and its burst records: a Kafka reader with one instance for each of its topic's 32 partitions, and one record for every partition in each burst |
 | `fixtures/moved-partition.plexus`, `fixtures/generate-moved-partition.jq` | The [moved-partition](#moved-partition) domain's graph and its payments: a deduplicator behind an acknowledged and an unacknowledged source, and one payment for each new customer, every customer a branch of its own |
 | `fixtures/moved-rows.plexus`, `fixtures/generate-moved-rows.jq` | The [moved-rows](#moved-rows) domain's graph and its orders: a materialized relay that remembers the first order of every customer, a junction that names each second order after it, and a first and a second order for each customer, every customer a branch of its own |
@@ -613,6 +614,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-stopped-confirmations` | The option rules of [stopped-confirmations](#stopped-confirmations), its record generator, which node gets which part, when a round's records count as at rest in the emitter, how a statement and the source's position are read, when a refused statement ends the rounds, and its verdict on a run whose source confirmed everything and on one whose `STOP`s left positions unconfirmed and records delivered twice |
 | `just test-chaos-relocated-chain` | The option rules of [relocated-chain](#relocated-chain), its burst generator, the results it expects from accepted readings, three at a time per branch with an incomplete window left out, and its verdict on exact ledgers, readings either window passed over, a last result that is missing, a result produced twice, a window without results, negative outcomes and a refused move |
 | `just test-chaos-moved-timers` | The option rules of [moved-timers](#moved-timers), its load generator, the width and the branch limit its graph declares, the results it expects from accepted readings, its count of the windows that fell due during a move, and its verdict on an exact ledger, a result both servers sent, a result neither sent, results of too many and too few readings, and a refused move |
+| `just test-chaos-claimed-timers` | The option rules of [claimed-timers](#claimed-timers), its branch generator across partitions 0..7, expected results for claimed moving, silent moving, and silent staying branches, and its verdict on exact ledgers, stale partial duplicate results, missing unclaimed results, refused moves, and unexercised claim/move timing |
 | `just test-chaos-observed-handoff` | The option rules of [observed-handoff](#observed-handoff), its record generator, the transaction it makes, the changes that count as exercised, and its verdict on an exact ledger, a stalled reader whose change was reported as failed, a record delivered twice, a committed change reported as failed although its records arrived, and a change refused before its commit |
 | `just test-chaos-moved-partition` | The option rules of [moved-partition](#moved-partition), its record generator, the node it reads from a drain's answer, the drains that count as exercised, and its verdict on an exact ledger, customers whose second payment passed after their first one or instead of it, a payment that never arrived, one delivered twice, one no source accepted, a refused drain and a negative answer to a source |
 | `just test-chaos-moved-rows` | The option rules of [moved-rows](#moved-rows), its order generator and the orders its output must hold, where it places the graph, the statements of its change, the partitions it reads from a parametrizer's description, the drains that count as exercised, when the change counts as ended, and its verdict on an exact ledger, customers whose row was lost, a row another order replaced, a missing order, one delivered twice, a refused drain, a change that stays open and a negative answer to the source |
@@ -5068,6 +5070,32 @@ ledger would say nothing about that move. `moved-timers/` holds the nodes, the a
 expected and observed results, each `RELOCATE` answer with its times, those counts, the settlement
 observations and the counter evidence. `just test-chaos-moved-timers` checks the option rules, the
 load generator, the expected results, those counts and the verdict without Docker.
+
+### Claimed Timers
+
+`just chaos run claimed-timers --nodes 3 --image IMAGE` reproduces the defect [Partition moves: Send
+a window's result only once when its key changes partition while the old partition is being moved to
+another server](https://app.clickup.com/t/1k5v1m79bcn) repairs.
+
+The domain `chaos_claimed_timers` installs `fixtures/claimed-timers.plexus` with a 28-second
+tumbling window (`WIDTH 28s DURATION STEP 28s DURATION`) over a parametrizer `by_customer` that
+starts at `PARTITIONS 4`. All four initial window partitions `0..3` are placed on `node-2`. The
+run sends initial reading `0` (`v: 10`, padded with a 10 KiB note) for 84 branches: 60 moving
+branches that will be claimed during the move, 12 silent moving branches that receive no second
+record, and 12 silent staying branches. It then grows `by_customer` to `PARTITIONS 8` (placing
+window partitions `4..7` on `node-1`), shapes `node-2` -> `node-3` to `1 Mbit` and adds `100 ms`
+delay between `node-1` and `node-3`, starts `RELOCATE` of old window partitions `0..3` from `node-2`
+to `node-3`, and while `node-2` is frozen and transferring its captured state, sends reading `1`
+(`v: 20`) for the 60 moving branches so partitions `4..7` on `node-1` claim them and emit
+`samples: 2, total: 30` before `RELOCATE` finishes on `node-3`.
+
+`verify-claimed-timers.jq` checks the strict ledger against `claimed-timers-expected.jq` (all 60
+claimed moving branches emit `samples: 2, total: 30` once; all 12 silent moving and 12 silent
+staying branches emit `samples: 1, total: 10` once; zero `unexpected-records` or
+`duplicate-records`), verifies `RELOCATE` succeeded, and asserts as an observation gate that the
+claims committed before the 28-second window fell due and `RELOCATE` finished after it fell due.
+It runs in soak shard 6 with a 12-minute budget. `just test-chaos-claimed-timers` verifies the
+generator, expected results, and verdict logic without Docker.
 
 ### Observed Handoff
 

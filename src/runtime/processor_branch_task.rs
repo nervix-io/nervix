@@ -24,10 +24,11 @@
 use error_stack::ResultExt as _;
 use nervix_branches::ClaimOrigin;
 use nervix_execution::CapacityWaits;
-use nervix_interconnect::PartitionReleaseTime;
-use nervix_models::DiscardedWorkKind;
+use nervix_interconnect::{PartitionReleaseTime, RemoteOperationFailure, RemoteOperationSubject};
+use nervix_models::{DiscardedWorkKind, PartitionEpochNumber};
 
 use super::{
+    branch_listing::{BranchRestControl, BranchRestWait},
     capacity_attempt::{CapacityAttempt, DetachedAttempt},
     claimed_lifecycle::{ClaimedLifecycleSave, LifecycleSaveEnd},
     entity_drop,
@@ -193,6 +194,9 @@ pub(super) struct ProcessorBranchTask {
     /// The copy a restore continued the branch from, when the partition's list of branches decides
     /// whether the branch keeps the rows of that copy.
     pub(super) continued_copy: Option<ContinuedCopy>,
+    /// While a restored misplaced branch rests waiting for its claimant to confirm it did not
+    /// take the key over.
+    pub(super) claim_rest: Option<BranchRestControl>,
     /// Where the branch's unit claimed its state from, when the branch came here with one key's
     /// claim. A branch the unit restored or began itself has none.
     pub(super) claimed: Option<ClaimOrigin>,
@@ -207,9 +211,37 @@ impl ProcessorBranchTask {
             .is_some_and(ContinuedCopy::is_unlisted)
     }
 
+    /// Whether this branch still rests waiting for confirmation that no claimant took its key.
+    pub(super) fn is_resting_for_claim(&self) -> bool {
+        self.claim_rest
+            .as_ref()
+            .is_some_and(BranchRestControl::is_resting)
+    }
+
+    /// Whether the unit still needs to ask this branch's claimant about takeover.
+    pub(super) fn needs_claim_rest_check(&self) -> bool {
+        self.claim_rest
+            .as_ref()
+            .is_some_and(BranchRestControl::needs_check)
+    }
+
+    /// Mark this resting branch as taken by its claimant, so it stays quiet until forgotten.
+    pub(super) fn mark_claim_rest_taken(&self) {
+        if let Some(rest) = &self.claim_rest {
+            rest.mark_taken();
+        }
+    }
+
+    /// Wake this resting branch so its timers run on this unit.
+    pub(super) fn wake_claim_rest(&self) {
+        if let Some(rest) = &self.claim_rest {
+            rest.wake();
+        }
+    }
+
     /// How the branch stops once its lifetime ended.
     pub(super) fn stop_after_removal(&self) -> ProcessorBranchStopMode {
-        if self.is_an_unlisted_copy() {
+        if self.is_an_unlisted_copy() || self.is_resting_for_claim() {
             ProcessorBranchStopMode::Forget
         } else {
             ProcessorBranchStopMode::Evict
@@ -644,6 +676,15 @@ pub(super) enum ProcessorUnitRead {
     },
     /// Finds the running branches of a page a statement changes, once each has settled.
     LocateBranches(BranchLookup),
+    /// Reports whether this claimant unit holds or is claiming each key fingerprint, answered at
+    /// once without waiting for lifecycle steps or input.
+    CheckTakenOver {
+        epoch: PartitionEpochNumber,
+        fingerprints: Vec<BranchKeyFingerprint>,
+        response: oneshot::Sender<
+            Result<Vec<nervix_interconnect::PartitionKeyTakeover>, RemoteOperationFailure>,
+        >,
+    },
 }
 
 /// How many reads a unit's read channel queues. A reader waits for room, and every read awaits
@@ -1260,6 +1301,32 @@ struct FirstBatch {
 /// A new key's branch, built and not started yet, or why it could not be built.
 type NewBranchBuild = error_stack::Result<PreparedProcessorBranch, ProcessorBranchTaskError>;
 
+impl PendingBranchBuild {
+    /// Whether this in-flight fresh branch build is for the key with `fingerprint`.
+    pub(super) fn matches_fingerprint(&self, fingerprint: BranchKeyFingerprint) -> bool {
+        self.first
+            .key
+            .as_ref()
+            .is_some_and(|key| key.fingerprint() == fingerprint)
+    }
+}
+
+/// Wakes every resting misplaced branch in `instances` once its partition transition retires.
+pub(super) fn wake_all_resting_branches(instances: &ProcessorBranches) {
+    for (_, slot) in instances.branches() {
+        if let Some(task) = slot.live() {
+            task.wake_claim_rest();
+        }
+    }
+}
+
+/// The input, command, and misplaced-key rest channels owned by one running processor branch task.
+struct BranchTaskChannels {
+    input: mpsc::Receiver<BranchTaskInput>,
+    commands: BranchCommands,
+    claim_rest: Option<BranchRestWait>,
+}
+
 /// Dispatch one batch to its branch, building the branch when its key has none and waiting for
 /// that build however long it waits for capacity, as input that other input follows in order does.
 /// Returns the batch when it waits for a step of the unit or for the move of its key's partition.
@@ -1709,7 +1776,7 @@ impl FirstBatch {
                 "the branch registry changed while a key's first branch was built"
             );
         }
-        let task = prepared.start(VecDeque::new());
+        let task = prepared.start(VecDeque::new(), None);
         let state = if template.parametrizer.is_some() {
             instances.insert_external_changed(
                 key.clone(),
@@ -1857,7 +1924,7 @@ pub(super) async fn spawn_processor_branch_task(
         &RetainedStateOpening::OnNodeExecutor,
     )
     .await?;
-    Ok(branch.start(pending_materialized))
+    Ok(branch.start(pending_materialized, None))
 }
 
 /// A processor branch built from its plan and not started yet.
@@ -1973,6 +2040,7 @@ impl PreparedProcessorBranch {
     pub(super) fn start(
         self,
         pending_materialized: VecDeque<PendingMaterializedBatch>,
+        claim_rest: Option<(BranchRestControl, BranchRestWait)>,
     ) -> ProcessorBranchTask {
         let Self {
             context,
@@ -1981,6 +2049,10 @@ impl PreparedProcessorBranch {
             incarnation,
             claimed,
         } = self;
+        let (claim_rest_control, claim_rest_wait) = match claim_rest {
+            Some((control, wait)) => (Some(control), Some(wait)),
+            None => (None, None),
+        };
         let processor = branch.owner.node.identifier.clone();
         if let Some(node) = branch.processors.get_mut(&processor) {
             node.pending_materialized = pending_materialized;
@@ -2020,8 +2092,11 @@ impl PreparedProcessorBranch {
             context,
             identity,
             branch,
-            input_rx,
-            commands,
+            BranchTaskChannels {
+                input: input_rx,
+                commands,
+                claim_rest: claim_rest_wait,
+            },
             quiesce_counters,
             snapshot_task,
         ));
@@ -2031,6 +2106,7 @@ impl PreparedProcessorBranch {
             delivery_lifetime,
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_copy: awaited_listing.map(ContinuedCopy::HeldRows),
+            claim_rest: claim_rest_control,
             claimed,
         }
     }
@@ -2087,6 +2163,22 @@ pub(super) async fn stop_processor_snapshot_task(
     }
 }
 
+/// The effective unit course while a restored misplaced branch rests awaiting confirmation that no
+/// claimant took its key over.
+fn course_with_claim_rest(course: UnitCourse, resting: bool) -> UnitCourse {
+    if !resting {
+        return course;
+    }
+    match course {
+        UnitCourse::Dropped => UnitCourse::Dropped,
+        UnitCourse::RunsOn
+        | UnitCourse::Rests
+        | UnitCourse::Replaced
+        | UnitCourse::HandedOver
+        | UnitCourse::Ends => UnitCourse::HandedOver,
+    }
+}
+
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -2098,11 +2190,15 @@ async fn run_processor_branch_task(
     context: ProcessorRuntimeContext,
     identity: ProcessorBranchRunIdentity,
     mut branch: BranchRuntime,
-    input: mpsc::Receiver<BranchTaskInput>,
-    mut commands: BranchCommands,
+    channels: BranchTaskChannels,
     quiesce_counters: Arc<NodeQuiesceCounters>,
     mut snapshot: ProcessorSnapshotTask,
 ) {
+    let BranchTaskChannels {
+        input,
+        mut commands,
+        mut claim_rest,
+    } = channels;
     let ProcessorBranchRunIdentity {
         processor,
         incarnation,
@@ -2186,10 +2282,13 @@ async fn run_processor_branch_task(
                 break;
             }
         };
+        let resting_for_claim = claim_rest.as_ref().is_some_and(BranchRestWait::is_resting);
+        let effective_course = course_with_claim_rest(course.latest(), resting_for_claim);
         if !ownership_frozen
+            && !resting_for_claim
             && (buffer_deadline_due
                 || branch
-                    .next_deadline(course.latest())
+                    .next_deadline(effective_course)
                     .is_some_and(|deadline| deadline <= now))
         {
             // What a timer releases is the unit's work from here on, unless the unit froze since the
@@ -2207,15 +2306,15 @@ async fn run_processor_branch_task(
             drop(work);
             continue;
         }
-        commands.has_no_due_timer(course.latest(), ownership_frozen);
+        commands.has_no_due_timer(effective_course, ownership_frozen || resting_for_claim);
         // Freeze rechecks are physical, so they stay a plain monotonic sleep. The branch's own
         // deadline is logical and is awaited on the domain clock below. An unfrozen branch with
         // no deadline waits only for its input and commands.
-        let awaited_branch_deadline = if ownership_frozen {
+        let awaited_branch_deadline = if ownership_frozen || resting_for_claim {
             None
         } else {
             branch
-                .next_deadline(course.latest())
+                .next_deadline(effective_course)
                 .map(|deadline| domain_clock.deadline_at(deadline))
         };
         let buffer_deadlines = if ownership_frozen {
@@ -2291,6 +2390,15 @@ async fn run_processor_branch_task(
                     });
                     quiesce_gauges.observe(&branch, &processor, course.latest());
                 }
+            }
+            () = async {
+                claim_rest
+                    .as_mut()
+                    .verified("this select branch only runs while the branch rests for a claim check")
+                    .woken()
+                    .await
+            }, if claim_rest.is_some() => {
+                claim_rest = None;
             }
             () = async {
                 awaited_listing
@@ -2402,7 +2510,10 @@ async fn run_processor_branch_task(
                 }
                 let now = flush_snapshot.now();
                 // The flush the branch owes counts as its work until it completes below.
-                let on_course = commands.acts_on(course.read());
+                let on_course = commands.acts_on(course_with_claim_rest(
+                    course.read(),
+                    claim_rest.as_ref().is_some_and(BranchRestWait::is_resting),
+                ));
                 let flushed = beside_commands!(commands, branch, now, |node| {
                     branch.force_flush_processor(node, on_course, &flush_snapshot)
                 });
@@ -2512,7 +2623,19 @@ async fn run_processor_branch_task(
     if let Some(snapshot) = &finalization_snapshot {
         // Read again: a change publishes what becomes of the unit before it stops the unit's
         // branches, and the stop can be taken before the loop saw the course.
-        branch.force_flush(course.read(), snapshot).await;
+        //
+        // A frozen holder that releases a key (or a resting misplaced branch handed off before its
+        // wake) leaves due results in its state for the claimant: the frozen holder must neither
+        // emit on the old partition nor overwrite an unfetched handoff capture.
+        let resting_for_claim = claim_rest.as_ref().is_some_and(BranchRestWait::is_resting);
+        let final_course = if matches!(stop_mode, Some(ProcessorBranchStopMode::Handoff(_)))
+            && (ownership_freeze.observe().is_frozen() || resting_for_claim)
+        {
+            UnitCourse::HandedOver
+        } else {
+            course_with_claim_rest(course.read(), resting_for_claim)
+        };
+        branch.force_flush(final_course, snapshot).await;
     }
     if let Some(ProcessorBranchStopMode::Evict | ProcessorBranchStopMode::Forget) = &stop_mode {
         branch.evict().await;

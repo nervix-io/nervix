@@ -986,7 +986,42 @@ impl Runtime {
             PartitionTransitionRequest::Forget { subject, keys } => {
                 self.answer_partition_forget(&subject, keys).await
             }
+            PartitionTransitionRequest::ClaimStatus {
+                subject,
+                fingerprints,
+            } => {
+                self.answer_partition_claim_status(&subject, fingerprints)
+                    .await
+            }
         }
+    }
+
+    /// Asks the claimant processor unit `subject.claimant` through its non-blocking read channel
+    /// whether it holds or is claiming each key fingerprint.
+    async fn answer_partition_claim_status(
+        &self,
+        subject: &PartitionClaimSubject,
+        fingerprints: Vec<BranchKeyFingerprint>,
+    ) -> Result<PartitionTransitionAnswer, RemoteOperationFailure> {
+        let reads = self.processor_unit(subject, subject.claimant, |task| task.reads.clone())?;
+        let (response, answer) = oneshot::channel();
+        if reads
+            .send(
+                super::processor_branch_task::ProcessorUnitRead::CheckTakenOver {
+                    epoch: subject.epoch,
+                    fingerprints,
+                    response,
+                },
+            )
+            .await
+            .is_err()
+        {
+            return Err(RemoteOperationFailure::not_ready(subject.operation()));
+        }
+        let Ok(result) = answer.await else {
+            return Err(RemoteOperationFailure::not_ready(subject.operation()));
+        };
+        Ok(PartitionTransitionAnswer::ClaimStatus(result?))
     }
 
     /// Hands the release of one key to the owner of the holding unit `subject` names: the partition

@@ -356,6 +356,13 @@
           "run": ["moved-timers", "--nodes", "3"]
         },
         {
+          "id": "claimed-timers",
+          "shard": 6,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of a second partial window result after a key changed partition while its old partition moved; budget estimated before the first CI measurement",
+          "run": ["claimed-timers", "--nodes", "3"]
+        },
+        {
           "id": "paused-subscriber",
           "shard": 6,
           "budget_minutes": 12,

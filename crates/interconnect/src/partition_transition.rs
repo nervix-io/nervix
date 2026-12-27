@@ -160,6 +160,20 @@ pub struct UnitPartitionHoldings {
     pub counts: UnitPartitionCounts,
 }
 
+/// Whether a claimant unit has taken over a key that a moved holding unit still restored.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum PartitionKeyTakeover {
+    /// The claimant holds the key's branch, so the holding unit's restored copy stays quiet until
+    /// the claimant's forget drops it.
+    Taken,
+    /// The claimant is still claiming the key, so the holding unit keeps resting the branch and
+    /// asks again once the claimant's holdings change.
+    Claiming,
+    /// The claimant neither holds nor claims the key, so the holding unit's restored branch may
+    /// wake and run its timers.
+    Absent,
+}
+
 /// What one unit's owner is asked about the keys it holds for another unit during a parametrizer's
 /// partition transition. What the units hold, and what waits for the answer, decide the request it
 /// travels as: a [`BranchClaimRequest`], a [`StateClaimRequest`], a [`ProcessorClaimRequest`] or a
@@ -193,6 +207,13 @@ pub enum PartitionTransitionRequest {
         subject: PartitionClaimSubject,
         after: Option<BranchKeyFingerprint>,
     },
+    /// Ask the claimant unit named by `subject.claimant` whether it has taken over each key in
+    /// `fingerprints`, so a moved holding unit knows whether a restored misplaced branch may wake
+    /// its timers or must stay resting until forgotten.
+    ClaimStatus {
+        subject: PartitionClaimSubject,
+        fingerprints: Vec<BranchKeyFingerprint>,
+    },
 }
 
 impl PartitionTransitionRequest {
@@ -205,7 +226,8 @@ impl PartitionTransitionRequest {
             Self::Locate { subject, .. }
             | Self::Release { subject, .. }
             | Self::Forget { subject, .. }
-            | Self::CatalogShard { subject, .. } => subject,
+            | Self::CatalogShard { subject, .. }
+            | Self::ClaimStatus { subject, .. } => subject,
         }
     }
 }
@@ -266,6 +288,9 @@ pub enum PartitionTransitionAnswer {
     /// The holding unit gave up every key the forget named, and its node has stored that.
     Forgotten,
     CatalogShard(PartitionCatalogShard),
+    /// For each fingerprint in the `ClaimStatus` request, in the same order, whether the claimant
+    /// has taken the key over, is still claiming it, or does not hold it.
+    ClaimStatus(Vec<PartitionKeyTakeover>),
 }
 
 /// The admitted origin of a retained copy, used to select the newest installed claimant when
@@ -596,6 +621,14 @@ mod properties {
                     subject: self.subject(),
                     after: Some(fingerprint),
                 },
+                PartitionTransitionRequest::ClaimStatus {
+                    subject: self.subject(),
+                    fingerprints: self
+                        .named_keys()
+                        .into_iter()
+                        .map(|named| named.fingerprint)
+                        .collect(),
+                },
             ]
         }
 
@@ -705,6 +738,11 @@ mod properties {
                         next,
                     },
                 )),
+                Ok(PartitionTransitionAnswer::ClaimStatus(vec![
+                    PartitionKeyTakeover::Taken,
+                    PartitionKeyTakeover::Claiming,
+                    PartitionKeyTakeover::Absent,
+                ])),
                 Err(self.refusal()),
                 Err(RemoteOperationFailure::not_ready(
                     RemoteOperationSubject::moving_unit(

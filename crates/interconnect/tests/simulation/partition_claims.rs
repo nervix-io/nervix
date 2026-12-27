@@ -297,6 +297,13 @@ fn claim_through_hold_and_partition(run: ScenarioRun) -> Result<(), SimulationEr
                                                 },
                                             )
                                         }
+                                        PartitionTransitionRequest::ClaimStatus {
+                                            fingerprints,
+                                            ..
+                                        } => PartitionTransitionAnswer::ClaimStatus(vec![
+                                            nervix_interconnect::PartitionKeyTakeover::Absent;
+                                            fingerprints.len()
+                                        ]),
                                     };
                                     PartitionTransitionResponse { result: Ok(answer) }
                                 }

@@ -60,6 +60,7 @@ Usage:
   just chaos run resumed-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run relocated-chain --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-timers --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run claimed-timers --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run observed-handoff --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-partition --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-rows --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -323,6 +324,9 @@ relocated-chain  Planned moves while readings are on their way to a window: a co
                  flood, judged by the exact result ledger of each window (three-node)
 moved-timers  Planned moves of a window while its results fall due, one after another, judged by an
               exact result ledger: each result once, whichever server sends it (three-node)
+claimed-timers  Keys changing partition while their old window partitions move to another server
+                over shaped links, judged by an exact result ledger: each combined window once,
+                zero stale partial results, and every silent branch still emitting (three-node)
 observed-handoff  A committed change that moves a running Kafka reader to other nodes over slow links
                   while the leader observes the reader's topic again, judged by an exact delivery
                   ledger (three-node)
@@ -463,7 +467,7 @@ case "${command_name}" in
                 | held-rows | resumed-owner | backup-moving-keys)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            moved-timers)
+            moved-timers | claimed-timers)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             *)

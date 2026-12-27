@@ -118,6 +118,8 @@ struct AskedLists {
 pub(super) struct FinishedRestore {
     /// Whether any branch continued from a copy whose rows the list decides about.
     pub(super) copies_await_list: bool,
+    /// Whether any restored misplaced branch started resting until its claimant confirms takeover.
+    pub(super) has_resting_misplaced: bool,
     /// Whether the lists this node knows may decide about the restored branches.
     pub(super) confirmation: ListConfirmation,
 }
@@ -162,6 +164,8 @@ struct InstalledBranches {
     /// Whether any of them continued from a copy whose rows the partition's list of branches
     /// decides about: a window's running copy, or the rows a reorderer held.
     copies_await_list: bool,
+    /// Whether any restored misplaced branch started resting until its claimant confirms takeover.
+    has_resting_misplaced: bool,
 }
 
 impl PendingProcessorBranchRestore {
@@ -423,12 +427,14 @@ impl PendingProcessorBranchRestore {
         let Some(built) = built else {
             return Ok(FinishedRestore {
                 copies_await_list: false,
+                has_resting_misplaced: false,
                 confirmation,
             });
         };
         let InstalledBranches {
             offered,
             copies_await_list,
+            has_resting_misplaced,
         } = built.start(context, template, instances, &mut self.source);
         // The restored lifecycle is the one this node last persisted or had transferred to it, so
         // the task writes it again only once it changes. One that the unit's replicas may not have
@@ -438,6 +444,7 @@ impl PendingProcessorBranchRestore {
         }
         Ok(FinishedRestore {
             copies_await_list,
+            has_resting_misplaced,
             confirmation,
         })
     }
@@ -622,6 +629,7 @@ impl BuiltBranches {
         // and a reorderer every branch that continued with the rows of its copy.
         let mut recoveries = WindowRecoveries::default();
         let mut continued_with_rows = 0_usize;
+        let mut has_resting_misplaced = false;
         for mut built in branches {
             let continued_from = built.branch.take_window_recovery(template);
             if let Some(published_at) = continued_from {
@@ -637,7 +645,22 @@ impl BuiltBranches {
                 }
                 None => VecDeque::new(),
             };
-            let mut task = built.branch.start(pending_materialized);
+            // A restored branch whose key belongs to another partition under an open transition
+            // may already have been released to that partition after this unit's state was
+            // captured. Keep its timers resting until that partition confirms it did not take the
+            // key over.
+            let rest = template
+                .partition_transition
+                .as_ref()
+                .filter(|transition| {
+                    template.owner.node.kind.starts_results_in_time()
+                        && transition.misplaces(&built.lifetime.key)
+                })
+                .map(|_| super::branch_listing::branch_rest());
+            if rest.is_some() {
+                has_resting_misplaced = true;
+            }
+            let mut task = built.branch.start(pending_materialized, rest);
             if continued_from.is_some() {
                 task.continued_copy = Some(ContinuedCopy::window());
             } else if task.continued_copy.is_some() {
@@ -677,6 +700,7 @@ impl BuiltBranches {
         InstalledBranches {
             offered,
             copies_await_list: recoveries.any() || continued_with_rows > 0,
+            has_resting_misplaced,
         }
     }
 }

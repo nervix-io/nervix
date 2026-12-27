@@ -1184,6 +1184,49 @@ impl Runtime {
         })
     }
 
+    /// The current-count partitions of `parametrizer` other than `transition.unit` whose published
+    /// view holds `key` in `incarnation`, or `None` if any view is not yet known. Used when an
+    /// inherited partition's moved holding unit checks whether another partition claimed a
+    /// restored branch.
+    pub(super) fn branch_partition_views_claimants_for_incarnation(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        transition: &UnitPartitionTransition,
+        key: &BranchKey,
+        incarnation: u64,
+    ) -> Option<Vec<Unit>> {
+        let units = transition.current.units();
+        if units.is_empty() {
+            return None;
+        }
+        let mut claimants = Vec::new();
+        for unit in units {
+            if unit == transition.unit {
+                continue;
+            }
+            let subject = BranchPartitionSubject {
+                domain: domain.clone(),
+                parametrizer: parametrizer.clone(),
+                unit,
+                epoch: transition.epoch,
+            };
+            let service = self.branch_partition_service(&subject).ok()?;
+            let owner = self.branch_partition_owner(&subject).ok()?;
+            let view = service.view.load();
+            if view.owner.as_ref() != Some(&owner) {
+                return None;
+            }
+            if view
+                .entry(key)
+                .is_some_and(|entry| entry.incarnation == incarnation)
+            {
+                claimants.push(unit);
+            }
+        }
+        Some(claimants)
+    }
+
     /// Whether a published view of `parametrizer` under `transition` holds `key`'s branch in any
     /// incarnation, read as [`Self::branch_partition_views_hold_incarnation`] reads them. A
     /// materialized relay unit that holds a moved key's row deletes it only once no view does.
@@ -1672,23 +1715,39 @@ impl Runtime {
         let place_started =
             matches!(&request, BranchOwnershipRequest::Place { .. }).then(Instant::now);
         let owner = self.branch_partition_owner(subject)?;
-        let dispatcher = self
-            .inner
-            .remote_dispatcher
-            .load_full()
-            .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))?;
-        let owner_local = dispatcher.local_node_id() == &owner;
-        let result = if owner_local {
-            self.answer_branch_ownership(dispatcher.local_node_id(), request)
-                .await
-                .map_err(BranchOwnershipError::Refused)
-        } else {
-            dispatcher
-                .request(&owner, request)
-                .await
-                .change_context(BranchOwnershipError::Request)?
-                .result
-                .map_err(BranchOwnershipError::from)
+        let (owner_local, result) = match self.inner.remote_dispatcher.load_full() {
+            Some(dispatcher) if dispatcher.local_node_id() != &owner => (
+                false,
+                dispatcher
+                    .request(&owner, request)
+                    .await
+                    .change_context(BranchOwnershipError::Request)?
+                    .result
+                    .map_err(BranchOwnershipError::from),
+            ),
+            Some(dispatcher) => (
+                true,
+                self.answer_branch_ownership(dispatcher.local_node_id(), request)
+                    .await
+                    .map_err(BranchOwnershipError::Refused),
+            ),
+            None => {
+                let service = self.branch_partition_service(subject)?;
+                let has_local_owner = nervix_primitives::expect_lint!(
+                    nervix::sync_acquisition,
+                    "one short check sees whether a standalone runtime owns this partition locally",
+                    service.owner.lock().await.is_some()
+                );
+                if !has_local_owner {
+                    return Err(Report::new(BranchOwnershipError::Unavailable));
+                }
+                (
+                    true,
+                    self.answer_branch_ownership(&owner, request)
+                        .await
+                        .map_err(BranchOwnershipError::Refused),
+                )
+            }
         };
         let answer = result.map_err(Report::new);
         if let (Some(started), Ok(_)) = (place_started, &answer) {

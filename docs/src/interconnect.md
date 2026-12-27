@@ -836,7 +836,8 @@ receives with that limit, and the dataflow node status that says whether an emit
 failure is a misconfiguration and how long remains before it gives up its oldest retried unit,
 the partition-transition holdings question and its answer with each unit's held, claiming, waiting
 and claimed key counts, the four claim requests of a partition transition with the release of one
-key and the forget of several, the [joint streams](#joint-streams) that two of them travel on, with
+key, the forget of several, and the `ClaimStatus` takeover check (`PartitionKeyTakeover::Taken`,
+`Claiming`, or `Absent`) answered from a claimant unit's reads channel, the [joint streams](#joint-streams) that two of them travel on, with
 their numbered requests, withdrawals and answers, the `branch_publication` request with the revision
 a change follows and its answer with the revision a follower holds, the question by which a follower
 has its branch table confirmed, with the revision it holds, and the [drain

@@ -145,7 +145,10 @@ impl ClaimProgress {
             Self::Built { install, .. } => {
                 install.offer.as_ref().map(|offer| (offer, &install.key))
             }
-            Self::CatalogRead(_) | Self::Recorded { .. } | Self::Forgotten { .. } => None,
+            Self::CatalogRead(_)
+            | Self::Recorded { .. }
+            | Self::Forgotten { .. }
+            | Self::CheckedTakeover { .. } => None,
         }
     }
 }
@@ -369,7 +372,8 @@ impl ProcessorPartitionMoves {
             }
             ClaimProgress::CatalogRead(_)
             | ClaimProgress::Recorded { .. }
-            | ClaimProgress::Forgotten { .. } => return Some(claim),
+            | ClaimProgress::Forgotten { .. }
+            | ClaimProgress::CheckedTakeover { .. } => return Some(claim),
         };
         if !self.claimant.is_parked(&key) {
             self.claimant.abandon_offered(&key);

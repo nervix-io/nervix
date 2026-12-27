@@ -125,6 +125,7 @@ fn held_branch() -> HeldBranch {
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_copy: None,
             claimed: None,
+            claim_rest: None,
         },
         took,
         told_to_stop,
