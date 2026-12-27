@@ -36,7 +36,10 @@ use nervix_primitives::{
 };
 
 use super::*;
-use crate::runtime::{materialized_snapshot::MaterializedGeneration, test_fixtures::FreezingMove};
+use crate::runtime::{
+    materialized_snapshot::MaterializedGeneration,
+    test_fixtures::{FreezingMove, publish_unit_state_identity},
+};
 
 const MODEL_TASK_JOINS: &str =
     "Shuttle fails the whole execution when a model task panics, so no join observes one";
@@ -227,6 +230,13 @@ impl RunningHolder {
             &domain,
             test_execution_revision(&domain, Vec::new()),
             DomainRoutingSnapshot::default(),
+        );
+        publish_unit_state_identity(
+            &runtime,
+            DomainNodeUnitRef::new(
+                NodeRef::new(ModelKind::Relay, &spec.relay).in_domain(&domain),
+                spec.unit,
+            ),
         );
         // The writer listens before the unit that asks for saves starts, as a node's does.
         let mut requested = persistence.requested_saves();

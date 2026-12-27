@@ -1168,12 +1168,16 @@ impl Runtime {
                 })
                 .await?;
                 let revision = stored.revision();
-                if !stored.reached().await {
+                if self.inner.state_store.is_some() && !stored.reached().await {
                     return Err(RemoteOperationFailure::not_ready(subject.operation()));
                 }
-                let held = self
-                    .wait_for_holder_replicas(subject.operation(), placement, revision)
-                    .await?;
+                let held = match placement {
+                    Some(placement) => {
+                        self.wait_for_holder_replicas(subject.operation(), placement, revision)
+                            .await?
+                    }
+                    None => HeldBy::Nobody,
+                };
                 let (response, answered) = oneshot::channel();
                 commands
                     .send(RelayStateCommand::ForgetReplicated {
@@ -1204,7 +1208,7 @@ impl Runtime {
                 for stored in forgotten {
                     nervix_primitives::task::consume_budget().await;
                     let waiting_for = stored.revision();
-                    if !stored.reached().await {
+                    if self.inner.state_store.is_some() && !stored.reached().await {
                         return Err(RemoteOperationFailure::not_ready(subject.operation()));
                     }
                     revision = Some(match revision {
@@ -1213,9 +1217,13 @@ impl Runtime {
                     });
                 }
                 if let Some(revision) = revision {
-                    let held = self
-                        .wait_for_holder_replicas(subject.operation(), placement, revision)
-                        .await?;
+                    let held = match placement {
+                        Some(placement) => {
+                            self.wait_for_holder_replicas(subject.operation(), placement, revision)
+                                .await?
+                        }
+                        None => HeldBy::Nobody,
+                    };
                     let (response, answered) = oneshot::channel();
                     holder
                         .hand(ProcessorNodeCommand::PartitionForgetReplicated {
@@ -1239,16 +1247,21 @@ impl Runtime {
         &self,
         subject: &PartitionClaimSubject,
         kind: RuntimeStateKind,
-    ) -> Result<RuntimeStatePlacement, RemoteOperationFailure> {
-        self.run_state_placement_for_unit(
-            &subject.domain,
-            kind,
-            subject.entity.kind,
-            subject.entity.identifier.clone(),
-            subject.holder,
-            None,
-        )
-        .map_err(|_| RemoteOperationFailure::not_ready(subject.operation()))
+    ) -> Result<Option<RuntimeStatePlacement>, RemoteOperationFailure> {
+        if self.inner.state_store.is_none() {
+            return Ok(None);
+        }
+        let placement = self
+            .run_state_placement_for_unit(
+                &subject.domain,
+                kind,
+                subject.entity.kind,
+                subject.entity.identifier.clone(),
+                subject.holder,
+                None,
+            )
+            .map_err(|_| RemoteOperationFailure::not_ready(subject.operation()))?;
+        Ok(Some(placement))
     }
 
     /// Wait until the holder's assigned replicas confirm a state without the forgotten keys.

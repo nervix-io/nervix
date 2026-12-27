@@ -20,12 +20,12 @@
 use nervix_interconnect::KeyTakeover;
 
 use super::*;
-use crate::runtime::RuntimeStatePlacement;
+use crate::runtime::{RuntimeStatePlacement, state_replication::HeldBy};
 
 /// The registry revision in which this partition no longer holds a claimed branch, and the owner
 /// run that saved it. The request waits for its replicas after releasing the partition's lock.
 pub(super) struct ForgottenPartition {
-    placement: RuntimeStatePlacement,
+    placement: Option<RuntimeStatePlacement>,
     revision: u64,
     start: HolderStart,
 }
@@ -35,10 +35,10 @@ impl Runtime {
     /// `claimant`, once that one has the branch. A record of the key waits here meanwhile.
     ///
     /// The external partition an inherited key left can hold older records of it, and its reader
-    /// hands out one record after another. The claimant has the copy forgotten only once its
-    /// replicas have the branch. The record, and all that its reader has behind it, does not wait
-    /// for that. While either partition rests for a move, whoever has the record waits for the end
-    /// of that move.
+    /// hands out one record after another. Once the claimant stored the branch, this partition
+    /// removes its local copy so the record can continue. It keeps the removal in its published
+    /// holdings until its assigned replicas confirm it and the claimant's later forget settles.
+    /// While either partition rests for a move, whoever has the record waits for that move to end.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -56,14 +56,8 @@ impl Runtime {
             .await?;
         match self.partition_owner_readiness(service).await {
             OwnerReadiness::Decides(mut owner) => {
-                let forgotten = if owner.given_to(key) == Some(claimant) {
-                    Some(self.forget_moved_key(service, &mut owner, key).await?)
-                } else {
-                    None
-                };
-                drop(owner);
-                if let Some(forgotten) = forgotten {
-                    self.confirm_parametrizer_forget(service, forgotten).await?;
+                if owner.given_to(key) == Some(claimant) {
+                    self.forget_moved_key(service, &mut owner, key).await?;
                 }
                 Ok(())
             }
@@ -138,12 +132,19 @@ impl Runtime {
             self.settle_claim_step(service, owner, change.as_ref())
                 .await?;
         }
-        let mut placement = self
-            .partition_registry_placement(subject)
-            .map_err(|_| RemoteOperationFailure::not_ready(subject_failure(subject)))?;
-        placement.checkpoint_lineage = owner.checkpoint_lineage.clone();
+        let placement = if self.inner.state_store.is_some() {
+            let mut placement = self
+                .partition_registry_placement(subject)
+                .map_err(|_| RemoteOperationFailure::not_ready(subject_failure(subject)))?;
+            placement.checkpoint_lineage = owner.checkpoint_lineage.clone();
+            Some(placement)
+        } else {
+            None
+        };
         let revision = owner.registry.version();
-        self.announce_stored_checkpoint(&placement, revision);
+        if let Some(placement) = placement.as_ref() {
+            self.announce_stored_checkpoint(placement, revision);
+        }
         let Some(transition) = owner.transition.as_ref() else {
             return Err(RemoteOperationFailure::not_ready(subject_failure(subject)));
         };
@@ -171,9 +172,13 @@ impl Runtime {
         forgotten: ForgottenPartition,
     ) -> Result<(), RemoteOperationFailure> {
         let subject = subject_failure(&service.subject);
-        let held = self
-            .wait_for_holder_replicas(subject.clone(), forgotten.placement, forgotten.revision)
-            .await?;
+        let held = match forgotten.placement {
+            Some(placement) => {
+                self.wait_for_holder_replicas(subject.clone(), placement, forgotten.revision)
+                    .await?
+            }
+            None => HeldBy::Nobody,
+        };
         let mut installed = service.owner.lock().await;
         let Some(owner) = installed.as_mut() else {
             return Err(RemoteOperationFailure::not_ready(subject));

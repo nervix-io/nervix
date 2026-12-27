@@ -328,6 +328,22 @@ impl RepartitionedUnit {
     /// through `commands`.
     fn run_beside(&self, unit: Unit, commands: mpsc::Sender<ProcessorNodeCommand>) {
         let node = self.fixture.template.owner.node.clone();
+        assert_ne!(
+            unit, self.transition.unit,
+            "the fixture already placed its own unit"
+        );
+        let local = named::<ClusterNodeName>("node-1");
+        self.runtime.publish_unit_state_assignment(
+            DomainNodeUnitRef::new(node.clone().in_domain(&self.domain), unit),
+            unit_state_assignment(
+                Some(CheckpointOwners {
+                    primary: Some(local.clone()),
+                    executors: BTreeSet::from([local]),
+                    replicas: BTreeSet::new(),
+                }),
+                nervix_models::CheckpointLineage::new(0),
+            ),
+        );
         self.runtime
             .inner
             .executions

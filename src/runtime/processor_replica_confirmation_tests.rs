@@ -147,7 +147,8 @@ fn owned_by(owner: &str, replicas: &[&str]) -> CheckpointOwners {
 /// A unit that holds keys the claimant takes over, on the claimant's node. It only takes what it is
 /// asked. What a release brought its test reports itself.
 struct AskedHolder {
-    commands: mpsc::Receiver<ProcessorNodeCommand>,
+    commands: mpsc::Receiver<HolderKeyRequest>,
+    _forwarder: nervix_primitives::task::JoinHandle<()>,
 }
 
 impl AskedHolder {
@@ -159,9 +160,31 @@ impl AskedHolder {
 
     /// The same for the unit `holder`.
     fn at(claimant: &RepartitionedUnit, holder: Unit) -> Self {
-        let (sender, commands) = mpsc::channel(8);
+        let (sender, mut incoming) = mpsc::channel(8);
+        let (observed, commands) = mpsc::channel(8);
         claimant.run_beside(holder, sender);
-        Self { commands }
+        let forwarder = nervix_primitives::task::spawn(async move {
+            while let Some(command) = incoming.recv().await {
+                nervix_primitives::task::consume_budget().await;
+                match command {
+                    ProcessorNodeCommand::PartitionKey(request) => {
+                        if observed.send(request).await.is_err() {
+                            break;
+                        }
+                    }
+                    ProcessorNodeCommand::PartitionForgetReplicated { response, .. } => {
+                        if response.send(true).is_err() {
+                            break;
+                        }
+                    }
+                    _ => panic!("a holder is asked for claim steps alone"),
+                }
+            }
+        });
+        Self {
+            commands,
+            _forwarder: forwarder,
+        }
     }
 
     /// The next step the holder is asked for, and the key it is for.
@@ -171,9 +194,7 @@ impl AskedHolder {
             .recv()
             .await
             .expect("the holder runs as long as the test");
-        let ProcessorNodeCommand::PartitionKey(HolderKeyRequest { key, step, .. }) = asked else {
-            panic!("a holder is asked for the steps of a claim alone");
-        };
+        let HolderKeyRequest { key, step, .. } = asked;
         (key.expect("the fixture's branches have keys"), step)
     }
 

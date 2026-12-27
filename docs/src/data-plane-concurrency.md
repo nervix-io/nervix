@@ -2982,7 +2982,8 @@ replica's highest revision or is its first, and the replicas counted as holding 
 revision, and those still awaited, are exactly the selected ones whose highest report meets it or
 does not. They cover the reports the ledger receives, not their arrival or the storage of the
 checkpoints they name. Three operations wait for replicas: a Kafka offset commit, [a claimant
-before it asks the former holder to forget a key](#a-forget-waits-for-the-claimants-replicas), and
+before it asks the former holder to forget a key](#a-forget-waits-for-the-claimants-replicas) when
+the holder has no input waiting for that key, and
 [that holder before it reports the forget settled](#confirming-a-forget). Each registers for the
 next report before it reads the progress, so a report that lands between the read and the wait
 still wakes it immediately. No record waits until a replica has a branch's state, and no save of
@@ -4467,7 +4468,12 @@ it in. Its key is `(domain, entity, epoch, branch key)`.
    the relay's schema, installs it in its state task before anything else of the key, and applies
    the parked batches in arrival order, keeping each key's latest record by timestamp.
 4. Only then does the claimant ask the holder to forget the key, and only once [its own replicas
-   have the key](#a-forget-waits-for-the-claimants-replicas) as well. A processor claimant begins to wait for them once its lifecycle is persisted, a
+   have the key](#a-forget-waits-for-the-claimants-replicas) as well, except when [the holder's own
+   input waits](#records-of-one-key-in-two-partitions). That input cannot hold up later records on
+   its transport partition while a claimant replica is unavailable: the claimant asks once its own
+   node stored the key. The holder keeps the removal in its published holdings until its assigned
+   replicas store it, while the older record continues after the holder saves the local removal.
+   A processor claimant begins to wait for its replicas once its lifecycle is persisted, a
    materialized claimant once they were offered a revision of its state that holds the row, which
    its node has stored by then. The materialized state announces every raise of what is stored and
    of what was offered, and a state task with a claimed row not yet offered wakes on it, so the
@@ -4687,10 +4693,12 @@ its ordinary steps, and the parked input runs once the holder has forgotten the 
   its answer but the task that sent it. The holder sends it again when the claimant's node ends or the
   unit moves to another one. Any number of them has the key claimed once. A claimant that has the key
   already asks for the forget once more.
-- **The claimant's save.** The holder forgets a row only once the claimant's replicas confirmed it,
-  which otherwise takes until the claimant's next regular save and replication. While a holder's
-  input waits, the claimant has its checkpoint writer save and offer the row at once. The holder
-  keeps that input waiting until its own replicas confirm the later removal.
+- **The claimant's save.** In an ordinary claim, the holder forgets a row only once the claimant's
+  replicas confirmed it, which otherwise takes until the claimant's next regular save and
+  replication. While a holder's input waits, the claimant asks its checkpoint writer to save and
+  offer the row promptly, then asks for the forget once its own node stored the row. The holder's
+  published holdings keep the removed key pending until its assigned replicas confirm the later
+  removal; the older input can continue after the local save.
 - **The forget.** A processor's unit that parks as much input as it may takes no more, and the
   processor before it then finds no room. So while a holder's input waits, the claimant's forgets
   travel [with the releases](interconnect.md#traffic-and-resource-isolation) and wait behind none

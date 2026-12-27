@@ -2657,12 +2657,19 @@ mod tests {
             .forget(epoch, &[&beta])
             .await
             .assured("the holder forgets the row its claimant installed");
+        let forgotten_revision = forgotten.revision();
         assert!(
             forgotten.reached().await,
             "no row outlives the process of a node without a state store, so nothing waits there"
         );
         assert!(holder.state.read().record(&beta).is_none());
         assert!(!holder.state.read().holds_row(&beta));
+        assert_eq!(
+            holder.pending(),
+            1,
+            "the holder still publishes the key until the forget is confirmed"
+        );
+        holder.moves.confirm_forgotten(forgotten_revision);
         assert_eq!(
             holder.pending(),
             0,

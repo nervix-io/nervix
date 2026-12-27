@@ -590,17 +590,20 @@ Keys then move one at a time, when they are needed:
   it. Then it runs the waiting records in arrival order. Until that save the holder's copy is the
   one a crash goes back to, and after it the claimant's is, so a server of either side that crashes
   and starts again loses nothing.
-- The holder keeps its copy until every replica of the claimant has the key too, which takes a
-  second or two with the default settings and holds up no record. Only then does the claimant tell
-  the holder to **forget** the key. So the key also survives when the claimant's server is lost for
-  good right after the move. A graph node that has a key's state already keeps it as well when only
-  the server of the key's parametrizer partition is lost: the partition takes the key over again
-  from its former partition. The holder confirms that it forgot the key only once it has saved that
-  as well, so its server never comes back with an outdated copy that nobody asks for any more. The
-  copies other nodes keep for the holder go with its next regular save, as when any other branch
-  ends, and not with the save the confirmation waits for. A holder that is itself being moved to
-  another node forgets no key until that move is over. Release and forget can be repeated. A forget
-  that comes late leaves a key that an older record has brought back to its former unit since.
+- In an ordinary claim, the holder keeps its copy until every replica of the claimant has the key
+  too, which takes a second or two with the default settings and holds up no record. If an older
+  record waits in the holder after a transport partition grew, the claimant asks once its own node
+  stored the key so that record and the ones behind it can continue. Then the claimant tells the
+  holder to **forget** the key. In an ordinary claim, the key also survives when the claimant's
+  server is lost for good right after the move. A graph node that has a key's state already keeps
+  it as well when only the server of the key's parametrizer partition is lost: the partition takes
+  the key over again from its former partition. The holder confirms that it forgot the key only
+  once its own node and assigned replicas have stored the removal, so a promoted replica never
+  resumes an outdated copy that nobody asks for any more. The holder offers that removal promptly,
+  before its next regular save. A holder that is itself being moved to another node forgets no key
+  until that move is over.
+  Release and forget can be repeated. A forget that comes late leaves a key that an older record
+  has brought back to its former unit since.
 - After a topic grew, older records of a key can still arrive in its former partition while newer ones
   already go to another. The first record that either partition reads decides where the key's branch
   goes on. If it is a newer one, the branch moves with its state, and an older record begins a branch

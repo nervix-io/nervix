@@ -1513,6 +1513,16 @@ impl Runtime {
         awaited_by: ForgetAwaitedBy,
         ended: &CancellationToken,
     ) -> Option<error_stack::Result<(), PartitionClaimError>> {
+        if awaited_by == ForgetAwaitedBy::HolderInput {
+            // An older record of a grown topic waits in the holder until the holder drops this
+            // copy, and holds up everything behind it on that external partition. The claimant's
+            // own node has stored the key by now. The holder confirms its removal only after its
+            // own assigned replicas stored it, so this step waits for no claimant replica.
+            return self
+                .forget_held_keys(subject, page, &HeldBy::Nobody, awaited_by, ended)
+                .await
+                .map(|result| result.map(|_| ()));
+        }
         loop {
             nervix_primitives::task::consume_budget().await;
             let held = self

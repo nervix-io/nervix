@@ -4,12 +4,12 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Tests of a unit that both partition counts of a change schedule, so it takes rows
-//!   over while it gives others away: a claimed row stays with its holder until the unit's replicas
-//!   were offered it, even when a save made for a forget has stored it already, and until each of
-//!   them confirmed that it has the row; a row that a restarted unit claims again is safe at once
+//!   over while it gives others away: a forget promptly offers the remaining rows to replicas,
+//!   and a claimed row stays with its holder until each replica confirmed that it has the row;
+//!   a row that a restarted unit claims again is safe at once
 //!   where the unit has no replicas, after what the unit restored was offered where a save may have
 //!   kept that from them; a holder that waits for the unit to take a row over has the replicas
-//!   offered the row at once, unless the unit gave another one away that they have yet to hear of;
+//!   offered the row at once, including when the unit just gave another one away;
 //!   and a copy of the unit's node keeps it from taking rows over, but not from confirming what
 //!   others had it forget.
 //! - **Depends on.** The relay state task, its partition moves, the relay's checkpoint writer and
@@ -398,11 +398,11 @@ impl ChangingUnit {
     }
 }
 
-/// The save that lets the unit confirm that it forgot `delta` stores `zeta` as well. The unit's
-/// replicas hear of neither before the next regular save, so until then the copies `zeta`'s holder
-/// and the holder's replicas keep are the only ones beside this node's.
+/// Forgetting `delta` saves and offers the unit's remaining row of `zeta` at once. With no
+/// assigned replica to wait for, `zeta`'s holder can then forget its copy before the next regular
+/// save.
 #[nervix_primitives::test]
-async fn a_claimed_row_stays_with_its_holder_until_the_replicas_were_offered_it() {
+async fn a_forget_offers_another_claimed_row_before_the_next_regular_save() {
     let relay = ChangingRelay::new().await;
     let _bystander = relay.start(BYSTANDER, &[]).await;
     let holder = relay.start(HOLDER, &["zeta"]).await;
@@ -410,12 +410,6 @@ async fn a_claimed_row_stays_with_its_holder_until_the_replicas_were_offered_it(
     both.until_held("zeta").await;
 
     relay.forget(BOTH, NEWCOMER, "delta").await;
-    holder
-        .still_holds("zeta", "the claimant's replicas have not heard of the row")
-        .await;
-    assert_eq!(both.offers.newest(), None);
-
-    both.writer.write_last();
     holder.until_forgotten("zeta").await;
     assert_eq!(both.offers.newest(), Some(both.read.current_lsm()));
 }
@@ -488,11 +482,10 @@ async fn a_claimed_row_is_offered_and_forgotten_at_once_when_its_holder_waits_fo
     assert_eq!(both.offers.newest(), Some(both.read.current_lsm()));
 }
 
-/// The same demand changes nothing while the unit's replicas have yet to hear that it gave `delta`
-/// away. The unit that took `delta` over may be the only one that has the row beside these replicas,
-/// so they are offered `zeta` with the next regular save.
+/// A demand for `zeta` can settle after this unit gave `delta` away: that forget promptly offered
+/// the saved state of the unit, including `zeta`, before the next regular save.
 #[nervix_primitives::test]
-async fn a_demanded_row_is_not_offered_ahead_of_time_with_one_that_was_given_away() {
+async fn a_demanded_row_is_offered_after_another_row_was_forgotten() {
     let relay = ChangingRelay::new().await;
     let _bystander = relay.start(BYSTANDER, &[]).await;
     let holder = relay.start(HOLDER, &["zeta"]).await;
@@ -501,14 +494,6 @@ async fn a_demanded_row_is_not_offered_ahead_of_time_with_one_that_was_given_awa
     relay.forget(BOTH, NEWCOMER, "delta").await;
 
     relay.demand(HOLDER, BOTH, "zeta");
-    let forgotten = timeout(NOTHING_ASKED, holder.until_forgotten("zeta")).await;
-    assert!(
-        forgotten.is_err(),
-        "the holder was asked to forget a row the claimant's replicas have not heard of"
-    );
-    assert_eq!(both.offers.newest(), None);
-
-    both.writer.write_last();
     holder.until_forgotten("zeta").await;
     assert_eq!(both.offers.newest(), Some(both.read.current_lsm()));
 }

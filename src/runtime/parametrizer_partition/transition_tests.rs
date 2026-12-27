@@ -1568,11 +1568,11 @@ async fn a_branch_taken_over_outlives_its_ttl_until_its_former_partition_forgot_
     .await;
 }
 
-/// The former partition can forget a branch while its answer is lost. Nothing is left to move then,
-/// so the change can end while the new partition still means to ask again. Nobody is left to ask,
-/// and the branch leaves with its TTL like any other.
+/// The former partition can delete a branch while its follower has not accepted that deletion.
+/// The change stays open until the follower confirms it and the claimant retries the forget. The
+/// claimant may then let the branch leave at its ordinary idle lifetime.
 #[nervix_primitives::test]
-async fn a_branch_whose_forget_was_never_confirmed_expires_once_its_transition_retired() {
+async fn a_branch_whose_forget_waits_for_a_follower_expires_after_confirmation() {
     let (node, moving) = KeyToMove::start().await;
     node.ask(moving.release())
         .await
@@ -1586,8 +1586,8 @@ async fn a_branch_whose_forget_was_never_confirmed_expires_once_its_transition_r
     assert!(!node.holds(moving.holder, &moving.key).await);
     assert_eq!(
         node.pending(&moving.epoch),
-        0,
-        "no partition holds a key to move"
+        1,
+        "the holder publishes the key until its follower confirms the deletion"
     );
 
     let passed = lifetimes_after(at(2), 1);
@@ -1598,6 +1598,13 @@ async fn a_branch_whose_forget_was_never_confirmed_expires_once_its_transition_r
         );
     })
     .await;
+    follower.answer_again();
+    node.take_keys_over(moving.claimant).await;
+    assert_eq!(
+        node.pending(&moving.epoch),
+        0,
+        "the confirmed forget no longer holds the transition open"
+    );
     node.apply(&scheduled(&moving.epoch).with_partition_transition_retired(&by_tenant()))
         .await;
     node.owner(moving.claimant, |owner| {
