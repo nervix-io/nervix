@@ -15,7 +15,10 @@
 
 use std::future::Future;
 
-use super::{followers::FollowerNews, *};
+use super::{
+    followers::{FollowerNews, FollowerTellRefusal},
+    *,
+};
 
 impl BranchTableView {
     /// This complete table, which the node read by itself while it held `held`, with what the node
@@ -299,16 +302,22 @@ impl FollowerNews for Runtime {
         &self,
         follower: &ClusterNodeName,
         news: BranchPublicationRequest,
-    ) -> Result<HeldBranchTable, BranchExchangeRefusal> {
+    ) -> Result<HeldBranchTable, FollowerTellRefusal> {
         let subject = subject_failure(news.subject());
         let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
-            return Err(BranchExchangeRefusal::Operation(
+            return Err(FollowerTellRefusal::Operation(
                 RemoteOperationFailure::not_ready(subject),
             ));
         };
         match dispatcher.request(follower, news).await {
-            Ok(response) => response.result,
-            Err(error) => Err(BranchExchangeRefusal::Operation(
+            Ok(response) => response.result.map_err(FollowerTellRefusal::from),
+            Err(error)
+                if nervix_interconnect::RetryEnd::of(&error)
+                    == Some(nervix_interconnect::RetryEnd::MemberLeft) =>
+            {
+                Err(FollowerTellRefusal::LeftCluster)
+            }
+            Err(error) => Err(FollowerTellRefusal::Operation(
                 RemoteOperationFailure::failed(subject, format!("{error:#}")),
             )),
         }

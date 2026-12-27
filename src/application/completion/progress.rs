@@ -254,6 +254,11 @@ impl ApplicationProgressState {
         self.inner.local.borrow().runs_no_graph()
     }
 
+    /// Whether this incarnation has prepared at least one runtime revision and so runs graphs.
+    pub(in crate::application) fn runs_graphs(&self) -> bool {
+        self.inner.local.borrow().runs_graphs()
+    }
+
     /// The incarnations that run no graph because they could not build the committed ones, as this
     /// node knows while it leads `term`: itself, and those that reported so in that term.
     pub(in crate::application) fn incarnations_without_graphs(

@@ -794,6 +794,14 @@ impl Application {
         let completion_exchanges = completion::CompletionExchanges::new();
         let (domain_clock_attachments, mut clock_attachment_installation) =
             domain_clock::DomainClockAttachments::new(application_progress.identity());
+        let branch_exchange_handlers = branch_ownership::register_branch_exchange_handlers(
+            &interconnect,
+            startup.runtime.clone(),
+            application_progress.clone(),
+        );
+        let startup = startup
+            .require_handler_registration(&cluster, branch_exchange_handlers)
+            .await?;
         #[cfg(feature = "testing")]
         let health_fault_injection = fault_injection.clone();
         let health_handler = interconnect.register_handler::<ApplicationHealthProbe, _, _>({
@@ -2049,7 +2057,7 @@ impl Application {
         service.register_mqtt_session_retirement_service(shutdown.clone())?;
         service.register_wasm_state_recovery_interconnect_handler()?;
         service.register_partition_transition_handler()?;
-        service.register_branch_ownership_handler()?;
+        service.register_handoff_releases_handler()?;
         service.register_stopping_node_drain_handler()?;
         service.register_state_change_handlers()?;
         service.register_wasm_state_recovery_coordinator(shutdown.clone());

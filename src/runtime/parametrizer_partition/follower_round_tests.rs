@@ -257,7 +257,7 @@ impl FollowerNews for Way<'_> {
         &self,
         follower: &ClusterNodeName,
         news: BranchPublicationRequest,
-    ) -> Result<HeldBranchTable, BranchExchangeRefusal> {
+    ) -> Result<HeldBranchTable, FollowerTellRefusal> {
         let complete = match &news {
             BranchPublicationRequest::Publish(_) => false,
             BranchPublicationRequest::ReplaceTable { version, .. } => {
@@ -274,7 +274,7 @@ impl FollowerNews for Way<'_> {
             complete,
             fate,
         });
-        let unheard = BranchExchangeRefusal::Operation(RemoteOperationFailure::failed(
+        let unheard = FollowerTellRefusal::Operation(RemoteOperationFailure::failed(
             subject_failure(&subject()),
             "the model lost it",
         ));
@@ -291,9 +291,9 @@ impl FollowerNews for Way<'_> {
                     std::future::ready(complete_table(&self.nodes.home, version))
                 })
                 .await
-                .map_err(BranchExchangeRefusal::Operation)
+                .map_err(FollowerTellRefusal::Operation)
         } else {
-            Err(BranchExchangeRefusal::RunsNoGraph)
+            Err(FollowerTellRefusal::RunsNoGraph)
         };
         match fate {
             Fate::AnswerLost => return Err(unheard),
@@ -840,7 +840,7 @@ fn a_follower_that_answers_with_another_table_stays_behind() {
             &self,
             _: &ClusterNodeName,
             _: BranchPublicationRequest,
-        ) -> Result<HeldBranchTable, BranchExchangeRefusal> {
+        ) -> Result<HeldBranchTable, FollowerTellRefusal> {
             Ok(HeldBranchTable { version: None })
         }
     }
@@ -1037,5 +1037,69 @@ fn a_view_that_missed_a_decision_shows_and_counts_all_of_it_later() {
         Some(Table::of_owner(&partition.owner))
     );
     assert_eq!(*partition.nodes.home.created.borrow(), created + 1);
+    partition.assert_followers_hold_tables_of_the_owner();
+}
+
+/// A follower that leaves the cluster while the owner's round is telling it a change or a complete
+/// table is passed over cleanly and stays unconfirmed, so a later round brings it the complete
+/// table once it returns.
+#[test]
+fn a_follower_that_leaves_during_a_round_is_passed_over_and_stays_behind() {
+    struct DepartingFollower<'a> {
+        inner: Way<'a>,
+        departing: ClusterNodeName,
+    }
+
+    impl FollowerNews for DepartingFollower<'_> {
+        fn reaches(&self, follower: &ClusterNodeName) -> bool {
+            self.inner.reaches(follower)
+        }
+
+        fn store(&self, owner: &mut ParametrizerPartition) -> Result<(), RemoteOperationFailure> {
+            self.inner.store(owner)
+        }
+
+        async fn tell(
+            &self,
+            follower: &ClusterNodeName,
+            news: BranchPublicationRequest,
+        ) -> Result<HeldBranchTable, FollowerTellRefusal> {
+            if follower == &self.departing {
+                return Err(FollowerTellRefusal::LeftCluster);
+            }
+            self.inner.tell(follower, news).await
+        }
+    }
+
+    let mut partition = Partition::start();
+    partition.place("acme", Troubles::default());
+    let change = partition.owner.place(tenant("beta"), at(2)).publication;
+    let way = DepartingFollower {
+        inner: Way::new(&partition.nodes, Troubles::default()),
+        departing: node("node-2"),
+    };
+    let round = partition
+        .nodes
+        .home
+        .publish_table(&mut partition.owner, change.as_ref(), &way)
+        .now_or_never();
+    assert_eq!(round, Some(Ok(())));
+    assert_eq!(partition.known("node-2"), FollowerTable::Unconfirmed);
+    assert_eq!(
+        partition.known("node-3"),
+        FollowerTable::Confirmed(partition.owner.table.version)
+    );
+
+    // Also when sending the complete table (no incremental change).
+    let round = partition
+        .nodes
+        .home
+        .publish_table(&mut partition.owner, None, &way)
+        .now_or_never();
+    assert_eq!(round, Some(Ok(())));
+    assert_eq!(partition.known("node-2"), FollowerTable::Unconfirmed);
+
+    // Once node-2 is reachable again, settling brings it the complete table.
+    partition.settle();
     partition.assert_followers_hold_tables_of_the_owner();
 }

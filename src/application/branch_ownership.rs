@@ -16,14 +16,15 @@
     )
 )]
 
-use error_stack::ResultExt as _;
+use error_stack::{Report, ResultExt as _};
 use nervix_interconnect::{
     BranchExchangeRefusal, BranchOwnershipRequest, BranchOwnershipResponse,
     BranchPublicationRequest, BranchPublicationResponse, BranchTablePageRequest,
-    HandoffReleasesRequest, RemoteOperationFailure,
+    HandlerRegistrationError, HandoffReleasesRequest, RemoteOperationFailure, Transport,
 };
 
 use super::{AppError, completion::ApplicationProgressState, session_service::SessionServiceImpl};
+use crate::runtime::Runtime;
 
 impl ApplicationProgressState {
     /// What this node answers in a partition's exchange that its runtime refused with `failure`.
@@ -39,60 +40,72 @@ impl ApplicationProgressState {
         }
         BranchExchangeRefusal::Operation(failure)
     }
+
+    /// What this node answers to a partition owner's publication that its runtime refused with
+    /// `failure`.
+    ///
+    /// Before this node has prepared its first runtime revision, or when it could not build the
+    /// committed graphs, it holds no partition and runs no branch. Answering
+    /// [`BranchExchangeRefusal::RunsNoGraph`] lets the owner treat it as without graphs until it
+    /// installs its first graphs and takes the complete table on the next change or maintenance
+    /// round.
+    fn branch_publication_refusal(&self, failure: RemoteOperationFailure) -> BranchExchangeRefusal {
+        if let RemoteOperationFailure::Unavailable { .. } = failure
+            && !self.runs_graphs()
+        {
+            return BranchExchangeRefusal::RunsNoGraph;
+        }
+        BranchExchangeRefusal::Operation(failure)
+    }
+}
+
+/// Registers the partition-exchange handlers before this node answers health probes, so a peer
+/// that observes this node as live during startup never meets an unregistered handler.
+pub(in crate::application) fn register_branch_exchange_handlers(
+    interconnect: &Transport,
+    runtime: Runtime,
+    application_progress: ApplicationProgressState,
+) -> Result<(), Report<HandlerRegistrationError>> {
+    let ownership_runtime = runtime.clone();
+    let ownership_progress = application_progress.clone();
+    interconnect.register_handler::<BranchOwnershipRequest, _, _>(move |context, request| {
+        let runtime = ownership_runtime.clone();
+        let progress = ownership_progress.clone();
+        let peer = context.peer_node_id().clone();
+        async move {
+            let answer = runtime.answer_branch_ownership(&peer, request).await;
+            BranchOwnershipResponse {
+                result: answer.map_err(|failure| progress.branch_exchange_refusal(failure)),
+            }
+        }
+    })?;
+    let publication_runtime = runtime.clone();
+    let publication_progress = application_progress.clone();
+    interconnect.register_handler::<BranchPublicationRequest, _, _>(move |context, request| {
+        let runtime = publication_runtime.clone();
+        let progress = publication_progress.clone();
+        let peer = context.peer_node_id().clone();
+        async move {
+            let answer = runtime.answer_branch_publication(&peer, request).await;
+            BranchPublicationResponse {
+                result: answer.map_err(|failure| progress.branch_publication_refusal(failure)),
+            }
+        }
+    })?;
+    interconnect.register_handler::<BranchTablePageRequest, _, _>(move |_context, request| {
+        let runtime = runtime.clone();
+        let progress = application_progress.clone();
+        async move {
+            let answer = runtime.answer_branch_table_page(&request);
+            BranchOwnershipResponse {
+                result: answer.map_err(|failure| progress.branch_exchange_refusal(failure)),
+            }
+        }
+    })
 }
 
 impl SessionServiceImpl {
-    pub(super) fn register_branch_ownership_handler(&self) -> error_stack::Result<(), AppError> {
-        let service = self.clone();
-        self.inner
-            .interconnect
-            .register_handler::<BranchOwnershipRequest, _, _>(move |context, request| {
-                let service = service.clone();
-                let peer = context.peer_node_id().clone();
-                async move {
-                    let inner = &service.inner;
-                    let answer = inner.runtime.answer_branch_ownership(&peer, request).await;
-                    let progress = &inner.application_progress;
-                    BranchOwnershipResponse {
-                        result: answer.map_err(|failure| progress.branch_exchange_refusal(failure)),
-                    }
-                }
-            })
-            .change_context(AppError::RegisterInterconnectRequestHandler)?;
-        let service = self.clone();
-        self.inner
-            .interconnect
-            .register_handler::<BranchPublicationRequest, _, _>(move |context, request| {
-                let service = service.clone();
-                let peer = context.peer_node_id().clone();
-                async move {
-                    let inner = &service.inner;
-                    let answer = inner
-                        .runtime
-                        .answer_branch_publication(&peer, request)
-                        .await;
-                    let progress = &inner.application_progress;
-                    BranchPublicationResponse {
-                        result: answer.map_err(|failure| progress.branch_exchange_refusal(failure)),
-                    }
-                }
-            })
-            .change_context(AppError::RegisterInterconnectRequestHandler)?;
-        let service = self.clone();
-        self.inner
-            .interconnect
-            .register_handler::<BranchTablePageRequest, _, _>(move |_context, request| {
-                let service = service.clone();
-                async move {
-                    let inner = &service.inner;
-                    let answer = inner.runtime.answer_branch_table_page(&request);
-                    let progress = &inner.application_progress;
-                    BranchOwnershipResponse {
-                        result: answer.map_err(|failure| progress.branch_exchange_refusal(failure)),
-                    }
-                }
-            })
-            .change_context(AppError::RegisterInterconnectRequestHandler)?;
+    pub(super) fn register_handoff_releases_handler(&self) -> error_stack::Result<(), AppError> {
         // A question that an owner resting for a planned move could not decide waits for this
         // answer at the node that asked it.
         let service = self.clone();
@@ -159,6 +172,31 @@ mod tests {
         assert_eq!(progress.branch_exchange_refusal(missing), ask_again);
     }
 
+    /// A starting node has not prepared its first runtime revision yet, so it runs no branch and
+    /// answers `RunsNoGraph` to a partition owner's publication until it prepares a revision. Once
+    /// it runs graphs, a missing partition stays an ordinary unavailable refusal.
+    #[test]
+    fn a_starting_follower_answers_runs_no_graph_to_publications_until_it_prepares_graphs() {
+        let progress = starting_node();
+        let missing = RemoteOperationFailure::unavailable(tenants());
+        assert_eq!(
+            progress.branch_publication_refusal(missing.clone()),
+            BranchExchangeRefusal::RunsNoGraph
+        );
+
+        progress.refuse_graphs(7);
+        assert_eq!(
+            progress.branch_publication_refusal(missing.clone()),
+            BranchExchangeRefusal::RunsNoGraph
+        );
+
+        progress.record_runtime_prepared(8, None);
+        assert_eq!(
+            progress.branch_publication_refusal(missing.clone()),
+            BranchExchangeRefusal::Operation(missing)
+        );
+    }
+
     /// A refusal that names something else than a missing partition comes from one the node holds,
     /// so it keeps its meaning even while the node installs its first graphs.
     #[test]
@@ -172,6 +210,10 @@ mod tests {
         ] {
             assert_eq!(
                 progress.branch_exchange_refusal(failure.clone()),
+                BranchExchangeRefusal::Operation(failure.clone())
+            );
+            assert_eq!(
+                progress.branch_publication_refusal(failure.clone()),
                 BranchExchangeRefusal::Operation(failure)
             );
         }

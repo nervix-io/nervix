@@ -178,11 +178,25 @@ impl OwnerQuestion<'_> {
         if !self.asks_again_after(&error) {
             return Attempt::Abandoned;
         }
-        self.runtime_handle.events().report_error(format!(
-            "branch {subject} for '{}' in domain '{}' will retry: {error:#}",
-            self.ingestor.as_str(),
-            self.domain.as_str(),
-        ));
+        if matches!(
+            error.current_context(),
+            BranchOwnershipError::Refused(
+                nervix_interconnect::RemoteOperationFailure::Rejected { .. }
+            )
+        ) {
+            tracing::debug!(
+                domain = self.domain.as_str(),
+                ingestor = self.ingestor.as_str(),
+                error = %format_args!("{error:#}"),
+                "branch {subject} will retry after owner handoff"
+            );
+        } else {
+            self.runtime_handle.events().report_error(format!(
+                "branch {subject} for '{}' in domain '{}' will retry: {error:#}",
+                self.ingestor.as_str(),
+                self.domain.as_str(),
+            ));
+        }
         nervix_primitives::select! {
             () = nervix_primitives::declare_timer!(
                 retry,

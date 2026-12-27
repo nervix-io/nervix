@@ -143,14 +143,14 @@ impl Nodes {
     async fn answer(
         &self,
         news: BranchPublicationRequest,
-    ) -> Result<HeldBranchTable, BranchExchangeRefusal> {
+    ) -> Result<HeldBranchTable, FollowerTellRefusal> {
         if !self.follower_runs_graphs.load(Ordering::SeqCst) {
-            return Err(BranchExchangeRefusal::RunsNoGraph);
+            return Err(FollowerTellRefusal::RunsNoGraph);
         }
         self.follower
             .take_news(&owning(), news, |version| self.pages_of(version))
             .await
-            .map_err(BranchExchangeRefusal::Operation)
+            .map_err(FollowerTellRefusal::Operation)
     }
 
     /// The follower's node begins to run graphs, and reads the owner's table for the first branch
@@ -189,7 +189,7 @@ impl FollowerNews for Way {
         &self,
         _follower: &ClusterNodeName,
         news: BranchPublicationRequest,
-    ) -> Result<HeldBranchTable, BranchExchangeRefusal> {
+    ) -> Result<HeldBranchTable, FollowerTellRefusal> {
         let (answer, answered) = oneshot::channel();
         if matches!(news, BranchPublicationRequest::Publish(_)) {
             self.nodes.left();
