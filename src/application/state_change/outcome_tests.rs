@@ -53,6 +53,38 @@ fn an_applied_change_completes_and_says_what_changed_in_all_and_in_each_partitio
 }
 
 #[test]
+fn an_update_says_what_it_updated_and_which_values_it_could_not_compute() {
+    let mut change = StateChangeReport {
+        target: NodeRef::new(ModelKind::Relay, named::<ModelName>("profiles")),
+        table: StateTable::Record,
+        operation: StateChangeOperation::Update,
+        ..report(vec![
+            partition(0, counts(1, 1, 1), PartitionChangeOutcome::Applied),
+            partition(
+                4,
+                counts(2, 1, 1),
+                PartitionChangeOutcome::Failed(StateChangeFailure::AssignmentFailed),
+            ),
+        ])
+    };
+    change.failed_branches.add(FailedBranchChange {
+        failure: StateChangeFailure::AssignmentFailed,
+        ..failed_branch(0xab)
+    });
+    assert_eq!(
+        answer_text(&change),
+        format!(
+            "failed in 1 of 2 partitions: a value of the SET list could not be computed; updated \
+             2 rows of table 'record' of relay 'profiles' in 2 of 3 examined branches\npartition \
+             0: updated 1 row in 1 of 1 examined branch\npartition 4: updated 1 row in 1 of 2 \
+             examined branches; failed: a value of the SET list could not be computed\nbranch {} \
+             of partition 4 failed: a value of the SET list could not be computed",
+            "ab".repeat(32)
+        )
+    );
+}
+
+#[test]
 fn a_node_that_runs_as_one_unit_names_no_partition() {
     let single = |counts, outcome| {
         answer_text(&report(vec![PartitionStateChange {

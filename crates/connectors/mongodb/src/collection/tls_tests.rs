@@ -27,8 +27,9 @@ use std::{
 use error_stack::Report;
 use meticulous::ResultExt as _;
 use mongodb::options::{ClientOptions, Tls, TlsOptions};
-use nervix_connector::{EmitterOpenError, PooledClient, PooledClientHost};
+use nervix_connector::{ClientConfigReader, EmitterOpenError, PooledClient, PooledClientHost};
 use nervix_connector_fake::DamagedKeyFile;
+use nervix_connector_mongodb_declarations::MongoDbDeclarations;
 use nervix_execution::{ExecutionConfig, Executor, MemoryClass};
 use nervix_models::{ClientConfigEntry, ClientPoolBounds};
 use tempfile::TempDir;
@@ -47,6 +48,10 @@ fn executor() -> Executor {
     Executor::new(ExecutionConfig::default()).assured("default execution configuration is valid")
 }
 
+fn reader(entries: &[ClientConfigEntry]) -> ClientConfigReader<'_> {
+    ClientConfigReader::for_connector::<MongoDbDeclarations>(entries)
+}
+
 #[nervix_primitives::test]
 async fn explicit_ca_preserves_all_other_native_tls_options() {
     let mut tls = TlsOptions::default();
@@ -56,7 +61,8 @@ async fn explicit_ca_preserves_all_other_native_tls_options() {
     let mut options = ClientOptions::default();
     options.tls = Some(Tls::Enabled(tls.clone()));
     options.app_name = Some("Nervix".to_owned());
-    let prepared = MongoDbClientOptions::new(options, &[entry("tls_ca_file", "explicit-ca.pem")])
+    let config = [entry("tls_ca_file", "explicit-ca.pem")];
+    let prepared = MongoDbClientOptions::new(options, reader(&config))
         .assured("a CA override is valid")
         .prepare(&executor())
         .await
@@ -76,7 +82,7 @@ async fn native_tls_state_is_preserved_without_explicit_files() {
     ] {
         let mut options = ClientOptions::default();
         options.tls = tls.clone();
-        let prepared = MongoDbClientOptions::new(options, &[])
+        let prepared = MongoDbClientOptions::new(options, reader(&[]))
             .assured("native TLS options are valid")
             .prepare(&executor())
             .await
@@ -97,7 +103,7 @@ fn explicit_files_require_enabled_tls_and_a_complete_identity() {
     ] {
         let mut options = ClientOptions::default();
         options.tls = Some(Tls::Disabled);
-        let report = match MongoDbClientOptions::new(options, &config) {
+        let report = match MongoDbClientOptions::new(options, reader(&config)) {
             Ok(_) => panic!("explicit files cannot override tls=false"),
             Err(report) => report,
         };
@@ -110,7 +116,7 @@ fn explicit_files_require_enabled_tls_and_a_complete_identity() {
         vec![entry("tls_cert_file", "cert.pem")],
         vec![entry("tls_key_file", "key.pem")],
     ] {
-        let report = match MongoDbClientOptions::new(ClientOptions::default(), &config) {
+        let report = match MongoDbClientOptions::new(ClientOptions::default(), reader(&config)) {
             Ok(_) => panic!("both identity files are required"),
             Err(report) => report,
         };
@@ -142,7 +148,7 @@ async fn combined_identity_lives_until_the_last_shared_client_is_dropped() {
     let mut tls = TlsOptions::default();
     tls.allow_invalid_certificates = Some(true);
     native.tls = Some(Tls::Enabled(tls.clone()));
-    let prepared = MongoDbClientOptions::new(native, &config)
+    let prepared = MongoDbClientOptions::new(native, reader(&config))
         .assured("split identity is valid")
         .prepare(&executor)
         .await
@@ -226,7 +232,7 @@ async fn prepare_unusable_identity(
         entry("tls_cert_file", cert_path.to_string_lossy()),
         entry("tls_key_file", key_path.to_string_lossy()),
     ];
-    MongoDbClientOptions::new(ClientOptions::default(), &config)
+    MongoDbClientOptions::new(ClientOptions::default(), reader(&config))
         .assured("both identity paths are set")
         .prepare(executor)
         .await
@@ -435,14 +441,12 @@ async fn identity_preparation_preserves_the_filesystem_cause() {
 
 #[nervix_primitives::test]
 async fn an_explicit_ca_enables_tls_when_the_url_does_not_select_a_mode() {
-    let prepared = MongoDbClientOptions::new(
-        ClientOptions::default(),
-        &[entry("tls_ca_file", "explicit-ca.pem")],
-    )
-    .assured("an explicit CA enables TLS")
-    .prepare(&executor())
-    .await
-    .assured("a CA-only configuration needs no identity preparation");
+    let config = [entry("tls_ca_file", "explicit-ca.pem")];
+    let prepared = MongoDbClientOptions::new(ClientOptions::default(), reader(&config))
+        .assured("an explicit CA enables TLS")
+        .prepare(&executor())
+        .await
+        .assured("a CA-only configuration needs no identity preparation");
     let tls = TlsOptions::builder()
         .ca_file_path(std::path::PathBuf::from("explicit-ca.pem"))
         .build();

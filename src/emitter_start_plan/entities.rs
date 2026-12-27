@@ -314,3 +314,20 @@ pub(crate) struct IcebergCommitPlan {
     pub(crate) interval: Duration,
     pub(crate) max_size: std::num::NonZeroU64,
 }
+
+/// A Prometheus exposition emitter: the domain endpoint it registers on, the metric family
+/// metadata, the series bound, the projected `'value'` and label expressions (column 0 is
+/// `'value'`, columns `1..=k` are labels in `label_names` order).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PrometheusExpositionStartPlan {
+    pub(crate) endpoint: nervix_models::EndpointName,
+    pub(crate) metric: nervix_models::PrometheusExpositionMetric,
+    pub(crate) max_series: std::num::NonZeroU64,
+    pub(crate) label_names: Vec<nervix_models::PrometheusLabelName>,
+    pub(crate) mapping: MappedValuesPlan,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum PrometheusEmitterPlan {
+    Exposition(PrometheusExpositionStartPlan),
+}

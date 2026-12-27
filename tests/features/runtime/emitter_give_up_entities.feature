@@ -176,7 +176,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
       CREATE OTEL LOGS EMITTER otel_logs_stranded FROM events
         TO otel_down
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
-          VALUES { 'time' = now(), 'body' = input.id }
+          VALUES { time = now(), body = input.id }
         BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE
         ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation;
@@ -184,13 +184,13 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
         TO otel_down
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
           VALUES {
-            'trace_id' = '00112233445566778899aabbccddeeff',
-            'span_id' = '0011223344556677',
-            'name' = input.id,
-            'kind' = 'INTERNAL',
-            'start_time' = now(),
-            'end_time' = now(),
-            'status_code' = 'OK'
+            trace_id = '00112233445566778899aabbccddeeff',
+            span_id = '0011223344556677',
+            name = input.id,
+            kind = 'INTERNAL',
+            start_time = now(),
+            end_time = now(),
+            status_code = 'OK'
           }
         BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE
         ON ANY ERROR SEND TO failed_events
@@ -200,7 +200,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
           METRIC 'nervix.give_up' UNIT '1' DESCRIPTION 'Rows an emitter gave up'
           SUM MONOTONIC DELTA
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
-          VALUES { 'time' = now(), 'start_time' = now(), 'value' = 1 }
+          VALUES { time = now(), start_time = now(), value = 1 }
         BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE
         ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation;

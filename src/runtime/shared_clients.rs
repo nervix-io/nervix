@@ -578,6 +578,11 @@ mod tests {
         signals: Arc<MaintenanceSignals>,
     }
 
+    impl nervix_connector::ConnectorDeclarations for MaintainedPool {
+        const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+            nervix_models::defined_names(Self::CONNECTOR);
+    }
+
     #[async_trait::async_trait]
     impl PooledClient for MaintainedPool {
         const CONNECTOR: ConnectorKind = ConnectorKind::MySql;
@@ -644,6 +649,11 @@ mod tests {
     }
 
     struct PendingPool;
+
+    impl nervix_connector::ConnectorDeclarations for PendingPool {
+        const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+            nervix_models::defined_names(Self::CONNECTOR);
+    }
 
     #[async_trait::async_trait]
     impl PooledClient for PendingPool {

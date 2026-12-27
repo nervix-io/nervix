@@ -19,9 +19,11 @@ use super::*;
 use crate::{
     ClientConfigEntry, ClientConfigFile, ClientConfigOwner, ClientConfigPresence,
     ClientConfigReaders, ClientConfigSchema, ClientConfigSchemaError, ClientConfigValue,
-    ClientPooling, DeclaredPublishing, EmitterEntityKind, EmitterEntityModel as _,
-    EmitterPublishingModeKind, EnvelopeClauseKind, HeaderLayout, HeaderModel, IngestDeliveryKind,
-    IngestQuiesceKind, IngestorEntityKind, IngestorEntityModel as _, PropertyType, WrittenChoice,
+    ClientPooling, DeclaredPublishing, EmitterEntityCapabilities, EmitterEntityKind,
+    EmitterEntityModel as _, EmitterPublishingModeKind, EnvelopeClauseKind, HeaderLayout,
+    HeaderModel, IngestDeliveryKind, IngestQuiesceKind, IngestorEntityCapabilities,
+    IngestorEntityKind, IngestorEntityModel as _, MqttEmitterEntity, MqttIngestorEntity,
+    PropertyType, WrittenChoice, defined_names,
 };
 
 /// The bound of a wait for a write: one interval of the keep-alive the client asks for.
@@ -39,7 +41,8 @@ const TWO_KEEP_ALIVES: WaitBound = WaitBound::ClientKey {
 
 #[test]
 fn topic_ingestion_acknowledges_only_through_a_session_the_broker_keeps() {
-    let ingest = IngestorEntityKind::Mqtt(MqttIngestorEntity::Topic).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Mqtt(MqttIngestorEntity::Topic));
     let kept_session = [
         ChoiceRequirement {
             option: "SESSION",
@@ -96,7 +99,8 @@ fn topic_ingestion_acknowledges_only_through_a_session_the_broker_keeps() {
 
 #[test]
 fn topic_ingestion_subscribes_a_filter_with_a_required_session_and_quality_of_service() {
-    let ingest = IngestorEntityKind::Mqtt(MqttIngestorEntity::Topic).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Mqtt(MqttIngestorEntity::Topic));
 
     assert_eq!(
         ingest.locator,
@@ -259,7 +263,8 @@ fn an_acknowledged_mode_outside_a_kept_session_names_both_written_values(
 
 #[test]
 fn an_acknowledged_mode_beside_options_a_statement_does_not_answer_names_them_unwritten() {
-    let ingest = IngestorEntityKind::Mqtt(MqttIngestorEntity::Topic).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Mqtt(MqttIngestorEntity::Topic));
     let unmet = ingest
         .unmet_delivery(
             MqttTopicIngestor::KIND,
@@ -310,7 +315,7 @@ fn topic_ingestor(session: MqttSession, qos: MqttQos, mode: MqttIngestMode) -> M
 
 #[test]
 fn topic_emission_writes_its_quality_of_service_beside_a_mode_that_pairs_with_it() {
-    let emit = EmitterEntityKind::Mqtt(MqttEmitterEntity::Topic).capabilities();
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Mqtt(MqttEmitterEntity::Topic));
 
     assert_eq!(
         emit.reference,
@@ -350,7 +355,8 @@ fn topic_emission_writes_its_quality_of_service_beside_a_mode_that_pairs_with_it
     assert_eq!(qos.examples(), vec!["QOS 0", "QOS 1", "QOS 2"]);
     assert_eq!(emit.envelope, &[EnvelopeClauseKind::Retain]);
     assert_eq!(
-        emit.properties
+        defined_names(ConnectorKind::Mqtt)
+            .properties_for(EmitterEntityKind::Mqtt(MqttEmitterEntity::Topic))
             .iter()
             .map(|property| (property.name, property.ty))
             .collect::<Vec<_>>(),
@@ -365,8 +371,9 @@ fn topic_emission_writes_its_quality_of_service_beside_a_mode_that_pairs_with_it
 
 #[test]
 fn both_topic_directions_declare_one_quality_of_service_option() {
-    let ingest = IngestorEntityKind::Mqtt(MqttIngestorEntity::Topic).capabilities();
-    let emit = EmitterEntityKind::Mqtt(MqttEmitterEntity::Topic).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Mqtt(MqttIngestorEntity::Topic));
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Mqtt(MqttEmitterEntity::Topic));
 
     assert_eq!(ingest.option("QOS"), emit.option("QOS"));
 }
@@ -484,7 +491,7 @@ fn ack_beside_an_unanswered_quality_of_service_names_what_the_statement_writes()
 
 #[test]
 fn an_emitter_mode_beside_a_statement_that_answers_no_option_names_it_unwritten() {
-    let emit = EmitterEntityKind::Mqtt(MqttEmitterEntity::Topic).capabilities();
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Mqtt(MqttEmitterEntity::Topic));
     let unmet = emit
         .unmet_publishing(
             MqttTopicEmitter::KIND,
@@ -510,8 +517,9 @@ fn an_emitter_mode_beside_a_statement_that_answers_no_option_names_it_unwritten(
 
 #[test]
 fn topic_ingestion_reads_and_emission_writes_ordered_repeated_user_properties() {
-    let ingest = IngestorEntityKind::Mqtt(MqttIngestorEntity::Topic).capabilities();
-    let emit = EmitterEntityKind::Mqtt(MqttEmitterEntity::Topic).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Mqtt(MqttIngestorEntity::Topic));
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Mqtt(MqttEmitterEntity::Topic));
 
     assert_eq!(
         ingest.headers,
@@ -543,7 +551,8 @@ fn topic_ingestion_reads_and_emission_writes_ordered_repeated_user_properties() 
 
 #[test]
 fn topic_ingestion_bounds_its_connection_by_the_keep_alive_but_not_its_suback() {
-    let ingest = IngestorEntityKind::Mqtt(MqttIngestorEntity::Topic).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Mqtt(MqttIngestorEntity::Topic));
 
     let waits: Vec<WaitBound> = ingest.bounds.waits.iter().map(|wait| wait.bound).collect();
     assert_eq!(
@@ -604,7 +613,7 @@ fn topic_ingestion_bounds_its_connection_by_the_keep_alive_but_not_its_suback() 
 
 #[test]
 fn topic_emission_bounds_broker_answers_by_its_ack_timeout_clause() {
-    let emit = EmitterEntityKind::Mqtt(MqttEmitterEntity::Topic).capabilities();
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Mqtt(MqttEmitterEntity::Topic));
 
     assert_eq!(emit.bounds.buffers.len(), 3);
     assert_eq!(
@@ -664,8 +673,9 @@ fn client_schema() -> ClientConfigSchema {
 
 #[test]
 fn every_keep_alive_bound_names_the_client_key_and_the_default_it_states() {
-    let ingest = IngestorEntityKind::Mqtt(MqttIngestorEntity::Topic).capabilities();
-    let emit = EmitterEntityKind::Mqtt(MqttEmitterEntity::Topic).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Mqtt(MqttIngestorEntity::Topic));
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Mqtt(MqttEmitterEntity::Topic));
     let mut named = 0_usize;
     for wait in ingest.bounds.waits.iter().chain(emit.bounds.waits) {
         let WaitBound::ClientKey { key, rule } = wait.bound else {
@@ -686,7 +696,8 @@ fn every_keep_alive_bound_names_the_client_key_and_the_default_it_states() {
 
 #[test]
 fn the_admitted_publish_buffer_names_the_client_key_and_the_default_it_states() {
-    let ingest = IngestorEntityKind::Mqtt(MqttIngestorEntity::Topic).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Mqtt(MqttIngestorEntity::Topic));
     let declared = client_schema()
         .key("max_packet_size")
         .assured("the MQTT client declares the admission bound");

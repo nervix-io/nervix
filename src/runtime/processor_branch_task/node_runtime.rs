@@ -12,11 +12,117 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use super::*;
+use super::{
+    reset_backlog::{ResetBacklog, ResetCover, refuse_stopped},
+    *,
+};
 use crate::runtime::{
     branch_lru_state::BranchLruSnapshotError, branch_runtime::handoff_branch_lru_snapshot,
     lifecycle_offers::LifecycleOffers, partition_key_offers::PartitionKeyOffers,
 };
+
+/// An event the unit took that waits for what came before it.
+enum WaitingEvent {
+    /// An event of the unit's relays or commands, with the quiesce work recorded for it.
+    Relay {
+        event: RelayInteractionEvent<ProcessorNodeCommand>,
+        work: Option<NodeQuiesceWorkGuard>,
+    },
+    /// A batch for one branch, which the unit took from its relays already.
+    Input(ProcessorBranchInput),
+    /// Input a claim or a retired transition released, in the order it was parked.
+    Inputs(VecDeque<ProcessorBranchInput>),
+    /// A command, offered again as it arrived.
+    Command(ProcessorNodeCommand),
+}
+
+impl WaitingEvent {
+    /// Whether the event goes on beside a key's first branch that waits to be built: a due
+    /// maintenance wake, a force-flush the supervisor never takes part in, or an offered key.
+    fn goes_beside_a_build(&self) -> bool {
+        match self {
+            Self::Relay {
+                event: RelayInteractionEvent::Wake | RelayInteractionEvent::ForceFlush(_),
+                ..
+            }
+            // An offer that comes during a build is declined, which changes nothing.
+            | Self::Relay {
+                event:
+                    RelayInteractionEvent::Command(ProcessorNodeCommand::PartitionOffer(_)),
+                ..
+            } => true,
+            Self::Relay { .. } | Self::Input(_) | Self::Inputs(_) | Self::Command(_) => false,
+        }
+    }
+}
+
+/// The event that waits, and how many steps and builds had ended when it began to wait.
+struct ParkedEvent {
+    at: u64,
+    event: WaitingEvent,
+}
+
+/// What a processor unit's supervisor woke for.
+enum UnitEvent {
+    /// A read of the unit, or nothing once every reader handle has gone.
+    Read(Option<ProcessorUnitRead>),
+    /// A step ended, or the runtime ended its task as it shut down.
+    Step(Option<StepDone>),
+    /// A key's first branch build ended, or the runtime ended it as it shut down. Boxed, since a
+    /// prepared branch is far larger than an event.
+    Built(Option<Box<NewBranchBuild>>),
+    /// The unit's relays or commands delivered an event.
+    Relay(Result<RelayInteractionWork<ProcessorNodeCommand>, RelayInteractionFailure>),
+    /// The event that waited, offered again once the unit has made progress since.
+    Resumed(WaitingEvent),
+    /// A restore attempt no longer waits for capacity, or a maintenance deadline passed while the
+    /// unit took no events.
+    Progressed,
+    /// The parametrizer partition published a new branch lifetime table.
+    BranchTable,
+    /// The waiting input asks its partition's owner again: the move that kept the owner from
+    /// recording it may have ended, or the unit was told to end or to stop.
+    AskAgain,
+    /// The save of the unit's lifecycle that its installed claims wait for ended, or the runtime
+    /// ended its task as it shut down.
+    LifecycleSaved(Option<LifecycleSaveEnd>),
+    /// The unit has to look for the gate of the WASM state reset that reached it: it has not yet, or
+    /// the gate it found opened. Or it has to empty, and waits for no reset any more.
+    ResetGate,
+    /// A claim report that waited for a WASM state reset can go on.
+    DueClaim,
+    /// Input that waited for a WASM state reset can run.
+    DueInput,
+}
+
+async fn until_branch_table_change(receiver: &mut Option<watch::Receiver<u64>>) {
+    match receiver {
+        Some(receiver) => {
+            if receiver.changed().await.is_err() {
+                // A replaced schedule also replaces this view; the unit's stop owns teardown.
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// How a processor unit ends once no step runs and no event waits.
+enum UnitEnding {
+    /// Its relays stopped, or its domain's clock did: its branches stop with it.
+    Stopped,
+    /// An ownership handoff moves its branches to its successor.
+    Handoff(oneshot::Sender<Vec<ProcessorBranchHandoff>>),
+    /// The drop that destroys the processor releases what the unit holds as done.
+    Discard(oneshot::Sender<entity_drop::DiscardedWorkCounts>),
+}
+
+/// What the supervisor handles once an event no longer follows a build.
+enum UnitItem {
+    Input(ProcessorBranchInput),
+    Inputs(VecDeque<ProcessorBranchInput>),
+    Command(ProcessorNodeCommand),
+}
 
 /// Where an ending unit stores its lifecycle, and what its placement already holds of it.
 struct FinalLifecycle {
@@ -70,10 +176,7 @@ impl FinalLifecycle {
 
 /// Refuses input whose key's claim did not settle before its unit ended: its source sends it again.
 fn refuse_unsettled_input(input: ProcessorBranchInput) {
-    for ack in input.batch.acks.iter() {
-        ack.no_ack("the processor unit stopped before its key's claim settled");
-    }
-    drop(input.work);
+    input.return_to_source("the processor unit stopped before its key's claim settled");
 }
 
 #[cfg_attr(
@@ -96,12 +199,13 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
         commands: command_rx,
         mut reads,
         mut claim_reports,
-        told_to_end,
+        restore: restore_state,
     } = channels;
     let ProcessorRuntimeContext {
         runtime_handle,
         domain,
-        held_rows,
+        course,
+        tenure,
     } = context;
     // Builds that wait for capacity go on on tasks of their own, which share the template rather
     // than copy it.
@@ -123,18 +227,18 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             return;
         }
     };
-    let ownership_entity = DomainNodeRef::node_in(
-        domain.clone(),
-        template.owner.node.kind,
-        ModelName::from(&processor),
+    let unit = DomainNodeUnitRef::new(
+        DomainNodeRef::node_in(
+            domain.clone(),
+            template.owner.node.kind,
+            ModelName::from(&processor),
+        ),
+        template.owner.unit,
     );
     let ownership_freeze = nervix_primitives::expect_lint!(
         nervix::lifecycle_call,
         "this task binds its exact ownership freeze publication before entering its recurring loop",
-        OwnershipHandoffFreezeWatch::for_unit(
-            &runtime_handle,
-            DomainNodeUnitRef::new(ownership_entity.clone(), template.owner.unit),
-        )
+        OwnershipHandoffFreezeWatch::for_unit(&runtime_handle, unit.clone())
     );
     if template.parametrizer.is_none() {
         runtime_handle.register_branch_lifecycle_metrics(&domain, None);
@@ -154,12 +258,14 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
     // the restore would resume. An attempt that makes progress keeps every command waiting behind
     // it; one that waits for a CPU permit, or for room in a memory class, keeps
     // its place in line while the task answers its commands as unrestored.
-    // Every branch this unit starts reads the unit's own publication of whether the key its held
-    // rows were admitted under ends with the unit.
+    // Every branch this unit starts reads the unit's own publications, whether a restore, a first
+    // batch, a claimed key or a reset of its guest's state starts it: what becomes of the unit, and
+    // whether anybody goes on from its state.
     let restore_context = ProcessorRuntimeContext {
         runtime_handle: runtime_handle.clone(),
         domain: domain.clone(),
-        held_rows,
+        course,
+        tenure,
     };
     let mut pending_restore = Some(PendingProcessorBranchRestore::new(restored_handoffs));
     let mut restore_attempt = None::<ProcessorBranchRestoreAttempt>;
@@ -194,6 +300,8 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
         .clone()
         .filter(|reset| reset.phase() == nervix_models::WasmStateResetPhase::Publishing);
     let mut prepared_reset = None::<PreparedWasmStateReset>;
+    // The input and the claim reports of the keys a reset covers, which wait for the reset.
+    let mut reset_backlog = ResetBacklog::default();
     let mut moves = None::<ProcessorPartitionMoves>;
     // The offers of the keys the unit holds outside its partition, while it has moves.
     let mut key_offers = None::<PartitionKeyOffers>;
@@ -225,6 +333,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
     // node recovers that list apart from the copies, so the list can lack a branch whose copy came
     // back: the unit ends that branch, and reports the rows its copy held as lost.
     let mut copies_await_list = false;
+    // Whether the lists this node knows may decide about the branches the unit restored. Until
+    // their owners confirmed them the unit ends no branch by them.
+    let mut confirmation = ListConfirmation::without_restored_branches();
     let mut branch_changes = template.parametrizer.as_ref().and_then(|parametrizer| {
         runtime_handle.branch_partition_changes(&domain, parametrizer, template.owner.unit)
     });
@@ -264,8 +375,27 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 None
             }
         };
-        // A stop, a handoff or a drop is taken once every step it waits for has ended.
-        if ending.is_some() && steps.is_idle() && waiting.is_none() {
+        // Every command and step that changes what a reset covers ends its turn, so this turn reads
+        // it once.
+        let reset_cover = ResetCover::of(&steps, prepared_reset.as_ref(), reset_fence.as_ref());
+        if reset_backlog.follow(reset_cover) {
+            if let Some(moves) = moves.as_mut() {
+                moves.follow_reset(reset_cover.replaced());
+            }
+            // The unit kept every branch the reset was changing, whatever its partition decided
+            // about the branch meanwhile.
+            if reset_cover.replaced().is_none() {
+                owner_removal_due = true;
+            }
+        }
+        // A stop, a handoff or a drop is taken once every step it waits for has ended. A stop and a
+        // handoff also follow the input that a reset let go of, which is work in motion.
+        let ends_now = match &ending {
+            Some(UnitEnding::Stopped | UnitEnding::Handoff(_)) => !reset_backlog.input_is_due(),
+            Some(UnitEnding::Discard(_)) => true,
+            None => false,
+        };
+        if ends_now && steps.is_idle() && waiting.is_none() {
             break;
         }
         // A unit that is ending finds no branch for a statement: its branches end with it, some of
@@ -280,6 +410,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 instances: &instances,
                 restoring: pending_restore.is_some(),
                 building: pending_build.as_ref().map(|pending| &pending.first.key),
+                confirmation: &confirmation,
                 moves: moves.as_mut(),
             });
         }
@@ -327,10 +458,12 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 )
             );
             match installed {
-                Ok(continued_copies) => {
+                Ok(restored) => {
                     pending_restore = None;
+                    confirmation = restored.confirmation;
+                    restore_state.send_replace(UnitRestore::Finished);
                     lifecycle_offers.resumed(instances.appearances());
-                    if continued_copies && template.parametrizer.is_some() {
+                    if restored.copies_await_list && template.parametrizer.is_some() {
                         copies_await_list = true;
                         owner_removal_due = true;
                     }
@@ -362,9 +495,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                                 capacity,
                             )
                         );
-                        // A key the unit brought back may live on in the unit that took it over
-                        // since. The unit ends such a copy, which its partition's table does not
-                        // name, before it takes the key's next input.
+                        // The holder of a key the unit had claimed may not have heard that it can
+                        // forget the key. The unit tells it once its partition's table names the
+                        // branch here, which this comparison finds out.
                         if begun.may_owe_forgets() {
                             owner_removal_due = true;
                         }
@@ -416,16 +549,22 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             && !steps.branch_step_runs()
             && !steps.visits_whole_unit()
         {
-            if let Some(parametrizer) = template.parametrizer.as_ref() {
+            // A list that lacks a branch the unit restored may only be behind: this node was out of
+            // reach as the branch began. Until its owner confirmed it the unit compares nothing, and
+            // its branches keep what they hold. Whatever confirms it makes the comparison due again.
+            if let Some(parametrizer) = template.parametrizer.as_ref()
+                && confirmation.own_list_decides()
+            {
                 // The lifecycle snapshot keeps incarnation metadata beside each key. Consume it
                 // while stops mutate the live registry; no second branch-key list is needed.
                 let entries = instances.snapshot_entries();
-                let lists = UnitBranchLists {
-                    runtime: &runtime_handle,
-                    domain: &domain,
+                let lists = UnitBranchLists::new(
+                    &runtime_handle,
+                    &domain,
                     parametrizer,
-                    transition: template.partition_transition.as_ref(),
-                };
+                    template.partition_transition.as_ref(),
+                    &confirmation,
+                );
                 // Whether this node knew, for every branch, the table that decides about it.
                 let mut every_branch_compared = true;
                 let stale = entries.into_iter().filter_map(|entry| {
@@ -476,7 +615,12 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 }
                 if let Some(moves) = moves.as_mut() {
                     moves.retain_held(&instances);
-                    moves.settle_owed_forgets(&runtime_handle, &domain, &mut instances);
+                    moves.settle_owed_forgets(
+                        &runtime_handle,
+                        &domain,
+                        &mut instances,
+                        &confirmation,
+                    );
                 }
             }
             owner_removal_due = false;
@@ -550,13 +694,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             next_expiration_scan = Instant::now() + expiration_scan_interval;
             did_scheduled_work = true;
         }
-        // A reset takes the branches it reaches out of the unit until their fresh guests start. A
-        // lifecycle taken meanwhile would leave them out, so the unit takes none.
-        let resetting = match &prepared_reset {
-            Some(reset) => reset.keeps_branches_out(),
-            None => steps.reset_scope().is_some(),
-        };
-        let snapshots_lifecycle = pending_restore.is_none() && !resetting;
+        let snapshots_lifecycle = pending_restore.is_none();
         if snapshots_lifecycle && Instant::now() >= next_lru_snapshot {
             match nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
@@ -602,7 +740,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
         }
         // Whatever stored the lifecycle settles the installed claims it names and confirms the
         // forgets of keys it no longer names. Those that came since the last save for them ask for
-        // another, which a reset holds back as it does the snapshots.
+        // another.
         if let Some(moves) = moves.as_mut() {
             moves.observe_freeze(ownership_frozen);
             moves.observe_stored_lifecycle(last_persisted_lru_lsm, &instances);
@@ -629,9 +767,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
         } else {
             // Only maintenance the unit can do now falls due. A due wake comes before the unit's
             // input, so a deadline it could not act on would keep it from taking any. The end of a
-            // build, a step, a reset or the unit wakes the task for the rest: the expiry scan
-            // waits for a build, a step that changes single branches or visits every branch, and
-            // the unit's end, and the lifecycle snapshot and offers wait for a reset.
+            // build, a step or the unit wakes the task for the rest: the expiry scan waits for a
+            // build, a step that changes single branches or visits every branch, and the unit's
+            // end.
             let expiry_scan = (pending_restore.is_none()
                 && pending_build.is_none()
                 && !steps.branch_step_runs()
@@ -675,22 +813,29 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
         };
         // A pending restore keeps new input in the relays. A handover captures a finite cut of
         // that input and waits to drain it until the restore has installed its branches. A unit
-        // whose parked input fills its bound also pauses input, as do steps that hold input back
-        // and due evictions to the branch limit.
+        // whose parked input fills its bound also pauses input, as do steps that hold input back,
+        // due evictions to the branch limit, and input that waits for a reset once it fills its
+        // own bound. Input that a reset let go of runs before the relays hand on more.
         let restoring = pending_restore.is_some();
         let parked_full = match moves.as_ref() {
             Some(moves) => moves.is_full(),
             None => false,
         };
-        let receive_input = !restoring
+        let takes_input = !restoring
             && pending_build.is_none()
             && !parked_full
             && !steps.pauses_input()
             && !eviction_due;
+        let receive_input = takes_input && !reset_backlog.pauses_input();
         // While an event waits, or the unit ends, nothing further is taken from the relays or the
         // commands. Dropping the interaction's wait loses nothing: what it collected and every
         // pending command stay in the interaction for its next call.
         let takes_events = waiting.is_none() && ending.is_none();
+        let takes_due_claims =
+            takes_events && pending_build.is_none() && reset_backlog.claim_is_due();
+        // The unit took this input from its relays already, so it runs it before it ends too.
+        let takes_due_input =
+            waiting.is_none() && (takes_input || ending.is_some()) && reset_backlog.input_is_due();
         let command_drain = |command: &ProcessorNodeCommand| {
             let drain = command.input_drain(restoring);
             #[cfg(feature = "testing")]
@@ -723,6 +868,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         => UnitEvent::Progressed,
                     () = freeze.changed(), if ownership_frozen => UnitEvent::Progressed,
                     () = until_branch_table_change(&mut branch_changes) => UnitEvent::BranchTable,
+                    () = confirmation.progressed(), if !confirmation.is_settled() => {
+                        UnitEvent::BranchTable
+                    }
                     () = lifecycle_offers.until_replicated(),
                         if lifecycle_offers.awaits_replica() => UnitEvent::Progressed,
                     saved = claimed_lifecycle_save.until_ended(),
@@ -730,10 +878,18 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     built = until_built(&mut pending_build), if pending_build.is_some() => {
                         UnitEvent::Built(built.map(Box::new))
                     }
-                    () = until_input_asks_again(&mut resting, &told_to_end, &stop),
+                    () = until_input_asks_again(&mut resting, &restore_context.tenure, &stop),
                         if resting.is_some() => UnitEvent::AskAgain,
+                    () = restore_context.until_it_has_to_empty(),
+                        if reset_backlog.watches_gate(reset_cover) => UnitEvent::ResetGate,
+                    () = reset_backlog.until_gate_opens(),
+                        if reset_backlog.watches_gate(reset_cover) => UnitEvent::ResetGate,
+                    () = std::future::ready(()), if takes_due_claims => UnitEvent::DueClaim,
                     next = interaction.next_with_command_drain(wake.clone(), receive_input, command_drain),
                         if takes_events => UnitEvent::Relay(next),
+                    // No command waits for the input a reset let go of, as none waits for the
+                    // batches that the relays hold.
+                    () = std::future::ready(()), if takes_due_input => UnitEvent::DueInput,
                     woke = wake.wait(), if !takes_events => match woke {
                         Ok(()) => UnitEvent::Progressed,
                         Err(error) => {
@@ -750,20 +906,27 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             }
         };
         let taken = match event {
-            UnitEvent::Read(Some(ProcessorUnitRead::SelectStateBranches {
-                selection,
-                response,
-            })) => {
-                SelectedStateBranches::answer(
-                    response,
-                    &instances,
-                    selection,
-                    pending_restore.is_some(),
-                );
+            UnitEvent::Read(Some(ProcessorUnitRead::ListStateBranches { response })) => {
+                SelectedStateBranch::answer_all(response, &instances, pending_restore.is_some());
+                continue;
+            }
+            UnitEvent::Read(Some(ProcessorUnitRead::FindStateBranch { key, response })) => {
+                SelectedStateBranch::answer(response, &instances, key, pending_restore.is_some());
                 continue;
             }
             UnitEvent::Read(Some(ProcessorUnitRead::LocateBranches(lookup))) => {
                 locating = Some(lookup);
+                continue;
+            }
+            UnitEvent::Read(Some(ProcessorUnitRead::PartitionOfBranch(question))) => {
+                if let Some(moves) = moves.as_ref() {
+                    nervix_primitives::expect_lint!(
+                        nervix::lifecycle_call,
+                        "the unit asks itself about a key it holds outside its partition at most \
+                         twice per expiry scan",
+                        question.answer(&runtime_handle, &domain, moves.transition(), &instances)
+                    );
+                }
                 continue;
             }
             UnitEvent::Read(None) => {
@@ -781,11 +944,8 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         finish_checkpoint(&instances, checkpointed);
                     }
                     StepDone::Prepared(prepared) => {
-                        let reset_context = ProcessorWasmStateResetContext::new(
-                            &runtime_handle,
-                            &domain,
-                            &template,
-                        );
+                        let reset_context =
+                            ProcessorWasmStateResetContext::new(&restore_context, &template);
                         let end = reset_context
                             .finish_prepare(&mut instances, &mut prepared_reset, prepared)
                             .await;
@@ -840,6 +1000,48 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     .assured("a unit waits for fewer than 2^64 moves over its lifetime");
                 continue;
             }
+            UnitEvent::ResetGate => {
+                let Some(scope) = reset_cover.fenced() else {
+                    continue;
+                };
+                // The change that ends the unit waits until the unit holds nothing, and its node
+                // goes on with the reset only after that change. So the unit waits for no reset.
+                let gate = if restore_context.has_to_empty() {
+                    None
+                } else {
+                    nervix_primitives::expect_lint!(
+                        nervix::lifecycle_call,
+                        "a unit looks for the gate of the reset that reached it once, and once \
+                         more when that gate opens",
+                        runtime_handle.wasm_state_reset_gate(&unit, scope)
+                    )
+                };
+                if let Some(gate) = gate {
+                    reset_backlog.found_gate(gate);
+                    continue;
+                }
+                for input in reset_backlog.stop_waiting() {
+                    refuse_stopped(input);
+                }
+                if let Some(moves) = moves.as_mut() {
+                    for input in moves.take_parked_in(scope, &instances) {
+                        refuse_stopped(input);
+                    }
+                }
+                continue;
+            }
+            UnitEvent::DueClaim => {
+                let Some(claim) = reset_backlog.next_claim() else {
+                    continue;
+                };
+                WaitingEvent::Command(ProcessorNodeCommand::PartitionClaim(claim))
+            }
+            UnitEvent::DueInput => {
+                let Some(input) = reset_backlog.next_input() else {
+                    continue;
+                };
+                WaitingEvent::Input(input)
+            }
             UnitEvent::LifecycleSaved(saved) => {
                 // A save that outlived the unit's moves has no claim or forget left to settle.
                 if let Some(moves) = moves.as_mut()
@@ -861,9 +1063,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     domain: &domain,
                     template: &template,
                     domain_clock: &domain_clock,
-                    held_rows: &restore_context.held_rows,
-                    told_to_end: &told_to_end,
+                    course: &restore_context.course,
                     stop: &stop,
+                    tenure: &restore_context.tenure,
                 };
                 let branches = instances.len();
                 nervix_primitives::expect_lint!(
@@ -926,7 +1128,11 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     drop(work);
                     continue;
                 }
-                UnitItem::Input(ProcessorBranchInput { relay, batch, work })
+                let taken = ProcessorBranchInput { relay, batch, work };
+                let Some(input) = reset_backlog.line_up(taken) else {
+                    continue;
+                };
+                UnitItem::Input(input)
             }
             WaitingEvent::Relay {
                 event: RelayInteractionEvent::Wake,
@@ -966,17 +1172,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
         };
         let released = match item {
             UnitItem::Input(input) => {
-                let branch = input.batch.key.as_ref().map(BranchKey::fingerprint);
-                if reset_fence
-                    .as_ref()
-                    .is_some_and(|reset| reset.scope().contains(branch.as_ref()))
-                {
-                    for ack in input.batch.acks.iter() {
-                        ack.no_ack("WASM guest-state reset is not ready for this branch");
-                    }
-                    drop(input.work);
+                let Some(input) = reset_backlog.pass(reset_cover, input) else {
                     continue;
-                }
+                };
                 let admitted = match moves.as_mut() {
                     Some(moves) => {
                         moves.admit(&runtime_handle, &domain, &template, &instances, input)
@@ -988,7 +1186,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 };
                 // A step that holds the input back, or an eviction that is due, keeps the batch
                 // waiting; so does a step changing the batch's branch.
-                if steps.holds_back(&input.batch.key) || eviction_due {
+                if steps.pauses_input() || eviction_due {
                     waiting = Some(ParkedEvent {
                         at: progress,
                         event: WaitingEvent::Input(input),
@@ -1002,9 +1200,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         domain: &domain,
                         template: &template,
                         domain_clock: &domain_clock,
-                        held_rows: &restore_context.held_rows,
-                        told_to_end: &told_to_end,
+                        course: &restore_context.course,
                         stop: &stop,
+                        tenure: &restore_context.tenure,
                     },
                     &mut instances,
                     input.relay,
@@ -1019,21 +1217,14 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 match dispatched {
                     DispatchedInput::Done => {}
                     DispatchedInput::Building(pending) => pending_build = Some(pending),
-                    DispatchedInput::Changing(input) => {
+                    DispatchedInput::Held(held) => {
+                        let parked =
+                            held.park(&restore_context, &template, &mut instances, &mut steps);
                         waiting = Some(ParkedEvent {
                             at: progress,
-                            event: WaitingEvent::Input(input),
+                            event: WaitingEvent::Input(parked.input),
                         });
-                    }
-                    DispatchedInput::Resting {
-                        input,
-                        partition_move,
-                    } => {
-                        waiting = Some(ParkedEvent {
-                            at: progress,
-                            event: WaitingEvent::Input(input),
-                        });
-                        resting = Some(partition_move);
+                        resting = parked.partition_move;
                     }
                 }
                 continue;
@@ -1142,9 +1333,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     }
                     continue;
                 }
-                // A claim's progress and a retired transition change the unit's branches and
-                // hand input to them, so they wait for a checkpoint that visits every branch and
-                // for a reset that owns some of them.
+                // A retired transition changes the unit's branches and hands input to them, so it
+                // waits for a checkpoint that visits every branch and for a reset that owns some
+                // of them.
                 ProcessorNodeCommand::PartitionTransitionRetired if steps.unit_step_runs() => {
                     waiting = Some(ParkedEvent {
                         at: progress,
@@ -1169,7 +1360,21 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     };
                     VecDeque::from(retired.drain_parked())
                 }
-                ProcessorNodeCommand::PartitionClaim(claim) if steps.unit_step_runs() => {
+                // The unit takes no key in while a reset replaces its guest state, whatever the
+                // claim brings. The report waits beside the unit's other work until the unit
+                // commits or aborts the reset.
+                ProcessorNodeCommand::PartitionClaim(claim) if reset_cover.holds_claim(&claim) => {
+                    let Some(moves) = moves.as_mut() else {
+                        continue;
+                    };
+                    if let Some(claim) = moves.set_aside(&restore_context, &template, claim) {
+                        reset_backlog.keep_claim(claim);
+                    }
+                    continue;
+                }
+                // A claim's progress changes the unit's branches and hands input to them, so it
+                // waits for a checkpoint that visits every branch.
+                ProcessorNodeCommand::PartitionClaim(claim) if steps.visits_whole_unit() => {
                     // A report that waits holds the unit's input back, so the claim of a key no
                     // input waits for ends instead.
                     let claim = match moves.as_mut() {
@@ -1219,6 +1424,14 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     }
                     continue;
                 }
+                // The key's holder keeps input of it waiting until this unit has the branch, so the
+                // unit takes the key as it takes one whose input waits here.
+                ProcessorNodeCommand::PartitionDemand(demanded) => {
+                    if let Some(moves) = moves.as_mut() {
+                        moves.take_demand(&restore_context, &template, &instances, demanded);
+                    }
+                    continue;
+                }
                 // What a frozen unit holds is captured for its next owner, so a claimed branch waits
                 // for the freeze to end. A move that captures this unit asks it to through this loop,
                 // after it published the freeze that this turn read.
@@ -1239,6 +1452,12 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     let Some(moves_in_progress) = moves.as_mut() else {
                         continue;
                     };
+                    // This unit cannot tell any more where the state of the branch is that a
+                    // statement looks for. The statement sees its lookup dropped and waits for the
+                    // unit's end.
+                    if claim.is_given_up() {
+                        locating = None;
+                    }
                     let ClaimProgressOutcome {
                         mut released,
                         install,
@@ -1250,6 +1469,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                             &restore_context,
                             &template,
                             &mut instances,
+                            &confirmation,
                             claim
                         )
                     );
@@ -1257,7 +1477,23 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     // branch as an attempt. It runs alone while it makes progress, as an install
                     // awaited inline did; one that waits for capacity goes on beside the unit's
                     // commands and reports back once built, while the key's input stays parked.
-                    if let Some(install) = install {
+                    if let Some(mut install) = install {
+                        let installed = nervix_primitives::expect_lint!(
+                            nervix::lifecycle_call,
+                            "an installed claim writes its fetched checkpoints only while this \
+                             unit owns them",
+                            install.install_checkpoints(&restore_context).await
+                        );
+                        if let Err(error) = installed {
+                            tracing::error!(
+                                domain = domain.as_str(),
+                                processor = template.owner.node.identifier.as_str(),
+                                branch = %crate::runtime::BranchScope::from(&Some(install.key().clone())),
+                                error = %format_args!("{error:#}"),
+                                "partition claim failed for good; the key's input stays parked"
+                            );
+                            continue;
+                        }
                         let offered = install.is_offered();
                         let mut attempt = nervix_primitives::expect_lint!(
                             nervix::lifecycle_call,
@@ -1323,11 +1559,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         });
                         continue;
                     }
-                    if let Some(moves) = moves.as_mut() {
-                        moves.give_up_offered_claims();
-                    }
+                    reset_backlog.reset_arrived();
                     let reset_context =
-                        ProcessorWasmStateResetContext::new(&runtime_handle, &domain, &template);
+                        ProcessorWasmStateResetContext::new(&restore_context, &template);
                     if let Some(command) = reset_context
                         .start_preparation(
                             &mut instances,
@@ -1359,8 +1593,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 }
                 ProcessorNodeCommand::AbortWasmStateReset { request, response } => {
                     let result = abort_processor_wasm_state_reset(
-                        &runtime_handle,
-                        &domain,
+                        &restore_context,
                         &template,
                         &mut instances,
                         &request,
@@ -1393,14 +1626,8 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     match reset.phase() {
                         nervix_models::WasmStateResetPhase::Publishing => {
                             reset_fence = Some(reset.clone());
-                            if let Some(moves) = moves.as_mut() {
-                                moves.give_up_offered_claims();
-                            }
-                            let reset_context = ProcessorWasmStateResetContext::new(
-                                &runtime_handle,
-                                &domain,
-                                &template,
-                            );
+                            let reset_context =
+                                ProcessorWasmStateResetContext::new(&restore_context, &template);
                             let started = reset_context
                                 .begin_commit(&mut instances, reset, &mut prepared_reset, response)
                                 .await;
@@ -1424,6 +1651,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         nervix_models::WasmStateResetPhase::Ready => {
                             let result = complete_processor_wasm_state_reset(
                                 &ModelName::from(&processor),
+                                &mut instances,
                                 &reset,
                                 &mut reset_fence,
                                 &mut prepared_reset,
@@ -1437,12 +1665,13 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 }
             },
         };
-        // Input a claim or a retired transition released runs in the order it was parked. Input
-        // whose branch a step changes, or that a step holds back, waits with the rest behind it.
-        let mut released = released;
+        // Input a claim or a retired transition released runs in the order it was parked, except
+        // what a reset covers, which waits for the reset. Input whose branch a step changes, or
+        // that a step holds back, waits with the rest behind it.
+        let mut released = reset_backlog.pass_released(reset_cover, released);
         while let Some(input) = released.pop_front() {
             nervix_primitives::task::consume_budget().await;
-            if steps.holds_back(&input.batch.key) || eviction_due {
+            if steps.pauses_input() || eviction_due {
                 released.push_front(input);
                 waiting = Some(ParkedEvent {
                     at: progress,
@@ -1457,9 +1686,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     domain: &domain,
                     template: &template,
                     domain_clock: &domain_clock,
-                    held_rows: &restore_context.held_rows,
-                    told_to_end: &told_to_end,
+                    course: &restore_context.course,
                     stop: &stop,
+                    tenure: &restore_context.tenure,
                 },
                 &mut instances,
                 input.relay,
@@ -1472,12 +1701,13 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 eviction_due = true;
             }
             if let Some(held) = held {
-                released.push_front(held.input);
+                let parked = held.park(&restore_context, &template, &mut instances, &mut steps);
+                released.push_front(parked.input);
                 waiting = Some(ParkedEvent {
                     at: progress,
                     event: WaitingEvent::Inputs(released),
                 });
-                resting = held.partition_move;
+                resting = parked.partition_move;
                 break;
             }
         }
@@ -1519,6 +1749,10 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 drop(input.work);
             }
         }
+        for input in reset_backlog.into_input() {
+            released.release_batch(DiscardedWorkKind::UnprocessedMessages, input.batch);
+            drop(input.work);
+        }
         interaction
             .release_held_input_as_done(DiscardedWorkKind::UnprocessedMessages, &mut released);
         nervix_primitives::expect_lint!(
@@ -1547,9 +1781,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
-            held_rows: &restore_context.held_rows,
-            told_to_end: &told_to_end,
+            course: &restore_context.course,
             stop: &stop,
+            tenure: &restore_context.tenure,
         };
         nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
@@ -1588,9 +1822,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                                 domain: &domain,
                                 template: &template,
                                 domain_clock: &domain_clock,
-                                held_rows: &restore_context.held_rows,
-                                told_to_end: &told_to_end,
+                                course: &restore_context.course,
                                 stop: &stop,
+                                tenure: &restore_context.tenure,
                             },
                             &mut instances,
                             input,
@@ -1615,6 +1849,11 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
         for input in moves.drain_parked() {
             refuse_unsettled_input(input);
         }
+    }
+    // So is input that waits for a reset the unit does not see end: the guest that would take it
+    // starts in another unit, or once this one starts again.
+    for input in reset_backlog.into_input() {
+        input.return_to_source("the processor unit stopped before its WASM state reset was ready");
     }
     let final_lifecycle = nervix_primitives::expect_lint!(
         nervix::lifecycle_call,
@@ -1645,16 +1884,17 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         nervix::lifecycle_call,
                         "a unit compares the copies its restore brought back with its partition's \
                          list once more before it hands its branches over",
-                        UnitBranchLists {
-                            runtime: &runtime_handle,
-                            domain: &domain,
+                        UnitBranchLists::new(
+                            &runtime_handle,
+                            &domain,
                             parametrizer,
-                            transition: template.partition_transition.as_ref(),
-                        }
+                            template.partition_transition.as_ref(),
+                            &confirmation,
+                        )
                         .confirm(&instances)
                     );
                 }
-                nervix_primitives::expect_lint!(
+                let mut handoffs = nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
                     "the ownership transfer transition captures and detaches its retained branch \
                      generations",
@@ -1666,7 +1906,14 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         &mut instances,
                     )
                 )
-                .await
+                .await;
+                // The branches a reset stopped handed over already. The successor opens the state
+                // of the generation in force: the one they ended with, or the fresh one once the
+                // reset was published.
+                if let Some(prepared) = prepared_reset {
+                    handoffs.extend(prepared.into_handoffs());
+                }
+                handoffs
             }
         };
         response

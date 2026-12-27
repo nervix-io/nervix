@@ -13,10 +13,9 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     Assignment, AssignmentTarget, CorrelationTimeoutAction, CorrelationTimeoutPolicy,
-    CorrelatorMatchPolicy, FieldName, FieldPath, InferencerExecutionMode,
-    InferencerTensorDeclaration, MessageErrorClass, MessageErrorOperation, ModelKind, ModelName,
-    NodeUnitRef, ParametrizerName, RaisedMessageError, RelayName, ResourceName, RouteConstruction,
-    Timestamp, UnitKind, i256,
+    CorrelatorMatchPolicy, FieldName, InferencerExecutionMode, InferencerTensorDeclaration,
+    MessageErrorClass, MessageErrorOperation, ModelKind, ModelName, NodeUnitRef, ParametrizerName,
+    RaisedMessageError, RelayName, ResourceName, RouteConstruction, Timestamp, UnitKind, i256,
 };
 use nervix_primitives::sync::{Arc, StdArc};
 use nervix_roto::UdfExecutor;
@@ -30,7 +29,6 @@ use nervix_vm::{
 };
 use nervix_wasm::CompiledWasmProcessor;
 use ordered_float::OrderedFloat;
-use sorted_vec::SortedSet;
 
 use super::{
     BranchBufferDeadline, BranchBufferTimer, BranchBufferTimingResult, BranchKey, BranchRuntime,
@@ -39,7 +37,7 @@ use super::{
     HeldReordererBatch, HeldRowSchemas, HeldRowsCopy, HeldRowsJournal, HeldRowsSnapshot,
     KeyPartErrors, PendingMaterializedBatch, RelayBoundaryServices, RelayMessage, RelayRecordBatch,
     ReplicatedWasmProcessorState, ReplicatedWindowProcessorState, RuntimeFlushPolicy,
-    RuntimeInputCollectPolicy, RuntimeInputCollector, SharedRemoteAckTiming,
+    RuntimeInputCollectPolicy, RuntimeInputCollector, SharedRemoteAckTiming, UnitCourse,
     WasmGuestStateResetFence, WasmLiveInstance, WindowAccumulatorPlan, WindowProcessorState,
     inferencer::{InferenceSession, PreparedInference},
 };
@@ -152,8 +150,7 @@ impl NewRowRoots {
 
     /// The acknowledgement set of one new row.
     pub(super) fn start(&self) -> AckSet {
-        let (acks, _unobserved) = AckSet::tracked_root(Arc::clone(&self.tracker));
-        acks
+        AckSet::new_row(&self.tracker)
     }
 }
 
@@ -193,6 +190,12 @@ impl WasmHeldInputs {
             inputs: WasmAckMap::default(),
             ending: WasmBranchEnded { processor, branch },
         }
+    }
+
+    /// Whether one of the held inputs still owes its source an answer. An input that a `DETACHED`
+    /// consumer took in owes none. This goes through every input the guest holds.
+    pub(super) fn owe_an_answer(&self) -> bool {
+        self.inputs.values().any(|input| !input.acks.is_empty())
     }
 }
 
@@ -340,11 +343,11 @@ pub(super) enum RelayProcessorOperationTemplate {
         output_routes: RelayProcessorOutputsTemplate,
         left_relays: Vec<RelayName>,
         right_relays: Vec<RelayName>,
-        correlate_where: nervix_models::Expression,
+        correlate_by: crate::registry::CorrelationKeyPlan,
         match_policy: CorrelatorMatchPolicy,
         max_time: Duration,
         timeout_policy: CorrelationTimeoutPolicy,
-        compiled_where_program: Option<CompiledCorrelatorWhereProgram>,
+        compiled_key_programs: Option<CompiledCorrelatorKeyPrograms>,
         compiled_output_programs: Vec<Option<CompiledCorrelatorOutputProgram>>,
     },
     Junction {
@@ -459,13 +462,15 @@ pub(super) enum RelayProcessorOperationNode {
         output_routes: RelayProcessorOutputsNode,
         left_relays: Vec<RelayName>,
         right_relays: Vec<RelayName>,
-        correlate_where: nervix_models::Expression,
+        correlate_by: crate::registry::CorrelationKeyPlan,
         match_policy: CorrelatorMatchPolicy,
         max_time: Duration,
         timeout_policy: CorrelationTimeoutPolicy,
-        compiled_where_program: Option<Box<CompiledCorrelatorWhereProgram>>,
+        compiled_key_programs: Option<Box<CompiledCorrelatorKeyPrograms>>,
         compiled_output_programs: Vec<Option<Box<CompiledCorrelatorOutputProgram>>>,
-        state: CorrelatorBranchState,
+        /// Behind its own allocation, as the index of waiting records by key is much larger than
+        /// what any other kind keeps inline.
+        state: Box<CorrelatorBranchState>,
     },
     Junction {
         output_routes: RelayProcessorOutputsNode,
@@ -531,12 +536,11 @@ pub(super) enum ProcessorCompileError {
     DeduplicatorWithoutKeys { processor: ModelName },
     #[error("deduplicator '{}' DEDUPLICATE ON program is invalid", .processor.as_str())]
     DeduplicatorKeyProgram { processor: ModelName },
-    #[error("correlator '{}' CORRELATE WHERE is invalid", .processor.as_str())]
-    CorrelateWhereInvalid { processor: ModelName },
-    #[error("correlator '{}' requires both LEFT and RIGHT inputs", .processor.as_str())]
-    CorrelatorSides { processor: ModelName },
-    #[error("correlator '{}' CORRELATE WHERE compile failed", .processor.as_str())]
-    CorrelateWhereCompile { processor: ModelName },
+    #[error("correlator '{}' CORRELATE BY {side} program is invalid", .processor.as_str())]
+    CorrelatorKeyProgram {
+        processor: ModelName,
+        side: nervix_models::CorrelatorSide,
+    },
     #[error(
         "correlator '{}' TO output '{}' is invalid",
         .processor.as_str(),
@@ -721,6 +725,61 @@ impl RelayProcessorOperationNode {
             | Self::Junction { .. }
             | Self::Inferencer { .. }
             | Self::WasmProcessor { .. } => 0,
+        }
+    }
+
+    /// Whether the operation holds a record that waits for what only other input brings, while its
+    /// source waits for the answer: a correlator until the partner arrives, or a WASM guest that has
+    /// not decided its input. A resting unit can have left that other input, so a paused domain's
+    /// drain needs to know. What a reorderer holds leaves at its own time, whatever else arrives.
+    ///
+    /// A guest is only looked at on the courses its unit can be on while a paused domain drains,
+    /// because that goes through every input it holds.
+    pub(super) fn holds_waiting_record(&self, course: UnitCourse) -> bool {
+        match self {
+            Self::Correlator { state, .. } => state.owes_an_answer(),
+            Self::WasmProcessor { ack_map, .. } => match course {
+                UnitCourse::Rests | UnitCourse::Ends => ack_map.owe_an_answer(),
+                UnitCourse::RunsOn
+                | UnitCourse::Replaced
+                | UnitCourse::HandedOver
+                | UnitCourse::Dropped => false,
+            },
+            Self::Deduplicator { .. }
+            | Self::WindowProcessor { .. }
+            | Self::Junction { .. }
+            | Self::Reorderer { .. }
+            | Self::Inferencer { .. } => false,
+        }
+    }
+
+    /// Whether the operation's WASM guest took input in since it was last asked to flush, so it can
+    /// hold rows that nothing else of the operation shows.
+    pub(super) fn has_unflushed_guest(&self) -> bool {
+        match self.live_guest() {
+            Some(live) => live.took_input_since_its_flush(),
+            None => false,
+        }
+    }
+
+    /// Whether anything ran the operation's WASM guest since it was last asked to flush, so a flush
+    /// can release something.
+    pub(super) fn guest_ran_since_its_flush(&self) -> bool {
+        match self.live_guest() {
+            Some(live) => live.ran_since_its_flush(),
+            None => false,
+        }
+    }
+
+    fn live_guest(&self) -> Option<&WasmLiveInstance> {
+        match self {
+            Self::WasmProcessor { instance, .. } => instance.as_deref(),
+            Self::Deduplicator { .. }
+            | Self::WindowProcessor { .. }
+            | Self::Junction { .. }
+            | Self::Reorderer { .. }
+            | Self::Correlator { .. }
+            | Self::Inferencer { .. } => None,
         }
     }
 
@@ -975,14 +1034,33 @@ pub(super) struct CompiledReordererProgram {
     pub(super) part_errors: KeyPartErrors,
 }
 
-/// A correlator's compiled `CORRELATE WHERE`, with what a comparison it cannot compute reports.
+/// The key one side of a correlator constructs for the records that arrive on it: the program that
+/// computes the key's fields in schema order, and what each written assignment reports when it
+/// cannot be computed for a record.
 #[derive(Debug, Clone)]
-pub(super) struct CompiledCorrelatorWhereProgram {
-    /// The correlator that compares, which a failed comparison names.
-    pub(super) processor: ModelName,
+pub(super) struct CompiledCorrelatorKeyProgram {
     pub(super) program: Arc<VmCompiledProgram>,
-    /// The `left` and `right` fields `CORRELATE WHERE` reads, which a failed comparison names.
-    pub(super) fields: SortedSet<FieldPath>,
+    pub(super) key_count: usize,
+    pub(super) part_errors: KeyPartErrors,
+}
+
+/// A correlator's compiled `CORRELATE BY`: the key program of each side.
+#[derive(Debug, Clone)]
+pub(super) struct CompiledCorrelatorKeyPrograms {
+    pub(super) left: CompiledCorrelatorKeyProgram,
+    pub(super) right: CompiledCorrelatorKeyProgram,
+}
+
+impl CompiledCorrelatorKeyPrograms {
+    pub(super) fn side(
+        &self,
+        side: nervix_models::CorrelatorSide,
+    ) -> &CompiledCorrelatorKeyProgram {
+        match side {
+            nervix_models::CorrelatorSide::Left => &self.left,
+            nervix_models::CorrelatorSide::Right => &self.right,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

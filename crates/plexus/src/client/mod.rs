@@ -505,7 +505,7 @@ pub(crate) fn alter_client_parser<'src>()
 -> impl Parser<'src, &'src [Token], AlterClient, extra::Err<ParseError<'src>>> + Clone {
     let mut alternatives = Vec::new();
     for connector in ConnectorKind::iter() {
-        let Some(declaration) = connector.client() else {
+        let Some(declaration) = ClientDeclaration::of(connector) else {
             continue;
         };
         alternatives.push(alter_declared_client(connector, declaration).boxed());

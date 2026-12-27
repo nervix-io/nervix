@@ -6,7 +6,7 @@
 //!   other partitions; and admitting each page's changes as the unit's own work.
 //! - **Depends on.** The unit's task, the partitions' branch tables, the unit's part in a partition
 //!   transition with what it publishes about it, its freeze and work counts, whether its domain
-//!   stops or pauses on this node, and the statement's compiled condition.
+//!   stops or pauses on this node, and the statement's compiled condition and `SET` list.
 //! - **Must not know.** Plexus text, the schedule a statement was planned against, who asked for
 //!   the change, or where its report goes.
 
@@ -17,11 +17,13 @@
 
 pub(in crate::runtime) mod branch;
 mod counters;
+mod inferencer;
 mod judge;
 mod keys;
 pub(in crate::runtime) mod lookup;
 pub(in crate::runtime) mod moves;
 mod page;
+mod record_update;
 pub(in crate::runtime) mod records;
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_tests;
@@ -30,19 +32,23 @@ use std::future::Future;
 
 use arrow_schema::FieldRef;
 use nervix_models::{
-    BranchKeyFingerprint, DeduplicatorName, DomainName, DomainNodeRef, DomainNodeUnitRef,
-    ModelKind, NodeRef, NodeUnitRef, ParametrizerName, RelayName, StateChangeOperation, Unit,
+    BranchKeyPosition, DeduplicatorName, DomainName, DomainNodeRef, DomainNodeUnitRef,
+    InferencerName, ModelKind, NodeRef, NodeUnitRef, ParametrizerName, RelayName,
+    ResolvedParametrization, Unit,
 };
-use nervix_primitives::sync::{Arc, CancellationToken, DropGuard, Mutex, MutexGuard, StdArc, mpsc};
-use tracing::debug;
+use nervix_primitives::sync::{
+    Arc, CancellationToken, DropGuard, Mutex, MutexGuard, StdArc, mpsc, watch,
+};
 
 pub(crate) use self::{
     counters::StateChangeCounters,
     judge::UnitCondition,
     moves::RangeVisits,
     page::{ChangedPage, KeyRange, NextPage, NextVisit, VisitedPage},
+    record_update::RecordUpdate,
 };
 use self::{
+    inferencer::InferencerStateChange,
     judge::{Judgement, RowsToJudge},
     keys::KeysChange,
     moves::VisitedKeys,
@@ -50,13 +56,16 @@ use self::{
     records::RelayRecordsChange,
 };
 use super::{
-    BranchKey, ProcessorUnitRead, RelayUnitRef, Runtime,
+    BranchKeyOrder, ProcessorUnitRead, RelayProcessorOperationTemplate, RelayUnitRef, Runtime,
+    UnitRestore,
     entity_gate::{NodeQuiesceCounters, NodeQuiesceWorkGuard, OwnershipHandoffFreezeWatch},
     materialized_partition_moves::RelayStateCommand,
     parametrizer_partition::BranchTableView,
     partition_claims::UnitPartitionTransition,
     partition_holdings::UnitHoldings,
+    state_table_read::StateTableSeek,
 };
+use crate::registry::InferencerStatePlan;
 
 /// A unit's one place for a page of changes, for as long as the unit's task runs.
 ///
@@ -105,20 +114,39 @@ impl ChangeTurn {
 
 /// What a statement does to the rows of one unit's state table, compiled for the unit.
 pub(crate) struct UnitStateChange {
-    pub(crate) operation: StateChangeOperation,
+    pub(crate) table: ChangedTable,
     pub(crate) rows: SelectedRows,
 }
 
-/// A state table a statement can change: the graph node that keeps it, and what its rows are read
-/// by.
+/// A state table a statement can change: the graph node that keeps it, what its rows are read by,
+/// and what becomes of the selected ones.
 pub(crate) enum ChangedTable {
-    /// The keys a deduplicator remembers, whose key has these fields, in its order.
+    /// The keys a deduplicator remembers, whose key has these fields, in its order. The
+    /// deduplicator forgets the selected ones.
     DeduplicatorKeys {
         deduplicator: DeduplicatorName,
         key: Vec<FieldRef>,
     },
     /// The record each branch of a materialized relay keeps, which has this many fields.
-    RelayRecord { relay: RelayName, fields: usize },
+    RelayRecord {
+        relay: RelayName,
+        fields: usize,
+        change: RecordChange,
+    },
+    /// The carried state record each branch of a stateful inferencer keeps.
+    InferencerState {
+        inferencer: InferencerName,
+        change: RecordChange,
+    },
+}
+
+/// What becomes of the records a statement selects.
+#[derive(Clone)]
+pub(crate) enum RecordChange {
+    /// Their branches lose them.
+    Drop,
+    /// They are corrected in place, by one list every page of the unit computes.
+    Update(Arc<RecordUpdate>),
 }
 
 impl ChangedTable {
@@ -129,6 +157,9 @@ impl ChangedTable {
                 NodeRef::new(ModelKind::Deduplicator, deduplicator)
             }
             Self::RelayRecord { relay, .. } => NodeRef::new(ModelKind::Relay, relay),
+            Self::InferencerState { inferencer, .. } => {
+                NodeRef::new(ModelKind::Inferencer, inferencer)
+            }
         }
     }
 }
@@ -138,8 +169,8 @@ pub(crate) enum SelectedRows {
     Every,
     Where {
         condition: UnitCondition,
-        /// The one branch the condition can hold for, when it fixes every field of the branch key.
-        branch: Option<BranchKey>,
+        /// Where in the branch key order the condition can hold.
+        seek: Box<StateTableSeek>,
     },
 }
 
@@ -151,10 +182,10 @@ impl SelectedRows {
         }
     }
 
-    fn branch(&self) -> Option<&BranchKey> {
+    fn seek(&self) -> Option<&StateTableSeek> {
         match self {
             Self::Every => None,
-            Self::Where { branch, .. } => branch.as_ref(),
+            Self::Where { seek, .. } => Some(seek.as_ref()),
         }
     }
 }
@@ -170,6 +201,8 @@ pub(crate) struct StateChangeUnit {
     /// The parametrizer whose partition decides the unit's branches, or nothing for a graph node
     /// that runs unparametrized.
     parametrizer: Option<ParametrizerName>,
+    /// The order of the parametrizer's branch keys, or nothing for an unparametrized graph node.
+    order: Option<BranchKeyOrder>,
     /// The unit's part in a transition of that parametrizer between partition counts, which the
     /// state of a key may not have followed yet.
     transition: Option<UnitPartitionTransition>,
@@ -184,13 +217,41 @@ enum StateOwner {
     /// The supervisor of a deduplicator's unit, whose branch tasks keep the keys.
     Deduplicator {
         reads: mpsc::Sender<ProcessorUnitRead>,
+        /// Whether the unit has restored its branches.
+        restore: watch::Receiver<UnitRestore>,
         key: Vec<FieldRef>,
     },
     /// The state task of a materialized relay's unit.
     Relay {
         commands: mpsc::Sender<RelayStateCommand>,
         fields: usize,
+        change: RecordChange,
     },
+    /// The supervisor of a stateful inferencer's unit, whose branch tasks keep carried tensors.
+    Inferencer {
+        reads: mpsc::Sender<ProcessorUnitRead>,
+        restore: watch::Receiver<UnitRestore>,
+        plan: InferencerStatePlan,
+        change: RecordChange,
+    },
+}
+
+impl StateOwner {
+    /// Resolves once the unit has restored its branches. That of a unit that ends before it did
+    /// never does.
+    async fn restored(&self) {
+        let mut restore = match self {
+            Self::Deduplicator { restore, .. } | Self::Inferencer { restore, .. } => {
+                restore.clone()
+            }
+            // The unit of a relay has its rows before its task runs.
+            Self::Relay { .. } => return,
+        };
+        let restored = restore.wait_for(|restore| *restore == UnitRestore::Finished);
+        if restored.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 impl Runtime {
@@ -213,11 +274,22 @@ impl Runtime {
         parametrizer: Option<&ParametrizerName>,
     ) -> Option<StateChangeUnit> {
         let node = table.node();
-        let (owner, turn, transition) = {
+        let (owner, turn, transition, order) = {
             let execution = self.inner.executions.get(domain)?;
-            let transition = match execution.revision.nodes.get(&node) {
+            let scheduled = execution.revision.nodes.get(&node);
+            let transition = match scheduled {
                 Some(node) => UnitPartitionTransition::of(node, unit),
                 None => None,
+            };
+            let order = match scheduled.and_then(|node| node.resolved_parametrization.as_ref()) {
+                Some(ResolvedParametrization::Parametrized { schema, .. }) => {
+                    Some(BranchKeyOrder::of(&schema.fields))
+                }
+                Some(
+                    ResolvedParametrization::Unparametrized
+                    | ResolvedParametrization::AwaitingTopology { .. },
+                )
+                | None => None,
             };
             match table {
                 ChangedTable::DeduplicatorKeys { key, .. } => {
@@ -226,19 +298,45 @@ impl Runtime {
                         .get(&NodeUnitRef::new(node.clone(), unit))?;
                     let owner = StateOwner::Deduplicator {
                         reads: task.reads.clone(),
+                        restore: task.restore.clone(),
                         key: key.clone(),
                     };
-                    (owner, task.change_turn.clone(), transition)
+                    (owner, task.change_turn.clone(), transition, order)
                 }
-                ChangedTable::RelayRecord { relay, fields } => {
+                ChangedTable::RelayRecord {
+                    relay,
+                    fields,
+                    change,
+                } => {
                     let task = execution
                         .relay_state_tasks
                         .get(&RelayUnitRef::new(relay.clone(), unit))?;
                     let owner = StateOwner::Relay {
                         commands: task.commands.clone(),
                         fields: *fields,
+                        change: change.clone(),
                     };
-                    (owner, task.change_turn.clone(), transition)
+                    (owner, task.change_turn.clone(), transition, order)
+                }
+                ChangedTable::InferencerState { change, .. } => {
+                    let unit_ref = NodeUnitRef::new(node.clone(), unit);
+                    let task = execution.node_tasks.get(&unit_ref)?;
+                    let routing = self.domain_routing(domain)?.load_full();
+                    let installed = routing.processor_plans.get(&unit_ref)?;
+                    let template = installed.template.processors.get(&node.identifier)?;
+                    let RelayProcessorOperationTemplate::Inferencer {
+                        state: Some(plan), ..
+                    } = &template.operation
+                    else {
+                        return None;
+                    };
+                    let owner = StateOwner::Inferencer {
+                        reads: task.reads.clone(),
+                        restore: task.restore.clone(),
+                        plan: plan.clone(),
+                        change: change.clone(),
+                    };
+                    (owner, task.change_turn.clone(), transition, order)
                 }
             }
         };
@@ -250,6 +348,7 @@ impl Runtime {
         Some(StateChangeUnit {
             runtime: self.clone(),
             parametrizer: parametrizer.cloned(),
+            order,
             transition,
             owner,
             freeze: OwnershipHandoffFreezeWatch::for_unit(self, entity_unit.clone()),
@@ -288,7 +387,7 @@ impl Runtime {
 }
 
 impl StateChangeUnit {
-    /// Applies `change` to the next page of the unit's branches: the first ones of `range` that the
+    /// Changes `rows` in the next page of the unit's branches: the first ones of `range` that the
     /// current partition count places in the unit. `visits` says what the units that held keys of
     /// the range outside their partition did with them.
     ///
@@ -296,14 +395,14 @@ impl StateChangeUnit {
     /// began are done.
     pub(crate) async fn change_placed_page(
         &self,
-        change: &UnitStateChange,
-        range: KeyRange,
+        rows: &SelectedRows,
+        range: &KeyRange,
         visits: &Arc<RangeVisits>,
         stop: &CancellationToken,
     ) -> ChangedPage {
-        let mut page = ChangePage::empty(range.after);
+        let mut page = ChangePage::empty(range.after.clone());
         let cut = self
-            .work_through(change, range, visits, &mut page, stop)
+            .work_through(rows, range, visits, &mut page, stop)
             .await
             .err();
         page.finish(self.unit.unit, visits, cut)
@@ -311,8 +410,8 @@ impl StateChangeUnit {
 
     async fn work_through(
         &self,
-        change: &UnitStateChange,
-        range: KeyRange,
+        rows: &SelectedRows,
+        range: &KeyRange,
         visits: &Arc<RangeVisits>,
         page: &mut ChangePage,
         stop: &CancellationToken,
@@ -321,24 +420,24 @@ impl StateChangeUnit {
         *page = match &self.parametrizer {
             Some(parametrizer) => {
                 let tables = self.tables(parametrizer, stop).await?;
-                ChangePage::of_tables(&tables, range, change.rows.branch()).await
+                ChangePage::of_tables(&tables, range, rows.seek()).await
             }
             None => ChangePage::of_execution(),
         };
         let visited = VisitedKeys::Placed(visits.clone());
-        self.change_branches(change, visited, page, stop).await
+        self.change_branches(rows, visited, page, stop).await
     }
 
-    /// Applies `change` to the next page of the keys the unit holds outside their partition, the
-    /// ones that follow `after` by fingerprint, and says what became of each. `stop` ends the page
-    /// as it ends [`Self::change_placed_page`].
+    /// Changes `rows` in the next page of the keys the unit holds outside their partition, the ones
+    /// that follow `after` in key order, and says what became of each. `stop` ends the page as it
+    /// ends [`Self::change_placed_page`].
     pub(crate) async fn change_misplaced_page(
         &self,
-        change: &UnitStateChange,
-        after: Option<BranchKeyFingerprint>,
+        rows: &SelectedRows,
+        after: Option<&BranchKeyPosition>,
         stop: &CancellationToken,
     ) -> VisitedPage {
-        let Some(transition) = &self.transition else {
+        let (Some(transition), Some(order)) = (&self.transition, &self.order) else {
             return VisitedPage::unvisited(NextVisit::Finished);
         };
         let _turn = match self.take_turn(stop).await {
@@ -350,9 +449,9 @@ impl StateChangeUnit {
             Ok(None) => return VisitedPage::unvisited(NextVisit::Finished),
             Err(cut) => return VisitedPage::cut(cut),
         };
-        let mut page = ChangePage::of_holdings(&holdings, after, change.rows.branch());
+        let mut page = ChangePage::of_holdings(&holdings, order, after, rows.seek()).await;
         let cut = self
-            .change_branches(change, VisitedKeys::Misplaced, &mut page, stop)
+            .change_branches(rows, VisitedKeys::Misplaced, &mut page, stop)
             .await
             .err();
         page.finish_visit(self.unit.unit, holdings.start, cut)
@@ -372,21 +471,18 @@ impl StateChangeUnit {
         self.until(turn, stop).await
     }
 
-    /// Has the unit's task change the branches of `page`, which are the ones `visited` says of the
-    /// unit's keys.
+    /// Has the unit's task change `rows` of the branches of `page`, which are the ones `visited`
+    /// says of the unit's keys.
     async fn change_branches(
         &self,
-        change: &UnitStateChange,
+        rows: &SelectedRows,
         visited: VisitedKeys,
         page: &mut ChangePage,
         stop: &CancellationToken,
     ) -> Result<(), PageCut> {
-        // Every operation of these tables removes the selected rows. One that does something else
-        // with them does not compile until it is handled here.
-        let StateChangeOperation::Delete = change.operation;
-        let condition = change.rows.condition();
+        let condition = rows.condition();
         match &self.owner {
-            StateOwner::Deduplicator { reads, key } => {
+            StateOwner::Deduplicator { reads, key, .. } => {
                 KeysChange {
                     unit: self,
                     visited,
@@ -398,13 +494,36 @@ impl StateChangeUnit {
                 .change(page)
                 .await
             }
-            StateOwner::Relay { commands, fields } => {
+            StateOwner::Relay {
+                commands,
+                fields,
+                change,
+            } => {
                 RelayRecordsChange {
                     unit: self,
                     visited,
                     commands,
                     fields: *fields,
                     condition,
+                    change,
+                    stop,
+                }
+                .change(page)
+                .await
+            }
+            StateOwner::Inferencer {
+                reads,
+                plan,
+                change,
+                ..
+            } => {
+                InferencerStateChange {
+                    unit: self,
+                    visited,
+                    reads,
+                    plan,
+                    condition,
+                    change,
                     stop,
                 }
                 .change(page)
@@ -419,11 +538,15 @@ impl StateChangeUnit {
     /// count placed it in lists it. A key whose external partition was inherited has its partition
     /// decided by the records that arrive: until one does, only the unit that holds the key can
     /// answer for it, so its own table lists every branch a unit has under such a count.
+    ///
+    /// A unit knows only once it has restored its branches whether a table of this node may lack
+    /// one of them. It answers for no branch before that either, so the page waits for it first.
     async fn tables(
         &self,
         parametrizer: &ParametrizerName,
         stop: &CancellationToken,
     ) -> Result<UnitTables<'_>, PageCut> {
+        self.until(self.owner.restored(), stop).await?;
         let moving = self
             .transition
             .as_ref()
@@ -455,10 +578,8 @@ impl StateChangeUnit {
     }
 
     /// The branch table of the partition `unit` as its scheduled owner published it, once this node
-    /// has it, or nothing when the node has no part of the partition any more.
-    ///
-    /// The owner tells its followers of its next change only. A node that returned, or that was out
-    /// of reach, therefore has no table while the partition is quiet, so the page asks for it.
+    /// has it and no unit here may have a branch it lacks, or nothing when the node has no part of
+    /// the partition any more.
     async fn partition_table(
         &self,
         parametrizer: &ParametrizerName,
@@ -466,61 +587,13 @@ impl StateChangeUnit {
         stop: &CancellationToken,
     ) -> Result<Option<StdArc<BranchTableView>>, PageCut> {
         let domain = &self.unit.entity.domain;
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            // Subscribed before the read, so no table published after it goes unseen.
-            let changes = self
-                .runtime
-                .branch_partition_changes(domain, parametrizer, unit);
-            if let Ok(table) =
-                self.runtime
-                    .branch_partition_view_for_unit(domain, parametrizer, unit)
-            {
-                return Ok(Some(table));
-            }
-            let Some(mut changes) = changes else {
-                return Ok(None);
-            };
-            let arrival = async {
-                nervix_primitives::select! {
-                    biased;
-                    // A closed channel means another service took the partition over, whose table
-                    // the next turn reads.
-                    _changed = changes.changed() => {}
-                    () = self.ask_for_partition_table(parametrizer, unit) => {}
-                }
-            };
-            self.until(arrival, stop).await?;
-        }
-    }
-
-    /// Asks the owner of the partition `unit` for its branch table until this node has got it.
-    async fn ask_for_partition_table(&self, parametrizer: &ParametrizerName, unit: Unit) {
-        let domain = &self.unit.entity.domain;
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let asked = self
-                .runtime
-                .refresh_unit_partition_view(domain, parametrizer, unit);
-            let Err(error) = asked.await else {
-                return;
-            };
-            debug!(
-                domain = domain.as_str(),
-                parametrizer = parametrizer.as_str(),
-                ?unit,
-                error = %format_args!("{error:#}"),
-                "a state change asks for the partition's branch table again"
-            );
-            nervix_primitives::declare_timer!(
-                retry,
-                "Retry asking for the branch table a state change needs after an owner or \
-                 transport failure",
-                setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(
-                    self.runtime.branch_follow_retry_interval()
-                )
-            )
-            .await;
+        let settled = self
+            .runtime
+            .until_branch_table_settles(domain, parametrizer, unit);
+        match self.until(settled, stop).await? {
+            Ok(table) => Ok(Some(table)),
+            // The node has not installed the partition, or has dropped it meanwhile.
+            Err(_) => Ok(None),
         }
     }
 

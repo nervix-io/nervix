@@ -1,8 +1,7 @@
-//! Bounded inspection of immutable deduplicator and window publications.
+//! Reading and counting what deduplicators and window processors publish.
 //!
 //! Layer: data plane.
-//! - **Owns.** Capturing one generation per branch, retained-row paging, complete counts and
-//!   Arrow sections for published keys, window inputs, headers and accumulator facts.
+//! - **Owns.** The state tables of published keys and windows, and their complete counts.
 //! - **Depends on.** Prepared processor plans, published generations, native window decoding,
 //!   the production window charge and the bulk executor.
 //! - **Must not know.** Models, Plexus, Row frames, sessions or presentation formats.
@@ -19,8 +18,6 @@
     )
 )]
 
-use std::collections::BTreeSet;
-
 use arrow_array::{TimestampNanosecondArray, UInt32Array, builder::StringBuilder};
 use arrow_schema::{FieldRef, Schema as ArrowSchema};
 use error_stack::{Report, ResultExt as _};
@@ -28,48 +25,42 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{
     AdmissionError, Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation,
 };
-use nervix_models::{ProcessorStateSection, StateInspectionBranchSelection, StateInspectionCounts};
+use nervix_models::ProcessorStateSection;
 use nervix_primitives::sync::{Arc, StdArc};
 
-#[cfg(test)]
-use super::ReorderKeyPart;
 use super::{
-    BranchKey, NodeUnitRef, RelayProcessorOperationTemplate, Runtime, RuntimeStateKind, Timestamp,
-    WindowAccumulatorPlan, WindowAggregateStorageKind, WindowArgumentColumns,
-    checked_add_duration_to_timestamp,
+    BranchKey, DomainName, NodeUnitRef, RelayProcessorOperationTemplate, Runtime, RuntimeStateKind,
+    RuntimeStatePlacement, Timestamp, WindowAccumulatorPlan, WindowAggregateStorageKind,
+    WindowArgumentColumns, checked_add_duration_to_timestamp,
     deduplicator::{PublishedDeduplicatorKey, PublishedKeys},
     processor_key_columns::{masked_key_bytes, named_key_column},
     processor_state_inspection::{
-        PageReply, ProcessorStatePage, ProcessorStatePageBounds, ProcessorStatePageError,
-        ProcessorStatePageMemory, ProcessorStatePageRead, ProcessorStateRun,
-        ProcessorStateSectionColumns, ProcessorStateSelection, ProcessorStateTableFilter,
-        ReplyMemory, extend_runs, held_row_bytes, map_processor_filter_error,
-        memory as page_memory, payload_columns, timestamp_column,
+        ProcessorStatePageError, held_row_bytes, map_processor_filter_error, memory as page_memory,
+        payload_columns, timestamp_column,
     },
     published_generation::Generation,
-    state_memory::{StateMemoryMeasure, slots as state_slots},
     state_table_filter::{
-        ChunkColumns, STATE_TABLE_FILTER_CHUNK_ROWS, project_runtime_rows_column,
-        typed_array_from_arrow,
+        deduplicator_key_column, project_runtime_rows_column, typed_array_from_arrow,
     },
+    state_table_read::Charging,
     window_state::{
-        AdmittedWindowSnapshot, WindowAccumulatorSnapshot, WindowProcessorStateSnapshot,
-        WindowPublishedSnapshot, WindowSnapshotError, WindowSnapshotSchemas,
-        decode_window_processor_layout, layout::WindowCheckpointLayout,
+        AdmittedWindowSnapshot, WindowAccumulatorSnapshot, WindowOpeningNeed,
+        WindowProcessorStateSnapshot, WindowPublishedSnapshot, WindowSnapshotError,
+        WindowSnapshotSchemas, decode_window_processor_layout, layout::WindowCheckpointLayout,
     },
     window_state_charge::WindowStateCharge,
 };
 
-mod capture;
-mod columns;
-mod page;
+mod counts;
+mod key_order;
+mod opening;
+mod tables;
 mod window;
 
 #[cfg(test)]
-use page::PublishedPageRequest;
-
-#[cfg(test)]
 mod cost_tests;
+#[cfg(test)]
+mod fixtures;
 #[cfg(test)]
 mod tests;
 
@@ -90,63 +81,6 @@ enum ReadPlan {
     },
 }
 
-struct CapturedBranch {
-    key: Option<BranchKey>,
-    registration: [u8; 16],
-    revision: u64,
-    state: CapturedState,
-}
-
-enum CapturedState {
-    Keys(StdArc<Generation<PublishedKeys>>),
-    Window(StdArc<Generation<Option<WindowPublishedSnapshot>>>),
-}
-
-struct OpenBranch {
-    key: Option<BranchKey>,
-    registration: [u8; 16],
-    revision: u64,
-    state: OpenState,
-}
-
-enum OpenState {
-    Keys(StdArc<Generation<PublishedKeys>>),
-    Window(WindowRead),
-}
-
-enum WindowRead {
-    Published(StdArc<Generation<Option<WindowPublishedSnapshot>>>),
-    Decoded {
-        admitted: Box<AdmittedWindowSnapshot>,
-        source: StdArc<Generation<Option<WindowPublishedSnapshot>>>,
-    },
-}
-
-impl WindowRead {
-    fn snapshot(&self) -> ReadResult<Option<&WindowProcessorStateSnapshot>> {
-        match self {
-            Self::Decoded { admitted, .. } => Ok(Some(&admitted.snapshot)),
-            Self::Published(generation) => match &generation.value {
-                Some(WindowPublishedSnapshot::Live(snapshot)) => Ok(Some(snapshot)),
-                None => Ok(None),
-                Some(WindowPublishedSnapshot::Sealed(_)) => {
-                    Err(Report::new(ProcessorStatePageError::Columns))
-                }
-            },
-        }
-    }
-}
-
-fn selected(selection: StateInspectionBranchSelection, key: &Option<BranchKey>) -> bool {
-    match selection {
-        StateInspectionBranchSelection::All => true,
-        StateInspectionBranchSelection::Unparametrized => key.is_none(),
-        StateInspectionBranchSelection::Branch(wanted) => {
-            key.as_ref().is_some_and(|key| key.fingerprint() == wanted)
-        }
-    }
-}
-
 fn add_bytes(first: u64, second: u64) -> ReadResult<u64> {
     first
         .checked_add(second)
@@ -163,7 +97,7 @@ fn reserve_bytes(memory: &mut Reservation, bytes: u64) -> ReadResult<()> {
         .change_context(ProcessorStatePageError::Admission)
 }
 
-/// The published window and prepared accumulator plan of one selected branch.
+/// The window one branch published, and the plan its processor runs by.
 #[derive(Clone, Copy)]
 struct WindowBranch<'a> {
     key: &'a Option<BranchKey>,
@@ -173,15 +107,7 @@ struct WindowBranch<'a> {
     width: Option<std::time::Duration>,
 }
 
-struct KeyRow {
-    key: Arc<super::DeduplicatorKey>,
-    seen_at: Timestamp,
-}
-
-struct WindowRow {
-    entry: super::window_state::WindowEntrySnapshot,
-}
-
+#[derive(Clone, Copy)]
 struct HeaderRow {
     revision: u64,
     rows: u64,
@@ -192,44 +118,17 @@ struct HeaderRow {
     bytes: u64,
 }
 
+#[derive(Clone, Copy)]
 struct StructureRow {
     index: u32,
     kind: WindowAggregateStorageKind,
     count: u64,
 }
 
-/// A row's logical page size, the buffers it builds, the row slot that retains its inputs,
-/// and the additional body its owner may send.
-struct PublishedRowCharge {
+/// The logical size of a metadata row, the buffers it builds, and what it adds to the body that
+/// carries it to another node.
+struct MetadataRowCharge {
     logical: u64,
     columns: u64,
-    slot: u64,
     body: u64,
-}
-
-/// One unit's bounded page, counting metadata separately from the retained records it describes.
-struct PublishedPage {
-    skip: u64,
-    rows_left: usize,
-    bytes_left: u64,
-    returned: u64,
-    previous_branch: Option<nervix_models::BranchKeyFingerprint>,
-    last_branch: Option<nervix_models::BranchKeyFingerprint>,
-    counts: StateInspectionCounts,
-    resident: StateMemoryMeasure,
-    generation: u64,
-    digest: nervix_crypto::digest::Sha256,
-    keys: Vec<KeyRow>,
-    windows: Vec<WindowRow>,
-    headers: Vec<HeaderRow>,
-    structures: Vec<StructureRow>,
-    runs: Vec<ProcessorStateRun>,
-    examined_offsets: Vec<u64>,
-    /// The bounded Arrow buffers of the selected rows and their metadata.
-    column_bytes: u64,
-    memory: Reservation,
-    /// How the page reaches its reader, which decides what admitting a row also sets aside.
-    reply: PageReply,
-    /// The bytes set aside so far for the bodies of a reply to another node.
-    bodies: u64,
 }

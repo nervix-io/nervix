@@ -41,8 +41,9 @@ use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{DecimalTextRefusal, DecimalType, i256};
 
+pub(crate) use self::decimal::literal as decimal_literal;
 use self::numbers::SourceFloat;
-pub(crate) use self::{decimal::literal as decimal_literal, text::read_decimal};
+pub use self::text::{read_datetime, read_decimal};
 use crate::{
     batch::TypedArray, cast::ConversionKind, error::RuntimeError, ir::RegisterType,
     numeric::Checked,
@@ -498,8 +499,9 @@ pub(crate) fn failure(
 }
 
 /// The closest `F32` to `value`, by the rule a conversion into `F32` follows, or `None` where that
-/// conversion fails. A float literal that takes `F32` from its place asks here.
-pub(crate) fn closest_f32(value: f64) -> Option<f32> {
+/// conversion fails. A float literal that takes `F32` from its place asks here, and so does whoever
+/// takes a constant's value from an expression it does not evaluate.
+pub fn closest_f32(value: f64) -> Option<f32> {
     let (narrowed, failed) = SourceFloat::narrowed(value);
     if failed { None } else { Some(narrowed) }
 }

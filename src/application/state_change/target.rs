@@ -8,8 +8,8 @@
 //!   and which node runs one of its units.
 //! - **Depends on.** Committed schedules, the one declaration of state per graph node kind, the
 //!   fingerprint of a graph node's definition and the direct lookup of a condition.
-//! - **Must not know.** How a condition is compiled, how a unit's rows are changed, who asked for
-//!   the change, or how its answer is rendered.
+//! - **Must not know.** How a condition or a `SET` list is compiled, how a unit's rows are changed,
+//!   who asked for the change, or how its answer is rendered.
 
 #![cfg_attr(
     nervix_lint,
@@ -21,18 +21,18 @@ use std::{collections::BTreeSet, fmt};
 use error_stack::Report;
 use nervix_interconnect::state_change::StateTableChange;
 use nervix_models::{
-    ClusterNodeName, ClusterSchedule, CreateDeduplicator, CreateRelay, CreateSchema,
-    DeduplicatorName, DomainName, DomainSchedule, Expression, FieldName, Model, ModelKind,
-    NodeDefinitionFingerprint, NodeRef, ParametrizerName, PartitionEpochNumber, PlacedNode,
-    ProcessorStateSection, RelayName, ResolvedParametrization, ResolvedParametrizerPartitions,
-    ScheduledDomain, SchemaField, StateChangeOperation, StateInspectionRefusal, StateOrigin,
-    StateTable, StateTableTarget, Unit,
+    ClusterNodeName, ClusterSchedule, CreateDeduplicator, CreateInferencer, CreateRelay,
+    CreateSchema, DeduplicatorName, DomainName, DomainSchedule, Expression, FieldName,
+    InferencerName, Model, ModelKind, NodeDefinitionFingerprint, NodeRef, ParametrizerName,
+    PartitionEpochNumber, PlacedNode, ProcessorStateSection, RelayName, ResolvedParametrization,
+    ResolvedParametrizerPartitions, ScheduledDomain, SchemaField, StateChangeOperation,
+    StateInspectionRefusal, StateOrigin, StateTable, StateTableTarget, Unit,
 };
 use strum::IntoEnumIterator as _;
 use thiserror::Error;
 
 use crate::{
-    application::observation::state_table_plan::{plan_direct_lookup, unknown_table_detail},
+    application::observation::state_table_plan::{plan_partition_lookup, unknown_table_detail},
     registry::{ExecutionRevisionError, OwnedModels},
 };
 
@@ -45,6 +45,8 @@ pub(super) enum StateChangeRefusal {
     UnknownTarget { target: NodeRef },
     #[error("relay '{relay}' keeps no materialized state")]
     NotMaterialized { relay: RelayName },
+    #[error("inferencer '{inferencer}' keeps no carried state")]
+    NoCarriedState { inferencer: InferencerName },
     #[error("{}", unknown_table_detail(.target.kind, .requested))]
     UnknownTable {
         target: NodeRef,
@@ -64,10 +66,13 @@ pub(super) enum StateChangeRefusal {
     /// report is beneath.
     #[error("the definition of {} '{}' could not be read", .target.kind.as_str(), .target.identifier)]
     Definition { target: NodeRef },
+    /// What is wrong with the list is beneath.
+    #[error("the SET list of the statement is not valid")]
+    InvalidAssignments,
     #[error("the condition of the statement is not valid: {}", refusal_text(.refusal))]
     InvalidCondition { refusal: StateInspectionRefusal },
     /// The interconnect's report is beneath.
-    #[error("the condition of the statement is too large to send to the nodes that keep the state")]
+    #[error("the statement is too large to send to the nodes that keep the state")]
     TooLarge,
 }
 
@@ -116,19 +121,24 @@ impl fmt::Display for UnacceptedChange<'_> {
         formatter.write_str("; ")?;
         let mut accepting = false;
         for table in kind.state_tables() {
-            for operation in table.accepted_changes() {
-                if accepting {
-                    formatter.write_str(", ")?;
-                } else {
-                    write!(
-                        formatter,
-                        "tables of this {} that accept a change: ",
-                        kind.as_str()
-                    )?;
-                }
-                accepting = true;
-                write!(formatter, "{} ({})", table.name(), operation.keyword())?;
+            let Some((first, others)) = table.accepted_changes().split_first() else {
+                continue;
+            };
+            if accepting {
+                formatter.write_str(", ")?;
+            } else {
+                write!(
+                    formatter,
+                    "tables of this {} that accept a change: ",
+                    kind.as_str()
+                )?;
             }
+            accepting = true;
+            write!(formatter, "{} ({}", table.name(), first.keyword())?;
+            for operation in others {
+                write!(formatter, ", {}", operation.keyword())?;
+            }
+            formatter.write_str(")")?;
         }
         if !accepting {
             write!(
@@ -220,6 +230,12 @@ pub(super) enum TargetRows {
         relay: RelayName,
         record: Vec<SchemaField>,
     },
+    /// The carried record each branch of a stateful inferencer keeps, with its declared fields and
+    /// the sensitivity inherited from its inputs and branch key.
+    InferencerState {
+        inferencer: InferencerName,
+        fields: Vec<SchemaField>,
+    },
 }
 
 /// The graph node whose state a statement changes, as one committed schedule declares it.
@@ -258,6 +274,13 @@ impl StateChangeTarget {
                 relay: relay.name.clone(),
             }));
         }
+        if let Model::Inferencer(inferencer) = scheduled.config.as_ref()
+            && inferencer.state.is_none()
+        {
+            return Err(Report::new(StateChangeRefusal::NoCarriedState {
+                inferencer: inferencer.name.clone(),
+            }));
+        }
         let Some(table) = node.kind.state_table(table.as_str()) else {
             return Err(Report::new(StateChangeRefusal::UnknownTable {
                 target: node,
@@ -283,7 +306,7 @@ impl StateChangeTarget {
             domain,
             change.target.node_ref(),
             change.table,
-            change.operation,
+            change.row_change.operation(),
         )
     }
 
@@ -326,14 +349,49 @@ impl StateChangeTarget {
                     key: schema.fields.clone(),
                 }
             }
+            StateTable::Section(ProcessorStateSection::State) => {
+                let inferencer = schedule
+                    .configured::<CreateInferencer>(node.identifier.clone())
+                    .ok_or_else(not_ready)?;
+                let Some(state) = &inferencer.state else {
+                    return Err(Report::new(StateChangeRefusal::NoCarriedState {
+                        inferencer: inferencer.name.clone(),
+                    }));
+                };
+                let state_schema = schedule
+                    .configured::<CreateSchema>(&state.schema)
+                    .ok_or_else(not_ready)?;
+                let relay_name = inferencer.from.relays().first().ok_or_else(not_ready)?;
+                let relay = schedule
+                    .configured::<CreateRelay>(relay_name)
+                    .ok_or_else(not_ready)?;
+                let input_schema = schedule
+                    .configured::<CreateSchema>(&relay.schema)
+                    .ok_or_else(not_ready)?;
+                let scheduled_node = schedule.nodes.get(&node).ok_or_else(not_ready)?;
+                let branch = match &scheduled_node.resolved_parametrization {
+                    Some(parametrization) => parametrization.fields(),
+                    None => &[],
+                };
+                let sensitive = input_schema
+                    .fields
+                    .iter()
+                    .chain(branch)
+                    .any(|field| field.sensitive);
+                let fields =
+                    ProcessorStateSection::State.inferencer_fields(&state_schema.fields, sensitive);
+                TargetRows::InferencerState {
+                    inferencer: inferencer.name.clone(),
+                    fields,
+                }
+            }
             StateTable::Section(
                 ProcessorStateSection::Pending
                 | ProcessorStateSection::Left
                 | ProcessorStateSection::Right
                 | ProcessorStateSection::Rows
                 | ProcessorStateSection::Header
-                | ProcessorStateSection::Accumulators
-                | ProcessorStateSection::State,
+                | ProcessorStateSection::Accumulators,
             ) => {
                 return Err(Report::new(StateChangeRefusal::ChangeNotAccepted {
                     target: node,
@@ -383,10 +441,10 @@ impl StateChangeTarget {
             None => &ResolvedParametrization::Unparametrized,
         };
         let transition = self.partition_transition(&domain.schedule);
-        let lookup = plan_direct_lookup(condition, parametrization, transition.is_some());
+        let lookup = plan_partition_lookup(condition, parametrization, transition.is_some());
         let mut holders = Vec::new();
         for unit in placement.units.keys().copied() {
-            if lookup.is_empty() || !lookup.partition.matches_unit(unit) {
+            if !lookup.matches_unit(unit) {
                 units.excluded.push(unit);
                 continue;
             }

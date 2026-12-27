@@ -2017,6 +2017,7 @@ impl Application {
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
         service.register_materialized_inspection_interconnect_handlers()?;
         service.register_processor_inspection_interconnect_handler()?;
+        service.register_state_table_interconnect_handler()?;
         service.register_state_replication_interconnect_handlers()?;
 
         let describe_relay_service = service.clone();
@@ -2617,11 +2618,6 @@ impl Application {
                                 runtime_for_interconnect.apply_remote_ack(&message.peer_node_id, ack).await;
                             }
                             Envelope::Control(ControlEnvelope::Terminate) => {}
-                            Envelope::Control(
-                                ControlEnvelope::Request(_) | ControlEnvelope::Response(_),
-                            ) => {
-                                unreachable!("typed requests are consumed by the interconnect")
-                            }
                             Envelope::Control(ControlEnvelope::StateReplicationAck(ack)) => {
                                 let placement = match crate::runtime::RuntimeStatePlacement::from_remote(
                                     ack.placement,

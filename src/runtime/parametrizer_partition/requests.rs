@@ -27,10 +27,11 @@ impl Runtime {
         // This node may have prepared a newer epoch than the source still runs.
         // Validate against the requested service's layout, not the node's newest
         // execution, while the old service remains available.
-        let belongs = service
-            .partitioning
-            .unit_of(&Some(key.clone()))
-            .is_ok_and(|unit| unit == subject.unit);
+        let belongs = owner.limit.is_some()
+            && service
+                .partitioning
+                .unit_of(&Some(key.clone()))
+                .is_ok_and(|unit| unit == subject.unit);
         if !belongs {
             return Err(RemoteOperationFailure::rejected(subject_failure(subject)));
         }
@@ -76,8 +77,12 @@ impl Runtime {
             .ok()
             .flatten()
             .ok_or_else(|| RemoteOperationFailure::rejected(subject_failure(&subject)))?;
-        let mut owner = self.placing_owner(&service, &key, &source).await?;
-        if !owner.placing_takes_turn(&key) {
+        // The source may still run the schedule of another key schema.
+        let key = service
+            .ordered(key)
+            .ok_or_else(|| RemoteOperationFailure::rejected(subject_failure(&subject)))?;
+        let mut owner = self.placing_owner(&service, key.key(), &source).await?;
+        if !owner.placing_takes_turn(key.key()) {
             return self
                 .place_and_publish(&service, &mut owner, &subject, key, accepted_at)
                 .await;
@@ -98,7 +103,7 @@ impl Runtime {
             self.claim_partition_key(&service, &turn, &key, Some(accepted_at)),
         )
         .await?;
-        let mut owner = self.placing_owner(&service, &key, &source).await?;
+        let mut owner = self.placing_owner(&service, key.key(), &source).await?;
         let placed = self
             .place_and_publish(&service, &mut owner, &subject, key.clone(), accepted_at)
             .await?;
@@ -110,7 +115,7 @@ impl Runtime {
                 nervix::lifecycle_call,
                 "a claimed key is forgotten by its previous partition at most once per place \
                  request during the current repartition epoch",
-                self.forget_claimed_partition_key(&service, &turn, &key, former),
+                self.forget_claimed_partition_key(&service, &turn, key.key(), former),
             )
             .await
             .reported("have a claimed key's former partition forget it");
@@ -125,7 +130,7 @@ impl Runtime {
         service: &ParametrizerPartitionService,
         owner: &mut ParametrizerPartition,
         subject: &BranchPartitionSubject,
-        key: BranchKey,
+        key: OrderedBranchKey,
         accepted_at: Timestamp,
     ) -> Result<BranchOwnershipAnswer, RemoteOperationFailure> {
         let _backup_publication = self.backup_publication(&subject.domain);
@@ -217,6 +222,43 @@ impl Runtime {
         Ok(BranchOwnershipAnswer::Reported)
     }
 
+    /// Answers `follower`, which holds `held` and asks whether that is still the owner's table of
+    /// `subject`, once it holds the table the owner has now.
+    async fn answer_table_question(
+        &self,
+        follower: &ClusterNodeName,
+        subject: &BranchPartitionSubject,
+        held: HeldBranchTable,
+    ) -> Result<BranchOwnershipAnswer, RemoteOperationFailure> {
+        let rejected = || RemoteOperationFailure::rejected(subject_failure(subject));
+        let service = self
+            .branch_partition_service(subject)
+            .map_err(|_| RemoteOperationFailure::unavailable(subject_failure(subject)))?;
+        // The owner's own node reads the owner's decisions as they are made, and follows nobody.
+        if follower == &service.scheduled_owner {
+            return Err(rejected());
+        }
+        // The table stays as it is until the follower holds it. An owner that rests answers as
+        // well, because it decides nothing here.
+        let mut installed = self
+            .installed_partition_owner(&service)
+            .await
+            .ok_or_else(rejected)?;
+        let owner = &mut *installed;
+        if !self.serves_branch_partition(subject) || &owner.subject != subject {
+            return Err(rejected());
+        }
+        let _backup_publication = self.backup_publication(&subject.domain);
+        nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "a follower asks once for each time its node restored branches, and gets the complete \
+             table only if it missed a branch-table revision",
+            service.confirm_table(owner, follower, held, self),
+        )
+        .await?;
+        Ok(BranchOwnershipAnswer::TableConfirmed)
+    }
+
     /// Answer what an authenticated entry point or follower asks this partition's owner. Only the
     /// scheduled owner may change a registry.
     pub(crate) async fn answer_branch_ownership(
@@ -268,6 +310,9 @@ impl Runtime {
                 }
                 Ok(BranchOwnershipAnswer::Reported)
             }
+            BranchOwnershipRequest::ConfirmTable { subject, held } => {
+                self.answer_table_question(peer, &subject, held).await
+            }
         }
     }
 
@@ -313,31 +358,24 @@ impl Runtime {
         let total = u64::try_from(view.branches.len())
             .map_err(|_| RemoteOperationFailure::rejected(subject_failure(subject)))?;
         // Derive the page budget from the configured command limit. The other half leaves room
-        // for the enclosing interconnect response and its accounting. Encoded keys vary in
-        // length, so measure the actual page and shrink it below.
+        // for the enclosing interconnect response and its accounting. Bound the initial slice by
+        // each key's byte length so large-key tables encode only one page instead of repeatedly
+        // serializing the entire remaining table while halving.
         let limit = PoolClass::Commands.payload_limit(&dispatcher.executor) / 2;
         let max_entries = usize::try_from(limit).unwrap_or(usize::MAX)
             / std::mem::size_of::<BranchTableEntryWire>();
-        let mut count = (view.branches.len() - start).min(max_entries.max(1));
+        let mut entries = view.wire_entries_within_budget(
+            start,
+            (view.branches.len() - start).min(max_entries.max(1)),
+            limit,
+        );
         loop {
-            let entries = view
-                .branches
-                .iter()
-                .skip(start)
-                .take(count)
-                .map(|(key, entry)| BranchTableEntryWire {
-                    key: BranchKey::to_remote_key(&Some(key.clone())),
-                    incarnation: entry.incarnation,
-                    draining: entry.draining,
-                })
-                .collect();
-            let answer = BranchOwnershipAnswer::Table {
-                version: view.version,
-                total,
-                entries,
-            };
             let response = BranchOwnershipResponse {
-                result: Ok(answer.clone()),
+                result: Ok(BranchOwnershipAnswer::Table {
+                    version: view.version,
+                    total,
+                    entries,
+                }),
             };
             let size = rkyv::to_bytes::<rkyv::rancor::Error>(&response)
                 .map_err(|error| {
@@ -347,16 +385,26 @@ impl Runtime {
                     )
                 })?
                 .len();
+            let Ok(answer) = response.result else {
+                unreachable!("the response above was constructed with Ok(Table)");
+            };
             if u64::try_from(size).is_ok_and(|size| size <= limit) {
                 return Ok(answer);
             }
-            if count <= 1 {
+            let BranchOwnershipAnswer::Table {
+                entries: mut kept, ..
+            } = answer
+            else {
+                unreachable!("the response above was constructed with Table");
+            };
+            if kept.len() <= 1 {
                 return Err(RemoteOperationFailure::failed(
                     subject_failure(subject),
                     "one branch table entry exceeds the command payload limit",
                 ));
             }
-            count /= 2;
+            kept.truncate(kept.len() / 2);
+            entries = kept;
         }
     }
 }

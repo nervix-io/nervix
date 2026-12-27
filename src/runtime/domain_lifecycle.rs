@@ -2,7 +2,8 @@
 //!
 //! Layer: data plane.
 //! - **Owns.** Pause, generation and start-point observations in the complete clock publication,
-//!   and the hold this node's capture of a paused domain puts on the keys it takes over.
+//!   and what this node notes about a pause while it lasts: that its capture holds the keys it takes
+//!   over, and that the domain's processor units rest.
 //! - **Depends on.** Clock capabilities, domain lifecycle vocabulary and publication snapshots.
 //! - **Must not know.** Connector drivers, graph planning or task scheduling.
 
@@ -36,12 +37,38 @@ pub(in crate::runtime) struct DomainTaskState {
     pub(in crate::runtime) last_start: nervix_models::DomainStartPoint,
 }
 
+/// What this node notes about the present pause of a domain. A replacement of the clock's
+/// publication keeps the notes only with the same [`DomainTaskState`], so they end with the pause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PauseNotes {
+    pub(super) capture: PausedCapture,
+    pub(super) units: PausedUnits,
+}
+
+impl PauseNotes {
+    /// The notes as a pause begins, which a domain that isn't paused has as well.
+    pub(super) const fn at_the_beginning() -> Self {
+        Self {
+            capture: PausedCapture::NotBegun,
+            units: PausedUnits::RunOn,
+        }
+    }
+}
+
 /// Whether this node has begun to capture a domain for the backup that paused it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PausedCapture {
     NotBegun,
     /// The domain stays paused until every other node has captured its part as well.
     Begun,
+}
+
+/// Whether the processor units of a paused domain rest on this node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum PausedUnits {
+    RunOn,
+    /// What falls due in a unit stays in the state of its branches until the domain runs on.
+    Rest,
 }
 
 impl From<&DomainState> for DomainTaskState {
@@ -122,6 +149,17 @@ pub(in crate::runtime) enum DomainStopping {
     EveryNode,
 }
 
+/// Whether a stopping domain's emitters may still begin scheduled retry attempts on this node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum StoppingEmitters {
+    /// Retrying emitters still begin attempts as their backoff comes due, while the stop drains
+    /// other work in motion.
+    RunOn,
+    /// The stop or node save has begun confirming that the domain rests (or the domain has
+    /// stopped), so emitters start no further attempts and only keep held acknowledgements alive.
+    Rest,
+}
+
 impl DomainClockPublication {
     /// Where the domain stops, as [`DomainClock::follow_stopping`] reads it.
     pub(super) fn stopping(&self) -> DomainStopping {
@@ -133,6 +171,35 @@ impl DomainClockPublication {
             return DomainStopping::EveryNode;
         }
         self.node_save
+    }
+
+    /// Whether retrying emitters on this node must start no further attempts, as
+    /// [`DomainClock::emitters_rest`] and [`DomainClock::follow_emitters_rest`] read it.
+    pub(super) fn emitters_rest(&self) -> bool {
+        if matches!(
+            self.task_state.as_ref(),
+            Some(DomainTaskState {
+                status: nervix_models::DomainStatus::Stopped,
+                ..
+            })
+        ) {
+            return true;
+        }
+        self.stopping() != DomainStopping::Nowhere && self.stop_emitters == StoppingEmitters::Rest
+    }
+}
+
+impl DomainClockLifecycle {
+    /// Records whether retrying emitters of this domain may begin further attempts while a stop or
+    /// node save drains it.
+    pub(in crate::runtime) fn note_stopping_emitters(&self, emitters: StoppingEmitters) {
+        self.mark(|publication| publication.resting_emitters(emitters));
+    }
+
+    /// Whether retrying emitters of this domain currently rest on this node.
+    #[cfg(test)]
+    pub(in crate::runtime) fn emitters_rest(&self) -> bool {
+        self.inner.published.load().emitters_rest()
     }
 }
 
@@ -162,7 +229,7 @@ impl DomainClockLifecycle {
         )
     )]
     pub(in crate::runtime) fn is_held_for_capture(&self) -> bool {
-        self.inner.published.load().capture == PausedCapture::Begun
+        self.inner.published.load().pause.capture == PausedCapture::Begun
     }
 
     /// Subscribes to the ends of the captures of this node. A caller reads
@@ -180,6 +247,65 @@ impl DomainClockLifecycle {
                 .await
                 .assured("this lifecycle holds the sender of its capture ends");
         }
+    }
+}
+
+/// The hold that a resting domain puts on the branches its partitions would remove.
+///
+/// A result that falls due in a resting unit stays in the state of its branch, and whoever goes on
+/// from that state sends it. Nobody goes on from a branch that its partition removes, so the branch
+/// would have to send the result first, and in a domain that is about to be rebuilt or stopped no
+/// relay may be left to take it. So this node's partitions remove no branch until the units run on.
+impl DomainClockLifecycle {
+    /// Notes what the units of the paused domain do on this node from now on. A domain that isn't
+    /// paused gets no note: its units run on.
+    pub(in crate::runtime) fn note_paused_units(&self, units: PausedUnits) {
+        self.mark(|published| published.with_units(units));
+    }
+
+    /// Notes that the timed units of the domain rest for the stop that began at
+    /// `began_at_revision`. A stop that already ended, or that a newer revision already called off,
+    /// gets no note.
+    pub(in crate::runtime) fn note_stopping_units_rest(&self, began_at_revision: u64) {
+        self.mark(|published| published.resting_for_stop(began_at_revision));
+    }
+
+    /// Notes that the timed units of the domain rest for this node's save. A node that is not
+    /// saving gets no note.
+    pub(in crate::runtime) fn note_saving_units_rest(&self) {
+        self.mark(DomainClockPublication::resting_for_save);
+    }
+
+    /// Whether the domain's timed units rest on this node — for a paused domain's drain, a
+    /// stopping domain's confirmation, or this node's save.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "a partition reads the publication once before each scan of its branches"
+        )
+    )]
+    pub(in crate::runtime) fn units_rest(&self) -> bool {
+        let published = self.inner.published.load();
+        published.pause.units == PausedUnits::Rest
+            || published.stop_units_rest.is_some()
+            || published.save_units_rest
+    }
+
+    /// The `began_at_revision` of the stop whose confirmation rested this domain's timed units, if
+    /// one currently holds them at rest.
+    pub(in crate::runtime) fn stop_units_rest(&self) -> Option<u64> {
+        self.inner.published.load().stop_units_rest
+    }
+
+    /// Whether this node's save holds this domain's timed units at rest.
+    pub(in crate::runtime) fn saving_units_rest(&self) -> bool {
+        self.inner.published.load().save_units_rest
+    }
+
+    /// Follows where the domain stops on this node, including before a clock handle is bound.
+    pub(in crate::runtime) fn follow_stopping(&self) -> watch::Receiver<DomainStopping> {
+        self.inner.stopping.subscribe()
     }
 }
 
@@ -212,6 +338,19 @@ impl DomainClock {
             .wait_for(|stopping| *stopping != DomainStopping::Nowhere)
             .await
             .assured("this bound clock holds the sender the follower reads");
+    }
+
+    /// Whether a stopping domain's emitters rest on this node: once a stop or node save begins
+    /// confirming that the domain rests, or once the domain has stopped, emitters begin no further
+    /// retry attempts until the stop returns to releasing or is called off.
+    pub(in crate::runtime) fn emitters_rest(&self) -> bool {
+        self.inner.published.load().emitters_rest()
+    }
+
+    /// Follows whether retrying emitters of this domain rest on this node. The value the follower
+    /// reads first is the current one, and every change after that read wakes it.
+    pub(in crate::runtime) fn follow_emitters_rest(&self) -> watch::Receiver<bool> {
+        self.inner.emitters_rest.subscribe()
     }
 
     /// Whether the domain holds its intake: a pause holds it until the domain resumes, and a stop
@@ -586,6 +725,65 @@ mod tests {
         }
     }
 
+    /// Retrying emitters rest only while a stop or node save confirms rest (or once the domain has
+    /// stopped), and resume automatically when a stop is called off or a new generation starts.
+    #[test]
+    fn stopping_emitters_rest_during_confirmation_and_resume_on_cancel_or_start() {
+        let runtime = Runtime::new();
+        let domain = domain("orders");
+        install_test_domain_status(&runtime, &domain, DomainStatus::Running);
+        let lifecycle = runtime
+            .domain_clock_lifecycle(&domain)
+            .assured("the domain owns a clock lifecycle");
+        let clock = lifecycle.bind().assured("the running domain binds a clock");
+        let mut follower = clock.follow_emitters_rest();
+        assert!(!*follower.borrow_and_update());
+
+        // Resting is ignored while the domain is not stopping.
+        lifecycle.note_stopping_emitters(StoppingEmitters::Rest);
+        assert!(!clock.emitters_rest());
+
+        // Entering Stopping lets retries run until confirmation rests them.
+        install_test_domain_status(&runtime, &domain, DomainStatus::Stopping);
+        assert!(!clock.emitters_rest());
+        lifecycle.note_stopping_emitters(StoppingEmitters::Rest);
+        assert!(clock.emitters_rest());
+        assert!(
+            follower
+                .has_changed()
+                .assured("the clock holds the emitters_rest sender")
+        );
+        assert!(*follower.borrow_and_update());
+
+        // Returning to Release un-rests them.
+        lifecycle.note_stopping_emitters(StoppingEmitters::RunOn);
+        assert!(!clock.emitters_rest());
+        assert!(!*follower.borrow_and_update());
+
+        // Resting again and then cancelling STOP (Stopping -> Running) resumes them automatically.
+        lifecycle.note_stopping_emitters(StoppingEmitters::Rest);
+        assert!(clock.emitters_rest());
+        install_test_domain_status(&runtime, &domain, DomainStatus::Running);
+        assert!(!clock.emitters_rest());
+        assert!(!*follower.borrow_and_update());
+
+        // A Stopped domain always rests emitters, and the next START (new generation) resumes them.
+        install_test_domain_status(&runtime, &domain, DomainStatus::Stopped);
+        assert!(clock.emitters_rest());
+        let mut started = unpaced_domain_state("orders");
+        started.status = DomainStatus::Running;
+        started.start_version += 1;
+        runtime.sync_domains(&BTreeMap::from([(domain.clone(), started)]));
+        assert!(!lifecycle.emitters_rest());
+
+        // A saving node keeps the rest mark across revisions.
+        lifecycle.mark_node_saving(DomainStopping::EveryNode);
+        lifecycle.note_stopping_emitters(StoppingEmitters::Rest);
+        assert!(lifecycle.emitters_rest());
+        install_test_domain_status(&runtime, &domain, DomainStatus::Running);
+        assert!(lifecycle.emitters_rest());
+    }
+
     /// The clock of a paused domain can lose its authority and get a new one. That replaces what the
     /// clock reads and not the pause, so the hold goes on.
     #[test]
@@ -607,6 +805,56 @@ mod tests {
         ] {
             lifecycle.synchronize(&state, &authority);
             assert!(lifecycle.is_held_for_capture(), "after {authority:?}");
+        }
+    }
+
+    /// Units rest until a later step of the drain lets them run on, or until the pause ends, however
+    /// it ends. Nothing else that happens during the pause ends their rest.
+    #[test]
+    fn units_rest_until_they_are_let_run_on_or_the_pause_ends() {
+        for end in [
+            PauseEnd::Status(DomainStatus::Running),
+            PauseEnd::Status(DomainStatus::Stopping),
+            PauseEnd::Status(DomainStatus::Stopped),
+            PauseEnd::DomainRemoved,
+        ] {
+            let runtime = Runtime::new();
+            let domain = domain("resting");
+            install_test_domain_status(&runtime, &domain, DomainStatus::Paused);
+            let lifecycle = runtime
+                .domain_clock_lifecycle(&domain)
+                .assured("the paused domain owns its lifecycle");
+            assert!(
+                !lifecycle.units_rest(),
+                "a pause alone puts no unit to rest"
+            );
+
+            lifecycle.note_paused_units(PausedUnits::Rest);
+            lifecycle.hold_for_capture();
+            lifecycle.mark_node_saving(DomainStopping::ThisNode);
+            install_test_domain_status(&runtime, &domain, DomainStatus::Paused);
+            assert!(lifecycle.units_rest());
+            lifecycle.note_paused_units(PausedUnits::RunOn);
+            assert!(!lifecycle.units_rest());
+            assert!(
+                lifecycle.is_held_for_capture(),
+                "the capture holds the domain whatever its units do"
+            );
+
+            lifecycle.note_paused_units(PausedUnits::Rest);
+            match &end {
+                PauseEnd::Status(status) => {
+                    install_test_domain_status(&runtime, &domain, status.clone());
+                }
+                PauseEnd::DomainRemoved => runtime.sync_domains(&BTreeMap::new()),
+            }
+            assert!(!lifecycle.units_rest(), "after {end:?}");
+            // A step that begins only now is about a pause that is over.
+            lifecycle.note_paused_units(PausedUnits::Rest);
+            assert!(!lifecycle.units_rest(), "after {end:?}");
+            // The next pause starts with units that run on.
+            install_test_domain_status(&runtime, &domain, DomainStatus::Paused);
+            assert!(!lifecycle.units_rest(), "after {end:?}");
         }
     }
 
@@ -636,5 +884,106 @@ mod tests {
                 .current_context(),
             DomainClockAccessError::Missing { .. }
         ));
+    }
+
+    /// Stop confirmation rests timed units across Stopping and Stopped (including on a lagging
+    /// follower that has not applied Stopping yet), and clears on a cancelled stop or a new START
+    /// generation. Stale confirmations after a cancel or once Stopped are ignored.
+    #[test]
+    fn stopping_units_rest_across_stop_and_clear_on_cancel_or_start() {
+        let lifecycle = DomainClockLifecycle::new(domain("stopping"));
+        let authority = test_domain_clock_authority();
+        let state_of = |status, start_version| {
+            let mut state = unpaced_domain_state("stopping");
+            state.status = status;
+            state.start_version = start_version;
+            state
+        };
+
+        lifecycle.synchronize_at_revision(5, &state_of(DomainStatus::Running, 1), &authority);
+        assert!(!lifecycle.units_rest());
+        assert_eq!(lifecycle.stop_units_rest(), None);
+
+        // Lagging follower still at Running rev 5 receives Confirm for a stop that began at rev 10.
+        lifecycle.note_stopping_units_rest(10);
+        assert!(lifecycle.units_rest());
+        assert_eq!(lifecycle.stop_units_rest(), Some(10));
+
+        // An unrelated earlier Running revision (< 10) keeps the rest mark intact.
+        lifecycle.synchronize_at_revision(6, &state_of(DomainStatus::Running, 1), &authority);
+        assert!(lifecycle.units_rest());
+        assert_eq!(lifecycle.stop_units_rest(), Some(10));
+
+        // Applying Stopping (rev 10) and Stopped (rev 11, same generation) keeps branch expiry held.
+        lifecycle.synchronize_at_revision(10, &state_of(DomainStatus::Stopping, 1), &authority);
+        assert!(lifecycle.units_rest());
+        lifecycle.synchronize_at_revision(11, &state_of(DomainStatus::Stopped, 1), &authority);
+        assert!(lifecycle.units_rest());
+        assert_eq!(lifecycle.stop_units_rest(), Some(10));
+
+        // START advances the generation and clears stop rest.
+        lifecycle.synchronize_at_revision(12, &state_of(DomainStatus::Running, 2), &authority);
+        assert!(!lifecycle.units_rest());
+        assert_eq!(lifecycle.stop_units_rest(), None);
+
+        // A cancelled stop returns to Running at rev 21 >= 20, clearing stop rest and rejecting
+        // stale confirmations from rev 20.
+        lifecycle.synchronize_at_revision(20, &state_of(DomainStatus::Stopping, 2), &authority);
+        lifecycle.note_stopping_units_rest(20);
+        assert!(lifecycle.units_rest());
+        lifecycle.synchronize_at_revision(21, &state_of(DomainStatus::Running, 2), &authority);
+        assert!(!lifecycle.units_rest());
+        assert_eq!(lifecycle.stop_units_rest(), None);
+        lifecycle.note_stopping_units_rest(20);
+        assert!(
+            !lifecycle.units_rest(),
+            "a stale confirmation from a cancelled stop must not rest units"
+        );
+
+        // A stopped domain ignores late stop-rest notes.
+        lifecycle.synchronize_at_revision(22, &state_of(DomainStatus::Stopped, 2), &authority);
+        lifecycle.note_stopping_units_rest(25);
+        assert!(!lifecycle.units_rest());
+    }
+
+    /// Saving rest takes effect only once the node is saving, survives later committed revisions,
+    /// and clears only if the domain leaves the node.
+    #[test]
+    fn saving_units_rest_only_when_node_is_saving_and_survives_committed_revisions() {
+        let lifecycle = DomainClockLifecycle::new(domain("saving"));
+        let authority = test_domain_clock_authority();
+        let state_of = |status, start_version| {
+            let mut state = unpaced_domain_state("saving");
+            state.status = status;
+            state.start_version = start_version;
+            state
+        };
+
+        lifecycle.synchronize_at_revision(1, &state_of(DomainStatus::Running, 1), &authority);
+        lifecycle.note_saving_units_rest();
+        assert!(!lifecycle.saving_units_rest());
+        assert!(!lifecycle.units_rest());
+
+        lifecycle.mark_node_saving(DomainStopping::ThisNode);
+        lifecycle.note_saving_units_rest();
+        assert!(lifecycle.saving_units_rest());
+        assert!(lifecycle.units_rest());
+
+        for (revision, status, generation) in [
+            (2, DomainStatus::Running, 1),
+            (3, DomainStatus::Stopping, 1),
+            (4, DomainStatus::Stopped, 1),
+            (5, DomainStatus::Running, 2),
+        ] {
+            lifecycle.synchronize_at_revision(revision, &state_of(status, generation), &authority);
+            assert!(
+                lifecycle.saving_units_rest() && lifecycle.units_rest(),
+                "rev {revision} must not wake a saving node's rested units"
+            );
+        }
+
+        lifecycle.mark_missing();
+        assert!(!lifecycle.saving_units_rest());
+        assert!(!lifecycle.units_rest());
     }
 }

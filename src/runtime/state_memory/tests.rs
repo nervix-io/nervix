@@ -10,10 +10,10 @@ use nervix_primitives::{publication::ArcSwapOption, sync::Arc};
 use super::*;
 use crate::{
     runtime::{
-        BranchKey, CorrelatorBranchState, CorrelatorPendingMessage, CorrelatorSide, HeldRowsView,
-        RelayMessage, ReplicatedWindowProcessorState, Runtime, RuntimeState, RuntimeStatePlacement,
-        WindowAccumulatorPlan, WindowAdmission, WindowArgumentColumns, WindowCopy,
-        WindowProcessorState, window_state::WindowSavePace,
+        BranchKey, CorrelationKeyValue, CorrelatorBranchState, CorrelatorPendingMessage,
+        CorrelatorSide, HeldRowsView, RelayMessage, ReorderKeyPart, ReplicatedWindowProcessorState,
+        Runtime, RuntimeState, RuntimeStatePlacement, WindowAccumulatorPlan, WindowAdmission,
+        WindowArgumentColumns, WindowCopy, WindowProcessorState, window_state::WindowSavePace,
     },
     runtime_ack::AckSet,
     runtime_schema::{HeldArrowPool, RuntimeRecordMetadata, RuntimeRow, RuntimeValue},
@@ -68,6 +68,7 @@ fn observe_waiting(
 ) {
     publication.store(Some(StdArc::new(HeldRowsView::correlator(
         correlator,
+        None,
         Duration::from_nanos(1),
     ))));
 }
@@ -170,6 +171,9 @@ fn resident_state_counts_a_shared_backing_until_its_last_owner_or_snapshot_relea
             };
             waiting.wait_on(
                 side,
+                CorrelationKeyValue::new(vec![ReorderKeyPart::UInt64(
+                    u64::try_from(index).assured("a fixture index fits u64"),
+                )]),
                 CorrelatorPendingMessage::arriving(
                     at(0),
                     RelayMessage {
@@ -236,9 +240,10 @@ fn correlator_side_inputs_stay_charged_once_while_rows_from_the_batch_wait() {
             inputs.clone(),
         )
     };
-    waiting.wait_on(CorrelatorSide::Left, pending(0, at(0)));
+    let key = || CorrelationKeyValue::new(vec![ReorderKeyPart::Utf8("order".to_owned())]);
+    waiting.wait_on(CorrelatorSide::Left, key(), pending(0, at(0)));
     let one = waiting.retained_side_input_bytes();
-    waiting.wait_on(CorrelatorSide::Left, pending(1, at(1)));
+    waiting.wait_on(CorrelatorSide::Left, key(), pending(1, at(1)));
     let two = waiting.retained_side_input_bytes();
     assert_eq!(one, side_input_bytes);
     assert_eq!(two, side_input_bytes);

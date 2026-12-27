@@ -74,12 +74,13 @@ use mongodb::{
     options::{UpdateOneModel as MongoDbUpdateOneModel, WriteModel as MongoDbWriteModel},
 };
 use nervix_connector::{
-    EmitterFinish, EmitterFinishResult, EmitterHost, EmitterLifecycle, EmitterOpenError,
-    EmitterRecordPosition, EmitterStartResult, EmitterWriteError, EmitterWriteResult,
-    MappedEmitterMember, MappedEmitterRows, MeasuredRequest, MissingExternalEntity,
-    PerRecordOutcome, PooledClient, PooledClientHost, PooledClientLease, RejectedEmitterMember,
-    RowEmitter, RowRequest, RowRequestLimits,
+    ConnectorDeclarations, ConnectorDefinedNames, EmitterFinish, EmitterFinishResult, EmitterHost,
+    EmitterLifecycle, EmitterOpenError, EmitterRecordPosition, EmitterStartResult,
+    EmitterWriteError, EmitterWriteResult, MappedEmitterMember, MappedEmitterRows, MeasuredRequest,
+    MissingExternalEntity, PerRecordOutcome, PooledClient, PooledClientHost, PooledClientLease,
+    RejectedEmitterMember, RowEmitter, RowRequest, RowRequestLimits,
 };
+use nervix_connector_mongodb_declarations::MongoDbDeclarations;
 use nervix_execution::{Executor, MemoryClass};
 use nervix_models::{
     ClientConfigEntry, ClientPoolBounds, ConnectorKind, ConnectorOutcome, EmitterBatchPolicy,
@@ -110,6 +111,10 @@ const COLLECTION: &str = "collection";
 )]
 const GENERATED_ID_BYTES: u64 = 17;
 
+impl ConnectorDeclarations for MongoDbCollectionEmitter {
+    const DEFINED_NAMES: ConnectorDefinedNames = MongoDbDeclarations::DEFINED_NAMES;
+}
+
 impl nervix_connector::EmitterConnector for MongoDbCollectionEmitter {
     const KIND: nervix_models::EmitterEntityKind = Self::KIND;
     type Plan = MongoDbCollectionEmitterConfig;
@@ -135,6 +140,10 @@ struct MongoDbClientInner {
     /// Every handle retains the private combined identity. The final drop releases it for
     /// removal through the node's executor.
     _identity: Option<MongoDbIdentity>,
+}
+
+impl ConnectorDeclarations for MongoDbClient {
+    const DEFINED_NAMES: ConnectorDefinedNames = MongoDbDeclarations::DEFINED_NAMES;
 }
 
 /// The node's shared client is the pooled client of a MongoDB `CLIENT`, which the host opens once

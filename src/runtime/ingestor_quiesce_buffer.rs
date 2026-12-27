@@ -37,6 +37,7 @@ use super::*;
 )]
 pub(super) struct IngestorQuiesceBuffer {
     pending: RetainedIngestQueue,
+    terminated: bool,
     /// Every retained payload's bytes, including those of a payload out for delivery.
     pub(super) bytes: usize,
     /// The bytes of the oldest payload while it is out for delivery.
@@ -184,6 +185,7 @@ impl IngestorQuiesceBuffer {
         };
         Self {
             pending,
+            terminated: false,
             bytes: 0,
             delivering: None,
             held: None,
@@ -360,7 +362,12 @@ impl IngestorQuiesceBuffer {
             .assured("the retained payloads are held in this node's memory")
     }
 
+    pub(super) fn terminated(&self) -> bool {
+        self.terminated
+    }
+
     pub(super) fn end(&mut self, end: IngestorQuiesceEnd) {
+        self.terminated = true;
         self.bytes = 0;
         self.observe_held();
         self.delivering = None;

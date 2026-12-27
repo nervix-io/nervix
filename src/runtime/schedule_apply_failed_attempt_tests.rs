@@ -1,9 +1,10 @@
-//! A domain that a failed application brought to its revision, at the runtime.
+//! What an application that fails on one domain leaves of the others, at the runtime.
 //!
 //! Layer: test harness.
 //!
 //! - **Owns.** Tests that a domain an application failing on a later domain had already brought to
-//!   the new revision takes a later change in place, through the test-only application path that
+//!   the new revision takes a later change in place, and that a domain whose pause ends runs on
+//!   although the application fails on an earlier one, through the test-only application path that
 //!   records what each domain's execution runs as the control plane does.
 //! - **Depends on.** The production schedule application path, the swap fault injection and the
 //!   runtime's test fixtures.
@@ -16,11 +17,12 @@
 
 use std::collections::BTreeMap;
 
+use nervix_interconnect::PausedDrainStep;
 use nervix_models::{
     AckMode, ClusterNodeName, ClusterSchedule, CreateDeduplicator, CreateRelay, CreateSchema,
-    DeduplicatorName, ModelKind, ModelName, NodeParametrization, NodeRef, NodeUnitRef, ParseAsType,
-    ProcessorInputs, ProcessorOutputs, RelayParametrization, ScheduledDomain, SchemaField,
-    SchemaName, Unit,
+    DeduplicatorName, DomainStatus, ModelKind, ModelName, NodeParametrization, NodeRef,
+    NodeUnitRef, ParseAsType, ProcessorInputs, ProcessorOutputs, RelayParametrization,
+    ScheduledDomain, SchemaField, SchemaName, Unit,
 };
 use nonzero_ext::nonzero;
 
@@ -210,4 +212,91 @@ async fn a_domain_a_failed_application_moved_forward_takes_a_later_change_in_pla
         revision_digest(&deduplicating_schedule(&failing, "input.content")),
         "the failing domain took its change once its swap could succeed"
     );
+}
+
+/// The units of a paused domain rest until their node applies the state in which the domain runs on.
+/// A node applies a revision one domain after another and stops at the first that fails, which can
+/// fail at every attempt. A domain whose pause merely ends has no part in that change, so its units
+/// run on however the earlier domain fares. One that the revision changes as well waits for its own
+/// turn, because its change can end the units that rest.
+#[nervix_primitives::test]
+async fn units_run_on_with_their_domain_although_another_domains_change_fails() {
+    for (key_of_the_resumed, course) in [
+        ("input.event_id", UnitCourse::RunsOn),
+        ("input.content", UnitCourse::Ends),
+    ] {
+        let runtime = Runtime::default();
+        let node = ClusterNodeName::parse("node-1").expect("valid name");
+        attach_loopback_cluster(&runtime, &node).await;
+        // The failing domain sorts before the resumed one, so an application reaches it first.
+        let failing = domain("altered");
+        let resumed = domain("paused");
+        let in_status = |status: DomainStatus| {
+            let mut state = unpaced_domain_state(resumed.as_str());
+            state.status = status;
+            BTreeMap::from([
+                (failing.clone(), unpaced_domain_state(failing.as_str())),
+                (resumed.clone(), state),
+            ])
+        };
+        let both_by_id = ClusterSchedule::from_iter([
+            deduplicating_schedule(&failing, "input.event_id"),
+            deduplicating_schedule(&resumed, "input.event_id"),
+        ]);
+        for (revision, status) in [(1, DomainStatus::Running), (2, DomainStatus::Paused)] {
+            runtime
+                .apply_cluster_state(
+                    &node,
+                    revision,
+                    &in_status(status),
+                    &BTreeMap::new(),
+                    &both_by_id,
+                )
+                .await
+                .expect("both domains build, and one of them pauses");
+        }
+        // The deduplicator starts nothing by time, so the drain gives it a course of its own only as
+        // a unit whose state the change ends.
+        runtime.begin_paused_drain_step(&resumed, 2, PausedDrainStep::Rest, &[deduplicator()]);
+        let current_course = || {
+            runtime
+                .inner
+                .executions
+                .get(&resumed)
+                .expect("the resumed domain keeps its execution")
+                .node_tasks
+                .get(&NodeUnitRef::new(deduplicator(), Unit::SINGLE))
+                .expect("the resumed domain runs its deduplicator")
+                .current_course()
+        };
+        assert_eq!(current_course(), UnitCourse::Ends);
+
+        runtime
+            .inner
+            .fault_injection
+            .fail_entity_swaps_while_replacing_on(&node, &failing, deduplicator());
+        let changed = ClusterSchedule::from_iter([
+            deduplicating_schedule(&failing, "input.content"),
+            deduplicating_schedule(&resumed, key_of_the_resumed),
+        ]);
+        let failure = runtime
+            .apply_cluster_state(
+                &node,
+                3,
+                &in_status(DomainStatus::Running),
+                &BTreeMap::new(),
+                &changed,
+            )
+            .await
+            .expect_err("the failing domain's swap fails the application");
+        assert!(
+            format!("{failure:#}").contains("injected entity-level schedule apply failure"),
+            "the application fails on the failing domain's swap: {failure:#}"
+        );
+        assert_eq!(
+            current_course(),
+            course,
+            "the resumed domain deduplicates on {key_of_the_resumed}"
+        );
+    }
 }

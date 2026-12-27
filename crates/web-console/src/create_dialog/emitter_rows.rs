@@ -11,6 +11,7 @@
 )]
 
 use leptos::prelude::*;
+use nervix_models::defined_names;
 
 use super::{
     CreateSignals, emitter_draft::EmitterDraft, emitter_envelope_draft::ValueDraft,
@@ -112,6 +113,7 @@ pub(super) enum ValueArea {
     Values,
     Attributes,
     Resource,
+    Labels,
     Properties,
 }
 
@@ -121,6 +123,7 @@ impl ValueArea {
             Self::Values => &draft.destination.values,
             Self::Attributes => &draft.destination.attributes,
             Self::Resource => &draft.destination.resource,
+            Self::Labels => &draft.destination.labels,
             Self::Properties => &draft.envelope.properties,
         }
     }
@@ -129,6 +132,7 @@ impl ValueArea {
             Self::Values => &mut draft.destination.values,
             Self::Attributes => &mut draft.destination.attributes,
             Self::Resource => &mut draft.destination.resource,
+            Self::Labels => &mut draft.destination.labels,
             Self::Properties => &mut draft.envelope.properties,
         }
     }
@@ -186,7 +190,7 @@ fn ValueName(signals: CreateSignals, area: ValueArea, index: usize) -> impl Into
             }>
                 <select class="create-emitter-value-name" prop:value=current disabled=move || signals.progress.get().is_pending() on:change=move |event| edit(event_target_value(&event))>
                     <option value="">"Select a declared property"</option>
-                    <For each={move || match signals.emitter.get().destination.kind {Some(kind) => kind.capabilities().properties.to_vec(),None => Vec::new()}} key=|property| property.name children=|property| view! {<option value=property.name>{format!("{}: {}",property.name,property.ty)}</option>} />
+                    <For each={move || match signals.emitter.get().destination.kind {Some(kind) => defined_names(kind.connector()).properties_for(kind).to_vec(),None => Vec::new()}} key=|property| property.name children=|property| view! {<option value=property.name>{format!("{}: {}",property.name,property.ty)}</option>} />
                 </select>
             </Show>
         </label>

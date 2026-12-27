@@ -6,17 +6,20 @@
 //! issued whole for the next connection. A reply whose request no longer waits is discarded,
 //! whatever its kind.
 
+use std::num::NonZeroU32;
+
 use nervix_client_wire::{
     CancelOutcome, CancelState, ClientRequestKind, CloseEmitterOutcome, CloseIngestorDisposition,
     CloseIngestorOutcome, EmitterCloseDisposition, EmitterOpenRefusal, EmitterSettlement,
     OpenEmitterDisposition, OpenEmitterOutcome, OpenIngestorDisposition, OpenIngestorOutcome,
     ProducerCreditDisposition, ProducerCreditOutcome, ReadEmitterBatchOutcome,
     ReadEmitterDisposition, RefusalRecovery, ReplyBodyKind, RequestRejected, RequestRejection,
-    SettleEmitterBatchOutcome, SubmissionOutcome, SuggestOutcome, WasmStateBinding,
+    SettleEmitterBatchOutcome, SubmissionOutcome, SubmissionRowsPart, SuggestOutcome,
+    WasmStateBinding,
 };
 use nervix_models::{
-    ClientProducerRefusal, ClientSubmissionOutcome, DomainNodeRef, ModelKind, ModelName,
-    WasmStateInspectionFormat,
+    ClientProducerRefusal, ClientRowOutcome, ClientRowResult, ClientSubmissionOutcome,
+    DomainNodeRef, ModelKind, ModelName, WasmStateInspectionFormat,
 };
 use strum::IntoEnumIterator as _;
 
@@ -278,6 +281,17 @@ fn reply_of(kind: ReplyBodyKind, answering: &ClientRequest) -> ReplyBody {
             outcome: ClientSubmissionOutcome::Completed,
             message: String::new(),
         }),
+        ReplyBodyKind::SubmissionRowsPart => {
+            ReplyBody::SubmissionRowsPart(Box::new(SubmissionRowsPart {
+                row_count: NonZeroU32::MIN,
+                total_results: NonZeroU32::MIN,
+                offset: 0,
+                incomplete: vec![ClientRowOutcome {
+                    row: 0,
+                    result: ClientRowResult::Interrupted,
+                }],
+            }))
+        }
         ReplyBodyKind::CloseIngestor => ReplyBody::CloseIngestor(CloseIngestorOutcome {
             disposition: CloseIngestorDisposition::Closed,
             message: String::new(),

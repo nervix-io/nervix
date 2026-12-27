@@ -170,7 +170,8 @@ impl MaterializedRelayPublication {
     }
 
     /// Visit the route of every branch state of this relay unit in one immutable publication, so
-    /// the owner applies a replica's readiness for the unit to each branch's replication.
+    /// the owner applies a replica's readiness for the unit to each branch's replication. The
+    /// routes come in the order of a hash map, as in [`StateReplicationRouting::visit_every_route`].
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(reason = "the owner applies one replica's readiness switch to each \
@@ -185,6 +186,19 @@ impl MaterializedRelayPublication {
         for route in routes.values() {
             visit(route);
         }
+    }
+
+    /// Whether any state of this relay unit is installed, of the whole unit or of one branch.
+    pub(in crate::runtime) fn holds_state(&self) -> bool {
+        let routes = self.current.load();
+        routes
+            .values()
+            .any(|route| route.materialized_read().is_some())
+    }
+
+    /// The state installed for the whole unit, which holds the records of all of its branches.
+    pub(in crate::runtime) fn unit_state(&self) -> Option<MaterializedRelayStateRead> {
+        self.current.load().get(&None)?.materialized_read()
     }
 
     /// Whether a copy of any branch state of this relay unit is installed and current.
@@ -299,6 +313,19 @@ pub(crate) struct StateReplicationRequest {
     pub(in crate::runtime) placement: RuntimeStatePlacement,
     pub(in crate::runtime) state: Option<StdArc<ReplicatedState>>,
     pub(in crate::runtime) owner: bool,
+    /// The other node that asks. A state that goes on changing keeps the copy it told the node of
+    /// until the node has fetched it. Absent when this node reads its own state.
+    pub(in crate::runtime) asked_by: Option<ClusterNodeName>,
+}
+
+impl StateReplicationRequest {
+    /// This request as `node`, another node, sent it.
+    pub(crate) fn asked_by(self, node: &ClusterNodeName) -> Self {
+        Self {
+            asked_by: Some(node.clone()),
+            ..self
+        }
+    }
 }
 
 /// The relationship established when a state is installed. Ending it clears its intake before
@@ -401,6 +428,26 @@ impl StateReplicationRoute {
         assignment.owned_replicas(&self.placement, local).cloned()
     }
 
+    /// Whether the node `local` owns the state this route installs, and its schedule names
+    /// `replica` one of the state's replicas.
+    pub(in crate::runtime) fn offers_to(
+        &self,
+        local: &ClusterNodeName,
+        replica: &ClusterNodeName,
+    ) -> bool {
+        if self.state.load().is_none() {
+            return false;
+        }
+        let assignment = self.assignment.load();
+        let Some(assignment) = assignment.as_deref() else {
+            return false;
+        };
+        match assignment.owned_replicas(&self.placement, local) {
+            Some(replicas) => replicas.contains(replica),
+            None => false,
+        }
+    }
+
     pub(in crate::runtime) fn placement(&self) -> &RuntimeStatePlacement {
         &self.placement
     }
@@ -459,6 +506,40 @@ impl StateReplicationRouting {
             {
                 state.replication().set_lineage(*lineage);
             }
+        }
+    }
+
+    /// Visit the route of every state this node installed, on the caller's task in cooperative
+    /// units of routes.
+    ///
+    /// The routes are read by a read-modify-write, as [`Self::set_checkpoint_lineages`] reads them.
+    /// A route that this read misses is published after it. So whoever resolves that route sees
+    /// everything the caller had seen when the visit began.
+    ///
+    /// The routes come in the order of a hash map, which every process draws anew. A caller that
+    /// sends something for some of them puts those in an order of its own first.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a schedule that names a replica anew, or a node that runs anew, is looked \
+                      up once in every installed route"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies one synchronous look at each route; no \
+                                   guard is held across the yields between the units")
+    )]
+    pub(in crate::runtime) async fn visit_every_route(
+        &self,
+        mut visit: impl FnMut(&Arc<StateReplicationRoute>),
+    ) {
+        let published = self.current.rcu(StdArc::clone);
+        let mut cooperative = nervix_execution::CooperativeUnits::new();
+        for route in published.routes.values() {
+            cooperative.item().await;
+            visit(route);
         }
     }
 
@@ -561,8 +642,7 @@ impl StateReplicationRouting {
             .collect()
     }
 
-    /// The inference state `placement` names while its route currently holds one, as
-    /// [`Self::visit_inferencers`] visits it.
+    /// The inference state `placement` names, while its route currently holds one.
     pub(in crate::runtime) fn inferencer(
         &self,
         placement: &RuntimeStatePlacement,
@@ -586,33 +666,6 @@ impl StateReplicationRouting {
             ReplicatedState::Reorderer(state) => Some(Arc::clone(state)),
             _ => None,
         }
-    }
-
-    /// Inspect current inference handles from one immutable routing cut. The visitor admits
-    /// retained handles before cloning them and can stop at cancellation or admission refusal.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(
-            reason = "the observer owns admitted capture and cancellation over an immutable \
-                      routing cut"
-        )
-    )]
-    pub(in crate::runtime) fn visit_inferencers<E>(
-        &self,
-        mut visit: impl FnMut(Option<&Arc<ReplicatedInferencerState>>) -> error_stack::Result<(), E>,
-    ) -> error_stack::Result<(), E> {
-        let routing = self.current.load();
-        for route in routing.routes.values() {
-            let current = route.current_state();
-            let state = match current.as_deref() {
-                Some(ReplicatedState::Inferencer(state)) => Some(state),
-                _ => None,
-            };
-            // Invoke the observer for every route, including another kind or an ended one,
-            // so its cancellation checks bound a scan with no matching inference state too.
-            visit(state)?;
-        }
-        Ok(())
     }
 
     pub(in crate::runtime) fn assigned_request(
@@ -653,6 +706,7 @@ impl StateReplicationRouting {
             placement,
             state,
             owner,
+            asked_by: None,
         })
     }
 

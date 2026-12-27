@@ -17,6 +17,8 @@
 use std::{net::SocketAddr, time::Duration};
 
 #[cfg(not(feature = "testing"))]
+use nervix_interconnect::IncomingByteStream;
+#[cfg(not(feature = "testing"))]
 use nervix_models::{
     ClusterNodeIncarnation, ClusterNodeName, DomainName, DomainNodeRef, DomainNodeUnitRef,
     EmitterName, IngestorName, ModelKind, ModelName, NodeRef, RelayName, RemoteAckRegistration,
@@ -230,6 +232,15 @@ impl ConfiguredFaultInjection {
         std::future::pending::<()>().await;
     }
 
+    pub(in crate::runtime) fn observe_state_replica_readiness(
+        &self,
+        _replica: &ClusterNodeName,
+        _node: &DomainNodeRef,
+        _state: nervix_interconnect::RuntimeStateKind,
+        _takes_offers: bool,
+    ) {
+    }
+
     pub(in crate::runtime) async fn wait_for_held_branch_state_writes(&self) {}
 
     pub(in crate::runtime) fn wasm_state_reset_fresh_initialization_fails(&self) -> bool {
@@ -241,6 +252,10 @@ impl ConfiguredFaultInjection {
     }
 
     pub(in crate::runtime) fn replicated_branch_lists_are_kept(&self) -> bool {
+        false
+    }
+
+    pub(in crate::runtime) fn branch_news_is_refused(&self) -> bool {
         false
     }
 
@@ -277,6 +292,7 @@ impl ConfiguredFaultInjection {
     pub(in crate::runtime) async fn pause_remote_relay_dispatch_if_armed(
         &self,
         _domain: &DomainName,
+        _routed: bool,
     ) {
     }
 
@@ -313,6 +329,16 @@ impl ConfiguredFaultInjection {
         &self,
         _replica: &ClusterNodeName,
         _owner: &ClusterNodeName,
+    ) {
+    }
+
+    pub(in crate::runtime) async fn interrupt_started_state_transfer_if_armed(
+        &self,
+        _receiver: &ClusterNodeName,
+        _holder: &ClusterNodeName,
+        _from: Unit,
+        _into: Unit,
+        _body: &IncomingByteStream,
     ) {
     }
 

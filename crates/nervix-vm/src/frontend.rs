@@ -43,9 +43,11 @@ use crate::{
 mod conversion;
 mod list_statistics;
 mod processor_key;
+mod state_row_update;
 
 pub use conversion::{AssignmentTypes, DeclaredResult, lower_assignment_value};
-pub use processor_key::lower_processor_key;
+pub use processor_key::{KeyInput, lower_processor_key};
+pub use state_row_update::lower_state_row_update;
 
 /// A compile-time frontend failure together with the semantic operation it belongs to.
 #[derive(Debug, Clone, PartialEq, Error)]
@@ -81,8 +83,8 @@ pub enum FrontendErrorKind {
     },
     #[error("processor key SET targets must name a key field, found {found:?}")]
     InvalidProcessorKeyTarget { found: AssignmentTargetScope },
-    #[error("{found:?} is unavailable in a processor key. Use input or output")]
-    ScopeUnavailableInProcessorKey { found: FieldScope },
+    #[error("{found:?} is unavailable in {input}. Use {} or output", input.scope_name())]
+    ScopeUnavailableInProcessorKey { input: KeyInput, found: FieldScope },
     #[error("parametrization SET targets unknown branch field '{field}'")]
     UnknownParametrizationTarget { field: FieldName },
     #[error("parametrization reads unknown branch field '{field}'")]
@@ -99,13 +101,10 @@ pub enum FrontendErrorKind {
     NodeScopeOutsideSelector,
     #[error("{found:?} is unavailable in a node selector. Use the node scope")]
     ScopeUnavailableInNodeSelector { found: FieldScope },
-    #[error("the state scope is available only in state table conditions")]
+    #[error("the state scope is available only in the conditions and SET lists of state tables")]
     StateScopeOutsideStateTable,
-    #[error(
-        "the {} scope is available only in state table conditions",
-        nervix_models::ORDERING_KEY_SCOPE
-    )]
-    OrderingKeyScopeOutsideStateTable,
+    #[error("the {scope} scope is available only in state table conditions")]
+    KeyScopeOutsideStateTable { scope: &'static str },
     #[error(
         "{found:?} is unavailable in a state table condition. Use {}",
         if *parametrized {
@@ -130,6 +129,22 @@ pub enum FrontendErrorKind {
     )]
     BareFieldUnavailableInStateTable {
         field: FieldName,
+        parametrized: bool,
+    },
+    #[error("SET of a state row must name a column of the row, found {found:?}")]
+    InvalidStateRowTarget { found: AssignmentTargetScope },
+    #[error("SET targets unknown column '{field}' of the state row")]
+    UnknownStateRowTarget { field: FieldName },
+    #[error(
+        "{found} is unavailable in SET of a state row. SET reads {}",
+        if *parametrized {
+            "state.<field>, branch.<field> and constants"
+        } else {
+            "state.<field> and constants"
+        }
+    )]
+    ReadUnavailableInStateRowUpdate {
+        found: FieldReference,
         parametrized: bool,
     },
     #[error("INHERIT is not valid for set-only routes")]
@@ -708,7 +723,8 @@ pub fn lower_parametrization(
                 | FieldScope::Node
                 | FieldScope::Error
                 | FieldScope::State
-                | FieldScope::OrderingKey => Err(FrontendError::report(
+                | FieldScope::OrderingKey
+                | FieldScope::CorrelationKey => Err(FrontendError::report(
                     span,
                     FrontendErrorKind::ScopeUnavailableDuringParametrization {
                         found: reference.scope.clone(),
@@ -1610,6 +1626,10 @@ pub(crate) fn lower_result(
                         nervix_models::ORDERING_KEY_SCOPE.to_string(),
                         reference.field.as_str().to_string(),
                     ),
+                    FieldScope::CorrelationKey => (
+                        nervix_models::CORRELATION_KEY_SCOPE.to_string(),
+                        reference.field.as_str().to_string(),
+                    ),
                     other => {
                         return Err(FrontendError::report(
                             span,
@@ -1665,7 +1685,17 @@ pub(crate) fn lower_result(
                 FieldScope::OrderingKey => {
                     return Err(FrontendError::report(
                         span,
-                        FrontendErrorKind::OrderingKeyScopeOutsideStateTable,
+                        FrontendErrorKind::KeyScopeOutsideStateTable {
+                            scope: nervix_models::ORDERING_KEY_SCOPE,
+                        },
+                    ));
+                }
+                FieldScope::CorrelationKey => {
+                    return Err(FrontendError::report(
+                        span,
+                        FrontendErrorKind::KeyScopeOutsideStateTable {
+                            scope: nervix_models::CORRELATION_KEY_SCOPE,
+                        },
                     ));
                 }
             };

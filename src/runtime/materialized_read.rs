@@ -20,11 +20,13 @@
 use error_stack::ResultExt as _;
 
 use super::{
-    materialized_wait::MaterializedStateWait,
     state_snapshot_exchange::MaterializedSnapshotExchangeError,
     state_snapshot_transfer::SealedSnapshotEnvelope, *,
 };
 
+#[cfg(test)]
+#[path = "materialized_read_origin_tests.rs"]
+mod origin_tests;
 #[cfg(test)]
 #[path = "materialized_read_reuse_tests.rs"]
 mod reuse_tests;
@@ -292,6 +294,14 @@ impl MaterializedRelayReads {
             Some(published) => published.visit_states(visit),
             None => Ok(()),
         }
+    }
+
+    /// Where one unit publishes its installed states, when this node knows the unit.
+    pub(in crate::runtime) fn of_unit(
+        &self,
+        unit: Unit,
+    ) -> Option<&state_replication::routing::MaterializedRelayPublication> {
+        self.by_unit.get(&unit)
     }
 
     /// The installed states of one unit, which hold the records of the keys that unit owns.
@@ -637,7 +647,7 @@ impl Runtime {
         RestoredMaterializedSnapshot::open_relay(
             executor,
             &schema,
-            RelayContainerSource::Sealed(SealedSource::stored(executor.clone(), reader)),
+            SealedSource::stored(executor.clone(), reader),
         )
         .await
         .map(Some)
@@ -787,13 +797,13 @@ impl Runtime {
             return Ok(None);
         };
         // The schedule can publish a materialized relay's destination before that destination
-        // activates its prepared state. The ownership gate already fences records headed to the
-        // relay across that interval; dependency reads observe the same fence so a REQUIRED WAIT
-        // batch remains parked instead of racing a snapshot transfer against activation.
+        // activates its prepared state. The relay's gate holds dependency reads back across that
+        // interval, as it holds records headed to the relay, so a REQUIRED WAIT batch remains
+        // parked instead of racing a snapshot transfer against activation.
         if routing
             .relay_services
             .get(relay)
-            .is_some_and(|services| services.dispatch_is_fenced(unit))
+            .is_some_and(|services| services.holds_state_reads(unit))
         {
             return Ok(None);
         }
@@ -831,7 +841,8 @@ impl Runtime {
     }
 
     /// An external publisher supplies no field-hash contract. Cold lookups and transition reads
-    /// inspect the already bound unit publications and select the newest admitted origin.
+    /// inspect the already bound unit publications and select the newest admitted origin. A key that
+    /// two partitions have since the same change reads the row of its own partition.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(
@@ -846,10 +857,22 @@ impl Runtime {
         key: &Option<BranchKey>,
         schema: &StdArc<arrow_schema::Schema>,
     ) -> error_stack::Result<Option<MaterializedGenerationRecord>, MaterializedReadError> {
+        /// How well a row fits the record that reads it. The fields are in the order in which they
+        /// decide.
+        #[derive(PartialEq, Eq, PartialOrd, Ord)]
+        struct Fit {
+            /// The epoch whose record last showed where the row's branch goes on.
+            epoch: Option<nervix_models::PartitionEpochNumber>,
+            /// Whether the row lies in the unit of the reader's own partition. Older records of a key
+            /// can still arrive in its former partition while newer ones go to another, and each
+            /// partition then has a branch of its own for the key.
+            in_readers_unit: bool,
+            /// Whether the row lies in the unit of the partition its record came from.
+            own_unit: bool,
+        }
         struct Candidate {
             record: MaterializedGenerationRecord,
-            epoch: Option<nervix_models::PartitionEpochNumber>,
-            own_unit: bool,
+            fit: Fit,
         }
         let partitioning = routing.relay_partitioning(relay);
         let current = partitioning.unit_of(key).ok();
@@ -861,7 +884,7 @@ impl Runtime {
             if routing
                 .relay_services
                 .get(relay)
-                .is_some_and(|services| services.dispatch_is_fenced(unit))
+                .is_some_and(|services| services.holds_state_reads(unit))
             {
                 return Ok(None);
             }
@@ -890,19 +913,16 @@ impl Runtime {
                 return Ok(Some(record));
             }
             let origin = record.branch.as_ref().and_then(BranchKey::inherited_origin);
-            let epoch = origin.map(|origin| origin.epoch);
-            let own_unit = partitioning.unit_of(&record.branch).ok() == Some(unit);
+            let fit = Fit {
+                epoch: origin.map(|origin| origin.epoch),
+                in_readers_unit: current == Some(unit),
+                own_unit: partitioning.unit_of(&record.branch).ok() == Some(unit),
+            };
             match &selected {
-                Some(previous) if (previous.epoch, previous.own_unit) > (epoch, own_unit) => {}
-                Some(previous) if (previous.epoch, previous.own_unit) == (epoch, own_unit) => {
-                    ambiguous = true;
-                }
-                _ => {
-                    selected = Some(Candidate {
-                        record,
-                        epoch,
-                        own_unit,
-                    });
+                Some(previous) if previous.fit > fit => {}
+                Some(previous) if previous.fit == fit => ambiguous = true,
+                Some(_) | None => {
+                    selected = Some(Candidate { record, fit });
                     ambiguous = false;
                 }
             }
@@ -1340,132 +1360,6 @@ impl Runtime {
         }
         Ok(MaterializedDependencyResolution::Ready(resolved))
     }
-
-    pub(in crate::runtime) async fn resolve_materialized_dependencies_for_batch(
-        &self,
-        handles: MaterializedDomainHandles<'_>,
-        input_relay: &RelayName,
-        dependencies: &[nervix_models::MaterializedStateDependency],
-        batch: RelayRecordBatch,
-        wait: MaterializedBatchWaitContext<'_>,
-    ) -> error_stack::Result<
-        Option<(RelayRecordBatch, HashMap<String, RuntimeValue>, Timestamp)>,
-        MaterializedReadError,
-    > {
-        let MaterializedDomainHandles {
-            routing,
-            domain_clock,
-            domain,
-        } = handles;
-        let MaterializedBatchWaitContext {
-            shutdown_rx,
-            stop,
-            wait_for_required_state,
-            mut quiesce_work,
-        } = wait;
-        let mut required_wait = None;
-        // Made when a read first finds a required row absent, and kept while the batch waits.
-        let mut registration = None::<MaterializedStateWait>;
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let execution_now = domain_clock
-                .snapshot()
-                .change_context(MaterializedReadError::DomainClock {
-                    domain: domain.clone(),
-                    branch: batch.key.clone(),
-                })?
-                .now();
-            let snapshot = StdArc::clone(routing.load());
-            let resolution = self
-                .resolve_materialized_dependencies(
-                    &snapshot,
-                    domain,
-                    &batch.key,
-                    dependencies,
-                    execution_now,
-                )
-                .await?;
-            match resolution {
-                MaterializedDependencyResolution::Ready(values) => {
-                    if let Some(work) = quiesce_work.as_deref_mut() {
-                        work.resume_from_required_materialized_state();
-                    }
-                    drop(required_wait.take());
-                    return Ok(Some((batch, values, execution_now)));
-                }
-                MaterializedDependencyResolution::Skip => {
-                    if let Some(work) = quiesce_work.as_deref_mut() {
-                        work.resume_from_required_materialized_state();
-                    }
-                    drop(required_wait.take());
-                    for ack in batch.acks.iter() {
-                        ack.ack_success();
-                    }
-                    return Ok(None);
-                }
-                MaterializedDependencyResolution::Wait => {
-                    if required_wait.is_none() {
-                        required_wait = Some(AckParkGuard::new(batch.acks.iter()));
-                        if let Some(work) = quiesce_work.as_deref_mut() {
-                            work.park_for_required_materialized_state();
-                        }
-                    }
-                    if !wait_for_required_state {
-                        for ack in batch.acks.iter() {
-                            ack.no_ack(format!(
-                                "node stopped while waiting for required materialized state at \
-                                 relay '{}'",
-                                input_relay
-                            ));
-                        }
-                        return Ok(None);
-                    }
-                    // The batch sleeps only after a read the registration preceded; a read it did
-                    // not cover is made again once the registration covers what it consulted.
-                    let scope =
-                        self.materialized_wait_scope(&snapshot, domain, &batch.key, dependencies);
-                    let Some(registered) =
-                        MaterializedStateWait::covering(&mut registration, self, domain, scope)
-                    else {
-                        continue;
-                    };
-                    nervix_primitives::select! {
-                        () = registered.changed() => registered.arm(),
-                        result = shutdown_rx.changed() => {
-                            if result.is_err() || *shutdown_rx.borrow() {
-                                for ack in batch.acks.iter() {
-                                    ack.no_ack(format!(
-                                        "node stopped while waiting for required materialized state \
-                                         at relay '{}'",
-                                        input_relay
-                                    ));
-                                }
-                                return Ok(None);
-                            }
-                        }
-                        () = cancelled_task_stop(stop) => {
-                            for ack in batch.acks.iter() {
-                                ack.no_ack(format!(
-                                    "task stopped while waiting for required materialized state at \
-                                     relay '{}'",
-                                    input_relay
-                                ));
-                            }
-                            return Ok(None);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Resolves once `stop` is cancelled, and never for a task that has no stop of its own.
-async fn cancelled_task_stop(stop: Option<&CancellationToken>) {
-    match stop {
-        Some(stop) => stop.cancelled().await,
-        None => std::future::pending().await,
-    }
 }
 
 #[cfg(test)]
@@ -1756,6 +1650,8 @@ mod tests {
                     parametrized_entrypoints: HashMap::default(),
                     endpoint_routes: HashMap::default(),
                     node_tasks: HashMap::default(),
+                    units_run_on_since: None,
+                    units_rest_since: None,
                     emitter_tasks: HashMap::default(),
                     generator_tasks: HashMap::default(),
                     reingestor_tasks: HashMap::default(),
@@ -1810,46 +1706,42 @@ mod tests {
             domain_clock,
             ..
         } = fixture;
-        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let stop = CancellationToken::new();
         let input_relay = named("input");
         let dependencies = [nervix_models::MaterializedStateDependency {
             relay: named("profiles"),
             policy: nervix_models::MaterializedStatePolicy::RequiredWait,
         }];
-        let resolution = runtime.resolve_materialized_dependencies_for_batch(
-            MaterializedDomainHandles {
-                routing: &mut routing,
-                domain_clock: &domain_clock,
-                domain: &domain,
-            },
-            &input_relay,
-            &dependencies,
-            retained,
-            MaterializedBatchWaitContext {
-                shutdown_rx: &mut shutdown_rx,
-                stop: Some(&stop),
-                wait_for_required_state: true,
-                quiesce_work: None,
-            },
-        );
-        tokio::pin!(resolution);
+        let mut queue = super::required_wait_queue::RequiredWaitQueue::default();
+        let outcome = queue
+            .resolve_arrived(
+                &runtime,
+                MaterializedDomainHandles {
+                    routing: &mut routing,
+                    domain_clock: &domain_clock,
+                    domain: &domain,
+                },
+                input_relay,
+                &dependencies,
+                retained,
+                true,
+                None,
+            )
+            .await;
+        assert!(matches!(
+            outcome,
+            super::required_wait_queue::RequiredWaitResolution::Waiting
+        ));
         assert!(
-            timeout(Duration::from_millis(50), &mut resolution)
+            timeout(Duration::from_millis(50), queue.until_ready())
                 .await
                 .is_err(),
-            "the batch waits while its state is missing and nothing stops its task"
+            "the batch waits while its state is missing and nothing updates its relay"
         );
-        stop.cancel();
-        let resolved = timeout(Duration::from_secs(1), &mut resolution)
-            .await
-            .expect("the task's stop ends the wait")
-            .expect("the wait ends without a failure");
-        assert!(resolved.is_none(), "the stopped wait resolves nothing");
+        drop(queue);
         assert_eq!(
             completion.wait().await,
             AckOutcome::NoAck(
-                "task stopped while waiting for required materialized state at relay 'input'"
+                "node stopped while waiting for required materialized state at relay 'input'"
                     .to_string()
             )
         );
@@ -2122,43 +2014,37 @@ mod tests {
             acks,
         )
         .expect("required-wait branch batch must build");
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let input_relay = named("input");
         let dependencies = [nervix_models::MaterializedStateDependency {
             relay: named("profiles"),
             policy: nervix_models::MaterializedStatePolicy::RequiredWait,
         }];
         {
-            let resolution = runtime.resolve_materialized_dependencies_for_batch(
-                MaterializedDomainHandles {
-                    routing: &mut routing,
-                    domain_clock: &domain_clock,
-                    domain: &domain,
-                },
-                &input_relay,
-                &dependencies,
-                retained,
-                MaterializedBatchWaitContext {
-                    shutdown_rx: &mut shutdown_rx,
-                    stop: None,
-                    wait_for_required_state: true,
-                    quiesce_work: None,
-                },
-            );
-            tokio::pin!(resolution);
+            let mut queue = super::required_wait_queue::RequiredWaitQueue::default();
+            let outcome = queue
+                .resolve_arrived(
+                    &runtime,
+                    MaterializedDomainHandles {
+                        routing: &mut routing,
+                        domain_clock: &domain_clock,
+                        domain: &domain,
+                    },
+                    input_relay,
+                    &dependencies,
+                    retained,
+                    true,
+                    None,
+                )
+                .await;
+            assert!(matches!(
+                outcome,
+                super::required_wait_queue::RequiredWaitResolution::Waiting
+            ));
             assert!(
-                timeout(Duration::from_millis(50), &mut resolution)
+                timeout(Duration::from_millis(50), queue.until_ready())
                     .await
                     .is_err(),
                 "an empty non-owner relay presence must not evict retained branch work"
-            );
-            shutdown_tx.send_replace(true);
-            assert!(
-                timeout(Duration::from_secs(1), &mut resolution)
-                    .await
-                    .expect("shutdown should release retained branch work")
-                    .expect("retained branch resolution should not fail")
-                    .is_none()
             );
         }
         assert!(matches!(
@@ -2178,32 +2064,28 @@ mod tests {
             .expect("required-wait test Arrow row must build");
         let retained = RelayRecordBatch::single(state_schema, None, retained_row, acks)
             .expect("required-wait test batch must build");
-        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        assert!(
-            runtime
-                .resolve_materialized_dependencies_for_batch(
+        let mut queue = super::required_wait_queue::RequiredWaitQueue::default();
+        assert!(matches!(
+            queue
+                .resolve_arrived(
+                    &runtime,
                     MaterializedDomainHandles {
                         routing: &mut routing,
                         domain_clock: &domain_clock,
                         domain: &domain,
                     },
-                    &named("input"),
+                    named("input"),
                     &[nervix_models::MaterializedStateDependency {
                         relay: named("profiles"),
                         policy: nervix_models::MaterializedStatePolicy::RequiredWait,
                     }],
                     retained,
-                    MaterializedBatchWaitContext {
-                        shutdown_rx: &mut shutdown_rx,
-                        stop: None,
-                        wait_for_required_state: false,
-                        quiesce_work: None,
-                    },
+                    false,
+                    None,
                 )
-                .await
-                .expect("terminal drain must resolve retained materialized work")
-                .is_none()
-        );
+                .await,
+            super::required_wait_queue::RequiredWaitResolution::Finished
+        ));
         assert_eq!(
             completion.wait().await,
             AckOutcome::NoAck(

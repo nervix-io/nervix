@@ -605,13 +605,85 @@ fn hand_on_passes_a_producers_hold_and_waits_behind_a_swap(deadline: Instant) {
     });
 }
 
-/// A hand-on (an owner's fan-out or a routed delivery) passes a hold that holds producers only,
-/// never overlaps the quiescent lease of a hold that holds hand-on back, and is woken by that
-/// hold's release rather than refused or left waiting.
+/// A hand-on passes a hold that holds producers only, never overlaps the quiescent lease of a hold
+/// that holds hand-on back, and is woken by that hold's release rather than refused or left
+/// waiting.
 #[test]
 fn shuttle_hand_on_passes_a_producers_hold_and_waits_behind_a_swap_until_its_release() {
     let deadline = far_future_deadline(Instant::now());
     explore(move || hand_on_passes_a_producers_hold_and_waits_behind_a_swap(deadline));
+}
+
+/// Waits until the gate lets reads of the relay's state go on, which it must never do while
+/// `state_changes_hands`.
+async fn read_state_once(gate: Arc<RelayDispatchGate>, state_changes_hands: Arc<AtomicBool>) {
+    gate.wait_state_reads_open().await;
+    assert!(
+        !state_changes_hands.load(Ordering::SeqCst),
+        "a read of the state goes on only once the state has changed hands"
+    );
+}
+
+fn holds_of_a_relay_and_of_its_state_end_apart(deadline: Instant) {
+    shuttle::future::block_on(async {
+        let gate = Arc::new(RelayDispatchGate::new());
+        let mut first_swap = RelayDispatchGateLease::engage(gate.clone(), deadline, "first swap");
+        assert!(
+            first_swap.wait_quiescent().await,
+            "no dispatch holds a permit before the check starts"
+        );
+        let state_changes_hands = Arc::new(AtomicBool::new(true));
+        let state = RelayDispatchGateLease::engage_state_reads(gate.clone(), "shuttle state");
+
+        let reader = nervix_primitives::task::spawn(read_state_once(
+            gate.clone(),
+            state_changes_hands.clone(),
+        ));
+        let dispatcher = nervix_primitives::task::spawn(dispatch_once(gate.clone()));
+        let open_waiter = nervix_primitives::task::spawn({
+            let gate = gate.clone();
+            async move { gate.wait_open().await }
+        });
+        nervix_primitives::task::yield_now().await;
+
+        // The state is still held as these two finish, so nothing but the end of the swap's hold
+        // lets them go on. That end wakes the reader as well, which has to wait again.
+        drop(first_swap);
+        dispatcher
+            .await
+            .assured("a check task that panics fails the execution before its join returns");
+        open_waiter
+            .await
+            .assured("a check task that panics fails the execution before its join returns");
+
+        // The other way round: the relay is held again, and only the hold of its state ends.
+        let mut second_swap = RelayDispatchGateLease::engage(gate.clone(), deadline, "second swap");
+        assert!(
+            second_swap.wait_quiescent().await,
+            "the only dispatch of the check dropped its permit"
+        );
+        state_changes_hands.store(false, Ordering::SeqCst);
+        drop(state);
+        reader
+            .await
+            .assured("a check task that panics fails the execution before its join returns");
+        assert!(gate.is_engaged(), "the second swap still holds producers");
+        drop(second_swap);
+        assert_eq!(
+            gate.in_flight_dispatches(),
+            0,
+            "every permit and rolled-back acquisition returns its dispatch count"
+        );
+    });
+}
+
+/// A swap holds a relay and reads of the state the relay keeps for different lengths of time. The
+/// end of either hold frees whoever it kept waiting, though the other one lasts, and lets nobody
+/// past the other one.
+#[test]
+fn shuttle_a_hold_of_a_relay_and_one_of_its_state_each_free_only_their_own_waiters() {
+    let deadline = far_future_deadline(Instant::now());
+    explore(move || holds_of_a_relay_and_of_its_state_end_apart(deadline));
 }
 
 fn capacity(value: usize) -> NonZeroUsize {
@@ -1080,4 +1152,133 @@ struct DepartureOutcome {
 #[test]
 fn shuttle_a_released_departure_racing_a_delivery_accounts_each_share_once() {
     explore(a_released_departure_racing_a_delivery_accounts_each_share_once);
+}
+
+fn two_confirmed_turns_enter_a_full_reader_queue_in_confirmation_order() {
+    shuttle::future::block_on(async {
+        let channel = Arc::new(RelayBroadcast::with_capacity(capacity(1)));
+        let mut reader = channel.new_receiver();
+
+        // Fill the reader's queue so both confirmed batches must wait for capacity.
+        channel
+            .broadcast(0u64)
+            .await
+            .assured("initial batch fills the reader queue");
+
+        // Take both turns in confirmation order before either delivery runs.
+        let first_turn = channel.take_turn();
+        let second_turn = channel.take_turn();
+
+        let first_publisher = nervix_primitives::task::spawn({
+            let channel = channel.clone();
+            async move {
+                channel
+                    .publication()
+                    .broadcast_with_turn(Some(&first_turn), || 1u64)
+                    .await
+                    .assured("first confirmed batch delivers to the reader");
+                drop(first_turn);
+            }
+        });
+        let second_publisher = nervix_primitives::task::spawn({
+            let channel = channel.clone();
+            async move {
+                channel
+                    .publication()
+                    .broadcast_with_turn(Some(&second_turn), || 2u64)
+                    .await
+                    .assured("second confirmed batch delivers to the reader");
+                drop(second_turn);
+            }
+        });
+        let third_publisher = nervix_primitives::task::spawn({
+            let channel = channel.clone();
+            async move {
+                channel
+                    .broadcast(3u64)
+                    .await
+                    .assured("fresh local batch delivers after earlier turns");
+            }
+        });
+
+        let mut observed = Vec::with_capacity(4);
+        for _ in 0..4 {
+            observed.push(
+                reader
+                    .recv()
+                    .await
+                    .assured("every batch reaches the live reader"),
+            );
+        }
+
+        first_publisher
+            .await
+            .assured("first publisher finishes without panicking");
+        second_publisher
+            .await
+            .assured("second publisher finishes without panicking");
+        third_publisher
+            .await
+            .assured("third publisher finishes without panicking");
+
+        assert_eq!(observed[0], 0, "the initial batch is taken first");
+        let pos_first = observed
+            .iter()
+            .position(|&value| value == 1)
+            .assured("first confirmed batch arrived");
+        let pos_second = observed
+            .iter()
+            .position(|&value| value == 2)
+            .assured("second confirmed batch arrived");
+        assert!(
+            pos_first < pos_second,
+            "the batch confirmed first must enter the reader queue before the batch confirmed \
+             second, observed {observed:?}"
+        );
+        assert_eq!(
+            observed.iter().filter(|&&value| value == 3).count(),
+            1,
+            "the third batch arrives once"
+        );
+    });
+}
+
+#[test]
+fn shuttle_two_confirmed_turns_enter_a_full_reader_queue_in_confirmation_order() {
+    explore(two_confirmed_turns_enter_a_full_reader_queue_in_confirmation_order);
+}
+
+fn dropping_an_earlier_turn_wakes_the_waiting_later_turn() {
+    shuttle::future::block_on(async {
+        let channel = Arc::new(RelayBroadcast::with_capacity(capacity(1)));
+        let mut reader = channel.new_receiver();
+
+        let abandoned = channel.take_turn();
+        let follower = channel.take_turn();
+
+        let dropper = nervix_primitives::task::spawn(async move {
+            nervix_primitives::task::yield_now().await;
+            drop(abandoned);
+        });
+        let publisher = nervix_primitives::task::spawn({
+            let channel = channel.clone();
+            async move {
+                channel
+                    .publication()
+                    .broadcast_with_turn(Some(&follower), || 7u64)
+                    .await
+                    .assured("follower delivers once the earlier turn drops");
+                drop(follower);
+            }
+        });
+
+        assert_eq!(reader.recv().await, Some(7));
+        dropper.await.assured("dropper finishes cleanly");
+        publisher.await.assured("publisher finishes cleanly");
+    });
+}
+
+#[test]
+fn shuttle_dropping_an_earlier_turn_wakes_the_waiting_later_turn() {
+    explore(dropping_an_earlier_turn_wakes_the_waiting_later_turn);
 }

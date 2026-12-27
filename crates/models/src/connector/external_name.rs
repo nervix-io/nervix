@@ -41,8 +41,12 @@ pub enum ExternalNameError {
     TooLong { max: usize, actual: usize },
     #[error("holds '{ch}', which it may not hold")]
     InvalidChar { ch: char },
+    #[error("starts with '{ch}', which it may not start with")]
+    InvalidFirstChar { ch: char },
     #[error("may not be '{name}'")]
     Reserved { name: &'static str },
+    #[error("begins with the reserved prefix '{prefix}'")]
+    ReservedPrefix { prefix: &'static str },
     #[error("holds nothing before its '{suffix}' suffix")]
     EmptyBeforeSuffix { suffix: &'static str },
     #[error("holds an empty level separated by '{separator}'")]

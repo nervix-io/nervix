@@ -39,7 +39,12 @@ These Model kinds identify named definitions in a domain. Inside an ingestor or 
 the vocabulary nests connector then entity, with a distinct typed payload for each pair. A client
 Model names its connector. Plexus selects those identities in heads such as `KAFKA TOPIC INGESTOR`,
 `OTEL METRICS EMITTER` and `KAFKA CLIENT`; the chosen entity owns its grammar body and an alteration
-retains its kind. Capabilities and reference kinds are declared once per entity in the vocabulary.
+retains its kind. Each connector declares the names it defines — client `CONFIG` keys, driver
+pass-through, emitter `PROPERTIES` names and closed `VALUES` names — once in a driver-free
+connector declaration crate below vocabulary (`nervix::layer(connector_declarations)` and
+`nervix::connector(declaration)`), so Models, Plexus, registry, console, CLI and generated
+reference reuse them without building any driver crate. Entity capabilities and reference kinds are
+declared once per entity in the vocabulary.
 
 Those models are stored in the registry and scheduled into a `ScheduledDomain`, which keeps two
 parts apart. Its `DomainSchedule` holds the Models: which nodes exist in a domain and under which
@@ -58,13 +63,17 @@ construction, publication, incremental application, rebuilds, and recovery end t
 
 Each declared layer module carries a gated `nervix::layer` source contract alongside its ownership
 documentation. The compiler uses that semantic owner through aliases, re-exports and source moves.
-Configuration Models cannot enter data-plane interfaces or bodies; connector engines explicitly
-declare that they consume plans. General infrastructure, including consensus persistence, may
-retain Models when its owning contract requires them. Parser definitions belong to the language,
-edges and harnesses; import and manifest provenance is checked separately before cfg selection.
-The session command, mutation, transaction and subscription adapters are edges, as are archive
-section encoding and restore intake. Their consensus and decision dependencies retain those layers'
-ownership. [Data-Plane Concurrency](./data-plane-concurrency.md#resolved-architecture-boundaries)
+Driver-free connector declaration crates declare `nervix::layer(connector_declarations)` and
+`nervix::connector(declaration)` and may be consumed by vocabulary, language, decisions and edges;
+connector implementation crates stay in engines (`nervix::connector(implementation)`) and are
+refused in inner layers and decisions. Configuration Models cannot enter data-plane interfaces or
+bodies; connector engines explicitly declare that they consume plans. General infrastructure,
+including consensus persistence, may retain Models when its owning contract requires them. Parser
+definitions belong to the language, edges and harnesses; import and manifest provenance is checked
+separately before cfg selection. The session command, mutation, transaction and subscription
+adapters are edges, as are archive section encoding and restore intake. Their consensus and
+decision dependencies retain those layers' ownership.
+[Data-Plane Concurrency](./data-plane-concurrency.md#resolved-architecture-boundaries)
 states the finite compiler rules and their supported effects.
 
 This graph configuration is persisted with strong control-plane consistency. It is separate from runtime execution state and from the hot-path records moving through the graph.

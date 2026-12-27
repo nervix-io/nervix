@@ -78,12 +78,12 @@ unsafe fn borrowed<'a>(data: *const u8, len: usize) -> &'a [u8] {
 
 #[test]
 fn every_state_change_enum_has_its_header_value() {
-    assert_eq!(
-        header_value(StateChangeOperation::from(
-            nervix_models::StateChangeOperation::Delete
-        )),
-        1
-    );
+    for (operation, value) in [
+        (nervix_models::StateChangeOperation::Delete, 1),
+        (nervix_models::StateChangeOperation::Update, 2),
+    ] {
+        assert_eq!(header_value(StateChangeOperation::from(operation)), value);
+    }
     for (outcome, value) in [
         (PartitionChangeOutcome::Applied, 1),
         (PartitionChangeOutcome::Cancelled, 2),
@@ -103,6 +103,7 @@ fn every_state_change_enum_has_its_header_value() {
         (nervix_models::StateChangeFailure::RowsTooLarge, 2),
         (nervix_models::StateChangeFailure::Interrupted, 3),
         (nervix_models::StateChangeFailure::Refused, 4),
+        (nervix_models::StateChangeFailure::AssignmentFailed, 5),
     ] {
         assert_eq!(header_value(StateChangeFailure::from(failure)), value);
     }
@@ -258,17 +259,17 @@ fn a_graph_node_that_runs_as_one_unit_numbers_no_partition_and_names_no_branch()
     failed_branches.add(FailedBranchChange {
         unit: Unit::SINGLE,
         branch: None,
-        failure: nervix_models::StateChangeFailure::Interrupted,
+        failure: nervix_models::StateChangeFailure::AssignmentFailed,
     });
     let outcome = reporting(Some(nervix_models::StateChangeReport {
         target: NodeRef::new(ModelKind::Relay, name::<ModelName>("profiles")),
         table: StateTable::Record,
-        operation: nervix_models::StateChangeOperation::Delete,
+        operation: nervix_models::StateChangeOperation::Update,
         partitions: vec![PartitionStateChange {
             unit: Unit::SINGLE,
             counts: StateChangeCounts::of_branch(0, 0),
             outcome: nervix_models::PartitionChangeOutcome::Failed(
-                nervix_models::StateChangeFailure::Interrupted,
+                nervix_models::StateChangeFailure::AssignmentFailed,
             ),
         }],
         failed_branches,
@@ -282,6 +283,10 @@ fn a_graph_node_that_runs_as_one_unit_numbers_no_partition_and_names_no_branch()
     // SAFETY: handles are live, outputs writable, and each returned handle is freed once below.
     unsafe {
         succeeded(nx_outcome_state_change(outcome, &mut report));
+        assert_eq!(
+            nx_state_change_report_operation(report),
+            StateChangeOperation::Update
+        );
         assert!(nx_state_change_report_partition(
             report,
             0,
@@ -302,7 +307,7 @@ fn a_graph_node_that_runs_as_one_unit_numbers_no_partition_and_names_no_branch()
         ));
         assert_eq!(
             (numbered, partition, failure),
-            (false, 0, StateChangeFailure::Interrupted)
+            (false, 0, StateChangeFailure::AssignmentFailed)
         );
         assert!(!nx_state_change_report_failed_branch_fingerprint(
             report,

@@ -60,7 +60,7 @@ CREATE DEDUPLICATOR dedupe_orders
     FLUSH EACH 250ms MAX BATCH SIZE 1MiB;
 ```
 
-## Emit The Deduplicated Stream
+## Emit Deduplicated Orders
 
 The emitter reads every branch of `orders_deduped` and sends the results to one Redis channel.
 The branch key stays with each record until successful publication. See

@@ -211,7 +211,8 @@ pub enum ClientError {
     },
     /// The command may have been admitted under `reference`, and its outcome did not arrive. The
     /// failure that left it unknown is beneath; running the same execution handle again recovers
-    /// the outcome.
+    /// the outcome. The server keeps no outcome of a `DELETE ... STATE` or `UPDATE ... STATE`, so
+    /// running its handle again changes the rows that match then.
     #[error("command outcome for execution '{reference}' is uncertain")]
     UncertainCommand {
         reference: CommandExecutionReference,
@@ -426,6 +427,7 @@ impl ClientError {
             | ReplyBody::OpenIngestor(_)
             | ReplyBody::ProducerCredit(_)
             | ReplyBody::Submission(_)
+            | ReplyBody::SubmissionRowsPart(_)
             | ReplyBody::CloseIngestor(_)
             | ReplyBody::OpenEmitter(_)
             | ReplyBody::ReadEmitterBatch(_)

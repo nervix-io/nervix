@@ -316,7 +316,7 @@ Feature: A STOP ends by itself when records wait behind one its destination refu
     And endpoint request "four" answers HTTP 503
     And endpoint request "five" answers HTTP 503
     And endpoint websocket "frames" acknowledges with "processing_failed" cause "rejected"
-    And batch "seven" fails processing because "rejected"
+    And batch "seven" reports only row 1 rejected
 
     Examples:
       | cluster_size |
@@ -769,7 +769,7 @@ Feature: A STOP ends by itself when records wait behind one its destination refu
       | 3            |
 
   @stop_behind_retry_last_attempt
-  Scenario Outline: A record that a recovering destination takes while the teardown runs is delivered, and the STOP does not list it as cut on <cluster_size> nodes
+  Scenario Outline: A retry attempt already on the wire when STOP runs is delivered, and the STOP does not list it as cut on <cluster_size> nodes
     Given HTTP receiver "destination" is running
     And HTTP receiver "destination" answers unscripted requests with "hold response until released"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -816,18 +816,14 @@ Feature: A STOP ends by itself when records wait behind one its destination refu
       """
       reconnect backoff:
       """
-    And the last command output owner is saved as placeholder "emitter_owner"
-    When the teardown of domain "{{domain}}" on node "{{emitter_owner}}" holds
-    And these Plexus commands begin executing in the background
+    # The destination comes back before STOP rests emitters, so the retry puts the request on the
+    # wire and holds its response while STOP runs.
+    When emitter client for emitter "published" leaves fault mode
+    Then HTTP receiver "destination" eventually receives at least 1 request
+    When these Plexus commands begin executing in the background
       """
       STOP;
       """
-    Then the teardown of domain "{{domain}}" on node "{{emitter_owner}}" reaches its hold
-    # The node has noted what the stop is about to cut, and the emitter's task still runs. The
-    # destination comes back, takes the record, and has not answered yet as the teardown goes on.
-    When emitter client for emitter "published" leaves fault mode
-    Then HTTP receiver "destination" eventually receives at least 1 request
-    When the teardown of domain "{{domain}}" on node "{{emitter_owner}}" leaves its hold
     Then the background Plexus execution is still running after "3s"
     When HTTP receiver "destination" releases its held responses with "respond 204"
     Then within "60s" the background Plexus execution reaches a successful outcome
@@ -845,6 +841,96 @@ Feature: A STOP ends by itself when records wait behind one its destination refu
       | cluster_size |
       | 1            |
       | 3            |
+
+  @stop_behind_retry_teardown_ack
+  Scenario Outline: A retry that comes due while a STOP ends the domain never delivers a record without telling its source on <cluster_size> nodes
+    Given Kafka is running
+    And HTTP receiver "destination" is running
+    And HTTP receiver "destination" answers unscripted requests with "respond 204"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And Kafka topic "stop_retry_{{test_id}}" exists with 1 partitions
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( id STRING );
+      CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.';
+      CREATE JAQ JSON CODEC sent_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON EMITTING '.';
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED CAPACITY 1;
+      CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR ingestor
+        FROM kafka_main TOPIC 'stop_retry_{{test_id}}'
+          OFFSET BY CONSUMER GROUP 'stop_retry_group_{{test_id}}' START AT EARLIEST
+          MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING ingest_codec
+        TO outgoing INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      CREATE HTTP CLIENT destination_api CONFIG {
+        'endpoint' = '{{http_receiver.destination}}', 'timeout_ms' = 5000
+      };
+      CREATE HTTP REQUEST EMITTER published FROM outgoing
+        ATTACHED
+        TO destination_api METHOD 'POST' PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
+          MODE ACK RETRY POLICY BACKOFF 200ms MAX 200ms ENCODE USING sent_codec
+        INHERIT ALL
+        FLUSH IMMEDIATE;
+      START;
+      RELOCATE INGESTOR ingestor, RELAY outgoing ONTO NODE <source_node> IGNORE PREFERENCES;
+      RELOCATE EMITTER published ONTO NODE <emitter_node> IGNORE PREFERENCES;
+      """
+    Then Kafka consumer group "stop_retry_group_{{test_id}}" is eventually stable with 1 consumers
+    When emitter client for emitter "published" enters unavailable fault mode
+    And Kafka message is published to topic "stop_retry_{{test_id}}" partition 0
+      """
+      {"id":"order-7"}
+      """
+    Then within "30s" DESCRIBE EMITTER "published" on the leader node contains
+      """
+      reconnect backoff:
+      """
+    When the teardown of domain "{{domain}}" on node "<emitter_node>" holds
+    And these Plexus commands begin executing in the background
+      """
+      STOP;
+      """
+    Then the teardown of domain "{{domain}}" on node "<emitter_node>" reaches its hold
+    # The ingestor has already closed. The destination comes back while teardown is still running.
+    When emitter client for emitter "published" leaves fault mode
+    Then the background Plexus execution is still running after "2s"
+    When the teardown of domain "{{domain}}" on node "<emitter_node>" leaves its hold
+    Then within "60s" the background Plexus execution reaches a successful outcome
+    And the last command output contains
+      """
+      emitter 'published': an emitter's undelivered records (1)
+      """
+    And HTTP receiver "destination" has captured exactly 0 requests
+    When within "60s" these Plexus commands complete on the leader node
+      """
+      START;
+      """
+    Then within "60s" Kafka consumer group "stop_retry_group_{{test_id}}" next offset for topic "stop_retry_{{test_id}}" partition 0 is "at least 1"
+    And HTTP receiver "destination" has captured exactly 1 request
+    And HTTP receiver "destination" request 1 is
+      """
+      POST /events
+
+      {"id": "order-7"}
+      """
+
+    Examples:
+      | cluster_size | source_node | emitter_node |
+      | 1            | node-1      | node-1       |
+      | 3            | node-1      | node-2       |
 
   @stop_behind_retry_shutdown
   Scenario Outline: Nodes that stop together do not wait for a destination that is down, and the source sends the records again on <cluster_size> nodes

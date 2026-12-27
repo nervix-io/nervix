@@ -15,13 +15,17 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BranchKeyFingerprint, ClusterNodeIdentity, DomainNodeRef, FieldName, ModelKind, SchemaField,
-    StateTable, Unit,
+    BranchKeyFingerprint, ClusterNodeIdentity, DomainNodeRef, FieldName, ModelKind, NodeRef,
+    RelayName, SchemaField, StateTable,
 };
 
 /// The word that names the scope of a reorderer's ordering key fields: a statement reads them as
 /// `ordering_key.<field>`, and a state table's column of the scope displays so.
 pub const ORDERING_KEY_SCOPE: &str = "ordering_key";
+
+/// The word that names the scope of a correlator's key fields: a statement reads the key a record
+/// waits under as `correlation_key.<field>`, and a state table's column of the scope displays so.
+pub const CORRELATION_KEY_SCOPE: &str = "correlation_key";
 
 /// Which scope one column of a flat state table belongs to.
 #[derive(
@@ -47,6 +51,44 @@ pub enum StateTableColumnScope {
     /// A field of the key a reorderer orders its held rows by, under the key schema's exact name,
     /// which a `state` column of the same row may share.
     OrderingKey,
+    /// A field of the key a record a correlator holds waits under, under the key schema's exact
+    /// name, which a `state` column of the same row may share.
+    CorrelationKey,
+}
+
+/// The key a processor's state table carries after its `state` columns, by what the key does: a
+/// reorderer's `pending` rows are ordered by theirs, and a correlator's `left` and `right` records
+/// wait under theirs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateTableKeyScope {
+    Ordering,
+    Correlation,
+}
+
+impl StateTableKeyScope {
+    /// The word a statement names the key's fields by, and their columns display under.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Ordering => ORDERING_KEY_SCOPE,
+            Self::Correlation => CORRELATION_KEY_SCOPE,
+        }
+    }
+
+    /// The column scope of the key's fields in a flat state table.
+    pub const fn column_scope(self) -> StateTableColumnScope {
+        match self {
+            Self::Ordering => StateTableColumnScope::OrderingKey,
+            Self::Correlation => StateTableColumnScope::CorrelationKey,
+        }
+    }
+
+    /// The expression scope a state-table `WHERE` reads the key's fields through.
+    pub const fn field_scope(self) -> crate::FieldScope {
+        match self {
+            Self::Ordering => crate::FieldScope::OrderingKey,
+            Self::Correlation => crate::FieldScope::CorrelationKey,
+        }
+    }
 }
 
 /// One typed column of a flat state table reply, pairing its scope with its unmodified field
@@ -69,6 +111,9 @@ impl StateTableColumn {
             StateTableColumnScope::State => format!("state.{}", self.field.name),
             StateTableColumnScope::OrderingKey => {
                 format!("{ORDERING_KEY_SCOPE}.{}", self.field.name)
+            }
+            StateTableColumnScope::CorrelationKey => {
+                format!("{CORRELATION_KEY_SCOPE}.{}", self.field.name)
             }
         }
     }
@@ -371,6 +416,17 @@ impl ProcessorStateSection {
         self.into()
     }
 
+    /// The key the section's rows carry after their `state` columns: a reorderer's `pending` rows
+    /// carry their ordering key, and a correlator's `left` and `right` records the key they wait
+    /// under.
+    pub const fn key_scope(self) -> Option<StateTableKeyScope> {
+        match self {
+            Self::Pending => Some(StateTableKeyScope::Ordering),
+            Self::Left | Self::Right => Some(StateTableKeyScope::Correlation),
+            Self::Keys | Self::Rows | Self::Header | Self::Accumulators | Self::State => None,
+        }
+    }
+
     /// Resolves `table` to the section of `kind`, or `None` when `kind` offers no such table.
     pub fn from_table_name(kind: ModelKind, table: &str) -> Option<Self> {
         match kind.state_table(table)? {
@@ -469,6 +525,40 @@ impl ProcessorStateSection {
     }
 }
 
+/// The state table one read returns: the records of a materialized relay, or one section of what a
+/// stateful processor keeps.
+#[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub enum StateTableRef {
+    Relay(RelayName),
+    Processor {
+        processor: NodeRef,
+        section: ProcessorStateSection,
+    },
+}
+
+impl StateTableRef {
+    /// The graph node whose state the table shows.
+    pub fn entity(&self) -> NodeRef {
+        match self {
+            Self::Relay(relay) => NodeRef::new(ModelKind::Relay, relay.clone()),
+            Self::Processor { processor, .. } => processor.clone(),
+        }
+    }
+
+    /// Which of the graph node's tables this is.
+    pub fn table(&self) -> StateTable {
+        match self {
+            Self::Relay(_) => StateTable::Record,
+            Self::Processor { section, .. } => StateTable::Section(*section),
+        }
+    }
+
+    /// The name a statement gives the table.
+    pub fn name(&self) -> &'static str {
+        self.table().name()
+    }
+}
+
 fn metadata_field(name: &str, ty: crate::ParseAsType, optional: bool) -> crate::SchemaField {
     use meticulous::ResultExt as _;
     crate::SchemaField {
@@ -509,18 +599,6 @@ impl StateInspectionBranchSelection {
             (Self::Unparametrized, Some(_)) | (Self::Branch(_), None) => false,
         }
     }
-}
-
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
-pub enum StateInspectionPosition {
-    AfterUnit(Unit),
-    Rows {
-        unit: Unit,
-        branch: Option<BranchKeyFingerprint>,
-        offset: u64,
-    },
 }
 
 #[cfg(test)]

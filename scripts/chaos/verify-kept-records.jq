@@ -29,4 +29,7 @@ def listed($name; $sequences):
    verdict: (if ($symptoms | length) == 0 then "pass" else "fail" end),
    symptoms: $symptoms,
    pauses: [$pauses[0][] | {statement, host, limit_ms, kept: (.kept | length),
-                            missing: ([.kept[] | select($arrived[tostring] == null)] | length)}]}
+                            missing: ([.kept[] | select($arrived[tostring] == null)] | length),
+                            between_copies: ((.between_copies // []) | length),
+                            missing_between_copies: ([(.between_copies // [])[]
+                                                       | select($arrived[tostring] == null)] | length)}]}

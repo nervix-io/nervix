@@ -17,8 +17,10 @@
 use std::{fmt, future::Future};
 
 use error_stack::{Report, ResultExt as _};
-use nervix_connector::{ClientConfigError, ConfiguredDeadline, DeadlineElapsed};
-use nervix_models::{ClientConfigEntry, ConnectorKind};
+use nervix_connector::{
+    ClientConfigError, ClientConfigKey, ClientConfigReader, ConfiguredDeadline, DeadlineElapsed,
+};
+use nervix_models::ConnectorKind;
 use nervix_primitives::time::timeout;
 use sqlx::postgres::PgConnectOptions;
 
@@ -38,9 +40,9 @@ enum StatementDeadlineError {
 
 impl PostgresStatementDeadline {
     pub(super) fn read(
-        config: &[ClientConfigEntry],
+        reader: ClientConfigReader<'_>,
     ) -> error_stack::Result<Option<Self>, ClientConfigError> {
-        let configured = ConfiguredDeadline::timeout(config)?;
+        let configured = ConfiguredDeadline::timeout(reader)?;
         let Some(configured) = configured else {
             return Ok(None);
         };
@@ -48,7 +50,9 @@ impl PostgresStatementDeadline {
         // its server range before opening a connection, with the shared positive deadline rule.
         i32::try_from(configured.bound().as_millis())
             .change_context(StatementDeadlineError::OutOfRange)
-            .change_context(ClientConfigError::InvalidDeadline { key: "timeout_ms" })?;
+            .change_context(ClientConfigError::InvalidDeadline {
+                key: ClientConfigKey::TIMEOUT.name,
+            })?;
         Ok(Some(Self(configured)))
     }
 
@@ -89,7 +93,7 @@ impl PostgresStatementDeadline {
 
 impl fmt::Display for PostgresStatementDeadline {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{} {:?}", self.0.key().key(), self.0.bound())
+        write!(formatter, "{} {:?}", self.0.key().name, self.0.bound())
     }
 }
 
@@ -102,7 +106,8 @@ mod tests {
     use std::{future, time::Duration};
 
     use meticulous::{OptionExt as _, ResultExt as _};
-    use nervix_models::DeadlineKey;
+    use nervix_connector_postgres_declarations::PostgresDeclarations;
+    use nervix_models::ClientConfigEntry;
 
     use super::*;
 
@@ -113,10 +118,14 @@ mod tests {
         }]
     }
 
+    fn reader(config: &[ClientConfigEntry]) -> ClientConfigReader<'_> {
+        ClientConfigReader::for_connector::<PostgresDeclarations>(config)
+    }
+
     #[test]
     fn omission_sets_no_statement_deadline() {
         assert_eq!(
-            PostgresStatementDeadline::read(&[]).assured("omission is valid"),
+            PostgresStatementDeadline::read(reader(&[])).assured("omission is valid"),
             None
         );
     }
@@ -124,7 +133,8 @@ mod tests {
     #[test]
     fn the_server_bound_keeps_other_options_and_takes_precedence() {
         for value in ["1", "1500", "2147483647"] {
-            let deadline = PostgresStatementDeadline::read(&entries(value))
+            let config = entries(value);
+            let deadline = PostgresStatementDeadline::read(reader(&config))
                 .assured("the deadline fits PostgreSQL's integer range")
                 .assured("the client declares the key");
             let options = PgConnectOptions::new()
@@ -140,7 +150,8 @@ mod tests {
     #[test]
     fn a_deadline_outside_the_server_range_keeps_its_typed_refusal() {
         for value in ["0", "-1", "1.5", "2147483648"] {
-            let report = PostgresStatementDeadline::read(&entries(value))
+            let config = entries(value);
+            let report = PostgresStatementDeadline::read(reader(&config))
                 .expect_err("the value cannot bound a PostgreSQL statement");
             assert!(matches!(
                 report.current_context(),
@@ -155,7 +166,8 @@ mod tests {
 
     #[nervix_primitives::test]
     async fn an_unanswered_operation_reports_its_exact_key_bound_and_operation() {
-        let deadline = PostgresStatementDeadline::read(&entries("1"))
+        let config = entries("1");
+        let deadline = PostgresStatementDeadline::read(reader(&config))
             .assured("one millisecond is a valid deadline")
             .assured("the client declares the key");
         let report = deadline
@@ -163,13 +175,14 @@ mod tests {
             .await
             .expect_err("an unanswered operation runs out of its deadline");
         assert_eq!(report.current_context().operation, "the catalog query");
-        assert_eq!(report.current_context().key, DeadlineKey::Timeout);
+        assert_eq!(report.current_context().key, &ClientConfigKey::TIMEOUT);
         assert_eq!(report.current_context().bound, Duration::from_millis(1));
     }
 
     #[nervix_primitives::test]
     async fn a_driver_answer_keeps_its_original_outcome() {
-        let deadline = PostgresStatementDeadline::read(&entries("1000"))
+        let config = entries("1000");
+        let deadline = PostgresStatementDeadline::read(reader(&config))
             .assured("one second is a valid deadline")
             .assured("the client declares the key");
         let answer = deadline
@@ -216,7 +229,8 @@ mod tests {
     fn a_server_cancellation_names_the_bound_and_stays_transient() {
         use super::super::PostgresWriteError;
 
-        let deadline = PostgresStatementDeadline::read(&entries("1500"))
+        let config = entries("1500");
+        let deadline = PostgresStatementDeadline::read(reader(&config))
             .assured("the server can enforce the bound");
         let table = nervix_models::PostgresTableName::parse("events").assured("a valid table name");
         let report = PostgresWriteError::report_execute(CanceledStatement.into(), deadline);

@@ -38,9 +38,8 @@ use std::{
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use mongodb::options::{ClientOptions, Tls, TlsOptions};
-use nervix_connector::{ClientConfigError, ClientTlsPaths, client_tls_paths};
+use nervix_connector::{ClientConfigError, ClientConfigReader, ClientTlsPaths, client_tls_paths};
 use nervix_execution::{DeferredBlockingCleanup, Executor, MemoryClass};
-use nervix_models::ClientConfigEntry;
 use tempfile::{NamedTempFile, TempPath};
 use thiserror::Error;
 use tracing::warn;
@@ -165,14 +164,14 @@ impl MongoDbClientOptions {
 
     pub(crate) fn new(
         mut options: ClientOptions,
-        config: &[ClientConfigEntry],
+        reader: ClientConfigReader<'_>,
     ) -> error_stack::Result<Self, MongoDbTlsError> {
         let native = options.tls.take();
         let ClientTlsPaths {
             ca_file,
             cert_file,
             key_file,
-        } = client_tls_paths(config);
+        } = client_tls_paths(reader);
         let identity = match (cert_file, key_file) {
             (Some(certificate), Some(private_key)) => Some(IdentityFiles {
                 certificate,

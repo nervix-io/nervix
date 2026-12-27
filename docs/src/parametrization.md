@@ -33,6 +33,10 @@ CREATE RELAY orders_by_tenant SCHEMA order_record PARAMETRIZED BY by_tenant;
 
 - `SCHEMA` names the internal schema for the non-empty, typed branch key. Here the key is one
   string, `tenant`. Within the branch, expressions with a branch scope read it as `branch.tenant`.
+  The order of the fields decides how a partition [sorts its
+  branches](branch-owned-runtime.md#the-branch-table): by the first field, then by the second, and
+  so on. A state read returns its rows in that order. With the key `(tenant STRING, user_id I64)` it
+  finds all users of one tenant side by side, so put the field you ask for most often first.
 - `TTL` sets the idle lifetime of a branch. The clock is wall time in an unpaced domain and
   domain logical time in a paced domain. [Relay TTL](relay.md#ttl) specifies when an owner
   refreshes the lifetime and how expiry interacts with work it still holds.
@@ -115,9 +119,11 @@ For statement details and the handling of work at each boundary, see
 
 ## Inspection and stored shapes
 
-- State inspection and WASM state reset can select one branch with `BRANCH KEY { tenant = 'acme' }`.
-  Use the scope supported by the statement for every branch or for unparametrized work. See
-  [State Inspection](state-inspection.md).
+- A read of a state table selects branches by its condition, as in `WHERE branch.tenant = 'acme'`. A
+  condition on the first fields of the key goes [straight to the branches it
+  selects](state-inspection.md#filtering-with-where-and-seeks). A read and a reset of WASM state
+  select one branch with `BRANCH KEY { tenant = 'acme' }`. Use the scope supported by the statement
+  for every branch or for unparametrized work. See [State Inspection](state-inspection.md).
 - A parametrized row's session schema includes `parametrizer` and the fields of the branch key.
   The [native client bindings](client-libraries.md) expose the parametrizer on the schema and
   branch keys on rows. The [Client Session Protocol](client-session-protocol.md) defines the

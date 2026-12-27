@@ -12,8 +12,8 @@
 
 use nervix_connector::IngestorConnector as _;
 use nervix_models::{
-    ConnectorOutcome, ExternalOutcomeDeclaration, ExternalResponseCode,
-    KAFKA_AUTHENTICATION_REFUSALS,
+    ConnectorOutcome, EmitterEntityCapabilities, ExternalOutcomeDeclaration, ExternalResponseCode,
+    IngestorEntityCapabilities, KAFKA_AUTHENTICATION_REFUSALS,
 };
 use rdkafka::error::RDKafkaErrorCode;
 
@@ -34,14 +34,18 @@ fn classify(
 }
 
 pub(super) fn emitter_outcome(code: Option<RDKafkaErrorCode>) -> ConnectorOutcome {
-    let Some(declaration) = KafkaTopicEmitter::KIND.capabilities().external_code else {
+    let Some(declaration) = EmitterEntityCapabilities::of(KafkaTopicEmitter::KIND).external_code
+    else {
         return ConnectorOutcome::Transient;
     };
     classify(declaration.outcomes, code)
 }
 
 pub(super) fn ingestor_outcome(code: Option<RDKafkaErrorCode>) -> ConnectorOutcome {
-    classify(KafkaTopicIngestor::KIND.external_outcomes(), code)
+    classify(
+        IngestorEntityCapabilities::external_outcomes_of(KafkaTopicIngestor::KIND),
+        code,
+    )
 }
 
 /// An error on a named metadata request or subscription that confirms absence of that topic.

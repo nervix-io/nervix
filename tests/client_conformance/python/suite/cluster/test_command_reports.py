@@ -1,4 +1,4 @@
-"""The typed reports of a DROP, a STOP and a DELETE of state rows: what a dropped entity discarded, how
+"""The typed reports of a DROP, a STOP and a change of state rows: what a dropped entity discarded, how
 a stop ended and what it cut, and what each partition changed. Each test creates its own graph."""
 
 from __future__ import annotations
@@ -117,7 +117,8 @@ def test_a_stop_report_says_how_the_stop_ended_and_what_it_cut(
 
 def readings_seen_by_a_deduplicator(session: nx.Session, domain: str, unique: str) -> str:
     """A deduplicator that has let one reading of each of four sensors through and remembers it in the
-    sensor's own branch. The first sensor's reading is zero. Returns the deduplicator's name."""
+    sensor's own branch, where relay `signals_{unique}` keeps the reading as its record. The first
+    sensor's reading is zero. Returns the deduplicator's name."""
 
     deduplicator = f"seen_{unique}"
     for statement in (
@@ -126,7 +127,8 @@ def readings_seen_by_a_deduplicator(session: nx.Session, domain: str, unique: st
         f"CREATE SCHEMA reading_key_{unique} ( reading I64 );",
         f"""CREATE PARAMETRIZER by_sensor_{unique} SCHEMA sensor_{unique}
             TTL 1h PARTITIONS 2 MAX BRANCHES 64 EVICT LRU;""",
-        f"CREATE RELAY signals_{unique} SCHEMA signal_{unique} PARAMETRIZED BY by_sensor_{unique};",
+        f"""CREATE RELAY signals_{unique} SCHEMA signal_{unique} PARAMETRIZED BY by_sensor_{unique}
+            WITH MATERIALIZED STATE LAST BY TIMESTAMP;""",
         f"CREATE RELAY fresh_{unique} SCHEMA signal_{unique} PARAMETRIZED BY by_sensor_{unique};",
         f"""CREATE CLIENT PRODUCER INGESTOR signals_in_{unique}
             FROM SCHEMA signal_{unique}
@@ -152,6 +154,17 @@ def readings_seen_by_a_deduplicator(session: nx.Session, domain: str, unique: st
         outcome = producer.rejoin(submission, cancel=deadline())
         assert outcome.result == nx.SubmissionResult.COMPLETED
     return deduplicator
+
+
+def records_kept(session: nx.Session, relay: str, condition: str) -> int:
+    """How many of the records `relay` keeps satisfy `condition`."""
+
+    outcome = completed(
+        session, f"SHOW RELAY {relay} MATERIALIZED STATE record WHERE {condition} FORMAT JSON;"
+    )
+    inspection = outcome.state_inspection
+    assert inspection is not None and inspection.table is not None
+    return inspection.table.rows
 
 
 def test_a_state_change_report_says_what_each_partition_changed(
@@ -207,4 +220,100 @@ def test_a_state_change_report_says_what_each_partition_changed(
     assert applied is not None
     assert {change.outcome for change in applied.partitions} == {nx.PartitionChangeOutcome.APPLIED}
     assert sum(change.rows_changed for change in applied.partitions) == 1
+
+    relay = f"signals_{unique}"
+    wait_until(
+        lambda: records_kept(session, relay, "state.reading >= 0") == 4, "the relay keeping four readings"
+    )
+    # Dividing by the reading fails for the sensor whose reading is zero, which keeps its record.
+    updated = execute(
+        session, f"UPDATE RELAY {relay} MATERIALIZED STATE record SET reading = 100 / state.reading;"
+    )
+    assert updated.disposition == nx.Disposition.FAILED
+    report = updated.state_change
+    assert report is not None
+    assert (report.entity_kind, report.entity) == ("RELAY", relay)
+    assert (report.table, report.operation) == ("record", nx.StateChangeOperation.UPDATE)
+    (failed,) = report.failed_branches
+    assert failed.failure == nx.StateChangeFailure.ASSIGNMENT_FAILED
+    assert sum(change.rows_changed for change in report.partitions) == 3
+    assert records_kept(session, relay, "state.reading = 0") == 1
+    assert records_kept(session, relay, "state.reading > 10") == 3
     assert execute(session, "SHOW NODES;").state_change is None
+
+    # Stateful inferencer UPDATE and DELETE through a dedicated domain so cluster.domain keeps no resources.
+    infer_domain = f"{cluster.domain}_infer_{unique}"
+    completed(session, f"CREATE UNPACED DOMAIN {infer_domain};")
+    with cluster.connect(domain=infer_domain) as infer:
+        completed(infer, "CREATE RESOURCE inference;")
+        upload = infer.prepare(
+            f"UPLOAD RESOURCE inference VERSION '{cluster.onnx_fixtures}';"
+        )
+        assert infer.execute(upload, cancel=deadline()).disposition == nx.Disposition.COMPLETED
+        for statement in (
+            "CREATE SCHEMA feat ( sensor U32, x F32, y F32 );",
+            "CREATE SCHEMA scored ( score ARRAY<F32, 1> );",
+            "CREATE SCHEMA running_state ( total ARRAY<F32, 2> );",
+            "CREATE SCHEMA sensor_key ( sensor U32 );",
+            "CREATE PARAMETRIZER by_sensor SCHEMA sensor_key TTL 1h PARTITIONS 2 MAX BRANCHES 64 EVICT LRU;",
+            "CREATE RELAY feats SCHEMA feat PARAMETRIZED BY by_sensor;",
+            "CREATE RELAY scores SCHEMA scored PARAMETRIZED BY by_sensor;",
+            """CREATE CLIENT PRODUCER INGESTOR feats_in FROM SCHEMA feat
+                MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
+                ON QUIESCE SUSPEND TIMESTAMP NOW TO feats INHERIT ALL
+                PARAMETRIZED BY by_sensor SET sensor = message.sensor FLUSH IMMEDIATE;""",
+            """CREATE INFERENCER running FROM feats
+                USING RESOURCE inference VERSION 1 FILE 'running_sum.onnx' WORKING MEMORY RELEASED
+                INPUTS {
+                    'features' DENSE TENSOR<F32>[2] = [input.x, input.y],
+                    'state_in' DENSE TENSOR<F32>[2] = state.total
+                }
+                STATE SCHEMA running_state
+                    INITIALIZE { total = [1.0, 10.0] }
+                    SAVE { total = 'state_out' DENSE TENSOR<F32>[2] }
+                OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
+                PARAMETRIZED BY by_sensor
+                TO scores SET score = score FLUSH IMMEDIATE;""",
+            "START;",
+        ):
+            completed(infer, statement)
+        fields = nx.Fields()
+        fields.add("sensor", nx.FieldType.U32)
+        fields.add("x", nx.FieldType.F32)
+        fields.add("y", nx.FieldType.F32)
+        with infer.open_ingestor(
+            infer_domain, "feats_in", fields, batches=1, bytes=1 << 20, cancel=deadline()
+        ) as producer:
+            builder = nx.BatchBuilder(producer.schema, 2)
+            builder.fixed(0, 0, struct.pack("=2I", 1, 2))
+            builder.fixed(1, 0, struct.pack("=2f", 1.0, 100.0))
+            builder.fixed(2, 0, struct.pack("=2f", 10.0, 1000.0))
+            submission = producer.submit(builder.finish(), cancel=deadline())
+            assert producer.rejoin(submission, cancel=deadline()).result == nx.SubmissionResult.COMPLETED
+
+        def infer_rows(where: str) -> int:
+            out = completed(infer, f"SHOW INFERENCER running STATE state {where} FORMAT JSON;")
+            insp = out.state_inspection
+            assert insp is not None and insp.table is not None
+            return insp.table.rows
+
+        wait_until(lambda: infer_rows("") == 2, "the inferencer carrying two branch states")
+        updated_infer = completed(
+            infer,
+            "UPDATE INFERENCER running STATE state SET total = [50.0, 500.0] WHERE branch.sensor = 1;",
+        ).state_change
+        assert updated_infer is not None
+        assert (updated_infer.entity_kind, updated_infer.entity) == ("INFERENCER", "running")
+        assert (updated_infer.table, updated_infer.operation) == ("state", nx.StateChangeOperation.UPDATE)
+        assert sum(change.rows_changed for change in updated_infer.partitions) == 1
+        assert infer_rows("WHERE max(state.total) > 400.0 AND max(state.total) < 600.0") == 1
+
+        deleted_infer = completed(
+            infer,
+            "DELETE INFERENCER running STATE state WHERE branch.sensor = 2;",
+        ).state_change
+        assert deleted_infer is not None
+        assert (deleted_infer.entity_kind, deleted_infer.entity) == ("INFERENCER", "running")
+        assert (deleted_infer.table, deleted_infer.operation) == ("state", nx.StateChangeOperation.DELETE)
+        assert sum(change.rows_changed for change in deleted_infer.partitions) == 1
+        assert infer_rows("") == 1

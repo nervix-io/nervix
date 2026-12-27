@@ -63,6 +63,7 @@ native targets and none of them is compiled there.
 | `OnceLock` | `sync::blocking` | The standard library's | Opaque, with a scheduling point before and after each read and write; no initializing read | Real: the standard library's, outside every model |
 | `LazyLock` | `sync::blocking` | The standard library's | Unavailable | Real: the standard library's, outside every model |
 | Task spawning, joining, yielding, aborting, tracking, the cooperative budget, and polling a future outside it with `unconstrained` | `task` | Tokio's and Tokio Util's | Modeled: Shuttle's Tokio, with the boundary's abort-on-drop handle; Shuttle keeps no cooperative budget, so `unconstrained` only forwards the poll | Real: Tokio's and Tokio Util's, outside every model |
+| Polling a future only within the cooperative budget | `task::within_budget` | The boundary's own, over Tokio's budget | The boundary's own; Shuttle keeps no cooperative budget, so it only forwards the poll | The boundary's own, over Tokio's budget, outside every model |
 | Blocking the runtime worker thread that calls it: the declared owners outside the executor | `task::block_in_place` | Tokio's | Unavailable | Real: Tokio's, outside every model |
 | Running admitted CPU callbacks or draining the ordered consensus lane in simulation | `task::spawn_cpu` | Tokio's blocking pool. Turmoil uses a simulated task yielding between callbacks | Modeled: Shuttle's `spawn_blocking` | Real: Tokio's blocking pool, outside every model |
 | Running one synchronous job | `task::spawn_blocking` | Tokio's blocking pool. Turmoil runs the callback in one task of the calling simulated host | Modeled: Shuttle's `spawn_blocking` | Real: Tokio's blocking pool, outside every model |
@@ -242,6 +243,15 @@ every answer its broker gave before a publish failed this way. A future polled o
 is never made to yield, so its owner bounds how much it polls. Shuttle keeps no cooperative budget,
 and there `unconstrained` only forwards the poll. `std::time::Duration` remains a value in every
 mode.
+
+`nervix_primitives::task::within_budget` is the opposite, for a task that polls many futures at
+once, as one that owns a `FuturesUnordered` does. A Tokio primitive polled without budget does not
+wake its future at once, so the set goes on polling every other ready future, each in vain, before
+it lets the task yield. A turn then costs as many polls as the set has futures, and with thousands
+of them, finishing all costs the square of their number. A future within the budget is not polled
+once the budget is spent. It wakes itself instead, which ends the turn after a few of them. This is
+an operation of the boundary's own and no wrapper around one it re-exports: only the future handed
+to it pays for it, with one check of the budget for each poll and no allocation.
 The bounded executor still owns job admission, semaphore isolation, memory charges and cooperative
 cancellation; choosing a task primitive grants none of those permissions by itself.
 
@@ -420,7 +430,7 @@ No CPU work has priority over other CPU work: control work shares the CPUs with 
 | Form | Where it runs | What runs this way |
 | --- | --- | --- |
 | Inline (`CpuForm::Inline`) | In its caller's poll, on the async worker that runs it | Small, bounded work: control messages, acknowledgements, hellos and answers, loading the cluster signer from its stored key, and small fixed encodes such as a snapshot header |
-| Cooperative | On the async worker that owns it, in bounded units with a yield between them | Loops over records, rows, keys or chunks: checkpoint-transfer BLAKE3 digests, state-inspection page digests and their checks, window checkpoint section copies, materialized resident-container copies, the open-relay record check, restore branch-key conversion, regrouping and branch-key validation, listener body growth copies, the `DESCRIBE INFERENCER` route scan and the state-inspection census |
+| Cooperative | On the async worker that owns it, in bounded units with a yield between them | Loops over records, rows, keys or chunks: checkpoint-transfer BLAKE3 digests, state-inspection page digests and their checks, window checkpoint section copies, materialized resident-container copies, the open-relay record check, restore branch-key conversion, regrouping and branch-key validation, listener body growth copies, the `DESCRIBE INFERENCER` route scan, the walk of a state read over a unit's branches and the census of a relay's moving keys |
 | Behind the data-path semaphore (`CpuForm::Behind(CpuSemaphore::DataPath)`) | On a protected blocking thread, once granted a data-path permit | Data-plane and interconnect work that cannot yield, listed below |
 | Behind the control semaphore (`CpuForm::Behind(CpuSemaphore::Control)`) | On a protected blocking thread, once granted a control permit | Heavy control-plane work that cannot yield, listed below |
 | Behind the password semaphore | On a protected blocking thread, once granted a password permit | Password hashing and verification |
@@ -436,7 +446,9 @@ well under that bound. Cooperative work keeps each unit under it: a unit of byte
 hashing or copying one chunk of a payload, takes at most `COOPERATIVE_UNIT_BYTES` (64 KiB), and a
 unit of a loop over small items, each of which checks, moves or inserts one small value in about
 0.1 µs or less, takes at most `COOPERATIVE_UNIT_ITEMS` (1,024 items). The owner ends each unit with
-`yield_unit`, or counts its items with `CooperativeUnits`, which yields after every 1,024 of them.
+`yield_unit`, or counts its items with `CooperativeUnits`, which yields after every 1,024 of them. A
+loop that goes through the bytes of its items, as one that digests keys does, counts those too, and
+its unit ends after 64 KiB of them at the latest.
 
 Work whose time follows the bytes it holds and which is usually small, such as decoding or encoding
 one message, runs as `CpuForm::BySize(semaphore)`: inline while the job's charge is at most
@@ -482,17 +494,20 @@ operator code: UDF calls, JAQ transformations, the JAQ programs an HTTP request'
 
 Heavy control-plane work that cannot yield runs behind the control semaphore: compiling a UDF, a
 WASM module or a protobuf descriptor and inspecting an ONNX model for a statement (model validation
-and resources), licensing decision verification, generating a cluster identity or rotation key and signing a document with it (ML-DSA-65), restore archive parsing and planning and the
-restore conversions of deduplicator, window and materialized state, backup section conversions and
-captures, state-inspection captures, selections and encodes of processor, window, inferencer,
-materialized and published state, session events larger than `INLINE_JOB_BYTES`, which run as
-`BySize(Control)`, a state-inspection page stream's descriptor, Arrow bodies and resident container,
-encoded by the owner and decoded by the reader as `BySize(Control)`, so a page never waits behind
-the data work whose state it reads, and the inspection of a stored artifact's mapped staging. Its
-one default permit keeps compiles from piling up on the node's CPUs. Consensus traffic and every
-interconnect exchange other than an inspection page never take a control permit, so they never
-queue behind a compile, and a statement never waits behind operator code, which holds data-path
-permits.
+and resources), licensing decision verification, generating a cluster identity or rotation key and
+signing a document with it (ML-DSA-65), restore archive parsing and planning and the restore
+conversions of deduplicator, window and materialized state, backup section conversions and captures,
+the gathering of a state-inspection page's columns, the scans behind the counts of a `DESCRIBE`, the
+frames of a state read's reply, session events larger than `INLINE_JOB_BYTES`, which run as
+`BySize(Control)`, a state-inspection page stream's descriptor and Arrow bodies, encoded by the
+owner and decoded by the reader as `BySize(Control)`, so a page never waits behind the data work
+whose state it reads, and the inspection of a stored artifact's mapped staging. Two steps of a state
+inspection run inline for up to 1,024 items and behind this semaphore above that
+(`CpuForm::for_items`): putting the pages of moving keys into one order, and counting the rows a
+branch of a reorderer or correlator holds. Its one default permit keeps compiles from piling up on
+the node's CPUs. Consensus traffic and every interconnect exchange other than an inspection page
+never take a control permit, so they never queue behind a compile, and a statement never waits
+behind operator code, which holds data-path permits.
 
 ## Blocking Work Outside The Executor
 
@@ -606,8 +621,8 @@ bulk memory or an open bulk stream:
   holds before it opens its stream. The receive gives that chunk's share back with its last write,
   before its copy is synchronized or selected, which take a share of bulk memory of their own.
 - An operation that keeps memory across steps that take classes of their own keeps it in the class
-  it takes first. A state inspection keeps the census of a moving partition in state-read memory,
-  and admits it together with one share of that class for the steps that may need it
+  it takes first. The description of a relay keeps the census of its moving keys in state-read
+  memory, and admits it together with one share of that class for the steps that may need it
   (`Executor::allowance_of`), so no step waits for the class while the operation holds part of it.
 
 An operation that keeps memory of a class for as long as it runs, and learns only on the way that a

@@ -331,7 +331,15 @@ fn eager_binding_prepares_every_processor_family_before_publication() {
             },
             left_relays: vec![left.clone()],
             right_relays: vec![right.clone()],
-            correlate_where: expression("left.id = right.id"),
+            correlate_by: test_correlation_key_plan(
+                "INHERIT id",
+                "INHERIT id",
+                &[OptionalTestField {
+                    name: "id",
+                    ty: ParseAsType::I64,
+                    optional: false,
+                }],
+            ),
             match_policy: CorrelatorMatchPolicy::Earliest,
             max_time: "1m".to_string(),
             timeout_policy: CorrelationTimeoutPolicy {
@@ -482,7 +490,7 @@ fn eager_binding_prepares_every_processor_family_before_publication() {
     assert!(matches!(
         &correlator.operation,
         RelayProcessorOperationTemplate::Correlator {
-            compiled_where_program: Some(_),
+            compiled_key_programs: Some(_),
             compiled_output_programs,
             ..
         } if compiled_output_programs.iter().all(Option::is_some)
@@ -605,14 +613,22 @@ fn eager_binding_classifies_incomplete_published_inputs() {
             output_routes: RelayProcessorOutputsTemplate { routes: Vec::new() },
             left_relays,
             right_relays,
-            correlate_where: expression("left.value = right.value"),
+            correlate_by: test_correlation_key_plan(
+                "INHERIT value",
+                "INHERIT value",
+                &[OptionalTestField {
+                    name: "value",
+                    ty: ParseAsType::I64,
+                    optional: false,
+                }],
+            ),
             match_policy: CorrelatorMatchPolicy::Earliest,
             max_time: Duration::from_secs(60),
             timeout_policy: CorrelationTimeoutPolicy {
                 left: CorrelationTimeoutAction::Drop,
                 right: CorrelationTimeoutAction::Drop,
             },
-            compiled_where_program: None,
+            compiled_key_programs: None,
             compiled_output_programs: Vec::new(),
         };
         template

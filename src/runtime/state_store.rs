@@ -1008,6 +1008,7 @@ pub(in crate::runtime) struct RuntimeStateStore {
     handoff_activations: Keyspace,
     forced_recovery_preparations: Keyspace,
     forced_recovery_completions: Keyspace,
+    forced_recovery_acknowledgement_holds: Keyspace,
     /// Serializes checkpoint writes, replica installation and complete restore publication.
     replica_installs: Arc<nervix_primitives::sync::blocking::Mutex<()>>,
     /// The chunk sets a receive, a preparation or an offered copy holds beyond the headers that
@@ -1222,8 +1223,6 @@ impl LatestSnapshotWriter {
     /// Select `entry` as the checkpoint of `placement_key` in place of `current`: stored whole
     /// when it fits one chunk, otherwise as chunks that its header selects only once they are
     /// written. Runs under the installation barrier.
-    ///
-    /// Non-security BLAKE3: names and checks node-owned checkpoint chunks.
     fn select_payload(
         &self,
         placement_key: &[u8],
@@ -1240,12 +1239,7 @@ impl LatestSnapshotWriter {
                 None,
             );
         }
-        let metadata = CheckpointMetadata {
-            lineage: entry.lineage,
-            lsm: entry.lsm,
-            length: u64::try_from(entry.payload.len()).verified("a payload length fits u64"),
-            digest: *blake3::hash(&entry.payload).as_bytes(),
-        };
+        let metadata = CheckpointMetadata::of(&entry);
         copies::write_chunks(
             &self.failures,
             &self.checkpoint_chunks,
@@ -1492,6 +1486,15 @@ impl ForcedRuntimeStateRecoveryTransition<'_> {
 }
 
 impl RuntimeStatePlacement {
+    /// Whether this places what one branch keeps of the state `unit` places, or `unit` itself.
+    pub(in crate::runtime) fn is_of_unit(&self, unit: &Self) -> bool {
+        self.domain == unit.domain
+            && self.state == unit.state
+            && self.kind == unit.kind
+            && self.identifier == unit.identifier
+            && self.unit == unit.unit
+    }
+
     pub(in crate::runtime) fn as_storage_key(&self) -> Vec<u8> {
         let mut key = Vec::new();
         key.extend_from_slice(self.domain.as_str().as_bytes());
@@ -1680,6 +1683,13 @@ impl RuntimeStateStore {
             )
             .stop_on_failure(failures, LocalDatabaseOperation::Open)
             .change_context(RuntimePersistenceError::OpenKeyspace)?;
+        let forced_recovery_acknowledgement_holds = db
+            .keyspace(
+                "runtime_state_forced_recovery_acknowledgement_holds",
+                keyspace_options,
+            )
+            .stop_on_failure(failures, LocalDatabaseOperation::Open)
+            .change_context(RuntimePersistenceError::OpenKeyspace)?;
         // A stored preparation holds the copies it references for as long as its record exists,
         // across restarts too.
         let staging_signals = Arc::new(staging_signals::RestoreStagingSignals::default());
@@ -1715,6 +1725,7 @@ impl RuntimeStateStore {
             handoff_activations,
             forced_recovery_preparations,
             forced_recovery_completions,
+            forced_recovery_acknowledgement_holds,
             replica_installs: Arc::new(nervix_primitives::sync::blocking::Mutex::new(())),
             copy_holds: Arc::new(copy_holds),
             replaced_chunk_bytes: Arc::new(copies::ReplacedChunkBytes::default()),
@@ -1899,6 +1910,117 @@ impl RuntimeStateStore {
         &self,
     ) -> Result<(), Report<RuntimePersistenceError>> {
         self.sync_now()
+    }
+
+    /// Save a participant's hold before telling the coordinator its preparation is ready. The
+    /// record is separate from the destination's staged checkpoint selection.
+    pub(in crate::runtime) fn persist_forced_recovery_acknowledgement_hold(
+        &self,
+        request: &nervix_interconnect::PrepareForcedOwnershipRecoveryRequest,
+        source_lineage: CheckpointLineage,
+        rejected: impl Fn() -> bool,
+    ) -> Result<bool, Report<RuntimePersistenceError>> {
+        let key = Self::forced_recovery_key(
+            &request.domain,
+            request.entity.kind,
+            &request.entity.identifier,
+            request.unit,
+        );
+        let encoded = Self::encode_forced_recovery_acknowledgement_hold(request, source_lineage)?;
+        let written = self.latest_snapshot_writer().with_installation(|| {
+            // Discard records its rejected round before taking this same installation barrier.
+            // A cancelled prepare cannot rewrite the record after that discard deletes it.
+            if rejected() {
+                return Ok(false);
+            }
+            if let Some(raw) = self
+                .forced_recovery_acknowledgement_holds
+                .get(&key)
+                .stop_on_failure(&self.failures, LocalDatabaseOperation::Read)
+                .change_context(RuntimePersistenceError::ReadValue)?
+            {
+                let stored = Self::decode_forced_recovery_acknowledgement_hold(&raw)?;
+                let previous = (
+                    stored.request.round.leader_term,
+                    stored.request.round.coordination.sequence(),
+                );
+                let incoming = (
+                    request.round.leader_term,
+                    request.round.coordination.sequence(),
+                );
+                if previous > incoming {
+                    return Ok(false);
+                }
+            }
+            self.forced_recovery_acknowledgement_holds
+                .insert(key, encoded.as_slice())
+                .stop_on_failure(&self.failures, LocalDatabaseOperation::Write)
+                .change_context(RuntimePersistenceError::WriteValue)?;
+            Ok(true)
+        })?;
+        if written {
+            self.sync_now()?;
+        }
+        Ok(written)
+    }
+
+    /// Remove only the hold for this exact attempt. A later round on the same unit stays.
+    pub(in crate::runtime) fn discard_forced_recovery_acknowledgement_hold(
+        &self,
+        request: &nervix_interconnect::PrepareForcedOwnershipRecoveryRequest,
+    ) -> Result<(), Report<RuntimePersistenceError>> {
+        let key = Self::forced_recovery_key(
+            &request.domain,
+            request.entity.kind,
+            &request.entity.identifier,
+            request.unit,
+        );
+        let removed = self.latest_snapshot_writer().with_installation(|| {
+            let raw = self
+                .forced_recovery_acknowledgement_holds
+                .get(&key)
+                .stop_on_failure(&self.failures, LocalDatabaseOperation::Read)
+                .change_context(RuntimePersistenceError::ReadValue)?;
+            let Some(raw) = raw else {
+                return Ok(false);
+            };
+            let stored = Self::decode_forced_recovery_acknowledgement_hold(&raw)?;
+            if stored.request != *request {
+                return Ok(false);
+            }
+            self.forced_recovery_acknowledgement_holds
+                .remove(key)
+                .stop_on_failure(&self.failures, LocalDatabaseOperation::Write)
+                .change_context(RuntimePersistenceError::WriteValue)?;
+            Ok(true)
+        })?;
+        if removed {
+            self.sync_now()?;
+        }
+        Ok(())
+    }
+
+    /// Rebuild confirmation holds before restarted replica tasks can acknowledge their copies.
+    pub(in crate::runtime) fn forced_recovery_acknowledgement_holds(
+        &self,
+    ) -> Result<
+        Vec<(
+            nervix_interconnect::PrepareForcedOwnershipRecoveryRequest,
+            CheckpointLineage,
+        )>,
+        Report<RuntimePersistenceError>,
+    > {
+        self.forced_recovery_acknowledgement_holds
+            .iter()
+            .map(|item| {
+                let raw = item
+                    .value()
+                    .stop_on_failure(&self.failures, LocalDatabaseOperation::Iterate)
+                    .change_context(RuntimePersistenceError::ReadValue)?;
+                let stored = Self::decode_forced_recovery_acknowledgement_hold(&raw)?;
+                Ok((stored.request, stored.source_lineage))
+            })
+            .collect()
     }
 
     #[cfg(test)]
@@ -2271,10 +2393,24 @@ impl RuntimeStateStore {
         snapshot: PersistedRuntimeStateEntry,
         reservation: Reservation,
     ) -> error_stack::Result<bool, RuntimePersistenceError> {
+        self.persist_owned_snapshot_in_turn(placement, snapshot, reservation, ())
+            .await
+    }
+
+    /// [`Self::persist_owned_snapshot`] under `turn`, which ends with the write. A write that has
+    /// begun goes on after its caller left, so what waits for the turn finds that write landed.
+    pub(in crate::runtime) async fn persist_owned_snapshot_in_turn<T: Send + 'static>(
+        &self,
+        placement: &RuntimeStatePlacement,
+        snapshot: PersistedRuntimeStateEntry,
+        reservation: Reservation,
+        turn: T,
+    ) -> error_stack::Result<bool, RuntimePersistenceError> {
         let writer = self.latest_snapshot_writer();
         let placement = placement.clone();
         self.executor
             .run_blocking(reservation, move |_charge, cancellation| {
+                let _turn = turn;
                 cancellation
                     .check()
                     .change_context(RuntimePersistenceError::Cancelled)?;

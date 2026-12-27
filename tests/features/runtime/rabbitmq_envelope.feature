@@ -27,12 +27,12 @@ Feature: RabbitMQ emitter properties follow the declared envelope
         ENCODE USING event_codec PERSISTENT MANDATORY
         TIMESTAMP from_unix('second', 1700000000)
         PROPERTIES {
-          'content_type' = 'application/json',
-          'content_encoding' = 'utf-8',
-          'message_id' = concat('message-', (CAST::< STRING >(input.seq))),
-          'correlation_id' = 'correlation', 'reply_to' = 'replies',
-          'expiration' = '600000', 'priority' = (CAST::< U8 >(7)), 'type' = 'event',
-          'app_id' = 'nervix', 'user_id' = 'guest'
+          content_type = 'application/json',
+          content_encoding = 'utf-8',
+          message_id = concat('message-', (CAST::< STRING >(input.seq))),
+          correlation_id = 'correlation', reply_to = 'replies',
+          expiration = '600000', priority = (CAST::< U8 >(7)), type = 'event',
+          app_id = 'nervix', user_id = 'guest'
         }
         INHERIT ALL
         INVOKE write_header(CASE WHEN input.seq > 0 THEN 'content_type' ELSE 'other' END, 'first'),
@@ -76,7 +76,7 @@ Feature: RabbitMQ emitter properties follow the declared envelope
       """
     And the last command output contains
       """
-      'message_id' = concat
+      message_id = concat
       """
 
     When these Plexus commands are executed on the leader node
@@ -93,7 +93,7 @@ Feature: RabbitMQ emitter properties follow the declared envelope
       """
     When these Plexus commands are executed on the leader node
       """
-      ALTER RABBITMQ <entity> EMITTER outgoing SET PERSISTENT, SET TIMESTAMP from_unix('second', 0), SET PROPERTIES { 'priority' = 9 };
+      ALTER RABBITMQ <entity> EMITTER outgoing SET PERSISTENT, SET TIMESTAMP from_unix('second', 0), SET PROPERTIES { priority = 9 };
       """
     And http payload is posted to host "envelope-{{test_id}}.example.com" path "/events"
       """
@@ -175,7 +175,7 @@ Feature: RabbitMQ emitter properties follow the declared envelope
       """
       CREATE RABBITMQ QUEUE EMITTER refused FROM events TO broker QUEUE 'unused'
         MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s ON LOST IN FLIGHT RESEND ENCODE USING event_codec
-        PROPERTIES { '<property>' = <value> }
+        PROPERTIES { <property> = <value> }
         INHERIT ALL FLUSH IMMEDIATE;
       """
 

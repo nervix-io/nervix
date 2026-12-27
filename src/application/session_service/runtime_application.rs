@@ -382,9 +382,12 @@ impl SessionServiceImpl {
             .install_registry_view(&state, &parameters)
             .await
         {
-            // A node that has loaded no graph yet has nothing to change for this revision. The
-            // others go on without it, as they do without a node that is down.
-            if !inner.runtime_admission.has_loaded_graphs() {
+            if inner.runtime_admission.has_loaded_graphs() {
+                // The node keeps running the graphs it loaded last.
+                runtime.record_failed_runtime_application(state.revision);
+            } else {
+                // A node that has loaded no graph yet has nothing to change for this revision. The
+                // others go on without it, as they do without a node that is down.
                 runtime.pass_over_runtime_revision(state.revision);
                 inner.application_progress.refuse_graphs(state.revision);
             }

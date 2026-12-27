@@ -69,6 +69,7 @@ host_enum! { StopCutReason from StopCutReason {
 
 host_enum! { StateChangeOperation from StateChangeOperation {
     Delete = 1 as "DELETE",
+    Update = 2 as "UPDATE",
 } }
 
 host_enum! { PartitionChangeOutcome from PartitionChangeOutcome {
@@ -88,6 +89,7 @@ host_enum! { StateChangeFailure from StateChangeFailure {
     RowsTooLarge = 2 as "ROWS_TOO_LARGE",
     Interrupted = 3 as "INTERRUPTED",
     Refused = 4 as "REFUSED",
+    AssignmentFailed = 5 as "ASSIGNMENT_FAILED",
 } }
 
 host_enum! { InspectionRejection from InspectionRejection {
@@ -109,6 +111,7 @@ host_enum! { InspectionColumnScope from InspectionColumnScope {
     Branch = 2 as "BRANCH",
     State = 3 as "STATE",
     OrderingKey = 4 as "ORDERING_KEY",
+    CorrelationKey = 5 as "CORRELATION_KEY",
 } }
 host_enum! { InspectionStage from InspectionStage {
     Live = 1 as "LIVE",
@@ -308,7 +311,7 @@ Confirmed = 1 as "CONFIRMED",
 host_enum! { SubmissionResult from SubmissionResult {
 NotAdmitted = 1 as "NOT_ADMITTED",
         Completed = 2 as "COMPLETED",
-        ProcessingFailed = 3 as "PROCESSING_FAILED",
+        RowOutcomes = 3 as "ROW_OUTCOMES",
         OutcomeUnknown = 4 as "OUTCOME_UNKNOWN",
 } }
 
@@ -332,14 +335,14 @@ Malformed = 1 as "MALFORMED",
         InvalidData = 8 as "INVALID_DATA",
 } }
 
-host_enum! { ProcessingFailure from ProcessingFailure {
+host_enum! { SubmissionRowResult from SubmissionRowResult {
 AckTimedOut = 1 as "ACK_TIMED_OUT",
         Rejected = 2 as "REJECTED",
+        Interrupted = 3 as "INTERRUPTED",
 } }
 
 host_enum! { Uncertainty from Uncertainty {
-Interrupted = 1 as "INTERRUPTED",
-        OwnerLost = 2 as "OWNER_LOST",
+OwnerLost = 2 as "OWNER_LOST",
         SessionLost = 3 as "SESSION_LOST",
 } }
 
@@ -378,7 +381,7 @@ pub(crate) fn register(module: RModule) -> Result<(), Error> {
     SubmissionResult::register(module)?;
     SubmissionRefusal::register(module)?;
     BatchDefect::register(module)?;
-    ProcessingFailure::register(module)?;
+    SubmissionRowResult::register(module)?;
     Uncertainty::register(module)?;
     CompletionStatus::register(module)?;
     CompletionKind::register(module)?;

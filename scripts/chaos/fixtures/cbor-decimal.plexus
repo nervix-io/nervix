@@ -1,0 +1,41 @@
+BEGIN;
+
+CREATE SCHEMA payment (
+  price DECIMAL<10, 2>,
+  reading F32,
+  temperature F64,
+  history VEC<F32>,
+  adjustments VEC<F64>
+);
+CREATE WIRE CBOR SCHEMA payment_wire MODE STRICT (
+  price DECIMAL,
+  reading FLOAT,
+  temperature FLOAT,
+  history ARRAY,
+  adjustments ARRAY
+);
+CREATE WIRE CBOR CODEC payment_codec
+  FROM WIRE SCHEMA payment_wire
+  TO SCHEMA payment;
+CREATE RELAY payments SCHEMA payment UNPARAMETRIZED CAPACITY 1;
+CREATE KAFKA CLIENT payment_kafka
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  };
+CREATE KAFKA TOPIC INGESTOR payment_source
+  FROM payment_kafka TOPIC 'chaos_cbor_input' OFFSET BY CONSUMER GROUP 'chaos_cbor_payment' START AT EARLIEST MODE NO ACK ON QUIESCE SUSPEND
+  DECODE USING payment_codec
+  TO payments
+    INHERIT ALL
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE;
+CREATE KAFKA TOPIC EMITTER payment_output
+  FROM payments
+  ATTACHED
+  TO payment_kafka TOPIC 'chaos_cbor_output'
+    MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING payment_codec
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;

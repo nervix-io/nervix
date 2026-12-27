@@ -326,6 +326,19 @@ pub(in crate::runtime) struct CheckpointMetadata {
 }
 
 impl CheckpointMetadata {
+    /// What names and checks a copy of `entry`.
+    ///
+    /// Non-security BLAKE3: names a node-owned checkpoint copy and describes it to the node that
+    /// receives it, which checks the bytes against it; the interconnect authenticates the peer.
+    pub(in crate::runtime) fn of(entry: &PersistedRuntimeStateEntry) -> Self {
+        Self {
+            lineage: entry.lineage,
+            lsm: entry.lsm,
+            length: u64::try_from(entry.payload.len()).verified("a payload length fits u64"),
+            digest: *blake3::hash(&entry.payload).as_bytes(),
+        }
+    }
+
     pub(in crate::runtime) fn revision(self) -> nervix_models::CheckpointRevision {
         nervix_models::CheckpointRevision::new(self.lineage, self.lsm)
     }

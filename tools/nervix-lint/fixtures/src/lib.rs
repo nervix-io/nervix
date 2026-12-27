@@ -60,6 +60,9 @@ pub struct FixtureFailure;
 pub struct BranchKey(pub u32);
 pub struct BranchTask(pub u32);
 pub struct BranchIncarnation(pub u64);
+/// A branch key as the bytes a partition's table sorts it by.
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+pub struct BranchSortKey(pub Vec<u8>);
 pub struct BranchSnapshot {
     pub incarnation: u64,
 }
@@ -213,18 +216,24 @@ pub async fn asynchronous_lock(lock: &nervix_primitives::sync::Mutex<u32>) {
 pub mod branch_ownership {
     use std::collections::BTreeMap;
 
-    use crate::{BranchKey, BranchTask};
+    use crate::{BranchKey, BranchSortKey, BranchTask};
 
     pub struct ParametrizerPartition {
         pub registry: BTreeMap<BranchKey, BranchTask>,
     }
 
+    /// One table's branches, found by their keys and kept in the order of them.
+    pub struct LinkedBranches {
+        pub entries: BTreeMap<BranchKey, u32>,
+        pub sorted: BTreeMap<BranchSortKey, BranchKey>,
+    }
+
     pub struct BranchTable {
-        pub branches: BTreeMap<BranchKey, BranchTask>,
+        pub branches: LinkedBranches,
     }
 
     pub struct BranchTableView {
-        pub branches: BTreeMap<BranchKey, BranchTask>,
+        pub branches: LinkedBranches,
     }
 }
 

@@ -145,14 +145,18 @@ impl<'a> LicensingClient<'a> {
                     cancellation
                         .check()
                         .change_context(LicensingRequestError::Client)?;
-                    let client = nervix_connector::HttpClientConfig::new(
+                    let schema = nervix_models::defined_names(nervix_models::ConnectorKind::Http)
+                        .client_schema(nervix_models::ConnectorKind::Http)
+                        .assured("HTTP declares a client schema");
+                    let reader = nervix_connector::ClientConfigReader::new(
+                        nervix_models::ConnectorKind::Http,
+                        schema,
                         &entries,
-                        "licensing",
-                        &dns,
-                        &policy,
-                    )
-                    .build()
-                    .change_context(LicensingRequestError::Client)?;
+                    );
+                    let client =
+                        nervix_connector::HttpClientConfig::new(reader, "licensing", &dns, &policy)
+                            .build()
+                            .change_context(LicensingRequestError::Client)?;
                     cancellation
                         .check()
                         .change_context(LicensingRequestError::Client)?;

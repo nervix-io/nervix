@@ -4,9 +4,9 @@
 //! - **Owns.** The plan of the statement against one committed schedule; the parts of the units,
 //!   each of which follows its unit to whichever node runs it and counts what was done there; the
 //!   one cause for which the statement ends early; and the report it ends with.
-//! - **Depends on.** The statement's target and its condition, the order in which its units take
-//!   their turns, whether a unit's state came along to its next owner, a run on this node and a run
-//!   asked of another node, and the committed runtime state.
+//! - **Depends on.** The statement's target and the columns it reads and sets, the order in which
+//!   its units take their turns, whether a unit's state came along to its next owner, a run on this
+//!   node and a run asked of another node, and the committed runtime state.
 //! - **Must not know.** How a node changes a unit's rows, how a run on another node is asked for,
 //!   why units take turns, or how the report is told to anybody.
 
@@ -25,13 +25,13 @@ use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use nervix_consensus::ConsensusRuntimeState;
 use nervix_interconnect::state_change::{
     HolderVisit, StartStateChangeRequest, StateChangeRunEnding, StateChangeScope, StateTableChange,
-    VISITED_KEYS_MAX, VisitedKey,
+    VISITED_BYTES_MAX, VISITED_KEYS_MAX, VisitedKey,
 };
 use nervix_models::{
-    BranchKeyFingerprint, CheckpointLineage, ClusterNodeName, CoordinationIdentity, DeleteState,
-    DomainName, FailedBranchChanges, HolderStart, KeyVisit, PartitionChangeOutcome,
-    PartitionStateChange, StateChangeCancellation, StateChangeCounts, StateChangeFailure,
-    StateChangeOperation, StateChangeReport, Unit,
+    BranchKeyFingerprint, BranchKeyPosition, ChangeState, CheckpointLineage, ClusterNodeName,
+    CoordinationIdentity, DomainName, FailedBranchChanges, HolderStart, KeyVisit,
+    PartitionChangeOutcome, PartitionStateChange, StateChangeCancellation, StateChangeCounts,
+    StateChangeFailure, StateChangeReport, Unit,
 };
 use nervix_primitives::{
     sync::{Arc, CancellationToken, watch},
@@ -40,7 +40,7 @@ use nervix_primitives::{
 use tracing::warn;
 
 use super::{
-    condition::TableColumns,
+    columns::TableColumns,
     owner::revision_after,
     owners::UnitOwners,
     peer::{AskedRun, PeerRun},
@@ -112,15 +112,15 @@ impl SessionServiceImpl {
     pub(super) async fn plan_state_change(
         &self,
         domain: &DomainName,
-        statement: DeleteState,
+        statement: ChangeState,
     ) -> error_stack::Result<PlannedChange, StateChangeRefusal> {
-        let DeleteState {
+        let ChangeState {
             target: named,
             table,
+            change: row_change,
             where_clause: condition,
             cancel_after: _,
         } = statement;
-        let operation = StateChangeOperation::Delete;
         let state = Arc::new(self.inner.consensus.current_runtime_state().await);
         if !state.domains.contains_key(domain) {
             return Err(Report::new(StateChangeRefusal::UnknownDomain {
@@ -132,16 +132,14 @@ impl SessionServiceImpl {
                 target: named.node_ref(),
             }));
         };
-        let target = StateChangeTarget::named(scheduled, &named, &table, operation)?;
-        if let Some(condition) = &condition {
-            TableColumns::of(&target).validate(condition, &scheduled.schedule)?;
-        }
+        let target = StateChangeTarget::named(scheduled, &named, &table, row_change.operation())?;
+        TableColumns::of(&target).validate(&row_change, condition.as_ref(), &scheduled.schedule)?;
         let units = target.units(scheduled, condition.as_ref());
         let change = StateTableChange {
             domain: domain.clone(),
             target: named,
             table: target.table,
-            operation,
+            row_change,
             condition,
             revision: state.revision,
             definition: target.identity.definition,
@@ -162,22 +160,34 @@ impl SessionServiceImpl {
         change: &StateTableChange,
         units: &TargetUnits,
     ) -> error_stack::Result<(), StateChangeRefusal> {
+        #[cfg_attr(
+            nervix_lint,
+            nervix::constant(
+                fixed,
+                reason = "worst-case cursor reserve checked alongside the statement before it runs"
+            )
+        )]
+        const CURSOR_RESERVE_BYTES: usize = 64;
         let last_key = BranchKeyFingerprint::new([u8::MAX; 32]);
+        let cursor = BranchKeyPosition::new(vec![u8::MAX; CURSOR_RESERVE_BYTES]);
         let mut visits = Vec::new();
         if units.moving.is_some() {
-            // Each visit from another unit takes the most room.
+            // One visit per key up to the step's byte bound takes the most header overhead.
+            let sample = VisitedKey {
+                position: BranchKeyPosition::new(Vec::new()),
+                fingerprint: last_key,
+                visit: KeyVisit::Settled,
+            };
+            let count = (VISITED_BYTES_MAX / sample.budget_bytes()).min(VISITED_KEYS_MAX);
             visits.resize(
-                VISITED_KEYS_MAX,
+                count,
                 HolderVisit {
                     holder: Unit::SINGLE,
                     start: HolderStart {
                         lineage: CheckpointLineage::new(u64::MAX),
                         sequence: u64::MAX,
                     },
-                    keys: vec![VisitedKey {
-                        fingerprint: last_key,
-                        visit: KeyVisit::Settled,
-                    }],
+                    keys: vec![sample],
                 },
             );
         }
@@ -190,8 +200,8 @@ impl SessionServiceImpl {
             unit: Unit::SINGLE,
             change: change.clone(),
             scope: StateChangeScope::Placed {
-                after: Some(last_key),
-                through: Some(last_key),
+                after: Some(cursor.clone()),
+                through: Some(cursor),
                 visits,
             },
         };
@@ -220,7 +230,7 @@ impl SessionServiceImpl {
         let mut report = StateChangeReport {
             target: change.target.node_ref(),
             table: change.table,
-            operation: change.operation,
+            operation: change.row_change.operation(),
             partitions: Vec::with_capacity(tallies.len()),
             failed_branches: FailedBranchChanges::default(),
         };
@@ -232,7 +242,7 @@ impl SessionServiceImpl {
                 outcome: PartitionChangeOutcome::Applied,
             });
         }
-        let mut rounds = ChangeRounds::over(&units, VISITED_KEYS_MAX);
+        let mut rounds = ChangeRounds::over(&units, VISITED_KEYS_MAX, VISITED_BYTES_MAX);
         let committed = watch::Sender::new(SeenState::first(state, &change));
         let mut statement = RunningStatement {
             service: self,
@@ -551,7 +561,7 @@ impl Progress {
     }
 
     /// Records that every branch up to `position` is done, wherever the unit runs next.
-    fn go_on_behind(&mut self, position: Option<BranchKeyFingerprint>) {
+    fn go_on_behind(&mut self, position: Option<BranchKeyPosition>) {
         match &mut self.left {
             StateChangeScope::Placed { after, .. } | StateChangeScope::Misplaced { after } => {
                 *after = position;
@@ -574,7 +584,7 @@ enum PartEnding {
     /// last ones when nothing follows.
     Visited {
         visit: HolderVisit,
-        through: Option<BranchKeyFingerprint>,
+        through: Option<BranchKeyPosition>,
     },
     /// The statement was cancelled, or a commit changed its target.
     CutShort,

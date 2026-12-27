@@ -1717,20 +1717,23 @@ static void print_outcome(const nx_producer *producer, uint64_t submission) {
         printf("\n");
         break;
     }
-    case NX_SUBMISSION_PROCESSING_FAILED: {
-        nx_processing_failure failure = NX_FAILURE_ACK_TIMED_OUT;
-        check(nx_submission_outcome_failure(outcome, &failure), "failure");
-        printf("OUTCOME processing_failed %s\n",
-               failure == NX_FAILURE_REJECTED ? "rejected" : "ack_timed_out");
+    case NX_SUBMISSION_ROW_OUTCOMES: {
+        static const char *const names[] = {"", "ack_timed_out", "rejected", "interrupted"};
+        printf("OUTCOME row_outcomes rows=%" PRIu32, nx_submission_outcome_row_count(outcome));
+        for (size_t i = 0; i < nx_submission_outcome_incomplete_count(outcome); ++i) {
+            uint32_t row = 0;
+            nx_submission_row_result result = NX_SUBMISSION_ROW_ACK_TIMED_OUT;
+            check(nx_submission_outcome_row(outcome, i, &row, &result, NULL, NULL), "row outcome");
+            printf(" %" PRIu32 ":%s", row, names[result]);
+        }
+        printf("\n");
         break;
     }
     case NX_SUBMISSION_OUTCOME_UNKNOWN: {
-        nx_submission_uncertainty cause = NX_UNCERTAINTY_INTERRUPTED;
+        nx_submission_uncertainty cause = NX_UNCERTAINTY_OWNER_LOST;
         check(nx_submission_outcome_uncertainty(outcome, &cause), "uncertainty");
         printf("OUTCOME outcome_unknown %s\n",
-               cause == NX_UNCERTAINTY_SESSION_LOST ? "session_lost"
-               : cause == NX_UNCERTAINTY_OWNER_LOST ? "owner_lost"
-                                                    : "interrupted");
+               cause == NX_UNCERTAINTY_SESSION_LOST ? "session_lost" : "owner_lost");
         break;
     }
     }
@@ -2074,20 +2077,33 @@ static int run_endpoints(nx_session *session, const char *domain) {
     nx_batch_release(retained_batch);
     print_outcome(producer, first);
 
-    /* An application rejection finishes the batch through the emitter's error arms. */
-    row second_row = plain_row(10, "beta");
-    nx_batch *second_batch = build_batch(input_schema, &second_row, 1);
+    /* Settle each branch separately and check the result of their shared submission. */
+    row second_rows[2] = {plain_row(11, "acme"), plain_row(10, "beta")};
+    nx_batch *second_batch = build_batch(input_schema, second_rows, 2);
     uint64_t second = submit(producer, second_batch);
     nx_batch_release(second_batch);
     printf("SUBMITTED second\n");
-    nx_delivery *rejected = next_delivery(consumer);
-    const char *reason = "application refused";
-    deadline = deadline_after(WAIT_MILLIS);
-    check(nx_delivery_reject(rejected, text(reason), strlen(reason), deadline, &settlement),
-          "reject");
-    nx_cancel_free(deadline);
-    printf("REJECT %s\n", settlement_name(settlement));
-    nx_delivery_release(rejected);
+    const uint32_t accepted_id = 11, rejected_id = 10;
+    const char *accepted_result = NULL, *rejected_result = NULL;
+    for (size_t i = 0; i < 2; ++i) {
+        nx_delivery *delivery = next_delivery(consumer);
+        nx_batch *batch = delivery_batch(delivery);
+        if (has_ids(batch, &output, &accepted_id, 1)) {
+            accepted_result = ack(delivery);
+        } else if (has_ids(batch, &output, &rejected_id, 1)) {
+            const char *reason = "application refused";
+            deadline = deadline_after(WAIT_MILLIS);
+            check(nx_delivery_reject(delivery, text(reason), strlen(reason), deadline, &settlement),
+                  "reject");
+            nx_cancel_free(deadline);
+            rejected_result = settlement_name(settlement);
+        }
+        nx_batch_release(batch);
+        nx_delivery_release(delivery);
+    }
+    checks = checks && accepted_result != NULL && rejected_result != NULL;
+    printf("ACK %s\n", accepted_result ? accepted_result : "missing");
+    printf("REJECT %s\n", rejected_result ? rejected_result : "missing");
     print_outcome(producer, second);
 
     /* Two outstanding batches use up the producer's credit, so a third waits for an outcome. */

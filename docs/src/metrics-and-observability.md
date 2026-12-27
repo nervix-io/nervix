@@ -129,10 +129,15 @@ CREATE PROMETHEUS ENDPOINT order_metrics ON telemetry PATH '/metrics';
 
 Every live node that runs the domain serves the address. `GET` succeeds with `200` and the
 Prometheus text media type `text/plain; version=0.0.4; charset=utf-8`. An endpoint with no
-registered measurements serves an empty body. The node's own `nervix_*` metrics are served by
-its observability listener at `/metrics`. A VHOST configured for TLS uses the HTTPS listener.
-Other methods receive `405`. A withdrawn route returns `404` once the node has installed its
-route table.
+registered measurements serves an empty body. `PROMETHEUS EXPOSITION EMITTER`s publish `COUNTER`,
+`GAUGE`, and `HISTOGRAM` families onto the endpoint on the node that owns the emitter; other live
+nodes serve an empty exposition for that emitter. Every exposed series carries Nervix's `domain`
+and `emitter` labels alongside any user-declared `LABELS`, and two emitters in one domain may share
+a metric family name when their kind, `HELP`, label names, and (for histograms) bucket upper bounds
+agree. The node's own `nervix_*` metrics are
+served by its observability listener at `/metrics`. A VHOST configured for TLS uses the HTTPS
+listener. Other methods receive `405`. A withdrawn route returns `404` once the node has installed
+its route table.
 
 ## Raw Metrics
 
@@ -149,6 +154,9 @@ families for ingestors and emitters. Nervix also records these raw metric famili
 - `nervix_delivery_latency_seconds`: histogram of delivery latency between graph nodes
 - `nervix_relay_buffer_len`: histogram of runtime relay buffer occupancy in queued batches
 - `nervix_branches`: live branches with at least one runtime part on the physical node
+- `nervix_entrypoint_branches`: branches currently retained by each parametrized ingestor or
+  reingestor route on the physical node, labelled by `domain`, `target_kind`, `target`,
+  `physical_node_id`, `relay`, `partition`, and `instance`
 - `nervix_branch_evictions_total`: total branches evicted on the physical node, split by
   `reason="lru"` or `reason="ttl"`
 - `nervix_message_errors_total{domain,node_kind,node,class,operation}`: total message errors each
@@ -396,9 +404,11 @@ ingestor declares, however many producers are attached.
 `nervix_client_ingestor_submissions_total` is a counter with two more labels drawn from fixed sets.
 `outcome` is `not_admitted`, `completed`, `processing_failed`, or `outcome_unknown`. `cause` is the
 refusal of a batch that was not admitted (`invalid_batch`, `suspended`, `busy`, `draining`,
-`producer_ended`, `credit_exceeded`), the failure of one that failed (`ack_timeout`, `rejected`),
-the uncertainty of one whose outcome is unknown (`interrupted`, `owner_lost`), or `none` for a
-completed batch. No label carries a payload value, a producer, or an attachment identity. A batch
+`producer_ended`, `credit_exceeded`), the first definitive row failure in submission order
+(`ack_timeout`, `rejected`), the uncertainty of a batch with interrupted rows or a lost owner
+(`interrupted`, `owner_lost`), or `none` for a completed batch. The counter counts submissions.
+The client receives each noncompleted row through its submission outcome. No label carries a
+payload value, a producer, or an attachment identity. A batch
 the serving session refused before it reached the node that executes the ingestor, such as one
 beyond its producer's credit, is answered by the session and not counted here. So is every batch the
 node that forwards a producer answers itself once it lost the node that executes the ingestor: a
@@ -470,9 +480,10 @@ or `bulk` — and the execution class on admission series — `management`, `com
 `state_read`, `state_read_cache`, `bulk_window`, `restore_metadata` and `credentials` for memory.
 `semaphore` names a CPU semaphore: `data_path`, `password` or `control`. Execution byte-limit
 series use `operation` values `relay_encoded`, `relay_decoded`, `relay_scratch` and `bulk_chunk`.
-On transport series, `operation` is the reserved request subquota: `shared`, `append`, `resource`, `snapshot`,
-`discovery`, `liveness`, `progress`, `admission`, `cancellation`, `terminal`, `state_claim`,
-`branch_claim`, `branch_publication` or `branch_table`.
+On transport series, `operation` is the reserved request subquota: `shared`, `append`, `transfer`,
+`snapshot`, `consensus`, `discovery`, `liveness`, `progress`, `drain`, `admission`,
+`cancellation`, `acknowledgements`, `state_claim`, `state_forget`, `branch_claim`,
+`branch_publication` or `branch_table`.
 
 Transport pools:
 
@@ -518,10 +529,10 @@ Relay admission:
   and its sender asks again; a count of them that keeps rising on a sender means its deliveries are
   waiting for the receiver's room, and its ingestors are held with them. A stopping node also refuses
   with `queue_item`, from the end of its relay intake until its interconnect stops. `receive_bounds`
-  asks the sender for the batch in smaller parts, because it exceeds the receiver's receive bounds or
-  because the receiver's whole relay memory could never hold the delivery. `row_descriptions` asks
-  for smaller parts too, because the batch has more rows than the receiver reads about in one
-  message. A sender that cannot describe so many rows itself cuts the batch before it asks, which
+  asks the sender for the batch in smaller parts, because it exceeds the receiver's receive bounds.
+  `row_descriptions` asks for smaller parts too, because the batch has more rows than the receiver
+  reads about in one message or has relay memory for, less what the batches it sends in parts itself
+  hold of it. A sender that cannot describe so many rows itself cuts the batch before it asks, which
   counts nothing here. Every other reason
   fails the delivery at once. See [Held Deliveries](./interconnect.md#held-deliveries)
 - `nervix_interconnect_relay_admissions_total` and
@@ -1211,13 +1222,14 @@ back from copies.
 
 ## Changed State Rows
 
-`DELETE ... STATE` removes rows of a deduplicator's keys or of a materialized relay's records
-([Changing State](state-inspection.md#changing-state)).
+`DELETE ... STATE` removes rows of a deduplicator's keys or of a materialized relay's records, and
+`UPDATE ... STATE` corrects a materialized relay's records in place ([Changing
+State](state-inspection.md#changing-state)).
 `nervix_state_rows_changed_total{domain,node_kind,node,table,operation,outcome}` counts those rows
-on the physical node that ran the partition when they went. `node_kind` is the kind of the graph
+on the physical node that ran the partition when they changed. `node_kind` is the kind of the graph
 node in its snake_case name (`deduplicator`, `relay`), `table` the table the statement named (`keys`,
-`record`) and `operation` what it did (`delete`). `outcome` says how the statement's part on that
-physical node ended:
+`record`) and `operation` what it did (`delete`, `update`). `outcome` says how the statement's part on
+that physical node ended:
 
 - `applied`: it reached every branch it was asked for, or its partition moved to another physical
   node, which went on with the rest;
@@ -1225,10 +1237,10 @@ physical node ended:
   early;
 - `failed`: at least one branch could not be changed, or the physical node refused the change.
 
-Rows count under `cancelled` and `failed` as well, because what a statement removed before it ended
-stays removed. A graph node exposes a series only for an outcome that removed a row, and its series
+Rows count under `cancelled` and `failed` as well, because what a statement changed before it ended
+stays changed. A graph node exposes a series only for an outcome that changed a row, and its series
 leave with the graph node. They stay when the graph node is altered, and rows that a physical node
-removed before a partition left it stay in the count of that physical node. No label carries a branch
+changed before a partition left it stay in the count of that physical node. No label carries a branch
 key or a value of a row.
 
 `DESCRIBE DEDUPLICATOR` and `DESCRIBE RELAY` show the same counts as each physical node that runs
@@ -1240,8 +1252,8 @@ state_changes:
 ```
 
 Each statement also writes one `info` event on the node that served it, with the target, the table,
-the counts and how the statement ended. The event carries neither the condition nor a value of a row,
-because both can be sensitive.
+the counts and how the statement ended. The event carries neither the condition, nor the `SET` list
+of an `UPDATE`, nor a value of a row, because each of them can be sensitive.
 
 ## Branch Lifecycle Signals
 
@@ -1250,6 +1262,14 @@ Prometheus exposes branch lifecycle state without a branch-key label:
 - `nervix_branches{domain,parametrizer,physical_node_id}` is a gauge of live branch
   keys owned by parametrizer partitions on that physical node. Entry points, processors and
   generators do not add another count for the same key.
+- `nervix_entrypoint_branches{domain,target_kind,target,physical_node_id,relay,partition,instance}`
+  is a gauge of branches currently retained by each parametrized ingestor or reingestor route on
+  that physical node (`partition` and `instance` are empty strings when the execution unit does not
+  carry them). The same count appears under `entrypoint_branches:` in `DESCRIBE INGESTOR` and
+  `DESCRIBE REINGESTOR` as
+  `nervix_entrypoint_branches relay=<relay>[ partition=<p>| instance=<i>] retained_branches=<n>`.
+  It carries no branch-key label and drops back to `0` as the parametrizer's partitions retire
+  branches, with the series removed when the route stops.
 - `nervix_branch_evictions_total{domain,parametrizer,physical_node_id,reason}` counts each concrete key
   once when its parametrizer partition decides to evict it, even if multiple local graph nodes
   hold the key. `reason="lru"` is a `MAX BRANCHES ... EVICT LRU` capacity eviction of a branch

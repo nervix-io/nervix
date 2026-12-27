@@ -146,9 +146,14 @@ impl MaterializedBranchRecord {
         if !record.metadata().is_newer_than(self.record.row.metadata()) {
             return false;
         }
+        self.store(record, line);
+        true
+    }
+
+    /// Publishes `record` as the branch's record, whatever the age of the one it had.
+    fn store(&mut self, record: RuntimeRow, line: Option<&nervix_execution::HeldLine>) {
         self.record = ResidentMaterializedRow::new(record, self.record.identity.clone(), line);
         self.published.store(Some(self.record.clone()));
-        true
     }
 }
 
@@ -168,7 +173,9 @@ struct MaterializedPublications {
 
 #[derive(Debug)]
 pub(super) struct ReplicatedMaterializedRelayState {
-    inspection_instance: u64,
+    /// Which of the states this node's run constructed this one is. Another node that waits for
+    /// a change of its branches names it, so a state that replaced it is never taken for it.
+    instance: u64,
     placement: RuntimeStatePlacement,
     schema: StdArc<arrow_schema::Schema>,
     assignment: StateAssignmentAuthority,
@@ -193,9 +200,9 @@ pub(super) struct ReplicatedMaterializedRelayState {
     /// replicas were offered a revision with it, and a row given away counts as forgotten once this
     /// node has stored a revision without it.
     saves: watch::Sender<SaveProgress>,
-    /// The newest revision something waits to see stored, in the history that numbers the rows,
-    /// which this state's checkpoint writer saves at once instead of at its next interval.
-    requested_save: watch::Sender<CheckpointRevision>,
+    /// What the state's unit waits to see saved, which this state's checkpoint writer does at once
+    /// instead of at its next interval.
+    requested_saves: watch::Sender<RequestedRevisions>,
     /// Counts and announces, once it is published, each change of which branches hold a row here:
     /// a branch's first row, its removal, a rebound origin or an installed snapshot of another
     /// branch generation or owner run. A message that `REQUIRED WAIT` parks for a row of this unit
@@ -272,6 +279,15 @@ impl SaveProgress {
     }
 }
 
+/// How a branch's row leaves its unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowRemoval {
+    /// The branch or its row ended.
+    Ended,
+    /// Another unit took the row over.
+    GivenAway,
+}
+
 /// Read-only access to materialized records and snapshots.
 #[derive(Debug, Clone)]
 pub struct MaterializedRelayStateRead {
@@ -302,6 +318,14 @@ impl PublishedMaterializedRow {
     pub(super) fn same_record(&self, other: &Self) -> bool {
         StdArc::ptr_eq(&self.row, &other.row)
     }
+}
+
+/// A record a statement corrected.
+pub(super) struct CorrectedRecord {
+    /// The record as the statement read it.
+    pub(super) of: PublishedMaterializedRow,
+    /// The row that takes its place, computed from it, with its metadata.
+    pub(super) row: RuntimeRow,
 }
 
 /// Which branches one materialized relay state holds a row for, as one comparable value: the
@@ -358,22 +382,22 @@ impl ReplicatedMaterializedRelayState {
     /// it continues that history instead of starting a new one beside it.
     #[cfg(test)]
     pub(super) fn restored(
-        inspection_instance: u64,
+        instance: u64,
         placement: RuntimeStatePlacement,
         schema: StdArc<arrow_schema::Schema>,
         restored: RestoredMaterializedSnapshot,
     ) -> Self {
-        Self::new(inspection_instance, placement, schema).install_restored(restored)
+        Self::new(instance, placement, schema).install_restored(restored)
     }
 
     pub(super) fn restored_counted(
-        inspection_instance: u64,
+        instance: u64,
         placement: RuntimeStatePlacement,
         schema: StdArc<arrow_schema::Schema>,
         restored: RestoredMaterializedSnapshot,
         runtime: &super::Runtime,
     ) -> Self {
-        Self::new(inspection_instance, placement, schema)
+        Self::new(instance, placement, schema)
             .account(runtime)
             .install_restored(restored)
     }
@@ -434,12 +458,12 @@ impl ReplicatedMaterializedRelayState {
     }
 
     pub(super) fn counted(
-        inspection_instance: u64,
+        instance: u64,
         placement: RuntimeStatePlacement,
         schema: StdArc<arrow_schema::Schema>,
         runtime: &super::Runtime,
     ) -> Self {
-        Self::new(inspection_instance, placement, schema).account(runtime)
+        Self::new(instance, placement, schema).account(runtime)
     }
 
     fn claim_restored_buffers(&self, restored: &RestoredMaterializedSnapshot) {
@@ -457,13 +481,13 @@ impl ReplicatedMaterializedRelayState {
     }
 
     pub(super) fn new(
-        inspection_instance: u64,
+        instance: u64,
         placement: RuntimeStatePlacement,
         schema: StdArc<arrow_schema::Schema>,
     ) -> Self {
         let nothing = CheckpointRevision::new(CheckpointLineage::new(0), 0);
         Self {
-            inspection_instance,
+            instance,
             placement,
             schema,
             assignment: StateAssignmentAuthority::default(),
@@ -479,7 +503,7 @@ impl ReplicatedMaterializedRelayState {
             installed_lineage: AtomicU64::new(nothing.lineage.raft_index()),
             current_lsm: LsmSequence::restored(nothing.lsm),
             saves: watch::Sender::new(SaveProgress::restored(nothing)),
-            requested_save: watch::Sender::new(nothing),
+            requested_saves: watch::Sender::new(RequestedRevisions::up_to(nothing)),
             held_branch_changes: HeldBranchChanges::new(),
             sealed: nervix_primitives::sync::blocking::Mutex::new(None),
             build: nervix_primitives::sync::Mutex::new(()),
@@ -576,10 +600,6 @@ impl ReplicatedMaterializedRelayState {
 }
 
 impl MaterializedRelayStateRead {
-    pub(super) fn inspection_instance(&self) -> u64 {
-        self.state.inspection_instance
-    }
-
     pub(super) fn placement(&self) -> &RuntimeStatePlacement {
         &self.state.placement
     }
@@ -668,7 +688,7 @@ impl MaterializedRelayStateRead {
     /// its removal is published, or a snapshot of other branches is installed.
     pub(super) fn held_branches(&self) -> MaterializedHeldBranches {
         MaterializedHeldBranches {
-            instance: self.state.inspection_instance,
+            instance: self.state.instance,
             changes: self.held_branch_changes(),
         }
     }
@@ -700,52 +720,6 @@ impl MaterializedRelayStateRead {
         self.state
             .assignment
             .serialize_with(|binding| self.capture_generation(binding.fence()))
-    }
-
-    /// How many records this state holds now: the row views capturing it copies.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            observer,
-            reason = "operator inspection counts the row views it is about to admit"
-        )
-    )]
-    pub(super) fn inspection_records(&self) -> usize {
-        self.state.publications.entries.load().len()
-    }
-
-    /// Capture the shared row views an operator inspects into `charge`, memory the inspection
-    /// admitted for [`Self::inspection_records`] of them, and give that charge back with them.
-    /// Records added since they were counted grow the charge as the inspection requires: drawn
-    /// from the inspection's allowance, a share without room for them runs it again within a
-    /// larger one.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            observer,
-            reason = "operator inspection captures admitted shared row views"
-        )
-    )]
-    pub(super) fn capture_for_inspection(
-        &self,
-        charge: Reservation,
-    ) -> Result<(MaterializedGeneration, Reservation), Report<MaterializedSnapshotError>> {
-        self.state.assignment.serialize_with(|binding| {
-            let records = self.state.publications.entries.load().len();
-            let bytes = records
-                .checked_mul(std::mem::size_of::<MaterializedGenerationRecord>())
-                .ok_or_else(|| {
-                    Report::new(MaterializedSnapshotError::MetadataAddressability { records })
-                })?;
-            let bytes = u64::try_from(bytes).map_err(|_| {
-                Report::new(MaterializedSnapshotError::MetadataAddressability { records })
-            })?;
-            let mut charge = charge;
-            charge
-                .grow_to(bytes.max(1))
-                .change_context(MaterializedSnapshotError::Admission)?;
-            Ok((self.capture_generation(binding.fence()), charge))
-        })
     }
 
     /// What [`Self::capture_for_backup`] would charge now: the row-view and grouping arrays of
@@ -1064,6 +1038,29 @@ impl MaterializedRelayStateRead {
                 .map(|(key, _)| key),
         )
     }
+
+    /// Calls `with` with every row this unit holds, each with its branch, and with the most rows
+    /// there are. They are read from one immutable publication of the unit's branches: no branch
+    /// appears or leaves while they are read, and a row that is replaced meanwhile is read as it
+    /// stands when its turn comes.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            observer,
+            reason = "operator inspection reads published rows without holding up their owner"
+        )
+    )]
+    pub(super) fn with_rows<R>(
+        &self,
+        with: impl FnOnce(usize, &mut dyn Iterator<Item = (&Option<BranchKey>, RuntimeRow)>) -> R,
+    ) -> R {
+        let entries = self.state.publications.entries.load_full();
+        let mut rows = entries.iter().filter_map(|(key, published)| {
+            let resident = published.load_full()?;
+            Some((key, resident.row.clone()))
+        });
+        with(entries.len(), &mut rows)
+    }
 }
 
 /// Whether the retained generation answers a requester, and with what. An answer of `None` inside
@@ -1076,15 +1073,22 @@ impl MaterializedRelayStateOriginator {
     /// Asks this state's checkpoint writer to save `revision` now, because something waits to see
     /// it persisted. Everything asked for before a save starts shares that save.
     pub(super) fn request_save(&self, revision: u64) {
-        let state = &self.read.state;
         let awaited = CheckpointRevision::new(self.read.rows_lineage(), revision);
-        state.requested_save.send_if_modified(|requested| {
-            if awaited <= *requested {
-                return false;
-            }
-            *requested = awaited;
-            true
-        });
+        self.read
+            .state
+            .requested_saves
+            .send_if_modified(|requested| raise(&mut requested.stored, awaited));
+    }
+
+    /// Asks this state's checkpoint writer to save `revision` now and to offer the state's replicas
+    /// what it stored, because something waits for that offer. While the replicas have yet to hear
+    /// that the unit gave a row away, the next regular save makes the offer.
+    pub(super) fn request_offer(&self, revision: u64) {
+        let awaited = CheckpointRevision::new(self.read.rows_lineage(), revision);
+        self.read
+            .state
+            .requested_saves
+            .send_if_modified(|requested| raise(&mut requested.offered, awaited));
     }
 
     /// Replaces only the immutable origin of an established key. Captured generations keep their
@@ -1179,6 +1183,42 @@ impl MaterializedRelayStateOriginator {
         Ok(Some(first_row))
     }
 
+    /// Puts each of `corrected` in place of the record it was computed from. A branch that took in
+    /// another record since, or that has none any more, stays as it is.
+    ///
+    /// A corrected record has the timestamps of the one it replaces, so a newer record replaces it
+    /// in turn. The records share one admission and one revision: all of them are in place once
+    /// this returns, or none is.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a statement corrects the records it selected a chunk at a time"
+        )
+    )]
+    pub(super) fn correct(
+        &mut self,
+        corrected: Vec<CorrectedRecord>,
+    ) -> Result<(), Report<super::StateAuthorityError>> {
+        let state = &self.read.state;
+        state
+            .assignment
+            .authorize(self.assignment, StateCapability::Originate, || {
+                let mut stored = false;
+                for CorrectedRecord { of, row } in corrected {
+                    if let Some(branch) = self.branches.get_mut(&of.branch)
+                        && StdArc::ptr_eq(&branch.record, &of.row)
+                    {
+                        branch.store(row, state.held_state.as_ref());
+                        stored = true;
+                    }
+                }
+                if stored {
+                    state.advance_revision();
+                }
+            })
+    }
+
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1190,6 +1230,31 @@ impl MaterializedRelayStateOriginator {
     pub(super) fn remove_key(
         &mut self,
         key: &Option<BranchKey>,
+    ) -> Result<Option<u64>, Report<super::StateAuthorityError>> {
+        self.remove(key, RowRemoval::Ended)
+    }
+
+    /// Removes the row of `key`, which another unit took over. A save that something waits for never
+    /// tells the state's replicas of that; the next regular one does.
+    pub(super) fn forget_key(
+        &mut self,
+        key: &Option<BranchKey>,
+    ) -> Result<Option<u64>, Report<super::StateAuthorityError>> {
+        self.remove(key, RowRemoval::GivenAway)
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "this owner is reached by recurring record, frame, acknowledgement or \
+                      state-poll work"
+        )
+    )]
+    fn remove(
+        &mut self,
+        key: &Option<BranchKey>,
+        removal: RowRemoval,
     ) -> Result<Option<u64>, Report<super::StateAuthorityError>> {
         let state = &self.read.state;
         let removed = state.assignment.authorize_exclusive(
@@ -1203,7 +1268,14 @@ impl MaterializedRelayStateOriginator {
                 entries.remove(key);
                 state.publications.entries.store(StdArc::new(entries));
                 state.advance_branch_generation();
-                Some(state.advance_revision())
+                let removed_at = state.advance_revision();
+                if removal == RowRemoval::GivenAway {
+                    state.note_given_away(CheckpointRevision::new(
+                        self.read.rows_lineage(),
+                        removed_at,
+                    ));
+                }
+                Some(removed_at)
             },
         )?;
         if removed.is_some() {
@@ -1259,6 +1331,16 @@ impl ReplicatedMaterializedRelayState {
     fn advance_branch_generation(&self) {
         self.branch_generation
             .checked_advance("one process cannot apply 2^64 branch lifecycle changes to one relay");
+    }
+
+    /// Notes that `revision` removed a row the unit gave away. The removal notes it before any
+    /// capture can hold that revision, so the writer reads the note once it stored the capture. The
+    /// note asks for no save, so it wakes nobody.
+    fn note_given_away(&self, revision: CheckpointRevision) {
+        self.requested_saves.send_if_modified(|requested| {
+            requested.gave_away = Some(revision);
+            false
+        });
     }
 
     /// Counts a change of which branches hold a row here and wakes its waiters. It is called once
@@ -1467,8 +1549,17 @@ impl MaterializedRelayStatePersistence {
     pub(super) fn requested_saves(&self) -> RequestedSaves {
         RequestedSaves {
             read: self.read.clone(),
-            requested: self.read.state.requested_save.subscribe(),
+            requested: self.read.state.requested_saves.subscribe(),
         }
+    }
+
+    /// Whether something waits for the state's replicas to be offered what this node stored, and
+    /// they would hear of no row the unit gave away with it.
+    pub(super) fn offer_is_requested(&self) -> bool {
+        let state = &self.read.state;
+        let requested = *state.requested_saves.borrow();
+        let saved = *state.saves.borrow();
+        requested.wants_offer_beyond(saved)
     }
 
     /// Records that this node stored `revision`. `rows` is the owner history that numbered the
@@ -1497,11 +1588,63 @@ impl MaterializedRelayStatePersistence {
     }
 }
 
+/// What a unit waits to see saved of its materialized state, ahead of the regular saves, as
+/// revisions in the history that numbers the rows.
+#[derive(Debug, Clone, Copy)]
+struct RequestedRevisions {
+    /// The newest revision something waits to see stored on this node.
+    stored: CheckpointRevision,
+    /// The newest revision something waits to see offered to the state's replicas.
+    offered: CheckpointRevision,
+    /// The newest revision that removed a row the unit gave away, once one did. The state's
+    /// replicas hear of it with a regular save only: the copy they keep of such a row can be the
+    /// last one beside the row's new unit, whose own replicas may still be catching up.
+    gave_away: Option<CheckpointRevision>,
+}
+
+impl RequestedRevisions {
+    /// Nothing beyond `revision`, which the state begins with.
+    fn up_to(revision: CheckpointRevision) -> Self {
+        Self {
+            stored: revision,
+            offered: revision,
+            gave_away: None,
+        }
+    }
+
+    /// Whether something waits for more than `saved`, and a save ahead of the regular one can serve
+    /// it.
+    fn wants_save_beyond(self, saved: SaveProgress) -> bool {
+        !saved.stored.covers(self.stored) || self.wants_offer_beyond(saved)
+    }
+
+    /// Whether something waits for the replicas to be offered more than `saved` says they were, and
+    /// they would hear of no row the unit gave away with it.
+    fn wants_offer_beyond(self, saved: SaveProgress) -> bool {
+        if saved.offered.covers(self.offered) {
+            return false;
+        }
+        match self.gave_away {
+            Some(removed) => saved.offered.covers(removed),
+            None => true,
+        }
+    }
+}
+
+/// Raises `newest` to `revision` and returns whether that is newer than what it was.
+fn raise(newest: &mut CheckpointRevision, revision: CheckpointRevision) -> bool {
+    if revision <= *newest {
+        return false;
+    }
+    *newest = revision;
+    true
+}
+
 /// The saves of one materialized state that something waits for, as its checkpoint writer takes
 /// them.
 pub(super) struct RequestedSaves {
     read: MaterializedRelayStateRead,
-    requested: watch::Receiver<CheckpointRevision>,
+    requested: watch::Receiver<RequestedRevisions>,
 }
 
 impl RequestedSaves {
@@ -1515,8 +1658,8 @@ impl RequestedSaves {
                 .await
                 .assured("the state this handle reads keeps the sender of its requests");
             let requested = *self.requested.borrow_and_update();
-            let stored = self.read.state.saves.borrow().stored;
-            if !stored.covers(requested) {
+            let saved = *self.read.state.saves.borrow();
+            if requested.wants_save_beyond(saved) {
                 return;
             }
         }
@@ -1552,10 +1695,7 @@ mod tests {
     use nervix_models::{DomainName, ModelKind, ModelName, RelayName};
 
     use super::{
-        super::{
-            Runtime,
-            materialized_snapshot::{RelayContainerSource, SealedSource},
-        },
+        super::{Runtime, materialized_snapshot::SealedSource},
         *,
     };
     use crate::runtime_schema::{RuntimeValue, test_runtime_row};
@@ -2097,11 +2237,9 @@ mod tests {
         let restored = RestoredMaterializedSnapshot::open_relay(
             &executor,
             &schema,
-            RelayContainerSource::Sealed(
-                SealedSource::artifact(sealed.artifact)
-                    .await
-                    .assured("the artifact opens"),
-            ),
+            SealedSource::artifact(sealed.artifact)
+                .await
+                .assured("the artifact opens"),
         )
         .await
         .assured("the sealed generation should open");
@@ -2346,6 +2484,93 @@ mod tests {
         assert!(is_asked_for(), "a change since is not");
     }
 
+    /// The replicas are offered a row ahead of the regular save when its former unit waits for
+    /// that. They never hear that way that this unit gave a row away: their copy of it can be the
+    /// last one beside its new unit.
+    #[nervix_primitives::test]
+    async fn an_offer_is_asked_for_unless_it_would_tell_of_a_row_given_away() {
+        let placement = test_placement("tenant_state");
+        let state = Arc::new(ReplicatedMaterializedRelayState::new(
+            1,
+            placement.clone(),
+            timestamped_row(1).arrow_schema(),
+        ));
+        let assignment = ReplicatedMaterializedRelayState::bind(
+            &state,
+            StateReplicationRoles::owned_by(None),
+            None,
+            2,
+        );
+        let mut originator = assignment
+            .originator
+            .assured("branch-local state is authoritative in this process");
+        let persistence = assignment.persistence;
+        let mut requested = persistence.requested_saves();
+        let lineage = placement.checkpoint_lineage.current();
+        let mut is_asked_for = || requested.next().now_or_never().is_some();
+        let store = |revision| {
+            persistence.record_persisted(CheckpointRevision::new(lineage, revision), lineage);
+        };
+        let branches = ["claimed", "given away", "ended"]
+            .map(|name| crate::runtime::test_fixtures::string_branch_key("tenant", name));
+        for branch in &branches {
+            originator
+                .update_last_by_timestamp(branch, timestamped_row(1))
+                .assured("the state's own assignment writes its rows");
+        }
+        let [_, given_away, ended] = &branches;
+
+        assert!(!persistence.offer_is_requested());
+        originator.request_offer(3);
+        assert!(is_asked_for(), "nothing stored or offered the row yet");
+        store(3);
+        assert!(persistence.offer_is_requested());
+        persistence.record_offered();
+        assert!(!persistence.offer_is_requested());
+        originator.request_offer(3);
+        assert!(!is_asked_for(), "an offered row asks for nothing");
+
+        // A branch that ended leaves the replicas at once, as it always did.
+        assert_eq!(
+            originator
+                .remove_key(ended)
+                .assured("the state's own assignment removes its rows"),
+            Some(4)
+        );
+        originator.request_offer(4);
+        assert!(is_asked_for());
+        store(4);
+        assert!(persistence.offer_is_requested());
+        persistence.record_offered();
+
+        assert_eq!(
+            originator
+                .forget_key(given_away)
+                .assured("the state's own assignment removes its rows"),
+            Some(5)
+        );
+        assert!(!is_asked_for(), "a removal alone asks for no save");
+        originator.request_offer(5);
+        assert!(
+            !is_asked_for(),
+            "the regular save offers a row together with a row given away"
+        );
+        originator.request_save(5);
+        assert!(is_asked_for(), "this node stores the removal at once");
+        store(5);
+        assert!(
+            !persistence.offer_is_requested(),
+            "the save that stored the removal tells the replicas nothing"
+        );
+
+        persistence.record_offered();
+        originator.request_offer(6);
+        assert!(
+            is_asked_for(),
+            "the replicas heard of the removal with the regular save"
+        );
+    }
+
     #[nervix_primitives::test]
     async fn an_already_current_requester_is_answered_without_a_new_generation() {
         let executor = Executor::new(nervix_execution::ExecutionConfig::default())
@@ -2467,11 +2692,9 @@ mod tests {
         let restored = RestoredMaterializedSnapshot::open_relay(
             &executor,
             &schema,
-            RelayContainerSource::Sealed(
-                SealedSource::artifact(earlier.artifact)
-                    .await
-                    .assured("the artifact opens"),
-            ),
+            SealedSource::artifact(earlier.artifact)
+                .await
+                .assured("the artifact opens"),
         )
         .await
         .assured("the sealed generation should open");

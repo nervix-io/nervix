@@ -25,7 +25,7 @@ use nervix_recovery::NoReceiver as _;
 use super::moves::VisitedKeys;
 use crate::runtime::{
     BranchKey, BranchTemplate, MaterializedRelayStateOriginator, Runtime, RuntimeStateKind,
-    branch_listing::{ListedLifetime, UnitBranchLists},
+    branch_listing::{ListConfirmation, ListedLifetime, UnitBranchLists},
     materialized_partition_moves::MaterializedPartitionMoves,
     materialized_state::{PublishedMaterializedRow, RecordMove},
     processor_partition_moves::{ProcessorBranchSlot, ProcessorBranches, ProcessorPartitionMoves},
@@ -204,13 +204,15 @@ pub(in crate::runtime) struct UnitBranches<'a> {
     pub(in crate::runtime) restoring: bool,
     /// The key whose first branch the unit is building.
     pub(in crate::runtime) building: Option<&'a Option<BranchKey>>,
+    /// Whether the lists this node knows may decide about the branches the unit restored.
+    pub(in crate::runtime) confirmation: &'a ListConfirmation,
     /// The unit's part in a partition transition, while it has one.
     pub(in crate::runtime) moves: Option<&'a mut ProcessorPartitionMoves>,
 }
 
 impl UnitBranches<'_> {
-    /// Whether the branch of `key`, which no task runs, has published keys that its next task would
-    /// go on with. The state inspection lists those keys too.
+    /// Whether the branch of `key`, which no task runs, has published state that its next task
+    /// would go on with. The state inspection lists that state too.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -218,51 +220,81 @@ impl UnitBranches<'_> {
             reason = "a statement asks what a branch that no task runs has published",
             key = "one branch of the page the statement looks for",
             bound = "one short lookup each time the unit looks for the branch, whose guard ends \
-                     before the published keys are read"
+                     before the published state is read"
         )
     )]
-    fn left_keys_behind(&self, key: &Option<BranchKey>) -> bool {
+    fn left_state_behind(&self, key: &Option<BranchKey>) -> bool {
         let owner = &self.template.owner;
-        let placement = self.runtime.run_state_placement_for_unit(
-            self.domain,
-            RuntimeStateKind::Deduplicator,
-            owner.node.kind,
-            &owner.node.identifier,
-            owner.unit,
-            key.clone(),
-        );
-        // A unit whose state has no identity on this node has published none.
-        let Ok(placement) = placement else {
-            return false;
+        let published_incarnation = match owner.node.kind {
+            nervix_models::ModelKind::Deduplicator => {
+                let Ok(placement) = self.runtime.run_state_placement_for_unit(
+                    self.domain,
+                    RuntimeStateKind::Deduplicator,
+                    owner.node.kind,
+                    &owner.node.identifier,
+                    owner.unit,
+                    key.clone(),
+                ) else {
+                    return false;
+                };
+                let Some(published) = self
+                    .runtime
+                    .inner
+                    .replicated_deduplicator_states
+                    .get(&placement)
+                    .map(|entry| entry.value().clone())
+                else {
+                    return false;
+                };
+                let latest = published.generations.load();
+                if latest.value.keys.is_empty() {
+                    return false;
+                }
+                latest.value.incarnation
+            }
+            nervix_models::ModelKind::Inferencer => {
+                let Ok(placement) = self.runtime.run_state_placement_for_unit(
+                    self.domain,
+                    RuntimeStateKind::Inferencer,
+                    owner.node.kind,
+                    &owner.node.identifier,
+                    owner.unit,
+                    key.clone(),
+                ) else {
+                    return false;
+                };
+                let Some(published) = self
+                    .runtime
+                    .inner
+                    .state_replication_routing
+                    .inferencer(&placement)
+                else {
+                    return false;
+                };
+                let latest = published.generations.load();
+                let Some(carried) = latest.value.as_ref() else {
+                    return false;
+                };
+                Some(carried.incarnation)
+            }
+            _ => return false,
         };
-        let published = match self
-            .runtime
-            .inner
-            .replicated_deduplicator_states
-            .get(&placement)
-        {
-            Some(published) => published.value().clone(),
-            None => return false,
-        };
-        let latest = published.generations.load();
-        if latest.value.keys.is_empty() {
-            return false;
-        }
         let Some(parametrizer) = &self.template.parametrizer else {
             // Unparametrized work has one branch, which nothing removes.
             return true;
         };
-        let Some(incarnation) = latest.value.incarnation else {
+        let Some(incarnation) = published_incarnation else {
             return false;
         };
-        let lists = UnitBranchLists {
-            runtime: self.runtime,
-            domain: self.domain,
+        let lists = UnitBranchLists::new(
+            self.runtime,
+            self.domain,
             parametrizer,
-            transition: self.template.partition_transition.as_ref(),
-        };
+            self.template.partition_transition.as_ref(),
+            self.confirmation,
+        );
         match lists.find(key, incarnation) {
-            // While this node does not know the list yet, the keys may be a branch's.
+            // While this node does not know the list yet, the state may be a branch's.
             ListedLifetime::Named | ListedLifetime::Unknown => true,
             // The partition ended the branch, and with it whatever the branch published.
             ListedLifetime::Unnamed => false,
@@ -296,7 +328,7 @@ impl StateKeeper for UnitBranches<'_> {
             return KeyHold::Moving;
         }
         let Some(slot) = self.instances.get(key) else {
-            if !self.left_keys_behind(key) {
+            if !self.left_state_behind(key) {
                 return KeyHold::NotHeld;
             }
             return KeyHold::Held {

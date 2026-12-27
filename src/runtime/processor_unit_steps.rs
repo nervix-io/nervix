@@ -204,19 +204,6 @@ impl UnitSteps {
         unit || branches
     }
 
-    /// Whether a running step holds back the input of `key`'s branch: a step that holds all of the
-    /// unit's input, or a WASM reset whose scope reaches the key, in which no branch begins or
-    /// takes input until the reset's preparation or commit has ended.
-    pub(super) fn holds_back(&self, key: &Option<BranchKey>) -> bool {
-        if self.pauses_input() {
-            return true;
-        }
-        match self.reset_scope() {
-            Some(scope) => scope.contains(key.as_ref().map(BranchKey::fingerprint).as_ref()),
-            None => false,
-        }
-    }
-
     /// Whether a checkpoint visits every branch now.
     pub(super) fn visits_whole_unit(&self) -> bool {
         match &self.unit {
@@ -366,12 +353,17 @@ async fn visit_for_checkpoint(
     Ok(())
 }
 
-/// Stops `branches` one after another by evicting each, and reports them.
+/// Stops `branches` one after another, because the lifetime of each ended, and reports them.
+///
+/// A branch that owes a result sends it first, and waits for its relay to take it. Nothing waits for
+/// that once `course` says that the whole unit is dropped: the deliveries of the branches this stops
+/// then end where they wait.
 pub(super) async fn stop_branches(
     domain: DomainName,
     processor: ModelName,
     cause: LeaveCause,
     branches: Vec<ChangingBranch>,
+    mut course: watch::Receiver<UnitCourse>,
     wait: TaskStopWait,
 ) -> StepDone {
     for branch in &branches {
@@ -379,7 +371,7 @@ pub(super) async fn stop_branches(
         let Some(task) = branch.slot.live() else {
             continue;
         };
-        nervix_primitives::expect_lint!(
+        let stopping = nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
             "the eviction transition ends its exact retained branch task lifetime",
             stop_processor_branch_task(
@@ -387,11 +379,19 @@ pub(super) async fn stop_branches(
                 processor.clone(),
                 &branch.key,
                 task,
-                ProcessorBranchStopMode::Evict,
+                task.stop_after_removal(),
                 wait
             )
-        )
-        .await;
+        );
+        let mut stopping = std::pin::pin!(stopping);
+        nervix_primitives::select! {
+            biased;
+            () = &mut stopping => {}
+            () = UnitCourse::until_dropped(&mut course) => {
+                task.delivery_lifetime.cancel();
+                stopping.await;
+            }
+        }
     }
     StepDone::Stopped(Stopped { cause, branches })
 }
@@ -492,9 +492,9 @@ pub(super) fn begin_eviction(
     true
 }
 
-/// Stop exactly the local handles whose lifetime the partition owner removed or replaced. Returns
-/// how many of those branches a restore had continued from a copy, without any list of branches
-/// known to have named them since.
+/// Stop exactly the local handles whose lifetime the partition owner removed or replaced, except one
+/// that a step or a reset is changing. Returns how many of those branches a restore had continued
+/// from a copy, without any list of branches known to have named them since.
 pub(super) fn begin_owner_removals(
     context: &ProcessorRuntimeContext,
     template: &Arc<BranchTemplate>,
@@ -557,6 +557,11 @@ fn begin_branch_stops(
         let Some(slot) = instances.get(&key) else {
             continue;
         };
+        // The step or the reset that changes a branch decides about its slot. The unit compares its
+        // branches with their partition's table again afterwards.
+        if slot.is_changing() {
+            continue;
+        }
         nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
             "the branch ending or detach transition withdraws its exact metric identity",
@@ -593,11 +598,10 @@ fn begin_branch_stops(
     let unlisted_copies = stopping
         .iter()
         .filter(|branch| {
-            let copy = branch
+            branch
                 .slot
                 .live()
-                .and_then(|task| task.continued_copy.as_ref());
-            copy.is_some_and(ContinuedCopy::is_unlisted)
+                .is_some_and(ProcessorBranchTask::is_an_unlisted_copy)
         })
         .count();
     steps.start_branch_step(
@@ -607,6 +611,7 @@ fn begin_branch_stops(
             ModelName::from(&template.owner.node.identifier),
             cause,
             stopping,
+            context.course.clone(),
             context.runtime_handle.graceful_task_stop(),
         ),
     );

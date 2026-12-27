@@ -115,6 +115,7 @@ mod mysql;
 mod nats;
 mod otel;
 mod postgres;
+mod prometheus;
 mod pulsar;
 mod rabbitmq;
 mod redis;
@@ -150,6 +151,78 @@ fn value_mappings<'src>()
         .allow_trailing()
         .collect::<Vec<_>>()
         .delimited_by(tok(Token::LBrace), tok(Token::RBrace))
+}
+
+/// The exact lower-case keyword token for one declared closed `VALUES` key.
+fn declared_value_token(field: &ClosedValueField) -> Token {
+    use meticulous::ResultExt as _;
+    let iden = field
+        .key
+        .parse::<Identifier>()
+        .assured("every declared closed VALUES key belongs to the shared token definition");
+    Token::Word(Word::KnownWord {
+        iden,
+        raw: field.key.to_string(),
+    })
+}
+
+/// `VALUES { <key> = <expression>, ... }` for an emitter entity whose connector declares a closed
+/// set of lower-case `VALUES` keys. Each remaining key is offered as its exact lower-case token so
+/// completion cannot repeat a key already written; an unknown, wrong-case, quoted, or repeated key
+/// is refused at that token.
+fn closed_value_mappings<'src>(
+    declared: &'static [ClosedValueField],
+) -> impl Parser<'src, &'src [Token], Vec<EmitterValueMapping>, extra::Err<ParseError<'src>>> + Clone
+{
+    let value = value_mapping_expression();
+    custom(move |input| {
+        let mut mappings: Vec<EmitterValueMapping> = Vec::with_capacity(declared.len());
+        input.parse(tok(Token::LBrace))?;
+        // Every entry consumes one distinct declared key, bounding the loop by `declared.len()`.
+        loop {
+            if let Some(Token::Word(Word::KnownWord { iden, raw })) = input.peek_ref()
+                && declared.iter().any(|field| field.key == raw.as_str())
+                && mappings.iter().any(|mapping| mapping.column == *raw)
+            {
+                let name = raw.clone();
+                let token = Token::Word(Word::KnownWord {
+                    iden: *iden,
+                    raw: name.clone(),
+                });
+                return input.parse(just(token).try_map(move |_, span| {
+                    Err(Rich::custom(span, format!("duplicate VALUES key '{name}'")))
+                }));
+            }
+            let mut next: Vec<_> = declared
+                .iter()
+                .filter(|field| !mappings.iter().any(|mapping| mapping.column == field.key))
+                .map(|field| {
+                    just(declared_value_token(field))
+                        .to(Some(field.key))
+                        .boxed()
+                })
+                .collect();
+            if !mappings.is_empty() {
+                next.push(tok(Token::RBrace).to(None).boxed());
+            }
+            let Some(key) = input.parse(choice(next))? else {
+                return Ok(mappings);
+            };
+            input.parse(tok(Token::Eq))?;
+            let expression = input.parse(value.clone())?;
+            mappings.push(EmitterValueMapping {
+                column: key.to_owned(),
+                expression,
+            });
+            let more = input.parse(choice((
+                tok(Token::Comma).to(true),
+                tok(Token::RBrace).to(false),
+            )))?;
+            if !more {
+                return Ok(mappings);
+            }
+        }
+    })
 }
 
 fn batch_clause<'src>()
@@ -283,7 +356,10 @@ fn instances_clause<'src, S>()
 where
     S: EmitterEntityModel + 'src,
 {
-    match S::KIND.capabilities().instancing.refusal(S::KIND) {
+    match EmitterEntityCapabilities::of(S::KIND)
+        .instancing
+        .refusal(S::KIND)
+    {
         None => kw(Identifier::Instances)
             .ignore_then(instances_form())
             .or_not()
@@ -431,7 +507,7 @@ where
         + Clone
         + 'src,
 {
-    match S::KIND.capabilities().batch {
+    match EmitterEntityCapabilities::of(S::KIND).batch {
         EmitterBatchLegality::Required { .. } => definition
             .then(batch_clause())
             .map(|(destination, batch)| ParsedDestination {
@@ -694,7 +770,7 @@ where
 }
 
 fn declared_operations<'src>(kind: EmitterEntityKind) -> Vec<Operation<'src>> {
-    let capabilities = kind.capabilities();
+    let capabilities = EmitterEntityCapabilities::of(kind);
     let mut choices = Vec::new();
     match capabilities.instancing.refusal(kind) {
         None => choices.push(
@@ -752,7 +828,7 @@ fn declared_operations<'src>(kind: EmitterEntityKind) -> Vec<Operation<'src>> {
                 .boxed(),
         );
     }
-    choices.extend(envelope::alterations(&capabilities));
+    choices.extend(envelope::alterations(kind, &capabilities));
     let changes = match capabilities.body {
         EmitterBodyForm::Values => ConstructionChanges::FilterOnly,
         EmitterBodyForm::Codec | EmitterBodyForm::CodecOrWithoutBody | EmitterBodyForm::Native => {
@@ -791,7 +867,8 @@ fn declared_creation<'src>()
         creation::<PostgresTableEmitter, _>(postgres::table_body()),
         creation::<MySqlTableEmitter, _>(mysql::table_body()),
         creation::<MongoDbCollectionEmitter, _>(mongodb::collection_body()),
-        creation::<IcebergTableEmitter, _>(iceberg::table_body())
+        creation::<IcebergTableEmitter, _>(iceberg::table_body()),
+        creation::<PrometheusExpositionEmitter, _>(prometheus::exposition_body())
     )
 }
 fn declared_alteration<'src>()
@@ -857,7 +934,11 @@ fn declared_alteration<'src>()
         alteration::<PostgresTableEmitter, _, _>(postgres::table_body(), postgres::change()),
         alteration::<MySqlTableEmitter, _, _>(mysql::table_body(), mysql::change()),
         alteration::<MongoDbCollectionEmitter, _, _>(mongodb::collection_body(), mongodb::change()),
-        alteration::<IcebergTableEmitter, _, _>(iceberg::table_body(), iceberg::change())
+        alteration::<IcebergTableEmitter, _, _>(iceberg::table_body(), iceberg::change()),
+        alteration::<PrometheusExpositionEmitter, _, _>(
+            prometheus::exposition_body(),
+            prometheus::change()
+        )
     )
 }
 
