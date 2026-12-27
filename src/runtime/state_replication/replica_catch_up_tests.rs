@@ -32,9 +32,8 @@ use nervix_primitives::{
 use super::*;
 use crate::runtime::{
     branch_checkpoint_catalog::BranchCheckpointCatalog,
-    branch_lifecycle_state::LifecycleReach,
     branch_lru_state::decode_branch_lru_snapshot,
-    claimed_lifecycle::{ClaimedLifecycleSave, LifecycleSaveEnd},
+    claimed_lifecycle::{ClaimedLifecycleSave, LifecycleSaveEnd, LifecycleSaveMode},
 };
 
 const DEDUPLICATOR: &str = "dedup_orders";
@@ -878,8 +877,7 @@ async fn a_replica_drops_a_forgotten_branch_on_the_holders_forget_save() {
         without_forgotten.lsm,
         decode_branch_lru_snapshot(&without_forgotten.payload).expect("the lifecycle decodes"),
         None,
-        LifecycleReach::Replicas,
-        true,
+        LifecycleSaveMode::Forget,
     );
     let saved = save.until_ended().await;
     assert!(

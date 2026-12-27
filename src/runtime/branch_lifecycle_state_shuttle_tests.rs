@@ -294,7 +294,7 @@ fn a_lost_units_last_lifecycle_saved_as_the_new_owners_is_installed(save: OwnSav
                             assert_eq!(newest.revision(), new_owners);
                         }
                     }
-                    OwnSave::ForClaims | OwnSave::ForForgets => {
+                    OwnSave::ForClaims | OwnSave::BeforeForgetStored => {
                         save.hold(&lifecycle, saved, &history);
                     }
                 }

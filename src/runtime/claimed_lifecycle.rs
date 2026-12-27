@@ -175,20 +175,27 @@ impl ClaimedLifecycle {
 
     /// The save the unit starts now, because a claim or a forget began to wait since the last one
     /// started, and who goes on from it. The caller starts it, for all of them.
-    pub(super) fn take_due_save(&mut self) -> Option<LifecycleReach> {
+    pub(super) fn take_due_save(&mut self) -> Option<LifecycleSaveMode> {
         if !std::mem::take(&mut self.save_due) {
             return None;
         }
-        if self.awaits_claim() || self.forgotten.is_some() {
-            return Some(LifecycleReach::Replicas);
+        if self.forgotten.is_some() {
+            return Some(LifecycleSaveMode::Forget);
         }
-        Some(LifecycleReach::Node)
+        if self.awaits_claim() {
+            return Some(LifecycleSaveMode::Replicas);
+        }
+        Some(LifecycleSaveMode::Node)
     }
+}
 
-    /// Whether the next save must be offered as soon as it is stored to settle a forget.
-    pub(super) fn awaits_forget(&self) -> bool {
-        self.forgotten.is_some()
-    }
+/// Who receives a lifecycle save, and whether a forget requires its replicas to receive the
+/// stored revision immediately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LifecycleSaveMode {
+    Node,
+    Replicas,
+    Forget,
 }
 
 /// The save of a unit's lifecycle that runs beside its loop for its claims and forgets, at most one
@@ -242,7 +249,7 @@ impl ClaimedLifecycleSave {
 
     /// Starts storing `branches`, the lifecycle of `revision` that the unit has, under `placement`,
     /// with what `transition` says about the partition transition the unit takes part in, for
-    /// whoever `reach` names to go on from. The caller starts one save at a time.
+    /// whoever `mode` names to go on from. The caller starts one save at a time.
     pub(super) fn start(
         &mut self,
         runtime: &Runtime,
@@ -250,8 +257,7 @@ impl ClaimedLifecycleSave {
         revision: u64,
         branches: Vec<BranchSnapshotEntry<Option<BranchKey>>>,
         transition: Option<StoredTransition>,
-        reach: LifecycleReach,
-        offer_forget: bool,
+        mode: LifecycleSaveMode,
     ) {
         debug_assert!(self.running.is_none(), "one save of a lifecycle at a time");
         let waits = CancellationToken::new();
@@ -261,8 +267,7 @@ impl ClaimedLifecycleSave {
             revision,
             branches,
             transition,
-            reach,
-            offer_forget,
+            mode,
             waits.clone(),
         );
         self.running = Some(RunningSave {
@@ -293,7 +298,7 @@ impl ClaimedLifecycleSave {
 }
 
 /// Stores `branches` as the lifecycle that the unit of `placement` has at `revision`, with what
-/// `transition` says about the partition transition the unit takes part in, for whoever `reach`
+/// `transition` says about the partition transition the unit takes part in, for whoever `mode`
 /// names to go on from, until `waits` ends it before it has begun to write.
 ///
 /// The node holds the lifecycle in memory before the store does. A task ended while it waits for
@@ -316,8 +321,7 @@ async fn store_lifecycle(
     revision: u64,
     branches: Vec<BranchSnapshotEntry<Option<BranchKey>>>,
     transition: Option<StoredTransition>,
-    reach: LifecycleReach,
-    offer_forget: bool,
+    mode: LifecycleSaveMode,
     waits: CancellationToken,
 ) -> LifecycleSaveEnd {
     let Some(store) = runtime.inner.state_store.as_deref() else {
@@ -349,10 +353,9 @@ async fn store_lifecycle(
          does not invoke it",
         runtime.replicated_branch_lifecycle(&placement)
     );
-    let held_before_store = if offer_forget {
-        LifecycleReach::Node
-    } else {
-        reach
+    let held_before_store = match mode {
+        LifecycleSaveMode::Node | LifecycleSaveMode::Forget => LifecycleReach::Node,
+        LifecycleSaveMode::Replicas => LifecycleReach::Replicas,
     };
     lifecycle.install_own(&held, &placement.checkpoint_lineage, held_before_store);
     let written = store
@@ -367,8 +370,12 @@ async fn store_lifecycle(
     };
     match stored {
         Ok(()) => {
-            if offer_forget {
-                lifecycle.install_own(&held, &placement.checkpoint_lineage, reach);
+            if mode == LifecycleSaveMode::Forget {
+                lifecycle.install_own(
+                    &held,
+                    &placement.checkpoint_lineage,
+                    LifecycleReach::Replicas,
+                );
                 runtime.announce_branch_lifecycles();
                 if let Some(offered) = lifecycle.offered() {
                     runtime.announce_checkpoint(&placement, lifecycle.replication(), offered.lsm());

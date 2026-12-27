@@ -303,11 +303,9 @@ impl UnitReplicas<'_> {
                 BranchCopy::Nothing | BranchCopy::Stateless | BranchCopy::Missing => None,
             };
             let assigned = self.assigned(&taken.checkpoint);
-            if assigned.is_none() {
-                // A later schedule took the unit from this node. Its next owner must make a new
-                // replica check in its own history, so this wait cannot settle the old claim.
-                return None;
-            }
+            // A later schedule took the unit from this node. Its next owner must make a new
+            // replica check in its own history, so this wait cannot settle the old claim.
+            assigned.as_ref()?;
             let held = Self::holding(taken, assigned, checkpoint.as_ref(), &branch);
             if held.is_some() {
                 return held;

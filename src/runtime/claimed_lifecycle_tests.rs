@@ -119,8 +119,8 @@ impl SavingUnit {
         Some(SavedLifecycle::of(&answered))
     }
 
-    /// Runs one save of `lifecycle_of(count)` at `revision` for whoever `reach` names.
-    async fn save(&self, revision: u64, count: u64, reach: LifecycleReach) {
+    /// Runs one save of `lifecycle_of(count)` at `revision` for whoever `mode` names.
+    async fn save(&self, revision: u64, count: u64, mode: LifecycleSaveMode) {
         let mut save = ClaimedLifecycleSave::default();
         save.start(
             &self.runtime,
@@ -128,8 +128,7 @@ impl SavingUnit {
             revision,
             lifecycle_of(count),
             None,
-            reach,
-            false,
+            mode,
         );
         let end = timeout(WAIT, save.until_ended())
             .await
@@ -149,8 +148,7 @@ impl SavingUnit {
             revision,
             lifecycle_of(count),
             None,
-            LifecycleReach::Replicas,
-            true,
+            LifecycleSaveMode::Forget,
         );
         let end = timeout(WAIT, save.until_ended())
             .await
@@ -310,7 +308,7 @@ fn a_unit_starts_one_save_for_its_claims_and_another_only_for_a_later_claim() {
     );
     let first = lifecycle.await_claim(3);
     let second = lifecycle.await_claim(5);
-    assert_eq!(lifecycle.take_due_save(), Some(LifecycleReach::Replicas));
+    assert_eq!(lifecycle.take_due_save(), Some(LifecycleSaveMode::Replicas));
     assert_eq!(
         lifecycle.take_due_save(),
         None,
@@ -320,7 +318,7 @@ fn a_unit_starts_one_save_for_its_claims_and_another_only_for_a_later_claim() {
     let third = lifecycle.await_claim(7);
     assert_eq!(
         lifecycle.take_due_save(),
-        Some(LifecycleReach::Replicas),
+        Some(LifecycleSaveMode::Replicas),
         "a claim that installed since asks for a save of its own"
     );
     lifecycle.observe_stored(7);
@@ -349,13 +347,13 @@ fn a_unit_starts_one_save_for_its_claims_and_another_only_for_a_later_claim() {
 fn a_save_reaches_the_replicas_while_a_claim_or_forget_waits_for_one() {
     let mut lifecycle = ClaimedLifecycle::new();
     let first = lifecycle.await_forget(3);
-    assert_eq!(lifecycle.take_due_save(), Some(LifecycleReach::Replicas));
+    assert_eq!(lifecycle.take_due_save(), Some(LifecycleSaveMode::Forget));
 
     let claim = lifecycle.await_claim(4);
     let second = lifecycle.await_forget(5);
     assert_eq!(
         lifecycle.take_due_save(),
-        Some(LifecycleReach::Replicas),
+        Some(LifecycleSaveMode::Forget),
         "the claim shares its save with the forget"
     );
 
@@ -364,7 +362,7 @@ fn a_save_reaches_the_replicas_while_a_claim_or_forget_waits_for_one() {
     lifecycle.observe_stored(3);
     assert!(lifecycle.awaits_claim());
     let third = lifecycle.await_forget(6);
-    assert_eq!(lifecycle.take_due_save(), Some(LifecycleReach::Replicas));
+    assert_eq!(lifecycle.take_due_save(), Some(LifecycleSaveMode::Forget));
     lifecycle.observe_stored(6);
     for wait in [first, claim, second, third] {
         assert_eq!(wait.reached().now_or_never(), Some(true));
@@ -374,7 +372,7 @@ fn a_save_reaches_the_replicas_while_a_claim_or_forget_waits_for_one() {
     let fourth = lifecycle.await_forget(7);
     assert_eq!(
         lifecycle.take_due_save(),
-        Some(LifecycleReach::Replicas),
+        Some(LifecycleSaveMode::Forget),
         "the forgotten key must leave the replicas' lifecycle even after the claim settled"
     );
     lifecycle.observe_stored(7);
@@ -411,8 +409,7 @@ async fn a_save_leaves_the_same_lifecycle_in_the_store_and_in_the_nodes_memory()
         7,
         lifecycle_of(2),
         None,
-        LifecycleReach::Replicas,
-        false,
+        LifecycleSaveMode::Replicas,
     );
     assert!(save.runs());
     let end = timeout(WAIT, save.until_ended())
@@ -433,7 +430,7 @@ async fn a_save_leaves_the_same_lifecycle_in_the_store_and_in_the_nodes_memory()
 async fn a_save_for_forgets_alone_offers_the_new_lifecycle_to_replicas() {
     let directory = tempfile::tempdir().expect("the state directory opens");
     let unit = SavingUnit::new(Executor::default(), Some(&directory));
-    unit.save(6, 3, LifecycleReach::Replicas).await;
+    unit.save(6, 3, LifecycleSaveMode::Replicas).await;
     unit.save_forget(7, 2).await;
     assert_eq!(unit.stored(), SavedLifecycle::expected(7, 2));
     assert_eq!(unit.held(), SavedLifecycle::expected(7, 2));
@@ -456,7 +453,7 @@ async fn a_save_for_forgets_alone_offers_the_new_lifecycle_to_replicas() {
         unit.answer_after(None).await,
         SavedLifecycle::expected(8, 1)
     );
-    unit.save(9, 1, LifecycleReach::Replicas).await;
+    unit.save(9, 1, LifecycleSaveMode::Replicas).await;
     assert_eq!(
         unit.answer_after(Some(8)).await,
         SavedLifecycle::expected(9, 1)
@@ -483,7 +480,7 @@ async fn a_save_for_forgets_alone_offers_the_first_lifecycle_to_replicas() {
 async fn a_forgotten_lifecycle_remains_current_after_a_later_owner_history() {
     let directory = tempfile::tempdir().expect("the state directory opens");
     let unit = SavingUnit::new(Executor::default(), Some(&directory));
-    unit.save(6, 3, LifecycleReach::Replicas).await;
+    unit.save(6, 3, LifecycleSaveMode::Replicas).await;
     unit.save_forget(7, 2).await;
     unit.placement.checkpoint_lineage.store(LATER_HISTORY);
     unit.runtime
@@ -513,8 +510,7 @@ async fn a_save_never_replaces_a_newer_lifecycle_and_settles_its_claims_all_the_
             revision,
             lifecycle_of(branches),
             None,
-            LifecycleReach::Replicas,
-            false,
+            LifecycleSaveMode::Replicas,
         );
         let end = timeout(WAIT, save.until_ended())
             .await
@@ -543,8 +539,7 @@ async fn a_save_that_still_waits_for_memory_is_withdrawn_as_its_unit_ends() {
         7,
         lifecycle_of(2),
         None,
-        LifecycleReach::Replicas,
-        false,
+        LifecycleSaveMode::Replicas,
     );
     full.until_a_save_waits().await;
     let end = timeout(WAIT, save.finish())
@@ -581,8 +576,7 @@ async fn a_save_that_waits_while_a_later_owner_history_begins_ends_up_in_it() {
         7,
         lifecycle_of(2),
         None,
-        LifecycleReach::Replicas,
-        false,
+        LifecycleSaveMode::Replicas,
     );
     full.until_a_save_waits().await;
     unit.placement.checkpoint_lineage.store(LATER_HISTORY);
@@ -627,8 +621,7 @@ async fn a_save_settles_nothing_when_the_store_keeps_another_owners_lifecycle() 
         7,
         lifecycle_of(2),
         None,
-        LifecycleReach::Replicas,
-        false,
+        LifecycleSaveMode::Replicas,
     );
     let end = timeout(WAIT, save.until_ended())
         .await
@@ -665,8 +658,7 @@ async fn a_save_that_exceeds_the_whole_bulk_class_says_that_its_lifecycle_is_too
         BRANCHES,
         lifecycle_of(BRANCHES),
         None,
-        LifecycleReach::Replicas,
-        false,
+        LifecycleSaveMode::Replicas,
     );
     let end = timeout(WAIT, save.until_ended())
         .await
@@ -697,8 +689,7 @@ async fn a_node_without_a_state_store_settles_its_claims_at_once() {
         7,
         lifecycle_of(2),
         None,
-        LifecycleReach::Replicas,
-        false,
+        LifecycleSaveMode::Replicas,
     );
     let end = timeout(WAIT, save.until_ended())
         .await

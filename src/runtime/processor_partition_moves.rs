@@ -690,8 +690,7 @@ impl ProcessorPartitionMoves {
         if save.runs() {
             return;
         }
-        let offer_forget = self.lifecycle.awaits_forget();
-        let Some(reach) = self.lifecycle.take_due_save() else {
+        let Some(mode) = self.lifecycle.take_due_save() else {
             return;
         };
         let runtime = &context.runtime_handle;
@@ -701,15 +700,7 @@ impl ProcessorPartitionMoves {
                 let branches = instances.snapshot_entries();
                 let transition = StoredTransition::naming(self.transition.epoch, instances);
                 let transition = Some(transition);
-                save.start(
-                    runtime,
-                    placement,
-                    revision,
-                    branches,
-                    transition,
-                    reach,
-                    offer_forget,
-                );
+                save.start(runtime, placement, revision, branches, transition, mode);
             }
             Err(error) => {
                 let error = error.change_context(BranchLruSnapshotError::Unplaced);
