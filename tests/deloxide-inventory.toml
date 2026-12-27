@@ -7828,7 +7828,7 @@ scenario = "A password change signs the account out everywhere and a retry canno
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Under scheduling stress, sign-in and repeated replacements reach the tracked active credential locks and the session's in-flight cancellation path."
+coverage = "Under scheduling stress: sign-in and repeated replacements reach the tracked active credential locks and the session's in-flight cancellation path."
 examples = 2
 feature = "tests/features/cluster/password_rotation.feature"
 id = "stress.password-rotation"
@@ -7848,7 +7848,7 @@ scenario = "Replacing a restored password ends the matching sessions"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Under scheduling stress, restoring user credentials and recovering a usable cluster reach the tracked backup, restore and active credential locks."
+coverage = "Under scheduling stress: restoring user credentials and recovering a usable cluster reach the tracked backup, restore and active credential locks."
 examples = 2
 feature = "tests/features/cluster/password_rotation.feature"
 id = "stress.password-replacement-restore"

@@ -26,7 +26,7 @@ Feature: Password changes end the account's earlier sessions
       """
     And the held leader session for user "default" runs this command under reference "label_edit"
       """
-      SET LABELS ON USER rotation_user LABELS { team = 'operations' };
+      SET LABELS ON USER rotation_user { 'team' = 'operations' };
       """
     Then the held sessions for user "rotation_user" remain usable
     And user "rotation_user" with password "rotation-password-a" is accepted by the HTTP and WebSocket listeners

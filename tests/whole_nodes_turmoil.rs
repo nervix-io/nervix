@@ -3047,7 +3047,7 @@ async fn password_rotation_plan(
                 .assured("the test runs within its simulation budget");
             command(
                 &administrator,
-                &format!("SET LABELS ON USER operator LABELS {{ note = 'round-{round}' }};"),
+                &format!("SET LABELS ON USER operator {{ 'note' = 'round-{round}' }};"),
             )
             .await?;
         }

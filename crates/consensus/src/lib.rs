@@ -2170,6 +2170,13 @@ impl StateMachineData {
             .collect()
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::error_boundary(
+            outcome,
+            reason = "decides the typed consensus response for a proposed password change without I/O"
+        )
+    )]
     fn finish_password_change(
         &mut self,
         execution: &CommandExecution,
