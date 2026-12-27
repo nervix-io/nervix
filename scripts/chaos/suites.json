@@ -996,6 +996,13 @@
           "run": ["stopped-rate-limit", "--nodes", "3"]
         },
         {
+          "id": "rate-limit-skip",
+          "shard": 14,
+          "budget_minutes": 10,
+          "note": "a Kafka reader with a SKIP clause through planned STOP/START, ALTER and owner crash",
+          "run": ["rate-limit-skip"]
+        },
+        {
           "id": "stopped-poll-1",
           "shard": 6,
           "budget_minutes": 10,

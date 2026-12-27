@@ -2298,7 +2298,7 @@ mod tests {
                 "CREATE KAFKA TOPIC INGESTOR limited FROM broker TOPIC 'events' OFFSET BY \
                  CONSUMER GROUP 'group' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 30s \
                  RETRY POLICY BACKOFF 200ms MAX 5s RATE LIMIT 1KiB OF payload.bytes PER 1s BURST \
-                 16 ON QUIESCE SUSPEND DECODE USING event_codec TO events INHERIT ALL \
+                 16 SKIP ON QUIESCE SUSPEND DECODE USING event_codec TO events INHERIT ALL \
                  UNPARAMETRIZED FLUSH IMMEDIATE",
                 vec![
                     State::BranchAggregated,

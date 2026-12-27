@@ -24,7 +24,7 @@ use nervix_connector_fake::{
 use nervix_models::{
     CodecJaqFormat, CodecJaqTransformations, CodecWireFormat, CreateClientZeroMq, CreateCodec,
     DomainClockPeriod, IngestQuiesceMode, IngestQuiesceOverflow, IngestorPayloadField,
-    ProcessorOutputs, RateLimitHandling, ResolvedCodecWireFormat, ZeroMqIngestMode, ZeroMqIngestor,
+    ProcessorOutputs, RateLimitBehavior, ResolvedCodecWireFormat, ZeroMqIngestMode, ZeroMqIngestor,
     ZeroMqPullIngestor,
 };
 use nervix_rate_limit::Quota;
@@ -64,6 +64,10 @@ pub(super) const UNTIL_RELEASED: Duration = Duration::from_secs(2 * 366 * 24 * 6
 pub(super) enum FakeMode {
     NoAck,
     AckSequential,
+    #[cfg(feature = "shuttle")]
+    AckParallel {
+        max: NonZeroUsize,
+    },
 }
 
 /// Where a scripted start plan keeps its unit's positions.
@@ -156,6 +160,16 @@ where
                     max_backoff: Duration::from_millis(100),
                 },
             },
+            #[cfg(feature = "shuttle")]
+            FakeMode::AckParallel { max } => IngestorAckPolicy::Parallel {
+                max_in_flight: max,
+                batch_timeout: Duration::from_secs(30),
+                timeout: Duration::from_secs(30),
+                retry: ParsedRetryPolicy {
+                    backoff: Duration::from_millis(10),
+                    max_backoff: Duration::from_millis(100),
+                },
+            },
         }
     }
 
@@ -231,6 +245,27 @@ pub(super) fn payload(value: u64) -> Vec<u8> {
     format!(r#"{{"value":{value}}}"#).into_bytes()
 }
 
+/// Gives a broker host a counting `SKIP` allowance that admits `burst` messages and skips every
+/// excess message during a test.
+#[cfg(feature = "shuttle")]
+pub(super) fn counting_skip_allowance(burst: u32) -> Arc<BoundRateLimit> {
+    let quota = Quota::new(1, Duration::from_secs(3_600), burst.into())
+        .assured("the fixture declares a small positive burst and a one-hour rate period");
+    let clause = RateLimitClausePlan {
+        quota,
+        charge: RateLimitCharge::Payload,
+        behavior: RateLimitBehavior::Skip,
+    };
+    let Ok(bound) = BoundRateLimit::bind(
+        &[clause],
+        None,
+        |_measure| -> Result<CompiledProgramWithMaterializedInterest, Infallible> {
+            panic!("a counting clause runs no program")
+        },
+    );
+    Arc::new(bound)
+}
+
 /// Gives a broker host a measured allowance whose refill cannot admit a second payload during a
 /// test.
 pub(super) fn byte_allowance(burst: usize) -> Arc<BoundRateLimit> {
@@ -239,10 +274,10 @@ pub(super) fn byte_allowance(burst: usize) -> Arc<BoundRateLimit> {
     let clause = RateLimitClausePlan {
         quota,
         charge: RateLimitCharge::PayloadFact(IngestorPayloadField::Bytes),
+        behavior: RateLimitBehavior::Skip,
     };
     let Ok(bound) = BoundRateLimit::bind(
         &[clause],
-        RateLimitHandling::Hold,
         None,
         |_measure| -> Result<CompiledProgramWithMaterializedInterest, Infallible> {
             panic!("a clause that charges the payload's bytes runs no program")
