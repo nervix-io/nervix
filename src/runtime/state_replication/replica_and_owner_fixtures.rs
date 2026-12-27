@@ -37,7 +37,7 @@ pub(super) struct ReplicaAndOwner {
     pub(super) replica: ClusterNodeName,
     pub(super) owner: ClusterNodeName,
     replica_transport: Transport,
-    owner_transport: Transport,
+    pub(super) owner_transport: Transport,
     /// What the owner's node receives.
     pub(super) received: IncomingEnvelopes,
 }

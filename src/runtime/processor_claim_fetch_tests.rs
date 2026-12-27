@@ -220,14 +220,15 @@ impl ClaimFromAnotherNode {
         };
         let PartitionClaimSubject { domain, entity, .. } = &self.subject;
         let claimed = claim_step(&self.runtime, domain, entity, ended, offered, || {
-            self.runtime.claim_processor_key(
-                &self.subject,
-                &self.transition,
-                RuntimeStateKind::Deduplicator,
-                &self.key,
+            self.runtime.claim_processor_key(ProcessorKeyClaim {
+                subject: &self.subject,
+                transition: &self.transition,
+                state: RuntimeStateKind::Deduplicator,
+                key: &self.key,
                 time,
+                own: OwnCopy::Absent,
                 ended,
-            )
+            })
         })
         .await?;
         let installed = match claimed {
@@ -700,14 +701,15 @@ async fn a_fetched_claim_dropped_before_supervisor_install_leaves_newer_copy_unt
     let ended = CancellationToken::new();
     let fetched = timeout(
         PATIENCE,
-        claim.runtime.claim_processor_key(
-            &claim.subject,
-            &claim.transition,
-            RuntimeStateKind::Deduplicator,
-            &claim.key,
-            PartitionReleaseTime::WorkFinished,
-            &ended,
-        ),
+        claim.runtime.claim_processor_key(ProcessorKeyClaim {
+            subject: &claim.subject,
+            transition: &claim.transition,
+            state: RuntimeStateKind::Deduplicator,
+            key: &claim.key,
+            time: PartitionReleaseTime::WorkFinished,
+            own: OwnCopy::Absent,
+            ended: &ended,
+        }),
     )
     .await
     .expect("the fetch finishes")

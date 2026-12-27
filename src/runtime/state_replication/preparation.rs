@@ -41,6 +41,36 @@ pub(in crate::runtime) struct PreparedRuntimeStateSnapshot {
     pub(super) copy: CheckpointMetadata,
 }
 
+#[cfg(test)]
+impl Runtime {
+    /// Leaves `stored`, the copy of the state `placement` places that this node has stored, as a
+    /// planned move leaves the copy it brought for the start of the unit here.
+    pub(in crate::runtime) fn leave_moved_copy(
+        &self,
+        placement: &RuntimeStatePlacement,
+        stored: &PersistedRuntimeStateEntry,
+    ) {
+        let left_by = nervix_models::ClusterNodeName::parse("node-2")
+            .assured("the fixture's node name is valid");
+        self.inner.prepared_runtime_state_snapshots.insert(
+            placement.clone(),
+            PreparedRuntimeStateSnapshot {
+                preparation: RuntimeStatePreparationIdentity::OwnershipHandoff {
+                    coordination: CoordinationIdentity::new(left_by, 1, 1),
+                    operation_id: "move-here".to_string(),
+                },
+                copy: CheckpointMetadata {
+                    lineage: placement.checkpoint_lineage.current(),
+                    lsm: stored.lsm,
+                    length: u64::try_from(stored.payload.len())
+                        .assured("a test copy's length fits u64"),
+                    digest: *blake3::hash(&stored.payload).as_bytes(),
+                },
+            },
+        );
+    }
+}
+
 #[derive(Debug)]
 pub(super) enum RuntimeStatePreparationIdentity {
     OwnershipHandoff {

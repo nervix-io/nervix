@@ -607,8 +607,9 @@ pub(super) struct RelayOwnerTask {
 /// incarnation of the branch the parametrizer partition's table held when the part was created, or
 /// `None` when this node could not read that table then.
 pub(super) struct RelayOwnerBranch {
-    incarnation: Option<u64>,
+    pub(super) incarnation: Option<u64>,
     recorders: Arc<RelayMetricRecorders>,
+    _held: nervix_execution::HeldBytes,
 }
 
 pub(super) struct RelayOwnerBranchState {
@@ -634,49 +635,6 @@ pub(super) struct RelayOwnerBranchState {
     pub(super) orders: watch::Receiver<RelayOwnerOrder>,
     /// Whether the state the relay's rows end in here is left behind, asked for each batch.
     pub(super) tenure: watch::Receiver<UnitTenure>,
-}
-
-impl RelayOwnerBranchState {
-    /// Removes every part whose branch the parametrizer partition's table on this node no longer
-    /// holds in the incarnation the part follows, and retires that branch's channels here. A
-    /// part created while the table could not be read follows the incarnation the table holds
-    /// now. A table this node cannot read authorizes no removal.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "a published removal of the partition ends the relay parts it names"
-        )
-    )]
-    fn follow_partition(
-        &mut self,
-        runtime: &Runtime,
-        domain: &DomainName,
-        unit: Unit,
-        services: &RelayBoundaryServices,
-    ) {
-        let Some(parametrizer) = self.parametrizer.as_ref() else {
-            return;
-        };
-        let Ok(view) = runtime.branch_partition_view_for_unit(domain, parametrizer, unit) else {
-            return;
-        };
-        self.instances.retain(|key, part| {
-            let held = view.entry(key).map(|entry| entry.incarnation);
-            let keep = match (part.incarnation, held) {
-                (_, None) => false,
-                (Some(followed), Some(held)) => followed == held,
-                (None, Some(held)) => {
-                    part.incarnation = Some(held);
-                    true
-                }
-            };
-            if !keep {
-                services.remove_branch_slots(&Some(key.clone()));
-            }
-            keep
-        });
-    }
 }
 
 /// The branch one batch reaching a relay owner belongs to.
@@ -2783,6 +2741,7 @@ impl Runtime {
             RelayOwnerBranch {
                 incarnation,
                 recorders: recorders.clone(),
+                _held: self.hold_relay_owner_branch(),
             },
         );
         RelayOwnerBatchBranch::Held(recorders)
