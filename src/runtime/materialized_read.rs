@@ -1239,9 +1239,14 @@ impl Runtime {
         unit: Unit,
         owner: &ClusterNodeName,
     ) -> MaterializedReadInterrupt {
-        let Some(mut revisions) = self.installed_revisions(domain) else {
+        let mut revisions = self.subscribe_installed_routing_revisions();
+        let mut domain_states = self.subscribe_domain_state();
+        let Some(initial_status) = self.published_domain_status(domain) else {
             return std::future::pending().await;
         };
+        if matches!(initial_status, nervix_models::DomainStatus::Stopped) {
+            return MaterializedReadInterrupt::DomainStopped;
+        }
         let Some(published) = self.domain_routing(domain) else {
             return std::future::pending().await;
         };
@@ -1254,13 +1259,12 @@ impl Runtime {
         {
             return std::future::pending().await;
         }
-        let mut domain_states = self.subscribe_domain_state();
         loop {
             nervix_primitives::task::consume_budget().await;
             revisions.borrow_and_update();
             domain_states.borrow_and_update();
-            let stopped = match self.inner.domains.get(domain) {
-                Some(state) => matches!(state.status, nervix_models::DomainStatus::Stopped),
+            let stopped = match self.published_domain_status(domain) {
+                Some(status) => matches!(status, nervix_models::DomainStatus::Stopped),
                 None => true,
             };
             if stopped {

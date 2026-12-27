@@ -16,7 +16,10 @@ use nervix_interconnect::{
     PoolClass, TlsConfigBundle, TransferDirection, Transport, TransportClock,
 };
 use nervix_models::{CreateSchema, ParseAsType, SchemaField, SchemaName};
-use nervix_primitives::sync::watch;
+use nervix_primitives::sync::{
+    atomic::{AtomicUsize, Ordering},
+    watch,
+};
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
     SanType,
@@ -1065,8 +1068,8 @@ struct CabledRemoteReadFixture {
     relay: RelayName,
     schema: CompiledSchema,
     expected: Vec<MaterializedGenerationRecord>,
-    describe_attempts: StdArc<std::sync::atomic::AtomicUsize>,
-    fetch_attempts: StdArc<std::sync::atomic::AtomicUsize>,
+    describe_attempts: StdArc<AtomicUsize>,
+    fetch_attempts: StdArc<AtomicUsize>,
     stalled: StdArc<nervix_primitives::sync::Notify>,
 }
 
@@ -1174,8 +1177,8 @@ impl CabledRemoteReadFixture {
             });
         }
 
-        let describe_attempts = StdArc::new(std::sync::atomic::AtomicUsize::new(0));
-        let fetch_attempts = StdArc::new(std::sync::atomic::AtomicUsize::new(0));
+        let describe_attempts = StdArc::new(AtomicUsize::new(0));
+        let fetch_attempts = StdArc::new(AtomicUsize::new(0));
         let stalled = StdArc::new(nervix_primitives::sync::Notify::new());
         let describe_owner = owner_runtime.clone();
         owner_transport
@@ -1184,8 +1187,7 @@ impl CabledRemoteReadFixture {
                 let stalled = StdArc::clone(&stalled);
                 move |_context, request| {
                     let owner = describe_owner.clone();
-                    let attempt =
-                        describe_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let attempt = describe_attempts.fetch_add(1, Ordering::SeqCst);
                     let stalled = StdArc::clone(&stalled);
                     async move {
                         if attempt == 0 && matches!(stall, FirstReadStall::Describe) {
@@ -1212,7 +1214,7 @@ impl CabledRemoteReadFixture {
                 let stalled = StdArc::clone(&stalled);
                 move |_context, request| {
                     let owner = fetch_owner.clone();
-                    let attempt = fetch_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let attempt = fetch_attempts.fetch_add(1, Ordering::SeqCst);
                     let stalled = StdArc::clone(&stalled);
                     async move {
                         if attempt == 0 {
@@ -1407,12 +1409,7 @@ async fn remote_materialized_record_retries_when_bulk_link_breaks_at_opening() {
         record.row.value_at(0).assured("value column is present"),
         Some(RuntimeValue::I64(70))
     );
-    assert_eq!(
-        fixture
-            .fetch_attempts
-            .load(std::sync::atomic::Ordering::SeqCst),
-        2
-    );
+    assert_eq!(fixture.fetch_attempts.load(Ordering::SeqCst), 2);
     fixture.shutdown().await;
 }
 
@@ -1475,12 +1472,7 @@ async fn remote_materialized_record_retries_when_bulk_link_breaks_mid_transfer()
         record.row.value_at(0).assured("value column is present"),
         Some(RuntimeValue::I64(73))
     );
-    assert_eq!(
-        fixture
-            .fetch_attempts
-            .load(std::sync::atomic::Ordering::SeqCst),
-        2
-    );
+    assert_eq!(fixture.fetch_attempts.load(Ordering::SeqCst), 2);
     fixture.shutdown().await;
 }
 
@@ -1525,12 +1517,7 @@ async fn remote_materialized_record_retries_when_describe_link_breaks() {
         record.row.value_at(0).assured("value column is present"),
         Some(RuntimeValue::I64(71))
     );
-    assert_eq!(
-        fixture
-            .describe_attempts
-            .load(std::sync::atomic::Ordering::SeqCst),
-        2
-    );
+    assert_eq!(fixture.describe_attempts.load(Ordering::SeqCst), 2);
     fixture.shutdown().await;
 }
 
@@ -1655,20 +1642,11 @@ async fn remote_materialized_record_ends_when_domain_stops_during_retry() {
     .await
     .assured("the first bulk opening reached the owner");
     fixture.sever_cable();
-    {
-        let mut domain_state = fixture
-            .reader
-            .inner
-            .domains
-            .get_mut(&fixture.domain)
-            .assured("the fixture installed the domain lifecycle");
-        domain_state.status = nervix_models::DomainStatus::Stopped;
-    }
-    fixture
-        .reader
-        .inner
-        .domain_status_changed
-        .send_modify(|version| *version = version.saturating_add(1));
+    install_test_domain_status(
+        &fixture.reader,
+        &fixture.domain,
+        nervix_models::DomainStatus::Stopped,
+    );
 
     let error = nervix_primitives::time::timeout(std::time::Duration::from_secs(10), read)
         .await
@@ -1726,11 +1704,6 @@ async fn cached_unit_read_retries_when_bulk_link_breaks_at_opening() {
         .assured("the read task did not panic")
         .assured("a lost bulk connection retries for generator unit reads too");
     assert_eq!(records.len(), fixture.expected.len());
-    assert_eq!(
-        fixture
-            .fetch_attempts
-            .load(std::sync::atomic::Ordering::SeqCst),
-        2
-    );
+    assert_eq!(fixture.fetch_attempts.load(Ordering::SeqCst), 2);
     fixture.shutdown().await;
 }
