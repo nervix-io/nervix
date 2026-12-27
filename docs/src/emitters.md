@@ -5675,7 +5675,31 @@ endpoint (`TO <endpoint>`), takes no client, no codec, no `MODE`, no `BATCH`, an
   leakage.
 - Series are held only on the node that owns the emitter unit; scraping the endpoint on another
   live node in the domain returns an empty exposition for that emitter. Closing or dropping the
-  emitter unregisters its collector from the endpoint registry so no stale family remains.
+  emitter unregisters its collector from the endpoint's exposition registry so no stale family
+  remains.
+- **Lifecycle guarantees and non-guarantees:**
+  - **Owner failover:** when the owning node stops or is killed, the family disappears from its
+    exposition and appears on the new owner starting from empty (counters reset to zero). No node
+    ever exposes two copies of a family; rows acknowledged before the move are counted once on the
+    old owner, and rows replayed after the move are counted on the new owner only.
+  - **Drain and stop:** a node drain finishes the emitter with `NothingHeld` and unregisters its
+    collector from the endpoint's exposition registry before the route answers subsequent scrapes,
+    so a scrape never observes a family of an emitter that ended.
+  - **`ALTER` and `DROP`:** an `ALTER` changing the metric name, kind, `HELP`, labels, histogram
+    buckets, or `MAX SERIES` stops and unregisters the old collector and replaces the series set
+    from empty, while sibling emitters sharing the endpoint keep serving uninterrupted.
+    `DROP EMITTER` removes the dropped emitter's family immediately without interrupting sibling
+    emitters.
+  - **Domain `STOP` and `START`:** `STOP` withdraws the endpoint (`404`); `START` republishes the
+    route and all families start from empty.
+  - **Node restart:** a restarted non-owner answers `503` before its routes install and an empty
+    `200` exposition once routes install, never exposing stale series.
+  - **Host metrics and `DESCRIBE EMITTER`:** the host counts delivered
+    (`nervix_messages_total` with `target_kind="EMITTER"`, `direction="sent"`) and rejected
+    (`nervix_emitter_records_rejected_total`, such as `code="limit"` for `MAX SERIES` and
+    `code="validation"` for invalid values or null labels) rows as for every emitter.
+    `DESCRIBE EMITTER` reports the live series count against `MAX SERIES` as
+    `exposition_series: <active>/<max_series>`.
 
 ## Codec Behavior On Emission
 
@@ -5775,7 +5799,7 @@ out the additional mode- and transport-specific duplicate and loss conditions.
 | MySQL | Retry after an ambiguous transaction result, lost ACK, or attached sibling failure | Any failure after detached relay acceptance; a committed insert can survive a crash before Nervix observes success | `ON CONFLICT` |
 | MongoDB | Retry after a write the server never answered, lost ACK, or attached sibling failure; a failed write concern adds none, since its retry carries only the documents the write left unresolved | Any failure after detached relay acceptance; a committed write can survive a crash before Nervix observes success; a document the server applied under a write concern it could not satisfy is delivered, and lost if the deployment later rolls the write back | `ON CONFLICT` |
 | Iceberg | Redelivery after a lost ACK, an attached sibling failure, or an emitter that ended before a retry learned whether the catalog applied its commit; appends repeat rows | Crash before catalog commit loses staged work unless the attached ingestor redelivers; detached mode accepts that loss | None; appends are not idempotent |
-| Prometheus Exposition | Redelivery after a lost upstream ACK or attached sibling failure increments a counter again (gauges overwrite with the latest value) | Process crash or teardown clears in-memory series on that node; detached mode does not hold upstream ACKs | Gauges overwrite the series value; counters are additive |
+| Prometheus Exposition | Redelivery after a lost upstream ACK or attached sibling failure increments a counter again (gauges overwrite with the latest value); rows replayed after owner failover are counted on the new owner only | In-memory series are cleared on owner failover, node drain, `ALTER`, `DROP`, and domain `STOP`/`START` (counters reset to zero); detached mode does not hold upstream ACKs | Gauges overwrite the series value; counters are additive |
 
 The [publishing-mode table](#publishing-modes) names each transport's exact completion point.
 `ATTACHED` waits only for that declared point and cannot make an earlier `NO ACK` boundary durable.
