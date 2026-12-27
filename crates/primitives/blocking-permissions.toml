@@ -127,7 +127,7 @@ reason = "The CLI is not a node and has no executor; its printer blocks on the t
 bound = "One completion at a time, only while the operator waits at the prompt: each page of suggestions is one read-only request that ends by the client's retry deadline, and a continuation the server repeats ends the completion."
 items = ["task::block_in_place"]
 owner = "The CLI's completion prompt."
-path = "crates/nervix-cli/src/main.rs"
+path = "crates/nervix-cli/src/completion.rs"
 reason = "The CLI is not a node and has no executor. Its line editor asks for completions synchronously on the thread that runs the CLI's main task and reads the terminal, so the prompt leaves the runtime's context on that thread and waits there for one completion request while the runtime's workers keep the session running."
 
 [[permission]]
