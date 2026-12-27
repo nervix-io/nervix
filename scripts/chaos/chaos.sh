@@ -32,7 +32,7 @@ Usage:
   just chaos run node-file-failure --image IMAGE [--records N]
   just chaos run endpoints --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N]
   just chaos run binding-endpoints --image IMAGE --binding-image IMAGE [--nodes 1|3] [--fault FAULT]
-  just chaos run lifetimes --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N]
+  just chaos run lifetimes --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N] [--fill-data]
   just chaos run domain-time --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N]
   just chaos run graceful-stop --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-intake --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -246,6 +246,8 @@ lifetimes  Interleaved branches through a junction that waits for materialized s
            force-flushed by an alteration; an emitter recovering from a missing topic; then one fault
            faults: none (default), owner-crash, owner-partition, cluster-restart
            topologies: one-node (--nodes 1: none, cluster-restart), three-node (--nodes 3, default)
+           --fill-data with --fault owner-crash also fills the node of the ingestors before the
+           crash and holds it full through it: its sources wait for room, then read on
 domain-time  A paced domain's clock, authority and logical deadlines followed by independent
              observers through faults of every voter in turn
              faults: none (default), voter-crash, voter-pause, voter-partition, voter-stop,

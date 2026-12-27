@@ -94,6 +94,9 @@ Options:
   --inspect-state        Read every state inspection family of the stateful graph, beside a
                          reorderer and a correlator, before, during and after a three-node
                          owner-crash, and judge the owner and origin each report names.
+  --fill-data            Give the node of the lifetimes ingestors a small Data, fill it before a
+                         three-node owner-crash and hold it full through the fault, so its sources
+                         wait for room, then require them to read again.
   --profile NAME         degraded-links profile: all, delay, jitter, random-loss,
                          burst-loss, rate-limit, combined (default: ${degradation_profile}).
   --load-interval-ms N   Fixed producer interval, 100..5000 (default: ${load_interval_ms}).
@@ -344,6 +347,9 @@ alteration_replaces_set=false
 kept_records_session=persistent
 kept_records_session_set=false
 inspect_state=false
+fill_data=false
+# The Data of the node a --fill-data run fills, in bytes.
+fill_data_bytes=1048576
 fault_option_set=false
 degradation_profile=all
 degradation_option_set=false
@@ -634,6 +640,10 @@ while [[ "$#" -gt 0 ]]; do
             ;;
         --inspect-state)
             inspect_state=true
+            shift
+            ;;
+        --fill-data)
+            fill_data=true
             shift
             ;;
         --profile | --load-interval-ms | --baseline-seconds | --degrade-seconds | --drain-seconds | --max-backlog | --min-throughput-pct)
@@ -1083,6 +1093,13 @@ if [[ "${inspect_state}" == true ]]; then
     [[ "${scenario}" == stateful ]] || setup_error '--inspect-state applies only to stateful'
     [[ "${node_count}" == 3 && "${fault}" == owner-crash ]] \
         || setup_error '--inspect-state requires --nodes 3 and --fault owner-crash'
+fi
+# The filled node keeps its sources waiting while the owner of the state is down, so it must be
+# another node than the crashed one.
+if [[ "${fill_data}" == true ]]; then
+    [[ "${scenario}" == lifetimes ]] || setup_error '--fill-data applies only to lifetimes'
+    [[ "${node_count}" == 3 && "${fault}" == owner-crash ]] \
+        || setup_error '--fill-data requires --nodes 3 and --fault owner-crash'
 fi
 if [[ "${scenario}" == pause-resume && "${outage_option_set}" == true ]]; then
     setup_error 'pause-resume selects its own finite durations; --outage-seconds is for crash scenarios'
@@ -1577,11 +1594,11 @@ if [[ "${scenario}" == restore-fault && "${fault}" == reclamation-owner-crash ]]
     export CHAOS_COMMAND_RETRY_VALIDITY=3m
 fi
 # Each node of a node-settings scenario starts with the settings its own directory names: none, the
-# deployment's own, until the scenario chooses others for one of its processes. The node reads its
-# directory through a read-only mount, so the directory and its file are readable by the image's
-# user.
+# deployment's own, until the scenario chooses others for one of its processes. So does each node of
+# a run that fills one of them. The node reads its directory through a read-only mount, so the
+# directory and its file are readable by the image's user.
 node_launch_dir=""
-if [[ "${node_settings_scenario}" == true ]]; then
+if [[ "${node_settings_scenario}" == true || "${fill_data}" == true ]]; then
     node_launch_dir="${artifact_dir}/node-launch"
     for launch_number in 1 2 3; do
         mkdir -p "${node_launch_dir}/nervix-${launch_number}"
@@ -1597,6 +1614,24 @@ if [[ "${node_settings_scenario}" == true ]]; then
             printf 'NERVIX_RUNTIME_BRANCH_EXPIRATION_SCAN=20s\n' \
                 >"${node_launch_dir}/nervix-${launch_number}/settings.env"
         done
+    fi
+    if [[ "${fill_data}" == true ]]; then
+        # The lifetimes ingestors run on the first node that is not the state owner, which is nervix-1
+        # unless the run places the state there. That node gets a small Data. The largest delivery
+        # between nodes, the largest request body and a connection's read buffer must fit into it, so
+        # they get smaller too.
+        launch_number=1
+        if [[ "${fault_node}" == node-1 ]]; then
+            launch_number=2
+        fi
+        printf '%s\n' \
+            "NERVIX_EXECUTION_DATA_MEMORY_BYTES=${fill_data_bytes}" \
+            NERVIX_EXECUTION_RELAY_ENCODED_BYTES=192KiB \
+            NERVIX_EXECUTION_RELAY_DECODED_BYTES=192KiB \
+            NERVIX_EXECUTION_RELAY_SCRATCH_BYTES=96KiB \
+            NERVIX_ENDPOINT_HTTP_MAX_REQUEST_BODY_BYTES=64KiB \
+            NERVIX_PUBLIC_LISTENER_HTTP1_BUFFER_BYTES=8KiB \
+            >"${node_launch_dir}/nervix-${launch_number}/settings.env"
     fi
     export CHAOS_NODE_LAUNCH_DIR="${node_launch_dir}"
 fi
@@ -1873,7 +1908,7 @@ elif [[ "${scenario}" == credential-renewal ]]; then
     # listener presents.
     compose_args+=(--profile events --profile credential-renewal)
 fi
-if [[ "${node_settings_scenario}" == true ]]; then
+if [[ -n "${node_launch_dir}" ]]; then
     compose_args+=(--file "${script_dir}/compose.node-settings.yaml")
 fi
 if [[ "${scenario}" == acknowledgements ]]; then
@@ -2543,6 +2578,9 @@ finish() {
             fi
             if [[ "${inspect_state}" == true ]]; then
                 reproducer+=' --inspect-state'
+            fi
+            if [[ "${fill_data}" == true ]]; then
+                reproducer+=' --fill-data'
             fi
         elif [[ "${scenario}" == database-failure ]]; then
             # The deployment fixes the node and its volume; an expected failure is part of the
@@ -3720,6 +3758,9 @@ elif [[ "${scenario}" == lifetimes ]]; then
         chaos_life_expiring_profile_input chaos_life_late_input chaos_life_flush_input chaos_life_pool_input
         chaos_life_enriched_output chaos_life_generated_output chaos_life_window_output
         chaos_life_rotating_output chaos_life_buffered_output chaos_life_expiring_output)
+    if [[ "${fill_data}" == true ]]; then
+        scenario_topics+=(chaos_life_fill_input)
+    fi
 elif [[ "${scenario}" == domain-time ]]; then
     scenario_topics=(chaos_paced_input chaos_paced_output)
 elif [[ "${scenario}" == graceful-stop ]]; then
@@ -3908,6 +3949,13 @@ if [[ "${scenario}" == lifetimes ]]; then
          CREATE TABLE chaos_life_pool_second (event_id text PRIMARY KEY, sequence bigint NOT NULL);' \
         </dev/null >"${artifact_dir}/public/create-postgres-tables.txt" 2>&1 \
         || setup_error 'the pooled tables could not be created'
+    if [[ "${fill_data}" == true ]]; then
+        # Without a key, so a record written twice shows as two rows.
+        compose exec -T postgres psql -U postgres -h 127.0.0.1 -v ON_ERROR_STOP=1 -q -c \
+            'CREATE TABLE chaos_life_fill (event_id text NOT NULL, sequence bigint NOT NULL, content text NOT NULL);' \
+            </dev/null >>"${artifact_dir}/public/create-postgres-tables.txt" 2>&1 \
+            || setup_error 'the fill table could not be created'
+    fi
 fi
 
 phase "Nervix startup"
@@ -4082,6 +4130,11 @@ fi
 if [[ "${scenario}" == lifetimes ]]; then
     domain_cli_command "$(<"${script_dir}/fixtures/lifetimes.plexus")" \
         >"${artifact_dir}/public/configure-lifetimes-plexus.txt" 2>&1
+    update_manifest '.fixtures.fill_data = $fill' --argjson fill "${fill_data}"
+    if [[ "${fill_data}" == true ]]; then
+        domain_cli_command "$(<"${script_dir}/fixtures/lifetimes-fill.plexus")" \
+            >"${artifact_dir}/public/configure-lifetimes-fill-plexus.txt" 2>&1
+    fi
 fi
 if [[ "${backup_state_graph}" == true ]]; then
     domain_cli_command "$(<"${script_dir}/fixtures/backup-state.plexus")" \
