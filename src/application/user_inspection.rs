@@ -16,6 +16,8 @@
     )
 )]
 
+use error_stack::Report;
+use meticulous::ResultExt as _;
 use nervix_client_wire::{
     CommandDisposition as WireCommandDisposition, CommandOutcome as WireCommandOutcome,
     OutcomeOrigin, Reply, ReplyBody, ReplyDelivery, RequestId, SessionLimits, WireEncodeError,
@@ -48,7 +50,7 @@ const DIRECTORY_PAGE_PROBE_OVERHEAD_BYTES: usize = 512;
 
 fn probe_reference() -> CommandExecutionReference {
     CommandExecutionReference::parse("018bcfe5-6800-7000-8000-000000000000")
-        .unwrap_or_else(|_| unreachable!("static UUIDv7 literal is valid"))
+        .assured("static UUIDv7 literal is valid")
 }
 
 fn completed_user_inspection(
@@ -82,7 +84,7 @@ fn probe_encode(
     inspection: &UserInspection,
     format: InspectionFormat,
     limits: &SessionLimits,
-) -> Result<ReplyDelivery, WireEncodeError> {
+) -> Result<ReplyDelivery, Report<WireEncodeError>> {
     let outcome = WireCommandOutcome {
         execution_reference: probe_reference(),
         origin: OutcomeOrigin::Executed,
@@ -111,9 +113,7 @@ fn probe_encode(
         request_id: RequestId::new(std::num::NonZeroU64::MIN),
         body: ReplyBody::Command(Box::new(outcome)),
     };
-    reply
-        .encode(limits)
-        .map_err(|report| report.current_context().clone())
+    reply.encode(limits)
 }
 
 fn fits_single_directory_page(
@@ -124,9 +124,12 @@ fn fits_single_directory_page(
     let inspection = UserInspection::Directory(page.clone());
     match probe_encode(&inspection, format, limits) {
         Ok(ReplyDelivery::Frame(frame)) => {
-            let max_frame = limits
+            let Some(max_frame) = limits
                 .frame_bytes()
-                .saturating_sub(DIRECTORY_PAGE_PROBE_OVERHEAD_BYTES);
+                .checked_sub(DIRECTORY_PAGE_PROBE_OVERHEAD_BYTES)
+            else {
+                return false;
+            };
             frame.bytes().len() <= max_frame
         }
         Ok(ReplyDelivery::Transfer(_)) => page.users().len() <= 1,
@@ -144,11 +147,15 @@ fn fit_directory_page(
     }
     if page.users().len() <= 1 {
         let inspection = UserInspection::Directory(page.clone());
-        return probe_encode(&inspection, format, limits).ok().map(|_| page);
+        return if probe_encode(&inspection, format, limits).is_ok() {
+            Some(page)
+        } else {
+            None
+        };
     }
     // Binary search for the largest non-empty prefix that fits within the session frame bound.
     let mut low = 1usize;
-    let mut high = page.users().len().saturating_sub(1);
+    let mut high = page.users().len() - 1;
     let mut best: Option<UserDirectoryPage> = None;
     while low <= high {
         let mid = low + (high - low) / 2;
@@ -156,12 +163,15 @@ fn fit_directory_page(
             && fits_single_directory_page(&candidate, format, limits)
         {
             best = Some(candidate);
-            low = mid.saturating_add(1);
+            let Some(next_low) = mid.checked_add(1) else {
+                break;
+            };
+            low = next_low;
         } else {
             if mid == 1 {
                 break;
             }
-            high = mid.saturating_sub(1);
+            high = mid - 1;
         }
     }
     if best.is_some() {
@@ -170,9 +180,11 @@ fn fit_directory_page(
     // Fall back to a single-entry transfer if transfer_bytes > frame_bytes.
     let single = page.truncated(1)?;
     let inspection = UserInspection::Directory(single.clone());
-    probe_encode(&inspection, format, limits)
-        .ok()
-        .map(|_| single)
+    if probe_encode(&inspection, format, limits).is_ok() {
+        Some(single)
+    } else {
+        None
+    }
 }
 
 fn fits_whole_inspection(
@@ -311,7 +323,7 @@ impl SessionServiceImpl {
 mod tests {
     use std::num::{NonZeroU64, NonZeroUsize};
 
-    use meticulous::{OptionExt as _, ResultExt as _};
+    use meticulous::OptionExt as _;
     use nervix_client_wire::SessionLimitSettings;
     use nervix_models::{
         ClusterParameterValues, EntityLabelLimits, EntityLabelPolicy, EntityLabels,

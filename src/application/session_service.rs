@@ -539,6 +539,37 @@ struct CompletionSnapshot<'a> {
 }
 
 impl CompletionSnapshot<'_> {
+    fn resolve_cluster_reference(
+        &self,
+        reference: &SemanticReference,
+        prefix: &str,
+    ) -> Option<Vec<String>> {
+        match reference {
+            SemanticReference::Domain => Some(
+                self.domains
+                    .iter()
+                    .filter(|domain| domain.as_str().starts_with(prefix))
+                    .map(ToString::to_string)
+                    .collect(),
+            ),
+            SemanticReference::User => Some(
+                self.users
+                    .iter()
+                    .filter(|user| user.as_str().starts_with(prefix))
+                    .map(|user| user.as_str().to_string())
+                    .collect(),
+            ),
+            SemanticReference::SessionSubscription => Some(
+                self.subscriptions
+                    .iter()
+                    .filter(|name| name.starts_with(prefix))
+                    .cloned()
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
     fn resolve(
         &self,
         reference: SemanticReference,
@@ -547,29 +578,8 @@ impl CompletionSnapshot<'_> {
         rebound_resource: Option<&ResourceName>,
     ) -> Vec<String> {
         let prefix = prefix.to_ascii_lowercase();
-        if reference == SemanticReference::Domain {
-            return self
-                .domains
-                .iter()
-                .filter(|domain| domain.as_str().starts_with(&prefix))
-                .map(ToString::to_string)
-                .collect();
-        }
-        if reference == SemanticReference::User {
-            return self
-                .users
-                .iter()
-                .filter(|user| user.as_str().starts_with(&prefix))
-                .map(|user| user.as_str().to_string())
-                .collect();
-        }
-        if reference == SemanticReference::SessionSubscription {
-            return self
-                .subscriptions
-                .iter()
-                .filter(|name| name.starts_with(&prefix))
-                .cloned()
-                .collect();
+        if let Some(cluster_matches) = self.resolve_cluster_reference(&reference, &prefix) {
+            return cluster_matches;
         }
         let Some(domain) = self.domain else {
             return Vec::new();

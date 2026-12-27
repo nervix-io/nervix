@@ -49,11 +49,10 @@ fn revision(state: &StateMachineData) -> u64 {
 fn label_policy(
     state: &StateMachineData,
 ) -> Result<EntityLabelPolicy, Report<UserDirectoryReadError>> {
-    state
-        .parameters
-        .as_ref()
-        .map(EntityLabelPolicy::from)
-        .ok_or_else(|| Report::new(UserDirectoryReadError::PolicyUnavailable))
+    let Some(parameters) = state.parameters.as_ref() else {
+        return Err(Report::new(UserDirectoryReadError::PolicyUnavailable));
+    };
+    Ok(EntityLabelPolicy::from(parameters))
 }
 
 /// Captures one keyset-paged slice of the committed user directory strictly after `after` at one
@@ -73,12 +72,11 @@ fn inspect_user_directory_page(
     after: Option<&UserName>,
     max_entries: usize,
 ) -> Result<UserDirectoryPage, Report<UserDirectoryReadError>> {
-    let take_count = max_entries.saturating_add(1);
     let mut users = Vec::with_capacity(max_entries.min(state.users.len()));
     let mut has_more = false;
     match after {
         Some(cursor) => {
-            for (name, _record) in state.users.range_after(cursor).take(take_count) {
+            for (name, _record) in state.users.range_after(cursor) {
                 if users.len() == max_entries {
                     has_more = true;
                     break;
@@ -90,7 +88,7 @@ fn inspect_user_directory_page(
             }
         }
         None => {
-            for (name, _record) in state.users.iter().take(take_count) {
+            for (name, _record) in state.users.iter() {
                 if users.len() == max_entries {
                     has_more = true;
                     break;

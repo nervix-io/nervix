@@ -1478,18 +1478,13 @@ async fn serve_command(
     let Ok(response) = processed else {
         return None;
     };
-    let state_format = response
-        .result
-        .state
-        .as_ref()
-        .map(|state| state.format)
-        .or_else(|| {
-            response
-                .result
-                .user_inspection
-                .as_ref()
-                .map(|inspection| inspection.format)
-        });
+    let state_format = if let Some(state) = response.result.state.as_ref() {
+        Some(state.format)
+    } else if let Some(inspection) = response.result.user_inspection.as_ref() {
+        Some(inspection.format)
+    } else {
+        None
+    };
     let outcome = command_outcome(execution_reference, response);
     #[cfg(not(feature = "testing"))]
     let body = ReplyBody::Command(Box::new(outcome));
