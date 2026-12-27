@@ -78,7 +78,7 @@ Feature: The records a correlator holds survive the loss of its server
           SET tenant = left.tenant, order_id = left.order_id, item = left.item, amount = right.amount
           FLUSH IMMEDIATE;
       CREATE HTTP CLIENT shop_api CONFIG {
-        'endpoint' = '{{http_receiver.shop}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.shop}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER paid_orders_output FROM paid_orders
         TO shop_api METHOD 'POST' PATH '/paid'
@@ -256,7 +256,7 @@ Feature: The records a correlator holds survive the loss of its server
             percent = relay_state.discounts.percent
           FLUSH IMMEDIATE;
       CREATE HTTP CLIENT shop_api CONFIG {
-        'endpoint' = '{{http_receiver.shop}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.shop}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER paid_orders_output FROM paid_orders
         TO shop_api METHOD 'POST' PATH '/paid'
@@ -390,7 +390,7 @@ Feature: The records a correlator holds survive the loss of its server
           SET tenant = left.tenant, order_id = left.order_id, item = left.item, amount = right.amount
           FLUSH IMMEDIATE;
       CREATE HTTP CLIENT shop_api CONFIG {
-        'endpoint' = '{{http_receiver.shop}}', 'timeout_ms' = 60000
+        endpoint = '{{http_receiver.shop}}', timeout_ms = 60000
       };
       CREATE HTTP REQUEST EMITTER paid_orders_output FROM paid_orders
         TO shop_api METHOD 'POST' PATH '/paid'
