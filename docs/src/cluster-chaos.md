@@ -7951,6 +7951,7 @@ The `smoke` suite runs in seven shards:
 | 1 | `leader-crash-3` | `leader-crash --nodes 3` | 7 |
 | 1 | `partition-follower` | `partition-recovery --case follower` | 9 |
 | 1 | `credential-renewal` | `credential-renewal` | 8 |
+| 1 | `repartition-holder-crash-after-claim` | `repartition --fault holder-crash-after-claim` | 20 |
 | 2 | `endpoints-1` | `endpoints --nodes 1` | 10 |
 | 2 | `cbor-decimal-1` | `cbor-decimal --nodes 1 --records 15` | 6 |
 | 2 | `endpoints-3-owner-crash` | `endpoints --nodes 3 --fault owner-crash` | 12 |
@@ -8328,8 +8329,10 @@ A few soak entries need explanation:
   8 with 12 minutes. On a developer worker, runs against the image of the base revision took under
   four minutes without the verifier self-check, which a suite runs once for every entry. The first
   runs on the CI worker against the image of the fix measure it again.
-- **The repartition entries.** The [repartition](#repartition) runs join smoke shard 4 and soak
+- **The repartition entries.** The [repartition](#repartition) runs join smoke shards 1 and 4 and soak
   shards 12, 13 and 15 to 18 with about two and a half times their duration.
+  `repartition-holder-crash-after-claim` keeps the promoted-holder regression in smoke shard 1
+  with a 20-minute budget estimated from the other holder crash until its first CI measurement.
   `repartition-holder-crash` first took 7 minutes 58 seconds on the CI worker, so it has 20
   minutes. On a developer worker, where it took 3 percent less, `repartition-inherited-holder-crash`
   took as long and has 20 minutes, `repartition-group-claimant-crash` and
