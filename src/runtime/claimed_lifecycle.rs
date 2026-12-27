@@ -69,14 +69,17 @@ mod tests;
 /// of them.
 ///
 /// Its replicas go on from a save that a claim waits for: they take the claimed key's state only
-/// once a lifecycle names the key. They do not go on from one that only forgets wait for. The units
-/// that took the keys over have them on every replica of their own before they ask, so nothing
-/// waits for this unit's replicas to drop them, and they do so with its periodic snapshot.
+/// once a lifecycle names the key. A settled forget also offers its removal promptly, once the
+/// claimant's replicas have the key. An older input's forget is stored locally first and offered
+/// only after settlement or with the periodic snapshot.
 pub(super) struct ClaimedLifecycle {
     stored: StoredRevisions,
     /// Whether a claim or a forget began to wait since the last save for them started, so the unit
     /// starts another.
     save_due: bool,
+    /// A settled forget needs an offer even if this unit already lacks the key locally, because
+    /// an assigned replica may still hold the preceding lifecycle.
+    offer_due: bool,
     /// The newest revision a claim waits for, until a stored lifecycle covers it.
     claimed: Option<u64>,
     /// The revision that names the newest installed key no input waits for, until a stored one
@@ -90,6 +93,7 @@ impl ClaimedLifecycle {
         Self {
             stored: StoredRevisions::new(),
             save_due: false,
+            offer_due: false,
             claimed: None,
             unawaited: None,
         }
@@ -124,7 +128,8 @@ impl ClaimedLifecycle {
 
     /// Makes a forget, whose key the unit's lifecycle no longer names since `revision`, wait until a
     /// lifecycle of that revision or a newer one is stored.
-    pub(super) fn await_forget(&mut self, revision: u64) -> StoredRevision {
+    pub(super) fn await_forget(&mut self, revision: u64, offer: bool) -> StoredRevision {
+        self.offer_due |= offer;
         self.await_stored(revision)
     }
 
@@ -154,7 +159,7 @@ impl ClaimedLifecycle {
         if self.claimed.is_some_and(|claimed| claimed <= revision) {
             self.claimed = None;
         }
-        if !self.stored.is_awaited() {
+        if !self.stored.is_awaited() && !self.offer_due {
             self.save_due = false;
         }
     }
@@ -165,7 +170,8 @@ impl ClaimedLifecycle {
         if !std::mem::take(&mut self.save_due) {
             return None;
         }
-        if self.awaits_claim() {
+        let offer_due = std::mem::take(&mut self.offer_due);
+        if self.awaits_claim() || offer_due {
             return Some(LifecycleReach::Replicas);
         }
         Some(LifecycleReach::Node)
@@ -180,7 +186,7 @@ impl ClaimedLifecycle {
 /// than the store's would keep the store from taking the unit's next lifecycles. It announces
 /// nothing to the unit's replicas: the unit's periodic snapshot and its paced offers do, on their
 /// own cadence. Until then a replica that asks gets the lifecycle this node held for the replicas
-/// before, unless a claim waits for the save.
+/// before, unless a claim or settled forget requires an immediate offer.
 #[derive(Default)]
 pub(super) struct ClaimedLifecycleSave {
     running: Option<RunningSave>,

@@ -202,7 +202,7 @@ impl AskedHolder {
     /// stays without an answer.
     async fn next_forget(&mut self) -> (BranchKey, HolderReply<StoredRevision>) {
         loop {
-            if let (key, HolderStep::Forget(reply)) = self.next_step().await {
+            if let (key, HolderStep::Forget { reply, .. }) = self.next_step().await {
                 return (key, reply);
             }
         }

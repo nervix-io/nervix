@@ -3,9 +3,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Tests of the list a replica gets when it asks for one: a list saved for an installed
-//!   claim at once, and a list saved only to confirm forgets not before the unit's next regular
-//!   snapshot, also where it is too large for a save beside the unit's loop and where the unit
-//!   starts again in between.
+//!   claim at once, a settled forget promptly when every removed key's claimant is replicated,
+//!   and an older input's forget at the unit's next regular snapshot.
 //! - **Depends on.** The driven moves and the running holder of the forget tests, the production
 //!   saves, and the answer of the unit's node to a replica's question.
 //! - **Must not know.** What a replica does with a list, or how an offer of one travels between
@@ -81,9 +80,10 @@ impl DrivenClaims<'_> {
 }
 
 /// An older record may resume after a local save, before the claimant's replicas have the
-/// branch. Neither that save nor a later settlement request brings the removal offer forward.
+/// branch. Its local save makes no offer; the later settlement makes one after the claimant's
+/// replicas have the branch.
 #[nervix_primitives::test]
-async fn older_input_does_not_promptly_offer_a_processor_removal() {
+async fn an_older_input_offers_a_processor_removal_after_its_claim_settles() {
     let holder = Holder::start(SNAPSHOTS_LATER).await;
     let [beta, zeta, gamma] = ["beta", "zeta", "gamma"].map(tenant);
     let before = holder.unit.list_for_replica(None).await;
@@ -114,14 +114,12 @@ async fn older_input_does_not_promptly_offer_a_processor_removal() {
         answer_of(settlement).await,
         Ok(PartitionTransitionAnswer::Forgotten)
     );
-    assert_eq!(
-        holder
-            .unit
-            .list_for_replica(before.as_ref().map(|offered| offered.revision))
-            .await,
-        None,
-        "settlement waits for the periodic offer without bringing it forward"
-    );
+    let offered = holder
+        .unit
+        .list_for_replica(before.as_ref().map(|offered| offered.revision))
+        .await
+        .expect("settlement offers a safe removal before the periodic snapshot");
+    assert_eq!(Some(offered.branches), named_branches(&[&zeta, &gamma]));
     holder.processor.stop().await;
 }
 
@@ -164,8 +162,8 @@ async fn settling_another_key_does_not_promptly_offer_an_older_records_processor
 /// A replica drops its copy of a key's state with the first list that no longer names the key. The
 /// unit that took the key over has the state on every replica of its own before it asks for the
 /// forget, so nothing waits for the holder's replicas to drop theirs. The list a holder saves to
-/// confirm its forgets therefore stays with the holder's node, and the replicas hear of it with the
-/// holder's next regular snapshot.
+/// confirm an older input's forget stays with the holder's node until its claimant is replicated,
+/// and the replicas otherwise hear of it with the holder's next regular snapshot.
 #[nervix_primitives::test]
 async fn replicas_hear_of_a_forgotten_key_with_the_holders_next_regular_snapshot() {
     let unit = RepartitionedUnit::holder(SNAPSHOTS_LATER);
@@ -187,7 +185,12 @@ async fn replicas_hear_of_a_forgotten_key_with_the_holders_next_regular_snapshot
     );
 
     for (forgotten, left) in [(&beta, vec![&zeta, &gamma]), (&zeta, vec![&gamma])] {
-        let stored = holder.forget(forgotten).await;
+        let stored = holder
+            .forget_with_confirmation(
+                forgotten,
+                nervix_interconnect::PartitionForgetConfirmation::Stored,
+            )
+            .await;
         holder.store_owed();
         holder.saved().await;
         assert_eq!(unit.stored(), named_branches(&left));
@@ -273,7 +276,15 @@ async fn a_list_too_large_for_its_own_save_brings_the_snapshot_forward_only_for_
     let holding = RepartitionedUnit::holder(SNAPSHOTS_LATER);
     let restored = holding.restored_branches(&[(&beta, 1), (&gamma, 4)]).await;
     let mut holder = DrivenClaims::begin(&holding, restored);
-    let mut forgotten = std::pin::pin!(holder.forget(&beta).await.reached());
+    let mut forgotten = std::pin::pin!(
+        holder
+            .forget_with_confirmation(
+                &beta,
+                nervix_interconnect::PartitionForgetConfirmation::Stored,
+            )
+            .await
+            .reached()
+    );
     holder.store_owed();
     // The save ends before it has begun to write, and the unit learns why.
     holder.save = ClaimedLifecycleSave::default();
@@ -322,7 +333,12 @@ async fn a_unit_that_starts_again_tells_its_replicas_of_the_list_it_goes_on_from
     restored.set_version(5);
     let mut holder = DrivenClaims::begin(&unit, restored);
     holder.snapshot(&mut 0);
-    let stored = holder.forget(&beta).await;
+    let stored = holder
+        .forget_with_confirmation(
+            &beta,
+            nervix_interconnect::PartitionForgetConfirmation::Stored,
+        )
+        .await;
     holder.store_owed();
     holder.saved().await;
     assert_eq!(stored.reached().now_or_never(), Some(true));

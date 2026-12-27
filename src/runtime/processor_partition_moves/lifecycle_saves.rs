@@ -47,9 +47,12 @@ impl ProcessorPartitionMoves {
         if save.runs() {
             return;
         }
-        let Some(mode) = self.lifecycle.take_due_save() else {
+        let Some(mut mode) = self.lifecycle.take_due_save() else {
             return;
         };
+        if self.holdings.may_offer_removals(false) {
+            mode = super::super::branch_lifecycle_state::LifecycleReach::Replicas;
+        }
         let runtime = &context.runtime_handle;
         match branch_lru_placement(runtime, &context.domain, template) {
             Ok(placement) => {
@@ -68,9 +71,9 @@ impl ProcessorPartitionMoves {
 
     /// Takes the end of the save [`Self::store_owed_lifecycle`] started, or nothing when the
     /// runtime ended it as it shut down. Returns whether the unit's own snapshot is due now, because
-    /// a claim waits for a lifecycle that is too large for a save beside the unit's loop. Where only
-    /// forgets wait for one, they wait until the snapshot falls due: it tells the unit's replicas
-    /// that the forgotten keys are gone, which is no sooner than they are to hear of it.
+    /// a claim waits for a lifecycle that is too large for a save beside the unit's loop. A
+    /// settled forget normally offers its saved removal at once; if this save is too large, the
+    /// unit's regular snapshot offers it instead.
     ///
     /// A failed save is reported and not repeated: its claims and forgets wait for the unit's next
     /// snapshot, or for whatever else stores the lifecycle before it.

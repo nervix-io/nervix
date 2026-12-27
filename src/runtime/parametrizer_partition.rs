@@ -2562,6 +2562,9 @@ impl Runtime {
         }
         let lsm = owner.registry.version();
         if lsm <= owner.last_persisted_lsm {
+            if let Some(transition) = owner.transition.as_ref() {
+                transition.stored_forgets(lsm);
+            }
             return Ok(RegistrySave::Stored);
         }
         let mut placement = self
@@ -2572,6 +2575,9 @@ impl Runtime {
         let saved = match self.persist_branch_lru_snapshot(placement, registry) {
             Ok(()) => {
                 owner.last_persisted_lsm = lsm;
+                if let Some(transition) = owner.transition.as_ref() {
+                    transition.stored_forgets(lsm);
+                }
                 RegistrySave::Stored
             }
             Err(error) => {

@@ -549,6 +549,7 @@ fn holdings(keys: impl IntoIterator<Item = BranchKey>) -> UnitHoldings {
                     key: key.clone(),
                     standing: nervix_models::InheritedCopyStanding::Retained,
                     target: KeyPartitionTarget::Known(Unit::partition(1)),
+                    status: crate::runtime::partition_holdings::HoldingStatus::Present,
                 };
                 (key.fingerprint(), misplaced)
             })

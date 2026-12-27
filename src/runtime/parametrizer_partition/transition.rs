@@ -462,6 +462,11 @@ impl OwnerTransition {
             .leave_once_replicated(registry.version(), |key| registry.contains_key(key));
     }
 
+    /// The partition's store no longer names any forgotten key at or before `revision`.
+    pub(super) fn stored_forgets(&self, revision: u64) {
+        self.holdings.observe_stored(revision);
+    }
+
     /// A saved registry without the forgotten keys reached the partition's assigned replicas.
     pub(super) fn confirmed_forgets(&mut self, revision: u64) {
         if self.holdings.observe_replicated(revision) {

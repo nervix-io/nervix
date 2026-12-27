@@ -321,17 +321,16 @@ fn a_unit_starts_one_save_for_its_claims_and_another_only_for_a_later_claim() {
     );
 }
 
-/// The unit's replicas go on from a save as long as a claim waits for one: they take the claimed
-/// key's state only once their lifecycle names it. They do not go on from a save that only forgets
-/// wait for.
+/// The unit's replicas go on from a save when a claim waits for one or a settled forget needs to
+/// remove a stale copy. An older input's forget only stores the lifecycle on this node.
 #[test]
-fn a_save_reaches_the_replicas_only_while_a_claim_waits_for_one() {
+fn a_save_reaches_the_replicas_for_a_claim_or_a_settled_forget() {
     let mut lifecycle = ClaimedLifecycle::new();
-    let first = lifecycle.await_forget(3);
+    let first = lifecycle.await_forget(3, false);
     assert_eq!(lifecycle.take_due_save(), Some(LifecycleReach::Node));
 
     let claim = lifecycle.await_claim(4);
-    let second = lifecycle.await_forget(5);
+    let second = lifecycle.await_forget(5, false);
     assert_eq!(
         lifecycle.take_due_save(),
         Some(LifecycleReach::Replicas),
@@ -342,7 +341,7 @@ fn a_save_reaches_the_replicas_only_while_a_claim_waits_for_one() {
     // the claim waits for it as well.
     lifecycle.observe_stored(3);
     assert!(lifecycle.awaits_claim());
-    let third = lifecycle.await_forget(6);
+    let third = lifecycle.await_forget(6, false);
     assert_eq!(lifecycle.take_due_save(), Some(LifecycleReach::Replicas));
     lifecycle.observe_stored(6);
     for wait in [first, claim, second, third] {
@@ -350,7 +349,7 @@ fn a_save_reaches_the_replicas_only_while_a_claim_waits_for_one() {
     }
 
     assert!(!lifecycle.awaits_claim());
-    let fourth = lifecycle.await_forget(7);
+    let fourth = lifecycle.await_forget(7, false);
     assert_eq!(
         lifecycle.take_due_save(),
         Some(LifecycleReach::Node),
@@ -358,6 +357,20 @@ fn a_save_reaches_the_replicas_only_while_a_claim_waits_for_one() {
     );
     lifecycle.observe_stored(7);
     assert_eq!(fourth.reached().now_or_never(), Some(true));
+
+    let settled = lifecycle.await_forget(8, true);
+    assert_eq!(lifecycle.take_due_save(), Some(LifecycleReach::Replicas));
+    lifecycle.observe_stored(8);
+    assert_eq!(settled.reached().now_or_never(), Some(true));
+
+    let already_absent = lifecycle.await_forget(9, true);
+    lifecycle.observe_stored(9);
+    assert_eq!(already_absent.reached().now_or_never(), Some(true));
+    assert_eq!(
+        lifecycle.take_due_save(),
+        Some(LifecycleReach::Replicas),
+        "a local save does not cancel the offer that clears an assigned replica"
+    );
 }
 
 /// The claims of a unit end with its moves, so a claim still waiting then learns that no stored

@@ -133,6 +133,7 @@ pub(super) enum RowHolderStep {
     /// state without them, and whoever asked confirms the forget only once that wait ended.
     Forget {
         keys: Vec<PartitionCatalogKey>,
+        confirmation: nervix_interconnect::PartitionForgetConfirmation,
         reply: HolderReply<StoredRevision>,
     },
 }
@@ -880,6 +881,7 @@ impl MaterializedPartitionMoves {
             Some(state.current_lsm())
         };
         if let Some(stored) = stored {
+            self.holdings.observe_stored(stored);
             self.stored.observe(stored);
         }
     }
@@ -1334,8 +1336,15 @@ impl MaterializedPartitionMoves {
                 }
                 reply.answer(confirmation);
             }
-            RowHolderStep::Forget { keys, reply } => {
-                reply.answer(self.forget_rows(runtime, state, claimant, keys).await);
+            RowHolderStep::Forget {
+                keys,
+                confirmation,
+                reply,
+            } => {
+                reply.answer(
+                    self.forget_rows(runtime, state, claimant, keys, confirmation)
+                        .await,
+                );
             }
         }
     }
@@ -1417,17 +1426,28 @@ impl MaterializedPartitionMoves {
         state: &mut MaterializedRelayStateOriginator,
         claimant: Unit,
         keys: Vec<PartitionCatalogKey>,
+        confirmation: nervix_interconnect::PartitionForgetConfirmation,
     ) -> Result<StoredRevision, RemoteOperationFailure> {
         let Some(work) = self.forgets.begin() else {
             return Err(RemoteOperationFailure::not_ready(self.operation()));
         };
-        let deleted = self.delete_rows(runtime, state, claimant, keys).await;
+        let deleted = self.delete_rows(runtime, state, claimant, &keys).await;
         drop(work);
         let revision = state.read().current_lsm();
         self.holdings
             .leave_once_replicated(revision, |key| state.read().holds_row(&Some(key.clone())));
+        if confirmation == nervix_interconnect::PartitionForgetConfirmation::Replicated {
+            self.holdings
+                .allow_removal_offer(keys.iter().map(|key| key.fingerprint));
+        }
         let stored = self.stored.wait_for(revision);
-        state.request_save(revision);
+        if self.holdings.may_offer_removals(
+            confirmation == nervix_interconnect::PartitionForgetConfirmation::Replicated,
+        ) {
+            state.request_settled_offer(revision);
+        } else {
+            state.request_save(revision);
+        }
         self.saved(runtime, state.read()).await;
         deleted.map(|()| stored)
     }
@@ -1440,11 +1460,11 @@ impl MaterializedPartitionMoves {
         runtime: &Runtime,
         state: &mut MaterializedRelayStateOriginator,
         claimant: Unit,
-        keys: Vec<PartitionCatalogKey>,
+        keys: &[PartitionCatalogKey],
     ) -> Result<(), RemoteOperationFailure> {
         for named in keys {
             nervix_primitives::task::consume_budget().await;
-            let key = BranchKey::from_remote_key(named.key).map_err(|error| {
+            let key = BranchKey::from_remote_key(named.key.clone()).map_err(|error| {
                 RemoteOperationFailure::failed(self.operation(), format!("{error:#}"))
             })?;
             self.require_moving(&key)?;
@@ -1997,7 +2017,12 @@ mod tests {
                     RelayStateCommand::PartitionKey(RowHolderRequest {
                         epoch,
                         claimant: subject.claimant,
-                        step: RowHolderStep::Forget { keys: named, reply },
+                        step: RowHolderStep::Forget {
+                            keys: named,
+                            confirmation:
+                                nervix_interconnect::PartitionForgetConfirmation::Replicated,
+                            reply,
+                        },
                     })
                 }),
             )

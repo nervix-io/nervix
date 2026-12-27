@@ -579,10 +579,12 @@ Keys then move one at a time, when they are needed:
   one does not stays scheduled as a **holding unit**, which takes no input and needs no share of
   `MAX BRANCHES` once neither the current nor the previous count schedules it.
 - Every unit that keeps state per key publishes its **key catalog**: the keys it holds that the
-  current count places in another unit, a key it gave away included until it has saved that, the
-  keys it claimed in the epoch, the claims it has in flight and the keys whose input waits in it.
-  Claimants read catalogs page by page; `DESCRIBE PARAMETRIZER` and the leader read only their
-  counts.
+  current count places in another unit, the keys it claimed in the epoch, the claims it has in
+  flight and the keys whose input waits in it. A key removed in memory stays discoverable until
+  the holder stores that removal, because a crash could still restore its earlier copy. After
+  that save it stays in the held count, but not the claimable catalog, until the committed
+  schedule's assigned replicas store the removal. Claimants read catalogs page by page;
+  `DESCRIBE PARAMETRIZER` and the leader read only their counts.
 - A **claim** moves one key's state from the unit that holds it to the unit the current count places
   it in, the first time that unit receives one of the key's records. The record waits, and so do the
   key's later records, while the holder drains the key's pending work, checkpoints its state and
@@ -600,8 +602,10 @@ Keys then move one at a time, when they are needed:
   the key over again from its former partition. An older record waiting at the holder can continue
   once that holder stores the removal locally. Settling the claim waits until the holder and its
   assigned replicas have stored it, so a promoted replica never resumes an outdated copy that
-  nobody asks for any more. Processor and relay replicas learn the removal at the holder's next
-  regular snapshot; a parametrizer partition publishes its saved branch list.
+  nobody asks for any more. A settled forget offers the removal to processor and relay replicas
+  promptly, even when the holder already removed the key locally; an older record's local-only
+  forget waits for settlement or the regular snapshot. A parametrizer partition publishes its
+  saved branch list.
   A holder that is itself being moved to another node forgets no key until that move is over.
   If the claimant already has an outdated copy of the key, it first saves the removal of that copy
   on its own node, then installs the newer copy without waiting for its replica. The former holder

@@ -1715,7 +1715,10 @@ async fn a_frozen_holder_gives_a_key_away_and_forgets_it_only_once_its_freeze_en
         "{released:?}"
     );
     let forgotten = unit
-        .answer_claimant(&processor, &beta, HolderStep::Forget)
+        .answer_claimant(&processor, &beta, |reply| HolderStep::Forget {
+            confirmation: nervix_interconnect::PartitionForgetConfirmation::Replicated,
+            reply,
+        })
         .await;
     assert!(
         matches!(forgotten, Err(RemoteOperationFailure::NotReady { .. })),
@@ -1731,7 +1734,10 @@ async fn a_frozen_holder_gives_a_key_away_and_forgets_it_only_once_its_freeze_en
         .expect("the unit publishes its holdings again once its freeze ended")
         .expect("the node keeps the registry of its units' holdings");
     let forgotten = unit
-        .answer_claimant(&processor, &beta, HolderStep::Forget)
+        .answer_claimant(&processor, &beta, |reply| HolderStep::Forget {
+            confirmation: nervix_interconnect::PartitionForgetConfirmation::Replicated,
+            reply,
+        })
         .await;
     assert!(forgotten.is_ok(), "the unit takes the forget it refused");
     let left = processor

@@ -1160,14 +1160,31 @@ impl MaterializedRelayStateOriginator {
     }
 
     /// Asks this state's checkpoint writer to save `revision` now and to offer the state's replicas
-    /// what it stored, because something waits for that offer. While the replicas have yet to hear
-    /// that the unit gave a row away, the next regular save makes the offer.
+    /// what it stored, because something waits for that offer. An unsettled row given away keeps
+    /// this request behind the regular offer.
     pub(super) fn request_offer(&self, revision: u64) {
         let awaited = CheckpointRevision::new(self.read.rows_lineage(), revision);
         self.read
             .state
             .requested_saves
             .send_if_modified(|requested| raise(&mut requested.offered, awaited));
+    }
+
+    /// Offers the saved removal once every claimant whose row it could remove has a recoverable
+    /// replica. The holder's partition-move owner establishes that condition across all pending
+    /// removals before calling this method. Request the local save and replica offer together so
+    /// the writer cannot leave the removal waiting behind its former safety guard.
+    pub(super) fn request_settled_offer(&self, revision: u64) {
+        let awaited = CheckpointRevision::new(self.read.rows_lineage(), revision);
+        self.read
+            .state
+            .requested_saves
+            .send_if_modified(|requested| {
+                let guard_cleared = requested.gave_away.take().is_some();
+                let stored_raised = raise(&mut requested.stored, awaited);
+                let offered_raised = raise(&mut requested.offered, awaited);
+                guard_cleared || stored_raised || offered_raised
+            });
     }
 
     /// Replaces only the immutable origin of an established key. Captured generations keep their
@@ -1505,7 +1522,8 @@ impl ReplicatedMaterializedRelayState {
 
     /// Notes that `revision` removed a row the unit gave away. The removal notes it before any
     /// capture can hold that revision, so the writer reads the note once it stored the capture. The
-    /// note asks for no save, so it wakes nobody.
+    /// note asks for no save, so it wakes nobody. A settled claimant can release the guard before
+    /// the regular offer.
     fn note_given_away(&self, revision: CheckpointRevision) {
         self.requested_saves.send_if_modified(|requested| {
             requested.gave_away = Some(revision);
@@ -1772,8 +1790,8 @@ struct RequestedRevisions {
     /// The newest revision something waits to see offered to the state's replicas.
     offered: CheckpointRevision,
     /// The newest revision that removed a row the unit gave away, once one did. The state's
-    /// replicas hear of it with a regular save only: the copy they keep of such a row can be the
-    /// last one beside the row's new unit, whose own replicas may still be catching up.
+    /// replicas hear of it with the regular save or after the claimant's replicas confirm their
+    /// copy: until then a holder replica can keep the last recoverable copy of the row.
     gave_away: Option<CheckpointRevision>,
 }
 

@@ -5630,10 +5630,12 @@ moment, and that one still names the claimed copy. So the unit offers them the r
 A holder that is asked to forget keys drops them in memory at once. A request that settles the
 claim is confirmed only after its own node stores a state without them **and every replica assigned
 by the committed schedule confirms that state**. An older record waiting at the holder may resume
-after the local save, before the replica confirmation, while the removed key stays published as
-held. That local-only request does not bring forward a processor or relay removal offer to the
-holder's replicas. Their periodic snapshots offer the saved removal, and the later settlement
-request waits for those replicas to confirm it. Until the replica confirmation a crash or
+after the local save, before the replica confirmation, while the removed key stays in the
+transition's held count but is no longer a claimable copy. That local-only request does not bring
+forward a processor or relay removal offer to the holder's replicas. The later settlement request
+offers the saved removal promptly once the claimant's replicas have the key; the regular snapshot
+can offer it earlier. Settlement waits for the holder's assigned replicas to confirm the removal.
+Until the replica confirmation a crash or
 promotion can bring the unit back with the keys as live branches or as rows, and the claimant asks
 again to settle the claim. After confirmation the claimant never asks again. A copy that came back
 then would keep the transition
@@ -5646,11 +5648,13 @@ Every forget waits for a stored state that leaves its keys out:
 - **A processor** waits for the next lifecycle its unit stores, through the same save that
   [installed claims](#settling-an-installed-claim) wait for. The unit's loop starts it right after
   the forget. Forgets that arrive while a save runs share the next one. The unit's periodic
-  snapshot offers the removal to its replicas.
+  snapshot offers an older input's local-only removal to its replicas; a settled removal is offered
+  promptly when no other pending removal could discard a claimant's only recoverable copy.
 - **A materialized relay** waits until the revision of its state without the rows is persisted, and
   asks the checkpoint writer to save it at once instead of at its next interval. The writer saves
   one checkpoint at a time, so all the forgets that arrive during a save share the next one,
-  however many rows move. The periodic snapshot offers the saved removal to its replicas.
+  however many rows move. A settled removal is offered promptly when it is safe to offer the
+  whole state; the periodic snapshot also offers local-only removals.
 - **A parametrizer partition** stores its registry without the branch and offers that revision to
   its replicas. Its registry is the branch list from which a promoted partition restores.
 
@@ -5665,16 +5669,17 @@ request is refused as not ready and the claimant asks again.
 A [quiesced backup](#a-quiesced-backup-keeps-the-forgets-back) that copies the holder's node keeps
 back only what the unit asks of others. A forget it was asked for is confirmed during the copy too.
 
-A key stays in the holder's published holdings until its assigned replicas confirm a stored state
-that leaves it out. So the transition lasts for as long as a crash or promotion could bring a key
-back, and a claimant that restarts while the holder waits still finds the holder in its catalog.
-This holds for the forgotten keys only. When a record shows during such a wait that another
+A removed key stays in the holder's published held count until its assigned replicas confirm a
+stored state that leaves it out. It is absent from location and catalog answers, so an older record
+cannot try to claim a copy already removed locally. The transition lasts for as long as a crash or
+promotion could bring the key back. When a record shows during such a wait that another
 inherited key goes on in the holder, that key leaves the published holdings at once. A unit that
 still found it there would take over the branch that runs the record.
 
-A holder saves the revision without its forgotten keys at once. A processor or materialized relay
-offers that revision through its regular snapshot; the parametrizer partition offers its stored
-registry. A replica
+A holder saves the revision without its forgotten keys at once. After a settled forget, a
+processor or materialized relay offers that revision to its replicas promptly if every removal
+in the offered state is safe; otherwise the later settlement of those keys or the regular
+snapshot offers it. A parametrizer partition offers its stored registry. A replica
 may keep older state bytes to support a later claim, but its current branch list or rows must not
 restore a key the holder already gave away. A holder that also claims other keys in the same
 revision still uses the usual claim rule: its own replicas must confirm the claimed copy before

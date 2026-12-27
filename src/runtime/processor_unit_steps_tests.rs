@@ -894,7 +894,16 @@ impl Holder {
         oneshot::Receiver<HolderAnswer<StoredRevision>>,
     ) {
         let (reply, answer) = HolderReply::channel();
-        (self.request(key, HolderStep::Forget(reply)), answer)
+        (
+            self.request(
+                key,
+                HolderStep::Forget {
+                    confirmation: nervix_interconnect::PartitionForgetConfirmation::Replicated,
+                    reply,
+                },
+            ),
+            answer,
+        )
     }
 
     fn request(&self, key: &Option<BranchKey>, step: HolderStep) -> HolderKeyRequest {

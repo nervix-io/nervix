@@ -117,6 +117,7 @@ pub(super) struct Released {
 /// A claimant's forget of one key whose branch ran here again.
 pub(super) struct Forgotten {
     pub(super) branch: ChangingBranch,
+    pub(super) confirmation: nervix_interconnect::PartitionForgetConfirmation,
     pub(super) response: HolderReply<StoredRevision>,
 }
 

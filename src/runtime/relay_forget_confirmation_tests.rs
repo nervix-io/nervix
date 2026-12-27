@@ -324,9 +324,10 @@ impl StoredHolder {
 }
 
 /// An older record may resume after a local save, before the claimant's replicas have the row.
-/// That save must not promptly offer the removal to the former holder's replicas.
+/// That save must not promptly offer the removal to the former holder's replicas. Once the
+/// claimant's replicas hold the row, a settlement request offers it.
 #[nervix_primitives::test]
-async fn an_older_record_saves_a_removal_without_promptly_offering_it_to_replicas() {
+async fn an_older_record_offers_a_relay_removal_after_its_claim_settles() {
     let holder = StoredHolder::start(single_worker_executor()).await;
     let before = holder.read.offered_lsm();
     let key = tenant("beta").assured("beta has a branch key");
@@ -342,6 +343,7 @@ async fn an_older_record_saves_a_removal_without_promptly_offering_it_to_replica
     assert!(!holder.read.holds_row(&Some(key.clone())));
     assert_eq!(holder.read.offered_lsm(), before);
 
+    let mut saves = holder.read.save_progress();
     let settlement = holder.forget_keys_with_confirmation(
         vec![PartitionCatalogKey::from(&key)],
         PartitionForgetConfirmation::Replicated,
@@ -350,11 +352,20 @@ async fn an_older_record_saves_a_removal_without_promptly_offering_it_to_replica
         answer_of(settlement).await,
         Ok(PartitionTransitionAnswer::Forgotten)
     );
-    assert_eq!(
-        holder.read.offered_lsm(),
-        before,
-        "settlement waits for the periodic offer without bringing it forward"
-    );
+    timeout(AT_ONCE, async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if holder.read.offered_lsm() > before {
+                break;
+            }
+            saves
+                .changed()
+                .await
+                .assured("the holder's state announces each offered revision");
+        }
+    })
+    .await
+    .assured("settlement offers a safe removal before the periodic snapshot");
 }
 
 /// One relay snapshot holds every row. Settling another key cannot promptly offer the removal of

@@ -759,6 +759,7 @@ async fn a_unit_tells_the_keys_it_claimed_from_those_it_held_before() {
             key: old.clone(),
             standing: nervix_models::InheritedCopyStanding::Retained,
             target: KeyPartitionTarget::Unknown,
+            status: crate::runtime::partition_holdings::HoldingStatus::Present,
         },
     );
     let _holdings = UnitHoldingsPublication::register(

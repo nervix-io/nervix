@@ -6,7 +6,8 @@
 //!
 //! - **Owns.** Each local unit's published holdings in its parametrizer's current epoch (every key
 //!   it holds that the current count places in another unit, with that unit, and each one it gave
-//!   away until its node has stored that; the keys it claimed; the claims it has in flight), the
+//!   away until its node and assigned replicas have stored that; the keys it claimed; the claims
+//!   it has in flight), the
 //!   registry claimants and observers read them through, the announcement of every change to it,
 //!   the catalog pages and holdings answers built from them, from when on the catalog of a
 //!   parametrizer's partition is whole, the wait of a leader's question until the units it names
@@ -92,7 +93,22 @@ pub(super) struct HeldKeyClaim<'a> {
 /// publication shares it rather than copying it.
 pub(super) type MisplacedKeys = GenericOrdMap<BranchKeyFingerprint, MisplacedKey, DefaultSharedPtr>;
 
-/// One key a unit holds outside its partition.
+/// Where a copy can still be restored while the holder forgets its key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HoldingStatus {
+    Present,
+    AwaitLocalSave { revision: u64, offer: ForgetOffer },
+    AwaitReplica { offer: ForgetOffer },
+}
+
+/// Whether offering a removal can discard a claimant's only recoverable copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ForgetOffer {
+    AwaitClaimant,
+    Ready,
+}
+
+/// One key a unit holds outside its partition, or whose removal its replicas have yet to store.
 #[derive(Debug, Clone)]
 pub(super) struct MisplacedKey {
     /// The key as the unit has it, with the origin of the last record the unit had of it.
@@ -100,9 +116,17 @@ pub(super) struct MisplacedKey {
     /// How this unit came to hold the copy in its origin's partition epoch.
     pub(super) standing: InheritedCopyStanding,
     pub(super) target: KeyPartitionTarget,
+    pub(super) status: HoldingStatus,
 }
 
 impl MisplacedKey {
+    fn is_claimable(&self) -> bool {
+        matches!(
+            self.status,
+            HoldingStatus::Present | HoldingStatus::AwaitLocalSave { .. }
+        )
+    }
+
     /// The key as the claimant's catalog names it. A key that was given for a record names where
     /// that record came from, which can be newer than what this unit had.
     fn for_claimant(&self) -> RemoteBranchKey {
@@ -123,8 +147,8 @@ pub(super) struct UnitHoldings {
     pub(super) epoch: PartitionEpochNumber,
     /// Which start of the unit's part in the transition publishes these holdings.
     pub(super) start: HolderStart,
-    /// Every key the unit holds, live or released and not yet forgotten, that the current count
-    /// places in another unit, and every such key it forgot while an assigned replica may restore it.
+    /// Every key the unit holds outside its partition and every removed key an assigned replica
+    /// may still restore. A removed key counts toward retirement but answers no claim lookup.
     #[cfg_attr(
         nervix_lint,
         expect(
@@ -156,10 +180,12 @@ impl UnitHoldings {
             Some(after) => std::ops::Bound::Excluded(after),
             None => std::ops::Bound::Unbounded,
         };
-        self.misplaced.range::<_, BranchKeyFingerprint>((
-            lower,
-            std::ops::Bound::<BranchKeyFingerprint>::Unbounded,
-        ))
+        self.misplaced
+            .range::<_, BranchKeyFingerprint>((
+                lower,
+                std::ops::Bound::<BranchKeyFingerprint>::Unbounded,
+            ))
+            .filter(|(_, entry)| entry.is_claimable())
     }
 
     /// The keys this unit's part of the transition still has to move: those it holds outside
@@ -386,7 +412,11 @@ impl PartitionHoldingsRegistry {
     ) -> bool {
         match self.get(unit) {
             Some(holdings) => {
-                holdings.epoch == epoch && holdings.misplaced.contains_key(fingerprint)
+                holdings.epoch == epoch
+                    && holdings
+                        .misplaced
+                        .get(fingerprint)
+                        .is_some_and(MisplacedKey::is_claimable)
             }
             None => false,
         }
@@ -502,6 +532,116 @@ impl UnitHoldingsPublication {
     /// The keys the unit publishes now as held outside their partition.
     fn misplaced(&self) -> MisplacedKeys {
         self.published.load().misplaced.clone()
+    }
+
+    /// Keep a forgotten key discoverable until its local removal is stored, then count it until
+    /// the assigned replicas confirm the removal.
+    fn mark_pending(&self, revision: u64, keys: &[BranchKeyFingerprint]) {
+        if keys.is_empty() {
+            return;
+        }
+        let mut holdings = UnitHoldings::clone(&self.published.load());
+        for key in keys {
+            let entry = holdings
+                .misplaced
+                .get_mut(key)
+                .assured("a key remains published until its holder forgets it");
+            entry.status = HoldingStatus::AwaitLocalSave {
+                revision,
+                offer: ForgetOffer::AwaitClaimant,
+            };
+        }
+        self.publish(holdings);
+    }
+
+    /// Once the local store lacks a key, a claimant must not try to take that copy. Its replicas
+    /// may still restore the key, so it continues to count toward transition retirement.
+    fn observe_stored(&self, revision: u64) {
+        let mut holdings = UnitHoldings::clone(&self.published.load());
+        let mut changed = false;
+        for (_, entry) in holdings.misplaced.iter_mut() {
+            if let HoldingStatus::AwaitLocalSave {
+                revision: pending,
+                offer,
+            } = entry.status
+                && pending <= revision
+            {
+                entry.status = HoldingStatus::AwaitReplica { offer };
+                changed = true;
+            }
+        }
+        if changed {
+            self.publish(holdings);
+        }
+    }
+
+    /// A claimant's replicas now hold these keys, so their removal may be offered promptly.
+    fn allow_removal_offer(&self, keys: impl IntoIterator<Item = BranchKeyFingerprint>) {
+        let mut holdings = UnitHoldings::clone(&self.published.load());
+        let mut changed = false;
+        for key in keys {
+            let Some(entry) = holdings.misplaced.get_mut(&key) else {
+                continue;
+            };
+            match entry.status {
+                HoldingStatus::AwaitLocalSave {
+                    revision,
+                    offer: ForgetOffer::AwaitClaimant,
+                } => {
+                    entry.status = HoldingStatus::AwaitLocalSave {
+                        revision,
+                        offer: ForgetOffer::Ready,
+                    };
+                    changed = true;
+                }
+                HoldingStatus::AwaitReplica {
+                    offer: ForgetOffer::AwaitClaimant,
+                } => {
+                    entry.status = HoldingStatus::AwaitReplica {
+                        offer: ForgetOffer::Ready,
+                    };
+                    changed = true;
+                }
+                HoldingStatus::Present
+                | HoldingStatus::AwaitLocalSave {
+                    offer: ForgetOffer::Ready,
+                    ..
+                }
+                | HoldingStatus::AwaitReplica {
+                    offer: ForgetOffer::Ready,
+                } => {}
+            }
+        }
+        if changed {
+            self.publish(holdings);
+        }
+    }
+
+    /// A full-state offer may remove several keys at once, so every pending removal must be safe.
+    /// A settled request may need a new offer even when this copy already lacks its key: an
+    /// assigned replica can still hold the older state until it receives that offer.
+    fn may_offer_removals(&self, settled_request: bool) -> bool {
+        let mut pending = settled_request;
+        for entry in self.published.load().misplaced.values() {
+            match entry.status {
+                HoldingStatus::Present => {}
+                HoldingStatus::AwaitLocalSave {
+                    offer: ForgetOffer::Ready,
+                    ..
+                }
+                | HoldingStatus::AwaitReplica {
+                    offer: ForgetOffer::Ready,
+                } => pending = true,
+                HoldingStatus::AwaitLocalSave {
+                    offer: ForgetOffer::AwaitClaimant,
+                    ..
+                }
+                | HoldingStatus::AwaitReplica {
+                    offer: ForgetOffer::AwaitClaimant,
+                } => return false,
+            }
+        }
+        pending
     }
 
     /// Ends the publication of `key` alone.
@@ -709,6 +849,7 @@ impl HoldingsTracker {
                         key: concrete.clone(),
                         standing,
                         target,
+                        status: HoldingStatus::Present,
                     },
                 );
             }
@@ -793,6 +934,7 @@ impl HoldingsTracker {
                 key: key.clone(),
                 standing,
                 target: KeyPartitionTarget::Unknown,
+                status: HoldingStatus::Present,
             },
         );
     }
@@ -829,8 +971,8 @@ impl HoldingsTracker {
             && (held_outside || self.publication.misplaced().contains_key(&fingerprint))
         {
             self.publication.withdraw(&fingerprint);
-            // Every live key remains published while a forgotten key waits for replicas. Once
-            // both maps have the same size, no forgotten key remains in the publication.
+            // Every live key stays published, while pending removals add entries to the
+            // publication. Equal lengths mean no removal still waits for a replica.
             if self.publication.misplaced().len() == self.misplaced.len() {
                 self.unreplicated = None;
             }
@@ -942,6 +1084,19 @@ impl HoldingsTracker {
                                    which it holds exclusively")
     )]
     pub(super) fn retain(&mut self, holds: impl Fn(&BranchKey) -> bool) -> bool {
+        let gone = self.take_missing(holds);
+        // Ordinary removals leave the publication even while another key waits for replicas.
+        if self.unreplicated.is_some() {
+            self.publication.withdraw_removed(&gone);
+        }
+        !gone.is_empty() && self.unreplicated.is_none()
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the predicate reads only this owner's branch registry")
+    )]
+    fn take_missing(&mut self, holds: impl Fn(&BranchKey) -> bool) -> Vec<BranchKeyFingerprint> {
         #[cfg_attr(
             nervix_lint,
             expect(
@@ -958,12 +1113,7 @@ impl HoldingsTracker {
         for fingerprint in &gone {
             self.misplaced.remove(fingerprint);
         }
-        // Another key's forget may still wait for its replicas. Ordinary removals made during
-        // that wait leave the publication at once, with one replacement for the whole group.
-        if self.unreplicated.is_some() {
-            self.publication.withdraw_removed(&gone);
-        }
-        !gone.is_empty() && self.unreplicated.is_none()
+        gone
     }
 
     /// Drops every key `holds` says this unit no longer holds, which its state lacks since
@@ -979,17 +1129,31 @@ impl HoldingsTracker {
         revision: u64,
         holds: impl Fn(&BranchKey) -> bool,
     ) {
-        // The keys this call removes are the forgotten ones. Keep their published copies while
-        // other removals made during the wait still leave the publication at once.
-        let previous = self.unreplicated.take();
-        if self.retain(holds) {
-            self.unreplicated = Some(match previous {
+        let gone = self.take_missing(holds);
+        if !gone.is_empty() {
+            self.unreplicated = Some(match self.unreplicated {
                 Some(previous) => previous.max(revision),
                 None => revision,
             });
-        } else {
-            self.unreplicated = previous;
+            self.publication.mark_pending(revision, &gone);
         }
+    }
+
+    pub(super) fn observe_stored(&self, revision: u64) {
+        if self.unreplicated.is_some() {
+            self.publication.observe_stored(revision);
+        }
+    }
+
+    pub(super) fn allow_removal_offer(&self, keys: impl IntoIterator<Item = BranchKeyFingerprint>) {
+        self.publication.allow_removal_offer(keys);
+    }
+
+    pub(super) fn may_offer_removals(&self, settled_request: bool) -> bool {
+        if !settled_request && self.unreplicated.is_none() {
+            return false;
+        }
+        self.publication.may_offer_removals(settled_request)
     }
 
     /// Notes that the unit and its assigned replicas hold `revision`. Returns whether that ends
@@ -1216,12 +1380,14 @@ impl Runtime {
                     return Ok(PartitionTransitionAnswer::Located(None));
                 };
                 Ok(PartitionTransitionAnswer::Located(
-                    holdings.misplaced.get(&fingerprint).map(|held| {
-                        nervix_interconnect::PartitionKeyLocation {
+                    holdings
+                        .misplaced
+                        .get(&fingerprint)
+                        .filter(|held| held.is_claimable())
+                        .map(|held| nervix_interconnect::PartitionKeyLocation {
                             origin: held.key.inherited_origin(),
                             standing: held.standing,
-                        }
-                    }),
+                        }),
                 ))
             }
             PartitionTransitionRequest::CatalogShard { subject, after } => {
@@ -1333,6 +1499,11 @@ impl Runtime {
                 }
             }
             ModelKind::Relay => {
+                let holder_confirmation = if subject.holder == subject.claimant {
+                    PartitionForgetConfirmation::Stored
+                } else {
+                    confirmation
+                };
                 let placement =
                     self.holder_state_placement(subject, RuntimeStateKind::MaterializedRelay)?;
                 let commands = self.materialized_holder(subject)?;
@@ -1340,7 +1511,11 @@ impl Runtime {
                     RelayStateCommand::PartitionKey(RowHolderRequest {
                         epoch: subject.epoch,
                         claimant: subject.claimant,
-                        step: RowHolderStep::Forget { keys, reply },
+                        step: RowHolderStep::Forget {
+                            keys,
+                            confirmation: holder_confirmation,
+                            reply,
+                        },
                     })
                 })
                 .await?;
@@ -1348,7 +1523,7 @@ impl Runtime {
                 if !stored.reached().await {
                     return Err(RemoteOperationFailure::not_ready(subject.operation()));
                 }
-                if confirmation == PartitionForgetConfirmation::Stored {
+                if holder_confirmation == PartitionForgetConfirmation::Stored {
                     return Ok(PartitionTransitionAnswer::Forgotten);
                 }
                 let held = match placement {
@@ -1392,11 +1567,23 @@ impl Runtime {
     ) -> Result<(), RemoteOperationFailure> {
         let placement = self.holder_state_placement(subject, RuntimeStateKind::BranchLru)?;
         let holder = self.asked_processor(subject, subject.holder)?;
+        let holder_confirmation = if subject.holder == subject.claimant {
+            PartitionForgetConfirmation::Stored
+        } else {
+            confirmation
+        };
         let mut forgotten = Vec::with_capacity(keys.len());
         for named in keys {
             nervix_primitives::task::consume_budget().await;
             let key = claimed_key(subject, named.key)?;
-            forgotten.push(holder.ask(subject, key, HolderStep::Forget).await?);
+            forgotten.push(
+                holder
+                    .ask(subject, key, |reply| HolderStep::Forget {
+                        confirmation: holder_confirmation,
+                        reply,
+                    })
+                    .await?,
+            );
         }
         // The unit can end and begin anew between two keys. Each key's own save must finish.
         let mut revision: Option<u64> = None;
@@ -1885,7 +2072,8 @@ mod tests {
 
     /// A later inherited partition change may bring several destinations forward while a
     /// different key's removal still waits for replicas. One publication must show those new
-    /// destinations and keep the forgotten key visible until its removal is replicated.
+    /// destinations and count the forgotten key until its removal is replicated, without making
+    /// the removed copy claimable again.
     #[test]
     fn a_pending_forget_does_not_hide_destinations_of_continuing_claims() {
         let runtime = Runtime::new();
@@ -1925,6 +2113,25 @@ mod tests {
 
         let published = tracker.publication.misplaced();
         assert!(published.contains_key(&forgotten.fingerprint()));
+        assert!(runtime.inner.partition_holdings.misplaces(
+            &holding_unit(),
+            tracker.epoch,
+            &forgotten.fingerprint(),
+        ));
+        tracker.observe_stored(12);
+        assert!(!runtime.inner.partition_holdings.misplaces(
+            &holding_unit(),
+            tracker.epoch,
+            &forgotten.fingerprint(),
+        ));
+        assert_eq!(
+            tracker.publication.published.load().counts().held,
+            3,
+            "a replica may still restore the forgotten key"
+        );
+        assert!(!tracker.may_offer_removals(false));
+        tracker.allow_removal_offer(std::iter::once(forgotten.fingerprint()));
+        assert!(tracker.may_offer_removals(false));
         assert_eq!(
             published.get(&first.fingerprint()).map(|key| key.target),
             Some(KeyPartitionTarget::Given(given_first))

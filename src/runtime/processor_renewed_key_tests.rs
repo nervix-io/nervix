@@ -273,7 +273,10 @@ impl FormerUnit {
         );
         let forgotten = self
             .unit
-            .answer_claimant(&self.processor, &self.beta, HolderStep::Forget)
+            .answer_claimant(&self.processor, &self.beta, |reply| HolderStep::Forget {
+                confirmation: nervix_interconnect::PartitionForgetConfirmation::Replicated,
+                reply,
+            })
             .await;
         let stored = forgotten.assured("the unit forgets the branch it gave away");
         let (response, confirmed) = oneshot::channel();

@@ -97,6 +97,18 @@ impl DrivenClaims<'_> {
     /// Takes a claimant's forget of `key` as the unit's loop does when the unit holds the key, and
     /// returns the wait the unit answers with.
     async fn forget(&mut self, key: &BranchKey) -> StoredRevision {
+        self.forget_with_confirmation(
+            key,
+            nervix_interconnect::PartitionForgetConfirmation::Replicated,
+        )
+        .await
+    }
+
+    async fn forget_with_confirmation(
+        &mut self,
+        key: &BranchKey,
+        confirmation: nervix_interconnect::PartitionForgetConfirmation,
+    ) -> StoredRevision {
         let clock = self
             .unit
             .runtime
@@ -115,7 +127,10 @@ impl DrivenClaims<'_> {
                 epoch: self.unit.transition.epoch,
                 claimant: CLAIMANT,
                 key: Some(key.clone()),
-                step: HolderStep::Forget(reply),
+                step: HolderStep::Forget {
+                    confirmation,
+                    reply,
+                },
             },
         );
         if let HolderStepStart::Started = started {
@@ -483,8 +498,8 @@ async fn a_key_confirmed_while_a_forget_waits_for_its_save_is_found_here_no_long
     holder.saved().await;
     assert_eq!(stored.reached().now_or_never(), Some(true));
     assert!(
-        unit.is_found_to_hold(&given_away).await,
-        "the holder still publishes the key until its replicas confirm the removal"
+        !unit.is_found_to_hold(&given_away).await,
+        "the holder's local save leaves no copy for a new claim"
     );
     assert_eq!(unit.counts(), holding(1));
     holder.moves.confirm_forgotten(holder.instances.version());

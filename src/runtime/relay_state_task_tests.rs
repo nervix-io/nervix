@@ -575,6 +575,7 @@ async fn forget_beta(
             claimant: subject.claimant,
             step: RowHolderStep::Forget {
                 keys: vec![PartitionCatalogKey::from(&beta)],
+                confirmation: nervix_interconnect::PartitionForgetConfirmation::Replicated,
                 reply,
             },
         })
@@ -682,6 +683,7 @@ impl HolderFixture {
                 claimant: self.subject.claimant,
                 step: RowHolderStep::Forget {
                     keys: forgotten,
+                    confirmation: nervix_interconnect::PartitionForgetConfirmation::Replicated,
                     reply,
                 },
             })
