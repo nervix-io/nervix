@@ -1945,6 +1945,17 @@ pub(super) fn single_unit_base(scheduled: &ScheduledDomain, node: &NodeRef) -> [
         .base(&NodeUnitRef::new(node.clone(), Unit::SINGLE))
 }
 
+/// What a forced recovery of the single unit of `node` is prepared against while `scheduled` is
+/// committed.
+pub(super) fn single_unit_forced_recovery_base(
+    scheduled: &ScheduledDomain,
+    node: &NodeRef,
+) -> [u8; 32] {
+    crate::registry::OwnershipFingerprints::of(scheduled)
+        .assured("the fixture schedule has ownership fingerprints")
+        .forced_recovery_base(&NodeUnitRef::new(node.clone(), Unit::SINGLE))
+}
+
 /// What a handoff of the single unit of `node` that commits `scheduled` leaves committed.
 pub(super) fn single_unit_target(scheduled: &ScheduledDomain, node: &NodeRef) -> [u8; 32] {
     crate::registry::OwnershipFingerprints::of(scheduled)
