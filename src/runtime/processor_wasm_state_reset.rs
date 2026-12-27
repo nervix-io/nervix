@@ -163,6 +163,7 @@ async fn restore_processor_wasm_state_reset_branches(
             restored_at,
             incarnation,
             wasm_generation,
+            claimed_copy,
             pending_materialized,
             ..
         } = handoff;
@@ -175,7 +176,7 @@ async fn restore_processor_wasm_state_reset_branches(
                 template,
                 key.clone(),
                 pending_materialized,
-                ProcessorBranchLifetime::Restored,
+                ProcessorBranchLifetime::Restored { claimed_copy },
                 incarnation,
                 // An aborted reset was never published, so its partition recorded nothing and the
                 // branch resumes the generation it ran.
@@ -503,7 +504,9 @@ impl ProcessorWasmStateResetContext<'_> {
                     ProcessorBranchSlot::Live(_) => {}
                     // A released key's state moves to the unit claiming it, whose own reset covers
                     // it. A changing one kept the preparation waiting above.
-                    ProcessorBranchSlot::Released(_) | ProcessorBranchSlot::Changing => continue,
+                    ProcessorBranchSlot::Released(_) | ProcessorBranchSlot::Changing { .. } => {
+                        continue;
+                    }
                 }
             }
             // A branch's partition numbers its lifetime, and its fresh guest's first save names it.
@@ -518,8 +521,8 @@ impl ProcessorWasmStateResetContext<'_> {
         }
         // Every target is checked before any is marked, so a refusal leaves the branches running.
         for target in &reached {
-            if target.slot.is_some() {
-                parts.replace_slot(&target.key, Arc::new(ProcessorBranchSlot::Changing));
+            if let Some(slot) = &target.slot {
+                parts.replace_slot(&target.key, Arc::new(slot.changing()));
             }
         }
         let WasmStateResetPreparation {

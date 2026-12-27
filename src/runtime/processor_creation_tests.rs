@@ -144,13 +144,23 @@ async fn only_a_lifetime_that_enters_the_unit_changes_its_appearances() {
 
     let globex = Some(globex);
     unit.parts
-        .install(&globex, 5, at, ProcessorBranchSlot::Changing)
+        .install(
+            &globex,
+            5,
+            at,
+            ProcessorBranchSlot::Changing { claimed_copy: None },
+        )
         .assured("a parametrized unit holds a part of any key of its partition");
     let installed = unit.parts.appearances();
     assert_ne!(installed, created, "a key the unit did not hold entered it");
 
     unit.parts
-        .install(&globex, 5, at, ProcessorBranchSlot::Changing)
+        .install(
+            &globex,
+            5,
+            at,
+            ProcessorBranchSlot::Changing { claimed_copy: None },
+        )
         .assured("a parametrized unit holds a part of any key of its partition");
     assert_eq!(
         unit.parts.appearances(),

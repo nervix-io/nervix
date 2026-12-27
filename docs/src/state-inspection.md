@@ -1021,9 +1021,12 @@ count has finished changing. A relay's consumer reads the newest record of a key
 is deleted, it reads the older record of the other unit if the condition left it. A corrected record
 keeps its timestamp, so the newest record of a key stays the newest.
 
-A relay's old unit keeps its copy of a record until the new unit has stored its own, and a consumer
-that finds no record in the new unit reads the old copy. A record is therefore changed in its new
-unit only once the old unit has forgotten its copy. Otherwise a deleted record would come back.
+A relay's old unit keeps its copy of a record until the new unit and [every replica of
+it](./data-plane-concurrency.md#a-forget-waits-for-the-claimants-replicas) have stored theirs, and a
+consumer that finds no record in the new unit reads the old copy. A record is therefore changed in
+its new unit only once the old unit has forgotten its copy. Otherwise a deleted record would come
+back. Where the relay has replicas, a statement that comes to such a record waits about one to two
+publication intervals for that.
 
 A unit that is being handed to another node takes no branch over meanwhile. The branch stays in the
 unit that holds it until the handover has ended, and the statement waits for it.

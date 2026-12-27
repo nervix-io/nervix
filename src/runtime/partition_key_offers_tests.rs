@@ -90,7 +90,12 @@ fn loop_holding(
     };
     for (key, lifetime) in held {
         // Which branch the unit holds, and not whether it runs, decides where it is offered.
-        instances.restored(Some(key), at(1), lifetime, ProcessorBranchSlot::Changing);
+        instances.restored(
+            Some(key),
+            at(1),
+            lifetime,
+            ProcessorBranchSlot::Changing { claimed_copy: None },
+        );
     }
     let (reads, mut questions) = mpsc::channel(1);
     let runtime = runtime.clone();

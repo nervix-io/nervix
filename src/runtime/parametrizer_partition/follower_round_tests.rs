@@ -21,7 +21,10 @@ use meticulous::ResultExt as _;
 use nonzero_ext::nonzero;
 
 use super::{
-    super::tests::{at, ordered, subject, tenant},
+    super::{
+        linked_branches::LinkedBranches,
+        tests::{at, ordered, subject, tenant},
+    },
     *,
 };
 
@@ -58,7 +61,7 @@ pub(super) struct Table {
 
 impl Table {
     pub(super) fn of_owner(owner: &ParametrizerPartition) -> Self {
-        Self::of(owner.table.version, owner.table.branches.iter())
+        Self::of(owner.table.version, &owner.table.branches)
     }
 
     /// The owner's table `service` holds, if it holds one.
@@ -69,24 +72,21 @@ impl Table {
     /// The owner's table `view` shows, if one has reached its node.
     pub(super) fn shown_by(view: &BranchTableView) -> Option<Self> {
         view.owner.as_ref()?;
-        Some(Self::of(view.version, view.decided()))
+        Some(Self::of(view.version, &view.branches))
     }
 
-    fn of<'a>(
-        version: u64,
-        entries: impl IntoIterator<Item = (&'a BranchKey, &'a BranchTableEntry)>,
-    ) -> Self {
+    fn of(version: u64, entries: &LinkedBranches) -> Self {
         let mut branches = BTreeMap::new();
-        for (key, entry) in entries {
-            let name = TENANTS
-                .into_iter()
-                .find(|name| tenant(name) == *key)
-                .expect("a table holds only branches these tests place");
-            let mut told = entry.clone();
-            // How a branch came into a follower's table is a note of that follower.
-            told.witnessed = false;
-            branches.insert(name, told);
+        for name in TENANTS {
+            if let Some(entry) = entries.get(&tenant(name)) {
+                branches.insert(name, entry.clone());
+            }
         }
+        assert_eq!(
+            branches.len(),
+            entries.len(),
+            "a table holds only branches these tests place"
+        );
         Self { version, branches }
     }
 }
@@ -301,8 +301,7 @@ impl FollowerNews for Way<'_> {
     }
 }
 
-/// The table of the owner's node as a follower builds it from the pages that node serves. They do
-/// not say how a branch came into the view of the owner's node.
+/// The table of the owner's node as a follower builds it from the pages that node serves.
 pub(super) fn served_table(home: &ParametrizerPartitionService) -> BranchTableView {
     let view = home.view.load_full();
     let entries = view.wire_entries(0, view.branches.len());

@@ -158,6 +158,7 @@ fn processor_branch_task(instance: BranchLaneRuntime) -> ProcessorBranchTask {
         continued_copy: None,
         wasm_generation: None,
         claimed: None,
+        claimed_copy: None,
     }
 }
 

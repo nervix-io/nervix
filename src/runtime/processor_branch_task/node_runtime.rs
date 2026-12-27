@@ -177,6 +177,7 @@ impl FinalLifecycle {
         {
             return handoff_branch_lru_snapshot(
                 runtime,
+                template,
                 previous.clone(),
                 placement,
                 live_branches,
@@ -471,7 +472,7 @@ pub(in crate::runtime) async fn run_processor_unit(
                     pending_restore = None;
                     confirmation = restored.confirmation;
                     restore_state.send_replace(UnitRestore::Finished);
-                    lifecycle_offers.resumed(parts.appearances());
+                    let restored_lifecycle = parts.version();
                     if restored.copies_await_list && template.parametrizer.is_some() {
                         copies_await_list = true;
                         owner_removal_due = true;
@@ -496,7 +497,7 @@ pub(in crate::runtime) async fn run_processor_unit(
                                 &domain,
                                 &template,
                                 transition,
-                                &parts,
+                                &mut parts,
                                 reports,
                                 capacity,
                             )
@@ -522,6 +523,12 @@ pub(in crate::runtime) async fn run_processor_unit(
                             ));
                         }
                         moves = Some(begun);
+                    }
+                    // The replicas read the restored lifecycle themselves as they start. They have
+                    // to be told of one that the unit's moves gave a revision of its own, and at
+                    // once, because theirs can name a copy that a branch no longer goes on from.
+                    if parts.version() == restored_lifecycle {
+                        lifecycle_offers.resumed(parts.appearances());
                     }
                 }
                 Err(error) => {
@@ -723,7 +730,12 @@ pub(in crate::runtime) async fn run_processor_unit(
         // another.
         if let Some(moves) = moves.as_mut() {
             moves.observe_freeze(ownership_frozen);
-            moves.observe_stored_lifecycle(last_persisted_lru_lsm, &parts);
+            moves.observe_stored_lifecycle(
+                &runtime_handle,
+                &domain,
+                last_persisted_lru_lsm,
+                &parts,
+            );
             if snapshots_lifecycle && ending.is_none() {
                 moves.store_owed_lifecycle(
                     &mut claimed_lifecycle_save,
@@ -919,7 +931,7 @@ pub(in crate::runtime) async fn run_processor_unit(
                     .assured("a unit ends fewer than 2^64 steps and builds over its lifetime");
                 match done {
                     StepDone::Checkpointed(checkpointed) => {
-                        finish_checkpoint(&parts, checkpointed);
+                        finish_checkpoint(&template, &parts, checkpointed);
                     }
                     StepDone::Prepared(prepared) => {
                         let reset_context =
@@ -1068,7 +1080,7 @@ pub(in crate::runtime) async fn run_processor_unit(
             UnitEvent::LifecycleSaved(saved) => {
                 // A save that outlived the unit's moves has no claim or forget left to settle.
                 if let Some(moves) = moves.as_mut()
-                    && moves.lifecycle_saved(&domain, saved, &parts)
+                    && moves.lifecycle_saved(&runtime_handle, &domain, saved, &parts)
                 {
                     next_lru_snapshot = Instant::now();
                 }
@@ -1359,7 +1371,11 @@ pub(in crate::runtime) async fn run_processor_unit(
                     // its partition, so a claim still in flight finds no state: the input it
                     // parked begins its key here, in arrival order. A claimant still in the
                     // transition elsewhere is told this unit is not ready until it retires too.
-                    Arc::make_mut(&mut template).partition_transition = None;
+                    let retired = Arc::make_mut(&mut template).partition_transition.take();
+                    if retired.is_some() {
+                        // The unit's lifecycle named the transition, so it says something else now.
+                        parts.set_version(parts.next_lifetime());
+                    }
                     // Without claims the supervisor keeps no sender of its own commands, so they
                     // close with its handle as any supervisor's do.
                     claim_reports = None;
@@ -1376,7 +1392,8 @@ pub(in crate::runtime) async fn run_processor_unit(
                     let Some(moves) = moves.as_mut() else {
                         continue;
                     };
-                    if let Some(claim) = moves.set_aside(&restore_context, &template, claim) {
+                    if let Some(claim) = moves.set_aside(&restore_context, &template, &parts, claim)
+                    {
                         reset_backlog.keep_claim(claim);
                     }
                     continue;
@@ -1390,7 +1407,7 @@ pub(in crate::runtime) async fn run_processor_unit(
                         Some(moves) => nervix_primitives::expect_lint!(
                             nervix::lifecycle_call,
                             "an offered claim that reports while a step holds the unit ends once",
-                            moves.give_way(&restore_context, &template, claim)
+                            moves.give_way(&restore_context, &template, &parts, claim)
                         ),
                         None => None,
                     };
@@ -1731,7 +1748,7 @@ pub(in crate::runtime) async fn run_processor_unit(
     // Nothing of the unit is stored once it has ended, so its end waits for a save that writes.
     let saved = claimed_lifecycle_save.finish().await;
     if let Some(moves) = moves.as_mut() {
-        moves.lifecycle_saved(&domain, saved, &parts);
+        moves.lifecycle_saved(&runtime_handle, &domain, saved, &parts);
     }
 
     // A drop destroys the unit at once: nothing it took in is processed or published, and every
@@ -1939,6 +1956,19 @@ pub(in crate::runtime) async fn run_processor_unit(
         )
         .await;
     }
+    nervix_primitives::expect_lint!(
+        nervix::lifecycle_call,
+        "terminal processor teardown withdraws any remaining per-branch series of the stopped unit",
+        runtime_handle
+            .inner
+            .metrics
+            .remove_processor_unit_branch_series(
+                &domain,
+                template.owner.node.kind,
+                &processor,
+                template.owner.unit,
+            )
+    );
 }
 
 #[cfg_attr(
@@ -1974,13 +2004,15 @@ async fn handoff_all_processor_branches(
                     restored_at: released.last_activity,
                     incarnation: released.incarnation,
                     wasm_generation: released.wasm_generation,
+                    claimed_copy: released.claimed_copy.clone(),
                     pending_materialized: VecDeque::new(),
                 });
                 continue;
             }
             // A unit hands its branches over once no step runs, so a changing slot remains only
-            // when the runtime ended its step's task as it shut down, and the branch with it.
-            ProcessorBranchSlot::Changing => continue,
+            // when the runtime ended its step's task as it shut down, and the branch with it, or
+            // while a WASM state reset is prepared, which hands over the branches it stopped.
+            ProcessorBranchSlot::Changing { .. } => continue,
         };
         let handoff = hand_off_processor_branch(
             domain,

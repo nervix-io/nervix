@@ -636,7 +636,7 @@ async fn rows_whose_key_ended_leave_once_their_partition_lists_the_branch() {
         context,
         &node.template,
         key,
-        ProcessorBranchLifetime::Restored,
+        ProcessorBranchLifetime::Restored { claimed_copy: None },
         LIFETIME,
         crate::runtime::processor_template::BranchWasmGeneration::Recorded,
         &RetainedStateOpening::OnNodeExecutor,

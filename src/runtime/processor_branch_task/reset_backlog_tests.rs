@@ -194,7 +194,8 @@ fn values(inputs: VecDeque<ProcessorBranchInput>) -> Vec<i64> {
 fn recorded(key: &BranchKey) -> ClaimProgress {
     ClaimProgress::Recorded {
         key: key.clone(),
-        holder: Unit::partition(1),
+        since: 1,
+        copies: crate::runtime::partition_claims::LocatedKey::only_in(Unit::partition(1)),
     }
 }
 

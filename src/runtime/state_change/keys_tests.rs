@@ -104,6 +104,7 @@ impl PlayedSupervisor {
             continued_copy: None,
             claimed: None,
             wasm_generation: None,
+            claimed_copy: None,
         };
         self.parts.restored(
             Some(key.clone()),

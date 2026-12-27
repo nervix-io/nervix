@@ -149,8 +149,8 @@ impl LinkedBranches {
             .filter_map(|(key, entry)| Some((key, entry.decision.as_ref()?)))
     }
 
-    /// The same for a caller that changes metadata on decided branches (such as `witnessed` or
-    /// WASM records, which do not change the sorted decision summary).
+    /// The same for a caller that changes metadata on decided branches (such as WASM records,
+    /// which do not change the sorted decision summary).
     pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (&BranchKey, &mut BranchTableEntry)> {
         self.entries
             .iter_mut()

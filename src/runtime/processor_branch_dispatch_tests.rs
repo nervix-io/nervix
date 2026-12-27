@@ -132,6 +132,7 @@ async fn processor_input_for_a_branch_task_that_stopped_fails_as_an_internal_err
             continued_copy: None,
             wasm_generation: None,
             claimed: None,
+            claimed_copy: None,
         }),
     );
 

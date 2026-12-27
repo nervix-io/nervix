@@ -266,6 +266,7 @@ async fn a_window_that_moves_to_a_node_with_an_outdated_list_goes_on() {
             restored_at: Timestamp::from_unix_nanos(1_000),
             incarnation: BEGAN,
             wasm_generation: None,
+            claimed_copy: None,
             pending_materialized: VecDeque::new(),
         }],
         false,

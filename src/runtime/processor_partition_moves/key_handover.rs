@@ -31,7 +31,7 @@ use super::{
     super::{
         BranchKey, BranchTemplate, ProcessorNodeCommand, ProcessorRuntimeContext,
         parametrizer_partition::copy_home::HeldCopy,
-        partition_claims::{ForgetAwaitedBy, ForgetPage},
+        partition_claims::{ForgetAwaitedBy, LocatedKey},
         partition_key_handover::{DemandedKey, KeyHandover},
         processor_parts::ProcessorParts,
     },
@@ -130,7 +130,7 @@ impl ProcessorPartitionMoves {
             // holder forgets its copy once a stored lifecycle names the key.
             self.holder_waits = true;
             self.claimant.await_claim(key.clone());
-            self.spawn_recorded(parts.version(), key, claimed_from);
+            self.spawn_recorded(key, parts.version(), LocatedKey::only_in(claimed_from));
             self.publish();
             return;
         }
@@ -140,8 +140,15 @@ impl ProcessorPartitionMoves {
             && !self.may_owe_forgets
             && self.runs_here(runtime, domain, parts, &key);
         if outdated {
-            let page = ForgetPage::of(&key, holder);
-            self.spawn_forget(runtime, domain, page, ForgetAwaitedBy::HolderInput);
+            let copies = LocatedKey::only_in(holder);
+            self.spawn_forgets(
+                runtime,
+                domain,
+                key,
+                parts.version(),
+                copies,
+                ForgetAwaitedBy::HolderInput,
+            );
         }
     }
 }

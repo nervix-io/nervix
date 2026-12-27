@@ -337,6 +337,19 @@ impl ProcessorParts {
         }
         record
     }
+
+    /// Every branch this unit holds, ordered least recently active first and by key identity on a
+    /// tie, so lifecycle entries and their claimed-copy indices match.
+    fn sorted_held(&self) -> Vec<HeldBranch> {
+        let read = self.read();
+        let mut branches = read.held(&self.node).collect::<Vec<_>>();
+        branches.sort_by(|left, right| {
+            left.last_activity
+                .cmp(&right.last_activity)
+                .then_with(|| BranchKey::canonical_order(&left.key, &right.key))
+        });
+        branches
+    }
 }
 
 impl BranchLifecycle for ProcessorParts {
@@ -345,22 +358,23 @@ impl BranchLifecycle for ProcessorParts {
     }
 
     fn snapshot_entries(&self) -> Vec<BranchSnapshotEntry<Option<BranchKey>>> {
-        let read = self.read();
-        let mut entries = read
-            .held(&self.node)
+        self.sorted_held()
+            .into_iter()
             .map(|branch| BranchSnapshotEntry {
                 wasm: self.lifecycle_wasm_record(&branch),
                 key: branch.key,
                 last_ingestion: branch.last_activity,
                 incarnation: branch.incarnation,
             })
-            .collect::<Vec<_>>();
-        entries.sort_by(|left, right| {
-            left.last_ingestion
-                .cmp(&right.last_ingestion)
-                .then_with(|| BranchKey::canonical_order(&left.key, &right.key))
-        });
-        entries
+            .collect()
+    }
+
+    fn stored_transition(&self, epoch: nervix_models::PartitionEpochNumber) -> StoredTransition {
+        let branches = self.sorted_held();
+        StoredTransition::with_claimed(
+            epoch,
+            branches.iter().map(|branch| branch.slot.claimed_copy()),
+        )
     }
 }
 

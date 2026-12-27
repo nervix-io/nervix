@@ -35,6 +35,7 @@ async fn a_handed_over_restore_continues_once_a_lifecycle_is_installed() {
         restored_at: Timestamp::from_unix_nanos(2_000),
         incarnation: 6,
         wasm_generation: None,
+        claimed_copy: None,
         pending_materialized: VecDeque::new(),
     }]);
 

@@ -1,4 +1,4 @@
-//! The offers of a processor unit that holds keys outside its partition: it offers each key that is
+//! The offers of a unit that holds keys outside its partition: it offers each key that is
 //! still in use to the unit the current partition count places it in.
 //!
 //! A unit claims a key for the first record of it that arrives. A key whose records stop on the way,
@@ -41,7 +41,7 @@ use nervix_interconnect::{
     RemoteOperationSubject, RequestError,
 };
 use nervix_models::{
-    BranchKeyFingerprint, DomainName, DomainNodeUnitRef, NodeRef, NodeUnitRef,
+    BranchKeyFingerprint, DomainName, DomainNodeUnitRef, ModelKind, NodeRef, NodeUnitRef,
     PartitionEpochNumber, Timestamp, Unit,
 };
 use nervix_primitives::{
@@ -53,6 +53,7 @@ use tracing::debug;
 
 use super::{
     BranchKey, ProcessorNodeCommand, Runtime,
+    materialized_partition_moves::RelayStateCommand,
     parametrizer_partition::{
         AnnouncedTable, BranchOwnershipError,
         copy_home::{HeldCopy, KeyInUse},
@@ -61,9 +62,18 @@ use super::{
         ForgetAwaitedBy, ForgetPages, PartitionClaimError, UnitPartitionTransition,
     },
     processor_branch_task::ProcessorUnitRead,
-    processor_partition_moves::OfferedKey,
     processor_parts::ProcessorParts,
 };
+
+/// A key that its holder offers the unit it belongs to now, because the key is in use and the
+/// claimant has received no input that requires moving it.
+pub(in crate::runtime) struct OfferedKey {
+    pub(in crate::runtime) epoch: PartitionEpochNumber,
+    pub(in crate::runtime) key: BranchKey,
+    pub(in crate::runtime) holder: Unit,
+    /// Dropped when the unit takes no key now.
+    pub(in crate::runtime) end: oneshot::Sender<PartitionKeyOfferEnd>,
+}
 
 /// The offers of one unit while its parametrizer is in a partition transition. Dropping them ends
 /// the offer that is under way.
@@ -161,8 +171,14 @@ impl PartitionKeyOffers {
     /// Notes that the unit's expiry scan at `now` passed.
     pub(super) fn scanned(&mut self, now: Timestamp) {
         if self.idle.scanned(now, self.ttl) {
-            self.scans.send_replace(());
+            self.offer_after_scan();
         }
+    }
+
+    /// Wakes the offering task after a scan that allows offers. An inherited count can offer from
+    /// its first scan because a current branch table already proves that its key is in use.
+    pub(super) fn offer_after_scan(&self) {
+        self.scans.send_replace(());
     }
 }
 
@@ -181,6 +197,10 @@ pub(super) struct HeldBranchQuestion {
 }
 
 impl HeldBranchQuestion {
+    pub(super) fn key(&self) -> &BranchKey {
+        &self.key
+    }
+
     /// Answers for the unit of `transition`, whose branches are `instances`.
     #[cfg_attr(
         nervix_lint,
@@ -197,13 +217,23 @@ impl HeldBranchQuestion {
         transition: &UnitPartitionTransition,
         parts: &ProcessorParts,
     ) {
-        if self.epoch != transition.epoch {
-            return;
-        }
         let Some(incarnation) = parts.incarnation_of(&Some(self.key.clone())) else {
             return;
         };
-        let copy = HeldCopy::Branch(incarnation);
+        self.answer_copy(runtime, domain, transition, HeldCopy::Branch(incarnation));
+    }
+
+    /// Answers from a copy of the key's state that the unit still holds.
+    pub(super) fn answer_copy(
+        self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        transition: &UnitPartitionTransition,
+        copy: HeldCopy,
+    ) {
+        if self.epoch != transition.epoch {
+            return;
+        }
         if let Some(used) = runtime.partition_using(domain, transition, &self.key, copy) {
             self.answer
                 .send(used)
@@ -314,11 +344,6 @@ impl OfferingUnit {
         {
             return None;
         }
-        let unit = NodeUnitRef::new(self.entity.clone(), self.transition.unit);
-        let reads = {
-            let execution = self.runtime.inner.executions.get(&self.domain)?;
-            execution.node_tasks.get(&unit)?.reads.clone()
-        };
         let (answer, answered) = oneshot::channel();
         let question = HeldBranchQuestion {
             epoch: self.transition.epoch,
@@ -326,16 +351,34 @@ impl OfferingUnit {
             answer,
         };
         // A unit that ended drops the question with its reads, which the answer below reports.
-        reads
-            .send(ProcessorUnitRead::PartitionOfBranch(question))
-            .await
-            .means_shutdown("processor unit asked about a branch it holds");
+        if self.entity.kind == ModelKind::Relay {
+            let unit = self.transition.unit;
+            let commands = self
+                .runtime
+                .materialized_unit_commands(&self.subject(unit), unit)
+                .ok()?;
+            commands
+                .send(RelayStateCommand::PartitionOfHeldRow(question))
+                .await
+                .means_shutdown("materialized relay unit asked about a row it holds");
+        } else {
+            let unit = NodeUnitRef::new(self.entity.clone(), self.transition.unit);
+            let reads = {
+                let execution = self.runtime.inner.executions.get(&self.domain)?;
+                execution.node_tasks.get(&unit)?.reads.clone()
+            };
+            reads
+                .send(ProcessorUnitRead::PartitionOfBranch(question))
+                .await
+                .means_shutdown("processor unit asked about a branch it holds");
+        }
         answered.await.ok()
     }
 
     /// Whether every node knows that the partition of `used` has the key. The unit that takes the
-    /// key over may restore on any of them next, and a node that hears of the key only then takes
-    /// the claimed state for an outdated copy.
+    /// key over goes by the list its own node knows, and may run on any other node next. The key's
+    /// new partition can have given it a lifetime that no other list names. A node that has yet to
+    /// hear of it would then have the unit end the branch it took over.
     ///
     /// One answer of the partition's owner covers every key this node's table named when it asked,
     /// so a scan asks again only for a key that came in since. A lifetime that ended meanwhile is
@@ -505,7 +548,6 @@ impl Runtime {
                 return Err(RemoteOperationFailure::failed(entity_subject(), reason));
             }
         };
-        let commands = self.processor_unit_commands(&subject, subject.claimant)?;
         let (end, ended) = oneshot::channel();
         let offered = OfferedKey {
             epoch: subject.epoch,
@@ -514,10 +556,19 @@ impl Runtime {
             end,
         };
         // A unit that ended drops the offer with its command, which the answer below reports.
-        commands
-            .send(ProcessorNodeCommand::PartitionOffer(offered))
-            .await
-            .means_shutdown("processor unit offered a partition key");
+        if subject.entity.kind == ModelKind::Relay {
+            let commands = self.materialized_unit_commands(&subject, subject.claimant)?;
+            commands
+                .send(RelayStateCommand::PartitionOffer(offered))
+                .await
+                .means_shutdown("materialized relay unit offered a partition key");
+        } else {
+            let commands = self.processor_unit_commands(&subject, subject.claimant)?;
+            commands
+                .send(ProcessorNodeCommand::PartitionOffer(offered))
+                .await
+                .means_shutdown("processor unit offered a partition key");
+        }
         ended
             .await
             .map_err(|_| RemoteOperationFailure::not_ready(entity_subject()))

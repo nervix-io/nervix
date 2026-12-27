@@ -401,10 +401,14 @@ pub(super) fn start_checkpoint(
 
 /// Answers a checkpoint whose visit ended with the branch lifecycle it captured. Nothing changed
 /// the unit's branches while the visit ran.
-pub(super) fn finish_checkpoint(parts: &ProcessorParts, checkpointed: Checkpointed) {
+pub(super) fn finish_checkpoint(
+    template: &BranchTemplate,
+    parts: &ProcessorParts,
+    checkpointed: Checkpointed,
+) {
     let Checkpointed { response, visited } = checkpointed;
     let result = match visited {
-        Ok(()) => checkpointed_lifecycle(parts),
+        Ok(()) => checkpointed_lifecycle(template, parts),
         Err(error) => Err(error),
     };
     response
@@ -413,9 +417,11 @@ pub(super) fn finish_checkpoint(parts: &ProcessorParts, checkpointed: Checkpoint
 }
 
 fn checkpointed_lifecycle(
+    template: &BranchTemplate,
     parts: &ProcessorParts,
 ) -> OwnershipHandoffResult<PersistedRuntimeStateEntry> {
-    let payload = encode_branch_lru_snapshot(&parts.snapshot_entries())
+    let transition = template.stored_transition(parts);
+    let payload = encode_branch_lru_snapshot(&parts.snapshot_entries(), transition)
         .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?;
     Ok(PersistedRuntimeStateEntry {
         lineage: nervix_models::CheckpointLineage::new(0),
@@ -472,7 +478,7 @@ fn begin_branch_stops(
             )
         );
         if slot.live().is_some() {
-            parts.replace_slot(&key, Arc::new(ProcessorBranchSlot::Changing));
+            parts.replace_slot(&key, Arc::new(slot.changing()));
             stopping.push(ChangingBranch { key, slot });
         } else {
             // A released slot holds no running branch, so it leaves at once, and no task of it ends

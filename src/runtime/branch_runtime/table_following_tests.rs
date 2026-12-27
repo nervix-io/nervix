@@ -143,7 +143,7 @@ impl FollowingRoute {
         .expect("a one-field row matches its one-field schema");
         self.route
             .sender()
-            .send(BranchHandOver::counted_apart(batch))
+            .send(Box::new(BranchHandOver::counted_apart(batch)))
             .await
             .expect("the route takes input while it runs");
         acks.ack_success();
