@@ -44,10 +44,7 @@ fn owner_of(limit: usize) -> ParametrizerPartition {
 impl ParametrizerPartition {
     /// Run one whole expiry scan at `now`, whose nodes have nothing of any branch in motion. Returns
     /// the removal it publishes.
-    pub(in crate::runtime::parametrizer_partition) fn expire(
-        &mut self,
-        now: Timestamp,
-    ) -> Option<BranchTablePublication> {
+    pub(in crate::runtime) fn expire(&mut self, now: Timestamp) -> Option<BranchTablePublication> {
         self.expire_publications(now).1
     }
 

@@ -465,6 +465,7 @@ impl ParametrizerPartition {
         }
         let removal = (!changes.is_empty()).then(|| {
             self.refresh_holdings();
+            self.sync_held_branches();
             self.publish_changes(changes)
         });
         SettledBranches {

@@ -1953,7 +1953,7 @@ table NodeLoss {
 }
 /// A kind of holder of the batches a node's graphs hold. Each has one line of the node's held
 /// memory.
-enum NodeHeldMemoryHolder : ubyte { Ingest, Buffers, Relays, WaitingForRoom, Deliveries, Emitters, Generators, State, Sessions, Runs, Guests }
+enum NodeHeldMemoryHolder : ubyte { Ingest, Buffers, Relays, WaitingForRoom, Deliveries, Emitters, Generators, State, Sessions, Runs, Guests, Branches }
 /// What holders of one kind hold on a node now, in bytes.
 table NodeHeldMemoryLine { holder: NodeHeldMemoryHolder = null; bytes: ulong = null; }
 /// What a node's graphs held when the node that answered asked it: the total, every buffer that
