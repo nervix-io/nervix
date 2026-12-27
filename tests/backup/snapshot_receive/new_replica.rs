@@ -35,15 +35,20 @@ async fn replica_holds_both_branches(
         .assured("the step names a kind of processor as the cluster status does");
     let file = archive_path(world, &file);
     let lifecycles = lifecycles_of(archived_domain(world, file).await);
-    let ArchivedBranches { lifecycle, list } =
-        ArchivedBranches::of(&lifecycles, owner_kind, &entity);
+    let archived = ArchivedBranches::of_both(&lifecycles, owner_kind, &entity)
+        .expect("the archive names both branches, in the lifetimes their partition lists");
     let cluster = world.cluster();
     cluster
-        .wait_for_branches_on_replica(&owner, &replica, lifecycle, branch_state_kind(owner_kind))
+        .wait_for_branches_on_replica(
+            &owner,
+            &replica,
+            archived.unit.placement,
+            branch_state_kind(owner_kind),
+        )
         .await
         .expect("the replica takes its owner's list of branches and a copy of each branch in it");
     cluster
-        .wait_for_surviving_branch_list(&owner, &list)
+        .wait_for_surviving_branch_list(&owner, &archived.partition)
         .await
         .expect("another node holds the partition's list, which names both branches");
 }

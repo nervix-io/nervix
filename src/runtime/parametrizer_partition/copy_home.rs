@@ -762,16 +762,6 @@ impl UnitPartitionTransition {
             Err(_) => Vec::new(),
         }
     }
-
-    /// The partition `unit` of this transition's parametrizer, in the epoch of the change.
-    fn partition_of(&self, domain: &DomainName, unit: Unit) -> BranchPartitionSubject {
-        BranchPartitionSubject {
-            domain: domain.clone(),
-            parametrizer: self.parametrizer.clone(),
-            unit,
-            epoch: self.epoch,
-        }
-    }
 }
 
 #[cfg(test)]
