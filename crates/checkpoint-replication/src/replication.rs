@@ -21,20 +21,22 @@ mod kani_proofs;
 /// The replication of one runtime-state placement's checkpoints, as this node takes part in it.
 ///
 /// As the placement's owner, this node records what each replica reported holding and whether
-/// each replica said it can take an offer, and offers its newest checkpoint once to each replica
-/// that can take it and does not hold it yet, through one [`Announcer`] at a time. Nothing offers
-/// a revision again on a timer: a replica that could not take an offer says so, and says when it
-/// can again, which offers it the newest checkpoint then. As a replica, this node wakes the task
-/// that keeps its copy current when the owner announces a newer checkpoint.
+/// each replica said it can take an offer, and offers its newest checkpoint to each replica that
+/// can take it and does not hold it yet through one [`Announcer`] per replica, so an unreachable
+/// replica never holds up offers to another. Nothing offers a revision again on a timer: a replica
+/// that could not take an offer says so, and says when it can again, which offers it the newest
+/// checkpoint then. As a replica, this node wakes the task that keeps its copy current when the
+/// owner announces a newer checkpoint.
 ///
 /// The state this replicates holds it for as long as that state lives. Dropping it retires the
-/// replication: nothing is offered any more, and a running announcer finishes at its next step.
+/// replication: nothing is offered any more, and every running announcer's end signal wakes and
+/// its next step finishes.
 #[derive(Debug)]
 pub struct CheckpointReplication {
     shared: Arc<Shared>,
 }
 
-/// What the replicated state shares with the announcer offering its checkpoint.
+/// What the replicated state shares with each announcer offering its checkpoint.
 #[derive(Debug)]
 #[cfg_attr(
     nervix_lint,
@@ -47,7 +49,7 @@ pub struct CheckpointReplication {
     )
 )]
 struct Shared {
-    /// The announcement, the replicas' progress and what each replica said and was offered change
+    /// The announcements, the replicas' progress and what each replica said and was offered change
     /// together, under a lock that belongs to this one placement and is never held across an
     /// await.
     state: Mutex<ReplicationState>,
@@ -56,16 +58,26 @@ struct Shared {
     /// Signals the owner's announcement of a newer checkpoint to the replica task that keeps this
     /// node's copy current. One that arrives while that task is busy is kept as its permit.
     announced: Notify,
+    /// Signals every running announcer when a later owner history begins or the replicated state
+    /// goes away.
+    ended: Notify,
 }
 
 #[derive(Debug, Default)]
 struct ReplicationState {
     lineage: Option<CheckpointLineage>,
+    /// True once the replicated state goes away, so nothing is offered any more.
+    retired: bool,
+    /// True once an [`AnnouncerEnd`] handle was created for the current history, so `set_lineage`
+    /// and `Drop` wake waiting observers even if all announcers already finished.
+    has_end_observer: bool,
     progress: ReplicaProgress,
-    announcement: Announcement,
-    /// The newest revision the owner offered, which a replica that says it can take offers again
-    /// is offered.
+    /// The newest revision the owner offered in its current history, which a replica that says it
+    /// can take offers again or joins the schedule later is offered.
     newest: Option<u64>,
+    /// Replicas that currently have an active [`Announcer`] offering to them or waiting for their
+    /// return. At most one announcer runs per replica at a time.
+    offering: BTreeSet<ClusterNodeName>,
     /// What each replica said about taking offers and was offered, one entry for every replica
     /// that said anything or was offered anything. A replica without an entry can take offers and
     /// was offered nothing.
@@ -169,20 +181,8 @@ impl ReplicaOffers {
     }
 }
 
-/// Whether an announcer offers a revision, and which.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum Announcement {
-    /// No announcer runs.
-    #[default]
-    Idle,
-    /// One announcer offers `revision` to the replicas that can take it and do not hold it yet.
-    Offering { revision: u64 },
-    /// The replicated state is gone, so nothing is offered any more.
-    Retired,
-}
-
 impl Shared {
-    /// The announcement and progress of this placement, locked for one short change that never
+    /// The announcements and progress of this placement, locked for one short change that never
     /// crosses an await.
     fn state(&self) -> MutexGuard<'_, ReplicationState> {
         self.state.lock()
@@ -190,27 +190,30 @@ impl Shared {
 }
 
 impl ReplicationState {
-    /// Have an announcer offer `revision`, or the newer revision one already offers, and return a
-    /// new announcer when none was offering.
-    fn announce(&mut self, revision: u64, shared: &Arc<Shared>) -> Option<Announcer> {
-        self.newest = Some(match self.newest {
-            Some(newest) => newest.max(revision),
-            None => revision,
-        });
-        match self.announcement {
-            Announcement::Idle => {}
-            Announcement::Offering { revision: offered } => {
-                self.announcement = Announcement::Offering {
-                    revision: offered.max(revision),
-                };
-                return None;
-            }
-            Announcement::Retired => return None,
+    /// Start an announcer for `replica` at `newest` when this replication is live, `replica` has
+    /// no active announcer yet, takes offers, does not hold `newest`, and was not offered `newest`.
+    fn start_announcer(
+        &mut self,
+        replica: &ClusterNodeName,
+        newest: u64,
+        shared: &Arc<Shared>,
+    ) -> Option<Announcer> {
+        if self.retired || self.offering.contains(replica) || self.progress.holds(replica, newest) {
+            return None;
         }
-        self.announcement = Announcement::Offering { revision };
+        let ready_and_unoffered = self
+            .replicas
+            .get(replica)
+            .is_none_or(|offers| offers.is_ready() && !offers.was_offered(newest));
+        if !ready_and_unoffered {
+            return None;
+        }
+        self.offering.insert(replica.clone());
         Some(Announcer {
             shared: shared.clone(),
+            replica: replica.clone(),
             lineage: self.lineage,
+            in_flight: None,
             finished: false,
         })
     }
@@ -223,6 +226,7 @@ impl CheckpointReplication {
                 state: Mutex::new(ReplicationState::default()),
                 progressed: Notify::new(),
                 announced: Notify::new(),
+                ended: Notify::new(),
             }),
         }
     }
@@ -230,44 +234,61 @@ impl CheckpointReplication {
     /// Go on in the committed owner history `lineage`.
     ///
     /// A later history has no progress or outstanding offers in common with the preceding one, even
-    /// if its first local revision is smaller. An earlier one changes nothing: the installation of
-    /// a history and the publication of a state that carries one can reach this in either order.
+    /// if its first local revision is smaller. Any announcer from the preceding history has its end
+    /// signal woken and finishes at its next step. An earlier one changes nothing: the
+    /// installation of a history and the publication of a state that carries one can reach this in
+    /// either order.
     ///
     /// What each replica said about taking offers goes on into the later history. An older switch
     /// can still arrive, and only the newest one on record tells it from a newer one. A replica
     /// that takes offers in the later history, and refused those of the one before, says so itself.
     pub fn set_lineage(&self, lineage: CheckpointLineage) {
-        let mut state = self.shared.state();
-        if let Some(current) = state.lineage
-            && current >= lineage
-        {
-            return;
-        }
-        let mut replicas = std::mem::take(&mut state.replicas);
-        for offers in replicas.values_mut() {
-            offers.offered = None;
-        }
-        *state = ReplicationState {
-            lineage: Some(lineage),
-            replicas,
-            ..ReplicationState::default()
+        let notify_ended = {
+            let mut state = self.shared.state();
+            if state.retired {
+                return;
+            }
+            if let Some(current) = state.lineage
+                && current >= lineage
+            {
+                return;
+            }
+            let notify_ended = state.has_end_observer || !state.offering.is_empty();
+            let mut replicas = std::mem::take(&mut state.replicas);
+            for offers in replicas.values_mut() {
+                offers.offered = None;
+            }
+            *state = ReplicationState {
+                lineage: Some(lineage),
+                retired: false,
+                has_end_observer: false,
+                progress: ReplicaProgress::default(),
+                newest: None,
+                offering: BTreeSet::new(),
+                replicas,
+            };
+            notify_ended
         };
-        drop(state);
+        if notify_ended {
+            self.shared.ended.notify_waiters();
+        }
         self.shared.progressed.notify_waiters();
         self.shared.announced.notify_one();
     }
 
     /// Go on in the committed owner history `lineage` with the same state, offering its newest
-    /// revision once more in the later history.
+    /// revision once more in the later history to each ready replica in `replicas`.
     ///
     /// Progress and earlier offers belong to the history before, so they are cleared; what each
-    /// replica said about taking offers stays, as in [`Self::set_lineage`]. The newest revision
-    /// stays on record — raised to `revision` when the state holds a newer one than it last
-    /// offered — so a replica that says it can take offers again after the change is offered it in
-    /// the later history, and an announcer is returned when there is a revision to offer.
+    /// replica said about taking offers stays, as in [`Self::set_lineage`]. Any announcer from the
+    /// preceding history has its end signal woken and finishes at its next step. The newest
+    /// revision stays on record — raised to `revision` when the state holds a newer one than it
+    /// last offered — so a replica that says it can take offers again after the change is offered
+    /// it in the later history, and one independent [`Announcer`] per ready replica is returned
+    /// when there is a revision to offer.
     ///
-    /// An earlier or equal history changes nothing.
-    #[must_use = "an announcer that nothing drives offers nothing"]
+    /// An earlier or equal history, or a retired replication, changes nothing.
+    #[must_use = "announcers that nothing drives offer nothing"]
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -278,38 +299,65 @@ impl CheckpointReplication {
             bound = "one synchronous history transition; no state guard crosses a wait"
         )
     )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the caller supplies one synchronous read of its published assignment"
+        )
+    )]
     pub fn continue_lineage(
         &self,
         lineage: CheckpointLineage,
         revision: Option<u64>,
-    ) -> Option<Announcer> {
-        let mut state = self.shared.state();
-        if let Some(current) = state.lineage
-            && current >= lineage
-        {
-            return None;
-        }
-        let newest = match (state.newest, revision) {
-            (Some(offered), Some(held)) => Some(offered.max(held)),
-            (Some(offered), None) => Some(offered),
-            (None, Some(held)) => Some(held),
-            (None, None) => None,
+        replicas: impl FnOnce() -> BTreeSet<ClusterNodeName>,
+    ) -> Vec<Announcer> {
+        let (notify_ended, announcers) = {
+            let mut state = self.shared.state();
+            if state.retired {
+                return Vec::new();
+            }
+            if let Some(current) = state.lineage
+                && current >= lineage
+            {
+                return Vec::new();
+            }
+            let notify_ended = state.has_end_observer || !state.offering.is_empty();
+            let newest = match (state.newest, revision) {
+                (Some(offered), Some(held)) => Some(offered.max(held)),
+                (Some(offered), None) => Some(offered),
+                (None, Some(held)) => Some(held),
+                (None, None) => None,
+            };
+            let mut replica_offers = std::mem::take(&mut state.replicas);
+            for offers in replica_offers.values_mut() {
+                offers.offered = None;
+            }
+            *state = ReplicationState {
+                lineage: Some(lineage),
+                retired: false,
+                has_end_observer: false,
+                progress: ReplicaProgress::default(),
+                newest,
+                offering: BTreeSet::new(),
+                replicas: replica_offers,
+            };
+            let mut announcers = Vec::new();
+            if let Some(newest) = newest {
+                let assigned = replicas();
+                for replica in state.progress.awaiting(&assigned, newest) {
+                    if let Some(announcer) = state.start_announcer(&replica, newest, &self.shared) {
+                        announcers.push(announcer);
+                    }
+                }
+            }
+            (notify_ended, announcers)
         };
-        let mut replicas = std::mem::take(&mut state.replicas);
-        for offers in replicas.values_mut() {
-            offers.offered = None;
+        if notify_ended {
+            self.shared.ended.notify_waiters();
         }
-        *state = ReplicationState {
-            lineage: Some(lineage),
-            replicas,
-            newest,
-            ..ReplicationState::default()
-        };
-        let announcer = newest.and_then(|revision| state.announce(revision, &self.shared));
-        drop(state);
         self.shared.progressed.notify_waiters();
         self.shared.announced.notify_one();
-        announcer
+        announcers
     }
 
     /// Accept a replica report only for the history this owner currently publishes. The line
@@ -326,12 +374,15 @@ impl CheckpointReplication {
         }
     }
 
-    /// Offer `revision` to the replicas.
+    /// Offer `revision` to the placement's current `replicas`, starting one independent
+    /// [`Announcer`] for each ready, lagging replica that does not already have an announcer
+    /// running.
     ///
-    /// An announcer already offering keeps offering the newer of its revision and `revision`, and
-    /// nothing is returned. Otherwise the returned announcer offers `revision`, and the caller
-    /// drives it until it finishes. A retired replication offers nothing.
-    #[must_use = "an announcer that nothing drives offers nothing"]
+    /// `replicas` runs under this placement's lock, so a concurrent schedule adding a replica
+    /// either is seen here or finds `newest` already updated when it calls [`Self::offer_again`].
+    /// A replica whose announcer is already running picks up the newer revision at its next step.
+    /// A retired replication offers nothing.
+    #[must_use = "announcers that nothing drives offer nothing"]
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -342,8 +393,34 @@ impl CheckpointReplication {
             bound = "one synchronous progress transition; no state guard crosses a wait"
         )
     )]
-    pub fn offer(&self, revision: u64) -> Option<Announcer> {
-        self.shared.state().announce(revision, &self.shared)
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the caller supplies one synchronous read of its published assignment"
+        )
+    )]
+    pub fn offer(
+        &self,
+        revision: u64,
+        replicas: impl FnOnce() -> BTreeSet<ClusterNodeName>,
+    ) -> Vec<Announcer> {
+        let mut state = self.shared.state();
+        if state.retired {
+            return Vec::new();
+        }
+        let newest = match state.newest {
+            Some(newest) => newest.max(revision),
+            None => revision,
+        };
+        state.newest = Some(newest);
+        let assigned = replicas();
+        let mut started = Vec::new();
+        for replica in state.progress.awaiting(&assigned, newest) {
+            if let Some(announcer) = state.start_announcer(&replica, newest, &self.shared) {
+                started.push(announcer);
+            }
+        }
+        started
     }
 
     /// Record that `replica` said, with `switch`, that it can take offers again. Whether that
@@ -367,10 +444,10 @@ impl CheckpointReplication {
         offers.hears_ready(switch)
     }
 
-    /// Offer `replica` the newest revision again, and return the announcer that offers it when none
-    /// runs: it says it takes offers again, its refusal ended with the run that made it, an offer
-    /// to it ended undelivered and its link returned, or the schedule names it a replica anew. A
-    /// replica that said it cannot take offers is still offered nothing.
+    /// Offer `replica` the newest revision again, and return its announcer when none runs for it:
+    /// it says it takes offers again, its refusal ended with the run that made it, or the schedule
+    /// names it a replica anew. A replica that said it cannot take offers or already holds the
+    /// newest revision is offered nothing.
     #[must_use = "an announcer that nothing drives offers nothing"]
     #[cfg_attr(
         nervix_lint,
@@ -384,11 +461,78 @@ impl CheckpointReplication {
     )]
     pub fn offer_again(&self, replica: &ClusterNodeName) -> Option<Announcer> {
         let mut state = self.shared.state();
+        if state.retired {
+            return None;
+        }
         if let Some(offers) = state.replicas.get_mut(replica) {
             offers.offered = None;
         }
         let newest = state.newest?;
-        state.announce(newest, &self.shared)
+        state.start_announcer(replica, newest, &self.shared)
+    }
+
+    /// Offer `replica` the newer of `revision` and the newest revision offered so far, even when
+    /// it was already offered that revision before. Used when a state (such as Kafka offsets
+    /// committed without replicas) can advance past the last revision offered.
+    #[must_use = "an announcer that nothing drives offers nothing"]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the retained checkpoint replication handle serializes progress and \
+                      announcement state",
+            key = "checkpoint placement and replica",
+            bound = "one synchronous offer transition; no state guard crosses a wait"
+        )
+    )]
+    pub fn offer_again_at(&self, replica: &ClusterNodeName, revision: u64) -> Option<Announcer> {
+        let mut state = self.shared.state();
+        if state.retired {
+            return None;
+        }
+        let newest = match state.newest {
+            Some(newest) => newest.max(revision),
+            None => revision,
+        };
+        state.newest = Some(newest);
+        if let Some(offers) = state.replicas.get_mut(replica) {
+            offers.offered = None;
+        }
+        state.start_announcer(replica, newest, &self.shared)
+    }
+
+    /// Whether `replica` takes offers, as it said last.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the retained checkpoint replication handle serializes progress and \
+                      announcement state",
+            key = "checkpoint placement and replica",
+            bound = "one synchronous readiness read; no state guard crosses a wait"
+        )
+    )]
+    pub fn is_replica_ready(&self, replica: &ClusterNodeName) -> bool {
+        self.shared
+            .state()
+            .replicas
+            .get(replica)
+            .is_none_or(ReplicaOffers::is_ready)
+    }
+
+    /// The newest revision offered in the current history, or `None` before any offer.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the retained checkpoint replication handle serializes progress and \
+                      announcement state",
+            key = "checkpoint placement and revision",
+            bound = "one synchronous offer read; no state guard crosses a wait"
+        )
+    )]
+    pub fn newest_offered(&self) -> Option<u64> {
+        self.shared.state().newest
     }
 
     /// Record that `replica` said, with `switch`, that it cannot take offers, so none is made to it
@@ -606,7 +750,14 @@ impl Default for CheckpointReplication {
 
 impl Drop for CheckpointReplication {
     fn drop(&mut self) {
-        self.shared.state().announcement = Announcement::Retired;
+        let notify_ended = {
+            let mut state = self.shared.state();
+            state.retired = true;
+            state.has_end_observer || !state.offering.is_empty()
+        };
+        if notify_ended {
+            self.shared.ended.notify_waiters();
+        }
     }
 }
 
@@ -649,50 +800,140 @@ impl ReplicaConfirmations {
     }
 }
 
-/// The one announcer of a placement, offering its newest revision once to each replica that can
-/// take it and does not hold it yet.
+/// Signals when an [`Announcer`]'s owner history has been superseded or its replicated state has
+/// gone away.
+#[derive(Debug, Clone)]
+pub struct AnnouncerEnd {
+    shared: Arc<Shared>,
+    lineage: Option<CheckpointLineage>,
+}
+
+impl AnnouncerEnd {
+    /// Whether a later history has begun or the replicated state has gone away.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the retained checkpoint replication handle serializes progress and \
+                      announcement state",
+            key = "checkpoint placement and revision",
+            bound = "one synchronous state read; no state guard crosses a wait"
+        )
+    )]
+    pub fn is_ended(&self) -> bool {
+        let state = self.shared.state();
+        state.retired || state.lineage != self.lineage
+    }
+
+    /// Wait until a later history begins or the replicated state goes away.
+    ///
+    /// Registers for the next end notification before reading the state, so a retirement or
+    /// lineage advance landing between the check and the wait is never missed.
+    pub async fn until_ended(&self) {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let mut notified = pin!(self.shared.ended.notified());
+            notified.as_mut().enable();
+            if self.is_ended() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// The announcer for one replica of a placement, offering the placement's newest revision to that
+/// replica until it holds or was offered the newest revision, refuses offers, leaves the schedule,
+/// a later history begins, or the replicated state goes away.
 ///
-/// Dropping an announcer before it finished, as cancelling the task that drives it does, hands its
-/// announcement back, so the next offer starts another announcer.
+/// Dropping an announcer before it finished, as cancelling the task that drives it does, hands the
+/// replica's slot back and clears any undelivered in-flight offer, so the next offer or renewal
+/// starts another announcer for that replica.
 #[derive(Debug)]
 pub struct Announcer {
     shared: Arc<Shared>,
+    replica: ClusterNodeName,
     lineage: Option<CheckpointLineage>,
+    in_flight: Option<u64>,
     finished: bool,
 }
 
-/// What an announcer does next.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What one replica's announcer does next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnnouncerStep {
-    /// Offer `revision` to `lagging`, the replicas that can take it, do not hold it yet and were
-    /// not offered it yet, then step again.
-    Offer {
-        revision: u64,
-        lagging: BTreeSet<ClusterNodeName>,
-    },
-    /// Every replica that can take an offer holds the revision offered or was offered it, the
-    /// placement has no replicas, or the replicated state is gone: the announcement ended.
+    /// Offer `revision` to this announcer's replica, then report delivered or undelivered and step
+    /// again.
+    Offer { revision: u64 },
+    /// This replica holds the newest revision or was offered it, refuses offers, is no longer
+    /// assigned, a later history began, or the replicated state is gone: the announcement ended.
     Finished,
 }
 
 impl Announcer {
+    /// The replica this announcer offers to.
+    pub fn replica(&self) -> &ClusterNodeName {
+        &self.replica
+    }
+
     /// The committed history this announcer was created to offer.
     pub fn lineage(&self) -> Option<CheckpointLineage> {
         self.lineage
     }
 
-    /// The next step for the placement's replicas, which `replicas` reads.
+    /// Whether a later history has begun or the replicated state has gone away.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the retained checkpoint replication handle serializes progress and \
+                      announcement state",
+            key = "checkpoint placement and revision",
+            bound = "one synchronous state read; no state guard crosses a wait"
+        )
+    )]
+    pub fn is_ended(&self) -> bool {
+        let state = self.shared.state();
+        state.retired || state.lineage != self.lineage
+    }
+
+    /// A cloneable end signal that resolves when a later history begins or the replicated state
+    /// goes away.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the retained checkpoint replication handle serializes progress and \
+                      announcement state",
+            key = "checkpoint placement and revision",
+            bound = "one synchronous state transition; no state guard crosses a wait"
+        )
+    )]
+    pub fn end_signal(&self) -> AnnouncerEnd {
+        let mut state = self.shared.state();
+        if !state.retired && state.lineage == self.lineage {
+            state.has_end_observer = true;
+        }
+        drop(state);
+        AnnouncerEnd {
+            shared: self.shared.clone(),
+            lineage: self.lineage,
+        }
+    }
+
+    /// The next step for this announcer's replica, checking whether it is still assigned via
+    /// `assigned`.
     ///
-    /// Each step offers the revision only to the replicas it was not offered to yet, and records
-    /// it as offered to them, so a revision is offered to a replica once. The announcement ends in
-    /// the same step that finds nobody left to offer it to. A newer revision offered concurrently,
-    /// or a replica that says it can take offers again, is either offered by this step or finds the
-    /// announcement ended and starts another announcer, so no offer is left without one.
+    /// Each step offers the newest revision only when the replica is assigned, takes offers, does
+    /// not hold the newest revision, and was not offered it yet, and records it as offered to this
+    /// replica. The announcement ends in the same step that finds nothing left to offer. A newer
+    /// revision offered concurrently, or a replica that says it can take offers again, is either
+    /// offered by this step or finds this replica's slot free and starts another announcer, so no
+    /// offer is left without one.
     ///
-    /// `replicas` reads the published assignment under this placement's lock. Whoever publishes an
-    /// assignment that names a replica anew offers to it again afterwards
-    /// ([`CheckpointReplication::offer_again`]), which takes the same lock. So that replica is
-    /// offered the revision by this step, or by the announcer the other call starts.
+    /// `assigned` reads the published assignment under this placement's lock. Whoever publishes an
+    /// assignment that names this replica anew calls [`CheckpointReplication::offer_again`], which
+    /// takes the same lock. So this replica is offered the revision by this step, or by the
+    /// announcer the other call starts.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -709,33 +950,69 @@ impl Announcer {
             reason = "the caller supplies one synchronous read of its published assignment"
         )
     )]
-    pub fn next(&mut self, replicas: impl FnOnce() -> BTreeSet<ClusterNodeName>) -> AnnouncerStep {
+    pub fn next(&mut self, assigned: impl FnOnce() -> bool) -> AnnouncerStep {
         let mut state = self.shared.state();
-        if state.lineage != self.lineage {
+        if state.retired || state.lineage != self.lineage {
+            self.in_flight = None;
             self.finished = true;
             return AnnouncerStep::Finished;
         }
-        let Announcement::Offering { revision } = state.announcement else {
-            // The replicated state is gone. Only this announcer hands the announcement back to
-            // idle, and it finishes when it does.
-            self.finished = true;
-            return AnnouncerStep::Finished;
-        };
-        let mut lagging = BTreeSet::new();
-        for replica in state.progress.awaiting(&replicas(), revision) {
-            let offers = state.replicas.entry(replica.clone()).or_default();
-            if !offers.is_ready() || offers.was_offered(revision) {
-                continue;
+        self.in_flight = None;
+        let still_assigned = assigned();
+        if still_assigned
+            && let Some(newest) = state.newest
+            && !state.progress.holds(&self.replica, newest)
+        {
+            let ready_and_unoffered = state
+                .replicas
+                .get(&self.replica)
+                .is_none_or(|offers| offers.is_ready() && !offers.was_offered(newest));
+            if ready_and_unoffered {
+                state
+                    .replicas
+                    .entry(self.replica.clone())
+                    .or_default()
+                    .offered = Some(newest);
+                self.in_flight = Some(newest);
+                return AnnouncerStep::Offer { revision: newest };
             }
-            offers.offered = Some(revision);
-            lagging.insert(replica);
         }
-        if !lagging.is_empty() {
-            return AnnouncerStep::Offer { revision, lagging };
-        }
-        state.announcement = Announcement::Idle;
+        state.offering.remove(&self.replica);
         self.finished = true;
         AnnouncerStep::Finished
+    }
+
+    /// Record that the in-flight offer returned by [`Self::next`] was delivered.
+    pub fn delivered(&mut self) {
+        self.in_flight = None;
+    }
+
+    /// Record that the in-flight offer returned by [`Self::next`] did not reach the replica (for
+    /// example because membership dropped it or the assignment changed mid-send), clearing its
+    /// offered revision so the next step or a future return will offer the newest revision again.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the retained checkpoint replication handle serializes progress and \
+                      announcement state",
+            key = "checkpoint placement and replica",
+            bound = "one synchronous offer rollback; no state guard crosses a wait"
+        )
+    )]
+    pub fn undelivered(&mut self) {
+        let Some(revision) = self.in_flight.take() else {
+            return;
+        };
+        let mut state = self.shared.state();
+        if state.retired || state.lineage != self.lineage {
+            return;
+        }
+        if let Some(offers) = state.replicas.get_mut(&self.replica)
+            && offers.offered == Some(revision)
+        {
+            offers.offered = None;
+        }
     }
 }
 
@@ -745,10 +1022,14 @@ impl Drop for Announcer {
             return;
         }
         let mut state = self.shared.state();
-        if state.lineage == self.lineage
-            && let Announcement::Offering { .. } = state.announcement
-        {
-            state.announcement = Announcement::Idle;
+        if !state.retired && state.lineage == self.lineage {
+            state.offering.remove(&self.replica);
+            if let Some(revision) = self.in_flight.take()
+                && let Some(offers) = state.replicas.get_mut(&self.replica)
+                && offers.offered == Some(revision)
+            {
+                offers.offered = None;
+            }
         }
     }
 }

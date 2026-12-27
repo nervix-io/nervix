@@ -314,6 +314,13 @@
           "run": ["restarted-replica"]
         },
         {
+          "id": "blocked-replica",
+          "shard": 10,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of one unreachable replica stalling checkpoint offers to another healthy replica",
+          "run": ["blocked-replica"]
+        },
+        {
           "id": "moved-partition",
           "shard": 8,
           "budget_minutes": 12,
