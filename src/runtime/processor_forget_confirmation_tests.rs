@@ -113,6 +113,7 @@ impl DrivenClaims<'_> {
             &clock,
             HolderKeyRequest {
                 epoch: self.unit.transition.epoch,
+                claimant: CLAIMANT,
                 key: Some(key.clone()),
                 step: HolderStep::Forget(reply),
             },

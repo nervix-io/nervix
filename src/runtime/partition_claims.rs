@@ -1361,23 +1361,20 @@ impl Runtime {
             holder,
             ..
         } = subject;
-        let unread = match self
+        let (unit, unread) = match self
             .copy_stays_with(domain, transition, *holder, key, copy)
             .await
         {
             Ok(stays) => return Ok(stays),
-            Err(error) => error,
+            Err(failed) => failed,
         };
         let entity = entity.clone();
-        let failure = if self.table_is_lost(domain, transition, *holder) {
+        let failure = if self.table_is_lost(domain, transition, unit) {
             // Nobody can say any more which partition goes on with the copy's branch, so the copy
             // stays where it is.
             PartitionClaimError::OwnerLost { entity }
         } else {
-            PartitionClaimError::HolderTable {
-                entity,
-                unit: *holder,
-            }
+            PartitionClaimError::HolderTable { entity, unit }
         };
         Err(unread.change_context(failure))
     }

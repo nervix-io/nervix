@@ -161,9 +161,18 @@ impl Runtime {
         let Some(newest) = candidates.next() else {
             return Ok(None);
         };
+        let mut outdated: Vec<Unit> = candidates.map(|older| older.unit).collect();
+        if !outdated.is_empty()
+            && entity.kind != nervix_models::ModelKind::Parametrizer
+            && self
+                .another_partition_holds_former_branch(domain, transition, key)
+                .await
+        {
+            outdated.clear();
+        }
         Ok(Some(LocatedKey {
             holder: newest.unit,
-            outdated: candidates.map(|older| older.unit).collect(),
+            outdated,
         }))
     }
 

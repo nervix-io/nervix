@@ -100,7 +100,7 @@ impl MaterializedPartitionMoves {
         }
         let branch = Some(key.clone());
         if holder == unit {
-            if self.keeps_row(runtime, state, &key, unit, PartitionClaimStep::Release)?
+            if self.keeps_row(runtime, state, unit, &key, PartitionClaimStep::Release)?
                 && !self.holdings.needs_confirmation(&branch)
             {
                 end.send(PartitionKeyOfferEnd::Keep)
