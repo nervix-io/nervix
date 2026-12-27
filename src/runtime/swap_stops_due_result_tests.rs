@@ -309,3 +309,494 @@ fn a_result_that_falls_due_while_a_swap_waits_for_its_window_leaves_once(
         counts.expect_results(expected).await;
     });
 }
+
+fn reorderer_node() -> NodeRef {
+    NodeRef::new(ModelKind::Reorderer, named::<ModelName>("held"))
+}
+
+fn correlator_node() -> NodeRef {
+    NodeRef::new(ModelKind::Correlator, named::<ModelName>("pairing"))
+}
+
+fn planned_move_reorderer_schedule(domain: &DomainName, moved: bool) -> ScheduledDomain {
+    let held_stmt = "CREATE REORDERER held FROM incoming BY SCHEMA event INHERIT seq MAX TIME 6s \
+                     UNPARAMETRIZED TO result INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB";
+    let spare = if moved { ", spare" } else { "" };
+    let last_stmt = format!(
+        "CREATE JUNCTION last FROM result{spare} ATTACHED UNPARAMETRIZED TO outgoing INHERIT ALL \
+         FLUSH IMMEDIATE"
+    );
+    let mut nodes = test_event_relays(&["incoming", "result", "spare", "outgoing"]);
+    let mut placed = nodes.split_off(1);
+    placed.extend(scheduled_statements(&[held_stmt, &last_stmt]));
+    let (node_1, node_2) = (cluster_node("node-1"), cluster_node("node-2"));
+    for node in placed {
+        let owner = if moved && node.identity() == reorderer_node() {
+            &node_2
+        } else {
+            &node_1
+        };
+        nodes.push(node.placed_on(Some(owner.clone()), vec![owner.clone()]));
+    }
+    ScheduledDomain::new(domain.clone(), nodes, Vec::new())
+}
+
+fn planned_move_correlator_schedule(domain: &DomainName, moved: bool) -> ScheduledDomain {
+    let pairing_stmt = "CREATE CORRELATOR pairing LEFT FROM orders RIGHT FROM payments CORRELATE \
+                        BY SCHEMA event LEFT INHERIT seq RIGHT INHERIT seq MATCH EARLIEST MAX \
+                        TIME 6s ON CORRELATION TIMEOUT SEND TO aside, DROP UNPARAMETRIZED TO \
+                        paired SET seq = left.seq FLUSH IMMEDIATE";
+    let after_stmt = "CREATE JUNCTION after_aside FROM aside ATTACHED UNPARAMETRIZED TO outgoing \
+                      INHERIT ALL FLUSH IMMEDIATE";
+    let mut nodes = test_event_relays(&["orders", "payments", "aside", "paired", "outgoing"]);
+    let mut placed = nodes.split_off(1);
+    placed.extend(scheduled_statements(&[pairing_stmt, after_stmt]));
+    let (node_1, node_2) = (cluster_node("node-1"), cluster_node("node-2"));
+    for node in placed {
+        let owner = if moved && node.identity() == correlator_node() {
+            &node_2
+        } else {
+            &node_1
+        };
+        nodes.push(node.placed_on(Some(owner.clone()), vec![owner.clone()]));
+    }
+    ScheduledDomain::new(domain.clone(), nodes, Vec::new())
+}
+
+async fn feed_single_row(
+    runtime: &Runtime,
+    domain: &DomainName,
+    relay: &str,
+    seq: i64,
+    now: nervix_models::Timestamp,
+) -> crate::runtime_ack::AckCompletion {
+    let schema = runtime
+        .inner
+        .executions
+        .get(domain)
+        .assured("the test domain keeps its execution installed")
+        .relay_schemas
+        .get(&named::<RelayName>(relay))
+        .assured("the fixture declares the relay")
+        .clone();
+    let (source, answer) = AckSet::root();
+    let row = test_runtime_row([("seq".to_string(), RuntimeValue::I64(seq))])
+        .with_ingested_at_watermarks(now);
+    let batch = RelayRecordBatch::single(schema, None, row, source.clone())
+        .assured("the row matches the schema of the relay");
+    let taken = relay_services(runtime, domain, relay)
+        .enqueue_owner_batch(&batch, Unit::SINGLE)
+        .await;
+    assert!(
+        taken.is_ok(),
+        "the owner of a running relay takes every row"
+    );
+    source.ack_success();
+    drop(batch);
+    answer
+}
+
+async fn wait_processor_idle(work: &NodeQuiesceCounters) {
+    let idle = timeout(PATIENCE, async {
+        while work.queued() != 0 || work.admitted_work() != 0 {
+            nervix_primitives::task::consume_budget().await;
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    assert!(idle.is_ok(), "the processor takes the row in");
+}
+
+/// A planned move holds `result` closed while moving a reorderer together with a downstream
+/// reader of `result`. When a held row falls due before the swap stops the reorderer, the
+/// reorderer hands the due row off to `DeferredOwnerDeliveries` and the swap completes without
+/// deadlocking on the move's own `Producers` gate. On a failed swap rollback, the deferred row
+/// waits without touching stale routes until the retry swap publishes and the move's hold ends,
+/// then arrives exactly once.
+#[rstest::rstest]
+fn a_planned_move_of_a_reorderer_and_its_output_relay_delivers_due_rows_once(
+    #[values(false, true)] fails: bool,
+) {
+    on_a_node_worker_stack(async move {
+        let domain = domain("default");
+        let installed = planned_move_reorderer_schedule(&domain, false);
+        let desired = planned_move_reorderer_schedule(&domain, true);
+        let runtime = node_running("node-1", &domain, installed.clone()).await;
+        let work = runtime.node_quiesce_counters(&domain, reorderer_node());
+        let mut observed = relay_services(&runtime, &domain, "result")
+            .add_local_runtime_consumer(AckMode::Attached);
+
+        let clock = runtime
+            .domain_clock_lifecycle(&domain)
+            .assured("the node runs the domain");
+        let now = clock
+            .execution_snapshot()
+            .assured("the clock of a running domain can be read")
+            .now();
+        clock.hold(now);
+        let answer = feed_single_row(&runtime, &domain, "incoming", 42, now).await;
+        wait_processor_idle(&work).await;
+
+        let last = NodeRef::new(ModelKind::Junction, named::<ModelName>("last"));
+        let coord = CoordinationIdentity::new(cluster_node("node-1"), 1, 1);
+        let targets = EntityGateTargets::Units(vec![
+            NodeUnitRef::new(reorderer_node(), Unit::SINGLE),
+            NodeUnitRef::new(last.clone(), Unit::SINGLE),
+        ]);
+        runtime
+            .engage_entity_gate_operation(
+                &coord,
+                &domain,
+                &[named("incoming"), named("result")],
+                &targets,
+                EntityGatePurpose::OwnershipHandoff,
+                EntityGateLease {
+                    deadline: Instant::now() + Duration::from_secs(60),
+                    reason: "planned move reorderer with output relay",
+                },
+            )
+            .await
+            .assured("ownership handoff gate engages");
+
+        // Advance the domain clock past MAX TIME (6s) so the held row falls due during the move.
+        clock.hold(
+            now.checked_add(Duration::from_secs(7))
+                .assured("seven seconds after now fits the clock"),
+        );
+
+        let local_node = cluster_node("node-1");
+        if fails {
+            runtime
+                .inner
+                .fault_injection
+                .fail_entity_swaps_while_replacing_on(&local_node, &domain, last.clone());
+        }
+
+        let first_try = timeout(
+            PATIENCE,
+            swap_running_domain(&runtime, &domain, &installed, &desired),
+        )
+        .await
+        .expect("a planned-move swap never deadlocks on its own OwnershipHandoff gate");
+        assert_eq!(first_try.is_err(), fails, "{first_try:?}");
+
+        let result_services = relay_services(&runtime, &domain, "result");
+        assert!(
+            result_services.fanout.outstanding_work_len() >= 1,
+            "the deferred due row stays counted in transit until the hold releases"
+        );
+
+        if fails {
+            runtime
+                .inner
+                .fault_injection
+                .clear_entity_swap_failures_on(&local_node, &domain);
+            // Even while rolled back, nothing was delivered prematurely onto stale routes.
+            assert!(
+                timeout(Duration::from_millis(50), observed.recv())
+                    .await
+                    .is_err(),
+                "a rolled-back planned move must not deliver deferred rows before a retry \
+                 publishes"
+            );
+            timeout(
+                PATIENCE,
+                swap_running_domain(&runtime, &domain, &installed, &desired),
+            )
+            .await
+            .expect("the retry swap finishes without deadlock")
+            .assured("the retry swap succeeds once the fault clears");
+        }
+
+        // Before the coordinated OwnershipHandoff hold releases, the drainer waits for every
+        // participant to install the revision rather than fanning out prematurely.
+        assert!(
+            timeout(Duration::from_millis(50), observed.recv())
+                .await
+                .is_err(),
+            "deferred planned-move rows wait until OwnershipHandoff releases"
+        );
+
+        runtime
+            .release_entity_gate_operation(&coord, &domain)
+            .await
+            .assured("ownership handoff gate releases");
+
+        let delivered = timeout(PATIENCE, observed.recv())
+            .await
+            .expect("the deferred due row arrives once the planned hold releases")
+            .assured("the test consumer stays attached");
+        assert_eq!(delivered.batch.batch().num_rows(), 1);
+        assert_eq!(
+            delivered.batch.value(0, "seq").ok().flatten(),
+            Some(RuntimeValue::I64(42))
+        );
+        delivered.ack_success();
+        assert_eq!(
+            timeout(PATIENCE, answer.wait())
+                .await
+                .expect("the source ack completes once the deferred due row is consumed"),
+            AckOutcome::Ack
+        );
+
+        // No duplicate arrives and transit settles cleanly to zero.
+        assert!(
+            timeout(Duration::from_millis(50), observed.recv())
+                .await
+                .is_err(),
+            "the due row arrives once, never twice"
+        );
+        let settled = timeout(PATIENCE, async {
+            while result_services.fanout.outstanding_work_len() != 0 {
+                nervix_primitives::task::consume_budget().await;
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        assert!(settled.is_ok(), "transit accounting returns to zero");
+    });
+}
+
+/// A planned move that closes a correlator's timeout relay (`aside`) completes when an unmatched
+/// row times out during the move, and delivers the timed-out row once after the hold releases.
+#[test]
+fn a_planned_move_of_a_correlator_and_its_timeout_relay_delivers_timed_out_rows_once() {
+    on_a_node_worker_stack(async move {
+        let domain = domain("default");
+        let installed = planned_move_correlator_schedule(&domain, false);
+        let desired = planned_move_correlator_schedule(&domain, true);
+        let runtime = node_running("node-1", &domain, installed.clone()).await;
+        let work = runtime.node_quiesce_counters(&domain, correlator_node());
+        let mut observed = relay_services(&runtime, &domain, "aside")
+            .add_local_runtime_consumer(AckMode::Attached);
+
+        let clock = runtime
+            .domain_clock_lifecycle(&domain)
+            .assured("the node runs the domain");
+        let now = clock
+            .execution_snapshot()
+            .assured("the clock of a running domain can be read")
+            .now();
+        clock.hold(now);
+        let answer = feed_single_row(&runtime, &domain, "orders", 99, now).await;
+        wait_processor_idle(&work).await;
+
+        let after = NodeRef::new(ModelKind::Junction, named::<ModelName>("after_aside"));
+        let coord = CoordinationIdentity::new(cluster_node("node-1"), 1, 2);
+        let targets = EntityGateTargets::Units(vec![
+            NodeUnitRef::new(correlator_node(), Unit::SINGLE),
+            NodeUnitRef::new(after, Unit::SINGLE),
+        ]);
+        runtime
+            .engage_entity_gate_operation(
+                &coord,
+                &domain,
+                &[named("orders"), named("payments"), named("aside")],
+                &targets,
+                EntityGatePurpose::OwnershipHandoff,
+                EntityGateLease {
+                    deadline: Instant::now() + Duration::from_secs(60),
+                    reason: "planned move correlator with timeout relay",
+                },
+            )
+            .await
+            .assured("ownership handoff gate engages");
+
+        clock.hold(
+            now.checked_add(Duration::from_secs(7))
+                .assured("seven seconds after now fits the clock"),
+        );
+
+        timeout(
+            PATIENCE,
+            swap_running_domain(&runtime, &domain, &installed, &desired),
+        )
+        .await
+        .expect("a planned-move correlator swap never deadlocks on its own OwnershipHandoff gate")
+        .assured("the correlator swap succeeds");
+
+        runtime
+            .release_entity_gate_operation(&coord, &domain)
+            .await
+            .assured("ownership handoff gate releases");
+
+        let delivered = timeout(PATIENCE, observed.recv())
+            .await
+            .expect("the timed-out row arrives once the planned hold releases")
+            .assured("the test consumer stays attached");
+        assert_eq!(delivered.batch.batch().num_rows(), 1);
+        assert_eq!(
+            delivered.batch.value(0, "seq").ok().flatten(),
+            Some(RuntimeValue::I64(99))
+        );
+        delivered.ack_success();
+        assert_eq!(
+            timeout(PATIENCE, answer.wait())
+                .await
+                .expect("the source ack completes once the deferred timed-out row is consumed"),
+            AckOutcome::Ack
+        );
+        assert!(
+            timeout(Duration::from_millis(50), observed.recv())
+                .await
+                .is_err(),
+            "the timed-out row arrives once, never twice"
+        );
+    });
+}
+
+/// An error arm (or direct producer flush via `ingest_stream_boundary_message`) writing into a
+/// relay held by an active planned move hands off into `DeferredOwnerDeliveries` without
+/// deadlocking on the `Producers` gate and delivers once the swap publishes and the hold releases.
+#[test]
+fn a_planned_move_error_arm_writing_into_a_held_relay_finishes_and_delivers_once() {
+    on_a_node_worker_stack(async move {
+        let domain = domain("default");
+        let installed = planned_move_reorderer_schedule(&domain, false);
+        let runtime = node_running("node-1", &domain, installed).await;
+        let result_services = relay_services(&runtime, &domain, "result");
+        let mut observed = result_services.add_local_runtime_consumer(AckMode::Attached);
+
+        let last = NodeRef::new(ModelKind::Junction, named::<ModelName>("last"));
+        let coord = CoordinationIdentity::new(cluster_node("node-1"), 1, 3);
+        let targets = EntityGateTargets::Units(vec![
+            NodeUnitRef::new(reorderer_node(), Unit::SINGLE),
+            NodeUnitRef::new(last, Unit::SINGLE),
+        ]);
+        runtime
+            .engage_entity_gate_operation(
+                &coord,
+                &domain,
+                &[named("incoming"), named("result")],
+                &targets,
+                EntityGatePurpose::OwnershipHandoff,
+                EntityGateLease {
+                    deadline: Instant::now() + Duration::from_secs(60),
+                    reason: "planned move with error-arm relay",
+                },
+            )
+            .await
+            .assured("ownership handoff gate engages");
+
+        let reassignments = vec![NodeUnitRef::new(reorderer_node(), Unit::SINGLE)];
+        let held = runtime.planned_move_held_relay_units(&domain, &reassignments);
+        let (units, releases) = held
+            .get(&named::<RelayName>("result"))
+            .assured("result is held by the matching planned move");
+        let units = units.iter().copied().collect::<Vec<_>>();
+        let guard = RelayBoundaryServices::begin_planned_move_handoff(
+            &result_services,
+            &units,
+            releases.clone(),
+        );
+
+        // Simulate an error arm flushing into the held relay via `ingest_stream_boundary_message`.
+        let schema = runtime
+            .inner
+            .executions
+            .get(&domain)
+            .assured("domain execution is installed")
+            .relay_schemas
+            .get(&named::<RelayName>("result"))
+            .assured("result schema exists")
+            .clone();
+        let (root, completion) = AckSet::root();
+        let batch = RelayRecordBatch::single(
+            schema,
+            None,
+            test_runtime_row([("seq".to_string(), RuntimeValue::I64(77))]),
+            root.clone(),
+        )
+        .assured("error row matches result schema");
+        timeout(
+            PATIENCE,
+            runtime.ingest_stream_boundary_message(
+                &domain,
+                &named("result"),
+                &result_services,
+                &batch,
+                OwnerEntry::Produced,
+            ),
+        )
+        .await
+        .expect("error-arm delivery into a held relay never deadlocks while handoff is armed")
+        .assured("error-arm delivery hands off cleanly");
+        root.ack_success();
+        drop(batch);
+
+        // Publish swap routes, disarm guard, and release the OwnershipHandoff hold.
+        result_services.notify_swap_published();
+        drop(guard);
+        runtime
+            .release_entity_gate_operation(&coord, &domain)
+            .await
+            .assured("ownership handoff gate releases");
+
+        let delivered = timeout(PATIENCE, observed.recv())
+            .await
+            .expect("error-arm row arrives once the planned hold releases")
+            .assured("consumer stays attached");
+        assert_eq!(
+            delivered.batch.value(0, "seq").ok().flatten(),
+            Some(RuntimeValue::I64(77))
+        );
+        delivered.ack_success();
+        assert_eq!(
+            timeout(PATIENCE, completion.wait())
+                .await
+                .expect("source ack completes"),
+            AckOutcome::Ack
+        );
+    });
+}
+
+/// An active `OwnershipHandoff` hold for one set of units must never arm planned-move deferred
+/// handoff for an unrelated swap touching disjoint units.
+#[test]
+fn an_unrelated_planned_move_hold_does_not_arm_deferred_handoff_for_another_swap() {
+    on_a_node_worker_stack(async move {
+        let domain = domain("default");
+        let installed = planned_move_reorderer_schedule(&domain, false);
+        let runtime = node_running("node-1", &domain, installed).await;
+
+        let coord = CoordinationIdentity::new(cluster_node("node-1"), 1, 4);
+        let targets =
+            EntityGateTargets::Units(vec![NodeUnitRef::new(reorderer_node(), Unit::SINGLE)]);
+        runtime
+            .engage_entity_gate_operation(
+                &coord,
+                &domain,
+                &[named("incoming"), named("result")],
+                &targets,
+                EntityGatePurpose::OwnershipHandoff,
+                EntityGateLease {
+                    deadline: Instant::now() + Duration::from_secs(60),
+                    reason: "unrelated planned move hold",
+                },
+            )
+            .await
+            .assured("ownership handoff gate engages");
+
+        let unrelated = vec![NodeUnitRef::new(
+            NodeRef::new(ModelKind::Junction, named::<ModelName>("last")),
+            Unit::SINGLE,
+        )];
+        assert!(
+            runtime
+                .planned_move_held_relay_units(&domain, &unrelated)
+                .is_empty(),
+            "an unrelated swap must not match another planned move's hold"
+        );
+        assert!(
+            runtime
+                .planned_move_held_relay_units(&domain, &[])
+                .is_empty(),
+            "a swap with no reassignments must not match a planned move's hold"
+        );
+
+        runtime
+            .release_entity_gate_operation(&coord, &domain)
+            .await
+            .assured("ownership handoff gate releases");
+    });
+}

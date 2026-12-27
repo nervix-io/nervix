@@ -228,6 +228,9 @@ pub(super) struct EntityGateOperation {
     /// How long the hold may last, and who ends it.
     lease: Mutex<EntityGateLeaseState>,
     lease_changed: Notify,
+    /// Becomes `true` once the hold has ended so deferred swap handoffs can wait on release
+    /// without touching `self.lease`.
+    ended: watch::Sender<bool>,
 }
 
 /// The exact local operation identified by a drain question, and the step the question asks for.
@@ -264,6 +267,7 @@ enum EntityGateLeaseState {
 
 impl EntityGateOperation {
     fn new(scope: EntityGateScope, lease_deadline: Instant) -> Self {
+        let (ended, _) = watch::channel(false);
         Self {
             scope,
             state: Mutex::new(EntityGateOperationState::Engaging),
@@ -272,7 +276,13 @@ impl EntityGateOperation {
                 until: lease_deadline,
             }),
             lease_changed: Notify::new(),
+            ended,
         }
+    }
+
+    /// Lock-free handle that resolves once this hold has ended.
+    pub(super) fn release_signal(&self) -> super::relay_boundary::PlannedHoldRelease {
+        super::relay_boundary::PlannedHoldRelease::new(self.ended.subscribe())
     }
 
     /// Takes the hold up for the coordinator of its planned move, whose state may be captured from
@@ -341,6 +351,7 @@ impl EntityGateOperation {
     /// Ends the lease now, as a release, the runtime stopping or an engagement failing does.
     fn end_lease(&self) {
         *self.lease.lock() = EntityGateLeaseState::Ended;
+        self.ended.send_replace(true);
         self.lease_changed.notify_waiters();
     }
 
@@ -359,6 +370,7 @@ impl EntityGateOperation {
                     EntityGateLeaseState::Runs { until } => {
                         if Instant::now() >= until {
                             *lease = EntityGateLeaseState::Ended;
+                            self.ended.send_replace(true);
                             return;
                         }
                         Some(until)

@@ -612,6 +612,12 @@ impl RelayBoundaryServices {
             ..
         } = route;
         let in_parts = earlier.is_some();
+        if source.entry() == OwnerEntry::Produced
+            && !in_parts
+            && self.try_defer_for_planned_move(route.domain, route.relay, unit, batch)
+        {
+            return OwnerRound::Ended(OwnerDelivery::Admitted);
+        }
         let dispatch_gate = self.fanout.dispatch_gate();
         let ready = async {
             if let Some(parts) = earlier {
@@ -635,6 +641,22 @@ impl RelayBoundaryServices {
                 ));
             }
         };
+        if source.entry() == OwnerEntry::Produced
+            && !in_parts
+            && self.deferred_owner_deliveries.has_batch_for(&batch.key)
+        {
+            drop(permits);
+            let drained = self
+                .deferred_owner_deliveries
+                .wait_until_drained_or_handoff(unit, &batch.key);
+            if source.while_producer_lives(drained).await.is_none() {
+                return OwnerRound::Ended(reject_owner_delivery(
+                    batch,
+                    RelayRefusal::ProducerLifetimeEnded,
+                ));
+            }
+            return OwnerRound::Ended(OwnerDelivery::Rerouted(Box::new(batch.clone())));
+        }
         let Some(owner) = self.owner_of(unit) else {
             return OwnerRound::Ended(reject_owner_delivery(batch, RelayRefusal::OwnerUnavailable));
         };

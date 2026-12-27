@@ -1214,7 +1214,14 @@ new revision, and each branch restores from them when it starts again. What fall
 unit after its capture is sent [once, by one of its two
 owners](./data-plane-concurrency.md#ownership-handoff-drain-before-freeze): a window's result by the
 new one, from the copy, and a row a reorderer or a correlator holds by the old one, because no copy
-carries it.
+carries it. When the same planned move also closes the relay that processor writes into (because
+that output, correlation-timeout, or error-arm relay moves alongside the processor or a downstream
+reader of it moves), the old server's swap hands those due rows over to the relay's deferred
+handoff queue (`DeferredOwnerDeliveries`) before the closed gate so the old server finishes
+preparing the committed revision without waiting on the move's own hold or sending to a former
+relay owner that already moved. Once the old server publishes the new routes and the coordinator
+releases the planned move's hold after all participants have prepared the revision, the relay's
+drainer delivers the held rows once in per-branch FIFO order onto the new owner.
 
 Nervix writes the new schedule only after that drain succeeds. A drain writes and activates one hard
 group or independent node at a time. Placement consolidation gates all of its moved groups together
