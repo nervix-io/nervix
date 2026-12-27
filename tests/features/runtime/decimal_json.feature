@@ -193,7 +193,7 @@ Feature: Exact decimal numbers in JSON
       CREATE JAQ JSON CODEC json_quote TO SCHEMA quote
         WITH JAQ TRANSFORMATIONS ON INGESTION '{source: "jaq", price: .price}';
       CREATE PROTOBUF CODEC proto_quote USING RESOURCE quote_definition VERSION 1
-        CONFIG {'file' = 'price.proto', 'include' = '.'} MESSAGE 'prices.Quote' TO SCHEMA quote
+        CONFIG {file = 'price.proto', include = '.'} MESSAGE 'prices.Quote' TO SCHEMA quote
         WITH JAQ TRANSFORMATIONS ON INGESTION '{source: "protobuf", price: .price}';
       CREATE RELAY quotes SCHEMA quote UNPARAMETRIZED;
       CREATE VHOST edge transformed-prices-{{test_id}}.example.com;

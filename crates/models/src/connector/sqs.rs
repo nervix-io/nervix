@@ -267,7 +267,7 @@ impl IngestorDeclaration for SqsQueueIngestor {
         // The queue keeps each message until the ingestor deletes it, so suspending loses nothing.
         quiesce: &[DeclaredQuiesce::SUSPEND],
         // The queue keeps every message until a receive asks for it.
-        rate_limit: crate::RateLimitDeclaration::Held,
+        rate_limit: crate::RateLimitDeclaration::PauseAndSkip,
         locator: Some(LocatorDeclaration {
             keywords: "QUEUE",
             name: LocatorName::External(SqsQueueName::DECLARATION),
