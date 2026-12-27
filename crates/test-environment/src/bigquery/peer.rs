@@ -438,9 +438,14 @@ impl Encoder for WireEncoder {
 
     fn encode(&mut self, item: Self::Item, buffer: &mut EncodeBuf<'_>) -> Result<(), Status> {
         match item {
-            WriteFrame::Message(reply) => reply
-                .encode(buffer)
-                .map_err(|_| Status::internal("cannot encode the scripted BigQuery response")),
+            WriteFrame::Message(reply) => {
+                let Err(cause) = reply.encode(buffer) else {
+                    return Ok(());
+                };
+                let mut status = Status::internal("cannot encode the scripted BigQuery response");
+                status.set_source(StdArc::new(cause));
+                Err(status)
+            }
             WriteFrame::Malformed(bytes) => {
                 // Tonic still owns gRPC framing. Only the test protobuf body is malformed.
                 buffer.put_slice(&bytes);
