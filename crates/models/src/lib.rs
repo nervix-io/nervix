@@ -410,9 +410,10 @@ pub use names::{
 };
 pub use nervix_licensing_vocabulary::ActivationKind;
 pub use node_capabilities::{
-    ConnectorHostCapabilities, ConsensusCapabilities, CpuPermitCapabilities, DnsAddressFamilies,
-    DnsCapabilities, EngineCapabilities, InterconnectCapabilities, MembershipCapabilities,
-    NodeCapabilities, NodeCapabilityRecord, PeerReceiveBounds, ShutdownCapabilities,
+    ConnectorHostCapabilities, ConsensusCapabilities, CpuPermitCapabilities,
+    DataMemoryCapabilities, DnsAddressFamilies, DnsCapabilities, EngineCapabilities,
+    InterconnectCapabilities, MembershipCapabilities, NodeCapabilities, NodeCapabilityRecord,
+    PeerReceiveBounds, ShutdownCapabilities,
 };
 pub use node_definition::NodeDefinitionFingerprint;
 pub use node_endpoint::{

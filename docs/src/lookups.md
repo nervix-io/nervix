@@ -56,8 +56,8 @@ How the file is read depends on the codec:
   ([unfolding payloads](schemas-and-codecs.md#unfolding-payloads)). A JSON value may span lines
   and needs no line end after it; a CBOR file is a sequence of data items. The file is read in
   parts through the decoder messages use, and its values are decoded in sets. Reading holds the
-  part of the file it is reading, the value it parsed and the entries it produced, counted in the
-  node's relay memory as a message's payload is. A part is at most one relay operation's encoded
+  part of the file it is reading, the value it parsed and the entries it produced, reserved in Data
+  as a message's payload is. A part is at most one relay operation's encoded
   bytes (`--execution-relay-encoded-bytes`) unless a single value is larger.
 - Every other codec reads the file line by line, and each non-blank line is one payload for the
   codec. A line ends at a line feed, a carriage return before the line feed is not part of the
@@ -113,9 +113,9 @@ CREATE HASH MAP zip_codes_from_json
 ```
 
 A line is read through a buffer of one bulk chunk (`--execution-bulk-chunk-bytes`). A longer line
-is counted in the node's relay memory class while it is held: when the class has no room for it,
-loading waits for room rather than failing, and only a line larger than the whole class
-(`--execution-relay-memory-bytes`) is refused, naming the line.
+is reserved in Data, as a source's new work, while it is held: when Data has no room for it, loading
+waits for room rather than failing, and only a line larger than the whole of Data
+(`--execution-data-memory-bytes`) is refused, naming the line.
 
 While the reader holds a long line, its reservation also counts as held `state`. Once the lookup
 loads, the node counts the loaded record buffers as `state` for as long as it holds the table.

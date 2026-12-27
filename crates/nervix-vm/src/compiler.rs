@@ -39,7 +39,7 @@ use crate::{
         ArmExecution, BitwiseOperation, BuiltinLowering, CaseMapping, FloatClass, IntegerBits as _,
         NullPropagation, binary_descriptor, binary_output_type, builtin_descriptor,
         builtin_semantics_for_lowering, builtin_signature, cast_descriptor, decimal_operator_type,
-        expr_semantics, holds_decimal, is_temporal_arithmetic, unary_descriptor,
+        expr_semantics, is_temporal_arithmetic, unary_descriptor,
     },
     text_search::ContainsAnyCall,
     total::{TotalFunction, require_total_result},
@@ -612,9 +612,7 @@ impl Compiler {
     }
 
     /// The type of a window aggregate call's first argument, which each aggregate's own typing
-    /// reads, once the call passes the checks every aggregate shares: the arity its function
-    /// expects, and no DECIMAL in any argument, a list element included, since no aggregate takes
-    /// one yet.
+    /// reads, once the call passes the arity check every aggregate shares.
     fn window_aggregate_first_argument_type(
         &self,
         function: WindowAggregateFunction,
@@ -633,25 +631,7 @@ impl Compiler {
                 span,
             }));
         }
-        let first_type = self.infer_expr_type(&args[0])?;
-        for (index, argument) in args.iter().enumerate() {
-            let argument_type = if index == 0 {
-                first_type.clone()
-            } else {
-                self.infer_expr_type(argument)?
-            };
-            if holds_decimal(&argument_type) {
-                return Err(Report::new(CompileError {
-                    code: CompileErrorCode::TypeMismatch,
-                    message: format!(
-                        "function '{}' takes no DECIMAL argument, found {argument_type:?}",
-                        function.plexus_name()
-                    ),
-                    span: argument.span,
-                }));
-            }
-        }
-        Ok(first_type)
+        self.infer_expr_type(&args[0])
     }
 
     fn injected_window_aggregate_call_type(
@@ -822,7 +802,7 @@ impl Compiler {
         argument_type: &DataType,
         span: Span,
     ) -> Option<Report<CompileError>> {
-        if argument_type.is_numeric() {
+        if argument_type.is_numeric() || DecimalType::of_arrow(argument_type).is_some() {
             return None;
         }
         Some(Report::new(CompileError {
@@ -858,6 +838,7 @@ impl Compiler {
     /// durations.
     fn is_window_orderable(data_type: &DataType) -> bool {
         data_type.is_numeric()
+            || DecimalType::of_arrow(data_type).is_some()
             || matches!(
                 data_type,
                 DataType::Boolean

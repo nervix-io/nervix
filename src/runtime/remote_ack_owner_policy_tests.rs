@@ -237,7 +237,7 @@ async fn an_idle_sweeper_wakes_for_a_new_cohort_and_releases_its_charge() {
         Some(AckOutcome::NoAck(_))
     ));
     assert!(!owners.holds_ack(id));
-    assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, 0);
+    assert_eq!(executor.data_memory().total_bytes, 0);
     task.abort();
     assert_eq!(
         task.await.err(),

@@ -492,6 +492,7 @@ fn eager_binding_prepares_every_processor_family_before_publication() {
         RelayProcessorOperationTemplate::Correlator {
             compiled_key_programs: Some(_),
             compiled_output_programs,
+            state_layout: Some(_),
             ..
         } if compiled_output_programs.iter().all(Option::is_some)
     ));
@@ -630,6 +631,7 @@ fn eager_binding_classifies_incomplete_published_inputs() {
             },
             compiled_key_programs: None,
             compiled_output_programs: Vec::new(),
+            state_layout: None,
         };
         template
     };

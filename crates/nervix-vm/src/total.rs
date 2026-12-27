@@ -10,8 +10,10 @@
 //! - **Must not know.** Registers, kernels, window state, or how the call was written.
 //!
 //! A sum of integers returns any integer type, a sum of floating-point values returns `F32` or
-//! `F64`, and an average of any number type returns `F32` or `F64`. Every other aggregate and list
-//! function keeps its one result type.
+//! `F64`, a sum of `DECIMAL<p, s>` values returns any decimal with at least `s` digits after the
+//! point, an average of integers or decimals returns any decimal or `F32` or `F64`, and an average
+//! of floating-point values returns `F32` or `F64`. Every other aggregate and list function keeps
+//! its one result type.
 
 #![cfg_attr(
     nervix_lint,
@@ -23,8 +25,8 @@
 
 use arrow_schema::DataType;
 use error_stack::Report;
-use nervix_models::ParseAsType;
 pub use nervix_models::TotalFunction;
+use nervix_models::{DecimalType, ParseAsType};
 
 use crate::{CompileError, CompileErrorCode, program::Span};
 
@@ -42,16 +44,37 @@ pub struct Total {
 enum TotalResults {
     /// A sum of integers, which is added up exactly: any integer type.
     Integers,
-    /// A sum of floating-point values, or an average of any number type: `F32` or `F64`.
+    /// A sum of floating-point values, or an average of floating-point values: `F32` or `F64`.
     Floats,
+    /// A sum of decimals with `min_scale` digits after the point: any decimal with at least
+    /// `min_scale` digits after the point.
+    Decimals { min_scale: u8 },
+    /// An average of integers or decimals: any decimal, or `F32`, or `F64`.
+    DecimalsOrFloats,
 }
 
 impl TotalResults {
     /// What `function` returns from numeric `argument` values.
     fn of(function: TotalFunction, argument: &DataType) -> Self {
         match function {
-            TotalFunction::Sum if is_integer(argument) => Self::Integers,
-            TotalFunction::Sum | TotalFunction::Avg | TotalFunction::Mean => Self::Floats,
+            TotalFunction::Sum => {
+                if is_integer(argument) {
+                    Self::Integers
+                } else if let Some(decimal) = DecimalType::of_arrow(argument) {
+                    Self::Decimals {
+                        min_scale: decimal.scale(),
+                    }
+                } else {
+                    Self::Floats
+                }
+            }
+            TotalFunction::Avg | TotalFunction::Mean => {
+                if is_integer(argument) || DecimalType::of_arrow(argument).is_some() {
+                    Self::DecimalsOrFloats
+                } else {
+                    Self::Floats
+                }
+            }
         }
     }
 
@@ -59,6 +82,13 @@ impl TotalResults {
         match self {
             Self::Integers => is_integer(result),
             Self::Floats => matches!(result, DataType::Float32 | DataType::Float64),
+            Self::Decimals { min_scale } => {
+                DecimalType::of_arrow(result).is_some_and(|decimal| decimal.scale() >= min_scale)
+            }
+            Self::DecimalsOrFloats => {
+                matches!(result, DataType::Float32 | DataType::Float64)
+                    || DecimalType::of_arrow(result).is_some()
+            }
         }
     }
 }
@@ -76,19 +106,48 @@ pub(crate) fn require_total_result(
     if results.admit(result) {
         return Ok(());
     }
-    let result = written_type(result);
+    let result_written = written_type(result);
     let message = match (function, results) {
         (TotalFunction::Sum, TotalResults::Integers) => format!(
-            "{name} of {} values returns an integer type, not {result}; convert the total with \
-             CAST",
+            "{name} of {} values returns an integer type, not {result_written}; convert the total \
+             with CAST",
             written_type(argument)
         ),
         (TotalFunction::Sum, TotalResults::Floats) => format!(
-            "{name} of {} values returns F32 or F64, not {result}; convert the total with CAST",
+            "{name} of {} values returns F32 or F64, not {result_written}; convert the total with \
+             CAST",
+            written_type(argument)
+        ),
+        (TotalFunction::Sum, TotalResults::Decimals { min_scale }) => {
+            if DecimalType::of_arrow(result).is_some() {
+                format!(
+                    "{name} of {} values requires a DECIMAL with at least {min_scale} digits \
+                     after the point, not {result_written}",
+                    written_type(argument)
+                )
+            } else {
+                format!(
+                    "{name} of {} values returns a DECIMAL with at least {min_scale} digits after \
+                     the point, not {result_written}; convert the total with CAST",
+                    written_type(argument)
+                )
+            }
+        }
+        (TotalFunction::Avg | TotalFunction::Mean, TotalResults::DecimalsOrFloats) => format!(
+            "{name} of {} values returns a DECIMAL, F32 or F64, not {result_written}; convert the \
+             average with CAST",
             written_type(argument)
         ),
         (TotalFunction::Avg | TotalFunction::Mean, _) => {
-            format!("{name} returns F32 or F64, not {result}; convert the average with CAST")
+            format!(
+                "{name} returns F32 or F64, not {result_written}; convert the average with CAST"
+            )
+        }
+        (TotalFunction::Sum, TotalResults::DecimalsOrFloats) => {
+            format!(
+                "{name} of {} values cannot return {result_written}; convert the total with CAST",
+                written_type(argument)
+            )
         }
     };
     Err(Report::new(CompileError {
@@ -226,13 +285,82 @@ mod tests {
     }
 
     #[test]
-    fn an_average_of_any_number_returns_f32_or_f64_and_nothing_else() {
+    fn a_sum_of_decimals_requires_decimal_with_at_least_source_scale() {
+        let narrow = DataType::Decimal128(10, 2);
+        let wide = DataType::Decimal256(50, 4);
+        assert_eq!(
+            refusal(
+                TotalFunction::Sum,
+                "SUM",
+                &narrow,
+                &DataType::Decimal128(15, 2)
+            ),
+            None
+        );
+        assert_eq!(
+            refusal(
+                TotalFunction::Sum,
+                "SUM",
+                &narrow,
+                &DataType::Decimal128(15, 4)
+            ),
+            None
+        );
+        assert_eq!(refusal(TotalFunction::Sum, "sum", &narrow, &wide), None);
+        assert_eq!(
+            refusal(
+                TotalFunction::Sum,
+                "SUM",
+                &narrow,
+                &DataType::Decimal128(15, 1)
+            )
+            .as_deref(),
+            Some(
+                "SUM of DECIMAL<10, 2> values requires a DECIMAL with at least 2 digits after the \
+                 point, not DECIMAL<15, 1>"
+            )
+        );
+        assert_eq!(
+            refusal(TotalFunction::Sum, "sum", &narrow, &DataType::Int64).as_deref(),
+            Some(
+                "sum of DECIMAL<10, 2> values returns a DECIMAL with at least 2 digits after the \
+                 point, not I64; convert the total with CAST"
+            )
+        );
+        assert_eq!(
+            refusal(TotalFunction::Sum, "SUM", &wide, &DataType::Float64).as_deref(),
+            Some(
+                "SUM of DECIMAL<50, 4> values returns a DECIMAL with at least 4 digits after the \
+                 point, not F64; convert the total with CAST"
+            )
+        );
+    }
+
+    #[test]
+    fn an_average_of_integers_or_decimals_returns_decimal_or_float_and_floats_return_only_float() {
+        let decimals = [
+            DataType::Decimal128(10, 2),
+            DataType::Decimal128(9, 6),
+            DataType::Decimal256(50, 0),
+        ];
         for function in [TotalFunction::Avg, TotalFunction::Mean] {
-            for argument in INTEGERS.iter().chain(&FLOATS) {
+            for argument in INTEGERS.iter().chain(&decimals) {
+                for result in FLOATS.iter().chain(&decimals) {
+                    assert_eq!(
+                        refusal(function, "AVG", argument, result),
+                        None,
+                        "{argument:?} into {result:?}"
+                    );
+                }
+                for result in INTEGERS.iter().chain([&DataType::Utf8]) {
+                    assert!(refusal(function, "AVG", argument, result).is_some());
+                }
+            }
+            for argument in &FLOATS {
                 for result in &FLOATS {
                     assert_eq!(refusal(function, "AVG", argument, result), None);
                 }
-                for result in INTEGERS.iter().chain([&DataType::Utf8]) {
+                for result in INTEGERS.iter().chain(&decimals).chain([&DataType::Utf8]) {
                     assert!(refusal(function, "AVG", argument, result).is_some());
                 }
             }
@@ -245,7 +373,20 @@ mod tests {
                 &DataType::Int64
             )
             .as_deref(),
-            Some("mean returns F32 or F64, not I64; convert the average with CAST")
+            Some(
+                "mean of U8 values returns a DECIMAL, F32 or F64, not I64; convert the average \
+                 with CAST"
+            )
+        );
+        assert_eq!(
+            refusal(
+                TotalFunction::Avg,
+                "AVG",
+                &DataType::Float64,
+                &DataType::Decimal128(10, 2)
+            )
+            .as_deref(),
+            Some("AVG returns F32 or F64, not DECIMAL<10, 2>; convert the average with CAST")
         );
     }
 

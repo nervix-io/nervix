@@ -19,7 +19,7 @@ Feature: Kafka topic declarations
         'client.id' = 'first-reader'
       } LABELS { 'owner' = 'Operations' };
       BEGIN;
-      ALTER CLIENT kafka_main SET CONFIG { 'client.id' = 'second-reader' } EMITTER { 'linger.ms' = 5 };
+      ALTER KAFKA CLIENT kafka_main SET CONFIG { 'client.id' = 'second-reader' } EMITTER { 'linger.ms' = 5 };
       """
     And these Plexus commands are executed on the leader node
       """
@@ -67,11 +67,11 @@ Feature: Kafka topic declarations
       """
     When these Plexus commands fail with "model 'unknown_client' does not exist"
       """
-      ALTER CLIENT unknown_client SET CONFIG { 'client.id' = 'third-reader' };
+      ALTER KAFKA CLIENT unknown_client SET CONFIG { 'client.id' = 'third-reader' };
       """
     When these Plexus commands fail with "duplicate client config key 'client.id'"
       """
-      ALTER CLIENT kafka_main SET CONFIG { 'client.id' = 'third-reader', 'client.id' = 'fourth-reader' };
+      ALTER KAFKA CLIENT kafka_main SET CONFIG { 'client.id' = 'third-reader', 'client.id' = 'fourth-reader' };
       """
     And these Plexus commands are executed on the leader node
       """

@@ -48,4 +48,7 @@ impl EmitterPayloadMeasurement {
 pub trait EmitterPayloadObserver: Send + Sync + 'static {
     fn record_prepared_payload(&self, measurement: EmitterPayloadMeasurement);
     fn record_payload_subdivisions(&self, subdivisions: u64);
+
+    /// Reports the current live series count against `MAX SERIES` for an exposition emitter.
+    fn record_exposition_series(&self, _active: u64, _max_series: std::num::NonZeroU64) {}
 }

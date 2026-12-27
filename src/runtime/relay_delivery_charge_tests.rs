@@ -13,7 +13,7 @@
 use std::{net::SocketAddr, ops::Range, time::Duration};
 
 use nervix_execution::{
-    AdmissionError, ExecutionConfig, Executor, MemoryBudgets, MemoryClass, OperationLimits,
+    AdmissionError, DataKind, DataLimits, ExecutionConfig, Executor, OperationLimits,
 };
 use nervix_interconnect::{
     ConnectionDirection, RelayDelivery, RelayGrantRefusal, RelayMessagePosition, RelayPayloadRoute,
@@ -83,14 +83,14 @@ pub(in crate::runtime) fn fixture_payload(
 /// The course of a fixture delivery to `node` on `slot`, bounded by the delivery bound
 /// `dispatcher` gives.
 pub(in crate::runtime) fn course<'a>(
-    dispatcher: &RemoteDispatcher,
+    dispatcher: &'a RemoteDispatcher,
     node: &'a ClusterNodeName,
     slot: &'a RelayOutboundSlot,
 ) -> DeliveryCourse<'a> {
     let timing = RemoteAckTiming::default();
     DeliveryCourse {
         node,
-        channel: RelayDeliveryChannel::new(slot, None),
+        channel: RelayDeliveryChannel::new(slot, None, dispatcher.executor()),
         deadline: dispatcher.delivery_deadline(timing),
         timing,
         parts_memory: None,
@@ -165,11 +165,15 @@ impl LoopbackDispatcher {
     }
 
     fn reserved(&self) -> u64 {
-        self.executor().memory(MemoryClass::Relay).reserved_bytes
+        self.executor().data_memory().total_bytes
     }
 
     fn available(&self) -> u64 {
-        self.executor().memory(MemoryClass::Relay).available_bytes()
+        self.executor()
+            .data_limits()
+            .ceiling(DataKind::Transfer)
+            .expect("Data and Transfer Extra add up to a byte count")
+            .saturating_sub(self.reserved())
     }
 
     /// What the node shows its deliveries hold: their encoded bodies.
@@ -265,7 +269,7 @@ async fn a_delivery_takes_its_body_records_and_question_in_one_charge_while_it_h
     let others = fixture
         .executor()
         .try_reserve(
-            MemoryClass::Relay,
+            DataKind::Transfer,
             fixture.available() - measured.room_for_one(),
         )
         .expect("other work takes the rest");
@@ -355,8 +359,8 @@ async fn a_part_counts_what_it_takes_from_before_it_has_room_until_its_rows_are_
         .expect("the channel stays open");
     let others = fixture
         .executor()
-        .try_reserve(MemoryClass::Relay, fixture.available())
-        .expect("other work takes all of the relay memory");
+        .try_reserve(DataKind::Transfer, fixture.available())
+        .expect("other work takes all of the transfer room");
 
     let part = DeliveryCourse {
         parts_memory: Some(parts_memory),
@@ -450,7 +454,7 @@ async fn a_fanned_out_delivery_gives_its_kept_body_back_before_it_waits_for_its_
     // Other work takes everything else, so the next destination's records find no room at once.
     let others = fixture
         .executor()
-        .try_reserve(MemoryClass::Relay, fixture.available())
+        .try_reserve(DataKind::Transfer, fixture.available())
         .expect("other work takes the rest");
     let others_bytes = others.bytes();
     let mut next = Box::pin(prepare(
@@ -558,12 +562,14 @@ async fn a_held_back_delivery_asks_again_once_its_receiver_has_room_while_anothe
         ..
     } = prepare(&dispatcher, held_course, &mut outbound, None).await;
 
-    // Other deliveries fill the receiver, so it holds this one back.
+    // Other deliveries fill the receiver's Data total, so it holds this one back.
     let receiving_room = receiving_executor
-        .memory(MemoryClass::Relay)
-        .available_bytes();
+        .data_limits()
+        .ceiling(DataKind::Arriving)
+        .expect("Data fits u64")
+        .saturating_sub(receiving_executor.data_memory().total_bytes);
     let busy = receiving_executor
-        .try_reserve(MemoryClass::Relay, receiving_room)
+        .try_reserve(DataKind::Arriving, receiving_room)
         .expect("other deliveries fill the receiver");
     let held_back = || {
         receiver.snapshot().counters.relay_grant_refusals[ConnectionDirection::Inbound.index()]
@@ -594,9 +600,13 @@ async fn a_held_back_delivery_asks_again_once_its_receiver_has_room_while_anothe
         .expect("the channel stays open");
     let mut next_body = OutboundRelayBody::new(&rows);
     let next_charge = next_body.estimate(executor);
-    let available = executor.memory(MemoryClass::Relay).available_bytes();
+    let available = executor
+        .data_limits()
+        .ceiling(DataKind::Transfer)
+        .expect("Data and Transfer Extra fit u64")
+        .saturating_sub(executor.data_memory().total_bytes);
     let others = executor
-        .try_reserve(MemoryClass::Relay, available - (next_charge - 1))
+        .try_reserve(DataKind::Transfer, available - (next_charge - 1))
         .expect("other work takes the rest");
     let mut next = Box::pin(preparation(
         &dispatcher,
@@ -640,8 +650,8 @@ async fn a_delivery_still_without_its_charge_at_its_bound_fails_and_holds_nothin
     let rows = short_rows(4);
     let occupied = fixture
         .executor()
-        .try_reserve(MemoryClass::Relay, fixture.available())
-        .expect("the fixture reserves the whole free relay budget");
+        .try_reserve(DataKind::Transfer, fixture.available())
+        .expect("the fixture reserves the whole free transfer room");
     let slot = RelayOutboundSlot::new();
     let _gate = slot
         .lock_for_delivery()
@@ -715,8 +725,8 @@ async fn a_delivery_whose_channel_ends_while_it_waits_for_its_charge_stores_noth
     let rows = short_rows(4);
     let occupied = fixture
         .executor()
-        .try_reserve(MemoryClass::Relay, fixture.available())
-        .expect("the fixture reserves the whole free relay budget");
+        .try_reserve(DataKind::Transfer, fixture.available())
+        .expect("the fixture reserves the whole free transfer room");
     let slot = RelayOutboundSlot::new();
     let _gate = slot
         .lock_for_delivery()
@@ -809,22 +819,25 @@ const DECODING: ByteUnit = ByteUnit::Kibibyte(2);
 /// A node whose relay memory holds `relay` bytes, which writes no longer message than
 /// [`LONGEST_MESSAGE`] and which needs `decoding` bytes to decode a batch it takes in, beside the
 /// batch's body.
-fn node_with(relay: u64, decoding: u64) -> Runtime {
+fn node_with(transfer: u64, decoding: u64) -> Runtime {
     let scratch = 1;
+    let extra = 1;
+    let defaults = ExecutionConfig::default();
     let executor = Executor::new(ExecutionConfig {
-        budgets: MemoryBudgets {
-            relay: ByteUnit::Byte(relay),
-            ..MemoryBudgets::default()
+        data: DataLimits {
+            data: ByteUnit::Byte(transfer - extra),
+            transfer_extra: ByteUnit::Byte(extra),
+            ..defaults.data
         },
         limits: OperationLimits {
             relay_encoded_bytes: LONGEST_MESSAGE,
             relay_decoded_bytes: ByteUnit::Byte(decoding - scratch),
             relay_scratch_bytes: ByteUnit::Byte(scratch),
-            ..OperationLimits::default()
+            ..defaults.limits
         },
-        ..ExecutionConfig::default()
+        ..defaults
     })
-    .expect("the relay memory holds two operations of the smaller limits");
+    .expect("Data holds two operations of the smaller limits");
     Runtime::with_executor(executor)
 }
 
@@ -894,8 +907,8 @@ async fn a_delivery_of_several_rows_waits_for_no_more_than_its_node_needs_to_dec
         let mut outbound = OutboundRelayBody::new(&batch);
         let others = node
             .executor()
-            .try_reserve(MemoryClass::Relay, node.available())
-            .expect("other work takes all relay memory");
+            .try_reserve(DataKind::Transfer, node.available())
+            .expect("other work takes all transfer room");
 
         let mut preparing = Box::pin(preparation(
             &node.dispatcher,
@@ -933,9 +946,9 @@ async fn a_delivery_of_several_rows_waits_for_no_more_than_its_node_needs_to_dec
         assert_eq!(prepared.payload.acks.len(), rows);
         drop(prepared);
         drop(outbound);
-        let memory = node.executor().memory(MemoryClass::Relay);
+        let memory = node.executor().data_memory();
         assert_eq!(memory.refused, 0);
-        assert_eq!(memory.reserved_bytes, 0);
+        assert_eq!(memory.total_bytes, 0);
         node.shutdown().await;
     }
 }
@@ -1081,12 +1094,12 @@ async fn a_batch_goes_whole_up_to_the_last_byte_its_node_has_room_for() {
                 Some(AdmissionError::ExceedsBudget { capacity, .. }) if *capacity == relay
             ));
         }
-        let memory = node.executor().memory(MemoryClass::Relay);
+        let memory = node.executor().data_memory();
         assert_eq!(
             memory.refused, 0,
             "the node asked for nothing it cannot have"
         );
-        assert_eq!(memory.reserved_bytes, 0);
+        assert_eq!(memory.total_bytes, 0);
         node.shutdown().await;
     }
 }

@@ -80,7 +80,7 @@ impl ConversionRoom {
         let Some(shortfall) = Shortfall::beneath(&failure) else {
             return failure;
         };
-        if shortfall.class != MemoryClass::RestoreMetadata {
+        if shortfall.charge != MemoryClass::RestoreMetadata.into() {
             return failure;
         }
         let context = if shortfall.needed > self.largest {

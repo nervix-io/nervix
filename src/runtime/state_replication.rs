@@ -489,11 +489,6 @@ impl Runtime {
                 "runtime state replica installation failed",
             ));
         }
-        if placement.state.kind() == RuntimeStateKind::Correlator {
-            return Err(RuntimeStateOperationError::replication(
-                "correlator buffers are not transferable runtime state",
-            ));
-        }
         Ok(())
     }
 
@@ -773,8 +768,13 @@ impl Runtime {
                 .map_err(|error| OwnershipHandoffError::state(error.to_string()))?,
             RuntimeStateKind::BranchLru => encode_branch_lru_snapshot(&[], None)
                 .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?,
-            RuntimeStateKind::Correlator
-            | RuntimeStateKind::Deduplicator
+            // A correlator branch saves its first copy once a record has waited in it, so a branch
+            // without one has nothing waiting.
+            RuntimeStateKind::Correlator => {
+                ReplicatedCorrelatorState::empty_copy(0, &self.inner.executor)
+                    .change_context(OwnershipHandoffError::Persistence)?
+            }
+            RuntimeStateKind::Deduplicator
             | RuntimeStateKind::WasmProcessor
             | RuntimeStateKind::WindowProcessor
             | RuntimeStateKind::Inferencer
@@ -1311,11 +1311,6 @@ impl Runtime {
                 decode_branch_aggregated_snapshot(&snapshot.payload)
                     .map_err(|error| OwnershipHandoffError::state(format!("{error:#}")))?;
             }
-            RuntimeStateKind::Correlator => {
-                return Err(OwnershipHandoffError::state(
-                    "correlator buffers are not transferable runtime state",
-                ));
-            }
             RuntimeStateKind::Deduplicator => {
                 ReplicatedDeduplicatorState::new(placement.clone(), Some(snapshot.clone()))
                     .map_err(|error| OwnershipHandoffError::state(format!("{error:#}")))?;
@@ -1338,6 +1333,8 @@ impl Runtime {
             // Native frames travel opaquely after transport length/digest verification. Their
             // bounded decoder and exact tensor-plan check run when the branch restores.
             RuntimeStateKind::Inferencer => {}
+            // A correlator's copy is decoded and checked whole when its branch restores it.
+            RuntimeStateKind::Correlator => {}
             RuntimeStateKind::BranchLru => {
                 decode_branch_lru_snapshot(&snapshot.payload)
                     .map_err(|error| OwnershipHandoffError::state(error.to_string()))?;
@@ -2101,8 +2098,8 @@ impl Runtime {
     /// What the live state `state` publishes for `placement` when its revision is after
     /// `after_lsm`, encoded from its current generation. Materialized state travels as a sealed
     /// stream, a guest's save is copied as the bytes the guest returned, a lifecycle is already held,
-    /// an inferencer's tensors are encoded as they are stored, and a reorderer's held rows are read
-    /// from the store, so none of them has one.
+    /// an inferencer's tensors are encoded as they are stored, and a reorderer's held rows and a
+    /// correlator's waiting records are read from the store, so none of them has one.
     async fn live_state_snapshot(
         &self,
         placement: &RuntimeStatePlacement,
@@ -2136,9 +2133,10 @@ impl Runtime {
                 .change_context_lazy(capture)?;
                 Ok(snapshot.after(after_lsm))
             }
-            // Held rows can exceed what one memory class holds, so they are stored in pieces and
-            // never encoded here.
+            // Held rows and waiting records can exceed what one memory class holds, so they are
+            // stored in pieces and never encoded here.
             ReplicatedState::WasmProcessor(_)
+            | ReplicatedState::Correlator(_)
             | ReplicatedState::Inferencer(_)
             | ReplicatedState::MaterializedRelay(_)
             | ReplicatedState::Reorderer(_)
@@ -2920,6 +2918,9 @@ mod forced_recovery_moving_branches_tests;
 
 #[cfg(test)]
 mod forced_recovery_store_tests;
+
+#[cfg(test)]
+mod continuing_owner_history_tests;
 
 #[cfg(test)]
 #[cfg_attr(

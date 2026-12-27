@@ -1,0 +1,175 @@
+BEGIN;
+
+// The graph of the grown-timers scenario: a parametrizer whose partitions follow a Kafka topic, a
+// deduplicator that remembers each customer's orders, a 40-second window processor whose closing
+// totals pass through a second deduplicator and update a materialized relay, and a junction that
+// attaches each customer's materialized total to delivered orders.
+//
+// After the topic grows from four to eight partitions, every customer's 40-second window closes on
+// its own timer while carrying its pre-growth origin. Half of the customers then send a repeated
+// first order and a new order in their new partition; the other half send nothing more so the
+// transition must still retire once their branches expire.
+
+CREATE SCHEMA timer_order (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  order_name STRING,
+  role STRING,
+  read_from I64,
+  content STRING
+);
+CREATE SCHEMA timer_key (
+  branch_name STRING
+);
+CREATE SCHEMA timer_order_name (
+  order_name STRING
+);
+CREATE SCHEMA timer_total (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  order_name STRING,
+  read_from I64
+);
+CREATE SCHEMA timer_delivery (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  order_name STRING,
+  role STRING,
+  read_from I64,
+  content STRING,
+  total_order STRING
+);
+
+CREATE WIRE JSON SCHEMA timer_order_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  order_name STRING,
+  role STRING,
+  read_from INTEGER,
+  content STRING
+);
+CREATE WIRE JSON CODEC timer_order_json
+  FROM WIRE SCHEMA timer_order_wire
+  TO SCHEMA timer_order;
+CREATE WIRE JSON SCHEMA timer_total_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  order_name STRING,
+  read_from INTEGER
+);
+CREATE WIRE JSON CODEC timer_total_json
+  FROM WIRE SCHEMA timer_total_wire
+  TO SCHEMA timer_total;
+CREATE WIRE JSON SCHEMA timer_delivery_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  order_name STRING,
+  role STRING,
+  read_from INTEGER,
+  content STRING,
+  total_order STRING
+);
+CREATE WIRE JSON CODEC timer_delivery_json
+  FROM WIRE SCHEMA timer_delivery_wire
+  TO SCHEMA timer_delivery;
+
+CREATE PARAMETRIZER by_timer_key SCHEMA timer_key TTL 60s PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+CREATE RELAY timer_arrived SCHEMA timer_order PARAMETRIZED BY by_timer_key CAPACITY 16;
+CREATE RELAY timer_accepted SCHEMA timer_order PARAMETRIZED BY by_timer_key CAPACITY 16;
+CREATE RELAY timer_totals SCHEMA timer_total PARAMETRIZED BY by_timer_key CAPACITY 16 WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+CREATE RELAY timer_unique_totals SCHEMA timer_total PARAMETRIZED BY by_timer_key CAPACITY 16;
+CREATE RELAY timer_delivered SCHEMA timer_delivery PARAMETRIZED BY by_timer_key CAPACITY 16;
+
+CREATE KAFKA CLIENT timer_source
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  };
+CREATE KAFKA CLIENT timer_destination
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+CREATE KAFKA TOPIC INGESTOR timer_in
+  FROM timer_source TOPIC 'chaos_grown_timers_input' OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION MODE NO ACK ON QUIESCE SUSPEND
+  DECODE USING timer_order_json
+  TO timer_arrived
+    INHERIT ALL
+    PARAMETRIZED BY by_timer_key SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE DEDUPLICATOR timer_order_dedup
+  FROM timer_arrived
+  ATTACHED
+  DEDUPLICATE ON SCHEMA timer_order_name
+  INHERIT order_name
+  MAX TIME 1h
+  PARAMETRIZED BY by_timer_key
+  TO timer_accepted
+    INHERIT ALL
+    FLUSH IMMEDIATE;
+
+CREATE WINDOW PROCESSOR timer_window
+  FROM timer_arrived
+  ATTACHED
+  WIDTH 40s DURATION
+  STEP 40s DURATION
+  MAX STATE SIZE 1048576B
+  PARAMETRIZED BY by_timer_key
+  TO timer_totals
+    SET event_id = first(input.event_id),
+        branch_name = first(input.branch_name),
+        sequence = last(input.sequence) + 1000,
+        order_name = first(input.order_name),
+        read_from = first(input.read_from);
+
+CREATE DEDUPLICATOR timer_total_dedup
+  FROM timer_totals
+  ATTACHED
+  DEDUPLICATE ON SCHEMA timer_order_name
+  INHERIT order_name
+  MAX TIME 1h
+  PARAMETRIZED BY by_timer_key
+  TO timer_unique_totals
+    INHERIT ALL
+    FLUSH IMMEDIATE;
+
+CREATE JUNCTION timer_recall
+  FROM timer_accepted
+  ATTACHED
+  PARAMETRIZED BY by_timer_key
+  USING MATERIALIZED STATE timer_totals DEFAULT { event_id = 'forgotten', branch_name = 'forgotten', sequence = -1, order_name = 'forgotten', read_from = -1 }
+  TO timer_delivered
+    INHERIT ALL
+    SET total_order = relay_state.timer_totals.order_name
+    FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER timer_orders_out
+  FROM timer_delivered
+  INSTANCES PER PARTITION
+  ATTACHED
+  TO timer_destination TOPIC 'chaos_grown_timers_orders'
+    MODE ACK SEQUENTIAL ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING timer_delivery_json
+    PARTITION FROM BRANCH
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER timer_totals_out
+  FROM timer_unique_totals
+  INSTANCES PER PARTITION
+  ATTACHED
+  TO timer_destination TOPIC 'chaos_grown_timers_totals'
+    MODE ACK SEQUENTIAL ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING timer_total_json
+    PARTITION FROM BRANCH
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;

@@ -8,7 +8,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use super::*;
+use super::{held_rows_state::HeldRowsState, *};
 
 impl Runtime {
     /// Complete the request through the exact handle selected at admission: with the newest
@@ -56,9 +56,9 @@ impl Runtime {
             return Ok(None);
         };
         if let Some(state) = request.state.as_ref()
-            && let ReplicatedState::Reorderer(state) = state.as_ref()
+            && let Some(held) = HeldRowsState::of(state)
         {
-            return self.answer_held_rows_request(state, store, after).await;
+            return self.answer_held_rows_request(&held, store, after).await;
         }
         if let Some(state) = request.state.as_ref()
             && let ReplicatedState::BranchLru(lifecycle) = state.as_ref()

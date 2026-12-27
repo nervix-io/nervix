@@ -1538,11 +1538,12 @@ A connector that refuses a request it cannot hold declares which refusal it give
 pool refuses the request for its sender to retry. A request above its size limit is refused as too
 large, and that refusal is final: the same request sent again is refused again. An `HTTP ENDPOINT`
 request passes the node's [Listener Bounds](node-settings.md#listener-bounds) before the endpoint
-dispatches it, so the endpoint's declaration names node settings. `endpoint-http-max-request-body-bytes` refuses a larger
-request body as too large. The `execution-intake-memory-bytes` pool, which every HTTP endpoint
-connection on the node shares, refuses request input it cannot back, for its sender to retry.
-`public-listener-http1-request-head-timeout` closes a connection whose request head is unfinished, without an answer,
-and `endpoint-http-request-body-timeout` refuses a request whose body does not arrive in time.
+dispatches it, so the endpoint's declaration names node settings.
+`endpoint-http-max-request-body-bytes` refuses a larger request body as too large. Data, which
+every HTTP endpoint connection on the node shares as a source, refuses request input it cannot
+back, for its sender to retry. `public-listener-http1-request-head-timeout` closes a connection
+whose request head is unfinished, without an answer, and `endpoint-http-request-body-timeout`
+refuses a request whose body does not arrive in time.
 
 A wait ends at a client deadline key, a statement clause such as `ACK TIMEOUT`, a protocol interval
 another client key sets, such as MQTT's `keep_alive_ms`, a node setting such as a listener's
@@ -2625,13 +2626,13 @@ Remote delivery retains that host-owned ACK share in a bounded delivery owner, w
 row outcomes and an exact generation identity. Admission refusal or cancellation before admission
 returns the share negatively; admitted records remain pending through keepalives and required
 waits until their terminal outcome, or until the receiving node leaves the cluster or the run of it
-that admitted them ends. A delivery that finds no relay memory for
+that admitted them ends. A delivery that finds no room in the node's total for
 it, on the receiving node for its grant, or on the sending node for
 its acknowledgement records, is held back rather than refused, within one five-minute bound;
 [Ingestor loops while a delivery is held](#ingestor-loops-while-a-delivery-is-held) describes what that
 means for the ingestor. Relay construction retains the domain's
 ACK-root tracker, so intake does not resolve a mutable domain registry for each row. Receiver
-watchers retain the sender's full process identity and charge their memory to the relay budget;
+watchers retain the sender's full process identity and reserve their memory in the node's total;
 sender replacement or shutdown ends them. These correlations remain volatile and are never a
 connector position or persisted commit. [Cluster Interconnect](./interconnect.md) owns their
 capacity and deadline contracts.
@@ -2871,12 +2872,12 @@ ZeroMQ entities state how often the driver retries a refused connection.
 
 ### Ingestor loops while a delivery is held
 
-A remote delivery waits, instead of failing, while relay memory has no room for it. The sending node
-holds a delivery back while the receiver refuses its grant for capacity, and it waits for room in
-its own relay memory to store the delivery's acknowledgement records. A delivery the receiver has
-granted holds all the relay memory it needs there. The host's dispatch waits through each of these
-within the delivery's five-minute bound, as [Held Deliveries](./interconnect.md#held-deliveries)
-describes.
+A remote delivery waits, instead of failing, while the node's total has no room for it. The sending
+node holds a delivery back while the receiver refuses its grant for capacity, and it waits for room
+in its own total (within Data and the Transfer Extra) to take the delivery's one charge. A delivery
+the receiver has granted holds all the memory it needs there. The host's dispatch waits through each
+of these within the delivery's five-minute bound, as
+[Held Deliveries](./interconnect.md#held-deliveries) describes.
 
 A held delivery is relay backpressure like any other. An ingestor in `MODE NO ACK` stops reading while
 its delivery is held, and its output is delivered once the room returns rather than lost; only a
@@ -4030,7 +4031,8 @@ the emitter's transient error that `DESCRIBE EMITTER` shows and as an error even
 | NATS SUBJECT | Nothing after a write whose connection flushed; after a failed or timed-out write, its pending count and connection expectation until the client's buffer is settled | Drains and flushes the Core NATS client by the deadline, then verifies the pending write's connection. A connection change fails finish with the uncertain record count; a driver failure retains its typed cause; an expired deadline reports the pending count. Only a flush on the expected connection answers Flushed |
 | NATS STREAM | Nothing a completed publish reported delivered: JetStream answers each record | Nothing to send |
 | ZeroMQ | Nothing a publish reported delivered: a completed send has flushed its frame to a peer's socket, and a send that ran out of `timeout_ms` failed its record | Nothing to send |
-| RabbitMQ, Redis Pub/Sub, SQS, Sentry, OTEL, HTTP, Syslog, ClickHouse, Postgres, MySQL, MongoDB, client emitters, Prometheus exposition | Nothing: a publish returns once its transport answered for or wrote each record (or updated the in-memory exposition series) | Nothing to send |
+| RabbitMQ, Redis Pub/Sub, SQS, Sentry, OTEL, HTTP, Syslog, ClickHouse, Postgres, MySQL, MongoDB, client emitters | Nothing: a publish returns once its transport answered for or wrote each record | Nothing to send |
+| Prometheus exposition | Nothing: a publish updates the in-memory exposition series and republishes the snapshot before returning | Nothing to send (`NothingHeld`); `close` clears the snapshot and unregisters the collector from the endpoint's exposition registry before subsequent scrapes read it, removing its descriptor metadata so `ALTER` or `DROP`/`CREATE` can immediately re-register the metric name |
 | Iceberg | Rows it staged and has not committed, which only a commit publishes | Nothing to send: a stop commits the staged rows before it finishes, and teardown leaves them uncommitted, as [Shutdown And Recovery](./shutdown.md#emitters) describes |
 
 A drop destroys an emitter without a stop and without a finish. The host first removes the
