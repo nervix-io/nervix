@@ -38,6 +38,7 @@ use super::{
             copy_home::{HeldCopy, HeldCopyDisposition},
         },
         partition_claims::LocatedKey,
+        partition_holdings::HeldKeyClaim,
         partition_key_handover::{DemandedKey, KeyHandover},
         partition_key_offers::HeldBranchQuestion,
     },
@@ -168,10 +169,12 @@ impl MaterializedPartitionMoves {
             runtime,
             &self.domain,
             &self.transition,
-            claimant,
-            key,
-            copy,
-            step,
+            HeldKeyClaim {
+                claimant,
+                key,
+                copy,
+                step,
+            },
         );
         if !disposition.is_kept() {
             return Ok(false);

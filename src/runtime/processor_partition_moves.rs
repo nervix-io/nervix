@@ -70,7 +70,7 @@ use super::{
         CatalogResolution, CatalogedKey, ClaimAdmission, ClaimStart, ForgetAwaitedBy, ForgetPage,
         LocatedKey, PartitionClaimError, PartitionClaimant, ReadCatalog, UnitPartitionTransition,
     },
-    partition_holdings::{ForgetAdmission, HolderReply, HoldingsTracker},
+    partition_holdings::{ForgetAdmission, HeldKeyClaim, HolderReply, HoldingsTracker},
     partition_key_handover::{EndedHandover, KeyHandovers},
     processor_branch_task::{
         PreparedProcessorBranch, ProcessorBranchInput, ProcessorBranchStopMode,
@@ -1600,10 +1600,12 @@ impl ProcessorPartitionMoves {
             &context.runtime_handle,
             &context.domain,
             &self.transition,
-            claimant,
-            branch,
-            HeldCopy::Branch(incarnation),
-            step,
+            HeldKeyClaim {
+                claimant,
+                key: branch,
+                copy: HeldCopy::Branch(incarnation),
+                step,
+            },
         );
         // Input of the key that waits here confirms it once it is located. Only a branch that
         // belongs to this unit's own partition is confirmed here; one kept for another partition

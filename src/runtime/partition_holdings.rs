@@ -76,6 +76,15 @@ use super::{
 #[path = "partition_holdings_shuttle_tests.rs"]
 mod shuttle_tests;
 
+/// One claimant partition's release or forget request against a key copy held by another unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HeldKeyClaim<'a> {
+    pub(super) claimant: Unit,
+    pub(super) key: &'a BranchKey,
+    pub(super) copy: HeldCopy,
+    pub(super) step: PartitionClaimStep,
+}
+
 /// The keys one unit holds outside their partition, in fingerprint order. Persistent, so a
 /// publication shares it rather than copying it.
 pub(super) type MisplacedKeys = GenericOrdMap<BranchKeyFingerprint, MisplacedKey, DefaultSharedPtr>;
@@ -764,9 +773,9 @@ impl HoldingsTracker {
         }
     }
 
-    /// Whether `copy`, which the unit of `transition` holds of `key`'s state, stays here for this
-    /// unit, stays for another partition besides `claimant`, or may be released or forgotten for
-    /// `claimant` on `step`.
+    /// Whether `claim.copy`, which the unit of `transition` holds of `claim.key`'s state, stays
+    /// here for this unit, stays for another partition besides `claim.claimant`, or may be
+    /// released or forgotten for `claim.claimant` on `claim.step`.
     ///
     /// Records of a key that inherits its partition can reach two or more partitions while the
     /// external partitions change. When the one the key left reads an older record first, it goes
@@ -789,28 +798,31 @@ impl HoldingsTracker {
         runtime: &Runtime,
         domain: &DomainName,
         transition: &UnitPartitionTransition,
-        claimant: Unit,
-        key: &BranchKey,
-        copy: HeldCopy,
-        step: PartitionClaimStep,
+        claim: HeldKeyClaim<'_>,
     ) -> HeldCopyDisposition {
         if !transition.needs_key_lookup() {
             return HeldCopyDisposition::ForClaimant;
         }
-        if self.misplaced.contains_key(&key.fingerprint()) {
-            return runtime.copy_disposition_for_claimant(domain, transition, claimant, key, copy);
+        if self.misplaced.contains_key(&claim.key.fingerprint()) {
+            return runtime.copy_disposition_for_claimant(
+                domain,
+                transition,
+                claim.claimant,
+                claim.key,
+                claim.copy,
+            );
         }
-        let named = match runtime.transition_branch_incarnation(domain, transition, key) {
+        let named = match runtime.transition_branch_incarnation(domain, transition, claim.key) {
             Ok(Some(named)) => named,
             Ok(None) => return HeldCopyDisposition::ForClaimant,
             Err(_) => {
-                return match step {
+                return match claim.step {
                     PartitionClaimStep::Forget => HeldCopyDisposition::KeptForAnother,
                     PartitionClaimStep::Release => HeldCopyDisposition::ForClaimant,
                 };
             }
         };
-        let matches = match copy {
+        let matches = match claim.copy {
             HeldCopy::Branch(incarnation) => incarnation == named,
             HeldCopy::Reached | HeldCopy::Former => true,
         };
