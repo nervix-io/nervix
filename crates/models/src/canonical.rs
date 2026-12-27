@@ -3771,6 +3771,8 @@ impl crate::RateLimit {
         clause.push_str(&self.period);
         clause.push_str(" BURST ");
         clause.push_str(self.burst.as_str());
+        clause.push(' ');
+        clause.push_str(self.behavior.keyword());
         Ok(clause)
     }
 }
