@@ -31,13 +31,12 @@ use nervix_recovery::NoReceiver as _;
 
 use super::{
     super::{
-        BranchKey, BranchTemplate, ProcessorBranchInput, ProcessorNodeCommand,
-        ProcessorRuntimeContext,
+        BranchKey, BranchTemplate, ProcessorNodeCommand, ProcessorRuntimeContext,
         parametrizer_partition::copy_home::HeldCopy,
         partition_claims::{ForgetAwaitedBy, LocatedKey},
         partition_key_handover::{DemandedKey, KeyHandover},
     },
-    ClaimProgress, ProcessorBranches, ProcessorPartitionMoves, TakenOffer,
+    ClaimProgress, ProcessorBranchInput, ProcessorBranches, ProcessorPartitionMoves, TakenOffer,
 };
 
 impl ProcessorPartitionMoves {
