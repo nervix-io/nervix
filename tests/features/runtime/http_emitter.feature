@@ -565,7 +565,7 @@ Feature: HTTP REQUEST emitter
     # The client a stored emitter reads its secret from is held to that emitter's HEADERS too.
     When these Plexus commands fail with "emitter 'deliver' in domain '{{domain}}' cannot use its HEADERS: client secret 'secret.api_token' of header 'authorization' is not a valid header value"
       """
-      ALTER CLIENT api SET CONFIG { 'secret.api_token' = 'Bearer s3cr3t ' };
+      ALTER HTTP CLIENT api SET CONFIG { 'secret.api_token' = 'Bearer s3cr3t ' };
       """
     Then SHOW CREATE EMITTER on the leader node renders these clauses
       | emitter | clause                                                         |
