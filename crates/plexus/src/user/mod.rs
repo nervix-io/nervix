@@ -14,7 +14,7 @@ use crate::{
     lexer::{Identifier, Token},
     parser_support::{
         LexedInput, ParseError, ParseFromSourceError, if_not_exists_clause, into_parse_error, kw,
-        kw_phrase2, lex_input, string_lit, user_name,
+        kw_phrase2, lex_input, string_lit, tok, user_name,
     },
 };
 
@@ -64,6 +64,7 @@ pub fn set_user_password_parser<'src>()
             Identifier::Password,
         ))
         .then(string_lit())
+        .then_ignore(tok(Token::Semicolon).or_not())
         .map(|(name, password)| SetUserPassword { name, password })
 }
 
