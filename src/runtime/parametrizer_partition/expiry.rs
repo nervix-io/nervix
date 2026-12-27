@@ -92,8 +92,8 @@ struct AskedNodes {
 }
 
 /// The units that start again with something of one partition's branches in motion, each with the
-/// node it runs on: a reorderer with the rows of its last copies, and a window processor with a
-/// result that is due.
+/// node it runs on: a reorderer with the rows of its last copies, a correlator with the records
+/// it kept waiting, and a window processor with a result that is due.
 struct RowHolders(Vec<(ClusterNodeName, NodeUnitRef)>);
 
 /// The branches one scan looks at, and the nodes it asks about them.
@@ -265,6 +265,7 @@ impl RowHolders {
     /// Whether a unit of `node` can start with something in motion that it had before.
     fn brings_something_back(node: &ExecutionNode) -> bool {
         node.keeps(OwnershipStateComponent::ReordererRows)
+            || node.keeps(OwnershipStateComponent::CorrelatorRecords)
             || node.keeps(OwnershipStateComponent::WindowProcessor)
     }
 

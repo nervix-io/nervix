@@ -648,9 +648,10 @@ Keys then move one at a time, when they are needed:
   Key](data-plane-concurrency.md#older-records-of-a-moved-key).
 
 What moves with a key is its branch's lifetime, its deduplicator keys, its window, its WASM guest
-state, the declared state of its inferencer and its materialized row. The parametrizer's own
-partitions hold the lifetimes, so every count change begins a transition, even when no graph node
-keeps state per key.
+state, the declared state of its inferencer and its materialized row. The records a correlator holds
+never move: the change first waits until each of them has paired or timed out, so a key starts in
+its new partition with none waiting. The parametrizer's own partitions hold the lifetimes, so every
+count change begins a transition, even when no graph node keeps state per key.
 
 A [reset of a WASM processor's state](wasm-state.md#coordinated-reset) can run while keys move. A reset
 of every branch also covers a key that is on its way at that moment, and the key's waiting records run

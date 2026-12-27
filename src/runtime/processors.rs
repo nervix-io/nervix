@@ -35,14 +35,14 @@ use ordered_float::OrderedFloat;
 use super::{
     BranchBufferDeadline, BranchBufferTimer, BranchBufferTimingResult, BranchHold, BranchKey,
     BranchRuntime, BranchScope, BranchWork, CompiledDeduplicatorKeyProgram,
-    CompiledProgramWithMaterializedInterest, CorrelatorBranchState, DeduplicatorKeyspace,
-    DomainClock, DomainExecutionSnapshot, HeldReordererBatch, HeldRowSchemas, HeldRowsCopy,
-    HeldRowsJournal, HeldRowsSnapshot, KeyPartErrors, ListedBranch, PendingMaterializedBatch,
-    RelayBoundaryServices, RelayMessage, RelayRecordBatch, ReplicatedWasmProcessorState,
-    ReplicatedWindowProcessorState, RowAcks, RuntimeFlushPolicy, RuntimeInputCollectPolicy,
-    RuntimeInputCollector, SharedRemoteAckTiming, StoredTransition, UnitCourse,
-    WasmGuestStateResetFence, WasmLiveInstance, WindowAccumulatorPlan, WindowProcessorState,
-    WorkOrigin,
+    CompiledProgramWithMaterializedInterest, CorrelatorBranchState, CorrelatorStateLayout,
+    DeduplicatorKeyspace, DomainClock, DomainExecutionSnapshot, HeldReordererBatch, HeldRowSchemas,
+    HeldRowsCopy, HeldRowsJournal, HeldRowsSnapshot, KeyPartErrors, ListedBranch,
+    PendingMaterializedBatch, RelayBoundaryServices, RelayMessage, RelayRecordBatch,
+    ReplicatedWasmProcessorState, ReplicatedWindowProcessorState, RowAcks, RuntimeFlushPolicy,
+    RuntimeInputCollectPolicy, RuntimeInputCollector, SharedRemoteAckTiming, StoredTransition,
+    UnitCourse, WaitingRecordsPublisher, WasmGuestStateResetFence, WasmLiveInstance,
+    WindowAccumulatorPlan, WindowProcessorState, WorkOrigin,
     inferencer::{InferenceSession, PreparedInference},
 };
 use crate::{
@@ -426,6 +426,8 @@ pub(super) enum RelayProcessorOperationTemplate {
         timeout_policy: CorrelationTimeoutPolicy,
         compiled_key_programs: Option<CompiledCorrelatorKeyPrograms>,
         compiled_output_programs: Vec<Option<CompiledCorrelatorOutputProgram>>,
+        /// The tables every branch saves its waiting records in.
+        state_layout: Option<Arc<CorrelatorStateLayout>>,
     },
     Junction {
         output_routes: RelayProcessorOutputsTemplate,
@@ -548,6 +550,8 @@ pub(super) enum RelayProcessorOperationNode {
         /// Behind its own allocation, as the index of waiting records by key is much larger than
         /// what any other kind keeps inline.
         state: Box<CorrelatorBranchState>,
+        /// Publishes the waiting records for the branch's saved copies.
+        publisher: WaitingRecordsPublisher,
     },
     Junction {
         output_routes: RelayProcessorOutputsNode,

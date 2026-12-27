@@ -324,10 +324,11 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
     // branch limit: it then evicts down to the limit before it takes more input.
     let mut eviction_due = false;
     let mut owner_removal_due = false;
-    // Whether the unit brought windows back from running copies, or a reorderer's branches back
-    // with the rows of theirs, and has yet to compare those branches with its partition's list. A
-    // node recovers that list apart from the copies, so the list can lack a branch whose copy came
-    // back: the unit ends that branch, and reports the rows its copy held as lost.
+    // Whether the unit brought windows back from running copies, or a reorderer's or a correlator's
+    // branches back with what theirs held, and has yet to compare those branches with its
+    // partition's list. A node recovers that list apart from the copies, so the list can lack a
+    // branch whose copy came back: the unit ends that branch, and reports the rows its copy held as
+    // lost.
     let mut copies_await_list = false;
     // Whether the lists this node knows may decide about the branches the unit restored. Until
     // their owners confirmed them the unit ends no branch by them.
