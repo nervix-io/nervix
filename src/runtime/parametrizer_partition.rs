@@ -514,7 +514,7 @@ impl ParametrizerPartition {
             && self
                 .registry
                 .stored_key(&key)
-                .is_some_and(|stored| stored.inherited_origin() != key.inherited_origin());
+                .is_some_and(|stored| stored.origin_replaced_by(&key));
         if origin_changed {
             // An inherited key may arrive from a new external shard without changing its
             // branch identity. Its current origin must survive a checkpoint and handoff.
@@ -649,14 +649,17 @@ impl ParametrizerPartition {
         if self.table.is_draining(key) || self.registry.incarnation_of(key) != Some(incarnation) {
             return (false, None);
         }
-        let origin_changed = self
-            .registry
-            .last_activity_of(key)
-            .is_some_and(|last| last <= at)
-            && self
-                .registry
-                .stored_key(key)
-                .is_some_and(|stored| stored.inherited_origin() != key.inherited_origin());
+        let origin_changed = self.registry.stored_key(key).is_some_and(|stored| {
+            match (stored.inherited_origin(), key.inherited_origin()) {
+                (Some(stored), Some(incoming)) if incoming.epoch > stored.epoch => true,
+                (Some(stored), Some(incoming)) if incoming.epoch < stored.epoch => false,
+                (stored, incoming) if stored != incoming => self
+                    .registry
+                    .last_activity_of(key)
+                    .is_some_and(|last| last <= at),
+                _ => false,
+            }
+        });
         if origin_changed {
             self.registry.replace_key(key.clone());
             let ordered = self

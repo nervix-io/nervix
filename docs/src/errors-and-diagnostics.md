@@ -2011,8 +2011,12 @@ in memory, applies backpressure, and restarts resolution from the first dependen
 These are successful *resolution outcomes*, not error reports. A missing record during an ownership
 handoff may take the same declared policy when a remote description says rejected, absent, or not
 ready. A transport failure or an executed remote failure does not become absence. A remote read
-has no deadline of its own: a busy owner delays the message rather than failing it. When the
-interconnect's liveness ends the owner or its connection, the read ends as a transport failure.
+has no deadline of its own: a busy owner delays the message rather than failing it. When a
+connection to a live owner breaks while describing or transferring a snapshot, the read waits
+for a replacement connection and asks again from the start; if an installed routing revision
+moves the unit to another owner before the read completes, that handoff becomes absence so the
+reader follows the new owner. When the owner leaves cluster membership, the domain stops, or an
+executed remote read fails, the read ends as a failure.
 
 Schema mismatch, a repeated dependency, an invalid default expression, a missing required default
 field, and a snapshot that cannot be decoded are failures. The materialized read or snapshot owner
