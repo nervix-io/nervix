@@ -1732,13 +1732,13 @@ fn shuttle_a_waiting_broker_resume_ends_only_for_its_announcement_a_quiesce_chan
 
 /// Which concurrent lifecycle event meets a broker loop while it settles, returns and pauses.
 #[derive(Clone, Copy, Debug)]
-enum ReturnDisturbance {
+enum PauseReturnDisturbance {
     /// A stop ends the pause wait at once without waiting for the pacing timer.
-    StopDuringPause,
+    Stop,
     /// A quiesce suspends and resumes during the pause, then the pacing timer releases the rest.
-    QuiesceDuringPause,
+    Quiesce,
     /// An alteration suspends and stops the retiring copy during the pause.
-    AlterDuringPause,
+    Alter,
 }
 
 #[derive(Debug, Default)]
@@ -2019,7 +2019,7 @@ impl IngestorLoopServices for SplittingReturnHost {
     }
 }
 
-fn pause_and_return_meets(disturbance: ReturnDisturbance) {
+fn pause_and_return_meets(disturbance: PauseReturnDisturbance) {
     shuttle::future::block_on(async move {
         clear_triggers();
         let state = Arc::new(nervix_primitives::sync::blocking::Mutex::new(
@@ -2068,13 +2068,13 @@ fn pause_and_return_meets(disturbance: ReturnDisturbance) {
         ));
         let driver = nervix_primitives::task::spawn(async move {
             match disturbance {
-                ReturnDisturbance::StopDuringPause => {
+                PauseReturnDisturbance::Stop => {
                     return_started.notified().await;
                     nervix_primitives::task::yield_now().await;
                     // Stopping must end the pause wait immediately without triggering timers.
                     shutdown.send_replace(true);
                 }
-                ReturnDisturbance::QuiesceDuringPause => {
+                PauseReturnDisturbance::Quiesce => {
                     hold_started.notified().await;
                     quiesce_tx.send_modify(|(generation, suspended)| {
                         *generation += 1;
@@ -2087,7 +2087,7 @@ fn pause_and_return_meets(disturbance: ReturnDisturbance) {
                     });
                     trigger_timeouts(|labels| labels.get::<AllowanceDeadline>().is_some());
                 }
-                ReturnDisturbance::AlterDuringPause => {
+                PauseReturnDisturbance::Alter => {
                     hold_started.notified().await;
                     quiesce_tx.send_modify(|(generation, suspended)| {
                         *generation += 1;
@@ -2116,7 +2116,7 @@ fn pause_and_return_meets(disturbance: ReturnDisturbance) {
             "every started pause wait ends cleanly"
         );
         match disturbance {
-            ReturnDisturbance::StopDuringPause | ReturnDisturbance::AlterDuringPause => {
+            PauseReturnDisturbance::Stop | PauseReturnDisturbance::Alter => {
                 assert_eq!(
                     observed.dispatched,
                     vec![1, 2],
@@ -2131,7 +2131,7 @@ fn pause_and_return_meets(disturbance: ReturnDisturbance) {
                 assert_eq!(observed.returned, vec![vec![3, 4]]);
                 assert_eq!(observed.returned_counter, 2);
             }
-            ReturnDisturbance::QuiesceDuringPause => {
+            PauseReturnDisturbance::Quiesce => {
                 assert_eq!(
                     observed.dispatched,
                     vec![1, 2, 3, 4],
@@ -2152,9 +2152,9 @@ fn pause_and_return_meets(disturbance: ReturnDisturbance) {
 #[test]
 fn shuttle_a_pause_and_return_preserve_prefix_return_order_and_immediate_stop() {
     for disturbance in [
-        ReturnDisturbance::StopDuringPause,
-        ReturnDisturbance::QuiesceDuringPause,
-        ReturnDisturbance::AlterDuringPause,
+        PauseReturnDisturbance::Stop,
+        PauseReturnDisturbance::Quiesce,
+        PauseReturnDisturbance::Alter,
     ] {
         check_random(move || pause_and_return_meets(disturbance), 200);
         check_pct(move || pause_and_return_meets(disturbance), 200, 3);
