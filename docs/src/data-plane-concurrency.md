@@ -4473,6 +4473,8 @@ it in. Its key is `(domain, entity, epoch, branch key)`.
    its transport partition while a claimant replica is unavailable: the claimant asks once its own
    node stored the key. The holder keeps the removal in its published holdings until its assigned
    replicas store it, while the older record continues after the holder saves the local removal.
+   The partition's maintenance also watches that saved removal, so it clears the published
+   holding after replica confirmation even if the claimant no longer owes another forget.
    A processor claimant begins to wait for its replicas once its lifecycle is persisted, a
    materialized claimant once they were offered a revision of its state that holds the row, which
    its node has stored by then. The materialized state announces every raise of what is stored and

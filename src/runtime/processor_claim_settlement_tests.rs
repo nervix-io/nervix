@@ -328,22 +328,32 @@ impl RepartitionedUnit {
     /// through `commands`.
     fn run_beside(&self, unit: Unit, commands: mpsc::Sender<ProcessorNodeCommand>) {
         let node = self.fixture.template.owner.node.clone();
-        assert_ne!(
-            unit, self.transition.unit,
-            "the fixture already placed its own unit"
-        );
-        let local = named::<ClusterNodeName>("node-1");
-        self.runtime.publish_unit_state_assignment(
-            DomainNodeUnitRef::new(node.clone().in_domain(&self.domain), unit),
-            unit_state_assignment(
-                Some(CheckpointOwners {
-                    primary: Some(local.clone()),
-                    executors: BTreeSet::from([local]),
-                    replicas: BTreeSet::new(),
-                }),
-                nervix_models::CheckpointLineage::new(0),
-            ),
-        );
+        let unit_ref = DomainNodeUnitRef::new(node.clone().in_domain(&self.domain), unit);
+        let assigned = self
+            .runtime
+            .inner
+            .state_replication_routing
+            .assignment_for_unit(&unit_ref);
+        let has_owners = match assigned {
+            Some(slot) => slot
+                .load_full()
+                .is_some_and(|assignment| assignment.checkpoint_owners.is_some()),
+            None => false,
+        };
+        if !has_owners {
+            let local = named::<ClusterNodeName>("node-1");
+            self.runtime.publish_unit_state_assignment(
+                unit_ref,
+                unit_state_assignment(
+                    Some(CheckpointOwners {
+                        primary: Some(local.clone()),
+                        executors: BTreeSet::from([local]),
+                        replicas: BTreeSet::new(),
+                    }),
+                    nervix_models::CheckpointLineage::new(0),
+                ),
+            );
+        }
         self.runtime
             .inner
             .executions

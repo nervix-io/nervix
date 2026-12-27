@@ -57,7 +57,16 @@ impl Runtime {
         match self.partition_owner_readiness(service).await {
             OwnerReadiness::Decides(mut owner) => {
                 if owner.given_to(key) == Some(claimant) {
-                    self.forget_moved_key(service, &mut owner, key).await?;
+                    let forgotten = self.forget_moved_key(service, &mut owner, key).await?;
+                    if forgotten.placement.is_some() {
+                        // The older input may continue after the local save. Maintenance clears
+                        // the published removal when this partition's replicas store it, even if
+                        // the claimant has since stopped asking for a forget.
+                        service.await_replicas(forgotten.revision);
+                    } else if let Some(transition) = owner.transition.as_mut() {
+                        // A transient runtime has no saved copy another node can promote.
+                        transition.confirmed_forgets(forgotten.revision);
+                    }
                 }
                 Ok(())
             }

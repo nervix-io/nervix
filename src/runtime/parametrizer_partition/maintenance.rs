@@ -35,8 +35,8 @@ enum MaintenanceEvent {
     /// Keys are left to take over: this node's capture held them back until now, or another
     /// partition still has one that this partition's owner lost on its way here.
     TakeOver,
-    /// The partition's replicas have what a forget was withheld for.
-    Forget,
+    /// The partition's replicas have the saved registry revision a forget needed.
+    Forget(u64),
     /// Membership lists nodes again that it did not list before. Followers may be among them.
     MembersReturned,
 }
@@ -382,7 +382,26 @@ impl Runtime {
     ) {
         match event {
             MaintenanceEvent::TakeOver => self.claim_moved_keys(service, clock).await,
-            MaintenanceEvent::Forget => self.forget_confirmed_keys(service, clock).await,
+            MaintenanceEvent::Forget(since) => {
+                let held = self.registry_replicas_holding(&service.subject, since);
+                let mut installed = nervix_primitives::expect_lint!(
+                    nervix::sync_acquisition,
+                    "one replica-confirmation event checks the partition's saved removals",
+                    service.owner.lock().await,
+                );
+                match held {
+                    Some(held) if self.is_still_held(&held) => {
+                        if let Some(owner) = installed.as_mut()
+                            && let Some(transition) = owner.transition.as_mut()
+                        {
+                            transition.confirmed_forgets(since);
+                        }
+                    }
+                    Some(_) | None => service.await_replicas(since),
+                }
+                drop(installed);
+                self.forget_confirmed_keys(service, clock).await;
+            }
             MaintenanceEvent::MembersReturned => self.tell_returned_followers(service).await,
         }
     }
@@ -484,7 +503,9 @@ impl Runtime {
                         MaintenanceWake::Event(MaintenanceEvent::TakeOver)
                     },
                     _ = takeovers.changed() => MaintenanceWake::Event(MaintenanceEvent::TakeOver),
-                    () = withheld.released() => MaintenanceWake::Event(MaintenanceEvent::Forget),
+                    since = withheld.released() => {
+                        MaintenanceWake::Event(MaintenanceEvent::Forget(since))
+                    },
                     () = members_returned(&mut member_returns) => {
                         MaintenanceWake::Event(MaintenanceEvent::MembersReturned)
                     },

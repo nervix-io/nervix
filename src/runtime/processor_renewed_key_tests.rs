@@ -22,11 +22,13 @@
 )]
 
 use nervix_interconnect::{BranchDecisionKind, ReleasedBranch, ReleasedKey};
+use nervix_primitives::sync::oneshot;
 
 use super::*;
 use crate::runtime::{
     parametrizer_partition::TestBranchPartition,
     partition_key_handover::{EndedHandover, HandoverEnd},
+    state_replication::HeldBy,
     test_fixtures::{
         attach_loopback_cluster, inherited_tenant_key, scheduled_unit_without_reads,
         test_repartitioning_revision,
@@ -270,9 +272,21 @@ impl FormerUnit {
             .unit
             .answer_claimant(&self.processor, &self.beta, HolderStep::Forget)
             .await;
+        let stored = forgotten.assured("the unit forgets the branch it gave away");
+        let (response, confirmed) = oneshot::channel();
+        self.processor
+            .commands
+            .send(ProcessorNodeCommand::PartitionForgetReplicated {
+                epoch: self.unit.transition.epoch,
+                revision: stored.revision(),
+                held: HeldBy::Nobody,
+                response,
+            })
+            .await
+            .assured("the holder still runs");
         assert!(
-            forgotten.is_ok(),
-            "the unit forgets the branch it gave away"
+            confirmed.await.assured("the holder still runs"),
+            "a node without replicas confirms its forget"
         );
     }
 

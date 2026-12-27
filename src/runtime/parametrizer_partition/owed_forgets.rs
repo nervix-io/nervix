@@ -130,7 +130,7 @@ impl ParametrizerPartition {
 impl ParametrizerPartitionService {
     /// Has the partition's maintenance go on with the forgets it owes once every replica of the
     /// partition confirmed revision `since` of the registry.
-    fn await_replicas(&self, since: u64) {
+    pub(super) fn await_replicas(&self, since: u64) {
         self.withheld
             .send_modify(|awaited| *awaited = since.max(*awaited));
     }
@@ -168,7 +168,10 @@ impl Runtime {
             }
             // The schedule can give the partition another replica while a holder answers, so each
             // holder is asked on a look of its own.
-            if !self.replicas_have_registry(&service.subject, owed.since) {
+            if self
+                .registry_replicas_holding(&service.subject, owed.since)
+                .is_none()
+            {
                 service.await_replicas(owed.since);
                 return Ok(FormerPartitionForget::Withheld);
             }
@@ -237,15 +240,16 @@ impl Runtime {
         Ok(outcome)
     }
 
-    /// Whether every replica of the partition `subject`, which this node owns, confirmed revision
-    /// `since` of its registry or a later one. A partition without replicas has none that lacks it.
-    fn replicas_have_registry(&self, subject: &BranchPartitionSubject, since: u64) -> bool {
+    /// Which assigned replicas of partition `subject` confirmed revision `since` of its registry.
+    /// A partition without replicas has none left to wait for.
+    pub(super) fn registry_replicas_holding(
+        &self,
+        subject: &BranchPartitionSubject,
+        since: u64,
+    ) -> Option<crate::runtime::state_replication::HeldBy> {
         // Nobody knows the partition's replicas while the identity of its registry is unpublished.
-        let Ok(registry) = self.partition_registry_placement(subject) else {
-            return false;
-        };
+        let registry = self.partition_registry_placement(subject).ok()?;
         self.replicas_holding(&TakenOver::within(registry, since))
-            .is_some()
     }
 }
 
@@ -287,7 +291,7 @@ impl WithheldForgets {
                       partition's replicas"
         )
     )]
-    pub(super) async fn released(&mut self) {
+    pub(super) async fn released(&mut self) -> u64 {
         loop {
             nervix_primitives::task::consume_budget().await;
             let since = match self.awaited {
@@ -310,12 +314,15 @@ impl WithheldForgets {
                 .runtime
                 .until_replicas_hold(&taken, WhileMissing::Wait, &self.unended)
                 .await;
-            if confirmed.is_none() {
+            let Some(confirmed) = confirmed else {
                 // The runtime publishes no schedule any more.
-                std::future::pending::<()>().await;
+                return std::future::pending::<u64>().await;
+            };
+            if !self.runtime.is_still_held(&confirmed) {
+                continue;
             }
             self.awaited = None;
-            return;
+            return since;
         }
     }
 }
