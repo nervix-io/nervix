@@ -363,7 +363,10 @@ async fn a_snapshot_revokes_a_skipped_credential_and_keeps_the_original_rotation
         nervix_primitives::time::timeout(Duration::from_secs(30), authentication.revoked())
     )
     .await?;
-    assert_eq!(revoked.command, Some(Harness::command_reference(2)));
+    assert_eq!(
+        revoked.command, None,
+        "the snapshot skipped the credential that issued the last change"
+    );
     assert!(authentication.while_current(|| ()).is_none());
     assert!(
         target

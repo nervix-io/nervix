@@ -610,6 +610,9 @@ impl StateMachineData {
                 .password_work
                 .is_none_or(|work| work.get() < user.record.password_credential.cost().get())
                 || user.credential_revision.revision() > self.credential_revision().revision()
+                || user.credential_change.as_ref().is_some_and(|change| {
+                    change.replaced.revision() >= user.credential_revision.revision()
+                })
             {
                 return Err(io::Error::other(StorageFailure::InvalidState));
             }

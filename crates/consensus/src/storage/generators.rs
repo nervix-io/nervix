@@ -1598,8 +1598,21 @@ pub(super) fn state_machine(arbitrary: &mut Arbitrary<'_>) -> StateMachineData {
         if user.labels.validate(&limits).is_err() {
             user.labels = nervix_models::EntityLabels::default();
         }
-        let change = optional(arbitrary, Arbitrary::retry_reference);
-        state.install_user(user, change);
+        let name = user.name.clone();
+        let replaced = state.credential_revision().revision().checked_sub(1);
+        state.install_user(user);
+        if let Some(replaced) = replaced
+            && arbitrary.entropy().flag()
+        {
+            let installed = state
+                .users
+                .get_mut(&name)
+                .assured("the generator installed this user");
+            installed.credential_change = Some(crate::SelfCredentialChange {
+                replaced: nervix_models::CredentialRevision::at_revision(replaced),
+                reference: arbitrary.retry_reference(),
+            });
+        }
     }
     let cost = nervix_models::PasswordCost::try_from(
         state
@@ -2807,6 +2820,9 @@ impl RecordWalk {
             }
             CommandExecutionEffect::CreateUser { .. } => {
                 self.see("CommandExecutionEffect::CreateUser");
+            }
+            CommandExecutionEffect::SetUserPassword { .. } => {
+                panic!("a password replacement records its finished outcome during admission");
             }
             CommandExecutionEffect::DropNode { .. } => self.see("CommandExecutionEffect::DropNode"),
             CommandExecutionEffect::RotateContinuationSecret { rotated } => {

@@ -149,7 +149,12 @@ impl CredentialSessions {
                 continue;
             }
             users.remove(name);
-            let command = user.and_then(|user| user.credential_change.clone());
+            let command = match user.and_then(|user| user.credential_change.as_ref()) {
+                Some(change) if change.replaced.matches(Some(session.revision)) => {
+                    Some(change.reference.clone())
+                }
+                _ => None,
+            };
             session
                 .ended
                 .send_replace(Some(CredentialRevocation { command }));
@@ -159,9 +164,8 @@ impl CredentialSessions {
 
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_tests {
-    use futures_util::FutureExt as _;
     use nervix_models::{EntityLabels, PasswordCredential};
-    use nervix_primitives::{sync::Arc, thread};
+    use nervix_primitives::{runtime::Builder, sync::Arc, thread};
 
     use super::*;
     use crate::UserRecord;
@@ -175,14 +179,11 @@ mod shuttle_tests {
             let password = PasswordCredential::from_parts(1000, [1; 16], [1; 64])
                 .assured("the fixture uses a valid credential shape");
             let mut state = StateMachineData::default();
-            state.install_user(
-                UserRecord {
-                    name: name.clone(),
-                    password_credential: password,
-                    labels: EntityLabels::default(),
-                },
-                None,
-            );
+            state.install_user(UserRecord {
+                name: name.clone(),
+                password_credential: password,
+                labels: EntityLabels::default(),
+            });
             state
                 .users
                 .get_mut(&name)
@@ -193,6 +194,16 @@ mod shuttle_tests {
             let established = sessions
                 .bind(&applied, name.clone(), original)
                 .assured("the first sign-in sees the installed credential");
+            let waiting = thread::spawn({
+                let established = established.clone();
+                move || {
+                    Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .assured("the modeled runtime needs no external resources")
+                        .block_on(established.revoked())
+                }
+            });
             let writer = thread::spawn({
                 let applied = applied.clone();
                 let sessions = sessions.clone();
@@ -214,12 +225,12 @@ mod shuttle_tests {
                 let name = name.clone();
                 move || sessions.bind(&applied, name, original)
             });
-            let mut revoked = std::pin::pin!(established.revoked());
-            let observed = revoked.as_mut().now_or_never();
             writer
                 .join()
                 .assured("the applied credential publication finishes");
-            assert!(observed.is_some() || revoked.as_mut().now_or_never().is_some());
+            waiting
+                .join()
+                .assured("publishing the new credential wakes the idle call");
             let competing_call = signing_in.join().assured("the racing sign-in finishes");
             if let Some(competing_call) = competing_call {
                 assert!(competing_call.revocation().is_some());

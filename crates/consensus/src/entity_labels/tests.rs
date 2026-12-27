@@ -78,17 +78,14 @@ fn publication(
         .resources
         .ensure_catalog(&entity.domain, &resource(), &labels);
     let user = user();
-    state.install_user(
-        crate::UserRecord {
-            name: user,
-            password_credential: nervix_models::PasswordCredential::from_parts(
-                210000, [11; 16], [17; 64],
-            )
-            .assured("the synthetic credential has a bounded cost"),
-            labels,
-        },
-        None,
-    );
+    state.install_user(crate::UserRecord {
+        name: user,
+        password_credential: nervix_models::PasswordCredential::from_parts(
+            210000, [11; 16], [17; 64],
+        )
+        .assured("the synthetic credential has a bounded cost"),
+        labels,
+    });
     state.parameters = Some(ClusterParameterRecord {
         revision: policy_revision,
         values: parameters,

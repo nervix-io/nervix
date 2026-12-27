@@ -936,7 +936,16 @@ pub struct UserRecord {
 struct CommittedUser {
     record: UserRecord,
     credential_revision: nervix_models::CredentialRevision,
-    credential_change: Option<CommandExecutionReference>,
+    credential_change: Option<SelfCredentialChange>,
+}
+
+/// The credential and command that can receive the one reply allowed after a self-change.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+struct SelfCredentialChange {
+    replaced: nervix_models::CredentialRevision,
+    reference: CommandExecutionReference,
 }
 
 /// The credential and uniform work admitted by one state publication.
@@ -2144,16 +2153,12 @@ impl StateMachineData {
         nervix_models::CredentialRevision::at_revision(revision)
     }
 
-    fn install_user(
-        &mut self,
-        record: UserRecord,
-        credential_change: Option<CommandExecutionReference>,
-    ) {
+    fn install_user(&mut self, record: UserRecord) {
         self.raise_password_work(record.password_credential.cost());
         let committed = CommittedUser {
             credential_revision: self.credential_revision(),
             record,
-            credential_change,
+            credential_change: None,
         };
         self.users.insert(committed.record.name.clone(), committed);
     }
@@ -2188,7 +2193,14 @@ impl StateMachineData {
         };
         user.record.password_credential = password_credential.clone();
         user.credential_revision = revision;
-        user.credential_change = (name == owner).then(|| execution.reference.clone());
+        user.credential_change = if name == owner {
+            Some(SelfCredentialChange {
+                replaced: authenticated_at,
+                reference: execution.reference.clone(),
+            })
+        } else {
+            None
+        };
         self.raise_password_work(password_credential.cost());
 
         let at = execution
@@ -7829,7 +7841,7 @@ fn apply_consensus_command_at(
                         issue: Box::new(issue.current_context().clone()),
                     });
                 }
-                state.install_user(user.as_ref().clone(), None);
+                state.install_user(user.as_ref().clone());
             }
         }
         ConsensusCommand::EditAdministrativeLabels { reference } => {

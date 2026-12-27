@@ -1292,7 +1292,10 @@ A node compares the verified login's revision with the current record as it bind
 local revocation notification. Apply revokes existing holders before publishing the new directory
 to sign-ins. Snapshot installation uses that same publication path, so an earlier session ends
 even when the node missed every intermediate change and the password now has the same spelling.
-The notification belongs to the credential and wakes idle and backpressured sessions. The
+The notification belongs to the credential and wakes idle and backpressured sessions. When the
+user changes their own password, the optional final reply belongs to the exact replaced revision
+and execution reference. A snapshot can end an earlier session that skipped that revision without
+granting it the reply. The
 [client session protocol](client-session-protocol.md#authentication) owns what those calls end and
 what the original user can recover.
 
