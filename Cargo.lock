@@ -4611,6 +4611,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "googleapis-tonic-google-cloud-bigquery-storage-v1"
+version = "0.34.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be907032fcc9cb6a5de69de34ef41bdb4304d63b1c2818bd33def10a386d4dcf"
+dependencies = [
+ "googleapis-tonic-google-api",
+ "googleapis-tonic-google-rpc",
+ "prost 0.14.6",
+ "prost-types 0.14.6",
+ "tonic",
+ "tonic-prost",
+]
+
+[[package]]
 name = "googleapis-tonic-google-cloud-kms-v1"
 version = "0.46.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9115,6 +9129,8 @@ dependencies = [
  "blake3",
  "combine",
  "error-stack",
+ "futures-util",
+ "googleapis-tonic-google-cloud-bigquery-storage-v1",
  "googleapis-tonic-google-cloud-kms-v1",
  "hickory-proto 0.26.4",
  "http-body-util",
@@ -9125,10 +9141,14 @@ dependencies = [
  "nervix-crypto",
  "nervix-primitives",
  "nervix-recovery",
+ "prost 0.14.6",
+ "prost-reflect",
+ "prost-types 0.14.6",
  "rcgen 0.13.2",
  "redis",
  "reqwest 0.13.5",
  "rustls",
+ "serde",
  "serde_json",
  "sqlx",
  "strum 0.28.0",
@@ -11889,6 +11909,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
