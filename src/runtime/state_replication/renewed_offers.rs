@@ -109,7 +109,8 @@ impl Runtime {
                 }
                 return;
             }
-            ReplicatedState::Deduplicator(_)
+            ReplicatedState::Correlator(_)
+            | ReplicatedState::Deduplicator(_)
             | ReplicatedState::Inferencer(_)
             | ReplicatedState::Reorderer(_)
             | ReplicatedState::WasmProcessor(_)

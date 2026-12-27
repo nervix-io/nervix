@@ -413,8 +413,9 @@ domain, and puts its keys in order for one page at a time. Only a stopped domain
 while the domain runs, a node's stored copy can be from before the unit moved away. The state of a
 processor is read only from its running units, so a read of a stopped one is refused as
 `owner_unavailable`, and its `DESCRIBE` reports every count of every unit as unavailable for the
-same reason. That includes a reorderer whose stop was enforced: the rows of its last snapshot show
-again once `START` runs its branches.
+same reason. That includes a reorderer or correlator whose stop was enforced: what its last snapshot
+holds shows again once `START` runs its branches. No read opens the copies those branches save for a
+recovery.
 
 ## The Envelope
 

@@ -78,11 +78,14 @@ impl ProcessorChange {
                 // each branch of the previous task releases them in that key's order as it hands
                 // over, before the replacement takes any input.
                 nervix_models::StatePurge::ReordererBuffer => ends_state = true,
-                // Window, correlator, inferencer and WASM state is carried through the branch
-                // handoff rather than persisted per keyspace, so their replacements start from the
-                // flushed snapshot instead of a purge.
+                // Each branch of the previous task cuts and reports the records that still wait in
+                // it as it hands over, and leaves a saved copy without any, so the replacement
+                // starts with none and there is nothing to purge.
+                nervix_models::StatePurge::CorrelationBuffer => {}
+                // Window, inferencer and WASM state is carried through the branch handoff rather
+                // than persisted per keyspace, so their replacements start from the flushed
+                // snapshot instead of a purge.
                 nervix_models::StatePurge::WindowAccumulator
-                | nervix_models::StatePurge::CorrelationBuffer
                 | nervix_models::StatePurge::InferencerWarmState
                 | nervix_models::StatePurge::WasmGuestState => {}
             }
