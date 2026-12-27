@@ -430,7 +430,7 @@ valid retroactively.
 Within a transaction, each consecutive run of model mutations can mix `CREATE`,
 `ALTER SCHEMA`, `ALTER WIRE ... SCHEMA`, `ALTER RELAY`, `ALTER JUNCTION`, `ALTER DEDUPLICATOR`,
 `ALTER REORDERER`, `ALTER <CONNECTOR> <ENTITY> EMITTER`, `ALTER <CONNECTOR> <ENTITY> INGESTOR`, `ALTER REINGESTOR`,
-`ALTER GENERATOR`, `ALTER PLACEMENT`, `ALTER CLIENT`, and `DROP`. Nervix applies that run as one registry
+`ALTER GENERATOR`, `ALTER PLACEMENT`, `ALTER <CONNECTOR> CLIENT`, and `DROP`. Nervix applies that run as one registry
 mutation: all operations are applied in written order to one candidate model map, the complete
 domain graph is built and validated once, from the result, and one atomic storage batch persists the
 base-to-final result. The order of the operations never decides whether that graph is accepted.
@@ -772,7 +772,7 @@ alteration remains `DYNAMIC`. The gate keeps the admitted request with its origi
 and prepared bytes until the old task drains. If it cannot drain, the mutation remains unapplied.
 A transaction that drops and recreates the same emitter evaluates its complete candidate as one
 model change and still drains the old emitter before replacement. Changes to a client's own
-definition, including an `ALTER CLIENT` configuration patch, use the configuration-entity
+definition, including an `ALTER <CONNECTOR> CLIENT` configuration patch, use the configuration-entity
 `DOMAIN_PAUSE` above.
 
 An entity-paused model change also gates everything downstream of the affected model, so a
@@ -1049,17 +1049,29 @@ moves the group. It runs nothing yet, so it has nothing to drain and nothing to 
 of the hold waits for it and no freeze covers it. It starts beside the group once the change is in
 place.
 
-The hold closes its relays upstream first, in the order an alteration's hold uses. When a moved
-entity delivers into a relay the hold fences, the moved entity drains and freezes before that relay
-closes, so it never waits at the hold that waits for it, and no timer of its own lets it deliver
-there later. Each phase closes a fenced relay together with the first moved unit that reads it, and
-drains only moved units, so no phase holds more than the move itself does.
+The hold closes its relays upstream first, ordered per running unit rather than per whole graph
+node. When a moved unit delivers into a relay unit the hold fences, that moved unit drains and
+freezes before that relay unit closes, so it never waits at the hold that waits for it, and no
+timer of its own lets it deliver there later. Each phase closes a fenced relay only for the moved
+units whose relay units are ready to close in that step, and drains only moved units, so no phase
+holds more than the move itself does.
 
-An entity the move leaves alone can read one fenced relay and write into another. Once the second
-one is closed, that entity soon takes nothing more in, and the first one could never hand on what it
-still has, also not to the moved unit that reads it. The first relay therefore closes in a phase of
-its own, for the moved units that read it, and the second one closes only once the first has handed
-on every batch it accepted. How far its readers are with those batches does not matter by then.
+A unit the move leaves alone can read one fenced relay unit and carry rows on into another. Once
+the second relay unit is closed, that staying unit soon takes nothing more in, and the first one
+could never hand on what it still has, also not to the moved unit that reads it. The first relay
+unit therefore closes in a phase of its own, for the moved units that read or move it, and the
+second closes only once the first has handed on every batch it accepted. How far its readers are
+with those batches does not matter by then.
+
+A graph node moved in part — for example when a drain or relocation moves some partitions of a
+processor or some instances of a multi-instance emitter with an error arm while leaving the other
+units in place — acts as both at once: its moved units drain before any fenced relay unit they
+deliver into closes, and its staying units cause any fenced upstream relay unit they carry into a
+fenced downstream relay unit to close and empty first. Along a same-parametrizer corridor, partition
+*p* exchanges rows only with partition *p*, so emptying is narrowed to the partitions where both
+sides are fenced; a staying reingestor runs as one unit across every partition of its input and
+output relays, so every fenced upstream partition empties before any fenced downstream partition
+closes. Alterations always hold whole graph nodes and use the whole-node order.
 
 Two units of one graph node can wait for each other as well. While a change of a Kafka or Pulsar
 topic's partition count moves keys, a record can wait in the unit of one partition until the unit of

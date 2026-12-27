@@ -149,6 +149,9 @@ declare -A scenario_verdict_symptoms=(
         negative-acknowledgements emitter-failures error-events stop-not-acknowledged
         stop-reported-cut silent-cut'
     [stopped-rate-limit]='unreported-throttle stop-not-acknowledged wrong-orders'
+    [rate-limit-skip]='stop-not-acknowledged alteration-refused missing-records
+        both-delivered-and-throttled duplicate-records unexpected-records
+        unexpected-pause unreported-throttle'
     [stopped-poll]='duplicate-records missing-records changed-records unexpected-records
         negative-acknowledgements emitter-failures error-events stop-not-acknowledged
         stop-reported-cut silent-cut'
@@ -190,6 +193,9 @@ declare -A scenario_verdict_symptoms=(
         moves-refused negative-acknowledgements emitter-failures'
     [unplaced-reader]='duplicate-records missing-records changed-records unexpected-records
         negative-acknowledgements emitter-failures'
+    [prometheus-exposition]='scrape-failures duplicate-family-exposure family-not-moved
+        counter-reset-count-mismatch stale-owner-exposure no-pre-crash-exposure
+        negative-acknowledgements emitter-failures'
     [observed-handoff]='change-reported-failed records-stalled duplicate-records missing-records
         changed-records unexpected-records'
     [moved-partition]='branches-forgotten drains-refused duplicate-records missing-records
@@ -215,6 +221,9 @@ declare -A scenario_verdict_symptoms=(
         refused-unavailable unanswered-posts unexpected-answers duplicate-records missing-records
         changed-records unexpected-records negative-acknowledgements emitter-failures'
     [grown-topic]='forgotten-orders forgotten-rows records-stalled change-not-ended misplaced-records
+        duplicate-records missing-records changed-records unexpected-records
+        negative-acknowledgements emitter-failures'
+    [twice-grown-topic]='forgotten-orders forgotten-rows records-stalled change-not-ended misplaced-records
         duplicate-records missing-records changed-records unexpected-records
         negative-acknowledgements emitter-failures'
     [reset-moving-keys]='kept-state lost-state reset-failed records-stalled change-not-ended
@@ -398,7 +407,7 @@ while [[ "$#" -gt 0 ]]; do
                 record_count=1000
                 overall_timeout=2700
             elif [[ "${scenario}" == graceful-stop || "${scenario}" == stopped-intake \
-                || "${scenario}" == stopped-rate-limit || "${scenario}" == stopped-poll || "${scenario}" == alteration-handover \
+                || "${scenario}" == stopped-rate-limit || "${scenario}" == rate-limit-skip || "${scenario}" == stopped-poll || "${scenario}" == alteration-handover \
                 || "${scenario}" == key-failures || "${scenario}" == correlator-comparison \
                 || "${scenario}" == stopped-confirmations || "${scenario}" == stopped-timers || "${scenario}" == stopped-retry \
                 || "${scenario}" == kept-connections || "${scenario}" == kept-records ]]; then
@@ -420,8 +429,9 @@ while [[ "$#" -gt 0 ]]; do
                 || "${scenario}" == replaced-state \
                 || "${scenario}" == observed-handoff || "${scenario}" == moved-partition \
                 || "${scenario}" == traded-keys || "${scenario}" == moved-timers \
-                || "${scenario}" == unplaced-reader \
+                || "${scenario}" == unplaced-reader || "${scenario}" == prometheus-exposition \
                 || "${scenario}" == new-keys || "${scenario}" == late-switch || "${scenario}" == grown-topic \
+                || "${scenario}" == twice-grown-topic \
                 || "${scenario}" == paused-endpoint \
                 || "${scenario}" == paused-subscriber || "${scenario}" == crowded-relays \
                 || "${scenario}" == interrupted-copy || "${scenario}" == stale-claim \
@@ -771,13 +781,14 @@ elif [[ -n "${binding_image_ref}" ]]; then
 fi
 case "${scenario}" in
     hostname-handover) ;;
-    baseline | rolling-restart | leader-crash | follower-crash | ingestor-owner-crash | ingestor-instances-owner-crash | emitter-owner-crash | pause-resume | partition-recovery | degraded-links | backup | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | graceful-stop | stopped-intake | stopped-rate-limit | stopped-poll | alteration-handover | key-failures) ;;
-    correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | crowded-sender) ;;
+    baseline | rolling-restart | leader-crash | follower-crash | ingestor-owner-crash | ingestor-instances-owner-crash | emitter-owner-crash | pause-resume | partition-recovery | degraded-links | backup | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | stopped-poll | alteration-handover | key-failures) ;;
+    correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | twice-grown-topic | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | crowded-sender) ;;
     capability-roll | parameter-return | parameter-live | prerequisite-refusal | repartition | database-failure | credential-renewal) ;;
     slow-replica) ;;
     restarted-replica | blocked-replica) ;;
     moved-timers | stopped-timers) ;;
     unplaced-reader) ;;
+    prometheus-exposition) ;;
     many-rows) ;;
     reset-moving-keys) ;;
     crowded-links) ;;
@@ -880,13 +891,14 @@ case "${repartition_state_replicas}" in
 esac
 case "${scenario}" in
     hostname-handover) recovery_scenario=true ;;
-    stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | stopped-poll | alteration-handover | key-failures) recovery_scenario=true ;;
-    correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | crowded-sender) recovery_scenario=true ;;
+    stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | stopped-poll | alteration-handover | key-failures) recovery_scenario=true ;;
+    correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | twice-grown-topic | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | crowded-sender) recovery_scenario=true ;;
     repartition | database-failure | node-file-failure | credential-renewal) recovery_scenario=true ;;
     slow-replica) recovery_scenario=true ;;
     restarted-replica | blocked-replica) recovery_scenario=true ;;
     moved-timers | stopped-timers) recovery_scenario=true ;;
     unplaced-reader) recovery_scenario=true ;;
+    prometheus-exposition) recovery_scenario=true ;;
     many-rows) recovery_scenario=true ;;
     reset-moving-keys) recovery_scenario=true ;;
     crowded-links) recovery_scenario=true ;;
@@ -923,7 +935,7 @@ esac
 # renewal only signals its nodes, through Docker itself.
 uses_pumba=true
 case "${scenario}" in
-    baseline | backup | backup-cycles | restore-fresh-cluster | restore-volume | stopped-intake | stopped-rate-limit | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | cbor-decimal | traded-keys | new-keys | grown-topic | paused-endpoint | stopped-requests | iceberg-commit-drop | parameter-live | acknowledgements | inferencer-errors | state-defaults | credential-renewal | crowded-relays) uses_pumba=false ;;
+    baseline | backup | backup-cycles | restore-fresh-cluster | restore-volume | stopped-intake | stopped-rate-limit | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | cbor-decimal | traded-keys | new-keys | grown-topic | twice-grown-topic | paused-endpoint | stopped-requests | iceberg-commit-drop | parameter-live | acknowledgements | inferencer-errors | state-defaults | credential-renewal | crowded-relays) uses_pumba=false ;;
     slow-replica) uses_pumba=false ;;
     moved-timers) uses_pumba=false ;;
     unplaced-reader) uses_pumba=false ;;
@@ -932,7 +944,7 @@ case "${scenario}" in
     crowded-links) uses_pumba=false ;;
     kept-connections | node-file-failure | moved-relay-order) uses_pumba=false ;;
 esac
-if [[ "${scenario}" != baseline && "${scenario}" != backup && "${scenario}" != backup-cycles && "${scenario}" != rolling-restart && "${scenario}" != leader-crash && "${scenario}" != cluster-restart && "${scenario}" != stateful && "${scenario}" != endpoints && "${scenario}" != binding-endpoints && "${scenario}" != lifetimes && "${scenario}" != domain-time && "${scenario}" != stopped-intake && "${scenario}" != stopped-rate-limit && "${scenario}" != stopped-poll && "${scenario}" != alteration-handover && "${scenario}" != correlator-comparison && "${scenario}" != returning-branch && "${scenario}" != moved-branch && "${scenario}" != traded-keys && "${scenario}" != grown-topic && "${scenario}" != reset-moving-keys && "${scenario}" != paused-endpoint && "${scenario}" != stopped-requests && "${scenario}" != iceberg-commit-drop && "${scenario}" != kept-connections \
+if [[ "${scenario}" != baseline && "${scenario}" != backup && "${scenario}" != backup-cycles && "${scenario}" != rolling-restart && "${scenario}" != leader-crash && "${scenario}" != cluster-restart && "${scenario}" != stateful && "${scenario}" != endpoints && "${scenario}" != binding-endpoints && "${scenario}" != lifetimes && "${scenario}" != domain-time && "${scenario}" != stopped-intake && "${scenario}" != stopped-rate-limit && "${scenario}" != stopped-poll && "${scenario}" != alteration-handover && "${scenario}" != correlator-comparison && "${scenario}" != returning-branch && "${scenario}" != moved-branch && "${scenario}" != traded-keys && "${scenario}" != grown-topic && "${scenario}" != twice-grown-topic && "${scenario}" != reset-moving-keys && "${scenario}" != paused-endpoint && "${scenario}" != stopped-requests && "${scenario}" != iceberg-commit-drop && "${scenario}" != kept-connections \
     && "${scenario}" != cbor-decimal && "${scenario}" != interrupted-takeover && "${node_count}" != 3 ]]; then
     setup_error "${scenario} requires --nodes 3"
 fi
@@ -1323,7 +1335,7 @@ case "${scenario}" in
         # One record a second keeps the bounded fixture flowing until the last statement.
         load_interval_ms=1000
         ;;
-    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | crowded-sender | capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal | backup-moving-keys)
+    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | twice-grown-topic | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | crowded-sender | capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal | backup-moving-keys)
         # One record a second keeps the bounded fixture flowing through the slowest case.
         load_interval_ms=1000
         ;;
@@ -1341,6 +1353,10 @@ case "${scenario}" in
         ;;
     unplaced-reader)
         # One record a second keeps the baseline fixture flowing through the unplaced pause.
+        load_interval_ms=1000
+        ;;
+    prometheus-exposition)
+        # One record a second keeps the baseline fixture flowing through the owner kill and restart.
         load_interval_ms=1000
         ;;
     many-rows)
@@ -1776,6 +1792,8 @@ if [[ "${scenario}" == stateful || "${scenario}" == repartition || "${scenario}"
     compose_args+=(--profile stateful)
 elif [[ "${scenario}" == endpoints ]]; then
     compose_args+=(--profile endpoints)
+elif [[ "${scenario}" == prometheus-exposition ]]; then
+    compose_args+=(--profile prometheus-exposition)
 elif [[ "${scenario}" == paused-endpoint ]]; then
     compose_args+=(--profile paused-endpoint)
 elif [[ "${scenario}" == late-switch ]]; then
@@ -1830,7 +1848,7 @@ if [[ "${scenario}" == replaced-owner || "${scenario}" == returned-replica ]]; t
     compose_args+=(--file "${script_dir}/compose.replaced-owner.yaml")
 elif [[ "${scenario}" == moved-branch && "${fault}" == claimant-loss ]]; then
     compose_args+=(--file "${script_dir}/compose.claimant-loss.yaml")
-elif [[ "${scenario}" == grown-topic ]]; then
+elif [[ "${scenario}" == grown-topic || "${scenario}" == twice-grown-topic ]]; then
     compose_args+=(--file "${script_dir}/compose.grown-topic.yaml")
 elif [[ "${scenario}" == restarted-replica ]]; then
     compose_args+=(--file "${script_dir}/compose.restarted-replica.yaml")
@@ -2507,17 +2525,17 @@ finish() {
             if [[ "${outage_option_set}" == true ]]; then
                 reproducer+="$(printf ' --outage-seconds %q' "${outage_seconds}")"
             fi
-        elif [[ "${scenario}" == alteration-handover || "${scenario}" == stopped-intake || "${scenario}" == stopped-rate-limit || "${scenario}" == stopped-poll \
+        elif [[ "${scenario}" == alteration-handover || "${scenario}" == stopped-intake || "${scenario}" == stopped-rate-limit || "${scenario}" == rate-limit-skip || "${scenario}" == stopped-poll \
             || "${scenario}" == hostname-handover \
             || "${scenario}" == correlator-comparison || "${scenario}" == window-result || "${scenario}" == cbor-decimal \
             || "${scenario}" == window-terminal || "${scenario}" == returning-branch || "${scenario}" == moved-branch \
             || "${scenario}" == relocated-chain || "${scenario}" == traded-keys || "${scenario}" == new-keys \
             || "${scenario}" == late-switch \
-            || "${scenario}" == grown-topic || "${scenario}" == reset-moving-keys \
+            || "${scenario}" == grown-topic || "${scenario}" == twice-grown-topic || "${scenario}" == reset-moving-keys \
             || "${scenario}" == paused-endpoint || "${scenario}" == stopped-requests \
             || "${scenario}" == stopped-confirmations || "${scenario}" == stopped-retry || "${scenario}" == iceberg-commit-drop \
             || "${scenario}" == kept-connections || "${scenario}" == kept-records \
-            || "${scenario}" == moved-timers || "${scenario}" == stopped-timers || "${scenario}" == unplaced-reader \
+            || "${scenario}" == moved-timers || "${scenario}" == stopped-timers || "${scenario}" == unplaced-reader || "${scenario}" == prometheus-exposition \
             || "${scenario}" == inferencer-errors || "${scenario}" == backup-moving-keys ]]; then
             # These runs take no option beyond their records, which nodes moved-branch crashes and
             # what an alteration replaces; window-terminal's restart is part of the scenario. An
@@ -2736,12 +2754,12 @@ finish() {
             done
             local case_directory
             for case_directory in stale former-owner restart stateful stateful/database-failure repartition endpoints lifetimes domain-time mixed graceful-stop \
-                stopped-intake stopped-rate-limit stopped-poll alteration-handover key-failures correlator-comparison window-result cbor-decimal window-terminal returning-branch moved-branch replaced-owner returned-replica replaced-state observed-handoff moved-partition moved-rows relocated-chain traded-keys new-keys late-switch grown-topic reset-moving-keys backup-moving-keys paused-endpoint stopped-requests stopped-confirmations stopped-retry iceberg-commit-drop paused-subscriber inferencer-errors state-defaults slow-replica wasm-replica-loss wasm-reset-owner-loss crowded-relays crowded-sender capability-roll parameter-return \
+                stopped-intake stopped-rate-limit rate-limit-skip stopped-poll alteration-handover key-failures correlator-comparison window-result cbor-decimal window-terminal returning-branch moved-branch replaced-owner returned-replica replaced-state observed-handoff moved-partition moved-rows relocated-chain traded-keys new-keys late-switch grown-topic twice-grown-topic reset-moving-keys backup-moving-keys paused-endpoint stopped-requests stopped-confirmations stopped-retry iceberg-commit-drop paused-subscriber inferencer-errors state-defaults slow-replica wasm-replica-loss wasm-reset-owner-loss crowded-relays crowded-sender capability-roll parameter-return \
                 restarted-replica blocked-replica \
                 many-rows crowded-links interrupted-copy stale-claim interrupted-takeover long-catalog \
                 parameter-live prerequisite-refusal credential-renewal kept-connections kept-records resumed-owner moved-relay-order \
                 resumed-owner/pause lost-relay-owner lost-relay-owner/kill \
-                node-file-failure/upload node-file-failure/replica node-file-failure/restore moved-timers stopped-timers unplaced-reader; do
+                node-file-failure/upload node-file-failure/replica node-file-failure/restore moved-timers stopped-timers unplaced-reader prometheus-exposition prometheus-exposition/kill; do
                 [[ -d "${artifact_dir}/${case_directory}" ]] || continue
                 while IFS= read -r evidence_path; do
                     evidence_paths+=("${evidence_path#"${artifact_dir}/"}")
@@ -3288,6 +3306,7 @@ if [[ "${uses_pumba}" == true ]]; then
     pumba_image_id="${tool_image_ids[pumba]}"
 fi
 if [[ "${scenario}" == endpoints || "${scenario}" == late-switch || "${scenario}" == paused-endpoint || "${scenario}" == stopped-requests \
+    || "${scenario}" == prometheus-exposition \
     || "${scenario}" == kept-connections \
     || "${scenario}" == stopped-poll || "${scenario}" == stopped-retry \
     || "${scenario}" == moved-relay-order \
@@ -3665,6 +3684,8 @@ elif [[ "${scenario}" == stopped-intake ]]; then
     scenario_topics=(chaos_intake_input chaos_intake_output)
 elif [[ "${scenario}" == stopped-rate-limit ]]; then
     scenario_topics=(chaos_rate_input chaos_rate_output)
+elif [[ "${scenario}" == rate-limit-skip ]]; then
+    scenario_topics=(chaos_rate_skip_input chaos_rate_skip_output chaos_rate_skip_throttled)
 elif [[ "${scenario}" == stopped-poll ]]; then
     # Its input comes from its own Prometheus server.
     scenario_topics=(chaos_poll_output)
@@ -3716,6 +3737,8 @@ elif [[ "${scenario}" == stopped-timers ]]; then
     scenario_topics=(chaos_stop_timers_input chaos_stop_timers_totals)
 elif [[ "${scenario}" == unplaced-reader ]]; then
     scenario_topics=(chaos_unplaced_ack_input chaos_unplaced_no_ack_input chaos_unplaced_output)
+elif [[ "${scenario}" == prometheus-exposition ]]; then
+    scenario_topics=(chaos_prom_exposition_input)
 elif [[ "${scenario}" == observed-handoff ]]; then
     # The reader runs one instance for each partition of its topic.
     scenario_topics=(chaos_observed_input chaos_observed_output chaos_observed_copy)
@@ -3747,6 +3770,11 @@ elif [[ "${scenario}" == grown-topic ]]; then
     scenario_topics=(chaos_grown_input chaos_grown_output)
     scenario_topic_partitions[chaos_grown_input]=4
     scenario_topic_partitions[chaos_grown_output]=8
+elif [[ "${scenario}" == twice-grown-topic ]]; then
+    # The input grows 4 -> 8 -> 16, and the output has one partition for each of the 16.
+    scenario_topics=(chaos_grown_input chaos_grown_output)
+    scenario_topic_partitions[chaos_grown_input]=4
+    scenario_topic_partitions[chaos_grown_output]=16
 elif [[ "${scenario}" == reset-moving-keys ]]; then
     scenario_topics=(chaos_reset_ack_input chaos_reset_no_ack_input chaos_reset_greeting_input
         chaos_reset_counts chaos_reset_greetings)
@@ -4221,6 +4249,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=stopped-rate-limit-scenario.sh
         source "${script_dir}/stopped-rate-limit-scenario.sh"
         run_stopped_rate_limit
+    elif [[ "${scenario}" == rate-limit-skip ]]; then
+        # shellcheck source=rate-limit-skip-scenario.sh
+        source "${script_dir}/rate-limit-skip-scenario.sh"
+        run_rate_limit_skip
     elif [[ "${scenario}" == stopped-poll ]]; then
         # shellcheck source=stopped-poll-scenario.sh
         source "${script_dir}/stopped-poll-scenario.sh"
@@ -4317,6 +4349,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=unplaced-reader-scenario.sh
         source "${script_dir}/unplaced-reader-scenario.sh"
         run_unplaced_reader
+    elif [[ "${scenario}" == prometheus-exposition ]]; then
+        # shellcheck source=prometheus-exposition-scenario.sh
+        source "${script_dir}/prometheus-exposition-scenario.sh"
+        run_prometheus_exposition
     elif [[ "${scenario}" == observed-handoff ]]; then
         # shellcheck source=observed-handoff-scenario.sh
         source "${script_dir}/observed-handoff-scenario.sh"
@@ -4361,6 +4397,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=grown-topic-scenario.sh
         source "${script_dir}/grown-topic-scenario.sh"
         run_grown_topic
+    elif [[ "${scenario}" == twice-grown-topic ]]; then
+        # shellcheck source=twice-grown-topic-scenario.sh
+        source "${script_dir}/twice-grown-topic-scenario.sh"
+        run_twice_grown_topic
     elif [[ "${scenario}" == reset-moving-keys ]]; then
         # shellcheck source=reset-moving-keys-scenario.sh
         source "${script_dir}/reset-moving-keys-scenario.sh"
@@ -4567,7 +4607,7 @@ if [[ "${scenario}" == *-crash || "${scenario}" == pause-resume || "${scenario}"
         && "${scenario}" != inferencer-errors && "${scenario}" != state-defaults \
         && "${scenario}" != slow-replica && "${scenario}" != observed-handoff \
         && "${scenario}" != moved-partition && "${scenario}" != moved-rows && "${scenario}" != traded-keys \
-        && "${scenario}" != new-keys && "${scenario}" != late-switch && "${scenario}" != grown-topic \
+        && "${scenario}" != new-keys && "${scenario}" != late-switch && "${scenario}" != grown-topic && "${scenario}" != twice-grown-topic \
         && "${scenario}" != paused-endpoint && "${scenario}" != stopped-requests \
         && "${scenario}" != stopped-confirmations && "${scenario}" != stopped-timers && "${scenario}" != stopped-retry && "${scenario}" != iceberg-commit-drop \
         && "${scenario}" != paused-subscriber \

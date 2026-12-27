@@ -416,11 +416,11 @@ Feature: Planned operations and the requests Nervix has in hand
     And batch "undecoded" is not admitted because "<cause>"
 
     Examples:
-      | step    | rate_limit                                                   | session                 | cause          | cluster_size |
-      | decoded |                                                              | client "app"            | producer ended | 1            |
-      | decoded |                                                              | WebSocket session "app" | suspended      | 3            |
-      | costed  | RATE LIMIT 8 OF payload.rows + CAST::<U64>(1) PER 1s BURST 8 | client "app"            | producer ended | 1            |
-      | costed  | RATE LIMIT 8 OF payload.rows + CAST::<U64>(1) PER 1s BURST 8 | WebSocket session "app" | suspended      | 3            |
+      | step    | rate_limit                                                        | session                 | cause          | cluster_size |
+      | decoded |                                                                   | client "app"            | producer ended | 1            |
+      | decoded |                                                                   | WebSocket session "app" | suspended      | 3            |
+      | costed  | RATE LIMIT 8 OF payload.rows + CAST::<U64>(1) PER 1s BURST 8 SKIP | client "app"            | producer ended | 1            |
+      | costed  | RATE LIMIT 8 OF payload.rows + CAST::<U64>(1) PER 1s BURST 8 SKIP | WebSocket session "app" | suspended      | 3            |
 
   # The batch costs more than its ingestor's allowance ever holds, so Nervix takes it in only to reject
   # it, and the ingestor's own arm sends its error into the graph. The node has no place to compute what
@@ -441,7 +441,7 @@ Feature: Planned operations and the requests Nervix has in hand
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA order_in
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
-          RATE LIMIT 1 OF payload.rows PER 1s BURST 1
+          RATE LIMIT 1 OF payload.rows PER 1s BURST 1 SKIP
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
         ON LIMIT ERROR SEND TO refusals SET reason = error.message
@@ -502,7 +502,7 @@ Feature: Planned operations and the requests Nervix has in hand
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA order_in
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
-          RATE LIMIT 1 OF payload.rows PER 1s BURST 1
+          RATE LIMIT 1 OF payload.rows PER 1s BURST 1 SKIP
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
         ON LIMIT ERROR SEND TO refusals SET reason = error.message

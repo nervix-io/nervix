@@ -693,8 +693,19 @@ impl Arbitrary<'_> {
                 })
             }
             StatementVariant::AlterClient => {
+                let mut connectors = Vec::new();
+                for candidate in nervix_models::ConnectorKind::iter() {
+                    if let Some(declaration) = nervix_models::ClientDeclaration::of(candidate) {
+                        connectors.push((candidate, declaration));
+                    }
+                }
+                let chosen = self.entropy.index(
+                    NonZeroUsize::new(connectors.len())
+                        .assured("the connector vocabulary declares client connectors"),
+                );
+                let (connector, declaration) = connectors[chosen];
                 let client = self.name();
-                let operation = if self.entropy.flag() {
+                let operation = if declaration.supports_request_limit() && self.entropy.flag() {
                     AlterClientOperation::SetMaxRequests(self.client_request_count())
                 } else {
                     let mut config = self.config_entries();
@@ -704,18 +715,16 @@ impl Arbitrary<'_> {
                             value: self.string(),
                         });
                     }
-                    let block = if self.entropy.flag() {
-                        nervix_models::ClientConfigBlock::Ingestor
-                    } else if self.entropy.flag() {
-                        nervix_models::ClientConfigBlock::Emitter
-                    } else {
-                        nervix_models::ClientConfigBlock::Global
-                    };
+                    let block = self.entropy.pick(nervix_models::ClientConfigBlock::ALL);
                     let mut patch = nervix_models::ClientConfig::default();
                     *patch.block_mut(block) = config;
                     AlterClientOperation::SetConfig(patch)
                 };
-                Statement::AlterClient(AlterClient { client, operation })
+                Statement::AlterClient(AlterClient {
+                    connector,
+                    client,
+                    operation,
+                })
             }
             StatementVariant::AlterGenerator => {
                 let operations = self.operations(Self::alter_generator_operation);
@@ -1931,8 +1940,11 @@ impl Arbitrary<'_> {
                 alteration: self.construction_alteration(RouteShape::Transforming),
             },
             12 if accepts_rate_limit || self.domain != Domain::Plexus => {
+                let allowed = nervix_models::IngestorEntityCapabilities::of(Source::KIND)
+                    .rate_limit
+                    .allowed_behaviors_in_any_mode();
                 AlterIngestorOperation::SetRateLimit {
-                    limits: self.written_rate_limits(),
+                    limits: self.written_rate_limits_for(allowed),
                 }
             }
             13 if accepts_rate_limit || self.domain != Domain::Plexus => {
