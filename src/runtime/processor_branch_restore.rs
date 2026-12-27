@@ -315,6 +315,7 @@ impl PendingProcessorBranchRestore {
                             incarnation: handoff.incarnation,
                         },
                         claimed_copy: handoff.claimed_copy.clone(),
+                        given: None,
                     });
                 }
                 let plan = RestorePlan {
@@ -558,6 +559,7 @@ impl RestorePlan {
             let StoredBranch {
                 lifetime,
                 claimed_copy,
+                given: _,
             } = branch;
             let branch = PreparedProcessorBranch::prepare(
                 context.clone(),
