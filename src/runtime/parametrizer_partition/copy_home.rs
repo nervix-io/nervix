@@ -526,13 +526,13 @@ impl Runtime {
         Ok(false)
     }
 
-    /// Whether another partition besides `transition.unit` goes on with a branch of `key` from
-    /// before the change, or cannot be confirmed not to because its table could not be read.
+    /// Whether another partition besides `transition.unit` is known to go on with a branch of
+    /// `key` from before the change.
     ///
-    /// Lookup ranking uses this before telling holders of lower-epoch copies to forget them: after
-    /// two topic growths, a lower-epoch copy may still belong to another partition's ongoing branch
-    /// even when a different partition holds a newer-epoch copy.
-    pub(in crate::runtime) async fn another_partition_may_hold_former_branch(
+    /// Lookup ranking uses this before recording lower-epoch copies as outdated copies to forget:
+    /// after two topic growths, a lower-epoch copy may still belong to another partition's ongoing
+    /// branch even when a different partition holds a newer-epoch copy.
+    pub(in crate::runtime) async fn another_partition_holds_former_branch(
         &self,
         domain: &DomainName,
         transition: &UnitPartitionTransition,
@@ -552,13 +552,11 @@ impl Runtime {
             {
                 return true;
             }
-            if self.read_table(domain, transition, other).await.is_err() {
+            if self.read_table(domain, transition, other).await.is_ok()
+                && SoughtBranch::BeforeChange
+                    .matches(self.table_word(domain, transition, other, key), begun_now)
+            {
                 return true;
-            }
-            match self.table_word(domain, transition, other, key) {
-                TableWord::Unread => return true,
-                word if SoughtBranch::BeforeChange.matches(word, begun_now) => return true,
-                _ => {}
             }
         }
         false

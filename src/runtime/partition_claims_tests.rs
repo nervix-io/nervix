@@ -12,13 +12,14 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use nervix_interconnect::Transport;
-use nervix_models::{DeduplicatorName, FieldName, ModelName};
+use nervix_interconnect::{RuntimeState, Transport};
+use nervix_models::{CheckpointLineage, DeduplicatorName, FieldName, ModelName, SchemaFingerprint};
 use nervix_primitives::sync::mpsc;
 
 use super::*;
 use crate::{
     runtime::{
+        RuntimeStatePlacement,
         parametrizer_partition::follower_tests::OwnerAndFollower,
         test_fixtures::{
             attach_loopback_cluster, domain, install_test_domain_revision, named, place_test_units,
@@ -262,9 +263,9 @@ fn the_keys_a_holder_is_asked_to_forget_fill_as_few_requests_as_their_size_allow
 }
 
 /// A backup's copy can settle every claim of a unit at once, and all their forgets then wait for
-/// the end of the pause. So a forget that waits holds no request yet.
+/// the replicas or the end of the pause. So a forget that waits holds no request yet.
 #[test]
-fn a_forget_that_waits_for_the_end_of_a_copy_holds_no_request() {
+fn a_forget_that_waits_for_the_replicas_or_the_end_of_a_copy_holds_no_request() {
     let runtime = Runtime::default();
     let subject = PartitionClaimSubject {
         domain: domain("payments"),
@@ -274,10 +275,23 @@ fn a_forget_that_waits_for_the_end_of_a_copy_holds_no_request() {
         claimant: Unit::partition(5),
     };
     let beta = ForgetPage::of(&tenant("beta"), subject.holder);
+    let lifecycle = RuntimeStatePlacement {
+        checkpoint_lineage: CheckpointLineage::new(0).into(),
+        domain: subject.domain.clone(),
+        state: RuntimeState::BranchLru {
+            schema: SchemaFingerprint::from_digest([0; 32]),
+        },
+        kind: subject.entity.kind,
+        identifier: subject.entity.identifier.clone(),
+        unit: subject.claimant,
+        branch_key: None,
+    };
+    let taken = TakenOver::branch(lifecycle, 1, tenant("beta"));
     let ended = CancellationToken::new();
 
     let awaited_by = ForgetAwaitedBy::Transition;
-    let waiting = size_of_val(&runtime.forget_claimed_keys(&subject, &beta, awaited_by, &ended));
+    let waiting =
+        size_of_val(&runtime.forget_claimed_keys(&subject, &beta, &taken, awaited_by, &ended));
     let request = size_of_val(&runtime.request_partition_forget(&subject, &beta, awaited_by));
 
     assert!(
@@ -1245,7 +1259,7 @@ async fn a_third_partitions_lookup_does_not_forget_a_lower_epoch_copy_belonging_
         .locate_partition_key(&domain_name, &entity, &transition, &key)
         .await
         .expect("lookup succeeds");
-    assert_eq!(winner, Some(holder_newer));
+    assert_eq!(winner, Some(LocatedKey::only_in(holder_newer)));
     assert!(
         forgotten_rx.try_recv().is_err(),
         "lookup must not tell the first partition to forget a copy while another partition goes \

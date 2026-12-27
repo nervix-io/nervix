@@ -32,7 +32,7 @@ use nervix_primitives::{
 use super::*;
 use crate::{
     runtime::{
-        partition_claims::UnitPartitionTransition,
+        partition_claims::{LocatedKey, UnitPartitionTransition},
         processor_partition_moves::{
             ClaimProgress, HolderKeyRequest, HolderStep, HolderStepStart, ProcessorPartitionMoves,
             ReleasedProcessorBranch, begin_holder_step, finish_forget,
@@ -126,6 +126,7 @@ fn held_branch() -> HeldBranch {
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_copy: None,
             claimed: None,
+            claimed_copy: None,
         },
         took,
         told_to_stop,
@@ -617,7 +618,7 @@ async fn an_expiry_passes_over_the_branches_other_steps_hold() {
         changing.clone(),
         long_ago(),
         1,
-        ProcessorBranchSlot::Changing,
+        ProcessorBranchSlot::Changing { claimed_copy: None },
     ));
     drop(instances.insert_restored(
         resetting.clone(),
@@ -710,7 +711,7 @@ async fn an_eviction_counts_and_stops_no_branch_a_step_holds() {
         changing.clone(),
         long_ago(),
         1,
-        ProcessorBranchSlot::Changing,
+        ProcessorBranchSlot::Changing { claimed_copy: None },
     ));
     drop(instances.insert_restored(
         oldest.clone(),
@@ -840,11 +841,11 @@ impl Holder {
     /// The moves a holder begins once it restored its branches. The tests that call this look at no
     /// key it publishes, so it registers none.
     fn moves(&self) -> ProcessorPartitionMoves {
-        self.moves_of(&ProcessorBranches::new())
+        self.moves_of(&mut ProcessorBranches::new())
     }
 
     /// The moves the holder begins once it restored `restored`.
-    fn moves_of(&self, restored: &ProcessorBranches) -> ProcessorPartitionMoves {
+    fn moves_of(&self, restored: &mut ProcessorBranches) -> ProcessorPartitionMoves {
         // No test reads what the unit's claims report.
         let (commands, _reports) = mpsc::channel(1);
         ProcessorPartitionMoves::begin(
@@ -1001,6 +1002,7 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
             last_activity: long_ago(),
             incarnation: 1,
             checkpoints: Vec::new(),
+            claimed_copy: None,
             start: holder_start(6),
         }),
     ));
@@ -1008,7 +1010,7 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
         changing.clone(),
         long_ago(),
         2,
-        ProcessorBranchSlot::Changing,
+        ProcessorBranchSlot::Changing { claimed_copy: None },
     ));
     drop(instances.insert_restored(
         running.clone(),
@@ -1265,7 +1267,7 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
             (key("replaced"), 1),
         ],
     );
-    let mut moves = holder.moves_of(&instances);
+    let mut moves = holder.moves_of(&mut instances);
     for name in ["renewed", "resumed", "replaced"] {
         let located = moves.progress(
             &holder.context,
@@ -1274,7 +1276,7 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
             &ListConfirmation::without_restored_branches(),
             ClaimProgress::Located {
                 key: key(name),
-                result: Ok(Some(unit)),
+                result: Ok(Some(LocatedKey::only_in(unit))),
                 offer: None,
             },
         );
@@ -1307,7 +1309,13 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
                 None,
                 "a crash could still bring back the branch that was taken over"
             );
-            moves.observe_stored_lifecycle(instances.version(), instances);
+            let ProcessorRuntimeContext {
+                runtime_handle,
+                domain,
+                ..
+            } = &holder.context;
+            let revision = instances.version();
+            moves.observe_stored_lifecycle(runtime_handle, domain, revision, instances);
             assert_eq!(stored.now_or_never(), Some(true));
         };
 
@@ -1387,7 +1395,7 @@ async fn a_forget_leaves_the_branch_its_own_partition_keeps_before_a_record_of_i
             named("node-1"),
         );
     partition.replace(1, [(kept.clone(), 1)]);
-    let mut moves = holder.moves_of(&instances);
+    let mut moves = holder.moves_of(&mut instances);
 
     let kept = Some(kept);
     let (request, answer) = holder.forget(&kept);
@@ -1456,7 +1464,7 @@ async fn a_branch_its_own_partition_keeps_is_released_to_no_claimant() {
     );
     partition.publish(2, [(key("given_away"), 1, BranchDecisionKind::Drain)]);
 
-    let mut moves = holder.moves_of(&instances);
+    let mut moves = holder.moves_of(&mut instances);
     let kept = Some(key("kept"));
     for time in [
         PartitionReleaseTime::WorkFinished,
@@ -1539,7 +1547,7 @@ async fn input_that_waits_runs_first_in_a_branch_a_claimant_did_not_get() {
         named("node-1"),
     );
     partition.replace(1, [(kept.clone(), 1)]);
-    let mut moves = holder.moves_of(&instances);
+    let mut moves = holder.moves_of(&mut instances);
     let branch = Some(kept.clone());
     let runs = |moves: &mut ProcessorPartitionMoves, instances: &ProcessorBranches| {
         let input = batch_for(runtime, domain, &branch);
@@ -1576,7 +1584,7 @@ async fn input_that_waits_runs_first_in_a_branch_a_claimant_did_not_get() {
         &ListConfirmation::without_restored_branches(),
         ClaimProgress::Located {
             key: kept,
-            result: Ok(Some(unit)),
+            result: Ok(Some(LocatedKey::only_in(unit))),
             offer: None,
         },
     );

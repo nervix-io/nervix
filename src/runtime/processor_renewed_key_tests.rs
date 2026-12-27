@@ -45,7 +45,7 @@ impl RepartitionedUnit {
     /// unit of the processor and every partition is placed on this node.
     async fn follow_grown_topic(&mut self) {
         self.inherit_partitions();
-        self.divide_relays_by(self.transition.current);
+        self.fixture.divide_relays_by(self.transition.current);
         attach_loopback_cluster(&self.runtime, &named("node-1")).await;
 
         let inherited = ResolvedParametrizerPartitions::Inherited;
@@ -228,7 +228,7 @@ impl FormerUnit {
             &self.processor,
             ClaimProgress::Located {
                 key: self.beta.clone(),
-                result: Ok(Some(HOLDER)),
+                result: Ok(Some(LocatedKey::only_in(HOLDER))),
                 offer: None,
             },
         )
@@ -455,7 +455,7 @@ async fn a_claimant_whose_partition_began_the_key_anew_takes_no_branch_of_the_fo
     );
     let located = claims.progress(ClaimProgress::Located {
         key: beta.clone(),
-        result: Ok(Some(HOLDER)),
+        result: Ok(Some(LocatedKey::only_in(HOLDER))),
         offer: None,
     });
     assert!(located.released.is_empty() && located.install.is_none());
@@ -642,7 +642,7 @@ async fn a_third_partition_takes_no_branch_belonging_to_the_second_when_the_hold
     );
     let located = claims.progress(ClaimProgress::Located {
         key: beta_third.clone(),
-        result: Ok(Some(HOLDER)),
+        result: Ok(Some(LocatedKey::only_in(HOLDER))),
         offer: None,
     });
     assert!(located.released.is_empty() && located.install.is_none());
