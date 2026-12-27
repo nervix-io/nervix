@@ -109,10 +109,20 @@ impl MaterializedGenerationReadCache {
         {
             self.clear_unit(unit);
         }
-        let envelope = match runtime
-            .describe_materialized_snapshot_from(owner, &placement, None)
-            .await
-        {
+        let relay = RelayName::from(&placement.identifier);
+        let described = nervix_primitives::select! {
+            biased;
+            described = runtime.describe_materialized_snapshot_from(owner, &placement, None) => {
+                described
+            }
+            interrupt = runtime.wait_for_materialized_owner_change_or_stop(
+                &placement.domain,
+                &relay,
+                unit,
+                owner,
+            ) => Err(interrupt.into_exchange_error(owner, &placement)),
+        };
+        let envelope = match described {
             Ok(Some(envelope)) => envelope,
             Ok(None) => {
                 self.clear_unit(unit);
@@ -133,10 +143,23 @@ impl MaterializedGenerationReadCache {
         }
         // Return the previous cache admission before trying to retain its replacement.
         self.clear_unit(unit);
-        let (envelope, mut snapshot) = runtime
-            .fetch_described_materialized_snapshot(owner, &placement, schema, envelope)
-            .await
-            .change_context_lazy(|| MaterializedReadError::RemoteSnapshot {
+        let fetched = nervix_primitives::select! {
+            biased;
+            fetched = runtime.fetch_described_materialized_snapshot(
+                owner,
+                &placement,
+                schema,
+                envelope,
+            ) => fetched,
+            interrupt = runtime.wait_for_materialized_owner_change_or_stop(
+                &placement.domain,
+                &relay,
+                unit,
+                owner,
+            ) => Err(interrupt.into_exchange_error(owner, &placement)),
+        };
+        let (envelope, mut snapshot) =
+            fetched.change_context_lazy(|| MaterializedReadError::RemoteSnapshot {
                 target: owner.clone(),
                 placement: placement.clone(),
             })?;
@@ -165,6 +188,37 @@ impl CachedMaterializedGeneration {
         MaterializedGenerationRead::Snapshot {
             snapshot: self.snapshot.clone(),
             next: 0,
+        }
+    }
+}
+
+/// Why a remote materialized read stops waiting on its selected owner before that owner answers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MaterializedReadInterrupt {
+    /// An installed routing revision no longer names that owner for the relay unit.
+    OwnerChanged,
+    /// The domain stopped or left this node.
+    DomainStopped,
+}
+
+impl MaterializedReadInterrupt {
+    fn into_exchange_error(
+        self,
+        target: &ClusterNodeName,
+        placement: &RuntimeStatePlacement,
+    ) -> Report<MaterializedSnapshotExchangeError> {
+        match self {
+            Self::OwnerChanged => Report::new(MaterializedSnapshotExchangeError::RemoteFailure {
+                target: target.clone(),
+                placement: placement.clone(),
+                failure: nervix_interconnect::RemoteOperationFailure::unavailable(
+                    nervix_interconnect::RemoteOperationSubject::state(&placement.to_remote()),
+                ),
+            }),
+            Self::DomainStopped => Report::new(MaterializedSnapshotExchangeError::DomainStopped {
+                target: target.clone(),
+                placement: placement.clone(),
+            }),
         }
     }
 }
@@ -1174,6 +1228,65 @@ impl Runtime {
         Ok(records.into())
     }
 
+    /// Resolves once an installed routing revision of `domain` no longer names `owner` as the
+    /// owner of `unit` of `relay`, or once `domain` stops or leaves this node. Pends forever when
+    /// this runtime holds no installed routing publication for `domain` (as in isolated unit
+    /// fixtures).
+    async fn wait_for_materialized_owner_change_or_stop(
+        &self,
+        domain: &DomainName,
+        relay: &RelayName,
+        unit: Unit,
+        owner: &ClusterNodeName,
+    ) -> MaterializedReadInterrupt {
+        let Some(mut revisions) = self.installed_revisions(domain) else {
+            return std::future::pending().await;
+        };
+        let Some(published) = self.domain_routing(domain) else {
+            return std::future::pending().await;
+        };
+        let installed_revision = *revisions.borrow_and_update();
+        if installed_revision == 0
+            && published
+                .load()
+                .materialized_stream_owner_of(relay, unit)
+                .is_none()
+        {
+            return std::future::pending().await;
+        }
+        let mut domain_states = self.subscribe_domain_state();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            revisions.borrow_and_update();
+            domain_states.borrow_and_update();
+            let stopped = match self.inner.domains.get(domain) {
+                Some(state) => matches!(state.status, nervix_models::DomainStatus::Stopped),
+                None => true,
+            };
+            if stopped {
+                return MaterializedReadInterrupt::DomainStopped;
+            }
+            let current_owner = self
+                .domain_routing(domain)
+                .and_then(|published| published.load().materialized_stream_owner_of(relay, unit));
+            if current_owner.as_ref() != Some(owner) {
+                return MaterializedReadInterrupt::OwnerChanged;
+            }
+            nervix_primitives::select! {
+                changed = revisions.changed() => {
+                    if changed.is_err() {
+                        return MaterializedReadInterrupt::DomainStopped;
+                    }
+                }
+                changed = domain_states.changed() => {
+                    if changed.is_err() {
+                        return MaterializedReadInterrupt::DomainStopped;
+                    }
+                }
+            }
+        }
+    }
+
     /// The record of exactly one branch of one relay, read from the node that owns the branch's
     /// unit.
     async fn remote_materialized_record(
@@ -1202,12 +1315,23 @@ impl Runtime {
                 relay: relay.clone(),
                 branch: branch_key.clone(),
             })?;
-        let restored = MaterializedReadError::from_remote_snapshot_result(
-            self.fetch_sealed_materialized_snapshot(target_node_id, &placement, schema, None)
-                .await,
-            target_node_id,
-            placement,
-        )?;
+        let fetched = nervix_primitives::select! {
+            biased;
+            fetched = self.fetch_sealed_materialized_snapshot(
+                target_node_id,
+                &placement,
+                schema,
+                None,
+            ) => fetched,
+            interrupt = self.wait_for_materialized_owner_change_or_stop(
+                domain,
+                relay,
+                unit,
+                target_node_id,
+            ) => Err(interrupt.into_exchange_error(target_node_id, &placement)),
+        };
+        let restored =
+            MaterializedReadError::from_remote_snapshot_result(fetched, target_node_id, placement)?;
         let Some(restored) = restored else {
             return Ok(None);
         };

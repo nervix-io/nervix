@@ -599,6 +599,14 @@ impl Runtime {
         self.domain_routing(domain).map(DomainRoutingCache::new)
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "remote materialized readers subscribe to domain lifecycle changes so a stop \
+                      ends retries on an unreachable owner"
+        )
+    )]
     pub(crate) fn subscribe_domain_state(&self) -> watch::Receiver<u64> {
         self.inner.domain_status_changed.subscribe()
     }
@@ -899,6 +907,14 @@ impl Runtime {
     /// The announcements of the execution revisions of `domain` this node installs, absent while
     /// the node holds no lifecycle of the domain. A waiter subscribes before it reads what the
     /// installed revision commits for it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "remote materialized readers subscribe to installed routing revisions so a \
+                      move away from an unreachable owner ends the stale retry"
+        )
+    )]
     pub(super) fn installed_revisions(&self, domain: &DomainName) -> Option<watch::Receiver<u64>> {
         let state = self.inner.domains.get(domain)?;
         Some(state.installed_revisions.subscribe())
