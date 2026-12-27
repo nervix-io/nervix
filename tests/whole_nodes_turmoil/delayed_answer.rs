@@ -16,7 +16,7 @@ use nervix_primitives::time::Instant;
 
 use super::{
     AbortOnDropHandle, Client, ClusterNodeName, Fault, FaultRequest, NODES, POLL, READY,
-    SemanticTrace, branch_existence, command, consume_budget, domain, mpsc, publish_tenant_into,
+    SemanticTrace, branch_existence, command, consume_budget, domain, mpsc, publish_tenant_to,
     request, sleep, sleep_until, spawn, timeout, wait_for_existence,
 };
 
@@ -108,12 +108,12 @@ pub(super) async fn delayed_answer_plan(
     command(leader_session, "COMMIT;").await?;
     command(leader_session, "START;").await?;
 
-    publish_tenant_into(receiver_session, "permit_in", "beta", 1).await?;
-    publish_tenant_into(sender_session, "tenant_in", "beta", 1).await?;
+    publish_tenant_to(receiver_session, "permit_in", "beta", 1).await?;
+    publish_tenant_to(sender_session, "tenant_in", "beta", 1).await?;
     trace.record("observer", "beta's record was answered");
     let producer = sender_session.clone();
     let sending = AbortOnDropHandle::new(spawn(async move {
-        publish_tenant_into(&producer, "tenant_in", "acme", 1).await
+        publish_tenant_to(&producer, "tenant_in", "acme", 1).await
     }));
     wait_for_existence(receiver_session, "received", "acme", "exists").await?;
     // The junction parks the record within a few ticks of its branch.
@@ -127,7 +127,7 @@ pub(super) async fn delayed_answer_plan(
              is held"
         ),
     );
-    publish_tenant_into(receiver_session, "permit_in", "acme", 2).await?;
+    publish_tenant_to(receiver_session, "permit_in", "acme", 2).await?;
     wait_for_permitted(receiver_session, 2).await?;
     trace.record(
         "observer",

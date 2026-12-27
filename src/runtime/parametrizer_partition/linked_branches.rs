@@ -42,10 +42,23 @@ pub(in crate::runtime) struct LinkedBranches<E: Clone> {
 }
 
 impl<E: Clone> LinkedBranches<E> {
+    /// An empty `entries` map. Under `shuttle`, uses a fixed hash seed so every replay of a
+    /// schedule visits branches in the exact same order.
+    fn empty_entries() -> GenericHashMap<BranchKey, E, ahash::RandomState, DefaultSharedPtr> {
+        #[cfg(feature = "shuttle")]
+        {
+            GenericHashMap::with_hasher(ahash::RandomState::with_seeds(0, 0, 0, 0))
+        }
+        #[cfg(not(feature = "shuttle"))]
+        {
+            GenericHashMap::default()
+        }
+    }
+
     pub(super) fn empty(order: BranchKeyOrder) -> Self {
         Self {
             order,
-            entries: GenericHashMap::default(),
+            entries: Self::empty_entries(),
             sorted: GenericOrdMap::new(),
         }
     }
@@ -54,7 +67,7 @@ impl<E: Clone> LinkedBranches<E> {
     pub(super) fn with_order_of<Other: Clone>(other: &LinkedBranches<Other>) -> Self {
         Self {
             order: other.order.clone(),
-            entries: GenericHashMap::default(),
+            entries: Self::empty_entries(),
             sorted: other.sorted.clone(),
         }
     }

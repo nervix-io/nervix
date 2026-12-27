@@ -571,6 +571,10 @@ fn a_place_racing_a_rolled_back_partition_count_switch() {
                  {known:?}"
             );
         }
+        nodes
+            .owner_node
+            .retire_parametrizer_partition_service(&partition_key(&subject()), false)
+            .await;
     });
 }
 

@@ -278,6 +278,7 @@ async fn follow_ended_branches(
         };
         readers.tell_readers(&service.subject, &ended).await;
         let changed = nervix_primitives::select! {
+            biased;
             changed = removals.changed() => changed,
             changed = drains.changed() => changed,
         };
