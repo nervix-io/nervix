@@ -15,14 +15,14 @@ stopped_rate_snapshot() {
     local dir="$1"
     capture_all_metrics "${dir}" || return 1
     local labels=("domain=\"${stopped_rate_domain}\"" 'ingestor="limited"')
-    local read held throttled
+    local read paused throttled
     read="$(metric_series_total "${dir}" nervix_ingestor_read_payloads_total "${labels[@]}")" || return 1
-    held="$(metric_series_total "${dir}" nervix_ingestor_rate_limit_held_total "${labels[@]}")" || return 1
+    paused="$(metric_series_total "${dir}" nervix_ingestor_rate_limit_paused_total "${labels[@]}")" || return 1
     throttled="$(metric_series_total "${dir}" nervix_ingestor_rate_limit_throttled_total "${labels[@]}")" || return 1
-    jq -n --arg read "${read}" --arg held "${held}" --arg throttled "${throttled}" '
+    jq -n --arg read "${read}" --arg paused "${paused}" --arg throttled "${throttled}" '
         def total: if . == "absent" then null else tonumber end;
-        {read: ($read | total), held: ($held | total), throttled: ($throttled | total)}' >"${dir}/intake.json"
-    jq -e '.read == 2 and ((.throttled // 0) + (.held // 0)) > 0' "${dir}/intake.json" >/dev/null
+        {read: ($read | total), paused: ($paused | total), throttled: ($throttled | total)}' >"${dir}/intake.json"
+    jq -e '.read == 2 and ((.throttled // 0) + (.paused // 0)) > 0' "${dir}/intake.json" >/dev/null
 }
 
 stopped_rate_delivered() {
@@ -90,9 +90,9 @@ run_stopped_rate_limit() {
         --slurpfile before "${case_dir}/before-stop/intake.json" --slurpfile output "${case_dir}/output.ndjson" \
         --slurpfile first "${case_dir}/order-1.ndjson" --slurpfile last "${case_dir}/order-3.ndjson" '
         [$first[0], $last[0]] as $expected
-        | [if $before[0].throttled == 1 and $before[0].held == 0 then empty
+        | [if $before[0].throttled == 1 and $before[0].paused == 0 then empty
            else {name: "unreported-throttle", read: $before[0].read,
-                 throttled: $before[0].throttled, held: $before[0].held} end,
+                 throttled: $before[0].throttled, paused: $before[0].paused} end,
            if $stop_ok then empty else {name: "stop-not-acknowledged"} end,
            if $output == $expected then empty
            else {name: "wrong-orders", expected: ($expected | map(.seq)), observed: ($output | map(.seq))} end]

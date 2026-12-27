@@ -526,6 +526,7 @@ checks = [
   "runtime::ingestors::intake_drain_shuttle_tests::shuttle_a_drain_waits_for_what_a_polled_unit_is_reading",
   "runtime::ingestors::intake_drain_shuttle_tests::shuttle_a_drain_waits_for_what_an_acknowledging_unit_is_reading",
   "runtime::ingestors::intake_drain_shuttle_tests::shuttle_a_pause_finds_a_payload_in_hand_or_decides_on_it",
+  "runtime::ingestors::intake_drain_shuttle_tests::shuttle_an_acknowledged_batch_with_skipped_messages_settles_every_message_once",
   "runtime::ingestors::intake_drain_shuttle_tests::shuttle_an_operation_finds_a_row_on_its_way_out_of_a_read",
   "runtime::ingestors::intake_drain_shuttle_tests::shuttle_planned_operations_settle_an_excess_payload_once",
   "runtime::ingestors::kept_payload_shuttle_tests::shuttle_a_batch_that_meets_the_end_of_its_pause_keeps_its_order",
