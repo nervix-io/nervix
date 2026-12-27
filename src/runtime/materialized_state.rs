@@ -1218,56 +1218,12 @@ impl MaterializedRelayStateOriginator {
         key: &Option<BranchKey>,
         record: RuntimeRow,
     ) -> Result<Option<u64>, Report<super::StateAuthorityError>> {
-        self.update_last_by_timestamp_with_standing(key, record, InheritedCopyStanding::Begun)
-    }
-
-    /// Installs a row claimed from another partition during a partition change. A branch that has
-    /// no row yet is created with [`InheritedCopyStanding::Claimed`] in a single revision; a branch
-    /// that already holds the claimed (or a newer) row keeps its stored revision unchanged so
-    /// re-claims after a restart can offer the already-stored revision without waiting for another
-    /// save.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            recurring,
-            reason = "a claimed row installs through the same bounded record update path as \
-                      ordinary materialized updates"
-        )
-    )]
-    pub(super) fn install_claimed_row(
-        &mut self,
-        key: &Option<BranchKey>,
-        record: RuntimeRow,
-    ) -> Result<Option<u64>, Report<super::StateAuthorityError>> {
-        self.update_last_by_timestamp_with_standing(key, record, InheritedCopyStanding::Claimed)
-    }
-
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            recurring,
-            reason = "the originating task updates its own branch record and row publication"
-        )
-    )]
-    fn update_last_by_timestamp_with_standing(
-        &mut self,
-        key: &Option<BranchKey>,
-        record: RuntimeRow,
-        initial_standing: InheritedCopyStanding,
-    ) -> Result<Option<u64>, Report<super::StateAuthorityError>> {
         let state = &self.read.state;
         if let Some(branch) = self.branches.get_mut(key) {
             return state
                 .assignment
                 .authorize(self.assignment, StateCapability::Originate, || {
-                    let replaced = branch.replace(record, state.held_state.as_ref());
-                    if initial_standing == InheritedCopyStanding::Claimed {
-                        branch.set_standing(
-                            InheritedCopyStanding::Claimed,
-                            state.held_state.as_ref(),
-                        );
-                    }
-                    if replaced {
+                    if branch.replace(record, state.held_state.as_ref()) {
                         Some(state.advance_revision())
                     } else {
                         None
@@ -1280,7 +1236,7 @@ impl MaterializedRelayStateOriginator {
             || {
                 let branch = MaterializedBranchRecord::new(
                     record,
-                    initial_standing,
+                    InheritedCopyStanding::Begun,
                     key,
                     state.held_state.as_ref(),
                 );
@@ -1297,6 +1253,50 @@ impl MaterializedRelayStateOriginator {
         // `REQUIRED WAIT` parked for this unit; a newer row of a branch that holds one does not.
         state.announce_held_branches();
         Ok(Some(first_row))
+    }
+
+    /// Installs a row claimed from another partition during a partition change. A branch that has
+    /// no row yet is marked [`InheritedCopyStanding::Claimed`] under that initial revision; a
+    /// branch that already holds the claimed (or a newer) row keeps its stored revision unchanged
+    /// so re-claims after a restart can offer the already-stored revision without waiting for
+    /// another save.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "a claimed row installs through the same bounded record update path as \
+                      ordinary materialized updates"
+        )
+    )]
+    pub(super) fn install_claimed_row(
+        &mut self,
+        key: &Option<BranchKey>,
+        record: RuntimeRow,
+    ) -> Result<Option<u64>, Report<super::StateAuthorityError>> {
+        if let Some(branch) = self.branches.get_mut(key) {
+            let state = &self.read.state;
+            return state
+                .assignment
+                .authorize(self.assignment, StateCapability::Originate, || {
+                    let replaced = branch.replace(record, state.held_state.as_ref());
+                    branch.set_standing(InheritedCopyStanding::Claimed, state.held_state.as_ref());
+                    if replaced {
+                        Some(state.advance_revision())
+                    } else {
+                        None
+                    }
+                });
+        }
+        let first_row = self.update_last_by_timestamp(key, record)?;
+        if let Some(branch) = self.branches.get_mut(key) {
+            let state = &self.read.state;
+            state
+                .assignment
+                .authorize(self.assignment, StateCapability::Originate, || {
+                    branch.set_standing(InheritedCopyStanding::Claimed, state.held_state.as_ref());
+                })?;
+        }
+        Ok(first_row)
     }
 
     /// Puts each of `corrected` in place of the record it was computed from. A branch that took in
