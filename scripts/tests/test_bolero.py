@@ -275,6 +275,8 @@ class InventoryTests(unittest.TestCase):
             "plexus-expression",
             "plexus-model",
             "plexus-archive-model",
+            "plexus-user-password-redaction",
+            "plexus-user-password-malformed",
             "backup-record-manifest",
             "backup-partition-topology",
             "backup-runtime-state-records",

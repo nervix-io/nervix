@@ -1331,6 +1331,36 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/plexus/src/user/__fuzz__/user__secret__tests__bolero_create_user_password_redaction_never_leaks_and_maps_clean_spans/corpus"
+domain_version = 1
+features = []
+id = "plexus-user-password-redaction"
+invariant = "Grammar-driven password redaction over generated CREATE [IF NOT EXISTS] USER statements never exposes the password literal, never produces a runnable statement, omits the input from history, and maps non-secret spans cleanly."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-plexus"
+random_iterations = 256
+source = "crates/plexus/src/user/secret.rs"
+test = "user::secret::tests::bolero_create_user_password_redaction_never_leaks_and_maps_clean_spans"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/plexus/src/user/__fuzz__/user__secret__tests__bolero_malformed_password_fragments_never_leak_marker/corpus"
+domain_version = 1
+features = []
+id = "plexus-user-password-malformed"
+invariant = "Malformed, unfinished, escaped-quote, unquoted, and mistyped user password inputs protect the whole submission, never expose the password marker, omit the input from history, and block completion."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-plexus"
+random_iterations = 256
+source = "crates/plexus/src/user/secret.rs"
+test = "user::secret::tests::bolero_malformed_password_fragments_never_leak_marker"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/plexus/src/__fuzz__/canonical_round_trip_tests__bolero_statement_text_is_canonical_or_rejected/corpus"
 domain_version = 131
 features = []
