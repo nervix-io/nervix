@@ -1041,6 +1041,10 @@ impl BranchTemplate {
         opening: &RetainedStateOpening,
     ) -> error_stack::Result<BranchLaneRuntime, ProcessorTemplateError> {
         let delivery_lifetime = CancellationToken::new();
+        // The branch's work, its deliveries to other nodes included, reserves through its unit's
+        // executor, bound to the unit's quiesce scope.
+        let executor =
+            runtime.unit_executor(&runtime.unit_quiesce_counters(domain, self.owner.clone()));
         let relays = self
             .relays
             .iter()
@@ -1054,6 +1058,7 @@ impl BranchTemplate {
                         services: template.services.clone(),
                         key: key.clone(),
                         delivery_lifetime: delivery_lifetime.clone(),
+                        executor: executor.clone(),
                     }),
                 )
             })
@@ -1193,6 +1198,7 @@ impl BranchTemplate {
             key,
             work,
             remote_ack_timing: runtime.remote_ack_timing().clone(),
+            executor,
             unit_tenure: None,
             runtime: runtime.clone(),
             domain: domain.clone(),

@@ -53,9 +53,12 @@ pub(super) use routed::{
     RemoteRuntimeConsumer, RoutedDelivery, UnplacedRuntimeConsumers, payload_branch, routed_payload,
 };
 
+#[path = "relay_boundary_delivery_channel.rs"]
+mod delivery_channel;
+pub(super) use delivery_channel::RelayDeliveryChannel;
 #[path = "relay_boundary_owner_delivery.rs"]
 mod owner_delivery;
-pub(super) use owner_delivery::{OwnerDelivery, OwnerEntry};
+pub(super) use owner_delivery::{DeliveryProducer, OwnerDelivery, OwnerEntry};
 #[path = "relay_boundary_swap_handoff.rs"]
 mod swap_handoff;
 pub(super) use swap_handoff::{
@@ -119,6 +122,9 @@ pub(super) struct ConcreteRelayRuntime {
     unit: Result<Unit, RelayPartitionError>,
     channels: RelayProducerChannels,
     delivery_lifetime: CancellationToken,
+    /// The producing unit's executor, bound to its quiesce scope, which this producer's deliveries
+    /// to another node reserve through.
+    executor: Executor,
 }
 
 enum RelayProducerChannels {
@@ -133,6 +139,8 @@ pub(super) struct ConcreteRelayRuntimeBuild {
     pub(super) relay: RelayName,
     pub(super) services: Arc<RelayBoundaryServices>,
     pub(super) delivery_lifetime: CancellationToken,
+    /// The producing unit's executor, bound to its quiesce scope.
+    pub(super) executor: Executor,
 }
 
 #[derive(Debug)]
@@ -636,6 +644,9 @@ pub(super) struct RelayOwnerBranchState {
     pub(super) orders: watch::Receiver<RelayOwnerOrder>,
     /// Whether the state the relay's rows end in here is left behind, asked for each batch.
     pub(super) tenure: watch::Receiver<UnitTenure>,
+    /// The relay unit's executor, bound to its quiesce scope, which the owner's deliveries to the
+    /// relay's consumers on other nodes reserve through.
+    pub(super) executor: Executor,
 }
 
 /// The branch one batch reaching a relay owner belongs to.
@@ -2436,10 +2447,16 @@ impl RelayBoundaryServices {
         orders: &watch::Receiver<RelayOwnerOrder>,
         domain_stopping: Option<&mut watch::Receiver<DomainStopping>>,
     ) -> OwnerFanoutOutcome {
+        let executor = self
+            .remote_dispatcher
+            .as_deref()
+            .map(|dispatcher| dispatcher.executor().clone())
+            .unwrap_or_default();
         let tenure = crate::runtime::test_fixtures::staying_unit();
         let told = hand_on::ToldOwner {
             orders,
             tenure: &tenure,
+            executor: &executor,
         };
         let batch = hand_on::RowsToHandOn::Batch(batch);
         let hand_on = self
@@ -2497,6 +2514,7 @@ impl ConcreteRelayRuntime {
             relay,
             services,
             delivery_lifetime,
+            executor,
         } = build;
         let unit = services
             .partitioning
@@ -2515,6 +2533,7 @@ impl ConcreteRelayRuntime {
             unit,
             channels,
             delivery_lifetime,
+            executor,
         }
     }
 
@@ -2627,7 +2646,10 @@ impl ConcreteRelayRuntime {
                             unit,
                             pending,
                             channels,
-                            Some(&self.delivery_lifetime),
+                            DeliveryProducer {
+                                lifetime: Some(&self.delivery_lifetime),
+                                executor: &self.executor,
+                            },
                         )
                         .await
                 });
@@ -2853,63 +2875,6 @@ impl Runtime {
                     relay: relay.clone(),
                 }))
             }
-        }
-    }
-}
-
-/// The ordered channel shared by senders and the optional lifetime of this particular sender.
-#[derive(Clone, Copy)]
-pub(super) struct RelayDeliveryChannel<'a> {
-    pub(super) slot: &'a RelayOutboundSlot,
-    producer_lifetime: Option<&'a CancellationToken>,
-}
-
-impl<'a> RelayDeliveryChannel<'a> {
-    pub(super) fn new(
-        slot: &'a RelayOutboundSlot,
-        producer_lifetime: Option<&'a CancellationToken>,
-    ) -> Self {
-        Self {
-            slot,
-            producer_lifetime,
-        }
-    }
-
-    pub(super) fn producer_ended(self) -> bool {
-        self.producer_lifetime
-            .is_some_and(|token| token.is_cancelled())
-    }
-
-    pub(super) fn has_producer(self) -> bool {
-        self.producer_lifetime.is_some()
-    }
-
-    fn cancellation_refusal(self) -> RelayRefusal {
-        if self.producer_ended() {
-            RelayRefusal::ProducerLifetimeEnded
-        } else {
-            RelayRefusal::ChannelRetired
-        }
-    }
-
-    pub(super) async fn while_producer_lives<T>(
-        self,
-        work: impl std::future::Future<Output = T>,
-    ) -> Option<T> {
-        match self.producer_lifetime {
-            Some(lifetime) => lifetime.run_until_cancelled(work).await,
-            None => Some(work.await),
-        }
-    }
-
-    pub(super) async fn cancelled(self) {
-        if let Some(lifetime) = self.producer_lifetime {
-            nervix_primitives::select! {
-                () = lifetime.cancelled() => {},
-                () = self.slot.cancellation().cancelled() => {},
-            }
-        } else {
-            self.slot.cancellation().cancelled().await;
         }
     }
 }

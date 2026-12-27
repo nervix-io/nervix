@@ -173,7 +173,7 @@ pub(super) enum RemoteDispatchError {
     CorrelationCapacity { capacity: usize },
     #[error("remote correlation identity space is exhausted")]
     CorrelationIdentityExhausted,
-    #[error("remote acknowledgement owner could not reserve relay memory")]
+    #[error("remote acknowledgement owner could not reserve memory in the node's total")]
     CorrelationMemory,
     #[error("relay branch delivery {sequence} to node '{target}' was evicted before admission")]
     BranchEvicted {
@@ -1553,7 +1553,7 @@ impl RemoteDispatcher {
             let deadline = self.delivery_deadline(timing);
             let course = DeliveryCourse {
                 node: node_id,
-                channel: RelayDeliveryChannel::new(&outbound_slot, None),
+                channel: RelayDeliveryChannel::new(&outbound_slot, None, self.executor()),
                 deadline,
                 timing,
                 parts_memory: None,
@@ -1938,7 +1938,7 @@ impl Runtime {
     ) {
         self.inner
             .fault_injection
-            .register_relay_memory_owner(interconnect.node_id(), &self.inner.executor);
+            .register_room_fill_executor(interconnect.node_id(), &self.inner.executor);
         // The transport is how this node learns that a receiver left or its run ended, which
         // gives up the acknowledgements that receiver admitted.
         let membership = interconnect.clone();
@@ -2246,8 +2246,8 @@ impl Runtime {
         let bytes = RemoteAckWatchCharge::bytes(watches);
         let charge = self
             .executor()
-            .try_reserve(nervix_execution::MemoryClass::Relay, bytes)
-            .assured("the fixture grants its delivery while the relay budget has room");
+            .try_reserve(nervix_execution::DataKind::Arriving, bytes)
+            .assured("the fixture grants its delivery while the node's Data total has room");
         let (ack_watches, rest) = RemoteAckWatchCharge::split_from(charge, watches)
             .assured("the charge covers exactly the watches");
         assert_eq!(rest.bytes(), 0);
@@ -2294,7 +2294,7 @@ impl Runtime {
     /// The grant the body arrived under charged room to decode it. Once it is decoded, the body's
     /// charge keeps the body and the decoded columns, which the runtime holds until it has taken
     /// the batch in, and returns the decode room they did not need, so a delivery waiting for its
-    /// relay's buffer holds no more relay memory than its data.
+    /// relay's buffer holds no more memory in the node's total than its data.
     async fn decode_remote_rows(
         &self,
         schema: &CompiledSchema,
@@ -2439,7 +2439,7 @@ impl Runtime {
         {
             self.inner
                 .fault_injection
-                .fill_relay_memory_before_decoding_if_armed(
+                .fill_transfer_room_before_decoding_if_armed(
                     dispatcher.local_node_id(),
                     &dispatcher.executor,
                 );
@@ -2598,6 +2598,7 @@ impl Runtime {
                     &remote.relay,
                     &services,
                     &batch,
+                    self.executor(),
                     OwnerEntry::Accepted,
                 ),
             )

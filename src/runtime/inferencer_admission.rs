@@ -206,7 +206,7 @@ impl<'a> InferencerAdmission<'a> {
                     .keep_alive_while_pending(
                         &*batch.acks,
                         self.session
-                            .run(self.branch.runtime.executor(), self.prepared, &mapped),
+                            .run(&self.branch.executor, self.prepared, &mapped),
                     )
                     .await),
                 Err(error) => Err(error.change_context(InferencerAdmissionError::InputsOutput)),
@@ -311,7 +311,7 @@ impl<'a> InferencerAdmission<'a> {
             .keep_alive_while_pending(
                 &*batch.acks,
                 self.session.load(
-                    self.branch.runtime.executor(),
+                    &self.branch.executor,
                     &self.branch.runtime.inner.loaded_models,
                     &model,
                     &path,
@@ -356,7 +356,7 @@ impl<'a> InferencerAdmission<'a> {
             .keep_alive_while_pending(
                 &*batch.acks,
                 execute_program_with_selection_in_context(
-                    self.branch.runtime.executor(),
+                    &self.branch.executor,
                     &self.program.compiled,
                     &projected,
                     &VmExecutionContext {

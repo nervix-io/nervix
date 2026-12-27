@@ -123,6 +123,8 @@ pub(super) enum ReingestorWorkEnd {
 /// programs and routes, how its wait for required materialized state ends, and where its routes
 /// buffer what they build.
 struct ReingestorBatchRun<'a> {
+    /// The reingestor's executor, within its quiesce scope.
+    executor: &'a Executor,
     handles: MaterializedDomainHandles<'a>,
     input: &'a BoundReingestorInput,
     wait_for_required_state: bool,
@@ -376,6 +378,9 @@ impl ReingestorDrop {
 
 #[derive(Clone, Copy)]
 pub(super) struct ReingestorDispatchContext<'a> {
+    /// The executor the reingestor's programs run through: the node's, within the reingestor's
+    /// quiesce scope.
+    pub(super) executor: &'a Executor,
     pub(super) routing: &'a DomainRoutingSnapshot,
     pub(super) domain: &'a DomainName,
     pub(super) reingestor: &'a ReingestorName,
@@ -691,6 +696,7 @@ impl Runtime {
         PlannedGeneralFailure,
     > {
         let ReingestorDispatchContext {
+            executor,
             reingestor,
             remote_ack_timing,
             ..
@@ -706,7 +712,7 @@ impl Runtime {
         let execution_now = scope.execution_now;
         let executed = execute_filter_map_program_on_batch(
             ProgramRun {
-                executor: self.executor(),
+                executor,
                 now: execution_now,
                 ack_timing: remote_ack_timing,
             },
@@ -809,7 +815,7 @@ impl Runtime {
                             batch,
                             evaluate_parametrization_program(
                                 ProgramRun {
-                                    executor: self.executor(),
+                                    executor,
                                     now: execution_now,
                                     ack_timing: remote_ack_timing,
                                 },
@@ -1543,6 +1549,7 @@ impl Runtime {
         reingestor_drop: &mut ReingestorDrop,
     ) -> ReingestorFilter {
         let ReingestorDispatchContext {
+            executor,
             domain,
             reingestor,
             execution_now,
@@ -1551,7 +1558,7 @@ impl Runtime {
             ..
         } = context;
         let run = ProgramRun {
-            executor: self.executor(),
+            executor,
             now: execution_now,
             ack_timing: remote_ack_timing,
         };
@@ -1664,6 +1671,7 @@ impl Runtime {
         let accepted_input =
             DomainNodeRef::node_in(domain.clone(), ModelKind::Reingestor, &input.reingestor);
         let force_flush = self.force_flush_participant(domain, quiesce_counters.clone());
+        let unit_executor = self.unit_executor(&quiesce_counters);
         let dispatcher = self.inner.remote_dispatcher.load();
         let input_metrics = self.inner.metrics.resolve_node_input_metrics(
             domain,
@@ -1770,6 +1778,7 @@ impl Runtime {
                         let ended = runtime
                             .drain_ready_reingestor_required_wait(
                                 ReingestorBatchRun {
+                                    executor: &unit_executor,
                                     handles: MaterializedDomainHandles {
                                         routing: &mut routing,
                                         domain_clock: &domain_clock,
@@ -1870,6 +1879,7 @@ impl Runtime {
                             runtime
                                 .drain_ready_reingestor_required_wait(
                                     ReingestorBatchRun {
+                                        executor: &unit_executor,
                                         handles: MaterializedDomainHandles {
                                             routing: &mut routing,
                                             domain_clock: &domain_clock,
@@ -1935,6 +1945,7 @@ impl Runtime {
                         let wait_for_required_state = !interaction.is_terminal_drain();
                         let batch_run = runtime.run_reingestor_batch(
                             ReingestorBatchRun {
+                                executor: &unit_executor,
                                 handles: MaterializedDomainHandles {
                                     routing: &mut routing,
                                     domain_clock: &domain_clock,
@@ -2006,6 +2017,7 @@ impl Runtime {
         reingestor_drop: &mut ReingestorDrop,
     ) -> ReingestorWorkEnd {
         let ReingestorBatchRun {
+            executor,
             handles,
             input,
             wait_for_required_state: _,
@@ -2053,6 +2065,7 @@ impl Runtime {
                 } => {
                     let dispatch = self.dispatch_reingestor_outputs(
                         ReingestorDispatchContext {
+                            executor,
                             routing: routing.load(),
                             domain,
                             reingestor,
@@ -2106,6 +2119,7 @@ impl Runtime {
         reingestor_drop: &mut ReingestorDrop,
     ) -> ReingestorWorkEnd {
         let ReingestorBatchRun {
+            executor,
             handles,
             input,
             wait_for_required_state,
@@ -2167,6 +2181,7 @@ impl Runtime {
         };
         self.dispatch_reingestor_outputs(
             ReingestorDispatchContext {
+                executor,
                 routing: routing.load(),
                 domain,
                 reingestor,

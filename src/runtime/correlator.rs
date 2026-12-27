@@ -1048,7 +1048,7 @@ pub(super) async fn handle_correlator_timeout_action(
                 flush_timer: BranchBufferTimer::default(),
                 compiled_program: None,
                 held: super::held_batches::HeldBatchLine::of(
-                    branch.runtime.executor(),
+                    &branch.executor,
                     nervix_models::HeldMemoryHolder::Buffers,
                 )
                 .buffer(),
@@ -1201,6 +1201,7 @@ mod tests {
             key: None,
             work: None,
             remote_ack_timing: runtime.remote_ack_timing().clone(),
+            executor: runtime.executor().clone(),
             unit_tenure: None,
             runtime: runtime.clone(),
             domain: domain.clone(),

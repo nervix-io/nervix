@@ -33,7 +33,7 @@ use std::{
 
 use arrow_array::{cast::AsArray as _, types::Int64Type};
 use futures_util::FutureExt as _;
-use nervix_execution::{ExecutionConfig, Executor, MemoryBudgets, MemoryClass, OperationLimits};
+use nervix_execution::{DataLimits, ExecutionConfig, Executor, OperationLimits};
 use nervix_interconnect::{
     Envelope, RelayAdmissionDecision, RelayMessagePosition, RelayMessageSpan,
 };
@@ -109,20 +109,22 @@ pub(super) const NO_ROW: ByteUnit = ByteUnit::Byte(1);
 /// A node whose relay memory has no room for the records of [`ROWS`] rows, and which sends such a
 /// batch to one destination in several parts. One question describes the rows of a part.
 pub(super) fn small_node() -> Executor {
+    let defaults = ExecutionConfig::default();
     Executor::new(ExecutionConfig {
-        budgets: MemoryBudgets {
-            relay: ByteUnit::Kibibyte(110),
-            ..MemoryBudgets::default()
+        data: DataLimits {
+            data: ByteUnit::Kibibyte(109),
+            transfer_extra: ByteUnit::Kibibyte(1),
+            ..defaults.data
         },
         limits: OperationLimits {
             relay_encoded_bytes: ByteUnit::Kibibyte(16),
             relay_decoded_bytes: ByteUnit::Kibibyte(15),
             relay_scratch_bytes: ByteUnit::Kibibyte(13),
-            ..OperationLimits::default()
+            ..defaults.limits
         },
-        ..ExecutionConfig::default()
+        ..defaults
     })
-    .expect("the smaller relay memory holds two of the smaller relay operations")
+    .expect("Data holds two of the smaller relay operations")
 }
 
 /// The dispatcher with which `runtime` reaches the other node.
@@ -604,7 +606,7 @@ pub(super) async fn assert_relay_memory_is_back(runtime: &Runtime) {
         for_parts: 0,
     };
     assert_relay_memory_comes_to(runtime, nothing).await;
-    assert_eq!(runtime.executor().memory(MemoryClass::Relay).refused, 0);
+    assert_eq!(runtime.executor().data_memory().refused, 0);
 }
 
 /// The relay memory a node holds, and how much of it the node counts as held for batches in parts.
@@ -618,7 +620,7 @@ impl HeldRelayMemory {
     /// What the node of `runtime` holds now.
     fn of(runtime: &Runtime) -> Self {
         Self {
-            all: runtime.executor().memory(MemoryClass::Relay).reserved_bytes,
+            all: runtime.executor().data_memory().total_bytes,
             for_parts: dispatcher_of(runtime)
                 .interconnect
                 .relay_parts_memory()
@@ -792,6 +794,7 @@ fn branch_ingesting_orders(
         key: None,
         work: None,
         runtime: runtime.clone(),
+        executor: runtime.executor().clone(),
         domain_clock: test_domain_clock(&ingested),
         domain: ingested,
         routing: None,

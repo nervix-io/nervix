@@ -134,9 +134,10 @@ database path, shutdown timeout, node tags and bootstrap options. `spec.logFilte
 The node uses its detected capacity to size its execution budgets.
 `DESCRIBE CLUSTER` and `SHOW NODES` report each node's committed CPU count and memory.
 
-With the default 3 GiB limit, a node derives 1,435 MiB of execution budgets, 192 MiB of client
-credit and 64 MiB of database caches, 1,691 MiB that its startup check requires the limit to hold,
-and pauses its ingestors at 2,688 MiB of allocated memory. These are ceilings rather than
+With the default 3 GiB limit, a node derives 2,150.4 MiB for Data and the four extras together
+(1,720.32 MiB for Data and 107.52 MiB for each extra) and 64 MiB of database caches, 2,214.4 MiB
+that its startup check requires the limit to hold, and pauses its ingestors at 2,688 MiB of
+allocated memory. These are ceilings rather than
 allocations; leave room beside them for graph state, engine allocations and stacks. A memory limit
 that cannot hold a node's budgets refuses that pod's start.
 

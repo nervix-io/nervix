@@ -23,7 +23,7 @@
 use std::ops::Range;
 
 use nervix_execution::{
-    ExecutionConfig, Executor, MemoryBudgets, MemoryClass, OperationLimits, Reservation,
+    DataKind, DataLimits, ExecutionConfig, Executor, OperationLimits, Reservation,
 };
 use nervix_models::RemoteRuntimeRecordMetadata;
 use nervix_primitives::{
@@ -62,20 +62,22 @@ const TOO_LONG: usize = 100;
 /// A node that needs less relay memory to decode a batch than it takes to send [`WHOLE`] rows
 /// nobody answers for.
 fn node_decoding_little() -> Executor {
+    let defaults = ExecutionConfig::default();
     Executor::new(ExecutionConfig {
-        budgets: MemoryBudgets {
-            relay: ByteUnit::Kibibyte(110),
-            ..MemoryBudgets::default()
+        data: DataLimits {
+            data: ByteUnit::Kibibyte(109),
+            transfer_extra: ByteUnit::Kibibyte(1),
+            ..defaults.data
         },
         limits: OperationLimits {
             relay_encoded_bytes: ByteUnit::Kibibyte(16),
             relay_decoded_bytes: ByteUnit::Kibibyte(3),
             relay_scratch_bytes: ByteUnit::Kibibyte(3),
-            ..OperationLimits::default()
+            ..defaults.limits
         },
-        ..ExecutionConfig::default()
+        ..defaults
     })
-    .expect("the relay memory holds two operations of the smaller limits")
+    .expect("Data holds two operations of the smaller limits")
 }
 
 /// Work on a node that holds relay memory and needs a little more of it before it ends and gives
@@ -87,8 +89,17 @@ struct UnfinishedWork {
     holds: Reservation,
 }
 
+/// What `executor` still has free for transfer work (Data plus its Transfer Extra).
+fn free_transfer(executor: &Executor) -> u64 {
+    executor
+        .data_limits()
+        .ceiling(DataKind::Transfer)
+        .expect("Data and the Transfer Extra fit in u64")
+        .saturating_sub(executor.data_memory().total_bytes)
+}
+
 impl UnfinishedWork {
-    /// Work that leaves of the relay memory of `runtime`, which nothing else holds, just what the
+    /// Work that leaves of the transfer room of `runtime`, which nothing else holds, just what the
     /// node needs to decode a batch.
     fn begin(runtime: &Runtime) -> Self {
         let executor = runtime.executor().clone();
@@ -96,9 +107,9 @@ impl UnfinishedWork {
             .limits()
             .relay_decoding_bytes()
             .expect("the fixture's limits fit u64");
-        let free = executor.memory(MemoryClass::Relay).available_bytes();
+        let free = free_transfer(&executor);
         let holds = executor
-            .try_reserve(MemoryClass::Relay, free - decoding)
+            .try_reserve(DataKind::Transfer, free - decoding)
             .expect("an idle node has room for the work");
         Self { executor, holds }
     }
@@ -107,10 +118,10 @@ impl UnfinishedWork {
     async fn finish(self) {
         let Self { executor, holds } = self;
         let last = executor.limits().relay_decoded_bytes.as_u64();
-        let last = timeout(HANG_GUARD, executor.reserve(MemoryClass::Relay, last))
+        let last = timeout(HANG_GUARD, executor.reserve(DataKind::Transfer, last))
             .await
             .expect("a batch that waits for memory holds up no work that has to finish first")
-            .expect("the work needs less than the whole relay memory");
+            .expect("the work needs less than the whole transfer room");
         drop(last);
         drop(holds);
     }
@@ -176,12 +187,12 @@ fn orders_consumed_as(
     services
 }
 
-/// Everything that is free of the relay memory of `runtime`, for work that takes all of it.
+/// Everything that is free of the transfer room of `runtime`, for work that takes all of it.
 fn take_all_that_is_free(runtime: &Runtime) -> Reservation {
     let executor = runtime.executor();
-    let free = executor.memory(MemoryClass::Relay).available_bytes();
+    let free = free_transfer(executor);
     executor
-        .try_reserve(MemoryClass::Relay, free)
+        .try_reserve(DataKind::Transfer, free)
         .expect("nothing else asks for the memory of an idle node")
 }
 

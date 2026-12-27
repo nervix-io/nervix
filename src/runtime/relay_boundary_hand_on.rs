@@ -71,6 +71,8 @@ pub(super) struct ToldOwner<'a> {
     pub(super) orders: &'a watch::Receiver<RelayOwnerOrder>,
     /// Whether the state the relay's rows end in here is left behind.
     pub(super) tenure: &'a watch::Receiver<UnitTenure>,
+    /// The relay unit's executor, which deliveries to remote consumers reserve through.
+    pub(super) executor: &'a Executor,
 }
 
 /// Rows of one batch whose turn it is to be handed on.
@@ -148,6 +150,7 @@ pub(super) struct RemoteHandOn {
     rows: OwnedRows,
     _permits: OwnerHandOnPermits,
     channels: RemoteDeliveryChannels,
+    executor: Executor,
 }
 
 /// Rows the owner hands on, with what it answers for them itself once every reader has them.
@@ -248,9 +251,10 @@ impl RemoteHandOn {
             rows,
             _permits,
             channels,
+            executor,
         } = self;
         let result = services
-            .deliver_through_channels(&domain, unit, &rows.rows, channels, part)
+            .deliver_through_channels(&domain, unit, &rows.rows, channels, &executor, part)
             .await;
         rows.answer();
         result
@@ -450,6 +454,7 @@ impl RelayBoundaryServices {
                         rows: owned,
                         _permits: permits,
                         channels,
+                        executor: told.executor.clone(),
                     })),
                     Ok(None) => {
                         owned.answer();
@@ -471,6 +476,7 @@ impl RelayBoundaryServices {
                                     domain,
                                     unit,
                                     &owned.rows,
+                                    told.executor,
                                     in_parts.then_some(&mut sent),
                                 )
                                 .await
@@ -709,10 +715,11 @@ impl RelayBoundaryServices {
         domain: &DomainName,
         unit: Unit,
         batch: &RelayRecordBatch,
+        executor: &Executor,
         part: Option<&mut SentPart>,
     ) -> RelayDispatchResult {
         self.dispatch_local_runtime_consumers(unit, batch).await?;
-        self.dispatch_remote_runtime_consumers_part(domain, unit, batch, part)
+        self.dispatch_remote_runtime_consumers_part(domain, unit, batch, executor, part)
             .await
     }
 
@@ -859,6 +866,7 @@ impl Runtime {
         let told = ToldOwner {
             orders: &branches.orders,
             tenure: &branches.tenure,
+            executor: &branches.executor,
         };
         let faults = &self.inner.fault_injection;
         let whole = RowsToHandOn::Batch(batch);

@@ -105,8 +105,9 @@ async fn a_row_the_relays_owner_admitted_is_counted_by_the_owner_alone() {
 
     let domain = domain("default");
     let relay = named("orders");
+    let executor = nervix_execution::Executor::default();
     let (delivery, delivered) = tokio::join!(
-        services.dispatch_to_owner(&domain, &relay, &batch, Unit::SINGLE),
+        services.dispatch_to_owner(&domain, &relay, &batch, Unit::SINGLE, &executor),
         run.admit_next_batch(),
     );
     assert!(matches!(delivery, OwnerDelivery::Admitted), "{delivery:?}");

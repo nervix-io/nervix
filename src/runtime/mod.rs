@@ -828,7 +828,9 @@ use test_fixtures::{
     with_inherit_all,
 };
 #[cfg(test)]
-pub(crate) use test_fixtures::{FilledCpuPlace, RecordInMotion, single_worker_executor};
+pub(crate) use test_fixtures::{
+    FilledCpuPlace, RecordInMotion, fill_room_for, single_worker_executor,
+};
 #[cfg(all(test, feature = "shuttle"))]
 pub(crate) use test_fixtures::{RowHolder, let_the_raced_work_go_on, picked};
 pub(in crate::runtime) use unit_course::{

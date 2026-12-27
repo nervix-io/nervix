@@ -114,7 +114,7 @@ impl RelayDeliveryCharge {
         executor: &Executor,
     ) -> Result<RelayDeliveryReservations, Report<AdmissionError>> {
         let charge = executor
-            .reserve(MemoryClass::Relay, self.whole_bytes)
+            .reserve(DataKind::Arriving, self.whole_bytes)
             .await?;
         let (metadata, charge) = charge
             .split(self.metadata_bytes)
@@ -218,7 +218,7 @@ mod tests {
     async fn a_delivery_takes_every_part_it_needs_in_one_charge() {
         let executor = Executor::default();
         let limits = executor.limits();
-        let memory = || executor.memory(MemoryClass::Relay);
+        let memory = || executor.data_memory();
         let charge =
             RelayDeliveryCharge::of(&grant(700, 900, &[true, false, true, true]), 256, limits)
                 .assured("the fixture's sizes fit in u64");
@@ -239,20 +239,20 @@ mod tests {
         } = charge
             .reserve(&executor)
             .await
-            .assured("an idle relay budget holds one delivery");
+            .assured("an idle Data limit holds one delivery");
         assert_eq!(memory().granted, granted + 1, "the parts are one admission");
-        assert_eq!(memory().reserved_bytes, charge.bytes());
+        assert_eq!(memory().total_bytes, charge.bytes());
         assert_eq!(operation_memory.bytes(), operation);
         assert_eq!(metadata_memory.bytes(), 256);
         assert_eq!(watermark_memory.bytes(), watermark);
         drop((operation_memory, metadata_memory, watermark_memory));
         assert_eq!(
-            memory().reserved_bytes,
+            memory().total_bytes,
             watches,
             "the watches outlive the rest of their delivery"
         );
         drop(ack_watches);
-        assert_eq!(memory().reserved_bytes, 0);
+        assert_eq!(memory().total_bytes, 0);
     }
 
     /// A delivery none of whose rows asks for its acknowledgement is charged for no watch.

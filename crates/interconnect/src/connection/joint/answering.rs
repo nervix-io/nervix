@@ -252,7 +252,7 @@ impl<Requests: FrameSource> RequestReader<'_, Requests> {
             return Ok(None);
         };
         let decoded =
-            wire::decode_rkyv_payload::<JointAsk>(self.executor, self.class.memory_class(), frame)
+            wire::decode_rkyv_payload::<JointAsk>(self.executor, self.class.charge(), frame)
                 .await?;
         Ok(Some(decoded.into_parts()))
     }
@@ -386,7 +386,7 @@ impl<Answers: FrameSink> AnswerWriter<'_, Answers> {
     ) -> Result<ChargedBytes, Report<TransportError>> {
         wire::encode_rkyv(
             self.executor,
-            self.class.memory_class(),
+            self.class.charge(),
             self.class.control_body_limit(self.executor),
             answer,
         )

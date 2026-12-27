@@ -28,7 +28,7 @@ use std::{
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_dns::DnsLookupFailure;
-use nervix_execution::{CpuSemaphore, Executor, MemoryClass};
+use nervix_execution::{Charge, CpuSemaphore, DataKind, Executor, MemoryClass};
 use nervix_interconnect::{PeerResolver, PeerTarget, TransportEntropy};
 use nervix_models::NodeEndpoint;
 use nervix_primitives::{
@@ -236,16 +236,19 @@ fn bounded_cpu_job_runs_on_the_simulated_scheduler() {
                         let executor = Executor::default();
                         // A job a CPU semaphore admits is one bounded job on the scheduler.
                         for (semaphore, memory) in [
-                            (CpuSemaphore::Control, MemoryClass::Management),
-                            (CpuSemaphore::DataPath, MemoryClass::Commands),
-                            (CpuSemaphore::DataPath, MemoryClass::Relay),
-                            (CpuSemaphore::DataPath, MemoryClass::Bulk),
-                            (CpuSemaphore::Password, MemoryClass::Credentials),
+                            (CpuSemaphore::Control, Charge::from(MemoryClass::Management)),
+                            (CpuSemaphore::DataPath, Charge::from(MemoryClass::Commands)),
+                            (CpuSemaphore::DataPath, Charge::from(DataKind::Transfer)),
+                            (CpuSemaphore::DataPath, Charge::from(MemoryClass::Bulk)),
+                            (
+                                CpuSemaphore::Password,
+                                Charge::from(MemoryClass::Credentials),
+                            ),
                         ] {
                             nervix_primitives::task::consume_budget().await;
                             let reservation = executor
                                 .try_reserve(memory, 1024)
-                                .expect("the memory class starts with room");
+                                .expect("the charge's budget starts with room");
                             let job_thread = executor
                                 .run_behind(semaphore, reservation, |_, _| {
                                     nervix_primitives::thread::current().id()
@@ -263,10 +266,10 @@ fn bounded_cpu_job_runs_on_the_simulated_scheduler() {
                             assert_eq!(permits.running, 0);
                             assert_eq!(permits.waiting, 0);
                         }
+                        assert_eq!(snapshot.data.total_bytes, 0);
                         for budget in [
                             snapshot.management_memory,
                             snapshot.commands_memory,
-                            snapshot.relay_memory,
                             snapshot.bulk_memory,
                             snapshot.credentials_memory,
                         ] {

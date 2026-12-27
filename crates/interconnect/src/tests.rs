@@ -1524,7 +1524,7 @@ async fn relay_terminal_capacity_is_held_until_the_application_finishes() {
         branch: None,
         key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
-            .try_charge_owned(MemoryClass::Relay, vec![1])
+            .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
             .expect("the test relay body should fit its budget"),
         metadata: Vec::new(),
         acks: Vec::new(),
@@ -1661,7 +1661,7 @@ async fn the_next_relay_on_a_channel_is_granted_before_the_outcome_of_the_one_be
         branch: None,
         key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
-            .try_charge_owned(MemoryClass::Relay, vec![1])
+            .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
             .expect("the test relay body should fit its budget"),
         metadata: Vec::new(),
         acks: Vec::new(),
@@ -1773,7 +1773,7 @@ async fn a_relay_grant_that_skips_its_channels_next_position_is_refused_out_of_o
         branch: None,
         key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
-            .try_charge_owned(MemoryClass::Relay, vec![1])
+            .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
             .expect("the test relay body should fit its budget"),
         metadata: Vec::new(),
         acks: Vec::new(),
@@ -1816,7 +1816,7 @@ async fn a_relay_grant_that_skips_its_channels_next_position_is_refused_out_of_o
     transport_b.shutdown(crate::test_teardown_ceiling()).await;
 }
 
-/// A grant the receiver's relay budget has no room for waits for that room instead of being refused
+/// A grant the receiver's total has no room for waits for that room instead of being refused
 /// for capacity, and the delivery is granted and received once the room returns. Neither end
 /// counts a capacity refusal.
 #[nervix_primitives::test]
@@ -1844,24 +1844,24 @@ async fn a_grant_the_relay_budget_has_no_room_for_waits_and_is_granted_once_room
         branch: None,
         key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
-            .try_charge_owned(MemoryClass::Relay, vec![1])
+            .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
             .expect("the test relay body should fit its budget"),
         metadata: Vec::new(),
         acks: Vec::new(),
         admission: Some(registration(1, &node_a)),
     };
-    let relay_memory = executor_b.memory(MemoryClass::Relay);
+    let data = executor_b.data_memory();
     let room_for_no_grant = executor_b.limits().relay_scratch_bytes.as_u64();
-    let room = relay_memory
-        .capacity_bytes
-        .checked_sub(relay_memory.reserved_bytes)
-        .expect("a budget never reserves more than its capacity");
+    let data_limit = data.limits.data.as_u64();
+    let room = data_limit
+        .checked_sub(data.total_bytes)
+        .expect("an idle receiver's total is within Data");
     let filled = room
         .checked_sub(room_for_no_grant)
         .expect("an idle receiver has more room than one operation's scratch");
     let occupied = executor_b
-        .try_reserve(MemoryClass::Relay, filled)
-        .expect("an idle receiver's relay budget takes the fill");
+        .try_reserve(nervix_execution::DataKind::Source, filled)
+        .expect("an idle receiver's Data takes the fill");
     let refused = |snapshot: TransportSnapshot, direction: ConnectionDirection| {
         snapshot.counters.relay_grant_refusals[direction.index()][RelayGrantRefusal::Memory.index()]
     };
@@ -1987,7 +1987,7 @@ async fn terminal_relay_outcome_waits_for_application_queue_capacity() {
                 branch: None,
                 key: nervix_models::RemoteBranchKey::Unparametrized,
                 batch_ipc: Executor::default()
-                    .try_charge_owned(MemoryClass::Relay, vec![1])
+                    .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
                     .expect("the test relay body should fit its budget"),
                 metadata: Vec::new(),
                 acks: Vec::new(),
@@ -2087,7 +2087,7 @@ async fn confirmed_cancellation_fences_attempt_before_grant_arrives() {
                 branch: None,
                 key: nervix_models::RemoteBranchKey::Unparametrized,
                 batch_ipc: Executor::default()
-                    .try_charge_owned(MemoryClass::Relay, vec![1])
+                    .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
                     .expect("the test relay body should fit its budget"),
                 metadata: Vec::new(),
                 acks: Vec::new(),
@@ -2137,7 +2137,7 @@ async fn cancelled_relay_admission_can_never_reach_runtime() {
         branch: None,
         key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
-            .try_charge_owned(MemoryClass::Relay, vec![1])
+            .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
             .expect("the test relay body should fit its budget"),
         metadata: Vec::new(),
         acks: Vec::new(),
@@ -2216,7 +2216,7 @@ async fn cancelled_relay_admission_can_never_reach_runtime() {
         branch: None,
         key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
-            .try_charge_owned(MemoryClass::Relay, vec![1])
+            .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
             .expect("the test relay body should fit its budget"),
         metadata: Vec::new(),
         acks: Vec::new(),
@@ -2263,7 +2263,7 @@ async fn cancelled_relay_admission_can_never_reach_runtime() {
         branch: None,
         key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
-            .try_charge_owned(MemoryClass::Relay, vec![1])
+            .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
             .expect("the test relay body should fit its budget"),
         metadata: Vec::new(),
         acks: Vec::new(),
@@ -2314,7 +2314,7 @@ async fn same_epoch_retry_of_admitted_relay_does_not_enqueue_twice() {
         branch: None,
         key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
-            .try_charge_owned(MemoryClass::Relay, vec![1])
+            .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
             .expect("the test relay body should fit its budget"),
         metadata: Vec::new(),
         acks: Vec::new(),
@@ -2414,7 +2414,7 @@ async fn an_outcome_addressed_to_an_earlier_registrar_run_leaves_the_current_adm
                 branch: None,
                 key: nervix_models::RemoteBranchKey::Unparametrized,
                 batch_ipc: Executor::default()
-                    .try_charge_owned(MemoryClass::Relay, vec![1])
+                    .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
                     .expect("the test relay body should fit its budget"),
                 metadata: Vec::new(),
                 acks: Vec::new(),
@@ -2514,7 +2514,7 @@ async fn receiver_process_restart_makes_unresolved_relay_indeterminate() {
                 branch: None,
                 key: nervix_models::RemoteBranchKey::Unparametrized,
                 batch_ipc: Executor::default()
-                    .try_charge_owned(MemoryClass::Relay, vec![1])
+                    .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
                     .expect("the test relay body should fit its budget"),
                 metadata: Vec::new(),
                 acks: Vec::new(),
@@ -2599,7 +2599,7 @@ async fn reserved_relay_work_reports_progress_before_runtime_admission() {
                 branch: None,
                 key: nervix_models::RemoteBranchKey::Unparametrized,
                 batch_ipc: Executor::default()
-                    .try_charge_owned(MemoryClass::Relay, vec![1])
+                    .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
                     .expect("the test relay body should fit its budget"),
                 metadata: Vec::new(),
                 acks: Vec::new(),
