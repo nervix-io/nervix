@@ -131,7 +131,7 @@ impl OwnerTransition {
             asked_for: asked_with.inherited_origin(),
         };
         if self.holdings.gave(asked_with, given) {
-            self.holdings.publish(0, 0);
+            self.holdings.publish_key(asked_with, 0, 0);
         }
     }
 
@@ -184,7 +184,7 @@ impl OwnerTransition {
     pub(super) fn claimed_from_catalog(&mut self, key: &BranchKey) {
         if !self.unit.shows_place_here(key) {
             self.holdings.hold_unplaced(key);
-            self.holdings.publish(0, 0);
+            self.holdings.publish_key(key, 0, 0);
         }
     }
 

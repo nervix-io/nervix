@@ -4508,6 +4508,12 @@ retained branch that resumes once its origin is confirmed builds the same way, a
 expiry of its released slot while the build waits drops what was built: the key's location then
 resolves as if the slot had never been retained.
 
+When a processor claimant still runs its own outdated copy of the key, it removes that copy and
+saves the removal locally before installing the newer copy from the holder. This self-forget does
+not wait for the claimant's replica: the newer copy cannot be installed until it answers, and the
+former holder still keeps that newer copy. The ordinary forget of the former holder waits for its
+assigned replicas. The claimant's new branch withdraws the publication of its outdated copy.
+
 A failed claim step of a processor's or a relay's unit waits for what can end its failure, with no
 timer. Each attempt subscribes, before it reads anything, to the domain's installed revisions and to
 the node's published state assignments, so what arrives while the attempt runs takes the step again.

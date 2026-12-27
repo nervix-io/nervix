@@ -121,7 +121,7 @@ pub(super) struct UnitHoldings {
     /// Which start of the unit's part in the transition publishes these holdings.
     pub(super) start: HolderStart,
     /// Every key the unit holds, live or released and not yet forgotten, that the current count
-    /// places in another unit, and every such key it forgot while its node has not stored that.
+    /// places in another unit, and every such key it forgot while an assigned replica may restore it.
     #[cfg_attr(
         nervix_lint,
         expect(
@@ -628,11 +628,11 @@ impl Runtime {
 /// The holdings one unit keeps and publishes while its parametrizer moves keys between units: the
 /// keys it holds outside their partition and the keys it claimed in the epoch.
 ///
-/// A key the unit forgot for its claimant stays published until the unit's node has stored state
-/// without it, because a crash before that brings the key back here. So a claimant that starts
-/// again still finds the unit in its catalog, and the transition cannot retire while a restart
-/// could undo a forget. A key that input confirmed as the unit's own leaves the publication at once,
-/// whatever the unit forgot beside it, so that no claimant takes it away any more.
+/// A key the unit forgot for its claimant stays published until its assigned replicas have stored
+/// state without it, because a crash before that can bring the key back here. So a claimant that
+/// starts again still finds the unit in its catalog, and the transition cannot retire while a
+/// promoted replica could undo a forget. A key that input confirmed as the unit's own leaves the
+/// publication at once, whatever the unit forgot beside it.
 pub(super) struct HoldingsTracker {
     parametrizer: ParametrizerName,
     epoch: PartitionEpochNumber,
@@ -773,16 +773,23 @@ impl HoldingsTracker {
     }
 
     /// Notes that `key` goes on in this unit, as its input showed. No other unit may find it here
-    /// any more, so its publication ends now, and does not wait until the keys the unit forgot are
-    /// stored as gone.
+    /// any more, so its publication ends now, even if its former, outdated copy was still
+    /// published while that copy's removal waited for replicas.
     pub(super) fn confirmed_here(&mut self, key: &Option<BranchKey>) {
         let Some(key) = key else {
             return;
         };
         let fingerprint = key.fingerprint();
         let held_outside = self.misplaced.remove(&fingerprint).is_some();
-        if held_outside && self.unreplicated.is_some() {
+        if self.unreplicated.is_some()
+            && (held_outside || self.publication.misplaced().contains_key(&fingerprint))
+        {
             self.publication.withdraw(&fingerprint);
+            // Every live key remains published while a forgotten key waits for replicas. Once
+            // both maps have the same size, no forgotten key remains in the publication.
+            if self.publication.misplaced().len() == self.misplaced.len() {
+                self.unreplicated = None;
+            }
         }
     }
 
@@ -933,18 +940,39 @@ impl HoldingsTracker {
     /// Publishes the unit's holdings with `claiming` claims in flight and `waiting` keys whose input
     /// it parks.
     pub(super) fn publish(&self, claiming: usize, waiting: usize) {
+        self.publish_with_key(None, claiming, waiting);
+    }
+
+    /// Publishes one newly held or newly given key beside removals whose replicas are still behind.
+    /// Only one key changes before each such publication, so it updates the persistent map by key
+    /// without scanning every branch in the unit.
+    pub(super) fn publish_key(&self, key: &BranchKey, claiming: usize, waiting: usize) {
+        self.publish_with_key(Some(key), claiming, waiting);
+    }
+
+    fn publish_with_key(&self, changed: Option<&BranchKey>, claiming: usize, waiting: usize) {
         let claiming =
             u64::try_from(claiming).assured("a unit claims fewer keys at once than it can address");
         let waiting =
             u64::try_from(waiting).assured("a unit parks fewer keys at once than it can address");
+        let misplaced = match self.unreplicated {
+            Some(_) => {
+                let mut visible = self.publication.misplaced();
+                if let Some(key) = changed {
+                    let fingerprint = key.fingerprint();
+                    if let Some(current) = self.misplaced.get(&fingerprint) {
+                        visible.insert(fingerprint, current.clone());
+                    }
+                }
+                visible
+            }
+            None => self.misplaced.clone(),
+        };
         self.publication.publish(UnitHoldings {
             parametrizer: self.parametrizer.clone(),
             epoch: self.epoch,
             start: self.start,
-            misplaced: match self.unreplicated {
-                Some(_) => self.publication.misplaced(),
-                None => self.misplaced.clone(),
-            },
+            misplaced,
             claimed: self.claimed,
             claiming,
             waiting,
@@ -1221,53 +1249,71 @@ impl Runtime {
                 }
             }
             _ => {
-                let placement =
-                    self.holder_state_placement(subject, RuntimeStateKind::BranchLru)?;
-                let holder = self.asked_processor(subject, subject.holder)?;
-                let mut forgotten = Vec::with_capacity(keys.len());
-                for named in keys {
-                    nervix_primitives::task::consume_budget().await;
-                    let key = claimed_key(subject, named.key)?;
-                    forgotten.push(holder.ask(subject, key, HolderStep::Forget).await?);
-                }
-                // The unit can end and begin anew between two keys, and what it then stores does
-                // not show that it forgot the first, so each key's own wait counts.
-                let mut revision: Option<u64> = None;
-                for stored in forgotten {
-                    nervix_primitives::task::consume_budget().await;
-                    let waiting_for = stored.revision();
-                    if self.inner.state_store.is_some() && !stored.reached().await {
-                        return Err(RemoteOperationFailure::not_ready(subject.operation()));
-                    }
-                    revision = Some(match revision {
-                        Some(previous) => previous.max(waiting_for),
-                        None => waiting_for,
-                    });
-                }
-                if let Some(revision) = revision {
-                    let held = match placement {
-                        Some(placement) => {
-                            self.wait_for_holder_replicas(subject.operation(), placement, revision)
-                                .await?
-                        }
-                        None => HeldBy::Nobody,
-                    };
-                    let (response, answered) = oneshot::channel();
-                    holder
-                        .hand(ProcessorNodeCommand::PartitionForgetReplicated {
-                            epoch: subject.epoch,
-                            revision,
-                            held,
-                            response,
-                        })
-                        .await;
-                    if !matches!(answered.await, Ok(true)) {
-                        return Err(RemoteOperationFailure::not_ready(subject.operation()));
-                    }
-                }
+                self.answer_processor_partition_forget(subject, keys)
+                    .await?;
             }
         }
         Ok(PartitionTransitionAnswer::Forgotten)
+    }
+
+    /// Removes processor branches from the holder. A claimant's own outdated branch must leave
+    /// its local store before the newer branch can be installed, but waiting for its replica here
+    /// would hold back that installation. The former holder instead confirms its saved removal on
+    /// every assigned replica before it answers the claimant.
+    async fn answer_processor_partition_forget(
+        &self,
+        subject: &PartitionClaimSubject,
+        keys: Vec<PartitionCatalogKey>,
+    ) -> Result<(), RemoteOperationFailure> {
+        let placement = self.holder_state_placement(subject, RuntimeStateKind::BranchLru)?;
+        let holder = self.asked_processor(subject, subject.holder)?;
+        let mut forgotten = Vec::with_capacity(keys.len());
+        for named in keys {
+            nervix_primitives::task::consume_budget().await;
+            let key = claimed_key(subject, named.key)?;
+            forgotten.push(holder.ask(subject, key, HolderStep::Forget).await?);
+        }
+        // The unit can end and begin anew between two keys. Each key's own save must finish.
+        let mut revision: Option<u64> = None;
+        for stored in forgotten {
+            nervix_primitives::task::consume_budget().await;
+            let waiting_for = stored.revision();
+            if self.inner.state_store.is_some() && !stored.reached().await {
+                return Err(RemoteOperationFailure::not_ready(subject.operation()));
+            }
+            revision = Some(match revision {
+                Some(previous) => previous.max(waiting_for),
+                None => waiting_for,
+            });
+        }
+        let Some(revision) = revision else {
+            return Ok(());
+        };
+        if subject.holder == subject.claimant {
+            // This is the claimant ending its own outdated copy. Its new branch will withdraw
+            // the old publication; the previous holder keeps the newer copy until then.
+            return Ok(());
+        }
+        let held = match placement {
+            Some(placement) => {
+                self.wait_for_holder_replicas(subject.operation(), placement, revision)
+                    .await?
+            }
+            None => HeldBy::Nobody,
+        };
+        let (response, answered) = oneshot::channel();
+        holder
+            .hand(ProcessorNodeCommand::PartitionForgetReplicated {
+                epoch: subject.epoch,
+                revision,
+                held,
+                response,
+            })
+            .await;
+        if !matches!(answered.await, Ok(true)) {
+            return Err(RemoteOperationFailure::not_ready(subject.operation()));
+        }
+        Ok(())
     }
 
     /// Places the saved state of the exact holder run this request addresses.

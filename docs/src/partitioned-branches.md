@@ -602,6 +602,9 @@ Keys then move one at a time, when they are needed:
   resumes an outdated copy that nobody asks for any more. The holder offers that removal promptly,
   before its next regular save. A holder that is itself being moved to another node forgets no key
   until that move is over.
+  If the claimant already has an outdated copy of the key, it first saves the removal of that copy
+  on its own node, then installs the newer copy without waiting for its replica. The former holder
+  still keeps the newer copy until the claimant's replicas can restore it.
   Release and forget can be repeated. A forget that comes late leaves a key that an older record
   has brought back to its former unit since.
 - After a topic grew, older records of a key can still arrive in its former partition while newer ones
