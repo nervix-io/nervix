@@ -111,5 +111,5 @@ async fn a_credit_shows_in_the_ingest_line_until_its_batch_has_an_outcome_or_it_
         "the producer's end gives back a credit no batch used"
     );
     assert_eq!(memory.report().total_bytes, 0);
-    assert_eq!(executor.memory(MemoryClass::Intake).reserved_bytes, 0);
+    assert_eq!(executor.data_memory().total_bytes, 0);
 }

@@ -32,11 +32,7 @@ pub enum ListenerSettingsError {
     BufferTooSmall,
     #[error("listener accept retry delay is invalid")]
     AcceptRetryDelay,
-    #[error(
-        "HTTP input configured by {body} and {buffer} exceeds the intake memory budget of {capacity} bytes",
-        body = HttpBodyBytes::NAME,
-        buffer = BufferBytes::NAME
-    )]
+    #[error("two HTTP bodies and their read scratch exceed Data, {capacity} bytes")]
     InputExceedsMemory { capacity: u64 },
     #[error(
         "{permille} ({data_frame_budget_permille}) of the {window} ({connection_window} bytes) \

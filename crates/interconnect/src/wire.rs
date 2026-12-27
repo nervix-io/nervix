@@ -20,8 +20,8 @@ use arch_into::ArchInto as _;
 use error_stack::Report;
 use meticulous::OptionExt as _;
 use nervix_execution::{
-    Attempt, BudgetedBuffer, Cancellation, ChargeReturn, ChargedBytes, CpuForm, CpuSemaphore,
-    Executor, MemoryClass, Reservation,
+    Attempt, BudgetedBuffer, Cancellation, Charge, ChargeReturn, ChargedBytes, CpuForm,
+    CpuSemaphore, Executor, Reservation,
 };
 use nervix_models::{
     ClusterNodeName, NodePrerequisites, PrerequisiteMismatch, WireContractFingerprint,
@@ -61,8 +61,8 @@ const INITIAL_MESSAGE_CHARGE: u64 = 4 * 1024;
     )
 )]
 pub const WIRE_CONTRACT: WireContractFingerprint = WireContractFingerprint::from_digest([
-    0x1c, 0xa6, 0x71, 0x9e, 0x2f, 0x3e, 0xa7, 0x5d, 0xdb, 0x42, 0xed, 0x15, 0x63, 0x90, 0x80, 0xa2,
-    0x9c, 0x3e, 0x30, 0x40, 0xa9, 0x74, 0xef, 0x2c, 0x01, 0x47, 0x44, 0x59, 0x1d, 0xfb, 0x5b, 0xad,
+    0x8a, 0xb8, 0xfb, 0x3d, 0xa9, 0xd3, 0xbe, 0x1f, 0xaa, 0x1d, 0x21, 0x9f, 0x51, 0x0e, 0x40, 0x2f,
+    0x54, 0xfb, 0x5b, 0xd3, 0x1d, 0x2c, 0xd0, 0x47, 0xd6, 0xbb, 0xe3, 0x13, 0x19, 0x66, 0xcf, 0x83,
 ]);
 
 /// A request's place among the requests of its joint stream, by which its answer names it.
@@ -417,7 +417,7 @@ const WIRE_SEMAPHORE: CpuSemaphore = CpuSemaphore::DataPath;
 /// output larger than its limit or its whole class fails.
 async fn encode_rkyv_buffer<T>(
     executor: &Executor,
-    class: MemoryClass,
+    class: Charge,
     limit: u64,
     value: T,
 ) -> Result<BudgetedBuffer, Report<TransportError>>
@@ -452,7 +452,7 @@ async fn encode_rkyv_buffer_within<T>(
 where
     T: Send + 'static + for<'a, 'b> Serialize<MessageSerializer<'a, 'b>>,
 {
-    let class = reservation.class();
+    let class = reservation.charge();
     let encoding = RkyvEncoding { value };
     let attempt = executor
         .run(
@@ -485,14 +485,14 @@ pub(crate) async fn encode_stream_request(
 ) -> Result<ChargedBytes, Report<TransportError>> {
     let class = envelope.request.class;
     let limit = class.control_body_limit(executor);
-    let buffer = encode_rkyv_buffer(executor, class.memory_class(), limit, envelope).await?;
+    let buffer = encode_rkyv_buffer(executor, class.charge(), limit, envelope).await?;
     Ok(ChargedBytes::from_buffer(buffer))
 }
 
 /// Serialize one typed value directly into a budgeted writer, in [`WIRE_FORM`].
 pub(crate) async fn encode_rkyv<T>(
     executor: &Executor,
-    class: MemoryClass,
+    class: Charge,
     limit: u64,
     value: T,
 ) -> Result<ChargedBytes, Report<TransportError>>
@@ -540,7 +540,7 @@ pub(crate) async fn until_ended<T>(
 /// left to answer. A failure `ended` reports instead is returned as it is.
 pub(crate) async fn encode_answer<T>(
     executor: &Executor,
-    class: MemoryClass,
+    class: Charge,
     limit: u64,
     value: T,
     ended: impl Future<Output = Result<(), Report<TransportError>>>,
@@ -558,7 +558,7 @@ where
 /// Serialize a nested typed-request value while retaining its charge beside the resulting Vec.
 pub(crate) async fn encode_rkyv_payload<T>(
     executor: &Executor,
-    class: MemoryClass,
+    class: Charge,
     limit: u64,
     value: T,
 ) -> Result<EncodedPayload, Report<TransportError>>
@@ -749,7 +749,7 @@ where
 /// kind, its stream. A request it serves keeps its stream open until its handler answers.
 pub(crate) async fn decode_rkyv_payload<T>(
     executor: &Executor,
-    class: MemoryClass,
+    class: Charge,
     bytes: Vec<u8>,
 ) -> Result<Decoded<T>, Report<TransportError>>
 where
@@ -898,10 +898,14 @@ mod simulation_checks {
                             receiver_epoch: 41,
                             disposition: RelayGrantDisposition::BodyReceived,
                         };
-                        let bytes =
-                            encode_rkyv(&executor, MemoryClass::Management, 4096, response.clone())
-                                .await
-                                .map_err(|error| io::Error::other(format!("{error:?}")))?;
+                        let bytes = encode_rkyv(
+                            &executor,
+                            MemoryClass::Management.into(),
+                            4096,
+                            response.clone(),
+                        )
+                        .await
+                        .map_err(|error| io::Error::other(format!("{error:?}")))?;
                         // A receiver reads an answer together with the room its decoding takes.
                         let decoding = executor
                             .try_reserve(

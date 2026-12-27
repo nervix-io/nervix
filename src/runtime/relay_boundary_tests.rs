@@ -80,6 +80,7 @@ async fn runtime_report_chain_detached_relay_delivery_log() {
         &domain("default"),
         Unit::SINGLE,
         &batch,
+        &nervix_execution::Executor::default(),
     ))
     .await
     .assured("a detached delivery reports its failure without rejecting the local batch");
@@ -409,6 +410,7 @@ async fn a_swap_fence_completes_while_a_producer_waits_for_room_in_the_owner_buf
                     &producer_relay,
                     &producer_services,
                     &batch,
+                    producing.executor(),
                     OwnerEntry::Produced,
                 )
                 .await;
@@ -518,7 +520,14 @@ async fn relay_dispatch_detaches_subscription_delivery_from_ack_chain() {
     .expect("batch should build");
 
     runtime
-        .ingest_stream_boundary_message(&domain, &relay, &services, &batch, OwnerEntry::Produced)
+        .ingest_stream_boundary_message(
+            &domain,
+            &relay,
+            &services,
+            &batch,
+            runtime.executor(),
+            OwnerEntry::Produced,
+        )
         .await
         .expect("dispatch should succeed");
 
@@ -577,7 +586,14 @@ async fn relay_dispatch_detaches_detached_runtime_consumers_from_ack_chain() {
     .expect("batch should build");
 
     runtime
-        .ingest_stream_boundary_message(&domain, &relay, &services, &batch, OwnerEntry::Produced)
+        .ingest_stream_boundary_message(
+            &domain,
+            &relay,
+            &services,
+            &batch,
+            runtime.executor(),
+            OwnerEntry::Produced,
+        )
         .await
         .expect("dispatch should succeed");
 
@@ -630,7 +646,14 @@ async fn relay_runtime_consumer_broadcast_fans_out_to_multiple_attached_receiver
     .expect("batch should build");
 
     runtime
-        .ingest_stream_boundary_message(&domain, &relay, &services, &batch, OwnerEntry::Produced)
+        .ingest_stream_boundary_message(
+            &domain,
+            &relay,
+            &services,
+            &batch,
+            runtime.executor(),
+            OwnerEntry::Produced,
+        )
         .await
         .expect("dispatch should succeed");
     acks.ack_success();
@@ -691,6 +714,7 @@ async fn concrete_relay_reuses_branch_collapse_for_runtime_consumers() {
         .expect("a whole relay schedules its single unit");
     let mut relay_runtime = ConcreteRelayRuntime::new(ConcreteRelayRuntimeBuild {
         delivery_lifetime: CancellationToken::new(),
+        executor: runtime.executor().clone(),
         runtime: runtime.clone(),
         domain: domain.clone(),
         relay: relay.clone(),
@@ -1226,10 +1250,8 @@ impl JoinedRelayOwner {
         );
     }
 
-    fn relay_memory(&self) -> nervix_execution::MemoryBudgetSnapshot {
-        self.runtime
-            .executor()
-            .memory(nervix_execution::MemoryClass::Relay)
+    fn total(&self) -> nervix_execution::DataSnapshot {
+        self.runtime.executor().data_memory()
     }
 }
 
@@ -1401,8 +1423,8 @@ async fn an_owner_delivery_counts_as_relay_work_until_its_buffer_takes_it_and_pa
     owner.runtime.shutdown().await;
 }
 
-/// A granted delivery holds all the relay memory it needs, so it reaches its relay while other
-/// deliveries hold everything else of the budget, and asks the budget for nothing more.
+/// A granted delivery holds all the memory it needs, so it reaches its relay while other
+/// work holds everything else of the node's total and transfer extra, and asks for nothing more.
 #[nervix_primitives::test]
 async fn a_granted_delivery_reaches_its_relay_while_the_relay_memory_is_full() {
     let owner = JoinedRelayOwner::start().await;
@@ -1422,13 +1444,11 @@ async fn a_granted_delivery_reaches_its_relay_while_the_relay_memory_is_full() {
         .expect("a whole relay schedules its single unit");
     // The relay's subscribers see every batch its owner fans out, and hold no acknowledgement.
     let mut fanned_out = owner.services.subscription_receiver();
-    let room = owner.relay_memory().available_bytes();
-    let others = owner
-        .runtime
-        .executor()
-        .try_reserve(nervix_execution::MemoryClass::Relay, room)
-        .expect("the fixture takes the rest of the relay budget");
-    let granted = owner.relay_memory().granted;
+    let others = crate::runtime::fill_room_for(
+        owner.runtime.executor(),
+        nervix_execution::DataKind::Transfer,
+    );
+    let granted = owner.total().granted;
 
     timeout(
         Duration::from_secs(30),
@@ -1445,7 +1465,7 @@ async fn a_granted_delivery_reaches_its_relay_while_the_relay_memory_is_full() {
         delivered.key, key,
         "the relay owner fans the batch out on its own branch"
     );
-    let memory = owner.relay_memory();
+    let memory = owner.total();
     assert_eq!(memory.refused, 0);
     assert_eq!(
         memory.granted, granted,
@@ -2206,6 +2226,7 @@ async fn an_ended_producer_cannot_attach_to_a_recreated_relay_branch() {
     let services = test_relay_boundary_services();
     let mut producer = ConcreteRelayRuntime::new(ConcreteRelayRuntimeBuild {
         delivery_lifetime: CancellationToken::new(),
+        executor: runtime.executor().clone(),
         runtime,
         domain: domain("default"),
         relay: named("orders"),
@@ -2641,7 +2662,7 @@ async fn a_three_destination_fanout_shares_one_encoded_body() {
         claimed: false,
     };
 
-    let granted_before = executor.snapshot().relay_memory.granted;
+    let granted_before = executor.snapshot().data.granted;
     let body = batch
         .batch
         .encode_arrow_ipc(&executor)
@@ -2650,7 +2671,7 @@ async fn a_three_destination_fanout_shares_one_encoded_body() {
     assert_eq!(
         executor
             .snapshot()
-            .relay_memory
+            .data
             .granted
             .checked_sub(granted_before)
             .expect("the granted count only grows"),

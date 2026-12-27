@@ -169,7 +169,7 @@ impl Runtime {
     /// that was just starting ended with the earlier one, so each held lifecycle is offered again.
     pub(super) fn continue_held_lifecycles(
         &self,
-        lineages: &BTreeMap<DomainNodeUnitRef, CheckpointLineage>,
+        units: &BTreeMap<DomainNodeUnitRef, super::routing::ContinuingUnitHistory>,
     ) {
         struct ContinuingLifecycle {
             placement: RuntimeStatePlacement,
@@ -182,11 +182,14 @@ impl Runtime {
             .replicated_branch_lifecycles
             .iter()
             .filter_map(|entry| {
-                let history = lineages.get(&entry.key().unit_ref())?;
+                let continuing = units.get(&entry.key().unit_ref())?;
+                if !continuing.keeps_placement(entry.key()) {
+                    return None;
+                }
                 Some(ContinuingLifecycle {
                     placement: entry.key().clone(),
                     lifecycle: entry.value().clone(),
-                    history: *history,
+                    history: continuing.lineage,
                 })
             })
             .collect::<Vec<_>>();

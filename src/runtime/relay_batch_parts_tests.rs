@@ -12,7 +12,7 @@
 )]
 
 use futures_util::{FutureExt as _, future::join};
-use nervix_execution::{Executor, MemoryClass};
+use nervix_execution::Executor;
 use nervix_primitives::time::{Instant, sleep};
 
 use super::*;
@@ -79,7 +79,7 @@ impl SendingNode {
     }
 
     fn assert_holds_no_records(&self) {
-        assert_eq!(self.executor.memory(MemoryClass::Relay).reserved_bytes, 0);
+        assert_eq!(self.executor.data_memory().total_bytes, 0);
     }
 }
 

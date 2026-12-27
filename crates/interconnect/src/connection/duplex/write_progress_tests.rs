@@ -268,7 +268,7 @@ async fn a_frame_its_lost_connection_had_room_for_reports_the_connection() {
         matches!(assigned.current_context(), TransportError::Http2(error) if error.is_io()),
         "{assigned:?}"
     );
-    let cause = FrameReader::open(&executor, MemoryClass::Commands, 1024, answers)
+    let cause = FrameReader::open(&executor, MemoryClass::Commands.into(), 1024, answers)
         .await
         .expect("the reader's first charge fits its memory class")
         .next_frame()
