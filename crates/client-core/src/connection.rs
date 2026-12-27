@@ -26,7 +26,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::grpc::authentication;
 use nervix_dns::{DnsConfiguration, DnsResolver};
 use nervix_models::CredentialRevision;
-use nervix_primitives::sync::watch;
+use nervix_primitives::sync::{StdArc, watch};
 use nervix_recovery::Discarded as _;
 use tonic::{
     Request, Status,
@@ -638,11 +638,15 @@ impl GrpcConnector {
 
     /// Presents the client's credentials on a call.
     pub(crate) fn authorize<T>(&self, request: &mut Request<T>) -> Result<(), Status> {
-        if let Some(revision) = self
-            .authentication
-            .revision()
-            .map_err(|_| Status::unauthenticated("authentication failed"))?
-        {
+        let revision = match self.authentication.revision() {
+            Ok(revision) => revision,
+            Err(report) => {
+                let mut status = Status::unauthenticated("authentication failed");
+                status.set_source(StdArc::new(report.into_error()));
+                return Err(status);
+            }
+        };
+        if let Some(revision) = revision {
             authentication::write(request.metadata_mut(), revision);
         }
         if let Some(authorization) = &self.authorization {
