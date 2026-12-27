@@ -17,7 +17,7 @@ use std::num::NonZeroUsize;
 use futures_util::FutureExt as _;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::Entropy;
-use nervix_execution::{Executor, MemoryClass};
+use nervix_execution::Executor;
 use nervix_models::ClusterNodeName;
 use nonzero_ext::nonzero;
 
@@ -104,7 +104,7 @@ impl<'bytes> PartsCase<'bytes> {
     }
 
     fn reserved(&self) -> u64 {
-        self.executor.memory(MemoryClass::Relay).reserved_bytes
+        self.executor.data_memory().total_bytes
     }
 
     /// The bytes the records of the rows `waiting` describes take for every receiver together.
@@ -344,7 +344,7 @@ pub(in crate::runtime) fn records_return_however_they_end() {
         end(&registry);
         assert_eq!(records.returned().now_or_never(), Some(()));
         assert_eq!(registry.records_out(&records), 0);
-        assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, 0);
+        assert_eq!(executor.data_memory().total_bytes, 0);
         let outcomes = completions
             .into_iter()
             .map(|completion| completion.wait().now_or_never())

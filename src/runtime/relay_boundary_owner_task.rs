@@ -135,6 +135,12 @@ impl Runtime {
         );
         let (mut receiver, owner_buffer) =
             services.activate_owner_buffer(unit, global_metrics.clone());
+        // The owner's deliveries are work in motion behind the relay unit's gates: while a quiesce
+        // holds the unit, they may go into the Quiesce Extra.
+        let executor = self.unit_executor(&self.unit_quiesce_counters(
+            domain,
+            NodeUnitRef::new(NodeRef::new(ModelKind::Relay, relay), unit),
+        ));
         let runtime = self.clone();
         let domain = domain.clone();
         let relay = relay.clone();
@@ -167,6 +173,7 @@ impl Runtime {
                 parametrizer,
                 orders: followed.clone(),
                 tenure: tenure_rx,
+                executor,
             };
             let mut held_unplaced =
                 VecDeque::<(RelayRecordBatch, RelayOwnerBatchCompletion)>::new();

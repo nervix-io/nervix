@@ -1349,6 +1349,322 @@ async fn a_key_that_input_confirmed_is_not_given_to_a_claimant_that_found_it_bef
     }
 }
 
+/// A branch in the former partition of a grown topic can still emit on its own timer, carrying its
+/// origin from before the topic grew. The downstream processor's activity report still keeps the
+/// branch active, but must neither confirm the key in the former partition nor keep the transition
+/// from retiring once the branch goes idle.
+#[nervix_primitives::test]
+async fn a_report_from_an_earlier_epoch_leaves_the_key_claimable_and_lets_the_change_end() {
+    let before = first_epoch(inherited(4));
+    let timer_row_key = inherited_tenant("acme", 1, &before);
+
+    // Part 1: an earlier-epoch report refreshes activity without confirming the key, so a claimant
+    // still finds and claims the branch.
+    let (node, moving) = KeyToMove::start_inherited().await;
+    node.report(moving.holder, &timer_row_key, at(2)).await;
+
+    let last_activity = node
+        .owner(moving.holder, |owner| {
+            owner.registry.last_activity_of(&moving.key)
+        })
+        .await;
+    assert_eq!(
+        last_activity,
+        Some(at(2)),
+        "an earlier-epoch timer row still counts as activity"
+    );
+    assert_eq!(
+        node.pending(&moving.epoch),
+        1,
+        "an earlier-epoch timer row must not confirm the key in its former partition"
+    );
+    let located = node
+        .ask(PartitionTransitionRequest::Locate {
+            subject: moving.claim_subject(),
+            fingerprint: moving.key.fingerprint(),
+        })
+        .await;
+    assert!(
+        matches!(located, Ok(PartitionTransitionAnswer::Located(Some(_)))),
+        "a claimant still finds the key after an earlier-epoch report: {located:?}"
+    );
+    let released = node.ask(moving.release()).await;
+    assert!(
+        matches!(
+            released,
+            Ok(PartitionTransitionAnswer::Claim(
+                PartitionClaimOutcome::Released { .. }
+            ))
+        ),
+        "a claimant still receives the branch after an earlier-epoch report: {released:?}"
+    );
+
+    // Part 2: if no record ever arrives after the timer output, the unconfirmed branch still
+    // expires once TTL passes and lets the partition transition end.
+    let (node, moving) = KeyToMove::start_inherited().await;
+    node.report(moving.holder, &timer_row_key, at(2)).await;
+    node.owner(moving.holder, |owner| {
+        assert!(
+            owner.expire(at(3)).is_none(),
+            "the branch stays alive during the first TTL window after the transition began"
+        );
+        let expired = owner.expire(lifetimes_after(at(3), 1));
+        assert!(
+            expired.is_some(),
+            "the branch expires once TTL passes after its last timer activity"
+        );
+    })
+    .await;
+    assert_eq!(
+        node.pending(&moving.epoch),
+        0,
+        "no pending key remains once the timer-only branch expires"
+    );
+}
+
+/// After a current-epoch record has confirmed a key in its former partition, a late timer row from
+/// before the topic grew may still report activity with a later timestamp. That report must not
+/// replace the stored current-epoch origin with the earlier epoch's origin.
+#[nervix_primitives::test]
+async fn a_report_from_an_earlier_epoch_does_not_downgrade_a_current_epoch_origin() {
+    let before = first_epoch(inherited(4));
+    let timer_row_key = inherited_tenant("acme", 1, &before);
+    let (node, moving) = KeyToMove::start_inherited().await;
+    let current = moving.named_by_an_older_record();
+
+    node.report(moving.holder, &current, at(2)).await;
+    assert_eq!(node.pending(&moving.epoch), 0);
+
+    node.report(moving.holder, &timer_row_key, at(5)).await;
+    let table_origin = node
+        .service(moving.holder)
+        .view
+        .load()
+        .branches
+        .get_key_value(&moving.key)
+        .and_then(|(key, _)| key.inherited_origin());
+    let (stored_origin, last_activity) = node
+        .owner(moving.holder, |owner| {
+            let stored = owner
+                .registry
+                .stored_key(&moving.key)
+                .and_then(BranchKey::inherited_origin);
+            let activity = owner.registry.last_activity_of(&moving.key);
+            (stored, activity)
+        })
+        .await;
+    assert_eq!(
+        stored_origin,
+        current.inherited_origin(),
+        "the registry must keep the current-epoch origin"
+    );
+    assert_eq!(
+        table_origin,
+        current.inherited_origin(),
+        "the published table must keep the current-epoch origin"
+    );
+    assert_eq!(
+        last_activity,
+        Some(at(5)),
+        "the late earlier-epoch report still counts as activity"
+    );
+}
+
+/// A customer that moved to its new partition in the current epoch stays settled there when that
+/// partition restarts, moves or fails over: the restarted partition does not publish it as held
+/// outside its place, and an older record in the former partition starts its own branch instead of
+/// taking the customer back.
+#[nervix_primitives::test]
+async fn a_restarted_new_partition_keeps_its_moved_key_when_an_older_record_arrives() {
+    let (node, moving) = KeyToMove::start_inherited().await;
+    let original = node.lifetime_of(moving.holder, &moving.key).await;
+    let moved = node
+        .place(&moving.key, at(2))
+        .await
+        .assured("the new partition claims the key");
+    assert_eq!(moved, original);
+    assert!(
+        !node.holds(moving.holder, &moving.key).await,
+        "the former partition forgot the moved key"
+    );
+
+    node.stop_partition(moving.claimant).await;
+    node.start_partitions(&scheduled(&moving.epoch)).await;
+
+    assert_eq!(
+        node.pending(&moving.epoch),
+        0,
+        "a restarted partition does not count an already-moved key as pending"
+    );
+
+    let late = moving.named_by_an_older_record();
+    let older = node
+        .place(&late, at(3))
+        .await
+        .assured("an older record starts its own branch in the former partition");
+    assert_ne!(
+        older, original,
+        "the older record must not steal the moved branch's lifetime back"
+    );
+    assert!(
+        node.holds(moving.claimant, &moving.key).await,
+        "the new partition keeps its moved key"
+    );
+    assert_eq!(
+        node.lifetime_of(moving.claimant, &moving.key).await,
+        original,
+        "the new partition preserves the moved key's lifetime"
+    );
+}
+
+/// A key that its own partition's input confirmed in the current epoch stays settled there across
+/// a restart: the restarted owner neither lists it as pending nor gives it away to another
+/// partition of the same epoch.
+#[nervix_primitives::test]
+async fn a_restarted_partition_keeps_a_key_that_its_own_input_confirmed() {
+    let (node, moving) = KeyToMove::start_inherited().await;
+    let original = node.lifetime_of(moving.holder, &moving.key).await;
+    let late = moving.named_by_an_older_record();
+    let confirmed = node
+        .place(&late, at(2))
+        .await
+        .assured("an older record confirms the key in its former partition");
+    assert_eq!(confirmed, original);
+    // Persist the updated current-epoch origin before stopping the partition.
+    let saved = node
+        .owner(moving.holder, |owner| owner.registry_checkpoint())
+        .await
+        .assured("the confirmed registry encodes");
+    node.runtime
+        .persist_branch_lru_snapshot(node.registry_of(moving.holder), saved)
+        .assured("the node persists the confirmed registry");
+
+    node.stop_partition(moving.holder).await;
+    node.start_partitions(&scheduled(&moving.epoch)).await;
+
+    assert_eq!(
+        node.pending(&moving.epoch),
+        0,
+        "a restarted partition does not count a confirmed key as pending"
+    );
+    let located = node
+        .ask(PartitionTransitionRequest::Locate {
+            subject: moving.claim_subject(),
+            fingerprint: moving.key.fingerprint(),
+        })
+        .await;
+    assert_eq!(
+        located,
+        Ok(PartitionTransitionAnswer::Located(None)),
+        "a confirmed key is not published for other partitions after restart"
+    );
+    let released = node.ask(moving.release()).await;
+    assert_eq!(
+        released,
+        Ok(PartitionTransitionAnswer::Claim(
+            PartitionClaimOutcome::NotHeld
+        )),
+        "a restarted partition does not give away a confirmed key"
+    );
+}
+
+/// A former partition that gave a key away and restarted before the claimant had it forgotten keeps
+/// the key draining and given to that claimant: an older record cannot confirm the same lifetime in
+/// the former partition, and a restarted claimant still finds the key in the former partition's
+/// catalog and has it forgotten.
+#[nervix_primitives::test]
+async fn a_restarted_former_partition_keeps_a_given_key_draining_until_forgotten() {
+    let (node, moving) = KeyToMove::start_inherited().await;
+    let original = node.lifetime_of(moving.holder, &moving.key).await;
+
+    // Hold the claimant's follower so the claimant stores the key before telling the former
+    // partition to forget it.
+    let follower = node.follow_silently(moving.claimant).await;
+    let placed = follower.cut_short(node.place(&moving.key, at(2))).await;
+    assert!(
+        placed.is_none(),
+        "the claim waits for its follower: {placed:?}"
+    );
+    assert!(
+        node.holds(moving.claimant, &moving.key).await,
+        "the claimant stored the key it took over"
+    );
+    assert!(
+        node.holds(moving.holder, &moving.key).await,
+        "the former partition still holds the released copy"
+    );
+
+    // Both partitions restart before the forget completes.
+    node.stop_partition(moving.holder).await;
+    node.stop_partition(moving.claimant).await;
+    node.start_partitions(&scheduled(&moving.epoch)).await;
+
+    node.owner(moving.holder, |owner| {
+        assert!(
+            owner.table.is_draining(&moving.key),
+            "the restarted former partition keeps the given key draining"
+        );
+        assert_eq!(
+            owner.given_to(&moving.key),
+            Some(moving.claimant),
+            "the restarted former partition remembers which claimant took the key"
+        );
+    })
+    .await;
+
+    // An older record arriving at the former partition drops the draining copy once the claimant
+    // confirms it has the key, and starts a distinct lifetime rather than reusing the moved one.
+    follower.answer_again();
+    let late = moving.named_by_an_older_record();
+    let older = timeout(HANG_GUARD, node.place(&late, at(3)))
+        .await
+        .assured("the older record completes once the claimant settles")
+        .assured("the former partition places the older record");
+    assert_ne!(
+        older, original,
+        "the former partition must not reuse the lifetime it already gave to the claimant"
+    );
+    assert_eq!(
+        node.lifetime_of(moving.claimant, &moving.key).await,
+        original,
+        "the claimant keeps the original lifetime"
+    );
+}
+
+/// A claim cut off by a restart of the new partition after it stored the key still ends with the
+/// former partition forgetting its copy, even when no further record of the key arrives.
+#[nervix_primitives::test]
+async fn a_restarted_new_partition_still_has_the_former_partition_forget_the_key() {
+    let (node, moving) = KeyToMove::start_inherited().await;
+    let follower = node.follow_silently(moving.claimant).await;
+    let placed = follower.cut_short(node.place(&moving.key, at(2))).await;
+    assert!(
+        placed.is_none(),
+        "the claim waits for its follower: {placed:?}"
+    );
+    assert!(
+        node.holds(moving.claimant, &moving.key).await,
+        "the claimant stored the key it took over"
+    );
+    assert!(
+        node.holds(moving.holder, &moving.key).await,
+        "the former partition still holds its copy"
+    );
+
+    node.stop_partition(moving.claimant).await;
+    node.start_partitions(&scheduled(&moving.epoch)).await;
+    follower.answer_again();
+
+    // The claimant's catalog read still finds the key given to it on the former partition and
+    // forgets it, while the claimant itself reports no key pending.
+    node.take_keys_over(moving.claimant).await;
+    assert!(
+        !node.holds(moving.holder, &moving.key).await,
+        "the former partition forgets the key it gave away"
+    );
+    assert_eq!(node.pending(&moving.epoch), 0, "no key remains pending");
+}
+
 /// An older record keeps a key in the former partition of a grown topic, and the key's new partition
 /// then begins it anew for a newer one. Both branches run at the same time, and what one of them
 /// left behind can lie beside the other's. So the branch that began later has the higher lifetime,

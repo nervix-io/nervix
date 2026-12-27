@@ -391,11 +391,6 @@ impl Runtime {
             {
                 return Err(refuse(IngestorUnitLayoutError::Scope));
             }
-            if placement.state.kind() == RuntimeStateKind::Correlator {
-                return Err(OwnershipHandoffError::state(
-                    "correlator buffers are not transferable runtime state",
-                ));
-            }
             self.refuse_unrestorable_copy(&placement, checkpoint.snapshot.length)?;
             if placement.state.kind() == RuntimeStateKind::BranchLru
                 && lifecycle_checkpoint.is_none()

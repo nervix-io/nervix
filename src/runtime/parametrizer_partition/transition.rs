@@ -63,17 +63,32 @@ impl AnnouncedTable {
 impl OwnerTransition {
     /// Begins the part partition `subject` has in the transition of `unit`, and publishes which of
     /// the branches in `registry` it holds outside their partition.
+    #[cfg(test)]
     pub(super) fn begin(
         runtime: &Runtime,
         subject: &BranchPartitionSubject,
         unit: UnitPartitionTransition,
         registry: &BranchRegistry<BranchKey, ()>,
     ) -> Self {
-        let holdings = HoldingsTracker::begin(
+        Self::begin_with_given(runtime, subject, unit, registry, std::iter::empty())
+    }
+
+    /// Begins the part partition `subject` has in the transition of `unit`, preserving any branches
+    /// that a previous run of this partition already gave away (`given`) and still keeps draining
+    /// until their claimant forgets them.
+    pub(super) fn begin_with_given(
+        runtime: &Runtime,
+        subject: &BranchPartitionSubject,
+        unit: UnitPartitionTransition,
+        registry: &BranchRegistry<BranchKey, ()>,
+        given: impl IntoIterator<Item = (BranchKey, GivenKey)>,
+    ) -> Self {
+        let holdings = HoldingsTracker::begin_with_given(
             runtime,
             partition_key(subject),
             &unit,
             registry.branches().map(|(key, _)| Some(key.clone())),
+            given,
         );
         // A partition only the previous count has takes over no key. An inherited key is taken over
         // once its producer shows where it lies. So a catalog names one only when it was given to
@@ -100,8 +115,13 @@ impl OwnerTransition {
     }
 
     /// Input of the current epoch reached this partition with `key`. A key held since before the
-    /// change therefore stays here, and is no longer pending.
+    /// change therefore stays here, and is no longer pending. Under inherited partitioning, a
+    /// report carrying an earlier epoch's origin (such as timer output from a branch that has not
+    /// seen new input yet) leaves the key pending for claimants.
     pub(super) fn confirm(&mut self, key: &BranchKey) {
+        if self.unit.needs_key_lookup() && !key.is_of_epoch(self.unit.epoch) {
+            return;
+        }
         let key = Some(key.clone());
         if self.holdings.needs_confirmation(&key) {
             self.holdings.confirmed_here(&key);
@@ -124,14 +144,18 @@ impl OwnerTransition {
     }
 
     /// Notes that the partition `claimant` asked for `key` with the handle `asked_with`, and that
-    /// the key goes there. Its catalog names the key from now on.
-    pub(super) fn give_to(&mut self, claimant: Unit, asked_with: &BranchKey) {
+    /// the key goes there. Its catalog names the key from now on. Returns whether what this
+    /// partition remembers about the handover changed.
+    pub(super) fn give_to(&mut self, claimant: Unit, asked_with: &BranchKey) -> bool {
         let given = GivenKey {
             claimant,
             asked_for: asked_with.inherited_origin(),
         };
         if self.holdings.gave(asked_with, given) {
             self.holdings.publish(0, 0);
+            true
+        } else {
+            false
         }
     }
 
@@ -142,6 +166,18 @@ impl OwnerTransition {
         match self.holdings.target_of(key) {
             Some(KeyPartitionTarget::Given(given)) => Some(given),
             Some(KeyPartitionTarget::Known(_) | KeyPartitionTarget::Unknown) | None => None,
+        }
+    }
+
+    /// How this partition gave `key` away, for a checkpoint of its registry while the key drains.
+    pub(super) fn given_for_checkpoint(&self, key: &BranchKey) -> Option<GivenKey> {
+        match self.holdings.target_of(key) {
+            Some(KeyPartitionTarget::Given(given)) => Some(given),
+            Some(KeyPartitionTarget::Known(claimant)) => Some(GivenKey {
+                claimant,
+                asked_for: None,
+            }),
+            Some(KeyPartitionTarget::Unknown) | None => None,
         }
     }
 

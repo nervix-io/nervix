@@ -141,6 +141,7 @@ fn shuttle_a_relay_owner_keeps_no_part_or_channel_of_a_branch_its_partition_remo
                     parametrizer: Some(named("by_tenant")),
                     orders,
                     tenure,
+                    executor: runtime.executor().clone(),
                 };
                 let remover = nervix_primitives::task::spawn(async move {
                     partition.publish(2, [(tenant("acme"), 1, BranchDecisionKind::Remove)]);

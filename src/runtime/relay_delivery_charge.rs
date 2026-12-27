@@ -31,7 +31,7 @@ use std::ops::Range;
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
-use nervix_execution::{AdmissionError, ChargedBytes, MemoryClass, Reservation};
+use nervix_execution::{AdmissionError, Charge, ChargedBytes, DataKind, Reservation};
 use nervix_interconnect::{
     RelayDelivery, RelayPartsHold, RelayPartsMemory, RelayPayload, RelayQuestion,
     RelayQuestionWrite, Transport, TransportError,
@@ -121,7 +121,7 @@ impl OutboundQuestion {
                 RelayQuestionWrite::Short { room, needed } => {
                     self.room = Some(room);
                     let exhausted = AdmissionError::BudgetExhausted {
-                        class: MemoryClass::Relay.as_str(),
+                        class: Charge::Data(DataKind::Transfer).as_str(),
                         requested: needed,
                     };
                     Report::new(exhausted).change_context(course.send_failed())
@@ -288,7 +288,7 @@ impl UnsizedCharge {
     /// A charge of at least `requested` bytes, more than the `capacity` of the whole class.
     fn above_class(requested: u64, capacity: u64) -> Self {
         let exceeded = AdmissionError::ExceedsBudget {
-            class: MemoryClass::Relay.as_str(),
+            class: Charge::Data(DataKind::Transfer).as_str(),
             requested,
             capacity,
         };
@@ -462,7 +462,7 @@ impl RemoteDispatcher {
                 question,
             } = charge;
             if let Some(room) = body {
-                let encoding = outbound.encode_within(self, room);
+                let encoding = outbound.encode_within(self, course.channel.executor(), room);
                 match course.channel.while_producer_lives(encoding).await {
                     None => return DeliveryPreparation::Cancelled { unstored: shares },
                     Some(Ok(RelayBodyWrite::Written { body, room })) => outbound.keep(body, room),
@@ -566,7 +566,10 @@ impl RemoteDispatcher {
     fn rows_always_held(&self, node: &ClusterNodeName) -> usize {
         let executor = self.executor();
         let longest = executor.limits().relay_encoded_bytes.as_u64();
-        let capacity = executor.memory(MemoryClass::Relay).capacity_bytes;
+        let capacity = executor
+            .data_limits()
+            .ceiling(DataKind::Transfer)
+            .assured("Data and the Transfer Extra add up to a byte count");
         let Some(beside_the_question) = capacity.checked_sub(longest) else {
             return 0;
         };
@@ -628,7 +631,10 @@ impl RemoteDispatcher {
         payload_of: &PayloadOf<'_>,
     ) -> Result<ChargeParts, UnsizedCharge> {
         let executor = self.executor();
-        let capacity = executor.memory(MemoryClass::Relay).capacity_bytes;
+        let capacity = executor
+            .data_limits()
+            .ceiling(DataKind::Transfer)
+            .assured("Data and the Transfer Extra add up to a byte count");
         let records = match RemoteDispatchRegistry::record_storage_bytes(node, shares) {
             Ok(records) => records.unwrap_or(0),
             // One delivery does not number so many records, which a smaller one does.
@@ -709,7 +715,7 @@ impl RemoteDispatcher {
                 .map(|acks| (!acks.is_empty()).then(|| counted.clone()))
                 .collect()
         };
-        let nothing = self.executor().charge_nothing(MemoryClass::Relay);
+        let nothing = self.executor().charge_nothing(DataKind::Transfer);
         let body = EncodedRelayBody {
             batch_ipc: ChargedBytes::from_owned(Vec::new(), nothing),
             decoded_bytes: batch_payload_bytes(outbound.rows().batch()),
@@ -739,14 +745,14 @@ impl RemoteDispatcher {
         parts: ChargeParts,
         shares: &[AckSet],
     ) -> Result<ChargeTaking, Report<RemoteDispatchError>> {
-        let executor = self.executor();
+        let executor = course.channel.executor();
         let rest = parts
             .rest()
             .ok_or_else(|| Report::new(RemoteDispatchError::CorrelationMemory))?;
         if outbound.held().is_some() {
             // The body the rows' last destination encoded is an extra this destination keeps only
             // while the rest of its charge finds room at once, so a delivery never waits holding it.
-            match executor.try_reserve(MemoryClass::Relay, rest) {
+            match executor.try_reserve(DataKind::Transfer, rest) {
                 Ok(charge) => {
                     return TakenCharge::divide(charge, parts, false).map(ChargeTaking::Taken);
                 }
@@ -755,7 +761,7 @@ impl RemoteDispatcher {
         }
         if shares.iter().any(|acks| !acks.is_empty()) {
             self.fault_injection
-                .fill_relay_memory_before_record_storage_if_armed(self.local_node_id(), executor);
+                .fill_transfer_room_before_record_storage_if_armed(self.local_node_id(), executor);
         }
         let total = parts
             .total()
@@ -764,9 +770,9 @@ impl RemoteDispatcher {
         let only_at_once = divisible && total > self.longest_charge_waited_for();
         let reserve = async {
             if only_at_once {
-                executor.try_reserve(MemoryClass::Relay, total)
+                executor.try_reserve(DataKind::Transfer, total)
             } else {
-                executor.reserve(MemoryClass::Relay, total).await
+                executor.reserve(DataKind::Transfer, total).await
             }
         };
         let reserved = nervix_primitives::select! {
@@ -784,9 +790,9 @@ impl RemoteDispatcher {
             Ok(Err(_)) if only_at_once => return Ok(ChargeTaking::NoRoomAtOnce),
             Ok(charge) => charge.change_context(RemoteDispatchError::CorrelationMemory)?,
             Err(_) => {
-                // The class had no room for the charge within the delivery's bound.
+                // Transfer work had no room for the charge within the delivery's bound.
                 let exhausted = AdmissionError::BudgetExhausted {
-                    class: MemoryClass::Relay.as_str(),
+                    class: Charge::Data(DataKind::Transfer).as_str(),
                     requested: total,
                 };
                 return Err(Report::new(exhausted).change_context(
@@ -804,7 +810,7 @@ impl RemoteDispatcher {
 #[cfg(test)]
 impl RemoteDispatcher {
     /// The room of the question a delivery of `payload`, a payload its caller built whole, asks,
-    /// taken at once from an idle relay class, for a test that delivers such a payload itself.
+    /// taken at once from an idle Data total, for a test that delivers such a payload itself.
     pub(super) async fn question_room_for(&self, payload: &RelayPayload) -> OutboundQuestion {
         let mut counted = payload.clone();
         counted.admission = Some(self.registration(0));
@@ -815,8 +821,8 @@ impl RemoteDispatcher {
             .expect("the fixture's question is counted");
         let room = self
             .executor()
-            .try_reserve(MemoryClass::Relay, len)
-            .expect("an idle relay class takes the fixture's question");
+            .try_reserve(DataKind::Transfer, len)
+            .expect("an idle Data total takes the fixture's question");
         OutboundQuestion::new(room)
     }
 }

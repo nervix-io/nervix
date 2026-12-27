@@ -345,20 +345,20 @@ async fn an_owning_nodes_share_shows_in_its_ingest_line_until_its_batch_has_an_o
         "the batch's outcome gives the share back"
     );
     assert_eq!(memory.report().total_bytes, 0);
-    assert_eq!(executor.memory(MemoryClass::Intake).reserved_bytes, 0);
+    assert_eq!(executor.data_memory().total_bytes, 0);
     drop(outcomes);
     forwarding
         .await
         .assured("the events task ends once the producer's outcomes close");
 }
 
-/// A share larger than the owning node's whole intake pool is never held: the link hears that
+/// A share larger than the owning node's whole Data limit is never held: the link hears that
 /// nothing is held for the credit, and the node's held memory shows nothing of it.
 #[nervix_primitives::test]
 async fn a_share_the_owning_node_cannot_hold_shows_nothing() {
     let executor = Executor::default();
     let memory = executor.held_memory().clone();
-    let capacity = executor.memory(MemoryClass::Intake).capacity_bytes;
+    let capacity = executor.data_limits().data.as_u64();
     let (held, mut shares) = mpsc::unbounded_channel();
     let reserving = ReservingShare {
         executor: executor.clone(),
