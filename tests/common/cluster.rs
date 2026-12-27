@@ -3407,6 +3407,17 @@ impl Cluster {
         node_ids
     }
 
+    pub(crate) fn running_node_ids(&self) -> Vec<String> {
+        let mut node_ids = self
+            .nodes
+            .iter()
+            .filter(|(_, handle)| handle.task.is_running())
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        node_ids.sort();
+        node_ids
+    }
+
     pub(crate) async fn run_command(
         &self,
         node_id: &str,
