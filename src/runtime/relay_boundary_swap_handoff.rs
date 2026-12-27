@@ -1,12 +1,14 @@
-//! Deferred handoff of batches destined for a relay owner that a forced recovery replaces.
+//! Deferred handoff of batches during a schedule swap (forced recovery off a departed relay owner
+//! or a planned move whose pre-commit `OwnershipHandoff` hold closed a relay's producers gate).
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** The active lost-owner handoff set of one relay, the per-unit FIFO queues of
-//!   unadmitted batches handed off by producers during a forced-recovery swap, the event-driven
-//!   drainer tasks that deliver those batches to the newly published owner (local or remote), the
-//!   FIFO ordering wait for subsequent post-swap producer batches, and clean settlement on relay
-//!   drop, channel retirement, or node shutdown.
+//! - **Owns.** The active swap-handoff set of one relay (both lost-owner forced recoveries and
+//!   planned-move holds), the per-unit FIFO queues of unadmitted batches handed off by producers
+//!   during the swap, the event-driven drainer tasks that deliver those batches to the newly
+//!   published owner (local or remote) once publication and any matching planned hold release
+//!   complete, the FIFO ordering wait for subsequent post-swap producer batches, and clean
+//!   settlement on relay drop, channel retirement, or node shutdown.
 //! - **Depends on.** The relay boundary's owner routes, owner buffer, remote owner delivery,
 //!   transit accounting, held-memory tracking, remote acknowledgement keepalive timing, and
 //!   primitive synchronization and tasks.
@@ -29,15 +31,55 @@ use super::{
     *,
 };
 
-/// One unadmitted batch held by the relay's services on this node until the forced-recovery swap
-/// publishes the relay unit's replacement owner.
+/// Lock-free handle that resolves once a planned move's coordinated `OwnershipHandoff` gate hold
+/// has ended (meaning every participant installed the committed revision and activated moved units).
+#[derive(Clone)]
+pub(in crate::runtime) struct PlannedHoldRelease {
+    ended: watch::Receiver<bool>,
+}
+
+impl PlannedHoldRelease {
+    pub(in crate::runtime) fn new(ended: watch::Receiver<bool>) -> Self {
+        Self { ended }
+    }
+
+    pub(super) fn is_ended(&self) -> bool {
+        *self.ended.borrow()
+    }
+
+    pub(super) async fn wait_until_ended(&mut self) {
+        while !*self.ended.borrow_and_update() {
+            nervix_primitives::task::consume_budget().await;
+            if self.ended.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// Why a deferred batch was handed off and what must finish before the drainer delivers it.
+#[derive(Clone)]
+enum DeferredBatchTarget {
+    /// Handed off away from a departed remote owner during forced recovery. If the swap fails and
+    /// rolls back so the installed route still points at `replaced_owner` while it is down, the
+    /// drainer parks on membership and route changes rather than refusing the batch or spinning.
+    LostOwner { replaced_owner: ClusterNodeName },
+    /// Handed off because a planned move's `OwnershipHandoff` hold closed this relay's producers
+    /// gate during the swap. The drainer waits until a succeeding swap advances `route_generation`
+    /// past `armed_route_generation` AND every matching `OwnershipHandoff` hold in `hold_releases`
+    /// has ended before delivering the batch onto the newly published owner.
+    PlannedMove {
+        armed_route_generation: u64,
+        hold_releases: Vec<PlannedHoldRelease>,
+    },
+}
+
+/// One unadmitted batch held by the relay's services on this node until the swap publishes the
+/// replacement owner (and, for planned moves, the coordinated hold ends).
 struct DeferredOwnerBatch {
     domain: DomainName,
     relay: RelayName,
-    /// The remote owner this batch was handed off away from. If the swap fails and rolls back so
-    /// the installed route still points at this departed node, the drainer parks on membership
-    /// and route changes rather than refusing the batch or spinning against a dead peer.
-    replaced_owner: ClusterNodeName,
+    target: DeferredBatchTarget,
     batch: RelayRecordBatch,
     /// Counts this batch in the relay's transit totals for `STOP` and domain drains without
     /// making the current swap's own downstream-progress monitor mistake it for a stuck relay.
@@ -47,10 +89,30 @@ struct DeferredOwnerBatch {
     _held: HeldBytes,
 }
 
-/// Active forced-recovery handoff state for one relay unit.
-struct ActiveHandoff {
+/// Active forced-recovery lost-owner handoff state for one relay unit.
+struct LostOwnerHandoff {
     replaced_owner: ClusterNodeName,
     count: usize,
+}
+
+/// Active planned-move handoff state for one relay unit.
+struct PlannedMoveHandoff {
+    armed_route_generation: u64,
+    hold_releases: Vec<PlannedHoldRelease>,
+    count: usize,
+}
+
+/// Active swap handoff state for one relay unit.
+#[derive(Default)]
+struct ActiveHandoff {
+    lost_owner: Option<LostOwnerHandoff>,
+    planned_move: Option<PlannedMoveHandoff>,
+}
+
+impl ActiveHandoff {
+    fn is_empty(&self) -> bool {
+        self.lost_owner.is_none() && self.planned_move.is_none()
+    }
 }
 
 /// One unit's FIFO queue of deferred batches and whether a drainer task is currently running it.
@@ -66,6 +128,11 @@ struct DeferredOwnerState {
     /// tears down deferred batches still owned by their successor.
     current_epoch: u64,
     next_epoch: u64,
+    /// Incremented whenever a succeeding swap publishes routes (`replace_owner_routes` or
+    /// `notify_swap_published`). Planned-move deferred batches wait until `route_generation`
+    /// advances past the generation observed when their handoff was armed so a failed swap
+    /// rollback never delivers them onto stale pre-move routes.
+    route_generation: u64,
     /// Retained only while a handoff is armed or at least one deferred batch waits to drain;
     /// cleared as soon as idle so `RelayBoundaryServices` and `DeferredOwnerDeliveries` form no
     /// reference cycle at rest.
@@ -81,6 +148,7 @@ impl Default for DeferredOwnerState {
         Self {
             current_epoch: 0,
             next_epoch: 1,
+            route_generation: 0,
             target_services: None,
             handoff_units: BTreeMap::new(),
             queues: BTreeMap::new(),
@@ -95,10 +163,17 @@ impl DeferredOwnerState {
         !self.handoff_units.is_empty() || !self.queues.is_empty()
     }
 
-    fn matches_handoff(&self, unit: Unit, owner: &ClusterNodeName) -> bool {
+    fn matches_lost_owner_handoff(&self, unit: Unit, owner: &ClusterNodeName) -> bool {
         self.handoff_units
             .get(&unit)
+            .and_then(|handoff| handoff.lost_owner.as_ref())
             .is_some_and(|handoff| &handoff.replaced_owner == owner)
+    }
+
+    fn has_planned_move_handoff(&self, unit: Unit) -> bool {
+        self.handoff_units
+            .get(&unit)
+            .is_some_and(|handoff| handoff.planned_move.is_some())
     }
 
     fn has_batch_for(&self, key: &Option<BranchKey>) -> bool {
@@ -161,12 +236,20 @@ impl fmt::Debug for DeferredOwnerDeliveries {
     }
 }
 
-/// Keeps a forced-recovery swap's lost-owner handoff armed for the listed units until dropped.
+/// Which swap handoff kind a [`SwapHandoffGuard`] armed.
+#[derive(Clone, Copy)]
+enum HandoffGuardKind {
+    LostOwner,
+    PlannedMove,
+}
+
+/// Keeps a swap's deferred handoff armed for the listed units until dropped.
 ///
 /// Dropping the guard disarms the handoff and wakes any drainer tasks so they immediately deliver
 /// deferred batches onto the newly published owner (or park cleanly if the swap rolled back).
-pub(in crate::runtime) struct LostOwnerHandoffGuard {
+pub(in crate::runtime) struct SwapHandoffGuard {
     deferred: Arc<DeferredOwnerDeliveries>,
+    kind: HandoffGuardKind,
     units: Vec<Unit>,
 }
 
@@ -177,10 +260,10 @@ pub(in crate::runtime) struct LostOwnerHandoffGuard {
         key = "one relay's deferred lost-owner swap handoffs",
         bound = "short in-memory decrement of armed handoff units; takes no other lock and never \
                  crosses await",
-        reason = "releasing a swap's lost-owner handoff guard disarms its units and wakes drainers"
+        reason = "releasing a swap's deferred handoff guard disarms its units and wakes drainers"
     )
 )]
-impl Drop for LostOwnerHandoffGuard {
+impl Drop for SwapHandoffGuard {
     fn drop(&mut self) {
         if self.units.is_empty() {
             return;
@@ -189,11 +272,31 @@ impl Drop for LostOwnerHandoffGuard {
         for unit in &self.units {
             let remove = match state.handoff_units.get_mut(unit) {
                 Some(handoff) => {
-                    handoff.count = handoff
-                        .count
-                        .checked_sub(1)
-                        .assured("each guard decrements its own armed unit count");
-                    handoff.count == 0
+                    match self.kind {
+                        HandoffGuardKind::LostOwner => {
+                            if let Some(lost) = handoff.lost_owner.as_mut() {
+                                lost.count = lost
+                                    .count
+                                    .checked_sub(1)
+                                    .assured("each guard decrements its own armed unit count");
+                                if lost.count == 0 {
+                                    handoff.lost_owner = None;
+                                }
+                            }
+                        }
+                        HandoffGuardKind::PlannedMove => {
+                            if let Some(planned) = handoff.planned_move.as_mut() {
+                                planned.count = planned
+                                    .count
+                                    .checked_sub(1)
+                                    .assured("each guard decrements its own armed unit count");
+                                if planned.count == 0 {
+                                    handoff.planned_move = None;
+                                }
+                            }
+                        }
+                    }
+                    handoff.is_empty()
                 }
                 None => false,
             };
@@ -303,12 +406,17 @@ impl DeferredOwnerDeliveries {
         self.publish_state_locked(&state);
     }
 
-    /// Wakes waiting drainers after `replace_owner_routes` publishes new owner routes.
+    /// Advances `route_generation` and wakes waiting drainers after a succeeding swap publishes
+    /// new owner routes (or finishes a single-node swap).
     pub(super) fn notify_routes_changed(&self) {
         if !self.is_active() {
             return;
         }
-        let state = self.state.lock();
+        let mut state = self.state.lock();
+        state.route_generation = state
+            .route_generation
+            .checked_add(1)
+            .assured("route publication generations cannot reach u64::MAX");
         self.publish_state_locked(&state);
     }
 
@@ -337,11 +445,12 @@ impl DeferredOwnerDeliveries {
         services: &Arc<RelayBoundaryServices>,
         epoch: u64,
         units: &[(Unit, ClusterNodeName)],
-    ) -> LostOwnerHandoffGuard {
+    ) -> SwapHandoffGuard {
         let mut armed = Vec::with_capacity(units.len());
         if units.is_empty() {
-            return LostOwnerHandoffGuard {
+            return SwapHandoffGuard {
                 deferred: deferred.clone(),
+                kind: HandoffGuardKind::LostOwner,
                 units: armed,
             };
         }
@@ -349,25 +458,78 @@ impl DeferredOwnerDeliveries {
         state.current_epoch = epoch;
         state.target_services = Some(services.clone());
         for (unit, replaced_owner) in units {
-            state
-                .handoff_units
-                .entry(*unit)
-                .and_modify(|handoff| {
-                    handoff.replaced_owner = replaced_owner.clone();
-                    handoff.count = handoff
+            let entry = state.handoff_units.entry(*unit).or_default();
+            match entry.lost_owner.as_mut() {
+                Some(lost) => {
+                    lost.replaced_owner = replaced_owner.clone();
+                    lost.count = lost
                         .count
                         .checked_add(1)
                         .assured("concurrent handoff guards fit in usize");
-                })
-                .or_insert_with(|| ActiveHandoff {
-                    replaced_owner: replaced_owner.clone(),
-                    count: 1,
-                });
+                }
+                None => {
+                    entry.lost_owner = Some(LostOwnerHandoff {
+                        replaced_owner: replaced_owner.clone(),
+                        count: 1,
+                    });
+                }
+            }
             armed.push(*unit);
         }
         deferred.publish_state_locked(&state);
-        LostOwnerHandoffGuard {
+        SwapHandoffGuard {
             deferred: deferred.clone(),
+            kind: HandoffGuardKind::LostOwner,
+            units: armed,
+        }
+    }
+
+    /// Arms planned-move handoff for every unit in `units` held closed by an active
+    /// `OwnershipHandoff` gate whose release signal(s) are `hold_releases`.
+    pub(super) fn arm_planned_move_handoff(
+        deferred: &Arc<Self>,
+        services: &Arc<RelayBoundaryServices>,
+        epoch: u64,
+        units: &[Unit],
+        hold_releases: Vec<PlannedHoldRelease>,
+    ) -> SwapHandoffGuard {
+        let mut armed = Vec::with_capacity(units.len());
+        if units.is_empty() {
+            return SwapHandoffGuard {
+                deferred: deferred.clone(),
+                kind: HandoffGuardKind::PlannedMove,
+                units: armed,
+            };
+        }
+        let mut state = deferred.state.lock();
+        state.current_epoch = epoch;
+        state.target_services = Some(services.clone());
+        let armed_route_generation = state.route_generation;
+        for unit in units {
+            let entry = state.handoff_units.entry(*unit).or_default();
+            match entry.planned_move.as_mut() {
+                Some(planned) => {
+                    planned.armed_route_generation = armed_route_generation;
+                    planned.hold_releases.extend(hold_releases.iter().cloned());
+                    planned.count = planned
+                        .count
+                        .checked_add(1)
+                        .assured("concurrent handoff guards fit in usize");
+                }
+                None => {
+                    entry.planned_move = Some(PlannedMoveHandoff {
+                        armed_route_generation,
+                        hold_releases: hold_releases.clone(),
+                        count: 1,
+                    });
+                }
+            }
+            armed.push(*unit);
+        }
+        deferred.publish_state_locked(&state);
+        SwapHandoffGuard {
+            deferred: deferred.clone(),
+            kind: HandoffGuardKind::PlannedMove,
             units: armed,
         }
     }
@@ -376,7 +538,28 @@ impl DeferredOwnerDeliveries {
         if !self.is_active() {
             return false;
         }
-        self.state.lock().matches_handoff(unit, owner)
+        self.state.lock().matches_lost_owner_handoff(unit, owner)
+    }
+
+    pub(super) fn has_planned_move_handoff(&self, unit: Unit) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        self.state.lock().has_planned_move_handoff(unit)
+    }
+
+    pub(super) fn has_active_handoff(&self, unit: Unit) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        self.state.lock().handoff_units.contains_key(&unit)
+    }
+
+    pub(super) fn has_batch_for(&self, key: &Option<BranchKey>) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        self.state.lock().has_batch_for(key)
     }
 
     /// Resolves once a forced-recovery swap arms lost-owner handoff for `unit` away from `owner`.
@@ -385,7 +568,7 @@ impl DeferredOwnerDeliveries {
         loop {
             nervix_primitives::task::consume_budget().await;
             changes.borrow_and_update();
-            if self.state.lock().matches_handoff(unit, owner) {
+            if self.state.lock().matches_lost_owner_handoff(unit, owner) {
                 return;
             }
             if changes.changed().await.is_err() {
@@ -394,30 +577,8 @@ impl DeferredOwnerDeliveries {
         }
     }
 
-    /// Waits until no deferred batch for `key` remains queued (used by post-swap local owner
-    /// producers to preserve per-branch FIFO order without holding any relay gate permit).
-    pub(super) async fn wait_until_drained(&self, key: &Option<BranchKey>) {
-        if !self.is_active() {
-            return;
-        }
-        let mut changes = self.changes.subscribe();
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            changes.borrow_and_update();
-            {
-                let state = self.state.lock();
-                if state.dropped || state.retired || !state.has_batch_for(key) {
-                    return;
-                }
-            }
-            if changes.changed().await.is_err() {
-                return;
-            }
-        }
-    }
-
     /// Waits until either no deferred batch for `key` remains queued OR `unit` has an active
-    /// lost-owner handoff (so a producer during a retry swap appends in FIFO order behind earlier
+    /// swap handoff (so a producer during a retry swap appends in FIFO order behind earlier
     /// deferred batches instead of stalling the swap).
     pub(super) async fn wait_until_drained_or_handoff(&self, unit: Unit, key: &Option<BranchKey>) {
         if !self.is_active() {
@@ -479,9 +640,61 @@ impl DeferredOwnerDeliveries {
         held: HeldBytes,
     ) -> bool {
         let mut state = deferred.state.lock();
-        if state.dropped || state.retired || !state.matches_handoff(unit, owner) {
+        if state.dropped || state.retired || !state.matches_lost_owner_handoff(unit, owner) {
             return false;
         }
+        let target = DeferredBatchTarget::LostOwner {
+            replaced_owner: owner.clone(),
+        };
+        Self::enqueue_deferred_locked(
+            deferred, &mut state, domain, relay, unit, target, batch, transit, held,
+        )
+    }
+
+    /// Attempts to defer `batch` for `unit` during an active planned-move handoff whose
+    /// `OwnershipHandoff` hold closed this relay's producers gate.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_defer_planned_move(
+        deferred: &Arc<Self>,
+        domain: &DomainName,
+        relay: &RelayName,
+        unit: Unit,
+        batch: &RelayRecordBatch,
+        transit: &Arc<RelayTransit>,
+        held: HeldBytes,
+    ) -> bool {
+        let mut state = deferred.state.lock();
+        if state.dropped || state.retired {
+            return false;
+        }
+        let Some(planned) = state
+            .handoff_units
+            .get(&unit)
+            .and_then(|handoff| handoff.planned_move.as_ref())
+        else {
+            return false;
+        };
+        let target = DeferredBatchTarget::PlannedMove {
+            armed_route_generation: planned.armed_route_generation,
+            hold_releases: planned.hold_releases.clone(),
+        };
+        Self::enqueue_deferred_locked(
+            deferred, &mut state, domain, relay, unit, target, batch, transit, held,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_deferred_locked(
+        deferred: &Arc<Self>,
+        state: &mut nervix_primitives::sync::blocking::MutexGuard<'_, DeferredOwnerState>,
+        domain: &DomainName,
+        relay: &RelayName,
+        unit: Unit,
+        target: DeferredBatchTarget,
+        batch: &RelayRecordBatch,
+        transit: &Arc<RelayTransit>,
+        held: HeldBytes,
+    ) -> bool {
         let Some(services) = state.target_services.clone() else {
             return false;
         };
@@ -491,7 +704,7 @@ impl DeferredOwnerDeliveries {
         queue.batches.push_back(DeferredOwnerBatch {
             domain: domain.clone(),
             relay: relay.clone(),
-            replaced_owner: owner.clone(),
+            target,
             batch: attached,
             admission,
             _held: held,
@@ -500,9 +713,7 @@ impl DeferredOwnerDeliveries {
         if spawn_drainer {
             queue.drainer_running = true;
         }
-        deferred.publish_state_locked(&state);
-        drop(state);
-
+        deferred.publish_state_locked(state);
         if spawn_drainer {
             let deferred = deferred.clone();
             let _task =
@@ -573,10 +784,25 @@ impl DeferredOwnerDeliveries {
         &self,
         queue_unit: Unit,
         unadmitted: RelayRecordBatch,
-        new_replaced_owner: Option<ClusterNodeName>,
+        unit: Unit,
+        owner_node: &ClusterNodeName,
     ) {
         let admitted_acks = {
             let mut state = self.state.lock();
+            let next_target = if state.matches_lost_owner_handoff(unit, owner_node) {
+                Some(DeferredBatchTarget::LostOwner {
+                    replaced_owner: owner_node.clone(),
+                })
+            } else if let Some(handoff) = state.handoff_units.get(&unit)
+                && let Some(planned) = &handoff.planned_move
+            {
+                Some(DeferredBatchTarget::PlannedMove {
+                    armed_route_generation: planned.armed_route_generation,
+                    hold_releases: planned.hold_releases.clone(),
+                })
+            } else {
+                None
+            };
             let Some(front) = state
                 .queues
                 .get_mut(&queue_unit)
@@ -592,8 +818,8 @@ impl DeferredOwnerDeliveries {
                 .verified("an unadmitted suffix cannot have more rows than its batch");
             let acks = front.batch.acks[..admitted].to_vec();
             front.batch = unadmitted;
-            if let Some(owner) = new_replaced_owner {
-                front.replaced_owner = owner;
+            if let Some(target) = next_target {
+                front.target = target;
             }
             acks
         };
@@ -609,11 +835,22 @@ enum FrontStep {
     Dropped,
     Retired,
     WaitForStateChange,
+    /// Planned-move batch whose swap rolled back before publishing new routes; waits for route
+    /// publication, teardown, or node stop without contacting stale pre-move owners.
+    WaitForRoutePublication {
+        services: Arc<RelayBoundaryServices>,
+    },
+    /// Planned-move batch whose swap published new routes while the coordinated `OwnershipHandoff`
+    /// hold has not yet ended across all participants.
+    WaitForPlannedHoldRelease {
+        services: Arc<RelayBoundaryServices>,
+        release: PlannedHoldRelease,
+    },
     Deliver {
         services: Arc<RelayBoundaryServices>,
         domain: DomainName,
         relay: RelayName,
-        replaced_owner: ClusterNodeName,
+        replaced_owner: Option<ClusterNodeName>,
         batch: RelayRecordBatch,
     },
 }
@@ -659,18 +896,105 @@ fn inspect_front(
     if state.handoff_units.contains_key(&queue_unit) {
         return FrontStep::WaitForStateChange;
     }
-    if let Ok(current_unit) = services.unit_of(&front.batch.key)
-        && let Some(current_owner) = services.owner_of(current_unit)
-        && state.matches_handoff(current_unit, &current_owner.node)
-    {
-        return FrontStep::WaitForStateChange;
+    if let Ok(current_unit) = services.unit_of(&front.batch.key) {
+        if state.has_planned_move_handoff(current_unit) {
+            return FrontStep::WaitForStateChange;
+        }
+        if let Some(current_owner) = services.owner_of(current_unit)
+            && state.matches_lost_owner_handoff(current_unit, &current_owner.node)
+        {
+            return FrontStep::WaitForStateChange;
+        }
     }
+    let replaced_owner = match &front.target {
+        DeferredBatchTarget::LostOwner { replaced_owner } => Some(replaced_owner.clone()),
+        DeferredBatchTarget::PlannedMove {
+            armed_route_generation,
+            hold_releases,
+        } => {
+            if state.route_generation <= *armed_route_generation {
+                return FrontStep::WaitForRoutePublication { services };
+            }
+            if let Some(release) = hold_releases.iter().find(|release| !release.is_ended()) {
+                return FrontStep::WaitForPlannedHoldRelease {
+                    services,
+                    release: release.clone(),
+                };
+            }
+            None
+        }
+    };
     FrontStep::Deliver {
         services,
         domain: front.domain.clone(),
         relay: front.relay.clone(),
-        replaced_owner: front.replaced_owner.clone(),
+        replaced_owner,
         batch: front.batch.clone(),
+    }
+}
+
+/// Waits without any timer until either deferred handoff state changes (route publication, drop,
+/// retirement) or this node begins stopping.
+async fn wait_for_route_publication_or_stop(
+    changes: &mut watch::Receiver<u64>,
+    dispatcher: Option<&RemoteDispatcher>,
+) -> DeferredWaitOutcome {
+    match dispatcher {
+        Some(dispatcher) => {
+            nervix_primitives::select! {
+                biased;
+                changed = changes.changed() => {
+                    if changed.is_ok() {
+                        DeferredWaitOutcome::StateChanged
+                    } else {
+                        DeferredWaitOutcome::NodeStopping
+                    }
+                }
+                () = dispatcher.node_stops() => DeferredWaitOutcome::NodeStopping,
+            }
+        }
+        None => match changes.changed().await {
+            Ok(()) => DeferredWaitOutcome::StateChanged,
+            Err(_) => DeferredWaitOutcome::NodeStopping,
+        },
+    }
+}
+
+/// Waits without any timer until the planned move's coordinated hold ends, deferred handoff state
+/// changes (drop/retire), or this node begins stopping.
+async fn wait_for_planned_hold_release_or_stop(
+    changes: &mut watch::Receiver<u64>,
+    release: &mut PlannedHoldRelease,
+    dispatcher: Option<&RemoteDispatcher>,
+) -> DeferredWaitOutcome {
+    match dispatcher {
+        Some(dispatcher) => {
+            nervix_primitives::select! {
+                biased;
+                () = release.wait_until_ended() => DeferredWaitOutcome::StateChanged,
+                changed = changes.changed() => {
+                    if changed.is_ok() {
+                        DeferredWaitOutcome::StateChanged
+                    } else {
+                        DeferredWaitOutcome::NodeStopping
+                    }
+                }
+                () = dispatcher.node_stops() => DeferredWaitOutcome::NodeStopping,
+            }
+        }
+        None => {
+            nervix_primitives::select! {
+                biased;
+                () = release.wait_until_ended() => DeferredWaitOutcome::StateChanged,
+                changed = changes.changed() => {
+                    if changed.is_ok() {
+                        DeferredWaitOutcome::StateChanged
+                    } else {
+                        DeferredWaitOutcome::NodeStopping
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -711,7 +1035,7 @@ async fn deliver_front_batch(
     services: &Arc<RelayBoundaryServices>,
     domain: &DomainName,
     relay: &RelayName,
-    replaced_owner: &ClusterNodeName,
+    replaced_owner: Option<&ClusterNodeName>,
     batch: &RelayRecordBatch,
     keepalive: &DeferredQueueKeepalive<'_>,
     changes: &mut watch::Receiver<u64>,
@@ -771,11 +1095,11 @@ async fn deliver_front_batch(
         return FrontDeliveryStep::Continue;
     };
 
-    // If the swap that deferred this batch failed and rolled back so routes still point at the
-    // departed owner, wait without any timer for the next swap's route publication, the departed
-    // owner's return, drop/retire, or node shutdown.
+    // If the forced-recovery swap that deferred this batch failed and rolled back so routes still
+    // point at the departed owner, wait without any timer for the next swap's route publication,
+    // the departed owner's return, drop/retire, or node shutdown.
     let dispatcher = services.remote_dispatcher.clone();
-    if owner_node == *replaced_owner
+    if replaced_owner.is_some_and(|replaced| owner_node == *replaced)
         && dispatcher
             .as_ref()
             .is_none_or(|dispatcher| !dispatcher.target_is_live(&owner_node))
@@ -813,10 +1137,7 @@ async fn deliver_front_batch(
             deferred.pop_front(queue_unit, true);
         }
         OwnerDelivery::Rerouted(unadmitted) => {
-            let next_replaced = deferred
-                .matches_active_handoff(unit, &owner_node)
-                .then_some(owner_node);
-            deferred.replace_front_unadmitted(queue_unit, *unadmitted, next_replaced);
+            deferred.replace_front_unadmitted(queue_unit, *unadmitted, unit, &owner_node);
         }
         OwnerDelivery::Failed(rejection) => {
             let admitted = batch
@@ -921,6 +1242,53 @@ async fn drain_deferred_queue(
                     }
                     continue;
                 }
+                FrontStep::WaitForRoutePublication { services } => {
+                    current_services = services;
+                    let dispatcher = current_services.remote_dispatcher.clone();
+                    let waited = current_services
+                        .remote_ack_timing
+                        .keep_alive_while_pending(
+                            &keepalive,
+                            wait_for_route_publication_or_stop(&mut changes, dispatcher.as_deref()),
+                        )
+                        .await;
+                    if matches!(waited, DeferredWaitOutcome::NodeStopping) {
+                        deferred.settle_queue(
+                            queue_unit,
+                            false,
+                            Some(&RelayRefusal::ServiceLifetimeEnded.to_string()),
+                        );
+                        return;
+                    }
+                    continue;
+                }
+                FrontStep::WaitForPlannedHoldRelease {
+                    services,
+                    mut release,
+                } => {
+                    current_services = services;
+                    let dispatcher = current_services.remote_dispatcher.clone();
+                    let waited = current_services
+                        .remote_ack_timing
+                        .keep_alive_while_pending(
+                            &keepalive,
+                            wait_for_planned_hold_release_or_stop(
+                                &mut changes,
+                                &mut release,
+                                dispatcher.as_deref(),
+                            ),
+                        )
+                        .await;
+                    if matches!(waited, DeferredWaitOutcome::NodeStopping) {
+                        deferred.settle_queue(
+                            queue_unit,
+                            false,
+                            Some(&RelayRefusal::ServiceLifetimeEnded.to_string()),
+                        );
+                        return;
+                    }
+                    continue;
+                }
                 FrontStep::Deliver {
                     services,
                     domain,
@@ -940,7 +1308,7 @@ async fn drain_deferred_queue(
                 &services,
                 &domain,
                 &relay,
-                &replaced_owner,
+                replaced_owner.as_ref(),
                 &batch,
                 &keepalive,
                 &mut changes,
@@ -1094,12 +1462,28 @@ impl RelayBoundaryServices {
     pub(in crate::runtime) fn begin_lost_owner_handoff(
         services: &Arc<Self>,
         units: &[(Unit, ClusterNodeName)],
-    ) -> LostOwnerHandoffGuard {
+    ) -> SwapHandoffGuard {
         DeferredOwnerDeliveries::arm_handoff(
             &services.deferred_owner_deliveries,
             services,
             services.deferred_services_epoch,
             units,
+        )
+    }
+
+    /// Arms planned-move handoff for `units` held closed by an active `OwnershipHandoff` gate
+    /// whose release signal(s) are `hold_releases`.
+    pub(in crate::runtime) fn begin_planned_move_handoff(
+        services: &Arc<Self>,
+        units: &[Unit],
+        hold_releases: Vec<PlannedHoldRelease>,
+    ) -> SwapHandoffGuard {
+        DeferredOwnerDeliveries::arm_planned_move_handoff(
+            &services.deferred_owner_deliveries,
+            services,
+            services.deferred_services_epoch,
+            units,
+            hold_releases,
         )
     }
 
@@ -1109,6 +1493,12 @@ impl RelayBoundaryServices {
         services
             .deferred_owner_deliveries
             .adopt_services(services, services.deferred_services_epoch);
+    }
+
+    /// Records that a succeeding swap published its updated execution on a standalone node that
+    /// does not install cluster owner routes via `replace_owner_routes`.
+    pub(in crate::runtime) fn notify_swap_published(&self) {
+        self.deferred_owner_deliveries.notify_routes_changed();
     }
 
     /// Defers `batch` into [`DeferredOwnerDeliveries`] if `unit` currently has an active
@@ -1134,6 +1524,34 @@ impl RelayBoundaryServices {
             relay,
             unit,
             owner,
+            batch,
+            self.transit_for_unit(unit),
+            held,
+        )
+    }
+
+    /// Defers `batch` into [`DeferredOwnerDeliveries`] if `unit` currently has an active
+    /// planned-move handoff (because an `OwnershipHandoff` gate closed this relay's producers gate
+    /// before the swap began).
+    pub(super) fn try_defer_for_planned_move(
+        &self,
+        domain: &DomainName,
+        relay: &RelayName,
+        unit: Unit,
+        batch: &RelayRecordBatch,
+    ) -> bool {
+        if !self
+            .deferred_owner_deliveries
+            .has_planned_move_handoff(unit)
+        {
+            return false;
+        }
+        let held = self.fanout.held_messages().wait_for_room(batch);
+        DeferredOwnerDeliveries::try_defer_planned_move(
+            &self.deferred_owner_deliveries,
+            domain,
+            relay,
+            unit,
             batch,
             self.transit_for_unit(unit),
             held,

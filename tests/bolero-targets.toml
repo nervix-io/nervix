@@ -1331,6 +1331,36 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/plexus/src/user/__fuzz__/user__secret__tests__bolero_create_user_password_redaction_never_leaks_and_maps_clean_spans/corpus"
+domain_version = 1
+features = []
+id = "plexus-user-password-redaction"
+invariant = "Grammar-driven password redaction over generated CREATE [IF NOT EXISTS] USER statements never exposes the password literal, never produces a runnable statement, omits the input from history, and maps non-secret spans cleanly."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-plexus"
+random_iterations = 256
+source = "crates/plexus/src/user/secret.rs"
+test = "user::secret::tests::bolero_create_user_password_redaction_never_leaks_and_maps_clean_spans"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/plexus/src/user/__fuzz__/user__secret__tests__bolero_malformed_password_fragments_never_leak_marker/corpus"
+domain_version = 1
+features = []
+id = "plexus-user-password-malformed"
+invariant = "Malformed, unfinished, escaped-quote, unquoted, and mistyped user password inputs protect the whole submission, never expose the password marker, omit the input from history, and block completion."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-plexus"
+random_iterations = 256
+source = "crates/plexus/src/user/secret.rs"
+test = "user::secret::tests::bolero_malformed_password_fragments_never_leak_marker"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/plexus/src/__fuzz__/canonical_round_trip_tests__bolero_statement_text_is_canonical_or_rejected/corpus"
 domain_version = 131
 features = []
@@ -2697,10 +2727,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/checkpoint-replication/src/__fuzz__/replication__tests__bolero_replica_progress_keeps_the_monotonic_quorum_contract/corpus"
-domain_version = 3
+domain_version = 4
 features = []
 id = "replica-progress"
-invariant = "Every replica's progress is the highest revision it reported, a count of replicas holding a revision never falls within one owner history, an offered revision keeps exactly one announcer while a replica that takes offers lacks it and was not offered it, each such replica is offered each revision once, a replica that said it is not ready in the run the member list names is offered nothing until a newer switch says it is ready or the list names another run, a switch counts once and never after a newer one of its run, a replica that takes offers again is offered the newest revision, and what a replica said goes on in a later owner history."
+invariant = "Every replica's progress is the highest revision it reported, a count of replicas holding a revision never falls within one owner history, each assigned ready lagging replica gets its own independent announcer without blocking or duplicating another, each revision is offered once unless undelivered or renewed, cancelling or undelivering releases the slot and offered revision, a replica that said it is not ready in the run the member list names is offered nothing until a newer switch says it is ready or the list names another run, a switch counts once and never after a newer one of its run, a replica that takes offers again is offered the newest revision, and retiring or advancing history cancels active announcers while preserving what each replica said."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-checkpoint-replication"

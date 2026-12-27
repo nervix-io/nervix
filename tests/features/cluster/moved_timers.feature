@@ -353,10 +353,11 @@ Feature: A result that falls due while its graph node moves to another server le
     And within "60s" Kafka consumer group "timers_{{test_id}}" next offset for topic "timers_{{test_id}}" partition 0 is "at least 4"
 
     Examples:
-      | moved          | mode                                                                                      | pause |
-      | REORDERER held | ACK PARALLEL MAX 16 BATCH TIMEOUT 100ms ACK TIMEOUT 15m RETRY POLICY BACKOFF 100ms MAX 1s | 1ms   |
-      | REORDERER held | ACK PARALLEL MAX 16 BATCH TIMEOUT 100ms ACK TIMEOUT 15m RETRY POLICY BACKOFF 100ms MAX 1s | 7s    |
-      | REORDERER held | NO ACK                                                                                    | 7s    |
+      | moved                        | mode                                                                                      | pause |
+      | REORDERER held               | ACK PARALLEL MAX 16 BATCH TIMEOUT 100ms ACK TIMEOUT 15m RETRY POLICY BACKOFF 100ms MAX 1s | 1ms   |
+      | REORDERER held               | ACK PARALLEL MAX 16 BATCH TIMEOUT 100ms ACK TIMEOUT 15m RETRY POLICY BACKOFF 100ms MAX 1s | 7s    |
+      | REORDERER held               | NO ACK                                                                                    | 7s    |
+      | REORDERER held, RELAY result | NO ACK                                                                                    | 7s    |
 
   # No payment ever comes, so every order waits its six seconds in vain and the correlator then sends
   # it to aside. The records a correlator holds stay behind on the former server like a reorderer's.
@@ -438,10 +439,11 @@ Feature: A result that falls due while its graph node moves to another server le
     And within "60s" Kafka consumer group "timers_{{test_id}}" next offset for topic "timers_{{test_id}}" partition 0 is "at least 4"
 
     Examples:
-      | moved              | mode                                                                                      | pause |
-      | CORRELATOR pairing | ACK PARALLEL MAX 16 BATCH TIMEOUT 100ms ACK TIMEOUT 15m RETRY POLICY BACKOFF 100ms MAX 1s | 1ms   |
-      | CORRELATOR pairing | ACK PARALLEL MAX 16 BATCH TIMEOUT 100ms ACK TIMEOUT 15m RETRY POLICY BACKOFF 100ms MAX 1s | 7s    |
-      | CORRELATOR pairing | NO ACK                                                                                    | 7s    |
+      | moved                           | mode                                                                                      | pause |
+      | CORRELATOR pairing              | ACK PARALLEL MAX 16 BATCH TIMEOUT 100ms ACK TIMEOUT 15m RETRY POLICY BACKOFF 100ms MAX 1s | 1ms   |
+      | CORRELATOR pairing              | ACK PARALLEL MAX 16 BATCH TIMEOUT 100ms ACK TIMEOUT 15m RETRY POLICY BACKOFF 100ms MAX 1s | 7s    |
+      | CORRELATOR pairing              | NO ACK                                                                                    | 7s    |
+      | CORRELATOR pairing, RELAY aside | NO ACK                                                                                    | 7s    |
 
   # The new junction completes the corridor of the colocation rule, so the change that creates it also
   # moves the window to node-1, where the other rule keeps the relays, and every server builds the

@@ -19,6 +19,7 @@ use nervix_primitives::{sync::StdArc, time::Instant};
 use tempfile::tempdir;
 
 use super::*;
+use crate::runtime::test_fixtures::attach_loopback_cluster_over;
 
 const REVISION: u64 = 3;
 
@@ -409,7 +410,9 @@ async fn an_announcer_without_replicas_hands_its_announcement_back() {
     runtime.inner.state_replication_tasks.close();
     runtime.inner.state_replication_tasks.wait().await;
     assert!(
-        replication.offer(2).is_some(),
+        !replication
+            .offer(2, || BTreeSet::from([named("node-2")]))
+            .is_empty(),
         "the next offer starts another announcer"
     );
 }
@@ -432,7 +435,9 @@ async fn an_announcer_of_a_stopping_runtime_ends() {
     runtime.announce_checkpoint(&kafka, replication, 1);
     runtime.inner.state_replication_tasks.wait().await;
     assert!(
-        replication.offer(2).is_some(),
+        !replication
+            .offer(2, || BTreeSet::from([named("node-2")]))
+            .is_empty(),
         "an announcer that ended with its runtime hands its announcement back"
     );
 }
@@ -466,7 +471,7 @@ async fn runtime_shutdown_cancels_an_in_flight_checkpoint_announcement() {
         },
     );
     let state = runtime
-        .replicated_kafka_offset_state(kafka.clone(), Some(local), vec![replica], 0, None)
+        .replicated_kafka_offset_state(kafka.clone(), Some(local), vec![replica.clone()], 0, None)
         .assured("the current offset state installs");
     let replication = state.persistence.read().replication();
     let route = runtime
@@ -475,13 +480,12 @@ async fn runtime_shutdown_cancels_an_in_flight_checkpoint_announcement() {
         .resolve(&kafka)
         .assured("the installed state publishes its announcement route");
     let announcer = route
-        .offer(replication, 1)
+        .offer(replication, 1, || BTreeSet::from([replica.clone()]))
+        .pop()
         .assured("the first checkpoint starts an announcer");
     let announcing_runtime = runtime.clone();
     let mut announcing = Box::pin(async move {
-        announcing_runtime
-            .offer_to_lagging_replicas(route, announcer)
-            .await;
+        announcing_runtime.offer_to_replica(route, announcer).await;
     });
     assert!(
         announcing.as_mut().now_or_never().is_none(),
@@ -497,7 +501,9 @@ async fn runtime_shutdown_cancels_an_in_flight_checkpoint_announcement() {
         "terminal teardown cancels the pending offer without waiting for its dispatch deadline"
     );
     assert!(
-        replication.offer(2).is_some(),
+        !replication
+            .offer(2, || BTreeSet::from([replica]))
+            .is_empty(),
         "cancelling the task returns its announcement to the retained state"
     );
 }
@@ -895,4 +901,233 @@ async fn a_replica_task_restores_the_stored_branch_lifecycle_only_while_it_holds
         Some(6),
         "the stored lifecycle never replaces one the replica already holds"
     );
+}
+
+/// Two replicas are assigned: `node-2` is on the member list with no listener at its endpoint, and
+/// `node-3` is healthy and connected over a real loopback transport. Offers to `node-3` must arrive
+/// without waiting for `node-2`.
+#[nervix_primitives::test]
+async fn a_healthy_replica_hears_every_new_copy_while_another_replica_has_no_listener() {
+    use crate::application::test_fixtures::{TestCertificateAuthority, test_teardown_ceiling};
+
+    let authority = TestCertificateAuthority::generate();
+    let owner = named::<ClusterNodeName>("node-1");
+    let blocked = named::<ClusterNodeName>("node-2");
+    let healthy = named::<ClusterNodeName>("node-3");
+
+    let owner_transport = authority.interconnect("test", &owner).await;
+    let (healthy_transport, mut received) =
+        authority.receiving_interconnect("test", &healthy).await;
+    // Claim an ephemeral port and immediately drop the listener so `blocked` has a registered
+    // endpoint that never answers while membership still lists it as live.
+    let dead_listener = nervix_primitives::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("ephemeral port binds");
+    let dead_addr = dead_listener.local_addr().expect("local addr reads");
+    drop(dead_listener);
+
+    owner_transport.register_outbound_target(blocked.clone(), dead_addr.into());
+    owner_transport
+        .register_outbound_target(healthy.clone(), healthy_transport.local_addr().into());
+    owner_transport.replace_live_nodes(&BTreeSet::from([
+        owner.clone(),
+        blocked.clone(),
+        healthy.clone(),
+    ]));
+
+    let runtime = Runtime::default();
+    attach_loopback_cluster_over(&runtime, &owner, owner_transport.clone()).await;
+
+    let relay = placement(
+        RuntimeState::MaterializedRelay { schema: schema() },
+        ModelKind::Relay,
+        "latest_orders",
+        None,
+    );
+    runtime.publish_state_assignment(
+        relay.entity(),
+        ScheduledStateAssignment {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
+            identity: ScheduledStateIdentity {
+                inferencer_model: None,
+                schema_fingerprint: schema(),
+                wasm_state_generations: None,
+            },
+            checkpoint_owners: Some(CheckpointOwners {
+                primary: Some(owner.clone()),
+                executors: BTreeSet::from([owner.clone()]),
+                replicas: BTreeSet::from([blocked.clone(), healthy.clone()]),
+            }),
+        },
+    );
+    let state = runtime.replicated_materialized_stream_state(
+        relay.clone(),
+        StdArc::new(arrow_schema::Schema::empty()),
+        None,
+        Vec::new(),
+        None,
+    );
+    let replication = state.persistence.read().replication();
+
+    for expected_lsm in [1_u64, 2_u64] {
+        runtime.announce_checkpoint(&relay, replication, expected_lsm);
+        let frame = nervix_primitives::time::timeout(Duration::from_secs(5), received.recv())
+            .await
+            .expect("the healthy replica hears each new copy without waiting on the blocked one")
+            .expect("the healthy transport stays open");
+        let Envelope::Control(nervix_interconnect::ControlEnvelope::StateCheckpointAvailable(
+            offered,
+        )) = frame.envelope
+        else {
+            panic!("expected a checkpoint offer, got {:?}", frame.envelope);
+        };
+        assert_eq!(offered.checkpoint.lsm(), expected_lsm);
+    }
+
+    runtime.shutdown().await;
+    healthy_transport.shutdown(test_teardown_ceiling()).await;
+    owner_transport.shutdown(test_teardown_ceiling()).await;
+}
+
+/// Offering many revisions while a replica is absent from membership must keep at most one task
+/// waiting for its return, and that task must end as soon as the schedule stops naming the replica.
+#[nervix_primitives::test]
+async fn many_copies_for_an_absent_replica_leave_one_waiting_task_that_ends_when_unassigned() {
+    use crate::application::test_fixtures::{TestCertificateAuthority, test_teardown_ceiling};
+
+    let authority = TestCertificateAuthority::generate();
+    let owner = named::<ClusterNodeName>("node-1");
+    let absent = named::<ClusterNodeName>("node-2");
+    let owner_transport = authority.interconnect("test", &owner).await;
+    owner_transport.replace_live_nodes(&BTreeSet::from([owner.clone()]));
+
+    let runtime = Runtime::default();
+    attach_loopback_cluster_over(&runtime, &owner, owner_transport.clone()).await;
+    let baseline_tasks = runtime.inner.state_replication_tasks.tracker.len();
+
+    let relay = placement(
+        RuntimeState::MaterializedRelay { schema: schema() },
+        ModelKind::Relay,
+        "latest_orders",
+        None,
+    );
+    let publish_replicas = |replicas: BTreeSet<ClusterNodeName>| {
+        runtime.publish_state_assignment(
+            relay.entity(),
+            ScheduledStateAssignment {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
+                identity: ScheduledStateIdentity {
+                    inferencer_model: None,
+                    schema_fingerprint: schema(),
+                    wasm_state_generations: None,
+                },
+                checkpoint_owners: Some(CheckpointOwners {
+                    primary: Some(owner.clone()),
+                    executors: BTreeSet::from([owner.clone()]),
+                    replicas,
+                }),
+            },
+        );
+    };
+    publish_replicas(BTreeSet::from([absent.clone()]));
+    let state = runtime.replicated_materialized_stream_state(
+        relay.clone(),
+        StdArc::new(arrow_schema::Schema::empty()),
+        None,
+        Vec::new(),
+        None,
+    );
+    let replication = state.persistence.read().replication();
+
+    for lsm in 1..=20_u64 {
+        runtime.announce_checkpoint(&relay, replication, lsm);
+        nervix_primitives::task::yield_now().await;
+    }
+    nervix_primitives::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        runtime.inner.state_replication_tasks.tracker.len(),
+        baseline_tasks + 1,
+        "twenty missed copies for an absent replica must leave exactly one return-wait task"
+    );
+
+    // Dropping the absent replica from the schedule ends its wait without waiting for shutdown.
+    publish_replicas(BTreeSet::new());
+    nervix_primitives::time::timeout(Duration::from_secs(5), async {
+        while runtime.inner.state_replication_tasks.tracker.len() != baseline_tasks {
+            nervix_primitives::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the return-wait task ends once the schedule stops naming the replica");
+
+    runtime.shutdown().await;
+    owner_transport.shutdown(test_teardown_ceiling()).await;
+}
+
+/// Many changed-branch publications while a replica is absent must leave at most one return-wait
+/// task, which ends when the schedule drops the replica.
+#[nervix_primitives::test]
+async fn many_changed_branch_offers_for_an_absent_replica_leave_one_waiting_task_that_ends_when_unassigned()
+ {
+    use crate::application::test_fixtures::{TestCertificateAuthority, test_teardown_ceiling};
+
+    let authority = TestCertificateAuthority::generate();
+    let owner = named::<ClusterNodeName>("node-1");
+    let absent = named::<ClusterNodeName>("node-2");
+    let owner_transport = authority.interconnect("test", &owner).await;
+    owner_transport.replace_live_nodes(&BTreeSet::from([owner.clone()]));
+
+    let runtime = Runtime::default();
+    attach_loopback_cluster_over(&runtime, &owner, owner_transport.clone()).await;
+    let baseline_tasks = runtime.inner.state_replication_tasks.tracker.len();
+
+    let branch_lru = placement(
+        RuntimeState::BranchLru { schema: schema() },
+        ModelKind::Deduplicator,
+        "dedup_orders",
+        None,
+    );
+    let publish_replicas = |replicas: BTreeSet<ClusterNodeName>| {
+        runtime.publish_state_assignment(
+            branch_lru.entity(),
+            ScheduledStateAssignment {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
+                identity: ScheduledStateIdentity {
+                    inferencer_model: None,
+                    schema_fingerprint: schema(),
+                    wasm_state_generations: None,
+                },
+                checkpoint_owners: Some(CheckpointOwners {
+                    primary: Some(owner.clone()),
+                    executors: BTreeSet::from([owner.clone()]),
+                    replicas,
+                }),
+            },
+        );
+    };
+    publish_replicas(BTreeSet::from([absent.clone()]));
+    let lifecycle = runtime.replicated_branch_lifecycle(&branch_lru);
+
+    for _ in 0..20 {
+        runtime.offer_changed_branches_to(&absent, &branch_lru, &lifecycle);
+        nervix_primitives::task::yield_now().await;
+    }
+    nervix_primitives::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        runtime.inner.state_replication_tasks.tracker.len(),
+        baseline_tasks + 1,
+        "twenty changed-branch publications for an absent replica must leave one return-wait task"
+    );
+
+    publish_replicas(BTreeSet::new());
+    nervix_primitives::time::timeout(Duration::from_secs(5), async {
+        while runtime.inner.state_replication_tasks.tracker.len() != baseline_tasks {
+            nervix_primitives::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the changed-branch return-wait task ends once the schedule stops naming the replica");
+
+    runtime.shutdown().await;
+    owner_transport.shutdown(test_teardown_ceiling()).await;
 }
