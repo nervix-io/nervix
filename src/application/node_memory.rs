@@ -415,13 +415,11 @@ mod tests {
     use std::{collections::VecDeque, fs, iter::Peekable, slice};
 
     use meticulous::ResultExt as _;
-    use nervix_execution::Executor;
     use nervix_models::{
         ClusterNodeIncarnation, ControlGroup, ControlGroupHierarchy, GpuDevices, GpuPartitionUuid,
         HeldMemoryHolder, HeldMemoryLine, HeldMemoryReport, MemoryFigure, PropertyText, Timestamp,
         UndetectedReason, UnmeasuredReason,
     };
-    use nervix_primitives::{runtime::Builder, sync::oneshot, task};
 
     use super::*;
     use crate::capacity::{ControlGroupFiles, HostRam, SuppliedHostMemory};
@@ -1015,8 +1013,12 @@ mod tests {
         assert_eq!(second.room().bytes, 4_096 - (2_048 - 512));
     }
 
+    #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
     #[test]
     fn a_node_whose_blocking_threads_are_all_taken_still_gives_its_own_figures() {
+        use nervix_execution::Executor;
+        use nervix_primitives::{runtime::Builder, sync::oneshot, task};
+
         let runtime = Builder::new_current_thread()
             .max_blocking_threads(1)
             .enable_all()

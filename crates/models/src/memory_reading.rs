@@ -171,9 +171,17 @@ impl ControlGroupMemory {
         let limit = self.limit_bytes.value()?;
         let used = self.used_bytes.value()?;
         let cache = self.file_cache_bytes.value().copied().unwrap_or(0);
-        // Both clamp by meaning. The kernel's counters move between two reads, so the cache can
-        // exceed the usage read before it, and a group can stand above a limit just lowered.
-        Some(limit.saturating_sub(used.saturating_sub(cache)))
+        let used_beside_the_cache = nervix_primitives::expect_lint!(
+            nervix::clamped_arithmetic,
+            "the kernel's counters move between two reads, so the file cache can exceed the usage \
+             read before it, and then nothing beside the cache is in use",
+            used.saturating_sub(cache)
+        );
+        Some(nervix_primitives::expect_lint!(
+            nervix::clamped_arithmetic,
+            "a group can stand above a limit that was just lowered, which leaves no room",
+            limit.saturating_sub(used_beside_the_cache)
+        ))
     }
 }
 
@@ -297,11 +305,15 @@ pub struct NodeMemoryReading {
 
 impl NodeMemoryReading {
     /// What the node's graphs may still take of Data. The extras never count: they are there for
-    /// work that is finishing, which can hold more than Data, so the difference clamps at zero.
+    /// work that is finishing, which can hold more than Data.
     pub fn data_room_bytes(&self) -> u64 {
-        self.data_limit_bytes
-            .get()
-            .saturating_sub(self.held.total_bytes)
+        nervix_primitives::expect_lint!(
+            nervix::clamped_arithmetic,
+            "work that is finishing can take the total above Data, which leaves no room there",
+            self.data_limit_bytes
+                .get()
+                .saturating_sub(self.held.total_bytes)
+        )
     }
 
     /// The smallest room that a known bound leaves, which bound that is, and every figure that is

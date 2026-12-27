@@ -230,6 +230,12 @@ impl SharedBlockingPool {
         self.outstanding.load(Ordering::Relaxed)
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "invokes its caller's one job on a shared blocking thread, \
+                                   whose effects the caller's contract states, and only counts \
+                                   the job around it")
+    )]
     fn spawn<T: Send + 'static>(&self, job: impl FnOnce() -> T + Send + 'static) -> JoinHandle<T> {
         let outstanding = OutstandingJob::count(&self.outstanding);
         let job = move || {
