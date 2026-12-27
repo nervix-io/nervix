@@ -1819,7 +1819,7 @@ impl RuntimeIngestorHost {
             .allowance
             .as_mut()
             .verified("allowance was checked above")
-            .split_batch(costs, &metadata, actual_utc_now)
+            .split_batch(costs, &metadata, actual_utc_now())
             .change_context(IngestorIntakeError::RateLimit)?;
         let consumed = split.prefix_len();
         let pause_until = split.returned.map(|suffix| suffix.pause);
@@ -1892,7 +1892,7 @@ impl RuntimeIngestorHost {
             .allowance
             .as_mut()
             .verified("allowance was checked above")
-            .split_batch(costs, &metadata, actual_utc_now)
+            .split_batch(costs, &metadata, actual_utc_now())
             .change_context(IngestorIntakeError::RateLimit)?;
         let consumed = split.prefix_len();
         let pause_until = split.returned.map(|suffix| suffix.pause);

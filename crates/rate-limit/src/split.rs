@@ -81,6 +81,13 @@ impl<S, P> SplitRead<S, P> {
 ///
 /// Once `judge` returns [`ReadMessageVerdict::Paused`], `judge` is not called for any later index,
 /// so nothing after the first `PAUSE` refusal is judged, charged, accepted or skipped.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "the caller supplies pure synchronous verdict and collection callbacks; local \
+                  closure bodies remain analyzed"
+    )
+)]
 pub fn split_read_into<S, P, E>(
     count: usize,
     mut judge: impl FnMut(usize) -> Result<ReadMessageVerdict<S, P>, E>,

@@ -486,7 +486,7 @@ impl UnitAllowance {
         &mut self,
         costs: Vec<PayloadCost>,
         metadata: &[IngestMetadataRow<'_>],
-        mut occurred_at: impl FnMut() -> Timestamp,
+        occurred_at: Timestamp,
     ) -> Result<SplitRead<RateLimitRejection, Instant>, Report<AllowanceError>> {
         let mut costs = costs.into_iter();
         split_read(metadata.len(), |index| {
@@ -499,7 +499,7 @@ impl UnitAllowance {
             match self.admit(cost)? {
                 AllowanceDecision::Admitted => Ok(ReadMessageVerdict::Accepted),
                 AllowanceDecision::Rejected { clause, cause } => {
-                    let rejection = RateLimitRejection::new(clause, cause, row, occurred_at());
+                    let rejection = RateLimitRejection::new(clause, cause, row, occurred_at);
                     if matches!(rejection.cause, RateLimitRejectionCause::Throttled { .. }) {
                         Ok(ReadMessageVerdict::Skipped(rejection))
                     } else {
