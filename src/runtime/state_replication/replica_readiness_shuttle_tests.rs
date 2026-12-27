@@ -141,7 +141,10 @@ impl Pair {
 
     /// The owner has a newer copy, and offers it to its replica.
     fn offer(self: &StdArc<Self>, revision: u64) {
-        for announcer in self.replication.offer(revision, || BTreeSet::from([replica()])) {
+        for announcer in self
+            .replication
+            .offer(revision, || BTreeSet::from([replica()]))
+        {
             self.announce(announcer);
         }
     }

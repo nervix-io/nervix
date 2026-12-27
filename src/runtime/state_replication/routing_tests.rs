@@ -391,7 +391,9 @@ fn retained_routes_end_before_replacement_and_never_attach_to_the_successor() {
     );
     assert!(
         !current
-            .offer(successor.replication(), 3, || BTreeSet::from([peer.clone()]))
+            .offer(successor.replication(), 3, || BTreeSet::from(
+                [peer.clone()]
+            ))
             .is_empty()
     );
     assert_eq!(

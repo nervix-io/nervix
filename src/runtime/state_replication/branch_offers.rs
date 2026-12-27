@@ -18,8 +18,7 @@ use nervix_primitives::sync::blocking::Mutex;
 
 use super::*;
 use crate::runtime::{
-    branch_checkpoint_catalog::BranchCheckpointCatalog,
-    remote_dispatch::RemoteDispatchError,
+    branch_checkpoint_catalog::BranchCheckpointCatalog, remote_dispatch::RemoteDispatchError,
     state_replication::checkpoint_announcement::wait_until_unassigned,
 };
 
@@ -118,8 +117,8 @@ impl BranchOfferLedger {
     /// `take_pending` sees `pending == true` and re-reads rather than exiting.
     #[cfg_attr(
         nervix_lint,
-        nervix::dispatch(reason = "the caller supplies the synchronous offer snapshot, transport \
-                                   send, assignment wait and return wait")
+        nervix::dispatch(reason = "the caller supplies the synchronous offer snapshot, \
+                                   transport send, assignment wait and return wait")
     )]
     pub(super) async fn deliver_until_settled<Offer, Sent, Unassigned, Returned>(
         ledger: &Arc<Self>,
@@ -399,73 +398,73 @@ impl Runtime {
             let result = BranchOfferLedger::deliver_until_settled(
                 &ledger,
                 &replica,
-                    &ended,
-                    &route_ended,
-                    || runtime.inner.state_replication_tasks.is_closed(),
-                    || {
-                        let dispatcher = runtime.inner.remote_dispatcher.load_full()?;
-                        if !route.offers_to(dispatcher.local_node_id(), &replica) {
-                            return None;
-                        }
-                        let state = route.state()?;
-                        let ReplicatedState::BranchLru(lifecycle) = state.as_ref() else {
-                            return None;
-                        };
-                        if !lifecycle.replication().is_replica_ready(&replica) {
-                            return None;
-                        }
-                        let changed = Self::changed_branches_offer(route.placement(), lifecycle);
-                        Some((dispatcher, changed))
-                    },
-                    |(dispatcher, changed)| {
-                        let replica = replica.clone();
-                        async move {
-                            dispatcher
-                                .dispatch(
-                                    &replica,
-                                    Envelope::Control(
-                                        nervix_interconnect::ControlEnvelope::BranchCheckpointsChanged(
-                                            changed,
-                                        ),
-                                    ),
-                                )
-                                .await
-                        }
-                    },
-                    || {
-                        let route = Arc::clone(&route);
-                        let replica = replica.clone();
-                        let dispatcher = runtime.inner.remote_dispatcher.load_full();
-                        let publications = runtime.state_assignment_publications();
-                        async move {
-                            let Some(dispatcher) = dispatcher else {
-                                return;
-                            };
-                            let mut assignments = assignment_watch::AssignmentWatch::new(
-                                route.assignment(),
-                                publications,
-                            );
-                            wait_until_unassigned(
-                                &route,
-                                dispatcher.local_node_id(),
+                &ended,
+                &route_ended,
+                || runtime.inner.state_replication_tasks.is_closed(),
+                || {
+                    let dispatcher = runtime.inner.remote_dispatcher.load_full()?;
+                    if !route.offers_to(dispatcher.local_node_id(), &replica) {
+                        return None;
+                    }
+                    let state = route.state()?;
+                    let ReplicatedState::BranchLru(lifecycle) = state.as_ref() else {
+                        return None;
+                    };
+                    if !lifecycle.replication().is_replica_ready(&replica) {
+                        return None;
+                    }
+                    let changed = Self::changed_branches_offer(route.placement(), lifecycle);
+                    Some((dispatcher, changed))
+                },
+                |(dispatcher, changed)| {
+                    let replica = replica.clone();
+                    async move {
+                        dispatcher
+                            .dispatch(
                                 &replica,
-                                &mut assignments,
+                                Envelope::Control(
+                                    nervix_interconnect::ControlEnvelope::BranchCheckpointsChanged(
+                                        changed,
+                                    ),
+                                ),
                             )
-                            .await;
-                        }
-                    },
-                    || {
-                        let replica = replica.clone();
-                        let dispatcher = runtime.inner.remote_dispatcher.load_full();
-                        async move {
-                            let Some(dispatcher) = dispatcher else {
-                                return;
-                            };
-                            dispatcher.target_returned(&replica).await;
-                        }
-                    },
-                )
-                .await;
+                            .await
+                    }
+                },
+                || {
+                    let route = Arc::clone(&route);
+                    let replica = replica.clone();
+                    let dispatcher = runtime.inner.remote_dispatcher.load_full();
+                    let publications = runtime.state_assignment_publications();
+                    async move {
+                        let Some(dispatcher) = dispatcher else {
+                            return;
+                        };
+                        let mut assignments = assignment_watch::AssignmentWatch::new(
+                            route.assignment(),
+                            publications,
+                        );
+                        wait_until_unassigned(
+                            &route,
+                            dispatcher.local_node_id(),
+                            &replica,
+                            &mut assignments,
+                        )
+                        .await;
+                    }
+                },
+                || {
+                    let replica = replica.clone();
+                    let dispatcher = runtime.inner.remote_dispatcher.load_full();
+                    async move {
+                        let Some(dispatcher) = dispatcher else {
+                            return;
+                        };
+                        dispatcher.target_returned(&replica).await;
+                    }
+                },
+            )
+            .await;
             if let Err(error) = result {
                 warn!(
                     destination = %replica,

@@ -411,7 +411,11 @@ fn a_new_copy_send_end_return_and_schedule_change() {
             max_in_flight.load(Ordering::SeqCst) <= 1,
             "at most one offer send or return wait runs for a replica at a time"
         );
-        assert_eq!(active.load(Ordering::SeqCst), 0, "no announcer task left behind");
+        assert_eq!(
+            active.load(Ordering::SeqCst),
+            0,
+            "no announcer task left behind"
+        );
         assert_eq!(
             replication.with_progress(|progress| progress.held(&replica())),
             Some(2),
@@ -580,7 +584,9 @@ fn close_racing_checkpoint_dispatch() {
             tasks.wait().await;
             announcing.await.assured(MODEL_TASK_JOINS);
             assert!(
-                !replication.offer(2, || BTreeSet::from([replica()])).is_empty(),
+                !replication
+                    .offer(2, || BTreeSet::from([replica()]))
+                    .is_empty(),
                 "cancelling a pending dispatch releases the exact announcer it retained"
             );
         }

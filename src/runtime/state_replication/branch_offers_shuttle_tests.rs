@@ -215,7 +215,11 @@ fn changed_branch_offers_across_return_and_schedule_change() {
             max_in_flight.load(Ordering::SeqCst) <= 1,
             "at most one changed-branch send or return wait runs per replica at a time"
         );
-        assert_eq!(active.load(Ordering::SeqCst), 0, "no worker task left behind");
+        assert_eq!(
+            active.load(Ordering::SeqCst),
+            0,
+            "no worker task left behind"
+        );
         assert_eq!(
             delivered_seq.load(Ordering::SeqCst),
             2,

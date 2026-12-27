@@ -541,10 +541,11 @@ fn whole_nodes_offer_copies_again_to_a_replica_that_was_ready_while_its_owner_wa
 #[test]
 fn whole_nodes_offer_copies_to_a_healthy_replica_while_another_replica_is_cut_off() {
     Scenario {
-        name: "an owner keeps offering copies to a healthy replica while another replica is cut off",
-        fault_plan: "run a materialized relay on one follower with two replicas, cut only the link \
-                     between the owner and the other follower while the leader reaches both so \
-                     membership keeps every node live, write newer rows, crash the owner, and \
+        name: "an owner keeps offering copies to a healthy replica while another replica is cut \
+               off",
+        fault_plan: "run a materialized relay on one follower with two replicas, cut only the \
+                     link between the owner and the other follower while the leader reaches both \
+                     so membership keeps every node live, write newer rows, crash the owner, and \
                      require the healthy replica to take over with every newest row",
         seeds: &[41],
     }

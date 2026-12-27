@@ -77,17 +77,18 @@ fn has_owner_and_replicas(fields: &[&str], owner: &str, replicas: &[&str]) -> bo
 }
 
 fn has_surviving_owner(fields: &[&str], lost_owner: &str) -> bool {
-    let Some(owner) = fields
-        .iter()
-        .find_map(|field| field.strip_prefix("owner="))
-    else {
+    let Some(owner) = fields.iter().find_map(|field| field.strip_prefix("owner=")) else {
         return false;
     };
     !owner.is_empty() && owner != "-" && owner != lost_owner
 }
 
 async fn read_materialized_values(session: &Client) -> io::Result<BTreeMap<String, i64>> {
-    let outcome = command(session, "SHOW RELAY tenant_state MATERIALIZED STATE record;").await?;
+    let outcome = command(
+        session,
+        "SHOW RELAY tenant_state MATERIALIZED STATE record;",
+    )
+    .await?;
     let Some(state) = outcome.state else {
         return Err(io::Error::other(
             "SHOW RELAY tenant_state MATERIALIZED STATE returned no state payload",
@@ -133,8 +134,7 @@ pub(super) async fn blocked_replica_plan(
 ) -> io::Result<()> {
     let healthy = host_name(leader)?;
     let mut followers = NODES.into_iter().filter(|name| *name != healthy);
-    let (Some(blocked), Some(owner), None) =
-        (followers.next(), followers.next(), followers.next())
+    let (Some(blocked), Some(owner), None) = (followers.next(), followers.next(), followers.next())
     else {
         return Err(io::Error::other(format!(
             "the leader {leader} is not one of the three simulated nodes"

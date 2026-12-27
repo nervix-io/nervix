@@ -916,7 +916,8 @@ async fn a_healthy_replica_hears_every_new_copy_while_another_replica_has_no_lis
     let healthy = named::<ClusterNodeName>("node-3");
 
     let owner_transport = authority.interconnect("test", &owner).await;
-    let (healthy_transport, mut received) = authority.receiving_interconnect("test", &healthy).await;
+    let (healthy_transport, mut received) =
+        authority.receiving_interconnect("test", &healthy).await;
     // Claim an ephemeral port and immediately drop the listener so `blocked` has a registered
     // endpoint that never answers while membership still lists it as live.
     let dead_listener = nervix_primitives::net::TcpListener::bind("127.0.0.1:0")
@@ -926,7 +927,8 @@ async fn a_healthy_replica_hears_every_new_copy_while_another_replica_has_no_lis
     drop(dead_listener);
 
     owner_transport.register_outbound_target(blocked.clone(), dead_addr.into());
-    owner_transport.register_outbound_target(healthy.clone(), healthy_transport.local_addr().into());
+    owner_transport
+        .register_outbound_target(healthy.clone(), healthy_transport.local_addr().into());
     owner_transport.replace_live_nodes(&BTreeSet::from([
         owner.clone(),
         blocked.clone(),
@@ -1066,7 +1068,7 @@ async fn many_copies_for_an_absent_replica_leave_one_waiting_task_that_ends_when
 /// task, which ends when the schedule drops the replica.
 #[nervix_primitives::test]
 async fn many_changed_branch_offers_for_an_absent_replica_leave_one_waiting_task_that_ends_when_unassigned()
-{
+ {
     use crate::application::test_fixtures::{TestCertificateAuthority, test_teardown_ceiling};
 
     let authority = TestCertificateAuthority::generate();

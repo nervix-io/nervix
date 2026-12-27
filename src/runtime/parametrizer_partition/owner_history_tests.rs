@@ -330,7 +330,10 @@ async fn a_partitions_registry_is_offered_again_as_its_owner_goes_on_in_a_later_
         .expect("the node offered the registry in the later history");
     assert_eq!(announcer.replica(), &replica);
     assert_eq!(announcer.lineage(), Some(LATER_HISTORY));
-    assert_eq!(announcer.next(|| true), AnnouncerStep::Offer { revision: held.lsm });
+    assert_eq!(
+        announcer.next(|| true),
+        AnnouncerStep::Offer { revision: held.lsm }
+    );
 }
 
 /// A new partition epoch leaves the service of the epoch before in place, for the entry points that

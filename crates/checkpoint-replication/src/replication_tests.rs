@@ -51,10 +51,7 @@ fn a_new_owner_history_discards_high_old_progress_and_late_acknowledgements() {
         replication.with_progress(|progress| progress.held(&replica)),
         Some(50)
     );
-    let former_announcer = take_for(
-        replication.offer(51, || nodes(&["node-2"])),
-        "node-2",
-    );
+    let former_announcer = take_for(replication.offer(51, || nodes(&["node-2"])), "node-2");
     assert!(!former_announcer.ended().is_cancelled());
 
     replication.set_lineage(current);
@@ -67,13 +64,13 @@ fn a_new_owner_history_discards_high_old_progress_and_late_acknowledgements() {
         replication.with_progress(|progress| progress.held(&replica)),
         None
     );
-    let mut announcer = take_for(
-        replication.offer(2, || nodes(&["node-2"])),
-        "node-2",
-    );
+    let mut announcer = take_for(replication.offer(2, || nodes(&["node-2"])), "node-2");
     drop(former_announcer);
     assert_eq!(announcer.lineage(), Some(current));
-    assert_eq!(announcer.next(|| true), AnnouncerStep::Offer { revision: 2 });
+    assert_eq!(
+        announcer.next(|| true),
+        AnnouncerStep::Offer { revision: 2 }
+    );
     replication.record_in_line(&replica, CheckpointRevision::new(current, 2));
     assert_eq!(
         replication.with_progress(|progress| progress.held(&replica)),
@@ -100,7 +97,10 @@ fn an_earlier_owner_history_leaves_the_later_ones_offers_and_progress_in_place()
         replication.with_progress(|progress| progress.held(&node("node-3"))),
         Some(2)
     );
-    assert_eq!(announcer.next(|| true), AnnouncerStep::Offer { revision: 2 });
+    assert_eq!(
+        announcer.next(|| true),
+        AnnouncerStep::Offer { revision: 2 }
+    );
 }
 
 #[test]
@@ -148,7 +148,10 @@ fn a_revision_is_offered_to_each_replica_once() {
     let replication = CheckpointReplication::new();
     let replicas = nodes(&["node-2", "node-3"]);
     for mut announcer in replication.offer(3, || replicas.clone()) {
-        assert_eq!(announcer.next(|| true), AnnouncerStep::Offer { revision: 3 });
+        assert_eq!(
+            announcer.next(|| true),
+            AnnouncerStep::Offer { revision: 3 }
+        );
         announcer.delivered();
         assert_eq!(
             announcer.next(|| true),
@@ -163,18 +166,21 @@ fn a_revision_is_offered_to_each_replica_once() {
     let next = replication.offer(4, || replicas.clone());
     assert_eq!(next.len(), 2);
     for mut announcer in next {
-        assert_eq!(announcer.next(|| true), AnnouncerStep::Offer { revision: 4 });
+        assert_eq!(
+            announcer.next(|| true),
+            AnnouncerStep::Offer { revision: 4 }
+        );
     }
 }
 
 #[test]
 fn an_undelivered_offer_clears_offered_so_the_next_step_offers_again() {
     let replication = CheckpointReplication::new();
-    let mut announcer = take_for(
-        replication.offer(3, || nodes(&["node-2"])),
-        "node-2",
+    let mut announcer = take_for(replication.offer(3, || nodes(&["node-2"])), "node-2");
+    assert_eq!(
+        announcer.next(|| true),
+        AnnouncerStep::Offer { revision: 3 }
     );
-    assert_eq!(announcer.next(|| true), AnnouncerStep::Offer { revision: 3 });
     announcer.undelivered();
     assert_eq!(
         announcer.next(|| true),
@@ -193,7 +199,10 @@ fn a_replica_that_is_not_ready_is_offered_nothing_until_it_is_ready_again() {
     let announcers = replication.offer(3, || replicas.clone());
     assert_eq!(announcers.len(), 1);
     let mut announcer = take_for(announcers, "node-3");
-    assert_eq!(announcer.next(|| true), AnnouncerStep::Offer { revision: 3 });
+    assert_eq!(
+        announcer.next(|| true),
+        AnnouncerStep::Offer { revision: 3 }
+    );
     announcer.delivered();
     assert_eq!(announcer.next(|| true), AnnouncerStep::Finished);
     assert_eq!(
@@ -219,7 +228,10 @@ fn a_late_switch_never_overrides_a_newer_one() {
     let replication = CheckpointReplication::new();
     let replicas = nodes(&["node-2"]);
     let mut announcer = take_for(replication.offer(1, || replicas.clone()), "node-2");
-    assert_eq!(announcer.next(|| true), AnnouncerStep::Offer { revision: 1 });
+    assert_eq!(
+        announcer.next(|| true),
+        AnnouncerStep::Offer { revision: 1 }
+    );
     announcer.delivered();
     assert_eq!(announcer.next(|| true), AnnouncerStep::Finished);
     drop(announcer);
@@ -333,7 +345,10 @@ fn what_a_replica_said_goes_on_in_a_later_owner_history() {
     let announcers = replication.offer(1, || replicas.clone());
     assert_eq!(announcers.len(), 1);
     let mut announcer = take_for(announcers, "node-3");
-    assert_eq!(announcer.next(|| true), AnnouncerStep::Offer { revision: 1 });
+    assert_eq!(
+        announcer.next(|| true),
+        AnnouncerStep::Offer { revision: 1 }
+    );
 }
 
 #[test]
@@ -356,7 +371,10 @@ fn offer_again_and_offer_again_at_respect_readiness_and_raise_newest() {
     let replication = CheckpointReplication::new();
     let replicas = nodes(&["node-2"]);
     let mut announcer = take_for(replication.offer(3, || replicas.clone()), "node-2");
-    assert_eq!(announcer.next(|| true), AnnouncerStep::Offer { revision: 3 });
+    assert_eq!(
+        announcer.next(|| true),
+        AnnouncerStep::Offer { revision: 3 }
+    );
     announcer.delivered();
     assert_eq!(announcer.next(|| true), AnnouncerStep::Finished);
     drop(announcer);
@@ -426,17 +444,14 @@ fn a_placement_without_replicas_records_newest_and_starts_no_announcer() {
 #[test]
 fn a_cancelled_announcer_hands_its_slot_and_undelivered_offer_back() {
     let replication = CheckpointReplication::new();
-    let mut announcer = take_for(
-        replication.offer(1, || nodes(&["node-2"])),
-        "node-2",
+    let mut announcer = take_for(replication.offer(1, || nodes(&["node-2"])), "node-2");
+    assert_eq!(
+        announcer.next(|| true),
+        AnnouncerStep::Offer { revision: 1 }
     );
-    assert_eq!(announcer.next(|| true), AnnouncerStep::Offer { revision: 1 });
     // Dropping before calling delivered() cancels the in-flight send.
     drop(announcer);
-    let mut successor = take_for(
-        replication.offer(1, || nodes(&["node-2"])),
-        "node-2",
-    );
+    let mut successor = take_for(replication.offer(1, || nodes(&["node-2"])), "node-2");
     assert_eq!(
         successor.next(|| true),
         AnnouncerStep::Offer { revision: 1 },
@@ -447,10 +462,7 @@ fn a_cancelled_announcer_hands_its_slot_and_undelivered_offer_back() {
 #[test]
 fn a_retired_replication_offers_nothing_and_ends_its_announcers() {
     let replication = CheckpointReplication::new();
-    let mut announcer = take_for(
-        replication.offer(1, || nodes(&["node-2"])),
-        "node-2",
-    );
+    let mut announcer = take_for(replication.offer(1, || nodes(&["node-2"])), "node-2");
     assert!(!announcer.ended().is_cancelled());
     drop(replication);
     assert!(
