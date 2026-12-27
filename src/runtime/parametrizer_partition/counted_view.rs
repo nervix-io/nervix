@@ -80,7 +80,7 @@ impl BranchViewEntry {
 
     pub(super) fn decision(&self) -> Option<BranchTableEntry> {
         let decided = self.decided.as_ref()?;
-        Some(decided.decision)
+        Some(decided.decision.clone())
     }
 
     /// The count of every lifetime of the key that this view knows.

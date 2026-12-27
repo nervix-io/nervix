@@ -302,7 +302,8 @@ impl Processors {
             }
             PartitionTransitionRequest::Forget { .. } => PartitionTransitionAnswer::Forgotten,
             PartitionTransitionRequest::Locate { .. }
-            | PartitionTransitionRequest::CatalogShard { .. } => {
+            | PartitionTransitionRequest::CatalogShard { .. }
+            | PartitionTransitionRequest::Takeover { .. } => {
                 panic!("the checks ask processors only for releases and forgets")
             }
         };

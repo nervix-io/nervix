@@ -507,6 +507,9 @@ struct ClientConnection {
     /// The first request the peer took no stream for signals this. The peer still finishes the
     /// streams the connection carries.
     refused: CancellationToken,
+    /// Signalled as soon as this connection begins draining so long-lived streams (such as the
+    /// relay acknowledgement stream) end cleanly and drop their leases without stalling the drain.
+    draining: CancellationToken,
     retiring: CancellationToken,
     cancel: CancellationToken,
     closed: CancellationToken,
@@ -1858,6 +1861,7 @@ impl TransportState {
                 relay_owner: None,
                 relay_rebind: CancellationToken::new(),
                 refused: CancellationToken::new(),
+                draining: CancellationToken::new(),
                 retiring: slot_cancel.clone(),
                 cancel,
                 closed,
@@ -1934,6 +1938,7 @@ impl TransportState {
                 )?),
                 relay_rebind: connection.relay_rebind.clone(),
                 refused: connection.refused.clone(),
+                draining: connection.draining.clone(),
                 retiring: connection.retiring.clone(),
                 cancel: connection.cancel.clone(),
                 closed: connection.closed.clone(),
@@ -2071,7 +2076,13 @@ impl TransportState {
         let Some(target) = targets.get(node_id) else {
             return StreamLeaseAttempt::NoTarget;
         };
-        let requires_relay_owner = class == PoolClass::Relay;
+        let requires_relay_owner = class == PoolClass::Relay
+            || matches!(
+                subquota,
+                RequestSubquota::Admission
+                    | RequestSubquota::Cancellation
+                    | RequestSubquota::Acknowledgements
+            );
         let slots = target.slots(class);
         let start = self.next_connection.fetch_add(1, Ordering::Relaxed) % slots.len();
         let (before_start, from_start) = slots.split_at(start);
@@ -2085,6 +2096,7 @@ impl TransportState {
             };
             if connection.closed.is_cancelled()
                 || connection.retiring.is_cancelled()
+                || connection.draining.is_cancelled()
                 || connection.refused.is_cancelled()
             {
                 continue;

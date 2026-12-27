@@ -734,6 +734,13 @@
           "run": ["interrupted-takeover"]
         },
         {
+          "id": "long-catalog",
+          "shard": 8,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of a replacement replica stopping after one catalog page on a quiet graph node; budget estimated before the first CI measurement",
+          "run": ["long-catalog"]
+        },
+        {
           "id": "database-failure-node-volume",
           "shard": 5,
           "budget_minutes": 20,
@@ -1120,6 +1127,13 @@
           "run": ["moved-branch", "--nodes", "3", "--fault", "holder-crash"]
         },
         {
+          "id": "moved-branch-claimant-loss",
+          "shard": 14,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of the partitions that asked for a forget before their replicas held the branch; budget estimated before the first CI measurement",
+          "run": ["moved-branch", "--nodes", "3", "--fault", "claimant-loss"]
+        },
+        {
           "id": "replaced-state",
           "shard": 13,
           "budget_minutes": 12,
@@ -1181,6 +1195,13 @@
           "budget_minutes": 12,
           "note": "a chaos reproduction of Branch Ownership 14; budget estimated before the first CI measurement",
           "run": ["new-keys", "--nodes", "3"]
+        },
+        {
+          "id": "late-switch",
+          "shard": 7,
+          "budget_minutes": 12,
+          "note": "a chaos reproduction of Branch Ownership 32; budget estimated before the first CI measurement",
+          "run": ["late-switch", "--nodes", "3"]
         },
         {
           "id": "database-failure-consensus-volume",

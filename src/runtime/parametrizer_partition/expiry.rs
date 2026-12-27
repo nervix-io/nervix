@@ -345,6 +345,18 @@ impl ParametrizerPartition {
     /// it gone and starts it afresh. Each call begins one scan of the owner's part in a change of
     /// the partition count.
     pub(in crate::runtime) fn quiet_branches(&mut self, now: Timestamp) -> Vec<NamedBranch> {
+        if self.awaiting_activation {
+            return Vec::new();
+        }
+        if let Some(floor) = self.activation_floor {
+            if now
+                .duration_since(floor)
+                .is_none_or(|elapsed| elapsed < self.ttl)
+            {
+                return Vec::new();
+            }
+            self.activation_floor = None;
+        }
         let ttl = self.ttl;
         let held_keys_stay = self
             .transition

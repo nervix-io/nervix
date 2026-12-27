@@ -6184,9 +6184,10 @@ test-chaos-returning-branch:
 test-chaos-drained-expiry:
     exec bash scripts/chaos/tests/drained-expiry-self-test.sh
 
-# Run the moved-branch option checks, its record generator, its placement, its expected results, the
-# readings it names as lost, the moves it waits for, the branches it names as having come back, the
-# losses it counts and its strict verdict without the other external harness checks.
+# Run the moved-branch option checks, its record generator, its placement, the node it loses for good
+# and the replica that takes over, its expected results, the readings it names as lost, the moves it
+# waits for, the branches it names as having come back, the losses it counts and its strict verdict
+# without the other external harness checks.
 test-chaos-moved-branch:
     exec bash scripts/chaos/tests/moved-branch-self-test.sh
 
@@ -6317,6 +6318,11 @@ test-chaos-stale-claim:
 test-chaos-interrupted-takeover:
     exec bash scripts/chaos/tests/interrupted-takeover-self-test.sh
 
+# Run the long-catalog option checks, its record generator, the parts it gives the nodes, its
+# placement checks and its strict verdict without the other external harness checks.
+test-chaos-long-catalog:
+    exec bash scripts/chaos/tests/long-catalog-self-test.sh
+
 # Run the traded-keys option checks, its record generator, its expected pairs, the end of a change it
 # reads and its strict verdict without the other external harness checks.
 test-chaos-traded-keys:
@@ -6326,6 +6332,11 @@ test-chaos-traded-keys:
 # the steps it records and its strict verdict without the other external harness checks.
 test-chaos-new-keys:
     exec bash scripts/chaos/tests/new-keys-self-test.sh
+
+# Run the late-switch option checks, its record generator, its answer summaries, its change-ended
+# parsing and its strict verdict without the other external harness checks.
+test-chaos-late-switch:
+    exec bash scripts/chaos/tests/late-switch-self-test.sh
 
 # Run the grown-topic option checks, its record generator, its deployment overlay, how it places a
 # burst, what it reads from a description of the parametrizer and its strict verdict without the other

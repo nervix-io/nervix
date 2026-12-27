@@ -237,7 +237,7 @@ async fn a_forced_recovery_without_a_surviving_copy_starts_the_branch_empty() {
     let deadline = nervix_primitives::time::Instant::now() + Duration::from_secs(5);
     let recovered = node
         .runtime
-        .forced_recovery_checkpoint(&node.placement, &[], deadline)
+        .forced_recovery_checkpoint(&node.placement, None, &[], deadline)
         .await
         .assured("a recovery without live sources prepares within its budget");
     assert!(recovered.copy.is_none());

@@ -7,8 +7,8 @@
 //!
 //! - **Owns.** Each replica's highest reported revision, which never falls; the revision the owner
 //!   offers and the one announcer offering it; waiting for replicas to hold a revision without
-//!   missing a report; the revision under which a unit keeps state taken over from another; and
-//!   waking a replica's synchronization when its owner announces.
+//!   missing a report, also from beside the replicated state; the revision under which a unit keeps
+//!   state taken over from another; and waking a replica's synchronization when its owner announces.
 //! - **Depends on.** Cluster node names and the primitive synchronization boundary.
 //! - **Must not know.** Runtime-state placements, what a checkpoint holds, how it is announced,
 //!   fetched, installed or persisted, schedules, the interconnect, or Plexus.
@@ -23,5 +23,7 @@ mod replication;
 mod takeover;
 
 pub use progress::ReplicaProgress;
-pub use replication::{Announcer, AnnouncerStep, CheckpointReplication, ReadinessSwitch};
+pub use replication::{
+    Announcer, AnnouncerStep, CheckpointReplication, ReadinessSwitch, ReplicaConfirmations,
+};
 pub use takeover::taken_over_revision;

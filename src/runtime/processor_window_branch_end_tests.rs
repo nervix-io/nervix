@@ -79,7 +79,7 @@ async fn the_rows_that_go_with_a_removed_branch_are_counted() {
                 &runtime,
                 &domain,
                 &branch.key,
-                ProcessorBranchLifetime::Restored,
+                ProcessorBranchLifetime::Restored { claimed_copy: None },
                 branch.incarnation,
             )
             .await;
@@ -138,7 +138,7 @@ async fn a_window_closes_by_time_once_its_draining_branch_lives_again() {
             &runtime,
             &domain,
             &branch.key,
-            ProcessorBranchLifetime::Restored,
+            ProcessorBranchLifetime::Restored { claimed_copy: None },
             incarnation,
         )
         .await;
@@ -201,7 +201,7 @@ async fn a_window_at_rest_keeps_its_branch_until_its_result_has_left() {
         context,
         &fixture.template,
         branch.key.clone(),
-        ProcessorBranchLifetime::Restored,
+        ProcessorBranchLifetime::Restored { claimed_copy: None },
         incarnation,
         &RetainedStateOpening::OnNodeExecutor,
     )

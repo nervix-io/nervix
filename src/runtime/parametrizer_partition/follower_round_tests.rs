@@ -64,7 +64,7 @@ impl Table {
         let branches = owner.table.branches.iter();
         Self::of(
             owner.table.version,
-            branches.map(|(key, entry)| (key, *entry)),
+            branches.map(|(key, entry)| (key, entry.clone())),
         )
     }
 
@@ -89,10 +89,7 @@ impl Table {
                 .into_iter()
                 .find(|name| tenant(name) == *key)
                 .assured("a table holds only branches these tests place");
-            let mut told = entry;
-            // How a branch came into a follower's table is a note of that follower.
-            told.witnessed = false;
-            branches.insert(name, told);
+            branches.insert(name, entry);
         }
         Self { version, branches }
     }
@@ -308,8 +305,7 @@ impl FollowerNews for Way<'_> {
     }
 }
 
-/// The table of the owner's node as a follower builds it from the pages that node serves. They do
-/// not say how a branch came into the view of the owner's node.
+/// The table of the owner's node as a follower builds it from the pages that node serves.
 pub(super) fn served_table(home: &ParametrizerPartitionService) -> OwnersTable {
     let view = home.view.load_full();
     let entries = view.wire_entries(0, view.branches.len());

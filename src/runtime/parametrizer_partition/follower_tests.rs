@@ -454,7 +454,7 @@ impl OwnerAndFollower {
     async fn decided(&self) -> BTreeMap<&'static str, u64> {
         self.with_owner(|owner| {
             let branches = owner.table.branches.iter();
-            incarnations(branches.map(|(key, entry)| (key, *entry)))
+            incarnations(branches.map(|(key, entry)| (key, entry.clone())))
         })
         .await
     }

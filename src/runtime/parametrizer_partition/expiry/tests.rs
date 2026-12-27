@@ -304,10 +304,11 @@ fn a_key_that_moved_while_the_nodes_answered_is_left_to_its_new_partition() {
     let (beta_drains, _) = owner.drain_idle_branches(second(6), vec![round]);
     // The parametrizer's only partition becomes two others.
     let two = ResolvedParametrizerPartitions::Direct(NonZeroU16::MIN.saturating_add(1));
+    let current = RelayPartitioning::of_partitions(two);
     let change = UnitPartitionTransition {
         parametrizer: subject().parametrizer,
         epoch: subject().epoch,
-        current: RelayPartitioning::of_partitions(two),
+        current: current.clone(),
         previous: RelayPartitioning::Whole,
         holding: BTreeSet::new(),
         unit: Unit::SINGLE,
@@ -319,7 +320,10 @@ fn a_key_that_moved_while_the_nodes_answered_is_left_to_its_new_partition() {
         &owner.registry,
     ));
     for key in [&acme, &beta] {
-        let (released, _) = owner.release(key);
+        let claimant = current
+            .unit_of(&Some(key.clone()))
+            .expect("direct partitioning maps every branch key to a partition");
+        let (released, _) = owner.release(key, claimant);
         assert!(matches!(released, PartitionClaimOutcome::Released { .. }));
     }
 

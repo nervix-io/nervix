@@ -76,9 +76,27 @@ is lost while the owner is away. From then on `SHOW ... STATE`, `DELETE ... STAT
 STATE` of that partition wait on the server for the owner's answer as well, so none of them leaves
 the record of `beta` out.
 
-While a partition count changes, the owner's answer also helps a unit to tell a branch that it has
-claimed from an outdated copy of it, as [Settling an installed
-claim](data-plane-concurrency.md#settling-an-installed-claim) describes.
+While a partition count changes, a key's former partition can be the only one whose table names the
+key's branch. That is so when the server of the key's new partition was lost for good before a
+replica had the key. The partition's next owner takes the key over again. Until then a unit that
+already has the key's state keeps it, because it ends a branch that the change brought it only once
+[no partition's table names it](data-plane-concurrency.md#branch-processor-state).
+
+A change of a parametrizer's partition count (declared or inherited from a topic, growing or
+shrinking) installs the next epoch's partition owners on each node independently. The moment a node
+builds a partition's next-epoch owner from the former owner's registry, the former owner rests in
+the same critical section for new placements, TTL expirations, and branch-limit evictions so no
+late-switching server can diverge from the successor, while forwarding activity reports for
+already-known branches directly into the local successor before answering. While a late-switching
+server still runs the old epoch, its routes wait on the resting former owner for new keys; when that
+server applies the new schedule, its local in-place swap carries waiting batches in arrival order
+onto the replacement route (dropping only abandoned confirmed broker acknowledgements whose source
+will redeliver them) so the server switches without deadlocking, dropping, or refusing records. If
+the switch fails and rolls back, restoring the former partition service clears its resting state and
+wakes waiting callers with every branch it had decided intact. Meanwhile, the newly built next-epoch
+owner defers branch TTL expiry until cluster activation retires the prior epoch, and then anchors a
+full TTL grace window from activation so steady-use activity on a late server refreshes its branch
+before any expiry scan runs.
 
 A planned move gives a partition to another cluster node, as when a node is drained. The next owner
 starts from a copy of the partition's registry. From that copy to the end of the move the owner

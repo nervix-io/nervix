@@ -155,10 +155,12 @@ impl ParametrizerPartitionService {
         ))
     }
 
-    /// Why this partition could not take a key over from its previous partition. When that one
-    /// rests while a move takes it away, whoever asked waits for the move. The answer names this
-    /// node as well, because the next question comes here again, and this node can learn of the
-    /// partition's next owner before or after the one that asks.
+    /// Why this partition got no answer from the other one of a key's two: from its previous
+    /// partition when it was to take the key over, or from the partition it gave the key to when a
+    /// record needs the key here. When that one rests while a move takes it away, whoever asked
+    /// waits for the move. The answer names this node as well, because the next question comes here
+    /// again, and this node can learn of the partition's next owner before or after the one that
+    /// asks.
     pub(super) fn claim_failure(
         &self,
         error: &Report<PartitionClaimError>,
@@ -225,7 +227,7 @@ impl Runtime {
         let Some(owner) = self.installed_partition_owner(service).await else {
             return OwnerReadiness::NotOwner;
         };
-        if service.freeze.is_copied() {
+        if service.freeze.is_copied() || owner.has_successor {
             return OwnerReadiness::Rests;
         }
         OwnerReadiness::Decides(owner)

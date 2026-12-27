@@ -28,28 +28,6 @@ pub(super) enum OwnReading {
     /// This node gave the view up meanwhile.
     GivenUp,
 }
-
-impl OwnersTable {
-    /// This complete table, which the node read by itself while its view was `held`, with what the
-    /// node knows of how each branch came in.
-    ///
-    /// A branch that `held` lacks came in while the node followed the table, or the node missed the
-    /// change that brought it. The owner knows which, and answers a node that missed one with its
-    /// own complete table, in which no branch counts as witnessed.
-    pub(super) fn read_beside(mut self, held: &BranchTableView) -> Self {
-        if held.owner.as_ref() != Some(&self.owner) {
-            return self;
-        }
-        for (key, entry) in self.table.branches.iter_mut() {
-            entry.witnessed = match held.entry(key) {
-                Some(held) if held.incarnation == entry.incarnation => held.witnessed,
-                Some(_) | None => true,
-            };
-        }
-        self
-    }
-}
-
 impl ParametrizerPartitionService {
     /// Whether this node's view shows the table of `owner`.
     fn shows_table_of(&self, owner: &ParametrizerPartition) -> bool {
@@ -115,7 +93,7 @@ impl ParametrizerPartitionService {
         owner: &ParametrizerPartition,
         news: &impl FollowerNews,
     ) -> bool {
-        owner.last_save == RegistrySave::Stored && self.table_is_current(owner, news)
+        owner.last_save != Some(RegistrySave::Superseded) && self.table_is_current(owner, news)
     }
 
     /// Bring this node's view, and every follower `news` reaches, to the table of `owner`. `change`

@@ -239,7 +239,7 @@ fn shuttle_a_claim_never_takes_the_branch_an_older_record_got() {
                         let owner = guard.as_mut().assured(OWNED);
                         match step {
                             PartitionClaimStep::Release => {
-                                owner.release(&claimed);
+                                owner.release(&claimed, Unit::partition(5));
                             }
                             PartitionClaimStep::Forget => {
                                 owner.forget(&claimed);
@@ -352,11 +352,7 @@ fn keys_moving_around_a_pause_are_in_a_copy(takeover: Takeover) {
                 .assured(RELEASED);
             let mut guard = current.owner.lock().await;
             let owner = guard.as_mut().assured(OWNED);
-            assert!(
-                owner.table.awaits_forget(&beta),
-                "the second partition took the key over"
-            );
-            owner.table.confirm_forgotten(&beta, Unit::SINGLE);
+            owner.table.owe_forget(&beta, None);
         }
         let clock = runtime
             .domain_clock_lifecycle(&domain)
@@ -373,13 +369,13 @@ fn keys_moving_around_a_pause_are_in_a_copy(takeover: Takeover) {
                     Takeover::Maintenance => runtime.claim_moved_keys(&current, &clock).await,
                     Takeover::Demand => {
                         let turn = current.claims.lock().await;
-                        let former = runtime
+                        let owed = runtime
                             .claim_partition_key(&current, &turn, &ordered(&gamma), Some(at(2)))
                             .await
                             .assured(RELEASED)
                             .assured(RELEASED);
                         runtime
-                            .forget_claimed_partition_key(&current, &turn, &gamma, former)
+                            .forget_claimed_partition_key(&current, &turn, &gamma, &owed)
                             .await
                             .assured("the former partition answers");
                     }

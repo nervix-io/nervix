@@ -3,8 +3,9 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** The table a partition's owner publishes and the view a cluster node keeps of it: what
-//!   was decided for each branch, the number of released branches, and how a view takes a published
-//!   change or a complete table while keeping this node's branch work counts.
+//!   was decided for each branch, which copies of it the owner still has to have forgotten, the
+//!   number of released branches, and how a view takes a published change or a complete table
+//!   while keeping this node's branch work counts.
 //! - **Depends on.** One table's linked branches, branch work views, and the change and table
 //!   records owners send their followers.
 //! - **Must not know.** How a branch is found or sorted, what makes an owner decide about one, how a
@@ -19,11 +20,13 @@ use meticulous::OptionExt as _;
 use nervix_interconnect::{
     BranchDecisionKind, BranchTableEntryWire, BranchTablePublication, BranchTableStanding,
 };
-use nervix_models::{ClusterNodeName, RemoteBranchKey, Unit};
+use nervix_models::{ClusterNodeName, RemoteBranchKey};
+use nervix_primitives::sync::Arc;
 
 use super::{
     counted_view::{BranchViewEntry, ChangedView, CountDecision, DecidedBranch, ViewCounts},
     linked_branches::LinkedBranches,
+    owed_forgets::OwedForget,
 };
 use crate::runtime::{
     BranchKey,
@@ -32,17 +35,14 @@ use crate::runtime::{
 };
 
 /// What the owner decided for one branch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::runtime) struct BranchTableEntry {
     pub(in crate::runtime) incarnation: u64,
     pub(in crate::runtime) standing: BranchTableStanding,
-    /// The partition this owner took the branch over from, until that partition confirms it forgot
-    /// the branch. The branch stays here at least until then. Only an owner in a partition
-    /// transition reads it.
-    pub(super) pending_forget: Option<Unit>,
-    /// Whether this node was following the table as the branch came into it. One that came with a
-    /// complete table may have been in it for long. Only a follower's view reads this.
-    pub(super) witnessed: bool,
+    /// The copies of a branch this owner took over, until the partitions that have them confirm
+    /// that they forgot the branch. The branch stays here at least until then. Only an owner in a
+    /// partition transition reads it.
+    pub(super) pending_forget: Option<Arc<OwedForget>>,
 }
 
 impl BranchTableEntry {
@@ -52,7 +52,6 @@ impl BranchTableEntry {
             incarnation,
             standing: BranchTableStanding::Living,
             pending_forget: None,
-            witnessed: false,
         }
     }
 
@@ -98,7 +97,7 @@ impl BranchTable {
     }
 
     pub(super) fn entry(&self, key: &BranchKey) -> Option<BranchTableEntry> {
-        self.branches.get(key).copied()
+        self.branches.get(key).cloned()
     }
 
     /// How many branches a claimant took over, so that they only wait to be forgotten.
@@ -108,19 +107,31 @@ impl BranchTable {
 
     /// Whether a claimant took the branch of `key` over, so that it only waits to be forgotten.
     pub(super) fn is_released(&self, key: &BranchKey) -> bool {
-        self.released > 0 && self.entry(key).is_some_and(|entry| entry.is_released())
+        self.released > 0
+            && self
+                .branches
+                .get(key)
+                .is_some_and(BranchTableEntry::is_released)
     }
 
-    /// Whether the partition the branch of `key` was taken over from has yet to forget it.
-    pub(super) fn awaits_forget(&self, key: &BranchKey) -> bool {
-        self.entry(key)
-            .is_some_and(|entry| entry.pending_forget.is_some())
+    /// The copies of the branch of `key` that other partitions have yet to forget.
+    pub(super) fn owed_forget(&self, key: &BranchKey) -> Option<&Arc<OwedForget>> {
+        self.branches.get(key)?.pending_forget.as_ref()
     }
 
-    /// Withdraws the mark that `holder` has yet to forget the branch of `key`.
-    pub(super) fn confirm_forgotten(&mut self, key: &BranchKey, holder: Unit) {
+    /// Changes which copies of the branch of `key` other partitions have yet to forget.
+    pub(super) fn owe_forget(&mut self, key: &BranchKey, owed: Option<Arc<OwedForget>>) {
+        self.branches
+            .get_mut(key)
+            .verified("whoever changes what is owed for a branch found it in this table")
+            .pending_forget = owed;
+    }
+
+    /// Withdraws the mark that the partitions `owed` names have yet to forget the branch of `key`,
+    /// unless the table owes another forget for it by now.
+    pub(super) fn confirm_forgotten(&mut self, key: &BranchKey, owed: &Arc<OwedForget>) {
         if let Some(entry) = self.branches.get_mut(key)
-            && entry.pending_forget == Some(holder)
+            && entry.pending_forget.as_ref() == Some(owed)
         {
             entry.pending_forget = None;
         }
@@ -131,12 +142,12 @@ impl BranchTable {
         &mut self,
         key: OrderedBranchKey,
         incarnation: u64,
-        pending_forget: Option<Unit>,
+        pending_forget: Option<Arc<OwedForget>>,
     ) {
         let mut entry = BranchTableEntry::living(incarnation);
         entry.pending_forget = pending_forget;
         let replaced = self.branches.insert(key, entry);
-        self.uncount_released(replaced);
+        self.uncount_released(replaced.as_ref());
     }
 
     /// Marks the branch of `key` as released to a claimant partition.
@@ -169,13 +180,13 @@ impl BranchTable {
 
     pub(super) fn remove(&mut self, key: &BranchKey) -> Option<BranchTableEntry> {
         let removed = self.branches.remove(key);
-        self.uncount_released(removed);
+        self.uncount_released(removed.as_ref());
         removed
     }
 
     /// Forgets that the branch `gone` was released, when it was, after it left the table.
-    fn uncount_released(&mut self, gone: Option<BranchTableEntry>) {
-        if gone.is_some_and(|gone| gone.is_released()) {
+    fn uncount_released(&mut self, gone: Option<&BranchTableEntry>) {
+        if gone.is_some_and(BranchTableEntry::is_released) {
             self.released = self
                 .released
                 .checked_sub(1)
@@ -208,7 +219,7 @@ impl BranchTable {
             entry.standing = held.standing;
             let released = entry.is_released();
             let replaced = table.branches.insert(ordered, entry);
-            table.uncount_released(replaced);
+            table.uncount_released(replaced.as_ref());
             if released {
                 table.released = table
                     .released
@@ -366,8 +377,7 @@ impl BranchTableView {
                         publication.version,
                         &mut decisions,
                     );
-                    let mut decision = BranchTableEntry::living(change.incarnation);
-                    decision.witnessed = true;
+                    let decision = BranchTableEntry::living(change.incarnation);
                     decisions.push(CountDecision::Held(work.clone(), decision.standing));
                     view.set_decided(key, BranchViewEntry::holding(decision, work, awaited));
                 }
@@ -444,7 +454,7 @@ impl BranchTableView {
             decisions.push(CountDecision::Held(work.clone(), decision.standing));
             view.branches.insert_entry_only(
                 key.clone(),
-                BranchViewEntry::holding(*decision, work, awaited),
+                BranchViewEntry::holding(decision.clone(), work, awaited),
             );
         }
         for (key, before) in self.branches.iter() {

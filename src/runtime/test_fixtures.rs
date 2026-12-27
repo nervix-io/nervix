@@ -440,7 +440,7 @@ pub(super) fn branch_lifecycle_snapshot(
     PersistedRuntimeStateEntry {
         lineage: nervix_models::CheckpointLineage::new(0),
         lsm,
-        payload: encode_branch_lru_snapshot(&entries)
+        payload: encode_branch_lru_snapshot(&entries, None)
             .expect("a current branch lifecycle checkpoint encodes"),
     }
 }
