@@ -1159,7 +1159,7 @@ impl Runtime {
     }
 
     /// Asks the owner of the holding unit `subject` names to forget every key of `keys`, and
-    /// returns once that unit's node has stored that it gave all of them away.
+    /// returns once the unit and its assigned replicas store that it gave all of them away.
     ///
     /// The unit forgets the keys in memory at once and hands back the wait for the store, which
     /// this request waits out by itself, so the unit's loop goes on meanwhile. A unit that ends

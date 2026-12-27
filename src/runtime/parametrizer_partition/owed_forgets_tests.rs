@@ -206,11 +206,7 @@ async fn a_branch_that_an_older_record_took_back_goes_on_in_one_partition() {
         began,
         "the forget is for the branch that went back"
     );
-    assert_eq!(
-        node.pending(&epoch),
-        1,
-        "the former partition still publishes its removal until its replica confirms it"
-    );
+    assert_eq!(node.pending(&epoch), 0, "neither branch is left to move");
     node.replica_stored_registry(REPLICA, moving.claimant);
     node.take_keys_over(moving.claimant).await;
     node.take_keys_over(moving.holder).await;

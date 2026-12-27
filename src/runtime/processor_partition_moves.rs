@@ -625,8 +625,8 @@ impl ProcessorPartitionMoves {
     }
 
     /// Notes that this unit's lifecycle of `revision` is stored, whatever stored it, which settles
-    /// every installed claim it names and confirms every forget of a key it no longer names. A key
-    /// leaves the published holdings here too, before its forget is confirmed.
+    /// every installed claim it names. A forgotten key leaves the published holdings only after
+    /// its assigned replicas confirm the saved lifecycle that no longer names it.
     pub(super) fn observe_stored_lifecycle(
         &mut self,
         runtime: &Runtime,
