@@ -43,7 +43,7 @@ use nervix_interconnect::{
 use nervix_models::{
     DomainName, DomainNodeRef, DomainNodeUnitRef, HolderStart, NodeRef, PartitionEpochNumber, Unit,
 };
-use nervix_primitives::sync::{Arc, CancellationToken, DropGuard, StdArc, mpsc, watch};
+use nervix_primitives::sync::{Arc, CancellationToken, DropGuard, StdArc, mpsc, oneshot, watch};
 use nervix_recovery::NoReceiver as _;
 use tracing::{debug, error};
 
@@ -62,7 +62,7 @@ use super::{
     partition_holdings::{ForgetAdmission, HolderReply, HoldingsTracker, ask_holder},
     partition_key_handover::{DemandedKey, EndedHandover, KeyHandovers},
     state_change::records::RecordsChange,
-    state_replication::TakenOver,
+    state_replication::{HeldBy, TakenOver},
     stored_revision::{StoredRevision, StoredRevisions},
 };
 use crate::runtime_schema::{RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeRow};
@@ -75,6 +75,13 @@ pub(super) enum RelayStateCommand {
     /// A claimant asks this unit, which may hold rows outside their partition, to release one of
     /// them or to forget some.
     PartitionKey(RowHolderRequest),
+    /// A forget's saved removal reached this unit's replicas; release its pending publication.
+    ForgetReplicated {
+        epoch: PartitionEpochNumber,
+        revision: u64,
+        held: HeldBy,
+        response: oneshot::Sender<bool>,
+    },
     /// A claim task this unit started reports its progress.
     PartitionClaim(RowClaimProgress),
     /// The holder of a row that belongs to this unit now waits until this unit took it over.
@@ -359,6 +366,10 @@ pub(super) struct MaterializedPartitionMoves {
 }
 
 impl MaterializedPartitionMoves {
+    pub(super) fn epoch(&self) -> PartitionEpochNumber {
+        self.transition.epoch
+    }
+
     /// The partition transition these moves belong to.
     pub(super) fn transition(&self) -> &UnitPartitionTransition {
         &self.transition
@@ -801,10 +812,14 @@ impl MaterializedPartitionMoves {
             Some(state.current_lsm())
         };
         if let Some(stored) = stored {
-            if self.holdings.observe_stored(stored) {
-                self.publish();
-            }
             self.stored.observe(stored);
+        }
+    }
+
+    /// The replicas confirmed a stored revision without the rows this holder forgot.
+    pub(super) fn confirm_forgotten(&mut self, revision: u64) {
+        if self.holdings.observe_replicated(revision) {
+            self.publish();
         }
     }
 
@@ -1245,8 +1260,8 @@ impl MaterializedPartitionMoves {
     }
 
     /// Deletes the rows of `keys` and answers with the wait for a stored revision of the unit's
-    /// state without them, which this node then saves at once. The unit's replicas hear of that
-    /// with the next regular save.
+    /// state without them, which this node then saves and offers at once. The holder's node waits
+    /// for the assigned replicas before answering the claimant.
     ///
     /// The wait counts from the revision the state is at now, also when every row had left it
     /// before or came back since: until that is stored too, a crash could bring back a row that was
@@ -1267,9 +1282,9 @@ impl MaterializedPartitionMoves {
         drop(work);
         let revision = state.read().current_lsm();
         self.holdings
-            .leave_once_stored(revision, |key| state.read().holds_row(&Some(key.clone())));
+            .leave_once_replicated(revision, |key| state.read().holds_row(&Some(key.clone())));
         let stored = self.stored.wait_for(revision);
-        state.request_save(revision);
+        state.request_offer(revision);
         self.saved(runtime, state.read()).await;
         deleted.map(|()| stored)
     }

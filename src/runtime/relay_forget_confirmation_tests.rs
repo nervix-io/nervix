@@ -133,6 +133,18 @@ impl StoredHolder {
             VmSchemaSensitivity::default(),
             test_parametrization(&[("tenant", ParseAsType::String)]),
         );
+        runtime.publish_unit_state_assignment(
+            read.placement().unit_ref(),
+            crate::runtime::ScheduledStateAssignment {
+                identity: crate::runtime::ScheduledStateIdentity {
+                    inferencer_model: None,
+                    schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
+                    wasm_state_generations: None,
+                },
+                checkpoint_owners: None,
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
+            },
+        );
         install_test_domain_revision(
             &runtime,
             &domain,

@@ -863,12 +863,10 @@ async fn an_announced_branch_is_fetched_while_the_catalog_cannot_be_read() {
     );
 }
 
-/// A replica drops its copy of a branch with the first lifecycle that no longer names it. A unit
-/// that gave the branch's key away stores such a lifecycle before it confirms the forget, and tells
-/// its replicas of it with its next regular save, as of every other branch that ended. A replica
-/// that asks before gets the lifecycle from before the forget, and keeps its copy.
+/// A replica drops its copy of a moved branch when the holder's forget save offers the lifecycle
+/// without it. The other branch remains in the replica's lifecycle.
 #[nervix_primitives::test]
-async fn a_replica_keeps_its_copy_of_a_forgotten_branch_until_the_owners_next_regular_save() {
+async fn a_replica_drops_a_forgotten_branch_on_the_holders_forget_save() {
     let replica = CaughtUpReplica::new(2);
     let [kept, forgotten] = [0, 1].map(|index| replica.branch_placement(index));
     let without_forgotten = branch_lifecycle_snapshot(LIFECYCLE + 1, &replica.branches[..1]);
@@ -880,24 +878,14 @@ async fn a_replica_keeps_its_copy_of_a_forgotten_branch_until_the_owners_next_re
         without_forgotten.lsm,
         decode_branch_lru_snapshot(&without_forgotten.payload).expect("the lifecycle decodes"),
         None,
-        LifecycleReach::Node,
+        LifecycleReach::Replicas,
+        true,
     );
     let saved = save.until_ended().await;
     assert!(
         matches!(saved, Some(LifecycleSaveEnd::Stored { .. })),
         "the owner stores the lifecycle its forget waits for, found {saved:?}"
     );
-    replica.take_owners_lifecycle().await;
-    assert!(
-        replica.lifecycle.passive_checkpoint(&forgotten).is_some(),
-        "the replica dropped its copy before its owner's regular save told it of the lifecycle"
-    );
-
-    replica
-        .owner
-        .runtime
-        .persist_branch_lru_snapshot(replica.branch_lru.clone(), without_forgotten)
-        .expect("the owner's regular save stores its lifecycle");
     replica.take_owners_lifecycle().await;
     assert_eq!(replica.lifecycle.passive_checkpoint(&forgotten), None);
     assert!(replica.lifecycle.passive_checkpoint(&kept).is_some());

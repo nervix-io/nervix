@@ -60,8 +60,8 @@ Options:
   --fault FAULT          stateful fault: none, owner-crash, owner-restart-then-crash, owner-pause, owner-partition or
                          cluster-restart; endpoints and lifetimes fault: none, owner-crash,
                          owner-partition or cluster-restart; repartition fault: none,
-                         holder-crash, claimant-crash, or leader-crash with --growth
-                         sequential; moved-branch: cluster-restart (default),
+                         holder-crash, holder-crash-after-claim, claimant-crash, or leader-crash with
+                         --growth sequential; moved-branch: cluster-restart (default),
                          holder-crash or claimant-loss; database-failure: node-volume
                          (default) or consensus-volume; binding-endpoints: none, owner-crash,
                          owner-stop or cluster-restart; domain-time fault: none,
@@ -957,12 +957,16 @@ case "${scenario}" in
         ;;
     repartition)
         case "${fault}" in
-            none | holder-crash | claimant-crash | leader-crash) ;;
-            *) setup_error "--fault for repartition must be none, holder-crash, claimant-crash or leader-crash, not ${fault}" ;;
+            none | holder-crash | holder-crash-after-claim | claimant-crash | leader-crash) ;;
+            *) setup_error "--fault for repartition must be none, holder-crash, holder-crash-after-claim, claimant-crash or leader-crash, not ${fault}" ;;
         esac
         # The leader is killed for the topology it observes and publishes while the sources disagree.
         [[ "${fault}" != leader-crash || "${repartition_growth}" == sequential ]] \
             || setup_error '--fault leader-crash for repartition requires --growth sequential'
+        if [[ "${fault}" == holder-crash-after-claim ]]; then
+            [[ "${repartition_partitioning}" == declared && "${repartition_state_replicas}" == 1 ]] \
+                || setup_error '--fault holder-crash-after-claim requires --partitioning declared and --state-replicas 1'
+        fi
         ;;
     moved-branch)
         case "${fault}" in

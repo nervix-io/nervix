@@ -55,7 +55,7 @@ expect_usage_error() {
 
 grep -Fq repartition <<<"$("${chaos_dir}/chaos.sh" list)" || fail 'the scenario list omits repartition'
 expect_setup_rejection 'repartition fault is validated' \
-    '--fault for repartition must be none, holder-crash, claimant-crash or leader-crash' \
+    '--fault for repartition must be none, holder-crash, holder-crash-after-claim, claimant-crash or leader-crash' \
     "${chaos_dir}/run-baseline.sh" --scenario repartition --image fixture --fault owner-crash
 expect_setup_rejection 'the growth is validated' '--growth must be together or sequential' \
     "${chaos_dir}/run-baseline.sh" --scenario repartition --image fixture --partitioning inherited --growth staggered
@@ -80,6 +80,12 @@ expect_setup_rejection 'other scenarios reject state replicas' '--state-replicas
 expect_setup_rejection 'a lost state is judged only on a declared holder crash' \
     '--state-replicas 0 requires --partitioning declared and --fault holder-crash' \
     "${chaos_dir}/run-baseline.sh" --scenario repartition --image fixture --state-replicas 0 --fault claimant-crash
+expect_setup_rejection 'a settled claim needs a replica to promote' \
+    '--fault holder-crash-after-claim requires --partitioning declared and --state-replicas 1' \
+    "${chaos_dir}/run-baseline.sh" --scenario repartition --image fixture --state-replicas 0 --fault holder-crash-after-claim
+expect_setup_rejection 'a settled claim uses the declared branch layout' \
+    '--fault holder-crash-after-claim requires --partitioning declared and --state-replicas 1' \
+    "${chaos_dir}/run-baseline.sh" --scenario repartition --image fixture --partitioning inherited --fault holder-crash-after-claim
 
 # Recovery verdicts. Node-3 owned the holding units of both keys, partitions 0 and 2 of four, and
 # node-2 their claimants, partitions 4 and 6 of eight. The materialized relay had already claimed
@@ -714,6 +720,20 @@ scenario_checks inherited-group
     repartition_opened "${tmp_dir}/opened" || fail 'an open transition of the expected counts was not recognized'
     repartition_rows_claimed "${tmp_dir}/rows" || fail 'claimed profile rows were not recognized'
     repartition_keys_in_place "${tmp_dir}/in-place" || fail 'keys still held in their previous partitions were not recognized'
+    repartition_claimed_branch=beta
+    if repartition_claimed_branch_forgotten "${tmp_dir}/described.json" true; then
+        fail 'a branch still held in its previous partition counted as settled'
+    fi
+    jq '(.units[] | select(.unit == 0) | .held) = 0
+        | (.units[] | select(.unit == 4) | .claimed) = 1' \
+        "${tmp_dir}/described.json" >"${tmp_dir}/claim-settled.json"
+    repartition_claimed_branch_forgotten "${tmp_dir}/claim-settled.json" true \
+        || fail 'the settled claim was not recognized while another key remained held'
+    jq '(.units[] | select(.name == "chaos_window" and .unit == 0) | .held) = 1' \
+        "${tmp_dir}/claim-settled.json" >"${tmp_dir}/claim-resurrected.json"
+    if repartition_claimed_branch_forgotten "${tmp_dir}/claim-resurrected.json" false; then
+        fail 'a promoted holder that restored the moved branch passed'
+    fi
     if repartition_retired "${tmp_dir}/retired"; then
         fail 'a transition with previous partitions counted as retired'
     fi

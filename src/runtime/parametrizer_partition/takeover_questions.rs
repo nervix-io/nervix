@@ -20,6 +20,15 @@
 use nervix_interconnect::KeyTakeover;
 
 use super::*;
+use crate::runtime::RuntimeStatePlacement;
+
+/// The registry revision in which this partition no longer holds a claimed branch, and the owner
+/// run that saved it. The request waits for its replicas after releasing the partition's lock.
+pub(super) struct ForgottenPartition {
+    placement: RuntimeStatePlacement,
+    revision: u64,
+    start: HolderStart,
+}
 
 impl Runtime {
     /// Drops this partition's copy of the branch of `key`, which it gave to the partition
@@ -47,8 +56,14 @@ impl Runtime {
             .await?;
         match self.partition_owner_readiness(service).await {
             OwnerReadiness::Decides(mut owner) => {
-                if owner.given_to(key) == Some(claimant) {
-                    self.forget_moved_key(service, &mut owner, key).await?;
+                let forgotten = if owner.given_to(key) == Some(claimant) {
+                    Some(self.forget_moved_key(service, &mut owner, key).await?)
+                } else {
+                    None
+                };
+                drop(owner);
+                if let Some(forgotten) = forgotten {
+                    self.confirm_parametrizer_forget(service, forgotten).await?;
                 }
                 Ok(())
             }
@@ -105,7 +120,7 @@ impl Runtime {
         service: &ParametrizerPartitionService,
         owner: &mut ParametrizerPartition,
         key: &BranchKey,
-    ) -> Result<(), RemoteOperationFailure> {
+    ) -> Result<ForgottenPartition, RemoteOperationFailure> {
         let subject = &service.subject;
         if owner.table.is_draining(key) && owner.owes_forget(key) {
             // This entry is all that remembers an older copy in a third partition. The owner's
@@ -123,6 +138,46 @@ impl Runtime {
             self.settle_claim_step(service, owner, change.as_ref())
                 .await?;
         }
+        let mut placement = self
+            .partition_registry_placement(subject)
+            .map_err(|_| RemoteOperationFailure::not_ready(subject_failure(subject)))?;
+        placement.checkpoint_lineage = owner.checkpoint_lineage.clone();
+        let revision = owner.registry.version();
+        self.announce_stored_checkpoint(&placement, revision);
+        let start = owner
+            .transition
+            .as_ref()
+            .map(OwnerTransition::start)
+            .ok_or_else(|| RemoteOperationFailure::not_ready(subject_failure(subject)))?;
+        Ok(ForgottenPartition {
+            placement,
+            revision,
+            start,
+        })
+    }
+
+    /// Finish the forget only after each replica assigned to this partition stored the registry
+    /// without the claimed key. The owner lock is free throughout that wait.
+    pub(super) async fn confirm_parametrizer_forget(
+        &self,
+        service: &ParametrizerPartitionService,
+        forgotten: ForgottenPartition,
+    ) -> Result<(), RemoteOperationFailure> {
+        let subject = subject_failure(&service.subject);
+        let held = self
+            .wait_for_holder_replicas(subject.clone(), forgotten.placement, forgotten.revision)
+            .await?;
+        let mut installed = service.owner.lock().await;
+        let Some(owner) = installed.as_mut() else {
+            return Err(RemoteOperationFailure::not_ready(subject));
+        };
+        let Some(transition) = owner.transition.as_mut() else {
+            return Err(RemoteOperationFailure::not_ready(subject));
+        };
+        if transition.start() != forgotten.start || !self.is_still_held(&held) {
+            return Err(RemoteOperationFailure::not_ready(subject));
+        }
+        transition.confirmed_forgets(forgotten.revision);
         Ok(())
     }
 

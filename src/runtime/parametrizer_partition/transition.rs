@@ -194,6 +194,20 @@ impl OwnerTransition {
             self.holdings.publish(0, 0);
         }
     }
+
+    /// Keep a forgotten key in the published holdings until the saved registry without it reaches
+    /// every replica assigned to this partition.
+    pub(super) fn forgot(&mut self, registry: &BranchRegistry<BranchKey, ()>) {
+        self.holdings
+            .leave_once_replicated(registry.version(), |key| registry.contains_key(key));
+    }
+
+    /// A saved registry without the forgotten keys reached the partition's assigned replicas.
+    pub(super) fn confirmed_forgets(&mut self, revision: u64) {
+        if self.holdings.observe_replicated(revision) {
+            self.holdings.publish(0, 0);
+        }
+    }
 }
 
 impl ParametrizerPartition {

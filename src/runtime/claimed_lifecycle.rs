@@ -68,10 +68,10 @@ mod tests;
 /// the square of what they need. They all settle together with the first save that names the newest
 /// of them.
 ///
-/// Its replicas go on from a save that a claim waits for: they take the claimed key's state only
-/// once a lifecycle names the key. They do not go on from one that only forgets wait for. The units
-/// that took the keys over have them on every replica of their own before they ask, so nothing
-/// waits for this unit's replicas to drop them, and they do so with its periodic snapshot.
+/// Its replicas go on from a save that a claim or forget waits for. They take the claimed key's
+/// state only once a lifecycle names the key. A forget is reported as settled only after those
+/// replicas confirm the saved lifecycle no longer names it, so promotion cannot restore a moved
+/// key and leave the partition transition open.
 pub(super) struct ClaimedLifecycle {
     stored: StoredRevisions,
     /// Whether a claim or a forget began to wait since the last save for them started, so the unit
@@ -79,6 +79,9 @@ pub(super) struct ClaimedLifecycle {
     save_due: bool,
     /// The newest revision a claim waits for, until a stored lifecycle covers it.
     claimed: Option<u64>,
+    /// The newest revision a forget waits for. Unlike a claim alone, it needs an immediate offer
+    /// of the saved lifecycle so the holder's replicas can confirm the key is gone.
+    forgotten: Option<u64>,
     /// The revision that names the newest installed key no input waits for, until a stored one
     /// covers it.
     unawaited: Option<u64>,
@@ -91,6 +94,7 @@ impl ClaimedLifecycle {
             stored: StoredRevisions::new(),
             save_due: false,
             claimed: None,
+            forgotten: None,
             unawaited: None,
         }
     }
@@ -125,6 +129,10 @@ impl ClaimedLifecycle {
     /// Makes a forget, whose key the unit's lifecycle no longer names since `revision`, wait until a
     /// lifecycle of that revision or a newer one is stored.
     pub(super) fn await_forget(&mut self, revision: u64) -> StoredRevision {
+        self.forgotten = Some(match self.forgotten {
+            Some(previous) => previous.max(revision),
+            None => revision,
+        });
         self.await_stored(revision)
     }
 
@@ -154,6 +162,12 @@ impl ClaimedLifecycle {
         if self.claimed.is_some_and(|claimed| claimed <= revision) {
             self.claimed = None;
         }
+        if self
+            .forgotten
+            .is_some_and(|forgotten| forgotten <= revision)
+        {
+            self.forgotten = None;
+        }
         if !self.stored.is_awaited() {
             self.save_due = false;
         }
@@ -165,10 +179,15 @@ impl ClaimedLifecycle {
         if !std::mem::take(&mut self.save_due) {
             return None;
         }
-        if self.awaits_claim() {
+        if self.awaits_claim() || self.forgotten.is_some() {
             return Some(LifecycleReach::Replicas);
         }
         Some(LifecycleReach::Node)
+    }
+
+    /// Whether the next save must be offered as soon as it is stored to settle a forget.
+    pub(super) fn awaits_forget(&self) -> bool {
+        self.forgotten.is_some()
     }
 }
 
@@ -177,10 +196,8 @@ impl ClaimedLifecycle {
 ///
 /// It stores the lifecycle, which is what they wait for, and first makes it the lifecycle this node
 /// holds in memory: a unit restarted in the same process continues from that one, and one older
-/// than the store's would keep the store from taking the unit's next lifecycles. It announces
-/// nothing to the unit's replicas: the unit's periodic snapshot and its paced offers do, on their
-/// own cadence. Until then a replica that asks gets the lifecycle this node held for the replicas
-/// before, unless a claim waits for the save.
+/// than the store's would keep the store from taking the unit's next lifecycles. A save that settles
+/// a forget is offered as soon as it is stored. Other saves retain their existing offer cadence.
 #[derive(Default)]
 pub(super) struct ClaimedLifecycleSave {
     running: Option<RunningSave>,
@@ -234,6 +251,7 @@ impl ClaimedLifecycleSave {
         branches: Vec<BranchSnapshotEntry<Option<BranchKey>>>,
         transition: Option<StoredTransition>,
         reach: LifecycleReach,
+        offer_forget: bool,
     ) {
         debug_assert!(self.running.is_none(), "one save of a lifecycle at a time");
         let waits = CancellationToken::new();
@@ -244,6 +262,7 @@ impl ClaimedLifecycleSave {
             branches,
             transition,
             reach,
+            offer_forget,
             waits.clone(),
         );
         self.running = Some(RunningSave {
@@ -298,6 +317,7 @@ async fn store_lifecycle(
     branches: Vec<BranchSnapshotEntry<Option<BranchKey>>>,
     transition: Option<StoredTransition>,
     reach: LifecycleReach,
+    offer_forget: bool,
     waits: CancellationToken,
 ) -> LifecycleSaveEnd {
     let Some(store) = runtime.inner.state_store.as_deref() else {
@@ -329,7 +349,12 @@ async fn store_lifecycle(
          does not invoke it",
         runtime.replicated_branch_lifecycle(&placement)
     );
-    lifecycle.install_own(&held, &placement.checkpoint_lineage, reach);
+    let held_before_store = if offer_forget {
+        LifecycleReach::Node
+    } else {
+        reach
+    };
+    lifecycle.install_own(&held, &placement.checkpoint_lineage, held_before_store);
     let written = store
         .persist_owned_snapshot(&placement, snapshot, charge)
         .await
@@ -341,7 +366,16 @@ async fn store_lifecycle(
         Err(error) => Err(error),
     };
     match stored {
-        Ok(()) => LifecycleSaveEnd::Stored { revision },
+        Ok(()) => {
+            if offer_forget {
+                lifecycle.install_own(&held, &placement.checkpoint_lineage, reach);
+                runtime.announce_branch_lifecycles();
+                if let Some(offered) = lifecycle.offered() {
+                    runtime.announce_checkpoint(&placement, lifecycle.replication(), offered.lsm());
+                }
+            }
+            LifecycleSaveEnd::Stored { revision }
+        }
         Err(error) => LifecycleSaveEnd::Failed(error),
     }
 }

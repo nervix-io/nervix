@@ -206,9 +206,8 @@ async fn a_save_asked_for_before_the_writer_first_runs_is_made_at_once() {
     assert!(!relay.persistence.is_dirty());
 }
 
-/// A unit asks for a save to confirm that it forgot rows it gave away. Its replicas hear of that
-/// only with the next regular save: the replicas of the unit that took the rows over may not hold
-/// them yet, so the rows these replicas keep may be the last ones beside that unit's own.
+/// A request for a local save alone does not announce it to replicas. A forget that needs replica
+/// confirmation requests an offer instead, after the claimant's replicas hold the moved row.
 #[nervix_primitives::test]
 async fn a_save_that_was_asked_for_is_offered_to_the_replicas_with_the_next_regular_one() {
     let mut relay = StoredRelay::new(MUCH_LATER);

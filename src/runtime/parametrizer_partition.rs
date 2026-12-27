@@ -780,6 +780,9 @@ impl ParametrizerPartition {
         }
         let incarnation = incarnation.verified("the removal decision found this branch");
         self.registry.remove(key);
+        if let Some(transition) = self.transition.as_mut() {
+            transition.forgot(&self.registry);
+        }
         self.refresh_holdings();
         self.table.remove(key);
         self.sync_held_branches();
@@ -2589,7 +2592,10 @@ impl Runtime {
                 Ok(PartitionTransitionAnswer::Claim(outcome))
             }
             PartitionClaimStep::Forget => {
-                self.forget_moved_key(&service, owner, &key).await?;
+                let forgotten = self.forget_moved_key(&service, owner, &key).await?;
+                drop(installed);
+                self.confirm_parametrizer_forget(&service, forgotten)
+                    .await?;
                 Ok(PartitionTransitionAnswer::Forgotten)
             }
         }

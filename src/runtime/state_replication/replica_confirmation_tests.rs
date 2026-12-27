@@ -480,6 +480,25 @@ async fn a_node_that_lost_the_unit_gets_no_answer() {
     assert!(!replicas.are_still(&confirmed));
 }
 
+/// A forget waiting for a replica must return to its claimant when Raft gives the unit to another
+/// owner, which will check its own replicas before settling it.
+#[nervix_primitives::test]
+async fn a_wait_ends_when_its_node_loses_the_unit() {
+    let unit = ClaimingUnit::with_replicas(&[REPLICA]);
+    let acme = tenant("acme");
+    let _branch = unit.begin(&acme, CLAIMED);
+    let taken = taken_over(&acme);
+    let replicas = unit.replicas();
+    let ended = CancellationToken::new();
+    let mut wait =
+        pin!(replicas.until_they_hold(&taken, WhileMissing::Wait, unit.schedules(), &ended,));
+    assert!(futures_util::poll!(wait.as_mut()).is_pending());
+
+    unit.schedule(OTHER_REPLICA, &[REPLICA]);
+
+    assert_eq!(wait.await, None);
+}
+
 /// An answer stays good while the unit has no other replica than those it names, also when it has
 /// fewer. A replica that came since may have nothing of the branch.
 #[nervix_primitives::test]

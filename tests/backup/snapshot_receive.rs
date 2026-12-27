@@ -12,7 +12,7 @@
 
 use nervix_backup::{BranchLifecycleRecord, DescribedRuntimeState};
 use nervix_interconnect::{RuntimeState, RuntimeStateKind, StatePlacementEnvelope};
-use nervix_models::{BranchKeyFields, ModelKind};
+use nervix_models::{BranchKeyFields, ModelKind, Unit};
 
 use super::*;
 use crate::common::cluster::{ArchivedBranchList, node_name};
@@ -183,6 +183,7 @@ async fn inferencer_replica_checkpoints(
         entity,
         replica,
         owner,
+        None,
         SurvivingBranchList::Current,
     )
     .await;
@@ -204,6 +205,7 @@ async fn window_replica_checkpoints(
         entity,
         replica,
         owner,
+        None,
         SurvivingBranchList::Current,
     )
     .await;
@@ -225,6 +227,7 @@ async fn deduplicator_replica_checkpoints(
         entity,
         replica,
         owner,
+        None,
         SurvivingBranchList::Current,
     )
     .await;
@@ -246,6 +249,7 @@ async fn reorderer_replica_checkpoints(
         entity,
         replica,
         owner,
+        None,
         SurvivingBranchList::Current,
     )
     .await;
@@ -267,7 +271,61 @@ async fn window_replica_checkpoints_beside_an_older_list(
         entity,
         replica,
         owner,
+        None,
         SurvivingBranchList::Older,
+    )
+    .await;
+}
+
+#[given(
+    expr = "window processor {string} partition {int} has complete checkpoints for both branches \
+            on its replica"
+)]
+async fn window_partition_replica_checkpoints(
+    world: &mut ScenarioWorld,
+    entity: String,
+    partition: u32,
+) {
+    let status = world
+        .last_command_output
+        .as_deref()
+        .assured("the scenario reads cluster status before checking its replica");
+    let unit = Unit::partition(partition);
+    let unit_field = unit.status_field();
+    let mut placements = status.lines().filter_map(|line| {
+        if line
+            .split_whitespace()
+            .any(|field| field == unit_field.trim())
+        {
+            ScheduledPlacement::from_status(line, &world.domain, "window_processor", &entity)
+        } else {
+            None
+        }
+    });
+    let placement = placements
+        .next()
+        .assured("the configured partition appears in cluster status");
+    assert!(
+        placements.next().is_none(),
+        "the partition has one placement"
+    );
+    let owner = placement
+        .owner
+        .assured("the populated window's partition is owned")
+        .to_owned();
+    let replica = placement
+        .replicas
+        .first()
+        .assured("the cluster was configured for one replica")
+        .to_string();
+    branch_replica_checkpoints(
+        world,
+        ModelKind::WindowProcessor,
+        entity,
+        replica,
+        owner,
+        Some(unit),
+        SurvivingBranchList::Current,
     )
     .await;
 }
@@ -425,6 +483,7 @@ async fn branch_replica_checkpoints(
     entity: String,
     replica: String,
     owner: String,
+    unit: Option<Unit>,
     surviving: SurvivingBranchList,
 ) {
     let state_kind = match owner_kind {
@@ -443,7 +502,11 @@ async fn branch_replica_checkpoints(
     };
     let lifecycle = lifecycles
         .iter()
-        .find(|lifecycle| lifecycle.owner_kind == owner_kind && lifecycle.entity.as_str() == entity)
+        .find(|lifecycle| {
+            lifecycle.owner_kind == owner_kind
+                && lifecycle.entity.as_str() == entity
+                && unit.is_none_or(|unit| lifecycle.unit == unit)
+        })
         .expect("the populated branch lifecycle is archived");
     assert_eq!(
         lifecycle.branches.len(),

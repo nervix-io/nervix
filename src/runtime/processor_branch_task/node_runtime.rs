@@ -1331,8 +1331,8 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         )
                     );
                     match started {
-                        // A key that was forgotten stays published as held here until that is
-                        // stored.
+                        // A forgotten key stays published as held until the assigned replicas
+                        // confirm the saved removal.
                         HolderStepStart::Answered | HolderStepStart::Started => {}
                         HolderStepStart::Waits(request) => {
                             waiting = Some(ParkedEvent {
@@ -1343,6 +1343,27 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                             });
                         }
                     }
+                    continue;
+                }
+                ProcessorNodeCommand::PartitionForgetReplicated {
+                    epoch,
+                    revision,
+                    held,
+                    response,
+                } => {
+                    let confirmed = match moves.as_mut() {
+                        Some(moves)
+                            if moves.transition().epoch == epoch
+                                && runtime_handle.is_still_held(&held) =>
+                        {
+                            moves.confirm_forgotten(revision);
+                            true
+                        }
+                        Some(_) | None => false,
+                    };
+                    response
+                        .send(confirmed)
+                        .means_peer_left("the claimant stopped waiting for its holder's replicas");
                     continue;
                 }
                 // A retired transition changes the unit's branches and hands input to them, so it

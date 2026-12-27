@@ -85,7 +85,11 @@ impl Runtime {
     /// Announce a checkpoint of `placement` this node has just written, through the replication of
     /// the state it holds for the placement. A placement it holds no state for has no replication to
     /// announce through; its replicas catch up through their own synchronization.
-    pub(super) fn announce_stored_checkpoint(&self, placement: &RuntimeStatePlacement, lsm: u64) {
+    pub(in crate::runtime) fn announce_stored_checkpoint(
+        &self,
+        placement: &RuntimeStatePlacement,
+        lsm: u64,
+    ) {
         self.with_placement_replication(placement, |replication| {
             self.announce_checkpoint(placement, replication, lsm);
         });

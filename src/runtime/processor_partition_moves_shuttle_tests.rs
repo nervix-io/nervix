@@ -59,6 +59,7 @@ use crate::{
         RelayRecordBatch, ScheduledStateAssignment, ScheduledStateIdentity,
         parametrizer_partition::TestBranchPartition,
         processor_branch_task::shutdown_all_processor_branches,
+        state_replication::HeldBy,
         test_fixtures::{
             domain, holder_start, inherited_tenant_key, install_test_domain_revision,
             install_unpaced_test_domain, junction_branch_template, named, place_test_units,
@@ -1111,22 +1112,37 @@ impl HoldingUnit {
 
     /// Takes what the unit's node was asked for.
     fn command(&mut self, command: Option<ProcessorNodeCommand>) {
-        let Some(ProcessorNodeCommand::PartitionKey(request)) = command else {
-            panic!("the model's claimants only ask the unit to release or to forget keys");
-        };
-        let started = begin_holder_step(
-            &self.moving.context,
-            &self.moving.template,
-            &mut self.instances,
-            &mut self.steps,
-            Some(&mut self.moves),
-            &self.clock,
-            request,
-        );
-        assert!(
-            matches!(started, HolderStepStart::Answered),
-            "neither a released key nor one a reset replaces has a branch to stop"
-        );
+        match command {
+            Some(ProcessorNodeCommand::PartitionKey(request)) => {
+                let started = begin_holder_step(
+                    &self.moving.context,
+                    &self.moving.template,
+                    &mut self.instances,
+                    &mut self.steps,
+                    Some(&mut self.moves),
+                    &self.clock,
+                    request,
+                );
+                assert!(
+                    matches!(started, HolderStepStart::Answered),
+                    "neither a released key nor one a reset replaces has a branch to stop"
+                );
+            }
+            Some(ProcessorNodeCommand::PartitionForgetReplicated {
+                epoch,
+                revision,
+                held,
+                response,
+            }) => {
+                assert_eq!(epoch, self.moving.transition.epoch);
+                assert_eq!(held, HeldBy::Nobody, "the model has no assigned replicas");
+                self.moves.confirm_forgotten(revision);
+                response
+                    .send(true)
+                    .assured("the claimant still waits for its holder's forget");
+            }
+            _ => panic!("the model's claimants only ask the unit to release or to forget keys"),
+        }
     }
 }
 

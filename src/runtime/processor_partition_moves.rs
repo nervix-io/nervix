@@ -636,7 +636,7 @@ impl ProcessorPartitionMoves {
         if !self.lifecycle.is_awaited() {
             return;
         }
-        let mut left = self.holdings.observe_stored(revision);
+        let mut left = false;
         if self.lifecycle.is_covered_by(revision) {
             left |= self
                 .holdings
@@ -660,12 +660,24 @@ impl ProcessorPartitionMoves {
     /// The wait for a stored lifecycle of the branches `instances` hold now, which no longer names
     /// one that a claimant took over.
     fn await_forgotten(&mut self, instances: &mut ProcessorBranches) -> StoredRevision {
-        self.lifecycle.await_forget(Self::next_lifecycle(instances))
+        let revision = Self::next_lifecycle(instances);
+        self.holdings
+            .leave_once_replicated(revision, |key| instances.contains_key(&Some(key.clone())));
+        self.lifecycle.await_forget(revision)
+    }
+
+    /// A holder's replicas confirmed the saved lifecycle without its forgotten keys. The holder
+    /// may now stop publishing those keys as pending in this partition transition.
+    pub(super) fn confirm_forgotten(&mut self, revision: u64) {
+        if self.holdings.observe_replicated(revision) {
+            self.publish();
+        }
     }
 
     /// Starts storing the lifecycle `instances` form as `save`, when a claim was installed or a key
     /// forgotten since the last save started and none runs. One save covers all of them that came
-    /// before it starts, and the keys forgotten by then leave the published holdings once it ends.
+    /// before it starts. Forgotten keys leave the published holdings after the assigned replicas
+    /// confirm the saved lifecycle.
     pub(super) fn store_owed_lifecycle(
         &mut self,
         save: &mut ClaimedLifecycleSave,
@@ -676,6 +688,7 @@ impl ProcessorPartitionMoves {
         if save.runs() {
             return;
         }
+        let offer_forget = self.lifecycle.awaits_forget();
         let Some(reach) = self.lifecycle.take_due_save() else {
             return;
         };
@@ -686,9 +699,15 @@ impl ProcessorPartitionMoves {
                 let branches = instances.snapshot_entries();
                 let transition = StoredTransition::naming(self.transition.epoch, instances);
                 let transition = Some(transition);
-                save.start(runtime, placement, revision, branches, transition, reach);
-                self.holdings
-                    .leave_once_stored(revision, |key| instances.contains_key(&Some(key.clone())));
+                save.start(
+                    runtime,
+                    placement,
+                    revision,
+                    branches,
+                    transition,
+                    reach,
+                    offer_forget,
+                );
             }
             Err(error) => {
                 let error = error.change_context(BranchLruSnapshotError::Unplaced);

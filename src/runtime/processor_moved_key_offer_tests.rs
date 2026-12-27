@@ -2,10 +2,9 @@
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** Tests of the list a replica gets when it asks for one: a list saved for an installed
-//!   claim at once, and a list saved only to confirm forgets not before the unit's next regular
-//!   snapshot, also where it is too large for a save beside the unit's loop and where the unit
-//!   starts again in between.
+//! - **Owns.** Tests of the list a replica gets when it asks for one: lists saved for an installed
+//!   claim or a forget at once, and lists saved by the unit's regular snapshot when a save beside
+//!   the unit's loop is too large or the unit starts again.
 //! - **Depends on.** The driven moves and the running holder of the forget tests, the production
 //!   saves, and the answer of the unit's node to a replica's question.
 //! - **Must not know.** What a replica does with a list, or how an offer of one travels between
@@ -80,13 +79,10 @@ impl DrivenClaims<'_> {
     }
 }
 
-/// A replica drops its copy of a key's state with the first list that no longer names the key. The
-/// unit that took the key over has the state on every replica of its own before it asks for the
-/// forget, so nothing waits for the holder's replicas to drop theirs. The list a holder saves to
-/// confirm its forgets therefore stays with the holder's node, and the replicas hear of it with the
-/// holder's next regular snapshot.
+/// A replica drops its copy of a key's state with the first list that no longer names the key. A
+/// holder offers the list it saved for each forget before that forget can be reported as settled.
 #[nervix_primitives::test]
-async fn replicas_hear_of_a_forgotten_key_with_the_holders_next_regular_snapshot() {
+async fn replicas_hear_of_a_forgotten_key_with_the_holders_forget_save() {
     let unit = RepartitionedUnit::holder(SNAPSHOTS_LATER);
     let [beta, zeta, gamma] = ["beta", "zeta", "gamma"].map(tenant);
     let mut restored = unit
@@ -96,7 +92,7 @@ async fn replicas_hear_of_a_forgotten_key_with_the_holders_next_regular_snapshot
     let mut holder = DrivenClaims::begin(&unit, restored);
     let mut persisted = 0;
     holder.snapshot(&mut persisted);
-    let told = unit
+    let mut told = unit
         .list_for_replica(None)
         .await
         .expect("a regular snapshot tells the replicas of the list");
@@ -115,20 +111,13 @@ async fn replicas_hear_of_a_forgotten_key_with_the_holders_next_regular_snapshot
             Some(true),
             "the forget waits for the holder's store alone"
         );
-        assert_eq!(
-            unit.list_for_replica(Some(told.revision)).await,
-            None,
-            "a replica hears of a forgotten key before the holder's regular snapshot"
-        );
-        assert_eq!(unit.list_for_replica(None).await, Some(told.clone()));
+        let given = unit
+            .list_for_replica(Some(told.revision))
+            .await
+            .expect("the holder offers its saved list without the forgotten key");
+        assert_eq!(Some(&given.branches), named_branches(&left).as_ref());
+        told = given;
     }
-
-    holder.snapshot(&mut persisted);
-    let told_next = unit
-        .list_for_replica(Some(told.revision))
-        .await
-        .expect("a regular snapshot tells the replicas what changed since the one before");
-    assert_eq!(Some(told_next.branches), named_branches(&[&gamma]));
 }
 
 /// A replica takes a claimed key's state only once a list names the key. So the replicas get the
@@ -229,9 +218,8 @@ async fn a_list_too_large_for_its_own_save_brings_the_snapshot_forward_only_for_
     );
 }
 
-/// A unit that starts again in the process it ran in goes on from the list its node holds, and its
-/// replicas may not have been told of that one yet. They are told with the unit's first regular
-/// snapshot, as they would have been without the restart, although nothing changed since.
+/// A unit that starts again in the process it ran in goes on from the list its node holds. Its
+/// forget save already offered the list without the moved key, and its restart keeps that list.
 #[nervix_primitives::test]
 async fn a_unit_that_starts_again_tells_its_replicas_of_the_list_it_goes_on_from() {
     let unit = holding_unit(SNAPSHOTS_SOON);
@@ -253,8 +241,8 @@ async fn a_unit_that_starts_again_tells_its_replicas_of_the_list_it_goes_on_from
         .expect("the replicas were told of a list before the forget");
     assert_eq!(
         Some(given.branches),
-        named_branches(&[&beta, &gamma]),
-        "a replica hears of a forgotten key before the holder's regular snapshot"
+        named_branches(&[&gamma]),
+        "the forget save offered the list without the moved key"
     );
 
     let restarted = Holder::run(unit).await;

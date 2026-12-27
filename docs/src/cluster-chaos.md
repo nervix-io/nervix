@@ -2735,6 +2735,7 @@ continuation.
 
 ```bash
 just chaos run repartition --image nervix:al2023 --fault holder-crash
+just chaos run repartition --image nervix:al2023 --fault holder-crash-after-claim
 just chaos run repartition --image nervix:al2023 --fault claimant-crash
 just chaos run repartition --image nervix:al2023 --fault holder-crash --state-replicas 0
 just chaos run repartition --image nervix:al2023 --partitioning inherited --fault holder-crash
@@ -2805,16 +2806,22 @@ and the boundaries, the partitioned output's end offset in each partition includ
 selects it:
 
 - `holder-crash` kills the holder node.
+- `holder-crash-after-claim` sends one record to a new partition and waits for every processor
+  claimant to report the claim and every holder of that branch to report zero held keys. It then
+  kills the holder node while the other branch still needs to move. It uses the declared partition
+  layout with one state replica. The run uses the ordinary 30-second snapshot interval at the
+  fault, after using a shorter interval to set up the starting checkpoints.
 - `claimant-crash` kills the claimant node.
 - `none` releases the load and kills nothing.
 
 `leader-crash` applies only to a [sequential growth](#sequential-growth).
 
-A node fault releases the load only once Docker's events prove the kill, so no claim begins before
-it. After a holder crash, the claimants receive the next records and their claims wait while the
+The `holder-crash` and `claimant-crash` faults release the load once Docker's events prove the
+kill. After a holder crash, the claimants receive the next records and their claims wait while the
 holder's units fail over, then claim each key from the unit that took its state over. After a
 claimant crash, the next records wait for the claimants' failover, and the promoted claimants claim
-every key from the live holders.
+every key from the live holders. With `holder-crash-after-claim`, the survivors must report that
+the promoted holders have no copy of the moved branch before the run releases the remaining load.
 
 While the node is down, the survivors must settle, every unit the node owned must run on a live node
 and report `transition_from=<node>`, and the outputs must advance. The same container then restarts.
@@ -2853,13 +2860,13 @@ then waits up to 180 seconds for the transition to retire, and judges:
   `reset` naming only the state no replica keeps, `emitter_uncommitted_records:no_replica`; neither
   is judged. The branches those resets name are the resets the processor verdicts read.
 - **The transition.** `verify-repartition-evidence.sh transition` requires the change to have begun
-  the epoch with both counts, every holding unit to still hold its moving key when the fault began
-  (a [sequential growth](#sequential-growth) judges its window instead), and then the retirement:
-  no `previous partitions`, every node's
-  `nervix_parametrizer_partition_epoch` at 2 and `nervix_parametrizer_partition_keys_pending` at 0,
-  a positive sum of `nervix_parametrizer_partition_keys_claimed_total`, a node log line
-  `retired a partition transition` for epoch 2 after the fault began, and both branches' rows in
-  `SHOW RELAY chaos_profiles MATERIALIZED STATE` at profile version 4 after the retirement.
+  the epoch with both counts and the expected held keys at the fault. With `holder-crash-after-claim`
+  only the other branch remains held. A [sequential growth](#sequential-growth) judges its window.
+  After retirement, `previous partitions` disappears. Every node reports
+  `nervix_parametrizer_partition_epoch` at 2 and `nervix_parametrizer_partition_keys_pending` at 0.
+  The sum of `nervix_parametrizer_partition_keys_claimed_total` is positive, a node logs
+  `retired a partition transition` for epoch 2 after the fault begins, and
+  `SHOW RELAY chaos_profiles MATERIALIZED STATE` returns profile version 4 for both branches.
 
 `repartition/verdict-*.json` keeps each verdict. A failing verdict is a product finding, and the run
 continues to the baseline ledger before it exits nonzero. `results/repartition-progress.json`
@@ -8619,15 +8626,14 @@ Its limits:
 - **State publication.** A stateful run's durability verdicts for the deduplicator, window and
   materialized relay rest on a drained and held boundary, because the image exposes no publication
   milestone for them.
-- **Repartition.** The fault lands while every moving key still lies in its holding unit, before
-  any claim began, and the claims run during and after the outage. A kill inside one key's release,
-  installation and forget is left to the claim protocol's Cucumber and Shuttle checks. A holder
-  killed just after its keys' claims settled comes back from a replica that still holds them, and
-  the transition waits for their TTL ([Partition moves: keep no stale copy of a claimed key on a
-  promoted holder](https://app.clickup.com/t/1k5v1m772wz)). The
-  parametrizer's own units, which the scheduler places and `RELOCATE` cannot name, stay where they
-  were first placed, and `SHOW CLUSTER STATUS` does not list them, so whether a fault reached them is
-  not judged. The inherited variants grow both co-partitioned sources in one administration request,
+- **Repartition.** The holder and claimant crash variants exercise claims during and after the
+  outage. The crash after a claim exercises promotion of a holder whose branch had already moved.
+  The claim protocol's Cucumber and Shuttle checks exercise a kill during release, installation
+  and forget. Before replica confirmation, the [stale holder defect](https://app.clickup.com/t/1k5v1m772wz)
+  could leave the transition waiting for the moved branch's TTL. The parametrizer's own units, which the scheduler
+  places and `RELOCATE` cannot name, stay where they were first placed and are absent from
+  `SHOW CLUSTER STATUS`. The verdict uses the graph nodes the status lists. The inherited variants
+  grow both co-partitioned sources in one administration request,
   so the leader never observes them with different counts; sources grown one after the other leave
   their readers stopped ([Inherited partitions: publish the grown epoch once co-partitioned sources
   agree again](https://app.clickup.com/t/1k5v1m772ur)).

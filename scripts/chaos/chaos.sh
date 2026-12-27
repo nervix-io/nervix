@@ -214,8 +214,8 @@ repartition  The stateful graph's partition count changes while every moving key
              previous partition, then the node holding those keys or the node claiming them is
              killed and restarted before the change retires; judged by the processor verdicts, a
              per-partition emitter's order, the recovery report and the retirement (three-node)
-             faults: none (default), holder-crash, claimant-crash, leader-crash (with --growth
-             sequential)
+             faults: none (default), holder-crash, holder-crash-after-claim (declared partitions
+             with one replica), claimant-crash, leader-crash (with --growth sequential)
              --partitioning declared (default, 4 to 8), inherited or inherited-group (12 to 16 Kafka
              partitions); --state-replicas 0 with a declared holder-crash loses the holders' state
              --growth together (default) grows both Kafka sources at once; sequential grows them one

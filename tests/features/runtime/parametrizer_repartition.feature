@@ -1969,6 +1969,140 @@ Feature: Changing a running parametrizer's partition count
     # No node is left that could keep a replica of partition 5, so the change ends.
     And within "90s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
 
+  Scenario Outline: A promoted holder keeps its own window state after another branch has moved to a claimant on <claimant_node>
+    Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE SCHEMA summary ( tenant STRING, first_seq I64 OPTIONAL, last_seq I64 OPTIONAL );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge repartition-settled-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
+      CREATE WINDOW PROCESSOR remembered FROM events
+        WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
+        TO summaries SET tenant = FIRST(input.tenant), first_seq = FIRST(input.seq), last_seq = LAST(input.seq);
+      START;
+      RELOCATE WINDOW PROCESSOR remembered PARTITION 1 ONTO NODE node-3 IGNORE PREFERENCES;
+      RELOCATE WINDOW PROCESSOR remembered PARTITION 2 ONTO NODE node-1 IGNORE PREFERENCES;
+      """
+    And http payload is posted to node "node-1" with host "repartition-settled-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","seq":11}
+      """
+    And http payload is posted to node "node-1" with host "repartition-settled-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"gamma","seq":21}
+      """
+    And http payload is posted to node "node-1" with host "repartition-settled-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"lambda","seq":31}
+      """
+    Then within "30s" a client of every node sees window "remembered" hold 3 rows
+    When these Plexus commands are executed on node "node-1"
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the last command output contains
+      """
+      kind=window_processor name=remembered unit=partition:1 owner=node-3
+      """
+    Given window processor "remembered" partition 1 has complete checkpoints for both branches on its replica
+    # The replica holds both open windows. A settled claim must reach it before the next
+    # periodic checkpoint. Lambda keeps the transition open when beta alone finishes moving.
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER CLUSTER SET RUNTIME_STATE_SNAPSHOT_INTERVAL = 10m;
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
+      RELOCATE WINDOW PROCESSOR remembered PARTITION 5 ONTO NODE <claimant_node> IGNORE PREFERENCES;
+      """
+    Then within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" contains
+      """
+      previous partitions: 4
+      window_processor remembered partition 1: owner=node-3 held=1 claiming=0 waiting=0 claimed=0
+      """
+    When http payload is posted to node "node-1" with host "repartition-settled-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","seq":12}
+      """
+    Then within "30s" a client of every node sees window "remembered" hold 4 rows
+    And within "90s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" contains
+      """
+      window_processor remembered partition 1: owner=node-3 held=0 claiming=0 waiting=0 claimed=0
+      window_processor remembered partition 5: owner=<claimant_node> held=0 claiming=0 waiting=0 claimed=1
+      """
+    # The stopping process may write a final checkpoint. The test promotes the copy that was
+    # already on the replica when the holder reported zero held keys.
+    When runtime state replica installations fail on every node
+    And node "node-3" is stopped
+    Then node "node-1" eventually observes a stable leader
+    When runtime state replica installations succeed again on every node
+    Then within "90s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports these moves, whatever their owners
+      """
+      previous partitions: 4
+      window_processor remembered partition 1: held=0 claiming=0 waiting=0 claimed=0
+      window_processor remembered partition 2: held=1 claiming=0 waiting=0 claimed=0
+      """
+    When these Plexus commands are executed on node "node-1"
+      """
+      CREATE SUBSCRIPTION after_promotion TO summaries;
+      """
+    # A claimant on node-3 must also recover. Its first output starts with the row the holder
+    # transferred, regardless of whether its replica had caught up to the row that began the move.
+    And http payload is posted to node "node-1" with host "repartition-settled-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","seq":13}
+      """
+    And http payload is posted to node "node-1" with host "repartition-settled-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","seq":14}
+      """
+    Then within "60s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"beta" | "first_seq":11
+      """
+    When http payload is posted to node "node-1" with host "repartition-settled-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"gamma","seq":22}
+      """
+    And http payload is posted to node "node-1" with host "repartition-settled-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"gamma","seq":23}
+      """
+    And http payload is posted to node "node-1" with host "repartition-settled-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"lambda","seq":32}
+      """
+    And http payload is posted to node "node-1" with host "repartition-settled-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"lambda","seq":33}
+      """
+    Then within "60s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"gamma" | "first_seq":21 | "last_seq":23
+      "tenant":"lambda" | "first_seq":31 | "last_seq":33
+      """
+    And within "90s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
+
+    Examples:
+      | claimant_node |
+      | node-2        |
+      | node-3        |
+
   @long_running
   Scenario Outline: A backup cut while keys are still moving restores every key into its partition under the new count
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"

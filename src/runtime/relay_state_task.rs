@@ -424,6 +424,24 @@ impl RelayStateRun {
                 }
                 ControlFlow::Continue(())
             }
+            RelayStateCommand::ForgetReplicated {
+                epoch,
+                revision,
+                held,
+                response,
+            } => {
+                let confirmed = match self.moves.as_mut() {
+                    Some(moves) if moves.epoch() == epoch && self.runtime.is_still_held(&held) => {
+                        moves.confirm_forgotten(revision);
+                        true
+                    }
+                    Some(_) | None => false,
+                };
+                response
+                    .send(confirmed)
+                    .means_peer_left("the claimant stopped waiting for its holder's replicas");
+                ControlFlow::Continue(())
+            }
             RelayStateCommand::PartitionClaim(progress) => self.claim_progressed(progress).await,
             RelayStateCommand::PartitionDemand(demanded) => {
                 if let Some(moves) = self.moves.as_mut() {

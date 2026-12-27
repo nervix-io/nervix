@@ -3,8 +3,9 @@
 # are ready. Runs the stateful scenario's two interleaved branches, durability milestone and
 # processor verdicts around a change of the stateful parametrizer's partition count. The change
 # begins while the load holds, so every key it moves still lies in its previous partition; the
-# fault then kills the node that holds those keys or the node that claims them and restarts it
-# before the change retires. Besides the processor verdicts the run judges each branch's order
+# fault then kills the holder or claimant and restarts it before the change retires. The fault
+# after a settled claim lets one branch move before it kills the holder. Besides the processor
+# verdicts the run judges each branch's order
 # through a per-partition emitter, the forced recovery every unit the fault moved reports, and the
 # transition's retirement once the cluster is whole.
 #
@@ -38,6 +39,8 @@ else
 fi
 repartition_epoch=2
 repartition_branches=(alpha beta)
+# The interval the settled-claim case installs once the starting checkpoints are ready.
+repartition_after_claim_snapshot_interval=30s
 # The profile version the materialized rows hold once the transition retired, written once the
 # traffic ended. A relay owner keeps a row for the TTL after the row's last write, so this write
 # keeps the rows the retirement is judged by within their TTL; an inherited relay also moves a row
@@ -264,13 +267,14 @@ repartition_opened() {
 # The keys each lazily claimed entity still holds in its previous partition, one object each, as
 # JSON: the moving branches, whose current partition differs from their previous one.
 repartition_held_keys() {
-    local entity branch
+    local entity branch claimed_branch="${1:-}"
     local entities=("${repartition_lazy_entities[@]}")
     if [[ "${repartition_partitioning}" != declared ]]; then
         entities+=('relay chaos_profiles')
     fi
     for entity in "${entities[@]}"; do
         for branch in "${repartition_branches[@]}"; do
+            [[ "${branch}" != "${claimed_branch}" ]] || continue
             # An inherited holder cannot tell where a key's next record will place it, so it holds
             # every key until that record arrives, a key that stays in its partition included.
             if [[ "${repartition_partitioning}" == declared \
@@ -309,6 +313,43 @@ repartition_rows_claimed() {
     repartition_describe "${node_hosts[0]}" "${output}" || return 1
     jq -e '[.units[] | select(.kind == "relay" and .name == "chaos_profiles")] as $units
            | ($units | length) > 0 and all($units[]; .held == 0 and .claiming == 0)' "${output}.json" >/dev/null
+}
+
+# Checks the holder of the branch moved before the fault. Before the fault the claimant also
+# reports the claim. After promotion the elected holder reports its recovered holdings.
+repartition_claimed_branch_forgotten() {
+    local input="$1"
+    local require_claim="$2"
+    local branch="${repartition_claimed_branch}"
+    local entities
+    entities="$(printf '%s\n' "${repartition_lazy_entities[@]}" | jq -Rsc 'split("\n")[:-1]')"
+    jq -e --argjson entities "${entities}" --argjson require_claim "${require_claim}" \
+        --argjson holder "${repartition_previous_unit[${branch}]}" \
+        --argjson claimant "${repartition_current_unit[${branch}]}" '
+        . as $status
+        | .previous != null
+          and all($entities[]; split(" ") as $entity
+              | any($status.units[]; .kind == $entity[0] and .name == $entity[1]
+                    and .unit == $holder and .held == 0)
+                and (($require_claim | not) or any($status.units[];
+                    .kind == $entity[0] and .name == $entity[1] and .unit == $claimant
+                    and .claimed > 0 and .claiming == 0)))
+          and ([.units[] | select(.kind == "relay" and .name == "chaos_profiles")]
+               | length > 0 and all(.[]; .held == 0 and .claiming == 0))
+    ' "${input}" >/dev/null
+}
+
+repartition_wait_for_claim() {
+    local output="$1"
+    repartition_describe "${node_hosts[0]}" "${output}" || return 1
+    repartition_claimed_branch_forgotten "${output}.json" true
+}
+
+repartition_recovered_holdings() {
+    local output="$1"
+    repartition_describe "${stateful_survivor}" "${output}" || return 1
+    jq -e '.previous != null and (.units | length > 0) and all(.units[]; .unavailable == null)' \
+        "${output}.json" >/dev/null
 }
 
 # True once DESCRIBE PARAMETRIZER shows the current count's epoch with no previous count.
@@ -698,12 +739,16 @@ repartition_release_load() {
 
 # Runs as the fault's BEFORE hook, immediately before anything is injected: reads the transition and
 # every unit's owner and records where the source and outputs stood. A run without a fault releases
-# the load here; a node fault releases it only once the node is down, so no key's claim begins
-# before the fault and every claim of the run waits for the killed node's units.
+# the load here. Holder-crash-after-claim releases one record before the fault. The other node
+# faults release the load once the node is down, so their claims wait for the killed node's units.
 repartition_before_fault() {
     local case_dir="${stateful_case_dir}"
     repartition_describe "${node_hosts[0]}" "${case_dir}/fault/at-fault" \
         || repartition_fail injection 'DESCRIBE PARAMETRIZER was unavailable immediately before the fault'
+    if [[ "${fault}" == holder-crash-after-claim ]]; then
+        repartition_claimed_branch_forgotten "${case_dir}/fault/at-fault.json" true \
+            || repartition_fail injection 'the holder still has the claimed key at the fault boundary'
+    fi
     repartition_status "${node_hosts[0]}" "${case_dir}/fault/status-before" \
         || repartition_fail injection 'SHOW CLUSTER STATUS was unavailable immediately before the fault'
     repartition_record_fault_start "${case_dir}"
@@ -754,7 +799,9 @@ repartition_failover() {
     local case_dir="${stateful_case_dir}"
     local target_node="${stateful_target_node}"
     local survivor="${stateful_survivor}"
-    repartition_release_load
+    if [[ "${fault}" != holder-crash-after-claim ]]; then
+        repartition_release_load
+    fi
     wait_for 'survivors agree on a caught-up leader' 90 \
         survivors_settled "nervix-${target_node##*-}" "${case_dir}" \
         || repartition_fail product "the survivors did not settle while ${target_node} was down"
@@ -764,6 +811,14 @@ repartition_failover() {
             || repartition_fail product "the stateful units did not fail over from ${target_node}"
     fi
     stateful_failover_ms="$(( $(epoch_ms) - node_fault_started_ms ))"
+    if [[ "${fault}" == holder-crash-after-claim ]]; then
+        wait_for 'promoted holders report their holdings' "${repartition_claim_bound}" \
+            repartition_recovered_holdings "${case_dir}/fault/recovered-holdings" \
+            || repartition_fail product 'the promoted holders did not report their holdings'
+        repartition_claimed_branch_forgotten "${case_dir}/fault/recovered-holdings.json" false \
+            || recovery_finding "${case_dir}" "a promoted holder kept the claimed ${repartition_claimed_branch} branch"
+        repartition_release_load
+    fi
     if [[ "${repartition_growth}" == sequential ]]; then
         wait_for "every reader waiting on a live node while ${target_node} is down" "${stateful_failover_bound}" \
             repartition_readers_waiting "${survivor}" "${case_dir}/fault/readers-during" "${target_node}" \
@@ -893,7 +948,7 @@ repartition_verify() {
     local holdings target_role
     holdings="$(repartition_holdings_json)"
     case "${fault}" in
-        holder-crash) target_role=holder ;;
+        holder-crash | holder-crash-after-claim) target_role=holder ;;
         claimant-crash) target_role=claimant ;;
         leader-crash) target_role=leader ;;
         *) target_role=none ;;
@@ -960,7 +1015,7 @@ repartition_verify() {
             --readers-before-close "${case_dir}/change/readers-before-close.txt"
             --before-close "${case_dir}/change/before-close.txt")
     else
-        held="$(repartition_held_keys)"
+        held="$(repartition_held_keys "${repartition_claimed_branch:-}")"
     fi
     jq -n --arg fault "${fault}" --arg fault_started_at "${node_fault_since}" \
         --argjson previous "${repartition_previous}" --argjson current "${repartition_current}" \
@@ -1005,7 +1060,8 @@ repartition_holdings_json() {
     for entity in "${repartition_lazy_entities[@]}" 'relay chaos_profiles'; do
         for branch in "${repartition_branches[@]}"; do
             unit="${repartition_previous_unit[${branch}]}"
-            if [[ "${entity}" == 'relay chaos_profiles' && "${repartition_partitioning}" == declared ]]; then
+            if [[ "${branch}" == "${repartition_claimed_branch:-}" \
+                || ( "${entity}" == 'relay chaos_profiles' && "${repartition_partitioning}" == declared ) ]]; then
                 unit="${repartition_current_unit[${branch}]}"
             fi
             jq -nc --arg component "${repartition_entity_component[${entity}]}" --arg kind "${entity% *}" \
@@ -1043,6 +1099,7 @@ run_repartition() {
     repartition_window_closed_at=""
     repartition_window_closed_ms=null
     repartition_window_records=null
+    repartition_claimed_branch=""
 
     failure_category=product
     phase 'repartition: placement'
@@ -1158,10 +1215,28 @@ run_repartition() {
     hold_ms=$((interval_ms * stateful_milestone_publications))
     sleep "$((hold_ms / 1000)).$(printf '%03d' $((hold_ms % 1000)))"
 
+    if [[ "${fault}" == holder-crash-after-claim ]]; then
+        # Use the product's ordinary interval at the fault. The shorter setup interval lets the
+        # replicas take the test's starting checkpoints without a long wait.
+        local setting_dir="${case_dir}/change/snapshot-interval"
+        admin_cli_batch "${node_hosts[0]}" chaos_baseline "${setting_dir}" "${repartition_change_bound}" \
+            alter "ALTER CLUSTER SET RUNTIME_STATE_SNAPSHOT_INTERVAL = ${repartition_after_claim_snapshot_interval};" \
+            || repartition_fail product 'the ordinary snapshot interval could not be applied'
+        batch_read_succeeded "${setting_dir}" alter \
+            || repartition_fail product 'the snapshot interval change did not succeed'
+        # The fixture alternates the branches by sequence. Admit just the next record so the
+        # other key keeps the transition open through the fault.
+        repartition_claimed_branch="${repartition_branches[$((volatile_end % 2))]}"
+        stateful_hold_after "$((volatile_end + 1))"
+        wait_for "holders forget the claimed ${repartition_claimed_branch} branch" "${repartition_claim_bound}" \
+            repartition_wait_for_claim "${case_dir}/change/one-branch-claimed" \
+            || repartition_fail product 'the holder did not settle the claim before the fault'
+    fi
+
     local fault_seconds target_node="" target_host=""
     fault_seconds="$(stateful_fault_seconds)"
     case "${fault}" in
-        holder-crash) target_node="${holder_node}" ;;
+        holder-crash | holder-crash-after-claim) target_node="${holder_node}" ;;
         claimant-crash) target_node="${claimant_node}" ;;
         leader-crash) target_node="${leader}" ;;
     esac
@@ -1178,9 +1253,13 @@ run_repartition() {
             phase 'repartition: no fault'
             node_fault_begin repartition_before_fault
             ;;
-        holder-crash | claimant-crash | leader-crash)
+        holder-crash | holder-crash-after-claim | claimant-crash | leader-crash)
             target_host="nervix-${target_node##*-}"
-            phase "repartition: SIGKILL of ${fault%-crash} node ${target_host}"
+            if [[ "${fault}" == holder-crash-after-claim ]]; then
+                phase "repartition: SIGKILL of holder node ${target_host} after ${repartition_claimed_branch} moved"
+            else
+                phase "repartition: SIGKILL of ${fault%-crash} node ${target_host}"
+            fi
             node_fault_kill "${case_dir}" "${target_host}" "${fault_seconds}" repartition_before_fault \
                 repartition_failover
             ;;
@@ -1288,6 +1367,8 @@ repartition_progress() {
         --arg fault "${fault}" \
         --arg partitioning "${repartition_partitioning}" \
         --arg growth "${repartition_growth}" \
+        --arg claimed_before_fault "${repartition_claimed_branch}" \
+        --arg after_claim_snapshot_interval "${repartition_after_claim_snapshot_interval}" \
         --argjson previous "${repartition_previous}" \
         --argjson current "${repartition_current}" \
         --argjson replicas "${CHAOS_REPLICA_COUNT:-0}" \
@@ -1318,6 +1399,10 @@ repartition_progress() {
           deployment: {replica_count: $replicas, state_snapshot_interval: $snapshot_interval,
                        leader_and_ingestion: $leader, holder_node: $holder_node,
                        claimant_node: $claimant_node, fault_target: $target_node},
+          claim_before_fault: (if $claimed_before_fault == "" then null
+                               else {branch: $claimed_before_fault,
+                                     state_snapshot_interval: $after_claim_snapshot_interval}
+                               end),
           boundaries: {milestone_records: $milestone_records, fault_records: $fault_records,
                        recovered_records: $recovered_records, final_records: $final_records,
                        pre_fault_outputs: $boundaries[0].pre_fault_outputs,

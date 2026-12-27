@@ -303,14 +303,16 @@ impl UnitReplicas<'_> {
                 BranchCopy::Nothing | BranchCopy::Stateless | BranchCopy::Missing => None,
             };
             let assigned = self.assigned(&taken.checkpoint);
-            let owned = assigned.is_some();
+            if assigned.is_none() {
+                // A later schedule took the unit from this node. Its next owner must make a new
+                // replica check in its own history, so this wait cannot settle the old claim.
+                return None;
+            }
             let held = Self::holding(taken, assigned, checkpoint.as_ref(), &branch);
             if held.is_some() {
                 return held;
             }
-            if let (BranchCopy::Missing, WhileMissing::GiveUp) = (&branch, missing)
-                && owned
-            {
+            if let (BranchCopy::Missing, WhileMissing::GiveUp) = (&branch, missing) {
                 return None;
             }
             // The wait for the reports that this brings is registered above.
@@ -348,10 +350,10 @@ impl UnitReplicas<'_> {
         checkpoint: Option<&ReplicaConfirmations>,
         branch: &BranchCopy,
     ) -> Option<HeldBy> {
+        let assigned = assigned?;
         if let BranchCopy::Stateless = branch {
             return Some(HeldBy::Nobody);
         }
-        let assigned = assigned?;
         if !assigned.is_empty()
             && !(checkpoint?.cover(&assigned, taken.since) && branch.is_held_by(&assigned))
         {
