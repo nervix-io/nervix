@@ -87,6 +87,8 @@ pub(super) use planned_move::{PartitionMove, PartitionMoveWait};
 pub(super) use table::{BranchTable, BranchTableEntry, BranchTableView};
 pub(super) use walk::{BranchWalk, WalkedBranch};
 
+#[cfg(all(test, feature = "shuttle"))]
+pub(super) use self::moving_branches::shuttle_tests::{Beginning, FollowingNode, News, moving_key};
 #[cfg(test)]
 pub(super) use self::test_partitions::{TestBranchPartition, tenant_order, test_table_view};
 use self::{
@@ -94,7 +96,7 @@ use self::{
     moving_branches::DepartureSettling, owed_forgets::OwedForget, transition::OwnerTransition,
 };
 pub(super) use self::{
-    confirmation::{FollowedTables, UnitTables},
+    confirmation::{ChangeConfirmation, FollowedTables, UnitTables},
     transition::AnnouncedTable,
 };
 use super::{

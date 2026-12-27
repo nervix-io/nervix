@@ -3,7 +3,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** The proof that a partition whose units run on can be read at every moment of that,
-//!   and that the service of a partition the change had taken away is never missing.
+//!   that the service of a partition the change had taken away is never missing, and that no
+//!   statement changes state by the table of a service that was out of its place.
 //! - **Depends on.** The installed partition services and the runtime test fixtures.
 //! - **Must not know.** Why the change failed, or how its other steps are taken back.
 
@@ -16,7 +17,7 @@ use std::pin::pin;
 
 use futures_util::FutureExt as _;
 
-use super::*;
+use super::{tests::tenant, *};
 use crate::runtime::test_fixtures::{domain, install_unpaced_test_domain, named};
 
 /// A change replaced the service of one partition and added another partition, and then failed. The
@@ -74,6 +75,52 @@ async fn a_failed_change_puts_every_partition_service_back_without_a_gap() {
         assert!(readable(service.subject.unit));
     }
     assert!(!readable(added), "the partition the change added is gone");
+    runtime.clear_parametrizer_partitions(&domain).await;
+}
+
+/// While a change had another service in the place of this one, this one took no news of the
+/// partition's owner, and a statement may have had the owner confirm the table of that other one.
+/// Once the change failed and this service is back, a statement that changes state goes by its table
+/// only after the owner confirmed it. Whoever only lists the branches goes on.
+#[nervix_primitives::test]
+async fn a_service_that_came_back_serves_a_statement_once_its_owner_confirmed_its_table() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    install_unpaced_test_domain(&runtime, &domain);
+    let parametrizer = named::<ParametrizerName>("by_tenant");
+    let follow = || {
+        runtime.install_test_branch_partition(
+            &domain,
+            &parametrizer,
+            Unit::SINGLE,
+            named("node-2"),
+            [(tenant("acme"), 1)],
+        )
+    };
+    let to_change = || runtime.branch_table_to_change(&domain, &parametrizer, Unit::SINGLE);
+    let before = follow();
+    let snapshot = runtime.snapshot_parametrizer_partition_services(&domain);
+    follow();
+    assert!(to_change().is_some(), "nobody doubts this table");
+
+    runtime
+        .restore_parametrizer_partition_services(&domain, snapshot)
+        .await;
+    assert!(
+        to_change().is_none(),
+        "the table may lack what the owner decided meanwhile"
+    );
+    assert!(
+        runtime
+            .settled_branch_table(&domain, &parametrizer, Unit::SINGLE)
+            .is_ok()
+    );
+
+    before
+        .receive_complete_table(7, ["acme", "beta"].map(|name| (tenant(name), 1)))
+        .await;
+    let table = to_change().assured("the owner brought its complete table");
+    assert_eq!(table.version, 7);
     runtime.clear_parametrizer_partitions(&domain).await;
 }
 

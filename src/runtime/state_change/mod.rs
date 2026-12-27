@@ -4,9 +4,10 @@
 //! - **Owns.** The handle of one running unit whose state a statement changes; working through the
 //!   unit's branches one page at a time, the ones its partition has and the ones it still holds for
 //!   other partitions; and admitting each page's changes as the unit's own work.
-//! - **Depends on.** The unit's task, the partitions' branch tables, the unit's part in a partition
-//!   transition with what it publishes about it, its freeze and work counts, whether its domain
-//!   stops or pauses on this node, and the statement's compiled condition and `SET` list.
+//! - **Depends on.** The unit's task, the branch tables the statement had confirmed for it, the
+//!   unit's part in a partition transition with what it publishes about it, its freeze and work
+//!   counts, whether its domain stops or pauses on this node, and the statement's compiled condition
+//!   and `SET` list.
 //! - **Must not know.** Plexus text, the schedule a statement was planned against, who asked for
 //!   the change, or where its report goes.
 
@@ -27,17 +28,20 @@ mod record_update;
 pub(in crate::runtime) mod records;
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_tests;
+mod tables;
 
 use std::future::Future;
 
 use arrow_schema::FieldRef;
+use nervix_interconnect::state_change::{ConfirmedBranchTables, UnitTaskId};
 use nervix_models::{
     BranchKeyPosition, DeduplicatorName, DomainName, DomainNodeRef, DomainNodeUnitRef,
     InferencerName, ModelKind, NodeRef, NodeUnitRef, ParametrizerName, RelayName,
     ResolvedParametrization, Unit,
 };
-use nervix_primitives::sync::{
-    Arc, CancellationToken, DropGuard, Mutex, MutexGuard, StdArc, mpsc, watch,
+use nervix_primitives::{
+    sync::{Arc, CancellationToken, DropGuard, Mutex, MutexGuard, StdArc, mpsc, watch},
+    time::uuid_v7,
 };
 
 pub(crate) use self::{
@@ -46,13 +50,14 @@ pub(crate) use self::{
     moves::RangeVisits,
     page::{ChangedPage, KeyRange, NextPage, NextVisit, VisitedPage},
     record_update::RecordUpdate,
+    tables::TablesConfirmation,
 };
 use self::{
     inferencer::InferencerStateChange,
     judge::{Judgement, RowsToJudge},
     keys::KeysChange,
     moves::VisitedKeys,
-    page::{ChangePage, PageCut, UnitTables},
+    page::{ChangePage, PageCut},
     records::RelayRecordsChange,
 };
 use super::{
@@ -60,7 +65,6 @@ use super::{
     UnitRestore,
     entity_gate::{NodeQuiesceCounters, NodeQuiesceWorkGuard, OwnershipHandoffFreezeWatch},
     materialized_partition_moves::RelayStateCommand,
-    parametrizer_partition::BranchTableView,
     partition_claims::UnitPartitionTransition,
     partition_holdings::UnitHoldings,
     state_table_read::StateTableSeek,
@@ -71,18 +75,33 @@ use crate::registry::InferencerStatePlan;
 ///
 /// Statements that change the same unit take turns, in the order they came, so a branch has at most
 /// one change to apply. The end of the task is announced here too, so a statement that waits for
-/// the unit learns of it whatever it waits for.
-#[derive(Clone, Default)]
+/// the unit learns of it whatever it waits for. The task also has its name here, by which a
+/// statement tells it from the unit's next one.
+#[derive(Clone)]
 pub(super) struct ChangeTurn(Arc<TurnOfTask>);
 
-#[derive(Default)]
 struct TurnOfTask {
+    /// Told apart from every other task that runs the unit, on this node or another one.
+    task: UnitTaskId,
     page: Mutex<()>,
     /// Cancelled once the task ended, by the guard it held while it ran.
     ended: CancellationToken,
 }
 
 impl ChangeTurn {
+    /// The turn of a task that begins now.
+    pub(super) fn of_new_task() -> Self {
+        Self(Arc::new(TurnOfTask {
+            task: UnitTaskId::new(uuid_v7().into_bytes()),
+            page: Mutex::new(()),
+            ended: CancellationToken::new(),
+        }))
+    }
+
+    fn task(&self) -> UnitTaskId {
+        self.0.task
+    }
+
     /// What the unit's task holds for as long as it runs, however it ends.
     pub(super) fn held_by_task(&self) -> DropGuard {
         self.0.ended.clone().drop_guard()
@@ -391,6 +410,10 @@ impl StateChangeUnit {
     /// current partition count places in the unit. `visits` says what the units that held keys of
     /// the range outside their partition did with them.
     ///
+    /// `confirmed` is what [`Self::confirm_branch_tables`] came to for this statement last. While it
+    /// does not let the page go by the tables on this node, the page visits no branch and ends with
+    /// [`NextPage::Unconfirmed`].
+    ///
     /// Once `stop` is cancelled the page begins no further branch, and ends when the branches it
     /// began are done.
     pub(crate) async fn change_placed_page(
@@ -398,34 +421,31 @@ impl StateChangeUnit {
         rows: &SelectedRows,
         range: &KeyRange,
         visits: &Arc<RangeVisits>,
+        confirmed: Option<&ConfirmedBranchTables>,
         stop: &CancellationToken,
     ) -> ChangedPage {
-        let mut page = ChangePage::empty(range.after.clone());
-        let cut = self
-            .work_through(rows, range, visits, &mut page, stop)
-            .await
-            .err();
-        page.finish(self.unit.unit, visits, cut)
-    }
-
-    async fn work_through(
-        &self,
-        rows: &SelectedRows,
-        range: &KeyRange,
-        visits: &Arc<RangeVisits>,
-        page: &mut ChangePage,
-        stop: &CancellationToken,
-    ) -> Result<(), PageCut> {
-        let _turn = self.take_turn(stop).await?;
-        *page = match &self.parametrizer {
+        let _turn = match self.take_turn(stop).await {
+            Ok(turn) => turn,
+            Err(cut) => {
+                let unchosen = ChangePage::empty(range.after.clone());
+                return unchosen.finish(self.unit.unit, visits, Some(cut));
+            }
+        };
+        let mut page = match &self.parametrizer {
             Some(parametrizer) => {
-                let tables = self.tables(parametrizer, stop).await?;
+                let Some(tables) = self.confirmed_tables(parametrizer, confirmed) else {
+                    return ChangedPage::unconfirmed();
+                };
                 ChangePage::of_tables(&tables, range, rows.seek()).await
             }
             None => ChangePage::of_execution(),
         };
         let visited = VisitedKeys::Placed(visits.clone());
-        self.change_branches(rows, visited, page, stop).await
+        let cut = self
+            .change_branches(rows, visited, &mut page, stop)
+            .await
+            .err();
+        page.finish(self.unit.unit, visits, cut)
     }
 
     /// Changes `rows` in the next page of the keys the unit holds outside their partition, the ones
@@ -529,71 +549,6 @@ impl StateChangeUnit {
                 .change(page)
                 .await
             }
-        }
-    }
-
-    /// The tables that list the unit's branches, as this node knows them now.
-    ///
-    /// Until a key's entry has moved to its partition, the table of the partition the previous
-    /// count placed it in lists it. A key whose external partition was inherited has its partition
-    /// decided by the records that arrive: until one does, only the unit that holds the key can
-    /// answer for it, so its own table lists every branch a unit has under such a count.
-    ///
-    /// A unit knows only once it has restored its branches whether a table of this node may lack
-    /// one of them. It answers for no branch before that either, so the page waits for it first.
-    async fn tables(
-        &self,
-        parametrizer: &ParametrizerName,
-        stop: &CancellationToken,
-    ) -> Result<UnitTables<'_>, PageCut> {
-        self.until(self.owner.restored(), stop).await?;
-        let moving = self
-            .transition
-            .as_ref()
-            .filter(|transition| !transition.needs_key_lookup());
-        let mut tables = Vec::new();
-        if let Some(transition) = moving {
-            for former in transition.catalog_peers() {
-                match self.partition_table(parametrizer, former, stop).await? {
-                    Some(table) => tables.push(table),
-                    // The node drops a former partition as it applies the end of the transition,
-                    // when every key is listed in its own partition. A schedule that failed after
-                    // it dropped one is applied again, and ends this wait then.
-                    None => {
-                        self.until(self.transition_retired(transition), stop)
-                            .await?;
-                    }
-                }
-            }
-        }
-        let Some(own) = self
-            .partition_table(parametrizer, self.unit.unit, stop)
-            .await?
-        else {
-            // The node drops the unit's own partition only as it ends the unit's task.
-            return Err(self.cut(stop).await);
-        };
-        tables.push(own);
-        Ok(UnitTables { tables, moving })
-    }
-
-    /// The branch table of the partition `unit` as its scheduled owner published it, once this node
-    /// has it and no unit here may have a branch it lacks, or nothing when the node has no part of
-    /// the partition any more.
-    async fn partition_table(
-        &self,
-        parametrizer: &ParametrizerName,
-        unit: Unit,
-        stop: &CancellationToken,
-    ) -> Result<Option<StdArc<BranchTableView>>, PageCut> {
-        let domain = &self.unit.entity.domain;
-        let settled = self
-            .runtime
-            .until_branch_table_settles(domain, parametrizer, unit);
-        match self.until(settled, stop).await? {
-            Ok(table) => Ok(Some(table)),
-            // The node has not installed the partition, or has dropped it meanwhile.
-            Err(_) => Ok(None),
         }
     }
 

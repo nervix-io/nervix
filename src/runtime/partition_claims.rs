@@ -13,8 +13,9 @@
 //! - **Depends on.** Branch keys, execution-unit identity, the partition epoch an execution plan
 //!   carries, where the copies of a key lie, the installed revision's unit owners, the owners the
 //!   installed partition services name, which of these owners are lost, where a released copy
-//!   belongs by the partitions' branch tables, which replicas of the claimant's unit confirmed what
-//!   it took over, and the interconnect claim exchange.
+//!   belongs by the partitions' branch tables, their confirmation where they do not tell of a
+//!   branch that a unit takes over, which replicas of the claimant's unit confirmed what it took
+//!   over, and the interconnect claim exchange.
 //! - **Must not know.** Plexus text, consensus, transaction planning, how a key's state is stored
 //!   or transferred, or when a transition retires.
 
@@ -1311,7 +1312,33 @@ impl Runtime {
         })
     }
 
-    /// Asks the holder `subject` names to release `key` at `time`.
+    /// Asks the holder `subject` names to release to the claimant, whose unit executes in
+    /// `transition`, what it keeps of `key`, at `time`.
+    ///
+    /// Once the holder gave that up, a statement finds the key's branch in the claimant's unit
+    /// alone, and only if a table on this node tells of it. So before the holder is asked, a table
+    /// here tells of the branch, or whoever goes by the tables waits for their owners.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a unit asks for what a holder keeps of a key once, again only after a \
+                      failed attempt"
+        )
+    )]
+    pub(super) async fn ask_for_state(
+        &self,
+        subject: &PartitionClaimSubject,
+        transition: &UnitPartitionTransition,
+        key: &BranchKey,
+        time: PartitionReleaseTime,
+    ) -> error_stack::Result<PartitionClaimOutcome, PartitionClaimError> {
+        self.expect_taken_branch(&subject.domain, transition, key);
+        self.request_partition_release(subject, key, time).await
+    }
+
+    /// Asks the holder `subject` names to release `key` at `time`. A unit that takes over what the
+    /// holder keeps of the key asks with [`Self::ask_for_state`].
     #[cfg_attr(
         nervix_lint,
         nervix::context(

@@ -4,10 +4,11 @@
 //! Layer: test harness.
 //! - **Owns.** The invariants that a node never takes a branch for ended while its next partition
 //!   has it, whatever the node heard of the branch and of its move, and that a unit there learns
-//!   that the branch ended once it did.
+//!   that the branch ended once it did; and the model of such a node, which the checks of whoever
+//!   lists or changes the branches there share.
 //! - **Depends on.** The production views of a node that follows both partitions, the look across
-//!   them, the questions to their owners, a unit's confirmation of its lists and the model
-//!   harness's Shuttle runner.
+//!   them, the step with which a unit takes a branch over, the questions to the partitions' owners,
+//!   a unit's confirmation of its lists and the model harness's Shuttle runner.
 //! - **Must not know.** Connections, or how one partition takes a key over from another. The model
 //!   gives the news and the answers of both owners.
 //!
@@ -23,10 +24,16 @@
 )]
 
 use nervix_model_harness::shuttle::{check_pct, check_random};
-use nervix_models::ResolvedParametrizerPartitions;
-use nonzero_ext::nonzero;
+use nervix_models::{ParametrizerPartitionEpoch, ResolvedParametrizerPartitions};
+use nervix_primitives::sync::atomic::{AtomicBool, Ordering};
 
-use super::{super::tests::tenant, *};
+use super::{
+    super::{
+        tests::tenant,
+        transition_tests::{direct, inherited},
+    },
+    *,
+};
 use crate::runtime::{
     branch_listing::ListConfirmation,
     test_fixtures::{domain, install_unpaced_test_domain, let_the_raced_work_go_on, named, picked},
@@ -52,8 +59,48 @@ const NEXT: Unit = Unit::SINGLE;
 const LIFETIME: u64 = 11;
 
 /// The key, which the last of eight partitions has.
-fn moving_key() -> BranchKey {
+pub(in crate::runtime) fn moving_key() -> BranchKey {
     tenant("mu")
+}
+
+/// How the change moves the key, and what the model's node knows of its branch before.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::runtime) struct Beginning {
+    /// How the parametrizer gets its partitions.
+    partitions: fn(u16) -> ResolvedParametrizerPartitions,
+    /// Whether the node was out of reach as the branch began, so that no view of it names one.
+    misses_the_branch: bool,
+}
+
+impl Beginning {
+    /// Each way a parametrizer gets its partitions, on a node that knows of the branch and on one
+    /// that does not.
+    pub(in crate::runtime) const ALL: [Self; 4] = [
+        Self::new(direct, false),
+        Self::new(direct, true),
+        Self::new(inherited, false),
+        Self::new(inherited, true),
+    ];
+
+    const fn new(
+        partitions: fn(u16) -> ResolvedParametrizerPartitions,
+        misses_the_branch: bool,
+    ) -> Self {
+        Self {
+            partitions,
+            misses_the_branch,
+        }
+    }
+
+    /// The change of the count, as the control plane commits it.
+    pub(in crate::runtime) fn epoch(self) -> ParametrizerPartitionEpoch {
+        ParametrizerPartitionEpoch::changed(None, (self.partitions)(8), (self.partitions)(1))
+    }
+
+    /// Whether the node knew of the branch before it moved.
+    pub(in crate::runtime) fn knows_the_branch(self) -> bool {
+        !self.misses_the_branch
+    }
 }
 
 /// What a partition has of the key's branch.
@@ -74,7 +121,7 @@ struct OwnedTable {
 
 /// What this node gets of a decision that a partition's owner takes.
 #[derive(Clone, Copy)]
-enum News {
+pub(in crate::runtime) enum News {
     /// The decision itself. A node that missed an earlier one gets the complete table after all.
     Decision,
     /// The complete table, as the node was out of reach for a moment.
@@ -85,6 +132,11 @@ enum News {
 
 impl News {
     const ALL: [Self; 3] = [Self::Decision, Self::Table, Self::Nothing];
+
+    /// Whatever the schedule picks.
+    pub(in crate::runtime) fn any() -> Self {
+        picked(&Self::ALL)
+    }
 }
 
 /// A partition whose owner is on another node, and what this node has of it.
@@ -192,8 +244,10 @@ impl Followed {
 }
 
 /// A node that follows both partitions the key can be in, as the count shrinks from eight to one.
-struct FollowingNode {
-    runtime: Runtime,
+pub(in crate::runtime) struct FollowingNode {
+    pub(in crate::runtime) runtime: Runtime,
+    domain: DomainName,
+    /// The change, as the unit of the former partition takes part in it.
     transition: UnitPartitionTransition,
     /// This node's own partitions.
     bystanders: Vec<TestBranchPartition>,
@@ -205,36 +259,50 @@ struct FollowingNode {
 
 impl FollowingNode {
     /// The former partition has the branch. The node knows both partitions' tables, except that it
-    /// `misses_the_beginning` of the branch if so.
-    async fn start(misses_the_beginning: bool) -> Self {
+    /// may have missed the `beginning` of the branch.
+    pub(in crate::runtime) async fn start(beginning: Beginning) -> Self {
         let runtime = Runtime::default();
         install_unpaced_test_domain(&runtime, &domain("default"));
-        let partitioning =
-            |count| RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Direct(count));
+        Self::start_on(runtime, domain("default"), named("by_tenant"), beginning).await
+    }
+
+    /// The same on a node of `runtime`, for the partitions of `parametrizer` in `domain`.
+    pub(in crate::runtime) async fn start_on(
+        runtime: Runtime,
+        domain: DomainName,
+        parametrizer: ParametrizerName,
+        beginning: Beginning,
+    ) -> Self {
+        let Beginning {
+            partitions,
+            misses_the_branch,
+        } = beginning;
         let transition = UnitPartitionTransition {
-            parametrizer: named("by_tenant"),
-            epoch: PartitionEpochNumber::FIRST,
-            current: partitioning(nonzero!(1u16)),
-            previous: partitioning(nonzero!(8u16)),
+            parametrizer,
+            epoch: beginning.epoch().number,
+            current: RelayPartitioning::of_partitions(partitions(1)),
+            previous: RelayPartitioning::of_partitions(partitions(8)),
             holding: Default::default(),
             unit: FORMER,
         };
         let mut bystanders = Vec::new();
         for number in BYSTANDERS {
-            let bystander = runtime.install_test_owned_branch_partition(
-                &domain("default"),
+            let bystander = runtime.install_test_owned_branch_partition_of_epoch(
+                &domain,
                 &transition.parametrizer,
                 Unit::partition(number),
+                transition.epoch,
                 named("node-1"),
             );
             bystander.enter_transition(&runtime, &transition);
             bystanders.push(bystander);
         }
         let follow = async |unit: Unit, known: OwnedTable, owned: OwnedTable| {
-            let here = runtime.install_test_branch_partition_without_table(
-                &domain("default"),
+            let here = runtime.install_test_branch_partition_of_epoch(
+                &domain,
                 &transition.parametrizer,
                 unit,
+                transition.epoch,
                 named("node-2"),
             );
             let followed = Followed {
@@ -253,7 +321,7 @@ impl FollowingNode {
             version: 2,
             branch: OwnedBranch::Living,
         };
-        let known = if misses_the_beginning { empty } else { begun };
+        let known = if misses_the_branch { empty } else { begun };
         let former = follow(FORMER, known, begun).await;
         let next = follow(NEXT, empty, empty).await;
         let answering = [&former, &next].map(|partition| {
@@ -264,6 +332,7 @@ impl FollowingNode {
         });
         Self {
             runtime,
+            domain,
             transition,
             bystanders,
             former,
@@ -272,10 +341,18 @@ impl FollowingNode {
         }
     }
 
-    /// What this node's views say about the key's branch.
-    fn look(&self) -> Option<bool> {
+    /// The change, as the unit of the partition that gets the branch takes part in it.
+    pub(in crate::runtime) fn change_of_next(&self) -> UnitPartitionTransition {
+        let mut change = self.transition.clone();
+        change.unit = NEXT;
+        change
+    }
+
+    /// What this node's views say about the key's branch. While they leave it open, the node finds
+    /// out where the branch went.
+    pub(in crate::runtime) fn look(&self) -> Option<bool> {
         self.runtime.branch_partition_views_hold_key(
-            &domain("default"),
+            &self.domain,
             &self.transition.parametrizer,
             &self.transition,
             &moving_key(),
@@ -298,15 +375,59 @@ impl FollowingNode {
     /// The former partition releases the branch, the next one takes it over, and only then the
     /// former one forgets it. The node gets of each decision what `news` picks.
     async fn move_branch(&self, news: fn() -> News) {
+        self.hand_over(news).await;
+        self.forget(news).await;
+    }
+
+    async fn hand_over(&self, news: fn() -> News) {
         self.former
             .decide(&self.runtime, BranchDecisionKind::Drain, news())
             .await;
         self.next
             .decide(&self.runtime, BranchDecisionKind::Create, news())
             .await;
+    }
+
+    async fn forget(&self, news: fn() -> News) {
         self.former
             .decide(&self.runtime, BranchDecisionKind::Remove, news())
             .await;
+    }
+
+    /// The branch moves as in [`Self::move_branch`], and the unit of its next partition, which runs
+    /// on this node, takes over what the branch keeps. It says so in `takes_over` before it asks the
+    /// unit that has the branch, which can give it up from then on.
+    ///
+    /// Where the count tells which partition gets the key, the unit can ask at any time. Otherwise
+    /// a record of the key is what leads the unit to it, and none arrives before the partition has
+    /// the branch.
+    pub(in crate::runtime) async fn move_branch_into_unit(
+        node: Arc<Self>,
+        news: fn() -> News,
+        takes_over: Arc<AtomicBool>,
+    ) {
+        let take_over = {
+            let node = node.clone();
+            async move {
+                let_the_raced_work_go_on().await;
+                node.runtime.expect_taken_branch(
+                    &node.domain,
+                    &node.change_of_next(),
+                    &moving_key(),
+                );
+                takes_over.store(true, Ordering::SeqCst);
+            }
+        };
+        let taking = if node.transition.needs_key_lookup() {
+            node.hand_over(news).await;
+            nervix_primitives::task::spawn(take_over)
+        } else {
+            let taking = nervix_primitives::task::spawn(take_over);
+            node.hand_over(news).await;
+            taking
+        };
+        node.forget(news).await;
+        taking.await.assured(MODEL_TASK_JOINS);
     }
 
     /// The next partition ends the branch, and `node` learns that it ended.
@@ -324,7 +445,7 @@ impl FollowingNode {
     }
 
     /// Ends what the node runs beside the model's own tasks.
-    fn stop(&self) {
+    pub(in crate::runtime) fn stop(&self) {
         for bystander in &self.bystanders {
             bystander.service.leave_transition();
         }
@@ -339,7 +460,7 @@ impl FollowingNode {
 /// again. Later the branch does end, and the unit finds that out.
 fn a_unit_looks_for_a_branch_that_moves(news: fn() -> News) {
     shuttle::future::block_on(async move {
-        let node = Arc::new(FollowingNode::start(false).await);
+        let node = Arc::new(FollowingNode::start(Beginning::new(direct, false)).await);
         let moving = nervix_primitives::task::spawn({
             let node = node.clone();
             async move { node.move_branch(news).await }
@@ -378,10 +499,10 @@ fn a_unit_looks_for_a_branch_that_moves(news: fn() -> News) {
 /// its table names the branch no more. Later the branch does end, and the unit finds that out.
 fn a_unit_asks_about_a_branch_that_moves() {
     shuttle::future::block_on(async move {
-        let node = Arc::new(FollowingNode::start(true).await);
+        let node = Arc::new(FollowingNode::start(Beginning::new(direct, true)).await);
         let mut confirmation = ListConfirmation::ask(
             &node.runtime,
-            &domain("default"),
+            &node.domain,
             &node.transition.parametrizer,
             FORMER,
             Some(&node.transition),
@@ -390,7 +511,7 @@ fn a_unit_asks_about_a_branch_that_moves() {
             let node = node.clone();
             async move {
                 let_the_raced_work_go_on().await;
-                node.move_branch(|| picked(&News::ALL)).await;
+                node.move_branch(News::any).await;
             }
         });
         let finds_it_ended = |confirmation: &ListConfirmation| {
@@ -420,7 +541,7 @@ fn shuttle_a_look_that_a_move_interrupts_never_takes_the_branch_for_ended() {
 
 #[test]
 fn shuttle_a_node_that_misses_news_of_a_move_never_takes_the_branch_for_ended() {
-    let model = || a_unit_looks_for_a_branch_that_moves(|| picked(&News::ALL));
+    let model = || a_unit_looks_for_a_branch_that_moves(News::any);
     check_random(model, SCHEDULES);
     check_pct(model, SCHEDULES, PCT_DEPTH);
 }

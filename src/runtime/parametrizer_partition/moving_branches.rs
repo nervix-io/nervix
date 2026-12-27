@@ -14,13 +14,15 @@
 //!
 //! A unit can also begin with a branch that no view here ever named, because this node was out of
 //! reach when the branch began. No view can note where that one went, so the unit has the owners
-//! confirm their tables before it goes by the views at all.
+//! confirm their tables before it goes by the views at all. A running unit can take such a branch
+//! over, too. Then nobody on the node lists the unit's branches before the owners confirmed.
 //!
 //! Layer: data plane.
 //!
 //! - **Owns.** The look across the views of every partition of the present and the previous count,
-//!   what a view notes of the branches that left its partition, and when this node asks the owners
-//!   where they went.
+//!   what a view notes of the branches that left its partition, when this node asks the owners
+//!   where they went, and which tables their owners have to confirm because a unit takes over a
+//!   branch that they do not tell of.
 //! - **Depends on.** The partition services with their views, the change of the partition count that
 //!   a plan carries, and the owners' confirmation of their tables.
 //! - **Must not know.** What a unit keeps or ends, how one partition takes a key over from another,
@@ -31,11 +33,12 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use equivalent::Comparable;
 use meticulous::ResultExt as _;
 use nervix_primitives::sync::{Notify, blocking::OnceLock};
 
 use super::*;
-use crate::runtime::partition_claims::KeyPartitionTarget;
+use crate::runtime::{branch_key_order::BranchSortKey, partition_claims::KeyPartitionTarget};
 
 /// What a view knows of the branches that left its partition while the partition count changes.
 ///
@@ -83,6 +86,15 @@ impl Departures {
         self.departed.entry(key).is_some()
     }
 
+    /// The first branch after `place` that left the partition and may go on in another one: what
+    /// its key sorts by, and the key.
+    pub(super) fn following(
+        &self,
+        place: &impl Comparable<BranchSortKey>,
+    ) -> Option<(&BranchSortKey, &BranchKey)> {
+        self.departed.branches.following(place)
+    }
+
     /// Whether there is nothing to find out.
     fn is_empty(&self) -> bool {
         self.departed.branches.len() == 0
@@ -103,6 +115,18 @@ impl BranchTableView {
     /// Whether the partition takes part in a change of the partition count here.
     pub(super) fn takes_part_in_change(&self) -> bool {
         self.departures.is_some()
+    }
+
+    /// Whether the view tells of a branch of `key`: its table names one, or it notes that one left
+    /// the partition and may go on in another.
+    fn tells_of(&self, key: &BranchKey) -> bool {
+        if self.entry(key).is_some() {
+            return true;
+        }
+        match &self.departures {
+            Some(departures) => departures.may_go_on(key),
+            None => false,
+        }
     }
 
     /// Whether the table names the branch of `key` in `incarnation`.
@@ -357,6 +381,65 @@ impl Runtime {
         self.branch_partition_views_hold_where(domain, parametrizer, transition, key, |_| true)
     }
 
+    /// Whether a view of a partition in `transition` tells of a branch of `key`, read as
+    /// [`Self::branch_partition_views_hold_where`] reads them.
+    fn partition_views_tell_of(
+        &self,
+        domain: &DomainName,
+        transition: &UnitPartitionTransition,
+        key: &BranchKey,
+    ) -> bool {
+        let told = || {
+            self.partitions_of_change(domain, transition)
+                .iter()
+                .any(|service| service.view.load().tells_of(key))
+        };
+        told() || told()
+    }
+
+    /// The unit of `transition` is about to take the branch of `key` over from another unit. Where
+    /// the tables on this node do not tell of that branch, whoever goes by them waits from now on
+    /// until their owners confirmed them.
+    ///
+    /// The partition that takes a branch over has it in its table and tells the nodes that follow
+    /// it, before the unit hears of the branch. So the table of the unit's own partition names it,
+    /// unless this node was out of reach meanwhile:
+    ///
+    /// - Another partition's table here can name the branch still, or note that it left. Whoever goes
+    ///   by the tables of all partitions of the change finds it there. Under a count whose external
+    ///   partitions decide where a key belongs, a statement that changes state goes by the table of
+    ///   the unit's own partition alone. So it waits for that partition's owner.
+    /// - Where no table tells of the branch, everybody would leave it out who lists the unit's
+    ///   branches. So nobody on this node does before the owners answered.
+    pub(in crate::runtime) fn expect_taken_branch(
+        &self,
+        domain: &DomainName,
+        transition: &UnitPartitionTransition,
+        key: &BranchKey,
+    ) {
+        let own = transition.partition_of(domain, transition.unit);
+        let Some(own) = self.installed_service_of_epoch(&own) else {
+            // A later plan takes the unit's place, and the next task has its lists confirmed as it
+            // begins.
+            return;
+        };
+        if own.view.load().entry(key).is_some() {
+            return;
+        }
+        if !self.partition_views_tell_of(domain, transition, key) {
+            self.followed_partition_tables(
+                domain,
+                &transition.parametrizer,
+                transition.unit,
+                Some(transition),
+            );
+            return;
+        }
+        if transition.needs_key_lookup() {
+            own.need_answer_to_change();
+        }
+    }
+
     /// Has the view of `service` note which branches leave its partition in `transition`, and finds
     /// out about them once a look needs to know. `former` is the view this node had of the same
     /// partition before.
@@ -444,20 +527,25 @@ impl Runtime {
 
     /// Returns once this node's views tell about every branch that a partition of `transition` had
     /// when the call began: a view names it or notes that it left, or it has ended. It also returns
-    /// once the partitions here left the change, whose views together tell of no ended branch.
+    /// once the partitions here left the change, whose views together tell of no ended branch, and
+    /// says so.
     ///
     /// One answer of each owner does not suffice. A branch can move after the owner of its next
     /// partition answered and before the owner of its former one does, and then neither table names
     /// it. The next partition has it by then. So the second answers bring it here, even if it goes
     /// back to its former partition meanwhile. A branch that had yet to move at the first answers is
     /// in a view since then, which notes it when it leaves.
-    pub(super) async fn locate_branches(
+    pub(in crate::runtime) async fn locate_branches(
         &self,
         domain: &DomainName,
         transition: &UnitPartitionTransition,
-    ) {
-        self.confirm_partition_tables(domain, transition).await;
-        self.confirm_partition_tables(domain, transition).await;
+    ) -> ChangeConfirmation {
+        match self.confirm_partition_tables(domain, transition).await {
+            ChangeConfirmation::Confirmed => {
+                self.confirm_partition_tables(domain, transition).await
+            }
+            ChangeConfirmation::Over => ChangeConfirmation::Over,
+        }
     }
 
     /// Forgets the notes of the branches that `publication` took from the partition of `service`
@@ -545,4 +633,4 @@ mod tests;
 
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "moving_branches_shuttle_tests.rs"]
-mod shuttle_tests;
+pub(in crate::runtime) mod shuttle_tests;

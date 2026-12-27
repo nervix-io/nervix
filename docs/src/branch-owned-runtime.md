@@ -69,7 +69,13 @@ that still reaches both delivers the first record of `beta`. The relay keeps the
 is lost while the owner is away, and lets it go only once the owner has answered that `beta` ended.
 From then on `SHOW ... STATE`, `DELETE ... STATE` and `UPDATE ... STATE` of that partition wait on
 the server for the owner's answer as well, so none of them leaves the record of `beta` out. A record
-that the relay takes over from another partition stays in the same way.
+that the relay takes over from another partition stays in the same way. They also wait once a relay,
+or a processor that keeps state, begins to take over a branch that no table on its server tells of.
+
+`DELETE ... STATE` and `UPDATE ... STATE` don't rely on a server noticing any of this. They tell an
+operator that every branch was reached, so each of them [asks the owner by
+itself](data-plane-concurrency.md#state-changes) whether the server's table is current, before it
+goes over the partition's branches there. Nothing but the statement waits for that answer.
 
 While a partition count changes, a server can also miss where a branch went. Say `beta` moves from
 partition 1 to partition 5 while the server that holds the window of `beta` cannot reach the owner
@@ -77,7 +83,8 @@ of partition 5. With `PARTITIONS 8`, partition 1 keeps `beta` on its list until 
 heard from partition 5. With inherited partitions nobody waits for a server out of reach, so it may
 hear only that partition 1 no longer has `beta`. It keeps the window then, and asks the owners of all
 partitions of the change where `beta` is. Their answers either show `beta` in partition 5, or show
-that it has ended, and only then does the window end.
+that it has ended, and only then does the window end. Until the server knows, a statement that reads
+or changes state also looks for `beta`, although none of the server's tables names it.
 
 While a partition count changes, a key's former partition can also be the only one whose table names
 the key's branch. That is so when the server of the key's new partition was lost for good before a
