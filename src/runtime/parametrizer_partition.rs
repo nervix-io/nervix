@@ -137,9 +137,6 @@ pub(super) struct ParametrizerPartition {
     pub(super) last_persisted_lsm: u64,
     /// What became of the last save of this owner's registry.
     last_save: RegistrySave,
-    /// A changed share, a restored registry or a branch that could not leave yet needs one capacity
-    /// pass before its next publication.
-    pub(super) limit_needs_trim: bool,
     /// Whether this node has built a later epoch's owner for this partition. Once set, this former
     /// owner rests for new placements, skips TTL expiry, branch-limit eviction, and registry
     /// persistence, and forwards activity reports for known branches to its local `successor`.
@@ -348,7 +345,6 @@ impl ParametrizerPartition {
             checkpoint_lineage,
             last_persisted_lsm: 0,
             last_save: RegistrySave::Stored,
-            limit_needs_trim: false,
             has_successor: false,
             successor: None,
             awaiting_activation: false,
