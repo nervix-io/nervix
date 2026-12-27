@@ -110,7 +110,7 @@ impl FormerUnit {
     async fn locate(&self) {
         self.report(RowClaimProgress::Located {
             key: self.alpha.clone(),
-            result: Ok(Some(self.holder.subject.holder)),
+            result: Ok(Some(LocatedKey::only_in(self.holder.subject.holder))),
         })
         .await;
     }
@@ -332,7 +332,7 @@ async fn an_earlier_epoch_row_runs_in_the_former_materialized_unit_without_confi
     former
         .report(RowClaimProgress::Located {
             key: earlier.clone(),
-            result: Ok(Some(former.holder.subject.holder)),
+            result: Ok(Some(LocatedKey::only_in(former.holder.subject.holder))),
         })
         .await;
     former.until_the_older_record_is_written().await;

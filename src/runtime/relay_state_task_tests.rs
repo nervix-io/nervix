@@ -37,7 +37,7 @@ use super::{
     lost_owners::LOST_OWNER_REFUSAL,
     materialized_partition_moves::{RowClaimProgress, RowHolderRequest, RowHolderStep, TakenRow},
     materialized_state::{MaterializedRelayStateRead, PublishedMaterializedRow},
-    partition_claims::{CatalogedKey, PartitionClaimError, ReadCatalog},
+    partition_claims::{CatalogedKey, LocatedKey, PartitionClaimError, ReadCatalog},
     partition_holdings::ask_holder,
     state_change::{
         lookup::StatePlace,
@@ -201,7 +201,7 @@ async fn a_frozen_materialized_unit_takes_in_a_claimed_row_only_once_its_freeze_
 
     let report = RowClaimProgress::Claimed {
         key: beta.clone().assured("a tenant forms a branch key"),
-        holder: Unit::partition(1),
+        copies: LocatedKey::only_in(Unit::partition(1)),
         result: Ok(Some(TakenRow {
             row: relay_row(41, 1),
             start: holder_start(1),
@@ -282,7 +282,7 @@ async fn a_materialized_unit_refuses_the_batches_of_a_row_once_a_node_that_has_t
     let unclaimed = claimant.park_row(&runtime, &beta, 2).await;
     let failed = RowClaimProgress::Claimed {
         key: beta.clone(),
-        holder,
+        copies: LocatedKey::only_in(holder),
         result: Err(claimant.lost_owner()),
     };
     claimant.report(failed).await;
@@ -296,7 +296,7 @@ async fn a_materialized_unit_refuses_the_batches_of_a_row_once_a_node_that_has_t
     let next = claimant.park_row(&runtime, &beta, 3).await;
     let taken = RowClaimProgress::Claimed {
         key: beta.clone(),
-        holder,
+        copies: LocatedKey::only_in(holder),
         result: Ok(Some(TakenRow {
             row: relay_row(41, 1),
             start: holder_start(1),
@@ -333,7 +333,7 @@ async fn a_materialized_unit_answers_no_statement_about_a_row_once_a_node_that_h
     let beta = string_branch_key("tenant", "beta").assured("a tenant forms a branch key");
     let claimed = |result| RowClaimProgress::Claimed {
         key: beta.clone(),
-        holder,
+        copies: LocatedKey::only_in(holder),
         result,
     };
 
@@ -630,7 +630,7 @@ async fn bring_back(
         while value_of(read, key) != Some(RuntimeValue::I64(2)) {
             let located = RowClaimProgress::Located {
                 key: key.clone(),
-                result: Ok(Some(Unit::partition(1))),
+                result: Ok(Some(LocatedKey::only_in(Unit::partition(1)))),
             };
             commands
                 .send(RelayStateCommand::PartitionClaim(located))

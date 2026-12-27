@@ -411,6 +411,12 @@ impl RelayPartitioning {
         }
     }
 
+    /// Whether the declared partition count gives `key` to another unit than `unit`. The external
+    /// producer of an inherited parametrizer places its keys, so no count declares their unit.
+    pub(super) fn declares_outside(self, unit: Unit, key: &Option<BranchKey>) -> bool {
+        !self.is_inherited() && self.places_outside(unit, key)
+    }
+
     /// The unit that owns the branch `key` names. A relay divided into partitions has a concrete
     /// key on every batch, so an absent key there is refused rather than given a unit.
     pub(crate) fn unit_of(
@@ -587,10 +593,19 @@ impl BranchKey {
     }
 
     pub(crate) fn to_remote_key(key: &Option<Self>) -> RemoteBranchKey {
-        let Some(key) = key else {
-            return RemoteBranchKey::Unparametrized;
-        };
-        let fields = key
+        match key {
+            Some(key) => key.to_remote_key_of(key.inherited_origin()),
+            None => RemoteBranchKey::Unparametrized,
+        }
+    }
+
+    /// The remote form of this key as a record from `origin` has it, whatever origin this handle of
+    /// the key names.
+    pub(super) fn to_remote_key_of(
+        &self,
+        origin: Option<InheritedPartitionOrigin>,
+    ) -> RemoteBranchKey {
+        let fields = self
             .inner()
             .fields
             .iter()
@@ -599,12 +614,7 @@ impl BranchKey {
                 value: field.value.to_remote(),
             })
             .collect::<Box<[_]>>();
-        match key.inherited_origin() {
-            None => RemoteBranchKey::Direct(fields),
-            Some(origin) => {
-                RemoteBranchKey::Inherited(Box::new(InheritedRemoteBranchKey { fields, origin }))
-            }
-        }
+        RemoteBranchKey::parametrized(fields, origin)
     }
 
     /// What a branch key converted from its remote form keeps at most for each part of that form,
