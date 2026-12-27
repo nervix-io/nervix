@@ -50,17 +50,32 @@ run_password_rotation() {
     if [[ "${ended}" != 1 ]] || ! grep -Fq 'authentication ended. Sign in again.' "${case_dir}/clock.log"; then
         recovery_finding "${case_dir}" 'the open clock did not end with revoked authentication'
     fi
-    if run_bounded 30 docker compose "${compose_args[@]}" exec -T "${observer}" \
+    local previous_status=0
+    run_bounded 30 docker compose "${compose_args[@]}" exec -T "${observer}" \
         nervix-cli --server "http://${observer}:47391" --username clock_operator --password "${old_password}" \
-        --command 'SHOW CLUSTER STATUS;' >"${case_dir}/previous-sign-in.txt" 2>&1; then
-        recovery_finding "${case_dir}" 'the superseded password still signed in'
+        --command 'SHOW CLUSTER STATUS;' >"${case_dir}/previous-sign-in.txt" 2>&1 \
+        || previous_status=$?
+    if [[ "${previous_status}" != 1 ]] || ! grep -Fq 'authentication failed' "${case_dir}/previous-sign-in.txt"; then
+        recovery_finding "${case_dir}" 'sign-in with the superseded password did not receive the authentication refusal'
     fi
+    local fresh_status=0
     run_bounded 30 docker compose "${compose_args[@]}" exec -T "${observer}" \
         nervix-cli --server "http://${observer}:47391" --username clock_operator --password "${new_password}" \
         --command 'SHOW CLUSTER STATUS;' >"${case_dir}/fresh-sign-in.txt" 2>&1 \
-        || recovery_finding "${case_dir}" 'a fresh sign-in with the replacement password failed'
+        || fresh_status=$?
+    if [[ "${fresh_status}" != 0 ]]; then
+        recovery_finding "${case_dir}" 'a fresh sign-in with the replacement password failed'
+    fi
     run_bounded 25 docker start "${container_id}" >"${case_dir}/leader-return.txt"
     recovery_node_started "${container_id}"
     wait_for 'the returning node and both peers are ready' 90 cluster_settled_and_connected "${case_dir}/after"
+    jq -n --arg leader "${leader}" --arg successor "${successor}" --arg observer "${observer}" \
+        --argjson ended "${ended}" --argjson previous "${previous_status}" --argjson fresh "${fresh_status}" \
+        '{initial_leader:$leader, successor:$successor, observing_service:$observer,
+          clock_exit_status:$ended, superseded_sign_in_exit_status:$previous, replacement_sign_in_exit_status:$fresh,
+          evidence:{clock:"password-rotation/clock.log", superseded_sign_in:"password-rotation/previous-sign-in.txt",
+                    replacement_sign_in:"password-rotation/fresh-sign-in.txt", before:"password-rotation/before",
+                    after:"password-rotation/after", election:"password-rotation/election"}}' \
+        >"${artifact_dir}/results/password-rotation-progress.json"
     recovery_final_boundary
 }
