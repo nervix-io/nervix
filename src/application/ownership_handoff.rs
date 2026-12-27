@@ -92,11 +92,45 @@ struct HandoffFingerprints {
     units: BTreeMap<NodeUnitRef, UnitHandoffFingerprints>,
 }
 
+/// Which predecessor fingerprint a handoff preparation validates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BaseFingerprintScope {
+    PlannedHandoff,
+    ForcedRecovery,
+}
+
 impl HandoffFingerprints {
     fn of(
         current: &ScheduledDomain,
         planned: &ScheduledDomain,
         moves: &[PlannedOwnershipMove],
+    ) -> OwnershipHandoffResult<Self> {
+        Self::collect(
+            current,
+            planned,
+            moves,
+            BaseFingerprintScope::PlannedHandoff,
+        )
+    }
+
+    fn for_forced_recovery(
+        current: &ScheduledDomain,
+        planned: &ScheduledDomain,
+        moves: &[PlannedOwnershipMove],
+    ) -> OwnershipHandoffResult<Self> {
+        Self::collect(
+            current,
+            planned,
+            moves,
+            BaseFingerprintScope::ForcedRecovery,
+        )
+    }
+
+    fn collect(
+        current: &ScheduledDomain,
+        planned: &ScheduledDomain,
+        moves: &[PlannedOwnershipMove],
+        scope: BaseFingerprintScope,
     ) -> OwnershipHandoffResult<Self> {
         let current = ownership_fingerprints(current)?;
         let planned = ownership_fingerprints(planned)?;
@@ -112,8 +146,12 @@ impl HandoffFingerprints {
                 }
             }
             for unit in read {
+                let base = match scope {
+                    BaseFingerprintScope::PlannedHandoff => current.base(&unit),
+                    BaseFingerprintScope::ForcedRecovery => current.forced_recovery_base(&unit),
+                };
                 let fingerprints = UnitHandoffFingerprints {
-                    base: current.base(&unit),
+                    base,
                     target: planned.target(&unit),
                 };
                 units.insert(unit, fingerprints);
@@ -770,7 +808,7 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
         attempts: &mut ForcedRecoveryPreparations<'_>,
     ) -> ForcedRecoveryReadiness {
         let moves = planned_ownership_moves(Some(current), Some(target));
-        let fingerprints = match HandoffFingerprints::of(current, target, &moves) {
+        let fingerprints = match HandoffFingerprints::for_forced_recovery(current, target, &moves) {
             Ok(fingerprints) => fingerprints,
             Err(reason) => {
                 self.reset_every_move(current, target, OwnershipStateResetCause::InvalidCheckpoint);

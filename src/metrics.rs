@@ -130,9 +130,9 @@ const INGESTOR_TRANSPORT_REDELIVERIES_TOTAL: &str = "ingestor_transport_redelive
 const INGESTOR_DECODE_REJECTIONS_TOTAL: &str = "ingestor_decode_rejections_total";
 const INGESTOR_OVERSIZED_PAYLOADS_TOTAL: &str = "ingestor_oversized_payloads_total";
 const INGESTOR_HEADER_VALUES_DROPPED_TOTAL: &str = "ingestor_header_values_dropped_total";
-const INGESTOR_RATE_LIMIT_HELD_TOTAL: &str = "ingestor_rate_limit_held_total";
+const INGESTOR_RATE_LIMIT_PAUSED_TOTAL: &str = "ingestor_rate_limit_paused_total";
 const INGESTOR_RATE_LIMIT_THROTTLED_TOTAL: &str = "ingestor_rate_limit_throttled_total";
-const INGESTOR_RATE_LIMIT_HOLD_SECONDS_TOTAL: &str = "ingestor_rate_limit_hold_seconds_total";
+const INGESTOR_RATE_LIMIT_PAUSE_SECONDS_TOTAL: &str = "ingestor_rate_limit_pause_seconds_total";
 const INGESTOR_RATE_LIMIT_REJECTED_TOTAL: &str = "ingestor_rate_limit_rejected_total";
 const INGESTOR_RATE_LIMIT_PROGRAM_REJECTIONS_TOTAL: &str =
     "ingestor_rate_limit_program_rejections_total";
@@ -2400,9 +2400,9 @@ struct PrometheusMetrics {
     ingestor_decode_rejections_total: IntCounterVec,
     ingestor_oversized_payloads_total: IntCounterVec,
     ingestor_header_values_dropped_total: IntCounterVec,
-    ingestor_rate_limit_held_total: IntCounterVec,
+    ingestor_rate_limit_paused_total: IntCounterVec,
     ingestor_rate_limit_throttled_total: IntCounterVec,
-    ingestor_rate_limit_hold_seconds_total: CounterVec,
+    ingestor_rate_limit_pause_seconds_total: CounterVec,
     ingestor_rate_limit_rejected_total: IntCounterVec,
     ingestor_rate_limit_program_rejections_total: IntCounterVec,
     session_subscriptions: IntGaugeVec,
@@ -2795,11 +2795,11 @@ impl PrometheusMetrics {
             "the metric name, help text and label names are constants that satisfy Prometheus \
              naming rules",
         );
-        let ingestor_rate_limit_held_total = IntCounterVec::new(
+        let ingestor_rate_limit_paused_total = IntCounterVec::new(
             Opts::new(
-                INGESTOR_RATE_LIMIT_HELD_TOTAL,
-                "Total times an ingestor's execution unit held its source back because a RATE \
-                 LIMIT allowance had no room for the next payload.",
+                INGESTOR_RATE_LIMIT_PAUSED_TOTAL,
+                "Total times an ingestor's execution unit paused its source because a RATE LIMIT \
+                 PAUSE allowance had no room for the next payload.",
             )
             .namespace("nervix"),
             INGESTOR_QUIESCE_PROMETHEUS_LABELS,
@@ -2811,8 +2811,8 @@ impl PrometheusMetrics {
         let ingestor_rate_limit_throttled_total = IntCounterVec::new(
             Opts::new(
                 INGESTOR_RATE_LIMIT_THROTTLED_TOTAL,
-                "Total payloads an ingestor consumed as THROTTLED errors because its RATE LIMIT \
-                 allowance had no room at arrival.",
+                "Total payloads an ingestor consumed as THROTTLED errors because a RATE LIMIT \
+                 SKIP allowance had no room at arrival.",
             )
             .namespace("nervix"),
             INGESTOR_QUIESCE_PROMETHEUS_LABELS,
@@ -2821,11 +2821,11 @@ impl PrometheusMetrics {
             "the metric name, help text and label names are constants that satisfy Prometheus \
              naming rules",
         );
-        let ingestor_rate_limit_hold_seconds_total = CounterVec::new(
+        let ingestor_rate_limit_pause_seconds_total = CounterVec::new(
             Opts::new(
-                INGESTOR_RATE_LIMIT_HOLD_SECONDS_TOTAL,
-                "Total seconds an ingestor's execution unit held its source back for its RATE \
-                 LIMIT allowances, on the physical clock.",
+                INGESTOR_RATE_LIMIT_PAUSE_SECONDS_TOTAL,
+                "Total seconds an ingestor's execution unit paused its source for its RATE LIMIT \
+                 PAUSE allowances, on the physical clock.",
             )
             .namespace("nervix"),
             INGESTOR_QUIESCE_PROMETHEUS_LABELS,
@@ -3010,7 +3010,7 @@ impl PrometheusMetrics {
                  name",
             );
         for family in [
-            &ingestor_rate_limit_held_total,
+            &ingestor_rate_limit_paused_total,
             &ingestor_rate_limit_throttled_total,
             &ingestor_rate_limit_rejected_total,
             &ingestor_rate_limit_program_rejections_total,
@@ -3021,7 +3021,7 @@ impl PrometheusMetrics {
             );
         }
         registry
-            .register(Box::new(ingestor_rate_limit_hold_seconds_total.clone()))
+            .register(Box::new(ingestor_rate_limit_pause_seconds_total.clone()))
             .assured(
                 "this registry is built here and each metric is registered once under a distinct \
                  name",
@@ -3284,9 +3284,9 @@ impl PrometheusMetrics {
             ingestor_decode_rejections_total,
             ingestor_oversized_payloads_total,
             ingestor_header_values_dropped_total,
-            ingestor_rate_limit_held_total,
+            ingestor_rate_limit_paused_total,
             ingestor_rate_limit_throttled_total,
-            ingestor_rate_limit_hold_seconds_total,
+            ingestor_rate_limit_pause_seconds_total,
             ingestor_rate_limit_rejected_total,
             ingestor_rate_limit_program_rejections_total,
             session_subscriptions,
@@ -4108,12 +4108,12 @@ pub(crate) struct NodeBatchMetricsSpec<'a> {
 /// One ingestor unit's rate-limit counters, resolved once when the unit starts.
 #[derive(Debug, Clone)]
 pub(crate) struct IngestorRateLimitCounters {
-    /// How many times the unit held its source back for its allowances.
-    pub(crate) held: IntCounter,
-    /// Payloads consumed when an allowance cannot admit them now.
+    /// How many times the unit paused its source for its `PAUSE` allowances.
+    pub(crate) paused: IntCounter,
+    /// Payloads consumed when a `SKIP` allowance cannot admit them now.
     pub(crate) throttled: IntCounter,
-    /// How long, in seconds of the physical clock, the unit held its source back.
-    pub(crate) hold_seconds: Counter,
+    /// How long, in seconds of the physical clock, the unit paused its source.
+    pub(crate) pause_seconds: Counter,
     /// Payloads consumed because they cost more than a clause's burst.
     pub(crate) rejected: IntCounter,
     /// Payloads consumed because a clause's measure failed on them.
@@ -4990,14 +4990,14 @@ impl RuntimeMetrics {
         ];
         let prometheus = &self.series.prometheus;
         IngestorRateLimitCounters {
-            held: prometheus
-                .ingestor_rate_limit_held_total
+            paused: prometheus
+                .ingestor_rate_limit_paused_total
                 .with_label_values(&labels),
             throttled: prometheus
                 .ingestor_rate_limit_throttled_total
                 .with_label_values(&labels),
-            hold_seconds: prometheus
-                .ingestor_rate_limit_hold_seconds_total
+            pause_seconds: prometheus
+                .ingestor_rate_limit_pause_seconds_total
                 .with_label_values(&labels),
             rejected: prometheus
                 .ingestor_rate_limit_rejected_total
@@ -5541,7 +5541,7 @@ impl RuntimeMetrics {
                 &prometheus.ingestor_decode_rejections_total,
                 &prometheus.ingestor_oversized_payloads_total,
                 &prometheus.ingestor_header_values_dropped_total,
-                &prometheus.ingestor_rate_limit_held_total,
+                &prometheus.ingestor_rate_limit_paused_total,
                 &prometheus.ingestor_rate_limit_throttled_total,
                 &prometheus.ingestor_rate_limit_rejected_total,
                 &prometheus.ingestor_rate_limit_program_rejections_total,
@@ -5551,7 +5551,7 @@ impl RuntimeMetrics {
                     .discarded(WITHDRAWN_SERIES_MAY_NOT_EXIST);
             }
             prometheus
-                .ingestor_rate_limit_hold_seconds_total
+                .ingestor_rate_limit_pause_seconds_total
                 .remove_label_values(&labels)
                 .discarded(WITHDRAWN_SERIES_MAY_NOT_EXIST);
         }
