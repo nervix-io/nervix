@@ -707,6 +707,7 @@ impl RepartitionedUnit {
         let (reply, answer) = HolderReply::channel();
         let request = HolderKeyRequest {
             epoch: self.transition.epoch,
+            claimant: CLAIMANT,
             key: Some(key.clone()),
             step: step(reply),
         };

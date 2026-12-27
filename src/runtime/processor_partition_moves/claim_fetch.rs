@@ -234,7 +234,7 @@ impl Runtime {
     /// Resolves once the installed schedule no longer places `holder` of `entity` in `domain` on
     /// `owner`. `revisions` must be subscribed before `owner` was read so a schedule installed in
     /// between still wakes this wait.
-    async fn until_holder_owner_changes(
+    pub(super) async fn until_holder_owner_changes(
         &self,
         domain: &DomainName,
         entity: &NodeRef,

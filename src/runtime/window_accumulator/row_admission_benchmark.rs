@@ -15,9 +15,14 @@
 use std::num::NonZeroUsize;
 
 use ahash::HashMap;
-use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+use arrow_array::{
+    ArrayRef, Decimal128Array, Decimal256Array, Float64Array, Int64Array, RecordBatch,
+};
 use meticulous::ResultExt as _;
-use nervix_models::{CreateSchema, ParseAsType, RelayName, SchemaField, Timestamp};
+use nervix_approx_into::ApproxInto as _;
+use nervix_models::{
+    CreateSchema, DecimalType, ParseAsType, RelayName, SchemaField, Timestamp, i256,
+};
 use nervix_primitives::sync::{Arc, StdArc};
 use nervix_vm::window::lower_window_assignments;
 
@@ -45,11 +50,81 @@ pub struct WindowRowAdmissionBenchmark {
 impl WindowRowAdmissionBenchmark {
     /// A `SUM` window over one batch of `rows` I64 readings.
     pub fn new(rows: NonZeroUsize) -> Self {
-        let input = schema("reading", "value", ParseAsType::I64);
-        let output = schema("summary", "total", ParseAsType::I64);
+        let count = i64::try_from(rows.get()).assured("a benchmark window is addressable");
+        let values: ArrayRef = StdArc::new(Int64Array::from_iter_values(0..count));
+        Self::build(
+            rows,
+            ParseAsType::I64,
+            ParseAsType::I64,
+            "SET total = SUM(input.value)",
+            values,
+        )
+    }
+
+    /// A `SUM` window over one batch of `rows` F64 readings.
+    pub fn new_f64(rows: NonZeroUsize) -> Self {
+        let values: ArrayRef = StdArc::new(Float64Array::from_iter_values(
+            (0..rows.get()).map(|row| row.approx_into::<f64>() * 0.01),
+        ));
+        Self::build(
+            rows,
+            ParseAsType::F64,
+            ParseAsType::F64,
+            "SET total = SUM(input.value)",
+            values,
+        )
+    }
+
+    /// A `SUM` window over one batch of `rows` `DECIMAL<10, 2>` readings (128-bit storage).
+    pub fn new_decimal128(rows: NonZeroUsize) -> Self {
+        let source = DecimalType::new(10, 2).assured("DECIMAL<10, 2> is valid");
+        let target = DecimalType::new(18, 2).assured("DECIMAL<18, 2> is valid");
+        let values: ArrayRef = StdArc::new(
+            Decimal128Array::from_iter_values(
+                (0..rows.get()).map(|row| i128::try_from(row).assured("row fits i128") * 100 + 25),
+            )
+            .with_data_type(source.arrow_data_type()),
+        );
+        Self::build(
+            rows,
+            ParseAsType::Decimal(source),
+            ParseAsType::Decimal(target),
+            "SET total = SUM(input.value)",
+            values,
+        )
+    }
+
+    /// A `SUM` window over one batch of `rows` `DECIMAL<40, 4>` readings (256-bit storage).
+    pub fn new_decimal256(rows: NonZeroUsize) -> Self {
+        let source = DecimalType::new(40, 4).assured("DECIMAL<40, 4> is valid");
+        let target = DecimalType::new(50, 4).assured("DECIMAL<50, 4> is valid");
+        let values: ArrayRef = StdArc::new(
+            Decimal256Array::from_iter_values((0..rows.get()).map(|row| {
+                i256::from_i128(i128::try_from(row).assured("row fits i128") * 10_000 + 25)
+            }))
+            .with_data_type(source.arrow_data_type()),
+        );
+        Self::build(
+            rows,
+            ParseAsType::Decimal(source),
+            ParseAsType::Decimal(target),
+            "SET total = SUM(input.value)",
+            values,
+        )
+    }
+
+    fn build(
+        rows: NonZeroUsize,
+        input_ty: ParseAsType,
+        output_ty: ParseAsType,
+        route: &str,
+        values: ArrayRef,
+    ) -> Self {
+        let input = schema("reading", "value", input_ty);
+        let output = schema("summary", "total", output_ty);
         let from = RelayName::try_from("readings").assured("the relay name is valid");
         let to = RelayName::try_from("summaries").assured("the relay name is valid");
-        let construction = nervix_plexus::parse_route_construction("SET total = SUM(input.value)")
+        let construction = nervix_plexus::parse_route_construction(route)
             .assured("the benchmark route is valid Plexus");
         let aggregate = lower_window_assignments(&construction, output.arrow_schema().as_ref())
             .assured("the window route lowers")
@@ -68,12 +143,10 @@ impl WindowRowAdmissionBenchmark {
         )
         .assured("the benchmark route compiles");
         let plan = WindowAccumulatorPlan::new([&compiled.route], None, None);
-        let count = i64::try_from(rows.get()).assured("a benchmark window is addressable");
-        let values: ArrayRef = StdArc::new(Int64Array::from_iter_values(0..count));
         let arguments = Arc::new(WindowArgumentColumns::single(StdArc::clone(&values)));
         let input_schema = input.arrow_schema();
         let batch = RecordBatch::try_new(StdArc::clone(&input_schema), vec![values])
-            .assured("the I64 column matches");
+            .assured("the benchmark column matches");
         let batch = Arc::new(
             RuntimeRecordBatch::from_record_batch(input_schema, batch)
                 .assured("the input batch is valid"),

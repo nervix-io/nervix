@@ -640,3 +640,112 @@ Feature: A planned move keeps every row that is on its way to a graph node it mo
       | moved                                      |
       | JUNCTION one, JUNCTION two                 |
       | GENERATOR busy, JUNCTION one, JUNCTION two |
+
+  # `feeder` is partitioned and sits between `arriving` and `carried`. The move takes partition 1 of
+  # `feeder` while leaving partition 0 in place, and takes partition 0 of `other` (reading `arriving`)
+  # and `changed` (reading `carried`). Partition 0 of `arriving` must close and empty before
+  # partition 0 of `carried` closes, or the staying partition 0 of `feeder` fills its queue against
+  # closed `carried` and holds `arriving` from emptying until the gate deadline.
+  @moved_chain_partial_staying
+  Scenario: A move taking only some partitions of a carrying junction finishes under load and delivers every NO ACK record once, on 3 nodes
+    Given the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA rec ( tenant STRING, kind STRING, k STRING, v I64 );
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE WIRE JSON SCHEMA rec_wire MODE STRICT ( tenant string, kind string, k string, v integer );
+      CREATE WIRE JSON CODEC rec_codec FROM WIRE SCHEMA rec_wire TO SCHEMA rec;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h PARTITIONS 2 MAX BRANCHES 16 EVICT LRU;
+      CREATE RELAY seed SCHEMA rec PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY arriving SCHEMA rec PARAMETRIZED BY by_tenant CAPACITY 4;
+      CREATE RELAY carried SCHEMA rec PARAMETRIZED BY by_tenant CAPACITY 4;
+      CREATE RELAY orders_out SCHEMA rec PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge partial-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT seed_ingress ON edge PATH '/seed';
+      CREATE HTTP ENDPOINT order_ingress ON edge PATH '/orders';
+      CREATE HTTP ENDPOINT INGESTOR seed_source FROM seed_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING rec_codec
+        TO seed INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
+      CREATE HTTP ENDPOINT INGESTOR order_source FROM order_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING rec_codec
+        TO arriving INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
+      CREATE GENERATOR busy USING MATERIALIZED STATE seed EACH 50ms PARAMETRIZED BY by_tenant
+        TO arriving SET tenant = relay_state.seed.tenant, kind = 'load', k = relay_state.seed.k,
+          v = relay_state.seed.v FLUSH IMMEDIATE;
+      CREATE JUNCTION other FROM arriving FILTER WHERE input.kind = 'order' PARAMETRIZED BY by_tenant
+        TO orders_out SET tenant = input.tenant, kind = 'other', k = input.k, v = input.v FLUSH IMMEDIATE;
+      CREATE JUNCTION feeder FROM arriving PARAMETRIZED BY by_tenant
+        TO carried INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION changed FROM carried FILTER WHERE input.kind = 'order' PARAMETRIZED BY by_tenant
+        TO orders_out SET tenant = input.tenant, kind = 'changed', k = input.k, v = input.v FLUSH IMMEDIATE;
+      START;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      RELOCATE GENERATOR busy, RELAY seed, RELAY arriving, RELAY carried, RELAY orders_out ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE JUNCTION other PARTITION 0, JUNCTION feeder PARTITION 1, JUNCTION changed PARTITION 0 ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE JUNCTION other PARTITION 1, JUNCTION feeder PARTITION 0, JUNCTION changed PARTITION 1 ONTO NODE node-3 IGNORE PREFERENCES;
+      CREATE SUBSCRIPTION observed TO orders_out;
+      """
+    # Seed both partitions so `busy` keeps partition 0 and partition 1 under continuous load.
+    And http payload is posted to node "node-1" with host "partial-{{test_id}}.example.com" path "/seed"
+      """
+      {"tenant":"acme","kind":"seed","k":"s-a","v":0}
+      """
+    And http payload is posted to node "node-1" with host "partial-{{test_id}}.example.com" path "/seed"
+      """
+      {"tenant":"eta","kind":"seed","k":"s-e","v":0}
+      """
+    And http payload is posted to node "node-1" with host "partial-{{test_id}}.example.com" path "/orders"
+      """
+      {"tenant":"acme","kind":"order","k":"a-1","v":1}
+      """
+    And http payload is posted to node "node-1" with host "partial-{{test_id}}.example.com" path "/orders"
+      """
+      {"tenant":"eta","kind":"order","k":"e-1","v":10}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "k":"a-1","kind":"other","tenant":"acme","v":1
+      "k":"a-1","kind":"changed","tenant":"acme","v":1
+      "k":"e-1","kind":"other","tenant":"eta","v":10
+      "k":"e-1","kind":"changed","tenant":"eta","v":10
+      """
+    Given relay owner fan-out for domain "{{domain}}" waits "300ms" before each batch
+    When physical time passes for "4s"
+    And http payload is posted to node "node-1" with host "partial-{{test_id}}.example.com" path "/orders"
+      """
+      {"tenant":"acme","kind":"order","k":"a-2","v":2}
+      """
+    And http payload is posted to node "node-1" with host "partial-{{test_id}}.example.com" path "/orders"
+      """
+      {"tenant":"eta","kind":"order","k":"e-2","v":20}
+      """
+    And these Plexus commands begin executing in the background
+      """
+      RELOCATE JUNCTION other PARTITION 0, JUNCTION feeder PARTITION 1, JUNCTION changed PARTITION 0 ONTO NODE node-2 IGNORE PREFERENCES;
+      """
+    Then the background Plexus execution succeeds
+    When http payload is posted to node "node-1" with host "partial-{{test_id}}.example.com" path "/orders"
+      """
+      {"tenant":"acme","kind":"order","k":"a-3","v":3}
+      """
+    And http payload is posted to node "node-1" with host "partial-{{test_id}}.example.com" path "/orders"
+      """
+      {"tenant":"eta","kind":"order","k":"e-3","v":30}
+      """
+    Then within "60s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "k":"a-2","kind":"other","tenant":"acme","v":2
+      "k":"a-2","kind":"changed","tenant":"acme","v":2
+      "k":"e-2","kind":"other","tenant":"eta","v":20
+      "k":"e-2","kind":"changed","tenant":"eta","v":20
+      "k":"a-3","kind":"other","tenant":"acme","v":3
+      "k":"a-3","kind":"changed","tenant":"acme","v":3
+      "k":"e-3","kind":"other","tenant":"eta","v":30
+      "k":"e-3","kind":"changed","tenant":"eta","v":30
+      """
+    And the relay subscription does not receive a payload within "2s"

@@ -416,9 +416,10 @@ shows `CLIENT SECRET '<key>'`. A RabbitMQ queue offers its declared `NO ACK`, `A
 `ACK PARALLEL` modes; the parallel window, batch timeout and retry settings are retained in the
 preview and submitted command. An entity that supports rate limits in some delivery mode edits
 its [`RATE LIMIT`](./ingestors.md#rate-limits) clauses as ordered rows of a count, an optional
-`OF` measure expression, a `PER` period and a `BURST`, each kept as typed. The chosen delivery mode
-determines whether a row can be added. If the mode refuses rate limits, the form shows the reason
-from the entity's declaration. The draft
+`OF` measure expression, a `PER` period, a `BURST` and a required `PAUSE` or `SKIP` behavior
+offered from the entity and delivery mode's declaration, each kept as typed. The chosen delivery
+mode determines whether a row can be added and which behaviors are enabled. If the mode refuses rate
+limits or `PAUSE`, the form shows the reason from the entity's declaration. The draft
 names the clause and the part a row is missing, and the preview writes the clauses after the mode
 in row order. A topic,
 queue, subject, channel, consumer group, queue group or subscription keeps its text exactly as

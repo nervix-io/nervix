@@ -42,7 +42,7 @@ impl Arbitrary<'_> {
             _ => CodecWireFormat::Protobuf(CodecProtobufConfig {
                 resource: self.name(),
                 resource_version: self.requested_version(),
-                config: self.config_entries(),
+                config: self.protobuf_config_entries(),
                 message: self.string(),
                 batch_message: if self.entropy.flag() {
                     Some(self.string())

@@ -50,10 +50,12 @@ use thiserror::Error;
 
 mod arithmetic;
 mod rounding;
+mod total;
 mod unscaled;
 
 pub use arithmetic::{Addition, Division, Multiplication, ProductRefusal, Remainder};
 pub use rounding::{Rounding, RoundingRule, Signs};
+pub use total::{DecimalDot, ExactTotal};
 pub use unscaled::Unscaled;
 use unscaled::{Alignment, Integer as _};
 

@@ -586,10 +586,29 @@ Feature: A relay whose reader is placed on no node pauses via backpressure and n
       """
       {"id":"s3"}
       """
-    Then node "{{leader}}" observability metric "nervix_ingestor_read_payloads_total" with labels eventually reaches at least 4
+    Then node "{{leader}}" observability metric "nervix_ingestor_read_payloads_total" with labels eventually reaches at least 1
       """
       domain="{{domain}}"
       ingestor="ingestor"
+      instance="0"
+      """
+    And node "{{leader}}" observability metric "nervix_ingestor_read_payloads_total" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      ingestor="ingestor"
+      instance="1"
+      """
+    And node "{{leader}}" observability metric "nervix_ingestor_read_payloads_total" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      ingestor="ingestor"
+      instance="2"
+      """
+    And node "{{leader}}" observability metric "nervix_ingestor_read_payloads_total" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      ingestor="ingestor"
+      instance="3"
       """
     When all nodes are gracefully stopped
     Then the last cluster operation completes within "30s"

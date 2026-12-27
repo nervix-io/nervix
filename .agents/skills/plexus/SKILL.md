@@ -389,11 +389,12 @@ Check the entity's instancing capability, Pulsar subscription type, Kafka offset
 routes before setting a count or following parametrizer partitions. Use `DESCRIBE INGESTOR` to
 verify the planned instance placement.
 To cap how fast an ingestor takes from its source, read [Ingestors → Rate
-Limits](../../../docs/src/ingestors.md#rate-limits) first: write `RATE LIMIT` clauses between `MODE`
-and `ON QUIESCE` only for an entity and mode its table says holds the source back or throttles
-excess payloads, remember that
+Limits](../../../docs/src/ingestors.md#rate-limits) first: write `RATE LIMIT <count> [OF <measure>]
+PER <duration> BURST <count> PAUSE | SKIP` clauses between `MODE` and `ON QUIESCE` with the word the
+entity and delivery mode allow (`PAUSE` leaves excess at the source; `SKIP` consumes excess as
+`THROTTLED` errors), remember that
 each instance keeps its own allowance, and give an `OF` measure an exact, required `U64` over
-payload facts, metadata and headers.
+payload facts, metadata and headers (measured clauses currently require `SKIP`).
 For payload sizes, client batch row counts or peer-address keys, read [Ingestors → Payload
 Facts](../../../docs/src/ingestors.md#payload-facts) and the entity's declaration in `Connector
 Capabilities`. Every ingestor exposes required `payload.bytes: U64`; only `CLIENT PRODUCER` exposes
@@ -759,8 +760,12 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
     digits](../../../docs/src/filter-map-functions.md#decimal-arithmetic), so write `CAST` where the
     result fills a field, and `round` or `round_half_even` inside it where digits are lost:
     `SET tax = CAST(round(input.price * input.tax_rate, 2))`. A `*` whose digits after the point
-    exceed 38, or 76 when an operand has more than 38 digits, is refused; aggregates and list
-    arithmetic functions take no decimal;
+    exceed 38, or 76 when an operand has more than 38 digits, is refused. Window aggregates and
+    list functions accept decimals: `SUM`/`sum` return any decimal with at least the argument's
+    scale, `AVG`/`mean` of a decimal or integer return any decimal (truncated toward zero) or
+    `F32`/`F64`, `list_add`/`sub`/`mul`/`div` (and `_scalar`) and `dot` use the decimal arithmetic
+    result types, `list_abs` and ordering/collection/distinct/top-k aggregates keep the decimal
+    type, and statistical aggregates/list statistics read decimals as closest `F64`;
   - a `DURATION` literal is one or more parts, each a number with its unit `ns`, `us`, `ms`, `s`,
     `m`, `h` or `d` written right after it (`30s`, `1h 30m`); months, years, weeks and spellings
     such as `min` are refused, and a cast converts a duration to and from no other type;
@@ -1023,8 +1028,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `Sessions` → `Emitter Consumers`, and the Client Implementation Manual for limits and recovery.
 - Use `MAX REQUESTS <positive count>` after an HTTP or ClickHouse client name to limit simultaneous
   requests through that named client on each node. Local emitters share the places, and waiting for
-  a place uses none of the request deadline or `GIVE UP AFTER`. Use `ALTER CLIENT <name> SET MAX
-  REQUESTS <count>` to change the limit and `DESCRIBE CLIENT` to inspect the answering node's use.
+  a place uses none of the request deadline or `GIVE UP AFTER`. Use `ALTER HTTP CLIENT <name> SET
+  MAX REQUESTS <count>` or `ALTER CLICKHOUSE CLIENT <name> SET MAX REQUESTS <count>` to change the
+  limit and `DESCRIBE CLIENT` to inspect the answering node's use.
   See [Limiting active requests](../../../docs/src/database-client-pools.md#limiting-active-requests).
 - Request/response emitters do not take `ACK TIMEOUT`. ClickHouse, OTEL and Sentry clients require a
   positive `timeout_ms`; SQS or Iceberg object-store clients use it when a request

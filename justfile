@@ -6265,6 +6265,11 @@ test-chaos-stopped-timers:
 test-chaos-unplaced-reader:
     exec bash scripts/chaos/tests/unplaced-reader-self-test.sh
 
+# Run the prometheus-exposition option checks, fixture generator, exposition parser and strict
+# verdict without the other external harness checks or Docker.
+test-chaos-prometheus-exposition:
+    exec bash scripts/chaos/tests/prometheus-exposition-self-test.sh
+
 # Run the credential-renewal option checks, its in-place file replacement, its certificate probe
 # against local TLS 1.3 servers that ask for a client certificate, and its verdict over passing,
 # symptomatic and unjudgeable evidence, without the other external harness checks or Docker.
@@ -6337,6 +6342,11 @@ test-chaos-late-switch:
 # external harness checks; rendering the overlay needs the Compose plugin but no daemon.
 test-chaos-grown-topic:
     exec bash scripts/chaos/tests/grown-topic-self-test.sh
+
+# Run the twice-grown-topic option checks, its record generator, what it reads from a description of
+# the parametrizer across two growths and its strict verdict without the other external harness checks.
+test-chaos-twice-grown-topic:
+    exec bash scripts/chaos/tests/twice-grown-topic-self-test.sh
 
 # Run the reset-moving-keys option checks, its records and what it waits for, how it holds its readings
 # until the reset begins, how its rounds correct that time, which rounds without a reset follow, and its

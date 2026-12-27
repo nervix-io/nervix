@@ -465,6 +465,21 @@ hold over it lasts, so a preparation the leader asks for waits until any hold of
 process over the same unit has ended, which this reconciliation brings about, before it takes the
 operations lock the reconciliation needs.
 
+A release, a handoff confirmation and the discard of a preparation that fail on the way are sent
+again the same way, each to one node. A request to a node the live set no longer lists waits until
+the node is live again, and committed membership dropping the node ends it: a node that left the
+cluster holds no gate and no preparation a request could end. Every such request ends with its
+node's answer, with this node's terminal teardown, or, for a confirmation, at the preparation's
+deadline; none is sent on a timer. A coordinator that waits for a move's releases waits only for its
+available participants. A participant that becomes unavailable while its release waits is released
+in the background instead, until it confirms the release or leaves committed membership. A discard
+stays owed across its destination's restart, since a restarted destination keeps its durable
+preparation. A destination keeps the discard of a forced-recovery preparation until it has observed
+the round's leadership. A destination whose state store fails a discard stops at once ([Shutdown
+And Recovery](./shutdown.md)), so the discard waits for it to be live again and is sent again then;
+an answered failure no later send avoids, such as a damaged stored record, ends the discard with a
+warning.
+
 An ownership handoff sends engagement, drain status and release only to the hold's participants:
 the live nodes that run part of the moved unit's boundary, as
 [Control Plane](./control-plane.md#planned-ownership-handoffs-and-failover) defines them. A slow or
@@ -497,8 +512,11 @@ Plane](./control-plane.md#planned-ownership-handoffs-and-failover) defines which
 
 The gate's `ENTITY_GATE_DEADLINE` bounds engagement and the drain. A participant that is slow while
 it lives costs time. Connection loss can move outstanding questions to the replacement connection
-with the same identities. Engagement retries retain the original identity and complete scope and
-use their declared retry interval. A retry observes the existing receiver-owned operation and lease.
+with the same identities. An ownership-handoff engagement that fails on the way is sent again with
+its original identity and complete scope, as [Sending A Request Again](#sending-a-request-again)
+describes, until the participant answers, leaves the live set or ends the run the engagement
+started with, or the deadline passes. A retry observes the existing receiver-owned operation and
+lease.
 
 A receiver engages an ownership-handoff hold, and answers its drain status, only for the node it sees
 leading. An engagement from a node it does not see leading waits: until the receiver sees that node
@@ -1679,7 +1697,8 @@ The member leaving, for a request that requires a live target, the end of the ru
 addressed to, this node's transport stopping, the caller's stop or deadline, and a failure no later
 send avoids end them unanswered, and the caller receives the last failure with the `RetryEnd` that
 says which. A joining node's clock probe, a subscription's interest check, a domain clock's
-progress delivery and a forced recovery's checkpoint description question (`StateSyncRequest`,
+progress delivery, a planned move's gate engagement, gate release, handoff confirmation and
+preparation discards, and a forced recovery's checkpoint description question (`StateSyncRequest`,
 bounded by `OWNERSHIP_FORCED_RECOVERY_BUDGET`) are sent again this way, and
 `Transport::retry_duplex` opens a duplex stream again the same way, as the
 [drain exchange](#drain-exchange) does. A stream opening carries no typed failure, so a peer
@@ -3389,14 +3408,22 @@ Checkpoint descriptions, replication requests and acknowledgements carry that un
 placement envelope. Ownership-handoff and forced-recovery requests carry the unit separately as
 part of their transition identity; a destination may prepare and activate one unit without
 replacing a sibling unit's checkpoints.
-A handoff or forced recovery of one unit is bound to two fingerprints of the unit's ownership. The
-base fingerprint covers the domain's Models with those schema fingerprints and the topology the
-leader observed for them, and that unit's committed placement and generations, so nothing is
-prepared against another schedule than the move was planned from. The target fingerprint covers what
-the unit's node is declared as with its schema fingerprint, and the unit's placement and generations
-as the move commits them, so a preparation staged against an earlier schema or generation cannot
-activate after a later one is committed, and a committed change of another unit or of another node's
-definition leaves it valid. So does a [topology the leader
+A handoff or forced recovery of one unit is bound to two fingerprints of the unit's ownership. For
+a planned handoff, the base fingerprint covers the domain's Models with those schema fingerprints
+and the topology the leader observed for them, and that unit's committed placement and generations,
+so nothing is prepared against another schedule than the move was planned from. For a forced
+recovery, the base fingerprint is scoped to the failing-over unit itself: its node definition with
+its schema fingerprint, its resolved parametrization (including an observed inherited partition
+count), its own parametrizer's partition epoch and node partition transition, and its committed
+placement, move history (`OwnershipTransition`) and guest-state generations — without covering
+unrelated graph nodes, placement groups or parametrizers. A destination or live source replica that
+lags behind an unrelated graph change can therefore still prepare the failover without stalling,
+while any change to the failing-over unit's own definition, replica set, move history,
+parametrization or partition transition still fails validation and retries. The target fingerprint
+covers what the unit's node is declared as with its schema fingerprint, and the unit's placement
+and generations as the move commits them, so a preparation staged against an earlier schema or
+generation cannot activate after a later one is committed, and a committed change of another unit
+or of another node's definition leaves it valid. So does a [topology the leader
 observes](partitioned-branches.md#topology-changes-and-state) after the move committed, whether the
 destination installs it after the move or together with it. An ingestor's units hand over one state,
 so each carries the fingerprints of all of them. Nodes that exchange a preparation compute the same
@@ -3405,8 +3432,8 @@ the fingerprints of the committed Models before runtime installation and carries
 complete typed execution revision used for activation and reconciliation; a node does not
 reconstruct them from a second schedule view.
 Before forced-recovery checkpoint selection, the destination waits for its local execution schedule
-to finish installing within the recovery's budget. It still validates the request's base
-ownership fingerprint and unit against that installed revision. A startup installation wait does not
+to finish installing within the recovery's budget. It still validates the request's unit-scoped
+forced-recovery base fingerprint and unit against that installed revision. A startup installation wait does not
 classify the replica's checkpoints as absent; expiry is an installation deadline failure carrying
 the domain and entity. The required request carries the coordinator's captured
 `ownership-forced-recovery-budget`; the destination validates it and uses that budget while waiting for
@@ -3732,8 +3759,9 @@ the destination's total held bytes still grow with the number and size of the en
 The forced-recovery prepare and discard requests use the Replication class. Both carry the
 leader's term and a coordination identity bound to the authenticated peer process. A discard
 also names the exact preparation, including its destination incarnation and the fingerprint of the
-unit's target ownership. The destination checks the declared term against its observed leadership. An
-accepted discard fences delayed prepares from that round before it removes the named staged
+unit's target ownership. The destination checks the declared term against its observed leadership
+and holds a discard from a leadership it has not observed yet until it has observed it or a later
+one. An accepted discard fences delayed prepares from that round before it removes the named staged
 state. See [Planned Ownership Handoffs And Failover](control-plane.md#planned-ownership-handoffs-and-failover)
 for the publication and rejection rules.
 

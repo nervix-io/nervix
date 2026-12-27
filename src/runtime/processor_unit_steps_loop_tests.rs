@@ -234,6 +234,7 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
         .commands
         .send(ProcessorNodeCommand::PartitionKey(HolderKeyRequest {
             epoch: transition.epoch,
+            claimant: Unit::partition(0),
             key: alpha.clone(),
             step: HolderStep::Release {
                 time: PartitionReleaseTime::AtRest,
@@ -256,6 +257,7 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
         .commands
         .send(ProcessorNodeCommand::PartitionKey(HolderKeyRequest {
             epoch: transition.epoch,
+            claimant: Unit::partition(0),
             key: alpha.clone(),
             step: HolderStep::Release {
                 time: PartitionReleaseTime::WorkFinished,

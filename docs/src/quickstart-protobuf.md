@@ -54,7 +54,7 @@ BEGIN;
 
 CREATE PROTOBUF CODEC order_protobuf_codec
   USING RESOURCE order_proto VERSION 1
-  CONFIG {'file' = 'order_event.proto', 'include' = '.'}
+  CONFIG {file = 'order_event.proto', include = '.'}
   MESSAGE 'quickstart.OrderEvent'
   TO SCHEMA order_record
   WITH JAQ TRANSFORMATIONS ON INGESTION '.';

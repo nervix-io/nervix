@@ -722,6 +722,7 @@ impl Holder {
     fn request(&self, key: &Option<BranchKey>, step: HolderStep) -> HolderKeyRequest {
         HolderKeyRequest {
             epoch: self.transition.epoch,
+            claimant: Unit::partition(5),
             key: key.clone(),
             step,
         }

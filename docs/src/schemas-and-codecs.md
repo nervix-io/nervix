@@ -189,20 +189,28 @@ in total`.
   of a `DECIMAL<40, 4>`, across both storage widths. `CASE`, `IF`, `coalesce`, `nullif`,
   `greatest`, `least` and `clamp` take one exact decimal type. A decimal and a number of another
   kind are refused: `input.price > input.amount` with an `F64` `amount` does not compile.
-- **Lists.** An `ARRAY` or `VEC` of decimals takes the list functions that take any element type,
-  `contains`, `min`, `max`, `first`, `last` and `count` among them.
+- **Lists.** An `ARRAY` or `VEC` of decimals takes `sum` (into any decimal with at least the
+  element's scale), `mean` (into any decimal, `F32`, or `F64`), `list_add`, `list_sub`, `list_mul`,
+  `list_div` and their `_scalar` forms, `list_abs`, `dot` (returning the decimal product type),
+  `distance`, `list_var_*`, `list_stddev_*`, `list_median`, `list_quantile`, `list_argmin`,
+  `list_argmax`, and every element-agnostic list function (`contains`, `min`, `max`, `first`,
+  `last`, `count`, `list_range`, `concat`, shape functions).
 - **Converting.** `PARSE` reads decimal text exactly. `CAST` changes the scale and precision when
   the value fits exactly, and converts between decimals, integers and floats by the rules in
   [Conversions](filter-map-functions.md#conversions). The same rules apply to list elements.
-- **Calculating.** `+`, `-`, `*`, `/` and `%` combine decimals of any digits into a decimal whose
-  digits follow from theirs. Every result is exact, except that `/` cuts the digits beyond its own.
-  Unary `-`, `abs`, `sign`, `floor`, `ceil`, `trunc`, `round` and `round_half_even` keep the type of
-  their argument. A result with more digits than its type holds fails its own message.
-  `SET tax = CAST(round(input.price * input.tax_rate, 2))` fills a `DECIMAL<10, 2>` field and says
-  how the digits beyond the cents are rounded. [Decimal
-  Arithmetic](filter-map-functions.md#decimal-arithmetic) gives the digits of every result.
-  Aggregates and list arithmetic functions refuse decimals when the statement is created, with a
-  diagnostic that names the type.
+- **Calculating and aggregating.** `+`, `-`, `*`, `/` and `%` combine decimals of any digits into a
+  decimal whose digits follow from theirs. Every result is exact, except that `/` cuts the digits
+  beyond its own. Unary `-`, `abs`, `sign`, `floor`, `ceil`, `trunc`, `round` and
+  `round_half_even` keep the type of their argument. A result with more digits than its type holds
+  fails its own message. `SET tax = CAST(round(input.price * input.tax_rate, 2))` fills a
+  `DECIMAL<10, 2>` field and says how the digits beyond the cents are rounded. [Decimal
+  Arithmetic](filter-map-functions.md#decimal-arithmetic) gives the digits of every result. Window
+  processors aggregate decimals with exact `SUM` (into any decimal with at least the argument's
+  scale) and exact decimal `AVG` (from decimals or integers), exact `MIN`, `MAX`, `ARG_MIN`,
+  `ARG_MAX`, `FIRST`, `LAST`, `COLLECT_VEC`, `COLLECT_ARRAY`, `APPROX_COUNT_DISTINCT` and
+  `APPROX_TOP_K`, and closest-`F64` float `AVG`, variances, standard deviations, covariances,
+  `CORR`, `APPROX_QUANTILE` and `PERCENTILE_LINEAR_HISTOGRAM`. See [Window
+  Aggregates](filter-map-functions.md#window-aggregates).
 - **Keys and state.** A decimal may be a branch key field, a deduplication or reordering key, a
   hash-map key or value, a value a correlator's condition compares, and an element of an `ARRAY`
   or `VEC`. A hash-map lookup for `19.9` finds the same key as `19.90`. One number of one
@@ -680,7 +688,7 @@ Protobuf codecs compile `.proto` files from an uploaded resource, decode or enco
 ```plexus
 CREATE IF NOT EXISTS PROTOBUF CODEC notification_proto
   USING RESOURCE proto_bundle VERSION 1
-  CONFIG {'file' = 'notification.proto', 'include' = '.'}
+  CONFIG {file = 'notification.proto', include = '.'}
   MESSAGE 'nervix.test.Notification'
   TO SCHEMA notification
   WITH JAQ TRANSFORMATIONS ON INGESTION '{user_id: .user_id, payload: .payload}';
@@ -688,7 +696,10 @@ CREATE IF NOT EXISTS PROTOBUF CODEC notification_proto
 
 The resource contains the `.proto` files. `USING RESOURCE` requires `VERSION <n>` or
 `VERSION LATEST`, and the codec compiles its descriptors from the one version it stores.
-`CONFIG` declares compile parameters; `file`/`files` select source files and `include`/`includes` select import roots, all relative to the resource root. If no file is listed, all `.proto` files in the resource are compiled.
+`CONFIG` declares compile parameters using the four unquoted lower-case keys `file`, `files`,
+`include`, and `includes`: `file`/`files` select source files and `include`/`includes` select import
+roots, all relative to the resource root. Any other key, another letter case, or a quoted key is a
+syntax error at that token. If no file is listed, all `.proto` files in the resource are compiled.
 
 A protobuf codec that a [batching emitter](emitters.md#batching) encodes through names the message
 a batch is published as, after `MESSAGE`:
@@ -696,7 +707,7 @@ a batch is published as, after `MESSAGE`:
 ```plexus,ignore
 CREATE PROTOBUF CODEC notification_proto
   USING RESOURCE proto_bundle VERSION 1
-  CONFIG {'file' = 'notification.proto', 'include' = '.'}
+  CONFIG {file = 'notification.proto', include = '.'}
   MESSAGE 'nervix.test.Notification'
   BATCH MESSAGE 'nervix.test.NotificationBatch'
   TO SCHEMA notification

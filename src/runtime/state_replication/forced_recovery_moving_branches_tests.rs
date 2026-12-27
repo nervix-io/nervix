@@ -203,7 +203,7 @@ impl TakeOver {
             domain: domain.clone(),
             unit: UNIT,
             entity: deduplicator,
-            base_schedule_fingerprint: revision.ownership_base(&unit),
+            base_schedule_fingerprint: revision.forced_recovery_base(&unit),
             target_schedule_fingerprint: revision.ownership_target(&unit),
         };
         runtime.install_state_identities(&revision);

@@ -199,7 +199,7 @@ fn the_end_of_a_pause_meets_a_restart<E: FakeIngestorEntity>(mode: FakeMode, dec
         let arriving = nervix_primitives::task::spawn(async move {
             match mode {
                 FakeMode::NoAck => transport.send(message(LATE)).await.is_ok(),
-                FakeMode::AckSequential => false,
+                FakeMode::AckSequential | FakeMode::AckParallel { .. } => false,
             }
         });
         let_the_raced_work_go_on().await;
