@@ -52,6 +52,20 @@ impl<K: Ord + Clone, V: Clone> Records<K, V> {
         self.entries.ptr_eq(&other.entries)
     }
 
+    pub(crate) fn changed_keys<'a>(&'a self, preceding: &'a Self) -> impl Iterator<Item = &'a K>
+    where
+        V: PartialEq,
+    {
+        preceding
+            .entries
+            .diff(&self.entries)
+            .map(|change| match change {
+                DiffItem::Add(key, _)
+                | DiffItem::Update { new: (key, _), .. }
+                | DiffItem::Remove(key, _) => key,
+            })
+    }
+
     pub(crate) fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
@@ -184,9 +198,9 @@ impl StoredUnder<DomainName> for nervix_models::DomainState {
     }
 }
 
-impl StoredUnder<nervix_models::UserName> for crate::UserRecord {
+impl StoredUnder<nervix_models::UserName> for crate::CommittedUser {
     fn is_stored_under(&self, name: &nervix_models::UserName) -> bool {
-        self.name == *name
+        self.record.name == *name
     }
 }
 

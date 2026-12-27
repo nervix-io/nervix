@@ -1298,9 +1298,30 @@ async fn then_resource_details_are_the_same(
 
 #[when(expr = "the CLI restores {string} from {string} on node {string} reporting JSON")]
 async fn when_cli_restores(world: &mut ScenarioWorld, scope: String, file: String, node: String) {
-    let archive = archive_path(world, &file);
+    let arguments = cli_restore_arguments(world, &scope, &file);
+    run_cli(world, &node, arguments).await;
+}
+
+#[when(
+    expr = "the CLI restores {string} from {string} on node {string} reporting JSON as user \
+            {string} with password {string}"
+)]
+async fn when_cli_restores_as(
+    world: &mut ScenarioWorld,
+    scope: String,
+    file: String,
+    node: String,
+    user: String,
+    password: String,
+) {
+    let arguments = cli_restore_arguments(world, &scope, &file);
+    run_cli_as(world, &node, arguments, &user, &password).await;
+}
+
+fn cli_restore_arguments(world: &mut ScenarioWorld, scope: &str, file: &str) -> Vec<String> {
+    let archive = archive_path(world, file);
     let mut arguments = vec!["restore".to_string()];
-    for argument in expand_placeholders(world, &scope).split_whitespace() {
+    for argument in expand_placeholders(world, scope).split_whitespace() {
         arguments.push(argument.to_string());
     }
     arguments.extend([
@@ -1309,7 +1330,7 @@ async fn when_cli_restores(world: &mut ScenarioWorld, scope: String, file: Strin
         "--format".to_string(),
         "json".to_string(),
     ]);
-    run_cli(world, &node, arguments).await;
+    arguments
 }
 
 /// Samples public executor gauges and process heap statistics only while the public CLI restores.

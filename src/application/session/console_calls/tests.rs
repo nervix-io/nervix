@@ -67,6 +67,7 @@ fn opening() -> nervix_client_wire::SessionOpened {
         })
         .assured("the test waits are whole milliseconds within their bounds");
     nervix_client_wire::SessionOpened {
+        credential_revision: nervix_models::CredentialRevision::at_revision(1),
         limits: limits(),
         pacing: nervix_client_wire::SessionPacing::new(
             nervix_models::Setting::new(Duration::from_secs(2), &())
@@ -82,6 +83,33 @@ fn opening() -> nervix_client_wire::SessionOpened {
 
 fn user() -> UserName {
     UserName::parse("default").assured("the test user is a valid literal name")
+}
+
+async fn authentication(
+    service: &crate::application::session_service::SessionServiceImpl,
+) -> nervix_consensus::UserAuthentication {
+    let consensus = &service.inner.consensus;
+    let name = user();
+    if consensus.current_user(&name).await.is_none() {
+        let password_credential =
+            nervix_models::PasswordCredential::from_parts(1000, [1; 16], [1; 64])
+                .assured("the fixture credential uses the password work floor");
+        consensus
+            .create_user(nervix_consensus::UserRecord {
+                name: name.clone(),
+                password_credential,
+                labels: nervix_models::EntityLabels::default(),
+            })
+            .await
+            .assured("the fixture leader installs its user");
+    }
+    let revision = consensus
+        .authentication_input(Some(&name))
+        .and_then(|input| input.revision())
+        .assured("the fixture has installed the console user");
+    consensus
+        .authenticate_current_credential(name, revision)
+        .assured("the fixture has made no further authentication changes")
 }
 
 fn reference() -> CommandExecutionReference {
@@ -253,7 +281,7 @@ async fn a_console_download_answers_its_request_and_closes_normally() {
         let service = service.clone();
         async move {
             service
-                .serve_console_download(user(), opening(), server)
+                .serve_console_download(authentication(&service).await, opening(), server)
                 .await;
         }
     });
@@ -320,6 +348,7 @@ async fn a_console_download_stops_at_its_client_close_while_frames_remain() {
             &mut connector,
             &mut messages,
             Box::pin(stream::iter(frames)),
+            &authentication(&service).await,
         )
         .await;
     assert!(
@@ -341,7 +370,7 @@ async fn a_text_message_closes_a_console_download_with_its_close_code() {
         let service = service.clone();
         async move {
             service
-                .serve_console_download(user(), opening(), server)
+                .serve_console_download(authentication(&service).await, opening(), server)
                 .await;
         }
     });
@@ -370,7 +399,7 @@ async fn a_console_restore_is_answered_once_its_declared_bytes_arrived() {
         let service = service.clone();
         async move {
             service
-                .serve_console_restore(user(), opening(), server)
+                .serve_console_restore(authentication(&service).await, opening(), server)
                 .await;
         }
     });
@@ -416,7 +445,7 @@ async fn a_console_restore_whose_client_leaves_early_is_not_answered() {
         let service = service.clone();
         async move {
             service
-                .serve_console_restore(user(), opening(), server)
+                .serve_console_restore(authentication(&service).await, opening(), server)
                 .await;
         }
     });
@@ -454,7 +483,7 @@ async fn a_console_download_ends_going_away_when_the_node_stops() {
         let service = service.clone();
         async move {
             service
-                .serve_console_download(user(), opening(), server)
+                .serve_console_download(authentication(&service).await, opening(), server)
                 .await;
         }
     });
@@ -481,7 +510,7 @@ async fn a_console_restore_ends_going_away_when_the_node_stops() {
         let service = service.clone();
         async move {
             service
-                .serve_console_restore(user(), opening(), server)
+                .serve_console_restore(authentication(&service).await, opening(), server)
                 .await;
         }
     });
@@ -540,7 +569,7 @@ async fn a_console_download_takes_its_request_after_a_ping() {
         let service = service.clone();
         async move {
             service
-                .serve_console_download(user(), opening(), server)
+                .serve_console_download(authentication(&service).await, opening(), server)
                 .await;
         }
     });
@@ -581,7 +610,7 @@ async fn a_second_request_on_a_console_download_breaks_the_call() {
         let service = service.clone();
         async move {
             service
-                .serve_console_download(user(), opening(), server)
+                .serve_console_download(authentication(&service).await, opening(), server)
                 .await;
         }
     });
@@ -613,7 +642,7 @@ async fn a_message_above_the_frame_limit_closes_a_console_download_with_its_clos
         let service = service.clone();
         async move {
             service
-                .serve_console_download(user(), opening(), server)
+                .serve_console_download(authentication(&service).await, opening(), server)
                 .await;
         }
     });
@@ -646,7 +675,7 @@ async fn a_console_download_whose_client_vanishes_ends_quietly() {
         let service = service.clone();
         async move {
             service
-                .serve_console_download(user(), opening(), server)
+                .serve_console_download(authentication(&service).await, opening(), server)
                 .await;
         }
     });
@@ -672,7 +701,13 @@ async fn a_download_sending_its_frames_stops_when_its_connection_ends_or_the_nod
     let mut ended = stream::empty::<Result<Message, tungstenite::Error>>();
     let frames = Box::pin(stream::pending::<EncodedFrame<BackupDownloadFrame>>());
     let end = service
-        .send_download_frames(&codec, &mut connector, &mut ended, frames)
+        .send_download_frames(
+            &codec,
+            &mut connector,
+            &mut ended,
+            frames,
+            &authentication(&service).await,
+        )
         .await;
     assert!(matches!(end, Some(ConsoleCallEnd::Failed)), "found {end:?}");
 
@@ -681,7 +716,13 @@ async fn a_download_sending_its_frames_stops_when_its_connection_ends_or_the_nod
     let mut silent = stream::pending::<Result<Message, tungstenite::Error>>();
     let frames = Box::pin(stream::pending::<EncodedFrame<BackupDownloadFrame>>());
     let end = service
-        .send_download_frames(&codec, &mut connector, &mut silent, frames)
+        .send_download_frames(
+            &codec,
+            &mut connector,
+            &mut silent,
+            frames,
+            &authentication(&service).await,
+        )
         .await;
     assert!(
         matches!(end, Some(ConsoleCallEnd::ShuttingDown)),
@@ -702,7 +743,7 @@ async fn a_console_restore_whose_client_leaves_after_its_last_chunk_is_not_answe
         let service = service.clone();
         async move {
             service
-                .serve_console_restore(user(), opening(), server)
+                .serve_console_restore(authentication(&service).await, opening(), server)
                 .await;
         }
     });

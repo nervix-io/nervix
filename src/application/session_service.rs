@@ -1358,7 +1358,10 @@ impl SessionServiceImpl {
     /// What a console WebSocket's opening announces: the session's limits, and how this node
     /// paces the session and the web console it serves. The cluster's command retry validity is
     /// announced once this node has applied the committed cluster parameters.
-    pub(in crate::application) fn session_opening(&self) -> nervix_client_wire::SessionOpened {
+    pub(in crate::application) fn session_opening(
+        &self,
+        credential_revision: nervix_models::CredentialRevision,
+    ) -> nervix_client_wire::SessionOpened {
         let operational = &self.inner.operational;
         let snapshot_interval = Setting::new(operational.session.snapshot_interval(), &())
             .assured("the node's resolved snapshot interval passed its definition's validation");
@@ -1368,6 +1371,7 @@ impl SessionServiceImpl {
         });
         nervix_client_wire::SessionOpened {
             limits: self.session_limits(),
+            credential_revision,
             pacing: nervix_client_wire::SessionPacing::new(
                 snapshot_interval,
                 command_retry_validity,
@@ -1717,11 +1721,17 @@ impl SessionServiceImpl {
         req: CommandRequest,
         subscriptions: &mut SessionSubscriptions,
         admission: &RequestAdmission,
+        authenticated_at: Option<nervix_models::CredentialRevision>,
         output: &mut super::command_result::CommandRecordOutput<'_>,
     ) -> Result<CommandResponse, CancelledBeforeAdmission> {
-        let response =
-            Box::pin(self.process_command_with_reference(req, subscriptions, admission, output))
-                .await?;
+        let response = Box::pin(self.process_command_with_reference(
+            req,
+            subscriptions,
+            admission,
+            authenticated_at,
+            output,
+        ))
+        .await?;
         #[cfg(feature = "testing")]
         self.inner
             .runtime
@@ -1735,6 +1745,7 @@ impl SessionServiceImpl {
         req: CommandRequest,
         subscriptions: &mut SessionSubscriptions,
         admission: &RequestAdmission,
+        authenticated_at: Option<nervix_models::CredentialRevision>,
         output: &mut super::command_result::CommandRecordOutput<'_>,
     ) -> Result<CommandResponse, CancelledBeforeAdmission> {
         let execution_reference = &req.execution_reference;
@@ -1754,6 +1765,19 @@ impl SessionServiceImpl {
                 return Ok(CommandResponse::executed(result));
             }
         };
+
+        if client_statements.len() != 1
+            && client_statements.iter().any(|parsed| {
+                matches!(
+                    parsed.statement,
+                    ClientStatement::Server(Statement::SetUserPassword(_))
+                )
+            })
+        {
+            return Ok(CommandResponse::executed(command_error(
+                "submit ALTER USER SET PASSWORD as a separate command".to_owned(),
+            )));
+        }
 
         let observes_cluster = client_statements.iter().all(|parsed| {
             matches!(
@@ -2021,11 +2045,19 @@ impl SessionServiceImpl {
                     execution_reference.clone(),
                     subscriptions.user.clone(),
                     request,
+                    authenticated_at,
                 )
                 .await;
             let admitted = match admitted {
                 Ok(admitted) => admitted,
-                Err(result) => return Ok(CommandResponse::executed(*result)),
+                Err(result) => {
+                    request.record_password_change(
+                        &subscriptions.user,
+                        execution_reference,
+                        &result.disposition,
+                    );
+                    return Ok(CommandResponse::executed(*result));
+                }
             };
             #[cfg(feature = "testing")]
             self.inner
@@ -2067,6 +2099,13 @@ impl SessionServiceImpl {
                 )
             }
         };
+        if let Some(request) = &persistent_request {
+            request.record_password_change(
+                &subscriptions.user,
+                execution_reference,
+                &response.result.disposition,
+            );
+        }
         drop(execution_guard);
         Ok(response)
     }

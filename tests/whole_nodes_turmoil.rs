@@ -155,6 +155,22 @@ fn whole_nodes_answer_a_returning_node_from_one_committed_revision_after_snapsho
 }
 
 #[test]
+fn whole_nodes_end_a_superseded_sign_in_when_the_isolated_node_installs_a_snapshot() {
+    Scenario {
+        name: "credential changes end a sign-in at the serving node's application",
+        fault_plan: "isolate the follower holding an open session, change its password and then \
+                     renew the original password on the majority, compact the missed log and heal \
+                     the follower",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::PasswordRotation)
+    });
+}
+
+#[test]
 fn whole_nodes_hand_a_hostname_over_whole_on_a_node_that_returns() {
     for (name, fault, fault_plan) in [
         (
@@ -1060,6 +1076,7 @@ enum Check {
     BranchFollowing,
     SlowLink,
     CredentialReload,
+    PasswordRotation,
     FilteredStateTable,
     StateChange(StateChangeFault),
     CalledOffStateChange,
@@ -1411,6 +1428,7 @@ impl Fixture {
             | Check::BranchFollowing
             | Check::SlowLink
             | Check::CredentialReload
+            | Check::PasswordRotation
             | Check::FilteredStateTable
             | Check::StateChange(_)
             | Check::CalledOffStateChange
@@ -1489,7 +1507,10 @@ impl Fixture {
         if check == Check::ForwardedConsumers {
             settings.execution.bulk_memory_bytes = Some(ByteUnit::Mebibyte(FORWARDED_BULK_MIB));
         }
-        if check == Check::Registry(RegistryFault::SnapshotCatchUp) {
+        if matches!(
+            check,
+            Check::Registry(RegistryFault::SnapshotCatchUp) | Check::PasswordRotation
+        ) {
             settings.raft_retention = nervix_consensus::RaftRetentionSettings::resolve(
                 nervix_consensus::RaftRetentionBounds {
                     snapshot_entry_threshold: Some(REGISTRY_SNAPSHOT_ENTRIES),
@@ -1860,6 +1881,9 @@ async fn exercise(
         }
         Check::Registry(fault) => {
             return registry_admission_plan(trace, faults, pauses, leader, fault).await;
+        }
+        Check::PasswordRotation => {
+            return password_rotation_plan(trace, faults, pauses, leader).await;
         }
         Check::Handover(fault) => {
             return hostname_handover::hostname_handover_plan(trace, faults, pauses, leader, fault)
@@ -2917,6 +2941,119 @@ fn begin_read(
         let outcome = command(&session, &format!("SHOW CREATE RELAY {relay};")).await?;
         Ok(outcome.message)
     }))
+}
+
+async fn password_rotation_plan(
+    trace: SemanticTrace,
+    faults: mpsc::Sender<FaultRequest>,
+    controls: ConfiguredFaultInjection,
+    leader: ClusterNodeName,
+) -> io::Result<()> {
+    use futures_util::FutureExt as _;
+
+    let leader_host = host_name(&leader)?;
+    let mut followers = NODES.into_iter().filter(|host| *host != leader_host);
+    let isolated_host = followers.next().assured("three voters leave two followers");
+    let majority_host = followers
+        .next()
+        .assured("the other follower stays on the majority side");
+    let isolated_name = isolated_host
+        .parse()
+        .assured("the fixture names its follower");
+    let majority_name = majority_host
+        .parse()
+        .assured("the fixture names its remaining voter");
+    let administrator = ready(leader_host).await?;
+    command(
+        &administrator,
+        "CREATE USER operator WITH PASSWORD 'password-before-change';",
+    )
+    .await?;
+    let origin = format!("http://{isolated_host}:{SESSION_PORT}");
+    let sign_in =
+        || ConnectOptions::default().with_basic_auth("operator", "password-before-change");
+    let held = Client::connect_with_options(&origin, None, sign_in())
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    let isolated = controls.consensus_observer(&isolated_name);
+    let cutoff = isolated.raft_log_retention().last_log_index;
+    request(&faults, Fault::Partition(isolated_host)).await?;
+    command(
+        &administrator,
+        "ALTER USER operator SET PASSWORD 'password-between-changes';",
+    )
+    .await?;
+    controls.request_leadership_transfer(leader.clone(), majority_name);
+    let successor = observe_leader(&administrator, Some(&leader)).await?;
+    command(
+        &administrator,
+        "ALTER USER operator SET PASSWORD 'password-before-change';",
+    )
+    .await?;
+    trace.record(
+        "observer",
+        "the quorum changed the credential twice while the follower stayed isolated",
+    );
+
+    let retention = controls.consensus_observer(&successor);
+    timeout(READY, async {
+        let mut round = 0_u64;
+        while retention.raft_log_retention().purged_index <= cutoff {
+            consume_budget().await;
+            round = round
+                .checked_add(1)
+                .assured("the test runs within its simulation budget");
+            command(
+                &administrator,
+                &format!("SET LABELS ON USER operator LABELS {{ note = 'round-{round}' }};"),
+            )
+            .await?;
+        }
+        Ok::<(), io::Error>(())
+    })
+    .await
+    .map_err(|_| {
+        io::Error::other("the majority never compacted the isolated follower's missing log")
+    })??;
+
+    let mut ending = std::pin::pin!(async {
+        loop {
+            consume_budget().await;
+            if let Err(report) = held.next_server_event().await {
+                return report;
+            }
+        }
+    });
+    assert!(
+        ending.as_mut().now_or_never().is_none(),
+        "the isolated follower has applied neither password change"
+    );
+    request(&faults, Fault::Repair(isolated_host)).await?;
+    let outcome = timeout(READY, ending).await.map_err(|_| {
+        io::Error::other("the isolated follower never revoked the session it authenticated")
+    })?;
+    assert!(
+        matches!(
+            outcome.current_context(),
+            ClientError::AuthenticationRevoked
+        ),
+        "{outcome:#}"
+    );
+    assert!(
+        isolated.raft_log_retention().snapshot_index > cutoff,
+        "the follower skipped the missing log and installed the snapshot"
+    );
+
+    let fresh = Client::connect_with_options(&origin, None, sign_in())
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    command(&fresh, "SHOW CLUSTER STATUS;").await?;
+    trace.record(
+        "observer",
+        "the follower ended the earlier sign-in and accepted a fresh sign-in with the repeated \
+         password",
+    );
+    Ok(())
 }
 
 async fn registry_admission_plan(

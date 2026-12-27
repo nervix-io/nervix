@@ -22,11 +22,14 @@ use error_stack::{Report, ResultExt as _};
 #[cfg(not(feature = "turmoil"))]
 use hyper_util::client::legacy::connect::HttpConnector;
 use indexmap::IndexSet;
-use meticulous::OptionExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_client_wire::grpc::authentication;
 use nervix_dns::{DnsConfiguration, DnsResolver};
+use nervix_models::CredentialRevision;
+use nervix_primitives::sync::watch;
 use nervix_recovery::Discarded as _;
 use tonic::{
-    Request,
+    Request, Status,
     metadata::AsciiMetadataValue,
     transport::{Certificate, Channel, ClientTlsConfig, Endpoint},
 };
@@ -344,6 +347,85 @@ pub(crate) struct GrpcConnector {
     dns: Option<DnsResolver>,
     /// The `authorization` metadata, built once from the credentials when the client has them.
     authorization: Option<AsciiMetadataValue>,
+    pub(crate) authentication: SessionAuthentication,
+}
+
+#[derive(Clone, Copy)]
+enum CredentialState {
+    SigningIn,
+    SignedIn(CredentialRevision),
+    Revoked,
+}
+
+/// The first authenticated opening binds all of this client's automatic calls and reconnects.
+#[derive(Clone)]
+pub(crate) struct SessionAuthentication(watch::Sender<CredentialState>);
+
+impl SessionAuthentication {
+    fn new() -> Self {
+        Self(watch::channel(CredentialState::SigningIn).0)
+    }
+
+    fn revision(&self) -> error_stack::Result<Option<CredentialRevision>, ClientError> {
+        match *self.0.borrow() {
+            CredentialState::SigningIn => Ok(None),
+            CredentialState::SignedIn(revision) => Ok(Some(revision)),
+            CredentialState::Revoked => Err(Report::new(ClientError::AuthenticationRevoked)),
+        }
+    }
+
+    pub(crate) fn check(&self) -> error_stack::Result<(), ClientError> {
+        self.revision()?;
+        Ok(())
+    }
+
+    pub(crate) fn confirm(
+        &self,
+        revision: CredentialRevision,
+    ) -> error_stack::Result<(), ClientError> {
+        self.0.send_if_modified(|current| match *current {
+            CredentialState::SigningIn => {
+                *current = CredentialState::SignedIn(revision);
+                true
+            }
+            CredentialState::SignedIn(signed_in) if signed_in != revision => {
+                *current = CredentialState::Revoked;
+                true
+            }
+            CredentialState::SignedIn(_) | CredentialState::Revoked => false,
+        });
+        self.check()
+    }
+
+    pub(crate) fn revoke(&self) {
+        self.0.send_if_modified(|current| {
+            if matches!(current, CredentialState::Revoked) {
+                return false;
+            }
+            *current = CredentialState::Revoked;
+            true
+        });
+    }
+
+    /// An ordinary authentication refusal during an established sign-in is also final.
+    pub(crate) fn refused(&self, status: &Status) -> bool {
+        let initialized = !matches!(*self.0.borrow(), CredentialState::SigningIn);
+        if authentication::is_revoked(status)
+            || (initialized && status.code() == tonic::Code::Unauthenticated)
+        {
+            self.revoke();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) async fn revoked(&self) {
+        let mut state = self.0.subscribe();
+        state
+            .wait_for(|state| matches!(state, CredentialState::Revoked))
+            .await
+            .assured("the client holds its own credential state sender");
+    }
 }
 
 #[derive(Clone)]
@@ -382,6 +464,7 @@ impl GrpcConnector {
             capabilities,
             dns: None,
             authorization,
+            authentication: SessionAuthentication::new(),
         })
     }
 
@@ -460,6 +543,7 @@ impl GrpcConnector {
     }
 
     pub(crate) async fn connect(&self, server: &Url) -> error_stack::Result<Channel, ClientError> {
+        self.authentication.check()?;
         let endpoint = self.endpoint(server)?;
         #[cfg(not(feature = "turmoil"))]
         let connector = self.http_connector();
@@ -546,12 +630,20 @@ impl GrpcConnector {
     }
 
     /// Presents the client's credentials on a call.
-    pub(crate) fn authorize<T>(&self, request: &mut Request<T>) {
+    pub(crate) fn authorize<T>(&self, request: &mut Request<T>) -> Result<(), Status> {
+        if let Some(revision) = self
+            .authentication
+            .revision()
+            .map_err(|_| Status::unauthenticated("authentication failed"))?
+        {
+            authentication::write(request.metadata_mut(), revision);
+        }
         if let Some(authorization) = &self.authorization {
             request
                 .metadata_mut()
                 .insert("authorization", authorization.clone());
         }
+        Ok(())
     }
 }
 

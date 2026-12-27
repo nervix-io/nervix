@@ -67,6 +67,7 @@ pub enum Statement {
     RotateContinuationSecret(RotateContinuationSecret),
     CreateDomain(CreateStatement<CreateDomain>),
     CreateUser(CreateStatement<CreateUser>),
+    SetUserPassword(SetUserPassword),
     CreateResource(CreateStatement<CreateResource>),
     RebindResource(RebindResource),
     ResetWasmState(ResetWasmState),
@@ -200,6 +201,7 @@ impl Statement {
             | Self::RotateContinuationSecret(_)
             | Self::CreateDomain(_)
             | Self::CreateUser(_)
+            | Self::SetUserPassword(_)
             | Self::CreateResource(_)
             | Self::UploadResource(_)
             | Self::Backup(_)
@@ -669,6 +671,29 @@ impl std::fmt::Debug for CreateUser {
 }
 
 impl Drop for CreateUser {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.password);
+    }
+}
+
+/// Replaces the password on one existing cluster account.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct SetUserPassword {
+    pub name: UserName,
+    pub password: String,
+}
+
+impl std::fmt::Debug for SetUserPassword {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SetUserPassword")
+            .field("name", &self.name)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for SetUserPassword {
     fn drop(&mut self) {
         zeroize::Zeroize::zeroize(&mut self.password);
     }

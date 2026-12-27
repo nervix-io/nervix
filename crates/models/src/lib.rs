@@ -88,7 +88,7 @@ pub use node_state::{
     OwnershipStateComponent, StateChangeOperation, StateOrigin, StateReplication, StateTable,
 };
 pub use password_credential::{
-    PasswordCost, PasswordCredential, PasswordProfileError, UserPassword,
+    CredentialRevision, PasswordCost, PasswordCredential, PasswordProfileError, UserPassword,
 };
 mod mqtt_session_retirement;
 mod processor;
@@ -586,13 +586,13 @@ pub use statement::{
     Model, ModelKind, NodeParametrization, PartitionSeed, ProtobufConfigKey, RelayParametrization,
     Relocation, RelocationMember, RelocationPreferenceOverride, RelocationPreferenceStrategy,
     RelocationSelection, RelocationUnitSelection, ResolvedCodecWireFormat, ResolvedParametrization,
-    RetryPolicy, ShowClusterStatus, ShowCreate, ShowEmitters, ShowIngestors, ShowNodes,
-    ShowPlacements, ShowProcessorState, ShowRelayMaterializedState, ShowTransactions, ShowUdfs,
-    SignalingProtobufConfig, SignalingProtocolOnConnect, SignalingStep, SignalingWaitStep,
-    SignalingWireFormat, StartDomain, StateInspectedProcessor, StateInspectionPageRequest,
-    Statement, StopDomain, SubscriptionBinding, SubscriptionDeliveryBehavior, SubscriptionLiteral,
-    UncordonNode, UniquelyKindedModel, UploadResource, VhostTlsResource, WireSchemaLookup,
-    default_relay_buffer,
+    RetryPolicy, SetUserPassword, ShowClusterStatus, ShowCreate, ShowEmitters, ShowIngestors,
+    ShowNodes, ShowPlacements, ShowProcessorState, ShowRelayMaterializedState, ShowTransactions,
+    ShowUdfs, SignalingProtobufConfig, SignalingProtocolOnConnect, SignalingStep,
+    SignalingWaitStep, SignalingWireFormat, StartDomain, StateInspectedProcessor,
+    StateInspectionPageRequest, Statement, StopDomain, SubscriptionBinding,
+    SubscriptionDeliveryBehavior, SubscriptionLiteral, UncordonNode, UniquelyKindedModel,
+    UploadResource, VhostTlsResource, WireSchemaLookup, default_relay_buffer,
 };
 pub use timestamp::{AtomicTimestamp, Timestamp, TimestampError};
 pub use udf::{CreateUdf, UdfArgument, UdfLanguage, UdfReturn};

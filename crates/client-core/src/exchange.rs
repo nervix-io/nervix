@@ -832,7 +832,14 @@ impl Exchange {
         let (frames, outbound) =
             mpsc::channel(connector.capabilities().request_frame_capacity().get());
         let mut request = Request::new(ReceiverStream::new(outbound));
-        connector.authorize(&mut request);
+        connector.authentication.check()?;
+        connector.authorize(&mut request).map_err(|status| {
+            if connector.authentication.refused(&status) {
+                Report::new(ClientError::AuthenticationRevoked)
+            } else {
+                Report::new(ClientError::StartSession(Box::new(status)))
+            }
+        })?;
         let opened = nervix_primitives::declare_timer!(
             deadline,
             "Bounds the wait by the operation's deadline",
@@ -847,24 +854,35 @@ impl Exchange {
                     crate::session_open::OutboundBounds::Announced,
                 )
                 .await
-                .map_err(|status| Report::new(ClientError::StartSession(Box::new(status))))
+                .map_err(|status| {
+                    if connector.authentication.refused(&status) {
+                        Report::new(ClientError::AuthenticationRevoked)
+                    } else {
+                        Report::new(ClientError::StartSession(Box::new(status)))
+                    }
+                })
             })
         )
         .await
         .map_err(|_| Report::new(ClientError::SessionOpenDeadline))??;
         let limits = opened.limits;
+        let revision = opened
+            .credential_revision()
+            .map_err(|status| Report::new(ClientError::StartSession(Box::new(status))))?;
+        connector.authentication.confirm(revision)?;
         let pending = PendingReplies::new();
         let ending = pending
             .observe_end()
             .assured("a new exchange's registry is open");
         let pending = Arc::new(SyncMutex::new(pending));
         let generation = emitters.begin_generation(&limits)?;
-        let reader = ExchangeReader::new(
+        let mut reader = ExchangeReader::new(
             pending.clone(),
             emitters.clone(),
             generation.clone(),
             limits,
         );
+        reader.authentication = Some(connector.authentication.clone());
         let leadership_announcements = reader.leadership_announcements.clone();
         let poison = emitters.poison.clone();
         let reader = poison.spawn("the session's reader", reader.run(opened.frames));
@@ -1150,6 +1168,7 @@ impl ExpectedReply {
 /// The first reason an exchange ended, shared by every interrupted waiter.
 pub(crate) enum ExchangeEnd {
     Closed,
+    AuthenticationRevoked,
     Transport(Status),
     ExecutionMismatch {
         expected: CommandExecutionReference,
@@ -1414,6 +1433,7 @@ impl PendingReplies {
 
     pub(crate) fn failure(&self) -> ClientError {
         match self {
+            Self::Closed(ExchangeEnd::AuthenticationRevoked) => ClientError::AuthenticationRevoked,
             Self::Closed(ExchangeEnd::Transport(status)) => {
                 ClientError::Transport(Box::new(status.clone()))
             }
@@ -1464,6 +1484,7 @@ pub(crate) struct ExchangeReader {
     wasm_sequences: HashMap<RequestId, WasmStateReadSequence>,
     submission_rows: HashMap<RequestId, SubmissionRowsAssembly>,
     failure: Option<Status>,
+    authentication: Option<crate::connection::SessionAuthentication>,
 }
 
 impl Drop for ExchangeReader {
@@ -1492,6 +1513,7 @@ impl ExchangeReader {
             wasm_sequences: HashMap::default(),
             submission_rows: HashMap::default(),
             failure: None,
+            authentication: None,
         }
     }
 
@@ -1503,6 +1525,13 @@ impl ExchangeReader {
     {
         let ending = self.pending.lock().observe_end();
         if let Some(mut ending) = ending {
+            let authentication = self.authentication.clone();
+            let mut revoked = std::pin::pin!(async move {
+                match authentication {
+                    Some(authentication) => authentication.revoked().await,
+                    None => std::future::pending().await,
+                }
+            });
             // One registration remains live across frames. The open registry never sends a value,
             // so this wait ends with its sender.
             let mut ended = std::pin::pin!(ending.changed());
@@ -1510,6 +1539,10 @@ impl ExchangeReader {
                 nervix_primitives::task::consume_budget().await;
                 let received = nervix_primitives::select! {
                     biased;
+                    () = revoked.as_mut() => {
+                        self.pending.lock().end(ExchangeEnd::AuthenticationRevoked);
+                        break;
+                    }
                     closed = &mut ended => {
                         closed.discarded("dropping the open registry's only sender ends its frame reader");
                         break;
@@ -1519,6 +1552,12 @@ impl ExchangeReader {
                 let frame = match received {
                     Some(Ok(frame)) => frame,
                     Some(Err(status)) => {
+                        if let Some(authentication) = &self.authentication
+                            && authentication.refused(&status)
+                        {
+                            self.pending.lock().end(ExchangeEnd::AuthenticationRevoked);
+                            break;
+                        }
                         Result::<(), _>::Err(status.clone())
                             .reported("reading the session exchange");
                         self.failure = Some(status);
@@ -1907,7 +1946,15 @@ impl ExchangeReader {
             }
             // No reply follows for any request still in flight; the waiters observe the closed
             // session when the exchange ends.
-            wire::ServerEvent::SessionEnding(_) => ReaderFlow::End,
+            wire::ServerEvent::SessionEnding(ending) => {
+                if let wire::SessionEndReason::AuthenticationRevoked = ending.reason {
+                    if let Some(authentication) = &self.authentication {
+                        authentication.revoke();
+                    }
+                    self.pending.lock().end(ExchangeEnd::AuthenticationRevoked);
+                }
+                ReaderFlow::End
+            }
         }
     }
 

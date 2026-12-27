@@ -1532,6 +1532,13 @@ impl EventStream {
                 ),
                 ended: true,
             },
+            CoreClientError::AuthenticationRevoked => StreamFailure {
+                line: format!(
+                    "[events] notice: {stream} stopped because authentication ended. Sign in \
+                     again."
+                ),
+                ended: true,
+            },
             CoreClientError::EventOverflow { .. } => StreamFailure {
                 line: format!(
                     "[events] notice: {stream} were dropped because they arrived faster than they \

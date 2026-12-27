@@ -2,7 +2,7 @@ mod secret;
 
 use chumsky::prelude::*;
 use meticulous::OptionExt as _;
-use nervix_models::{CreateStatement, CreateUser, EntityLabels};
+use nervix_models::{CreateStatement, CreateUser, EntityLabels, SetUserPassword};
 pub use secret::{
     CompletionRedaction, REDACTED_USER_PASSWORD_MARKER, RedactedSource, SecretSourceProtection,
     classify_user_password_source, contains_user_password, redact_user_passwords,
@@ -14,9 +14,24 @@ use crate::{
     lexer::{Identifier, Token},
     parser_support::{
         LexedInput, ParseError, ParseFromSourceError, if_not_exists_clause, into_parse_error, kw,
-        lex_input, string_lit, user_name,
+        kw_phrase2, lex_input, string_lit, user_name,
     },
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PasswordStatementKind {
+    Create,
+    Alter,
+}
+
+impl PasswordStatementKind {
+    fn clause_prefix(self) -> Identifier {
+        match self {
+            Self::Create => Identifier::With,
+            Self::Alter => Identifier::Set,
+        }
+    }
+}
 
 pub fn create_user_parser<'src>()
 -> impl Parser<'src, &'src [Token], CreateStatement<CreateUser>, extra::Err<ParseError<'src>>> + Clone
@@ -26,7 +41,7 @@ pub fn create_user_parser<'src>()
             .ignore_then(if_not_exists_clause())
             .then_ignore(kw(Identifier::User))
             .then(user_name())
-            .then_ignore(kw(Identifier::With))
+            .then_ignore(kw(PasswordStatementKind::Create.clause_prefix()))
             .then_ignore(kw(Identifier::Password))
             .then(string_lit())
             .map(|((if_not_exists, name), password)| {
@@ -38,6 +53,18 @@ pub fn create_user_parser<'src>()
                 CreateStatement::new(user, if_not_exists)
             }),
     )
+}
+
+pub fn set_user_password_parser<'src>()
+-> impl Parser<'src, &'src [Token], SetUserPassword, extra::Err<ParseError<'src>>> + Clone {
+    kw_phrase2(Identifier::Alter, Identifier::User)
+        .ignore_then(user_name())
+        .then_ignore(kw_phrase2(
+            PasswordStatementKind::Alter.clause_prefix(),
+            Identifier::Password,
+        ))
+        .then(string_lit())
+        .map(|(name, password)| SetUserPassword { name, password })
 }
 
 pub fn parse_create_user(
@@ -67,6 +94,7 @@ pub fn parse_create_user(
 
 #[cfg(test)]
 mod tests {
+    use meticulous::ResultExt as _;
     use nervix_models::Statement;
 
     use super::{REDACTED_USER_PASSWORD_MARKER, parse_create_user};
@@ -79,6 +107,23 @@ mod tests {
 
         assert_eq!(create.name.as_str(), "my_username");
         assert_eq!(create.password, "secret");
+    }
+
+    #[test]
+    fn password_change_has_its_own_operation_and_completion() {
+        let change = parse_statement("ALTER USER sam SET PASSWORD 'sample-password';")
+            .assured("the new password command is part of the top-level grammar");
+        let Statement::SetUserPassword(change) = change else {
+            panic!("ALTER USER SET PASSWORD must lower to a password change");
+        };
+        assert_eq!(change.name.as_str(), "sam");
+        assert_eq!(change.password, "sample-password");
+        assert!(parse_statement("ALTER USER sam WITH PASSWORD 'sample-password';").is_err());
+        assert!(parse_statement("ALTER USER sam SET PASSWORD sample_password;").is_err());
+        let incomplete = "ALTER USER sam ";
+        assert!(
+            suggest_statement(incomplete, incomplete.len()).contains(&"SET PASSWORD".to_string())
+        );
     }
 
     #[test]

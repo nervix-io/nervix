@@ -27,8 +27,8 @@ use nervix_client_wire::{
     OutcomeOrigin, RequestId, UploadDisposition, UploadFailure, UploadFrame, UploadMessage,
     UploadReply, UploadStart, VerifiedFrame,
 };
-use nervix_consensus::ConsensusError;
-use nervix_models::{ResourceUploadIdentity, ResourceUploadKey, UserName};
+use nervix_consensus::{ConsensusError, UserAuthentication};
+use nervix_models::{ResourceUploadIdentity, ResourceUploadKey};
 
 use super::outcome::{leader_redirect, wire_diagnostics};
 use crate::application::{
@@ -83,12 +83,13 @@ fn wire_version(version: u64) -> NonZeroU64 {
 }
 
 impl SessionServiceImpl {
-    /// Serves one upload stream for `user`. A transport failure while the stream is read is
+    /// Serves one authenticated upload stream. A transport failure while the stream is read is
     /// returned as the transport's own error; everything else is answered with a reply.
     pub(in crate::application) async fn serve_upload<S, E>(
         &self,
-        user: UserName,
+        authentication: &UserAuthentication,
         mut frames: S,
+        revoked: fn() -> E,
     ) -> Result<UploadReply, E>
     where
         S: Stream<Item = Result<VerifiedFrame<UploadFrame>, E>> + Unpin,
@@ -221,24 +222,15 @@ impl SessionServiceImpl {
             return Ok(identity.failed(UploadFailure::SizeMismatch, message, None));
         }
 
-        let key = ResourceUploadKey::new(user, domain, resource, upload_identity);
-        let root_checksum = archive.root_checksum().to_string();
-        let installer = self.clone();
-        // Installation runs as its own task, so a caller that stops waiting never interrupts a
-        // version between its publication and its completion.
-        let installation = self.inner.service_tasks.spawn(async move {
-            let installation = installer
-                .install_uploaded_resource_archive(key, archive.path(), root_checksum)
-                .await;
-            #[cfg(feature = "testing")]
-            installer
-                .inner
-                .runtime
-                .fault_injection()
-                .hold_refused_resource_upload_reply(installer.inner.consensus.local_node_id())
-                .await;
-            installation
-        });
+        let key = ResourceUploadKey::new(
+            authentication.user().clone(),
+            domain,
+            resource,
+            upload_identity,
+        );
+        let installation = self
+            .start_resource_upload(authentication, key, archive)
+            .ok_or_else(revoked)?;
         let installation = match installation.await {
             Ok(Some(installation)) => installation,
             Ok(None) => {

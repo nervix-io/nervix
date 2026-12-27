@@ -42,6 +42,13 @@
           "run": ["credential-renewal"]
         },
         {
+          "id": "password-rotation",
+          "shard": 1,
+          "budget_minutes": 7,
+          "note": "budget estimated before the first CI measurement",
+          "run": ["password-rotation", "--nodes", "3"]
+        },
+        {
           "id": "endpoints-1",
           "shard": 2,
           "budget_minutes": 10,

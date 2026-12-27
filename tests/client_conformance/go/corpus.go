@@ -215,6 +215,22 @@ func commandLines(head string, outcome *session.CommandOutcome) ([]string, error
 		lines = append(lines, diagnosticLine(diagnostic))
 	}
 	switch outcome.DispositionType() {
+	case session.CommandDispositionUserNotFound:
+		refused := new(session.UserNotFound)
+		if err := union(outcome.Disposition, refused); err != nil {
+			return nil, err
+		}
+		lines = append(lines, "USER_NOT_FOUND name="+string(refused.Name()))
+	case session.CommandDispositionPasswordProfileRefused:
+		refused := new(session.PasswordProfileRefused)
+		if err := union(outcome.Disposition, refused); err != nil {
+			return nil, err
+		}
+		reason := refused.Reason()
+		if reason == nil {
+			return nil, errors.New("a password profile refusal has no reason")
+		}
+		lines = append(lines, "PASSWORD_PROFILE_REFUSED reason="+session.EnumNamesPasswordProfileRefusal[*reason])
 	case session.CommandDispositionLeaderRedirect:
 		redirect := new(session.LeaderRedirect)
 		if err := union(outcome.Disposition, redirect); err != nil {
@@ -967,7 +983,23 @@ func serverLines(frame []byte, fields, keys []field) ([]string, error) {
 		if nanos := value.CommandRetryValidityNanos(); nanos != nil {
 			validity = fmt.Sprintf("%d", *nanos)
 		}
-		return []string{fmt.Sprintf("EVENT SESSION_OPENED frame=%d transfer=%d depth=%d entries=%d string=%d snapshot_interval_nanos=%d command_retry_validity_nanos=%s web_console_request_timeout_nanos=%d web_console_connect_timeout_nanos=%d web_console_retry_backoff_nanos=%d web_console_retry_max_backoff_nanos=%d web_console_restoration_backoff_nanos=%d web_console_restore_frame_capacity=%d", *value.FrameBytes(), *value.TransferBytes(), *value.NestingDepth(), *value.CollectionEntries(), *value.StringBytes(), *value.SnapshotIntervalNanos(), validity, *value.WebConsoleRequestTimeoutNanos(), *value.WebConsoleConnectTimeoutNanos(), *value.WebConsoleRetryBackoffNanos(), *value.WebConsoleRetryMaxBackoffNanos(), *value.WebConsoleRestorationBackoffNanos(), *value.WebConsoleRestoreFrameCapacity())}, nil
+		revision := value.CredentialRevision()
+		if revision == nil {
+			return nil, errors.New("a session opening has no credential revision")
+		}
+		return []string{fmt.Sprintf("EVENT SESSION_OPENED frame=%d transfer=%d depth=%d entries=%d string=%d credential_revision=%d snapshot_interval_nanos=%d command_retry_validity_nanos=%s web_console_request_timeout_nanos=%d web_console_connect_timeout_nanos=%d web_console_retry_backoff_nanos=%d web_console_retry_max_backoff_nanos=%d web_console_restoration_backoff_nanos=%d web_console_restore_frame_capacity=%d", *value.FrameBytes(), *value.TransferBytes(), *value.NestingDepth(), *value.CollectionEntries(), *value.StringBytes(), *revision, *value.SnapshotIntervalNanos(), validity, *value.WebConsoleRequestTimeoutNanos(), *value.WebConsoleConnectTimeoutNanos(), *value.WebConsoleRetryBackoffNanos(), *value.WebConsoleRetryMaxBackoffNanos(), *value.WebConsoleRestorationBackoffNanos(), *value.WebConsoleRestoreFrameCapacity())}, nil
+	case session.ServerBodySessionEnding:
+		ending := new(session.SessionEnding)
+		if err := union(message.Body, ending); err != nil {
+			return nil, err
+		}
+		if ending.ReasonType() != session.SessionEndReasonAuthenticationRevoked {
+			return nil, errors.New("the corpus session must end with revoked authentication")
+		}
+		if err := union(ending.Reason, new(session.AuthenticationRevoked)); err != nil {
+			return nil, err
+		}
+		return []string{"EVENT SESSION_ENDING reason=AuthenticationRevoked"}, nil
 	case session.ServerBodyReply:
 		value := new(session.Reply)
 		if err := union(message.Body, value); err != nil {

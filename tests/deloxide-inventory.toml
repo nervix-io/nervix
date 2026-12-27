@@ -1003,6 +1003,7 @@ tags = [
   "@endpoint_pause_websocket",
   "@restore_installation",
   "@password_credentials",
+  "@password_rotation",
   "@client_ingestor_alter_drain",
   "@syslog_suspend_handoff",
   "@syslog_listener_rebind",
@@ -7805,6 +7806,50 @@ id = "stress.password-credentials"
 invariant = "The complete bounded credential and common verification work survive restore and restart. Every listener accepts valid credentials and refuses a wrong password and an absent user alike."
 invocation = "stress-restore-scenarios"
 scenario = "A committed password policy creates credentials that survive restart and restore"
+selections = ["deloxide-stress-restore"]
+
+[[owner]]
+path = "crates/consensus/src/credential_sessions.rs"
+workloads = ["scenario.password-rotation", "scenario.password-replacement-restore", "stress.password-rotation", "stress.password-replacement-restore"]
+
+[[workload]]
+coverage = "Sign-in and repeated replacements use the tracked applied-state and active credential locks while one- and three-node sessions remain open. The sessions end through async notifications outside Deloxide."
+examples = 2
+feature = "tests/features/cluster/password_rotation.feature"
+id = "scenario.password-rotation"
+invariant = "The committed password ends its earlier sessions and a replay cannot undo a later change."
+invocation = "scenarios"
+scenario = "A password change signs the account out everywhere and a retry cannot undo a later change"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress, sign-in and repeated replacements reach the tracked active credential locks and the session's in-flight cancellation path."
+examples = 2
+feature = "tests/features/cluster/password_rotation.feature"
+id = "stress.password-rotation"
+invariant = "The committed password ends its earlier sessions and a replay cannot undo a later change."
+invocation = "stress-scenarios"
+scenario = "A password change signs the account out everywhere and a retry cannot undo a later change"
+selections = ["deloxide-stress"]
+
+[[workload]]
+coverage = "Backup capture, restore installation and the credential publication reach the tracked storage and active credential locks with open sessions on one and three nodes."
+examples = 2
+feature = "tests/features/cluster/password_rotation.feature"
+id = "scenario.password-replacement-restore"
+invariant = "A skipped user keeps its session and replacing a user ends only the sessions that used its previous password."
+invocation = "scenarios"
+scenario = "Replacing a restored password ends the matching sessions"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress, restoring user credentials and recovering a usable cluster reach the tracked backup, restore and active credential locks."
+examples = 2
+feature = "tests/features/cluster/password_rotation.feature"
+id = "stress.password-replacement-restore"
+invariant = "A skipped user keeps its session and replacing a user ends only the sessions that used its previous password."
+invocation = "stress-restore-scenarios"
+scenario = "Replacing a restored password ends the matching sessions"
 selections = ["deloxide-stress-restore"]
 
 [[invocation]]

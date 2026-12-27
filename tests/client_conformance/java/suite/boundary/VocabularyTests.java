@@ -126,7 +126,7 @@ public final class VocabularyTests {
         assertEquals(2, Nervix.Part.BRANCH.code());
 
         assertArrayEquals(new Nervix.Disposition[] {
-            Nervix.Disposition.COMPLETED, Nervix.Disposition.FAILED, Nervix.Disposition.NOT_LEADER, Nervix.Disposition.TRANSACTION_DETACHED, Nervix.Disposition.TRANSACTION_TAKEN_OVER, Nervix.Disposition.OUTCOME_UNKNOWN, Nervix.Disposition.EXECUTION_REFERENCE_CONFLICT, Nervix.Disposition.EXECUTION_REFERENCE_EXPIRED, Nervix.Disposition.PREVIEW_STALE
+            Nervix.Disposition.COMPLETED, Nervix.Disposition.FAILED, Nervix.Disposition.NOT_LEADER, Nervix.Disposition.TRANSACTION_DETACHED, Nervix.Disposition.TRANSACTION_TAKEN_OVER, Nervix.Disposition.OUTCOME_UNKNOWN, Nervix.Disposition.EXECUTION_REFERENCE_CONFLICT, Nervix.Disposition.EXECUTION_REFERENCE_EXPIRED, Nervix.Disposition.PREVIEW_STALE, Nervix.Disposition.USER_NOT_FOUND, Nervix.Disposition.PASSWORD_TOO_SHORT, Nervix.Disposition.PASSWORD_TOO_LONG
         }, Nervix.Disposition.values());
         assertEquals(1, Nervix.Disposition.COMPLETED.code());
         assertEquals(2, Nervix.Disposition.FAILED.code());
@@ -137,6 +137,9 @@ public final class VocabularyTests {
         assertEquals(7, Nervix.Disposition.EXECUTION_REFERENCE_CONFLICT.code());
         assertEquals(8, Nervix.Disposition.EXECUTION_REFERENCE_EXPIRED.code());
         assertEquals(9, Nervix.Disposition.PREVIEW_STALE.code());
+        assertEquals(10, Nervix.Disposition.USER_NOT_FOUND.code());
+        assertEquals(11, Nervix.Disposition.PASSWORD_TOO_SHORT.code());
+        assertEquals(12, Nervix.Disposition.PASSWORD_TOO_LONG.code());
 
         assertArrayEquals(new Nervix.UploadFailure[] {
             Nervix.UploadFailure.INVALID_STREAM, Nervix.UploadFailure.RESOURCE_NOT_DECLARED, Nervix.UploadFailure.SIZE_MISMATCH, Nervix.UploadFailure.QUOTA_EXCEEDED, Nervix.UploadFailure.INSTALLATION_FAILED, Nervix.UploadFailure.IDENTITY_CONFLICT
@@ -340,7 +343,7 @@ public final class VocabularyTests {
         assertEquals(2, Nervix.CompletionKind.LOCAL_DIRECTORY_LOOKUP.code());
 
         assertArrayEquals(new Nervix.FailureKind[] {
-            Nervix.FailureKind.INVALID_ARGUMENT, Nervix.FailureKind.CONNECT, Nervix.FailureKind.TRANSPORT, Nervix.FailureKind.UNCERTAIN, Nervix.FailureKind.REJECTED, Nervix.FailureKind.DEADLINE, Nervix.FailureKind.CANCELLED, Nervix.FailureKind.OVERFLOW, Nervix.FailureKind.PROTOCOL, Nervix.FailureKind.TYPE, Nervix.FailureKind.CLOSED, Nervix.FailureKind.INTERRUPTED, Nervix.FailureKind.REOPEN_REQUIRED, Nervix.FailureKind.FATAL
+            Nervix.FailureKind.INVALID_ARGUMENT, Nervix.FailureKind.CONNECT, Nervix.FailureKind.TRANSPORT, Nervix.FailureKind.UNCERTAIN, Nervix.FailureKind.REJECTED, Nervix.FailureKind.DEADLINE, Nervix.FailureKind.CANCELLED, Nervix.FailureKind.OVERFLOW, Nervix.FailureKind.PROTOCOL, Nervix.FailureKind.TYPE, Nervix.FailureKind.CLOSED, Nervix.FailureKind.INTERRUPTED, Nervix.FailureKind.REOPEN_REQUIRED, Nervix.FailureKind.FATAL, Nervix.FailureKind.AUTHENTICATION_REVOKED
         }, Nervix.FailureKind.values());
         assertEquals(1, Nervix.FailureKind.INVALID_ARGUMENT.code());
         assertEquals(2, Nervix.FailureKind.CONNECT.code());
@@ -356,6 +359,8 @@ public final class VocabularyTests {
         assertEquals(12, Nervix.FailureKind.INTERRUPTED.code());
         assertEquals(13, Nervix.FailureKind.REOPEN_REQUIRED.code());
         assertEquals(14, Nervix.FailureKind.FATAL.code());
+        assertEquals(15, Nervix.FailureKind.AUTHENTICATION_REVOKED.code());
+        assertEquals(Nervix.ClientException.class, Nervix.AuthenticationRevokedException.class.getSuperclass());
 
     }
 

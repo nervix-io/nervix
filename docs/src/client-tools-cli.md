@@ -372,7 +372,8 @@ queued resource has no versions to suggest, because `UPLOAD RESOURCE` is not tra
 Submitted lines are stored in `.nervix_client_history`, relative to the directory the client was
 started in, capped at 200 entries. `ArrowUp` and `ArrowDown` walk it.
 
-Any submission that enters a user password position (such as `CREATE USER ... WITH PASSWORD ...`,
+Any submission that enters a user password position (such as `CREATE USER ... WITH PASSWORD ...`
+or `ALTER USER ... SET PASSWORD ...`,
 including unfinished, multiline, pasted, malformed, or mixed-statement input) is omitted from
 `.nervix_client_history` completely so it never enters on-disk history, `ArrowUp`/`Ctrl-R` recall,
 or inline hints. `nervix-cli` does not rewrite an existing history file on disk; remove any
@@ -387,6 +388,10 @@ the source excerpt is omitted altogether when a malformed or unfinished password
 recovered), keeping the error message and bounds visible without echoing the password. The
 `<redacted>` marker is not a valid literal and cannot execute as a password or retry. Autocomplete
 requests likewise never transmit an in-progress password literal.
+
+Submit `ALTER USER … SET PASSWORD` from an interactive prompt over TLS. When the affected login
+ends, restart the CLI with the current password. If the command's reply was lost, the CLI reports
+the execution reference so the same account can recover its outcome after signing in.
 
 ### Asynchronous Output
 
@@ -512,7 +517,8 @@ applying one model change:
 | `CREATE SUBSCRIPTION` / `DELETE SUBSCRIPTION` | start and stop a read-only relay subscription |
 | `ATTACH DOMAIN CLOCK` / `DETACH DOMAIN CLOCK` | start and stop following the active domain's clock |
 
-`USE`, `LIST DOMAINS`, `UPLOAD RESOURCE`, `BACKUP`, `DESCRIBE BACKUP`, `RESTORE`, and the domain
+`USE`, `LIST DOMAINS`, `UPLOAD RESOURCE`, `BACKUP`, `DESCRIBE BACKUP`, `RESTORE`,
+`ALTER USER … SET PASSWORD`, and the domain
 clock statements must be submitted on their own, and never inside a transaction. `ATTACH DOMAIN CLOCK` prints the clock the serving node
 has installed, then each change above the prompt as described in
 [Asynchronous Output](#asynchronous-output):

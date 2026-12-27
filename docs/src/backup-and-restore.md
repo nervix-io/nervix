@@ -390,6 +390,10 @@ RESTORE DOMAIN payments FROM './payments.nvxb' WITHOUT SOURCE OFFSETS;
   existing user and its password. `REPLACE` gives the existing user the archived credential.
   Every other archived user is created with its archived credential, so its original password
   authenticates.
+  Replacing a password ends the affected account's earlier sessions on each server as it applies
+  the import, even when the password is the same. The destination account keeps its work. If the
+  restoring account is replaced, sign in again and recover the restore with its original execution
+  reference. `FAIL`, `SKIP` and `DRY RUN` keep sessions for the unchanged accounts.
 - `DRY RUN` receives and verifies the archive and plans the whole restore, and changes nothing.
 - `RESUME` makes each restored domain running after its complete state set is published on every
   assigned owner and replica. Its start generation and latest start point stay exactly as archived.

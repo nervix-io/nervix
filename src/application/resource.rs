@@ -1324,6 +1324,37 @@ impl SessionServiceImpl {
         ))
     }
 
+    /// Takes a fully staged archive while its caller's credential is current. Once accepted, the
+    /// installation keeps its archive and original owner even if the call ends.
+    pub(in crate::application) fn start_resource_upload(
+        &self,
+        authentication: &nervix_consensus::UserAuthentication,
+        key: ResourceUploadKey,
+        archive: StagedResourceArchive,
+    ) -> Option<
+        nervix_primitives::task::JoinHandle<
+            Option<error_stack::Result<ResourceInstallation, ResourceUploadError>>,
+        >,
+    > {
+        let checksum = archive.root_checksum().to_string();
+        let installer = self.clone();
+        authentication.while_current(|| {
+            self.inner.service_tasks.spawn(async move {
+                let installation = installer
+                    .install_uploaded_resource_archive(key, archive.path(), checksum)
+                    .await;
+                #[cfg(feature = "testing")]
+                installer
+                    .inner
+                    .runtime
+                    .fault_injection()
+                    .hold_refused_resource_upload_reply(installer.inner.consensus.local_node_id())
+                    .await;
+                installation
+            })
+        })
+    }
+
     pub(in crate::application) async fn install_uploaded_resource_archive(
         &self,
         key: ResourceUploadKey,

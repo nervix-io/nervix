@@ -125,6 +125,7 @@ pub fn statement_parser<'src>()
         crate::continuation_secret::rotate_continuation_secret_parser()
             .map(Statement::RotateContinuationSecret),
         crate::cluster_parameters::alter_cluster_parser().map(Statement::AlterCluster),
+        crate::user::set_user_password_parser().map(Statement::SetUserPassword),
         crate::placement::alter_placement_parser().map(Statement::AlterPlacement),
         crate::schema::alter_schema_parser().map(Statement::AlterSchema),
         crate::schema::alter_wire_schema_parser_any(),

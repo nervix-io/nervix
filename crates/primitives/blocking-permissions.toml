@@ -544,6 +544,13 @@ path = "crates/storage-keys/src/shuttle_tests.rs"
 reason = "The participants race the production publication owner inside Shuttle; they run no node work admitted to the executor."
 
 [[permission]]
+bound = "Two modeled participants race one sign-in and one applied credential publication. Both join before the final assertions."
+items = ["thread::spawn"]
+owner = "The consensus credential publication Shuttle check."
+path = "crates/consensus/src/credential_sessions.rs"
+reason = "The participants exercise the applied publication and the local authentication notification under Shuttle, outside the production executor."
+
+[[permission]]
 bound = "Two modeled threads per execution, one applied publication writer and one metadata reader, both joined before final assertions and execution completion."
 items = ["thread::spawn"]
 owner = "The entity-label production publication reader's Shuttle check."

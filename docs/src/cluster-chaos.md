@@ -4062,6 +4062,15 @@ kind of counter, the observers' transcripts, `delivery.json` for the deduplicato
 an expected failure matches. `just test-chaos-key-failures` runs the scenario's option checks, its
 fixture generator and its verdict without Docker.
 
+### Password Rotation
+
+The `password-rotation` scenario follows a domain clock from a follower with its own
+account, then stops the leader while the Kafka workload continues. The new leader changes the
+account's password. The original clock client must end with revoked authentication, the previous
+password must be refused, and a new client must sign in with the replacement. After the stopped
+node returns, the shared ledger checks every accepted record and allows zero duplicates. Run the
+same scenario under the release and Deloxide diagnostic images.
+
 ### Credential Renewal
 
 ```bash

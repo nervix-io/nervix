@@ -6,8 +6,8 @@
 //!   transport takes them in, withdrawing the frames a subscription generation still has queued,
 //!   and the ending that is the last frame of a session.
 //! - **Depends on.** Tokio channels and cancellation, and the client wire frame type.
-//! - **Must not know.** What a frame says, which request or subscription produced it, or how a
-//!   transport writes it.
+//! - **Must not know.** What a command does, which subscription produced a frame, or how a transport
+//!   writes it.
 //!
 //! Replies, transfer parts and session events travel on the control lane. Subscription rows and
 //! the notices about them travel on the subscription lane. The transport always takes a queued
@@ -22,7 +22,8 @@
 //! that reply is queued and the transport takes the reply first. A subscription's notices share
 //! the lane with its rows and stay in order with them. Withdrawing a subscription discards every
 //! frame it still has queued, so nothing about it reaches the client after the reply that deleted
-//! it.
+//! it. A credential change takes both lanes away. Only the outcome of the change that replaced
+//! this call's credential may precede its ending.
 //!
 //! Once the session ends no producer waits on the client any more. The transport takes what the
 //! control lane already holds, then the ending if the session said why it ended, and nothing after
@@ -33,14 +34,21 @@
     nervix::layer(edge, reason = "owns the edges boundary declared above")
 )]
 
+use std::{future::Future, pin::Pin};
+
 use futures_util::{Stream, stream};
-use nervix_client_wire::{EncodedFrame, ServerFrame};
+use meticulous::ResultExt as _;
+use nervix_client_wire::{
+    EncodedFrame, ServerFrame, SessionEndReason, SessionEnding as WireSessionEnding, SessionLimits,
+};
+use nervix_consensus::{CredentialRevocation, UserAuthentication};
 use nervix_primitives::sync::{
     Arc, CancellationToken,
     atomic::{AtomicBool, Ordering},
     blocking::Mutex,
     mpsc,
     mpsc::error::{TryRecvError, TrySendError},
+    oneshot,
 };
 
 /// The frame was not queued: the session ended, the transport stopped taking frames, or the
@@ -70,6 +78,21 @@ struct OutboundInner {
     subscriptions: mpsc::Sender<LaneFrame>,
     /// Also held by the transport's [`SessionFrames`], which writes the ending last.
     ending: Arc<SessionEnding>,
+    authentication: Option<AuthenticatedDelivery>,
+}
+
+struct AuthenticatedDelivery {
+    authentication: UserAuthentication,
+    reply: Mutex<Option<RevocationReply>>,
+}
+
+pub(super) type RevocationReply = oneshot::Sender<Option<EncodedFrame<ServerFrame>>>;
+
+struct RevocationFrames {
+    revoked: Pin<Box<dyn Future<Output = CredentialRevocation> + Send>>,
+    authentication: UserAuthentication,
+    reply: oneshot::Receiver<Option<EncodedFrame<ServerFrame>>>,
+    limits: SessionLimits,
 }
 
 /// Where every producer of one session queues its frames. Cloning it is one reference count.
@@ -171,6 +194,13 @@ pub(in crate::application) struct SubscriptionWithdrawal {
 
 /// The frames a session's transport writes, in the order it writes them.
 pub(in crate::application) struct SessionFrames {
+    lanes: SessionLanes,
+    revocation: Option<RevocationFrames>,
+    revoked: bool,
+    revoked_ending: Option<EncodedFrame<ServerFrame>>,
+}
+
+struct SessionLanes {
     control: mpsc::Receiver<ControlFrame>,
     subscriptions: mpsc::Receiver<LaneFrame>,
     ending: Arc<SessionEnding>,
@@ -181,9 +211,40 @@ pub(in crate::application) struct SessionFrames {
 }
 
 /// The lanes of a new session, whose end cancels `ended`.
+#[cfg(test)]
 pub(in crate::application) fn channel(
     ended: CancellationToken,
     capabilities: &nervix_models::SessionCapabilities,
+) -> (SessionOutbound, SessionFrames) {
+    lanes(ended, capabilities, None, None)
+}
+
+pub(in crate::application) fn authenticated_channel(
+    ended: CancellationToken,
+    capabilities: &nervix_models::SessionCapabilities,
+    authentication: UserAuthentication,
+    limits: SessionLimits,
+) -> (SessionOutbound, SessionFrames) {
+    let (sender, reply) = oneshot::channel();
+    let observed = authentication.clone();
+    let revocation = RevocationFrames {
+        revoked: Box::pin(async move { observed.revoked().await }),
+        authentication: authentication.clone(),
+        reply,
+        limits,
+    };
+    let delivery = AuthenticatedDelivery {
+        authentication,
+        reply: Mutex::new(Some(sender)),
+    };
+    lanes(ended, capabilities, Some(delivery), Some(revocation))
+}
+
+fn lanes(
+    ended: CancellationToken,
+    capabilities: &nervix_models::SessionCapabilities,
+    authentication: Option<AuthenticatedDelivery>,
+    revocation: Option<RevocationFrames>,
 ) -> (SessionOutbound, SessionFrames) {
     let capacity = capabilities.queue_capacity();
     let (control, control_frames) = mpsc::channel(capacity);
@@ -197,20 +258,39 @@ pub(in crate::application) fn channel(
             control,
             subscriptions,
             ending: ending.clone(),
+            authentication,
         }),
     };
     let frames = SessionFrames {
-        control: control_frames,
-        subscriptions: subscription_frames,
-        ending,
-        control_open: true,
-        subscriptions_open: true,
-        finished: false,
+        lanes: SessionLanes {
+            control: control_frames,
+            subscriptions: subscription_frames,
+            ending,
+            control_open: true,
+            subscriptions_open: true,
+            finished: false,
+        },
+        revocation,
+        revoked: false,
+        revoked_ending: None,
     };
     (outbound, frames)
 }
 
 impl SessionOutbound {
+    pub(super) fn authentication(&self) -> Option<&UserAuthentication> {
+        self.inner
+            .authentication
+            .as_ref()
+            .map(|delivery| &delivery.authentication)
+    }
+
+    /// The one possible final reply bypasses the closed ordinary lanes.
+    pub(super) fn take_revocation_reply(&self) -> Option<RevocationReply> {
+        let delivery = self.inner.authentication.as_ref()?;
+        delivery.reply.lock().take()
+    }
+
     /// Observes actual control backpressure without consuming or reserving a slot.
     #[cfg(feature = "testing")]
     pub(super) fn control_has_no_room(&self) -> bool {
@@ -349,6 +429,9 @@ impl SubscriptionWithdrawal {
 }
 
 impl SessionFrames {
+    pub(super) fn delivering_revocation(&self) -> bool {
+        self.revoked
+    }
     /// The frames as a stream, for a transport that pulls them.
     pub(in crate::application) fn into_stream(
         self,
@@ -366,6 +449,47 @@ impl SessionFrames {
     /// control lane is empty and the session has not ended, and never when the generation that
     /// queued it has been withdrawn.
     pub(in crate::application) async fn next(&mut self) -> Option<EncodedFrame<ServerFrame>> {
+        if let Some(ending) = self.revoked_ending.take() {
+            return Some(ending);
+        }
+        if self.lanes.finished && !self.revoked {
+            return None;
+        }
+        let Some(revocation) = self.revocation.as_mut() else {
+            return self.lanes.next().await;
+        };
+        if !self.revoked {
+            nervix_primitives::select! {
+                biased;
+                _ = revocation.revoked.as_mut() => {}
+                frame = self.lanes.next() => {
+                    if let Some(handed_to_transport) = revocation.authentication.while_current(|| frame) {
+                        return handed_to_transport;
+                    }
+                }
+            }
+            self.revoked = true;
+            self.lanes.control.close();
+            self.lanes.subscriptions.close();
+            self.lanes.finished = true;
+        }
+        let ending = (WireSessionEnding {
+            reason: SessionEndReason::AuthenticationRevoked,
+        })
+        .encode(&revocation.limits)
+        .assured("the fixed session ending fits every allowed frame size");
+        let reply = (&mut revocation.reply).await;
+        self.revocation = None;
+        if let Ok(Some(reply)) = reply {
+            self.revoked_ending = Some(ending);
+            return Some(reply);
+        }
+        Some(ending)
+    }
+}
+
+impl SessionLanes {
+    async fn next(&mut self) -> Option<EncodedFrame<ServerFrame>> {
         let ended = self.ending.ended.clone();
         loop {
             nervix_primitives::task::consume_budget().await;

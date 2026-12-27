@@ -1733,6 +1733,10 @@ table PreviewStale {
   current: TransactionPreviewIdentity (required);
 }
 
+table UserNotFound { name: string (required); }
+enum PasswordProfileRefusal : ubyte { TooShort, TooLong }
+table PasswordProfileRefused { reason: PasswordProfileRefusal = null; }
+
 union CommandDisposition {
   CommandCompleted,
   RequestFailed,
@@ -1742,7 +1746,9 @@ union CommandDisposition {
   OutcomeUnknown,
   ExecutionReferenceConflict,
   ExecutionReferenceExpired,
-  PreviewStale
+  PreviewStale,
+  UserNotFound,
+  PasswordProfileRefused
 }
 
 union StatementDisposition {
@@ -3142,13 +3148,14 @@ table LeadershipObserved {
 
 /// First server message on each authenticated WebSocket: the five session bounds, then how the
 /// serving node paces the session and the web console it serves. Every field but
-/// command_retry_validity_nanos is required, and every present value is nonzero.
+/// command_retry_validity_nanos is required. The credential revision is an applied log index.
 table SessionOpened {
   frame_bytes: ulong = null;
   transfer_bytes: ulong = null;
   nesting_depth: ulong = null;
   collection_entries: ulong = null;
   string_bytes: ulong = null;
+  credential_revision: ulong = null;
   /// How often the node sends the selected domain's snapshot, in nanoseconds.
   snapshot_interval_nanos: ulong = null;
   /// How long the cluster recognizes a command's execution reference from the time the reference
@@ -3344,6 +3351,7 @@ table RefusedOpenAvailable {
 }
 
 table ServerShuttingDown {}
+table AuthenticationRevoked {}
 
 table ProtocolViolated {
   message: string (required);
@@ -3352,7 +3360,8 @@ table ProtocolViolated {
 union SessionEndReason {
   ServerShuttingDown,
   LeaderRedirect,
-  ProtocolViolated
+  ProtocolViolated,
+  AuthenticationRevoked
 }
 
 /// The server is ending the session. No reply follows for any request still in flight.

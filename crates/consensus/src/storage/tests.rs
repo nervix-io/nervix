@@ -93,7 +93,7 @@ async fn password_work_and_complete_credentials_survive_recovery() -> TestResult
     let harness = harness.reopen().await?;
     let state = harness.store.inner.state();
     assert_eq!(state.password_work.map(|cost| cost.get().get()), Some(2000));
-    assert_eq!(BTreeMap::from(&state.users), expected);
+    assert_eq!(state.user_records(), expected);
     assert_eq!(
         state.parameters.map(|record| record.values),
         Some(parameters)
@@ -291,6 +291,115 @@ struct Harness {
     store: FjallStore,
     executor: Executor,
     licensing: crate::LicensingEnvironment,
+}
+
+#[nervix_primitives::test]
+async fn a_snapshot_revokes_a_skipped_credential_and_keeps_the_original_rotation_outcome()
+-> TestResult {
+    use nervix_models::{CredentialRevision, Timestamp, UserName};
+
+    use crate::{CommandExecution, CommandExecutionEffect, CommandExecutionState, UserRecord};
+
+    let mut source = Harness::with_committed_parameters().await?;
+    let mut target = Harness::with_committed_parameters().await?;
+    let name = UserName::parse("operator")?;
+    let first = UserRecord {
+        name: name.clone(),
+        password_credential: PasswordCredential::from_parts(1000, [1; 16], [1; 64])?,
+        labels: serde_json::from_value(serde_json::json!({"team": "operations"}))?,
+    };
+    for node in [&mut source, &mut target] {
+        nervix_primitives::task::consume_budget().await;
+        node.apply(
+            2,
+            ConsensusCommand::CreateUser {
+                user: Box::new(first.clone()),
+            },
+        )
+        .await?;
+    }
+    let authentication = target
+        .store
+        .inner
+        .authenticate_current_credential(name.clone(), CredentialRevision::at_revision(2))
+        .assured("the destination has applied the original account");
+    let at = Timestamp::from_unix_nanos(1_700_000_010_000_000_000);
+    let change = |reference,
+                  authenticated_at,
+                  seed|
+     -> Result<ConsensusCommand, Box<dyn std::error::Error>> {
+        let effect = CommandExecutionEffect::SetUserPassword {
+            name: name.clone(),
+            password_credential: PasswordCredential::from_parts(1000, [seed; 16], [seed; 64])?,
+            authenticated_at: CredentialRevision::at_revision(authenticated_at),
+        };
+        let execution = CommandExecution::applying(
+            Harness::command_reference(reference),
+            name.clone(),
+            None,
+            [seed; 32],
+            at,
+            effect,
+        );
+        Ok(ConsensusCommand::AdmitCommandExecution {
+            execution: Box::new(execution),
+            mutation_domains: BTreeSet::new(),
+            policy: Harness::command_policy(),
+        })
+    };
+    source.apply(3, change(1, 2, 2)?).await?;
+    source.apply(4, change(2, 3, 3)?).await?;
+    source.apply(5, change(1, 4, 2)?).await?;
+    let snapshot = source.store.build_snapshot().await?;
+    let staged = target.receive(&snapshot.snapshot).await?;
+    target
+        .store
+        .install_snapshot(&snapshot.meta, staged)
+        .await?;
+
+    let revoked = nervix_primitives::declare_timer!(
+        deadline,
+        "bounds the test's wait for a published snapshot to end a credential",
+        nervix_primitives::time::timeout(Duration::from_secs(30), authentication.revoked())
+    )
+    .await?;
+    assert_eq!(revoked.command, Some(Harness::command_reference(2)));
+    assert!(authentication.while_current(|| ()).is_none());
+    assert!(
+        target
+            .store
+            .inner
+            .authenticate_current_credential(name.clone(), CredentialRevision::at_revision(2))
+            .is_none()
+    );
+    let target = target.reopen().await?;
+    let recovered = target.store.inner.state();
+    let user = recovered
+        .users
+        .get(&name)
+        .assured("the snapshot installed the user");
+    assert_eq!(user.record.labels, first.labels);
+    assert_eq!(
+        user.record.password_credential,
+        PasswordCredential::from_parts(1000, [3; 16], [3; 64])?
+    );
+    assert_eq!(user.credential_revision, CredentialRevision::at_revision(4));
+    let execution = recovered
+        .command_executions
+        .get(&Harness::command_reference(1))
+        .assured("the admitted rotation's outcome survives the snapshot");
+    assert!(matches!(
+        execution.state,
+        CommandExecutionState::Finished {
+            outcome_revision: 3,
+            ..
+        }
+    ));
+    assert_eq!(
+        execution.password_credential(),
+        Some(&PasswordCredential::from_parts(1000, [2; 16], [2; 64])?)
+    );
+    Ok(())
 }
 
 impl Harness {

@@ -349,7 +349,13 @@ pub(crate) fn apply_restore_step(
     }
     let users = match (step, effect) {
         (RestoreStep::Users, RestoreStepEffect::Users { users, policy }) => {
-            Some(import_users(state, users, *policy)?)
+            let owner = state
+                .command_executions
+                .get(reference)
+                .and_then(crate::CommandExecution::owner)
+                .cloned()
+                .verified("an applying restore retains its owner");
+            Some(import_users(state, users, *policy, &owner, reference)?)
         }
         (
             RestoreStep::CreateDomain(domain),
@@ -511,6 +517,8 @@ fn import_users(
     state: &mut StateMachineData,
     users: &[UserRecord],
     policy: ExistingUserPolicy,
+    owner: &UserName,
+    reference: &CommandExecutionReference,
 ) -> Result<RestoredUsers, Report<RestoreStepConflict>> {
     for user in users {
         if state.users.contains_key(&user.name) {
@@ -537,16 +545,19 @@ fn import_users(
         match (exists, policy) {
             (false, _) => {
                 restored.created = restored.created.checked_add(1).assured(USER_COUNT_BOUND);
-                state.raise_password_work(user.password_credential.cost());
-                state.users.insert(user.name.clone(), user.clone());
+                state.install_user(user.clone(), None);
             }
             (true, ExistingUserPolicy::Skip) => {
                 restored.skipped = restored.skipped.checked_add(1).assured(USER_COUNT_BOUND);
             }
             (true, ExistingUserPolicy::Replace) => {
                 restored.replaced = restored.replaced.checked_add(1).assured(USER_COUNT_BOUND);
-                state.raise_password_work(user.password_credential.cost());
-                state.users.insert(user.name.clone(), user.clone());
+                let credential_change = if &user.name == owner {
+                    Some(reference.clone())
+                } else {
+                    None
+                };
+                state.install_user(user.clone(), credential_change);
             }
             (true, ExistingUserPolicy::Fail) => {
                 return Err(Report::new(RestoreStepConflict::UserExists {
@@ -1533,7 +1544,7 @@ mod tests {
             ),
         ] {
             let mut state = StateMachineData::default();
-            state.users.insert(user("alice"), credentials("alice", 2));
+            state.install_user(credentials("alice", 2), None);
             let reference = reference_at(3);
             admit(&mut state, &reference, cluster_restore(policy), &[]);
             let response = step(
@@ -1547,7 +1558,7 @@ mod tests {
                 state
                     .users
                     .get(&user("alice"))
-                    .map(|value| value.password_credential.clone()),
+                    .map(|value| value.record.password_credential.clone()),
                 Some(credentials("alice", alice_seed).password_credential),
                 "{policy:?}"
             );
@@ -1563,7 +1574,7 @@ mod tests {
     #[test]
     fn an_existing_user_refuses_the_users_step_under_fail_and_writes_nothing() {
         let mut state = StateMachineData::default();
-        state.users.insert(user("alice"), credentials("alice", 2));
+        state.install_user(credentials("alice", 2), None);
         let reference = reference_at(4);
         admit(
             &mut state,

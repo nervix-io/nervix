@@ -88,6 +88,10 @@ fn command_disposition(disposition: CommandDisposition) -> WireCommandDispositio
             WireCommandDisposition::Completed { already_existed }
         }
         CommandDisposition::Failed => WireCommandDisposition::Failed,
+        CommandDisposition::UserNotFound(name) => WireCommandDisposition::UserNotFound(name),
+        CommandDisposition::PasswordProfileRefused(refusal) => {
+            WireCommandDisposition::PasswordProfileRefused(refusal)
+        }
         CommandDisposition::NotLeader(redirect) => {
             WireCommandDisposition::NotLeader(leader_redirect(redirect))
         }
@@ -124,6 +128,8 @@ fn statement_outcome(result: CommandResult) -> StatementOutcome {
             StatementDisposition::NotLeader(leader_redirect(redirect))
         }
         CommandDisposition::Failed
+        | CommandDisposition::UserNotFound(_)
+        | CommandDisposition::PasswordProfileRefused(_)
         | CommandDisposition::TransactionDetached { .. }
         | CommandDisposition::TransactionTakenOver { .. }
         | CommandDisposition::OutcomeUnknown(_)

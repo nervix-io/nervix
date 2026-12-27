@@ -461,6 +461,7 @@ fn an_opening_installs_the_bounds_and_the_pacing_its_node_announced() {
         page.sign_in("operator".to_string());
         let mut credentials = page.follow();
         let opened = nervix_client_wire::SessionOpened {
+            credential_revision: nervix_models::CredentialRevision::at_revision(1),
             limits: SESSION_LIMITS,
             pacing: nervix_client_wire::SessionPacing::default(),
         };
