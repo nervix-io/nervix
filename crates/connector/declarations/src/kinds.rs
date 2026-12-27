@@ -39,6 +39,8 @@ use strum::{AsRefStr, Display as StrumDisplay, EnumIter, IntoStaticStr};
     IntoStaticStr,
     EnumIter,
     StrumDisplay,
+    serde::Serialize,
+    serde::Deserialize,
     rkyv::Archive,
     rkyv::Serialize,
     rkyv::Deserialize,

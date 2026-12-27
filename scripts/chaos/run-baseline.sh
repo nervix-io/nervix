@@ -193,6 +193,9 @@ declare -A scenario_verdict_symptoms=(
         moves-refused negative-acknowledgements emitter-failures'
     [unplaced-reader]='duplicate-records missing-records changed-records unexpected-records
         negative-acknowledgements emitter-failures'
+    [prometheus-exposition]='scrape-failures duplicate-family-exposure family-not-moved
+        counter-reset-count-mismatch stale-owner-exposure no-pre-crash-exposure
+        negative-acknowledgements emitter-failures'
     [observed-handoff]='change-reported-failed records-stalled duplicate-records missing-records
         changed-records unexpected-records'
     [moved-partition]='branches-forgotten drains-refused duplicate-records missing-records
@@ -423,7 +426,7 @@ while [[ "$#" -gt 0 ]]; do
                 || "${scenario}" == replaced-state \
                 || "${scenario}" == observed-handoff || "${scenario}" == moved-partition \
                 || "${scenario}" == traded-keys || "${scenario}" == moved-timers \
-                || "${scenario}" == unplaced-reader \
+                || "${scenario}" == unplaced-reader || "${scenario}" == prometheus-exposition \
                 || "${scenario}" == new-keys || "${scenario}" == late-switch || "${scenario}" == grown-topic \
                 || "${scenario}" == paused-endpoint \
                 || "${scenario}" == paused-subscriber || "${scenario}" == crowded-relays \
@@ -781,6 +784,7 @@ case "${scenario}" in
     restarted-replica) ;;
     moved-timers | stopped-timers) ;;
     unplaced-reader) ;;
+    prometheus-exposition) ;;
     many-rows) ;;
     reset-moving-keys) ;;
     crowded-links) ;;
@@ -890,6 +894,7 @@ case "${scenario}" in
     restarted-replica) recovery_scenario=true ;;
     moved-timers | stopped-timers) recovery_scenario=true ;;
     unplaced-reader) recovery_scenario=true ;;
+    prometheus-exposition) recovery_scenario=true ;;
     many-rows) recovery_scenario=true ;;
     reset-moving-keys) recovery_scenario=true ;;
     crowded-links) recovery_scenario=true ;;
@@ -1346,6 +1351,10 @@ case "${scenario}" in
         # One record a second keeps the baseline fixture flowing through the unplaced pause.
         load_interval_ms=1000
         ;;
+    prometheus-exposition)
+        # One record a second keeps the baseline fixture flowing through the owner kill and restart.
+        load_interval_ms=1000
+        ;;
     many-rows)
         # One record a second keeps the fixture flowing until the bursts have settled.
         load_interval_ms=1000
@@ -1782,6 +1791,8 @@ if [[ "${scenario}" == stateful || "${scenario}" == repartition || "${scenario}"
     compose_args+=(--profile stateful)
 elif [[ "${scenario}" == endpoints ]]; then
     compose_args+=(--profile endpoints)
+elif [[ "${scenario}" == prometheus-exposition ]]; then
+    compose_args+=(--profile prometheus-exposition)
 elif [[ "${scenario}" == paused-endpoint ]]; then
     compose_args+=(--profile paused-endpoint)
 elif [[ "${scenario}" == late-switch ]]; then
@@ -2523,7 +2534,7 @@ finish() {
             || "${scenario}" == paused-endpoint || "${scenario}" == stopped-requests \
             || "${scenario}" == stopped-confirmations || "${scenario}" == stopped-retry || "${scenario}" == iceberg-commit-drop \
             || "${scenario}" == kept-connections || "${scenario}" == kept-records \
-            || "${scenario}" == moved-timers || "${scenario}" == stopped-timers || "${scenario}" == unplaced-reader \
+            || "${scenario}" == moved-timers || "${scenario}" == stopped-timers || "${scenario}" == unplaced-reader || "${scenario}" == prometheus-exposition \
             || "${scenario}" == inferencer-errors || "${scenario}" == backup-moving-keys ]]; then
             # These runs take no option beyond their records, which nodes moved-branch crashes and
             # what an alteration replaces; window-terminal's restart is part of the scenario. An
@@ -2747,7 +2758,7 @@ finish() {
                 many-rows crowded-links interrupted-copy stale-claim interrupted-takeover long-catalog \
                 parameter-live prerequisite-refusal credential-renewal kept-connections kept-records resumed-owner moved-relay-order \
                 resumed-owner/pause lost-relay-owner lost-relay-owner/kill \
-                node-file-failure/upload node-file-failure/replica node-file-failure/restore moved-timers stopped-timers unplaced-reader; do
+                node-file-failure/upload node-file-failure/replica node-file-failure/restore moved-timers stopped-timers unplaced-reader prometheus-exposition prometheus-exposition/kill; do
                 [[ -d "${artifact_dir}/${case_directory}" ]] || continue
                 while IFS= read -r evidence_path; do
                     evidence_paths+=("${evidence_path#"${artifact_dir}/"}")
@@ -3294,6 +3305,7 @@ if [[ "${uses_pumba}" == true ]]; then
     pumba_image_id="${tool_image_ids[pumba]}"
 fi
 if [[ "${scenario}" == endpoints || "${scenario}" == late-switch || "${scenario}" == paused-endpoint || "${scenario}" == stopped-requests \
+    || "${scenario}" == prometheus-exposition \
     || "${scenario}" == kept-connections \
     || "${scenario}" == stopped-poll || "${scenario}" == stopped-retry \
     || "${scenario}" == moved-relay-order \
@@ -3725,6 +3737,8 @@ elif [[ "${scenario}" == stopped-timers ]]; then
     scenario_topics=(chaos_stop_timers_input chaos_stop_timers_totals)
 elif [[ "${scenario}" == unplaced-reader ]]; then
     scenario_topics=(chaos_unplaced_ack_input chaos_unplaced_no_ack_input chaos_unplaced_output)
+elif [[ "${scenario}" == prometheus-exposition ]]; then
+    scenario_topics=(chaos_prom_exposition_input)
 elif [[ "${scenario}" == observed-handoff ]]; then
     # The reader runs one instance for each partition of its topic.
     scenario_topics=(chaos_observed_input chaos_observed_output chaos_observed_copy)
@@ -4330,6 +4344,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=unplaced-reader-scenario.sh
         source "${script_dir}/unplaced-reader-scenario.sh"
         run_unplaced_reader
+    elif [[ "${scenario}" == prometheus-exposition ]]; then
+        # shellcheck source=prometheus-exposition-scenario.sh
+        source "${script_dir}/prometheus-exposition-scenario.sh"
+        run_prometheus_exposition
     elif [[ "${scenario}" == observed-handoff ]]; then
         # shellcheck source=observed-handoff-scenario.sh
         source "${script_dir}/observed-handoff-scenario.sh"
