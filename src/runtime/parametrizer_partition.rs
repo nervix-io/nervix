@@ -2075,9 +2075,10 @@ impl Runtime {
             None => service.decides_here,
         };
         let result = if owner_local {
-            let local_node = dispatcher
-                .as_deref()
-                .map_or(&owner, |dispatcher| dispatcher.local_node_id());
+            let local_node = match dispatcher.as_deref() {
+                Some(dispatcher) => dispatcher.local_node_id(),
+                None => &owner,
+            };
             self.answer_branch_ownership(local_node, request)
                 .await
                 .map_err(BranchOwnershipError::Refused)

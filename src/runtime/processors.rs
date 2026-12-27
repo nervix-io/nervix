@@ -248,6 +248,11 @@ pub(super) struct BranchTemplate {
 impl BranchTemplate {
     /// What the lifecycle that names the branches of `instances`, the unit's own, says about the
     /// partition transition the unit takes part in.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "reads the claimed copy of each branch in one unit's \
+                                   lifecycle once per stored lifecycle; it waits for nothing")
+    )]
     pub(super) fn stored_transition(
         &self,
         instances: &impl super::branch_runtime::BranchLifecycle,
