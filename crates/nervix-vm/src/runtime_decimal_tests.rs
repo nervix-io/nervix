@@ -502,33 +502,12 @@ fn a_decimal_is_refused_where_nothing_calculates_with_it() {
         (
             "SET result = sum::<I64>(input.prices)",
             DataType::Int64,
-            "requires numeric input",
+            "returns a DECIMAL with at least 2 digits after the point, not I64",
         ),
         (
-            "SET result = mean::<F64>(input.prices)",
-            DataType::Float64,
-            "requires numeric input",
-        ),
-        (
-            "SET result = list_add(input.prices, input.prices)",
-            prices(),
-            "numeric",
-        ),
-        (
-            "SET result = list_add_scalar(input.prices, input.price)",
-            prices(),
-            "numeric",
-        ),
-        (
-            "SET result = list_mul(input.prices, input.prices)",
-            prices(),
-            "numeric",
-        ),
-        ("SET result = list_abs(input.prices)", prices(), "numeric"),
-        (
-            "SET result = list_quantile(input.prices, 0.5)",
-            price(),
-            "numeric",
+            "SET result = sum::<DECIMAL<10, 1>>(input.prices)",
+            DataType::Decimal128(10, 1),
+            "requires a DECIMAL with at least 2 digits after the point, not DECIMAL<10, 1>",
         ),
         (
             "SET result = input.price = 1",

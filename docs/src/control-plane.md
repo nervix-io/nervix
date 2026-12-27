@@ -430,7 +430,7 @@ valid retroactively.
 Within a transaction, each consecutive run of model mutations can mix `CREATE`,
 `ALTER SCHEMA`, `ALTER WIRE ... SCHEMA`, `ALTER RELAY`, `ALTER JUNCTION`, `ALTER DEDUPLICATOR`,
 `ALTER REORDERER`, `ALTER <CONNECTOR> <ENTITY> EMITTER`, `ALTER <CONNECTOR> <ENTITY> INGESTOR`, `ALTER REINGESTOR`,
-`ALTER GENERATOR`, `ALTER PLACEMENT`, `ALTER CLIENT`, and `DROP`. Nervix applies that run as one registry
+`ALTER GENERATOR`, `ALTER PLACEMENT`, `ALTER <CONNECTOR> CLIENT`, and `DROP`. Nervix applies that run as one registry
 mutation: all operations are applied in written order to one candidate model map, the complete
 domain graph is built and validated once, from the result, and one atomic storage batch persists the
 base-to-final result. The order of the operations never decides whether that graph is accepted.
@@ -772,7 +772,7 @@ alteration remains `DYNAMIC`. The gate keeps the admitted request with its origi
 and prepared bytes until the old task drains. If it cannot drain, the mutation remains unapplied.
 A transaction that drops and recreates the same emitter evaluates its complete candidate as one
 model change and still drains the old emitter before replacement. Changes to a client's own
-definition, including an `ALTER CLIENT` configuration patch, use the configuration-entity
+definition, including an `ALTER <CONNECTOR> CLIENT` configuration patch, use the configuration-entity
 `DOMAIN_PAUSE` above.
 
 An entity-paused model change also gates everything downstream of the affected model, so a
