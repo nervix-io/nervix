@@ -300,7 +300,7 @@ impl ParametrizerPartition {
             transition.catalog_done = true;
         }
         let current_units = transition.unit.current.units();
-        let mut given_keys = Vec::new();
+        let mut gave = false;
         for (key, entry) in former.table.branches.iter() {
             let given = former
                 .given(key)
@@ -314,13 +314,15 @@ impl ParametrizerPartition {
             self.table.owe_forget(key, entry.pending_forget.clone());
             if let Some(given) = given {
                 self.table.drain(key);
-                if transition.holdings.gave(key, given) {
-                    given_keys.push(key.clone());
-                }
+                gave |= transition.holdings.gave(key, given);
             }
         }
-        if !given_keys.is_empty() {
-            transition.holdings.publish_keys(&given_keys, 0, 0);
+        if gave {
+            // Every key comes from this partition's table. Publishing them in one pass also keeps
+            // removals waiting for replica confirmation visible across the continuing transition.
+            transition
+                .holdings
+                .publish_keys(former.table.branches.keys(), 0, 0);
         }
     }
 }

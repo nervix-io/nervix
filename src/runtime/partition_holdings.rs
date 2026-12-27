@@ -989,13 +989,23 @@ impl HoldingsTracker {
         self.publish_with_keys(std::slice::from_ref(key), claiming, waiting);
     }
 
-    /// Publishes several changed keys together when a continuing transition brings earlier claims
-    /// forward. The keys the previous publication retains for replica confirmation stay visible.
-    pub(super) fn publish_keys(&self, keys: &[BranchKey], claiming: usize, waiting: usize) {
+    /// Publishes keys from a continuing partition together when it brings earlier claims forward.
+    /// The keys the previous publication retains for replica confirmation stay visible.
+    pub(super) fn publish_keys<'a>(
+        &self,
+        keys: impl IntoIterator<Item = &'a BranchKey>,
+        claiming: usize,
+        waiting: usize,
+    ) {
         self.publish_with_keys(keys, claiming, waiting);
     }
 
-    fn publish_with_keys(&self, changed: &[BranchKey], claiming: usize, waiting: usize) {
+    fn publish_with_keys<'a>(
+        &self,
+        changed: impl IntoIterator<Item = &'a BranchKey>,
+        claiming: usize,
+        waiting: usize,
+    ) {
         let claiming =
             u64::try_from(claiming).assured("a unit claims fewer keys at once than it can address");
         let waiting =
