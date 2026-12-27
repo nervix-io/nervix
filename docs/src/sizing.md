@@ -32,6 +32,9 @@ skipped and retried on `--control-plane-restore-staging-memory-retry-interval`, 
 default; a larger `bulk` class makes such skips rarer, and the interval changes only how soon a
 skipped round runs again.
 
+Planned moves send their gate and handoff requests again only when the link to their node returns,
+so an unreachable node costs no requests while it is away.
+
 ## The Two Inputs
 
 | Input | Option | Environment variable | Without the option |
@@ -50,9 +53,9 @@ quantity such as `3GiB`. An override changes only what the node sizes itself fro
 announces. It limits nothing: the container's own limits still apply to the process. Set one when
 the detected value is not the capacity the node should be sized and placed for.
 
-A value the operating system does not report is unknown. Derivation then counts one CPU, and uses
-the fixed defaults below for every memory budget. A node with unknown memory checks no budget
-against memory, and runs no memory-pressure supervisor unless both watermarks are given.
+A CPU count the operating system does not report is unknown, and derivation then counts one CPU. A
+node whose memory the operating system does not report refuses to start unless `--node-memory-limit`
+names it.
 
 Both values are part of the capability claim the node commits for every run.
 `DESCRIBE CLUSTER` shows them as `node-cpu-count=` and `memory-bytes=`, or `unknown`, and
@@ -103,21 +106,45 @@ ceiling of 610 and 305 connector permits.
 
 ## What Memory Sizes
 
-The node divides its memory into ten independent pools. A pool never borrows from another, so work
-that fills one cannot take what another class needs.
+A node's memory is `node-memory-limit`'s value: the smallest memory limit of the node's control
+group and its ancestors, or its physical memory when no limit is smaller, unless the operator gives
+one. An operator who gives a value above or below the machine's real memory decides that for the
+node. A node whose memory the platform does not report, and that is given no `node-memory-limit`,
+refuses to start and names `node-memory-limit`.
 
-| Pool | Option | Share of memory | At least | With unknown memory | Holds |
-| --- | --- | --- | --- | --- | --- |
-| `intake` | `--execution-intake-memory-bytes` | 1/16 | 128 MiB | 128 MiB | Public request input a listener retains |
-| `management` | `--execution-management-memory-bytes` | 1/128 | 272 KiB | 8 MiB | Management messages, licensing exchanges and small storage jobs |
-| `commands` | `--execution-commands-memory-bytes` | 1/32 | 24 MiB | 24 MiB | Consensus commands and replication batches |
-| `relay` | `--execution-relay-memory-bytes` | 1/16 | | 192 MiB | Relay batches being encoded, decoded and delivered |
-| `state_read` | `--execution-state-read-memory-bytes` | The relay pool | | The relay pool | Decoded materialized snapshots, windows that reopen, what a state read keeps between pages, and the linear memory and table of every live WASM guest |
-| `state_read_cache` | `--execution-state-read-cache-memory-bytes` | The relay pool | | The relay pool | Retained materialized source views |
-| `bulk` | `--execution-bulk-memory-bytes` | 1/32 | 32 MiB | 32 MiB | Whole transfers and large reads, such as resource archives and snapshots |
-| `bulk_window` | `--execution-bulk-window-memory-bytes` | 1/64 | 16 MiB | 16 MiB | The receive window of every open bulk stream |
-| `restore_metadata` | `--execution-restore-metadata-memory-bytes` | 1/8 | | 2 GiB | Archive descriptions and restore planning |
-| `credentials` | `--execution-credentials-memory-bytes` | 1/256 | 19 MiB | 19 MiB | Password work and mounted NATS credentials files |
+Work in motion, what the node's graphs hold, is limited by one total rather than by pools. Data is
+the limit for sources and for batches arriving from other nodes; four extras let work the node has
+already accepted go past Data, each kind within its own extra, so a full node still finishes,
+moves, sends and pauses what it took in.
+
+| Limit | Option | Default | Lets past Data |
+| --- | --- | --- | --- |
+| Data and the four extras together | `--execution-graph-memory-bytes` | 70% of memory | |
+| Data | `--execution-data-memory-bytes` | 80% of that | |
+| Data Completion Extra | `--execution-completion-extra-bytes` | 5% of that | Work finishing what the node accepted: decoding, programs, models, guests |
+| Transfer Extra | `--execution-transfer-extra-bytes` | 5% of that | Transfers between nodes, on either node |
+| Emitting Extra | `--execution-emitting-extra-bytes` | 5% of that | Sends to external systems |
+| Quiesce Extra | `--execution-quiesce-extra-bytes` | 5% of that | Work a quiesce holds, once its own extra is full |
+
+Explicit values must add up to no more than `--execution-graph-memory-bytes`, and Data must hold a
+pair of the largest relay operations. Memory frees to accepted work first, then to batches arriving
+from other nodes, then to sources: a source that finds no room stops reading until room returns.
+[Bounded Execution And Transient Memory](capacity-planning.md#bounded-execution-and-transient-memory)
+explains the order and the extras.
+
+Other memory the node uses keeps eight independent pools until their own removal. A pool never
+borrows from another, so work that fills one cannot take what another class needs.
+
+| Pool | Option | Share of memory | At least | Holds |
+| --- | --- | --- | --- | --- |
+| `management` | `--execution-management-memory-bytes` | 1/128 | 272 KiB | Management messages, licensing exchanges and small storage jobs |
+| `commands` | `--execution-commands-memory-bytes` | 1/32 | 24 MiB | Consensus commands and replication batches |
+| `state_read` | `--execution-state-read-memory-bytes` | 1/16 | | Decoded materialized snapshots, windows that reopen, what a state read keeps between pages, and the linear memory and table of every live WASM guest |
+| `state_read_cache` | `--execution-state-read-cache-memory-bytes` | 1/16 | | Retained materialized source views |
+| `bulk` | `--execution-bulk-memory-bytes` | 1/32 | 32 MiB | Whole transfers and large reads, such as resource archives and snapshots |
+| `bulk_window` | `--execution-bulk-window-memory-bytes` | 1/64 | 16 MiB | The receive window of every open bulk stream |
+| `restore_metadata` | `--execution-restore-metadata-memory-bytes` | 1/8 | | Archive descriptions and restore planning |
+| `credentials` | `--execution-credentials-memory-bytes` | 1/256 | 19 MiB | Password work and mounted NATS credentials files |
 
 A pool holds at most 4,294,967,295 bytes. A derived pool stops there, and a larger explicit value
 refuses the start.
@@ -127,8 +154,6 @@ of a materialized relay, as each reopens them after a restart or a move: about t
 the rows' columns, and up to about a kilobyte for each row. A window's columns include the values
 its aggregates read. Windows and partitions that reopen together take turns, so it need not hold
 more than one of them at a time.
-[Bounded Execution And Transient Memory](capacity-planning.md#bounded-execution-and-transient-memory)
-explains what each class admits.
 
 On a node that runs WASM processors, the `state_read` pool also holds the linear memory and table of
 every guest the node's branches keep live at once, for as long as each lives. Size it for them beside
@@ -140,13 +165,13 @@ watermarks follow from the same memory:
 
 | Capacity | Option | Default |
 | --- | --- | --- |
-| Encoded body and decoded data of one relay operation | `--execution-relay-encoded-bytes`, `--execution-relay-decoded-bytes` | One sixth of the relay pool each, at most 32 MiB |
-| Scratch of one relay operation | `--execution-relay-scratch-bytes` | One twelfth of the relay pool, at most 16 MiB |
+| Encoded body and decoded data of one relay operation | `--execution-relay-encoded-bytes`, `--execution-relay-decoded-bytes` | 1/96 of memory each, at most 32 MiB |
+| Scratch of one relay operation | `--execution-relay-scratch-bytes` | 1/192 of memory, at most 16 MiB |
 | Resident replication batches | `--execution-resident-replication-batches` | The 2 MiB replication batches the commands pool holds beside one more, from 1 to 4 |
 | Bulk chunk | `--execution-bulk-chunk-bytes` | 1/512 of the bulk pool, at most 64 KiB |
 | Largest relay body and decoded batch the node accepts from a peer | `--interconnect-relay-batch-bytes`, `--interconnect-relay-decoded-bytes` | The node's own relay operation limits |
 | Largest bulk chunk the node accepts from a peer | `--interconnect-bulk-chunk-bytes` | The node's own bulk chunk |
-| Memory-pressure high and low watermarks | `--memory-high-watermark`, `--memory-low-watermark` | 7/8 and 3/4 of memory; none with unknown memory |
+| Memory-pressure high and low watermarks | `--memory-high-watermark`, `--memory-low-watermark` | 7/8 and 3/4 of memory |
 
 A peer receive bound given explicitly cannot exceed the node's own operation limit. The relay
 encoded limit and the relay batch bound must each carry one frame of a producer or consumer
@@ -158,28 +183,28 @@ the memory of the server's other C libraries included, pausing every ingestor at
 until allocation falls to the low one, and reserve nothing.
 [Execution Capabilities](node-settings.md#execution-capabilities) owns these relationships.
 
-A 1 GiB node derives these pools: `intake` 128 MiB, `management` 8 MiB, `commands` 32 MiB,
-`relay`, `state_read` and `state_read_cache` 64 MiB each, `bulk` 32 MiB, `bulk_window` 16 MiB,
-`restore_metadata` 128 MiB and `credentials` 19 MiB, 555 MiB together. Its relay operations take
-one sixth and one twelfth of that 64 MiB relay pool, it keeps four resident replication batches and
-a 64 KiB bulk chunk, and it pauses ingestors at 896 MiB and resumes them at 768 MiB.
+A 1 GiB node lets its graphs hold 716.8 MiB: Data 573.44 MiB and 35.84 MiB for each extra. Its
+eight pools derive `management` 8 MiB, `commands` 32 MiB, `state_read` and `state_read_cache`
+64 MiB each, `bulk` 32 MiB, `bulk_window` 16 MiB, `restore_metadata` 128 MiB and `credentials`
+19 MiB. Its relay operations take 1/96 and 1/192 of its memory, it keeps four resident replication
+batches and a 64 KiB bulk chunk, and it pauses ingestors at 896 MiB and resumes them at 768 MiB.
 
-Between their minimums and the ceiling of a pool, the ten pools take 119/256 of memory, so a node's
-budgets come to a little under half of its memory:
+The startup check counts Data, the four extras and the two database caches against the node's
+memory. The eight pools keep their own budgets until their removal and are not counted:
 
-| Memory | Pools | Database caches | Checked total | High and low watermarks |
+| Memory | Data and extras | Database caches | Checked total | High and low watermarks |
 | --- | --- | --- | --- | --- |
-| 1 GiB | 555 MiB | 64 MiB | 619 MiB | 896 MiB and 768 MiB |
-| 4 GiB | 1,907 MiB | 64 MiB | 1,971 MiB | 3.5 GiB and 3 GiB |
-| 16 GiB | 7,616 MiB | 64 MiB | 7.5 GiB | 14 GiB and 12 GiB |
+| 1 GiB | 716.8 MiB | 64 MiB | 780.8 MiB | 896 MiB and 768 MiB |
+| 4 GiB | 2,867.2 MiB | 64 MiB | 2,931.2 MiB | 3.5 GiB and 3 GiB |
+| 16 GiB | 11,468.8 MiB | 64 MiB | 11,532.8 MiB | 14 GiB and 12 GiB |
 
-Client producers and consumers add nothing to these budgets. A producer's credit is held in the
-`intake` pool for each batch it is about to send, and a consumer's deliveries in the `bulk` pool
-until the application settles them, so they wait for room there rather than being refused
-([Client Session Protocol](client-session-protocol.md)). Both show in the node's held memory. A
-credit counts in the `ingest` line of the node serving the producer, and of the node running its
-ingestor when that is another node, until its batch's outcome. A delivery counts once in the
-`emitters` line of the emitter's node until the application settles it. A consumer attached
+Client producers and consumers add nothing to this total. A producer's credit is reserved in Data,
+as new work from a source, for each batch it is about to send, and a consumer's deliveries are held
+in the `bulk` pool until the application settles them, so they wait for room there rather than
+being refused ([Client Session Protocol](client-session-protocol.md)). Both show in the node's held
+memory. A credit counts in the `ingest` line of the node serving the producer, and of the node
+running its ingestor when that is another node, until its batch's outcome. A delivery counts once in
+the `emitters` line of the emitter's node until the application settles it. A consumer attached
 through another node holds no window on that node: the node holds at most one delivery the client
 has not read, at most the emitter's batch maximum (`BATCH … MAX SIZE`), outside every pool, so it
 serves any number of such consumers, and their deliveries wait on the emitter's node until each
@@ -202,20 +227,22 @@ processor's `MAX MEMORY` ([WASM Processor Guests](wasm-processor-guests.md)).
 
 ## What A Node Needs To Start
 
-Before it opens a store or binds a listener, a node adds up the ten pools and the caches of its
-node database and consensus database, `--node-database-cache-bytes` and
-`--raft-database-cache-bytes`, 32 MiB each by default. With a known memory limit the total must fit
-it. When it does not, the node exits with status `1`, reporting
+Before it opens a store or binds a listener, a node needs to know its memory: a node whose memory
+the platform does not report refuses to start unless `node-memory-limit` names it. It then adds
+Data, the four extras and the caches of its node database and consensus database,
+`--node-database-cache-bytes` and `--raft-database-cache-bytes`, 32 MiB each by default, and the
+total must fit its memory. When it does not, the node exits with status `1`, reporting
 `the startup preflight refused this node` above one of these causes:
 
 ```text
-the execution memory budgets of 229.27MiB exceed node memory 32MiB
-node-memory-limit (384MiB) cannot hold the node's memory budgets of 406MiB
+the node's memory is unknown: the platform reports none, so node-memory-limit must name it
+node-memory-limit (200MiB) cannot hold Data, the four extras and the database caches, 204MiB
 ```
 
-The first judges the pools alone, the second everything the node checks. With every default, the
-smallest memory limit that holds the total is a little over 416 MiB. An explicit value is never
-reduced to fit: lower it, or give the node more memory.
+Data must also hold two of the largest HTTP request bodies with their read scratch, 65.6 MiB with
+the default 32 MiB `--http-body-bytes`, or the node refuses to start naming the listener settings.
+With every default, the smallest memory limit that holds the total is a little over 213 MiB. An
+explicit value is never reduced to fit: lower it, or give the node more memory.
 
 The node also measures the volumes of its database directory, `--node-data-directory`, and its temporary
 directory, `--node-temp-directory`. The restore-staging quota and the snapshot staging quota follow those

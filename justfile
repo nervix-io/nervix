@@ -491,6 +491,11 @@ test-window-collection-recovery *args: build-deps build-plexus-format build-test
 # Measure the same focused recovery paths without building unrelated host bindings.
 coverage-window-collection-recovery output *args: build-deps build-plexus-format build-test-cli build-deadlock-report
     ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo llvm-cov --package nervix-scenarios --test scenarios --no-default-ignore-filename-regex --lcov --output-path {{ quote(output) }} -- --input {{ quote(justfile_directory() / "tests/features/cluster/window_collection_recovery{,}.feature") }} {{ quote(args) }}
+
+# Exercise the records a correlator holds through owner loss, a crash restart and planned changes.
+test-correlator-recovery *args: build-deps build-plexus-format build-test-cli build-deadlock-report
+    ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "tests/features/cluster/correlator_{copy_recovery,restart}.feature") }} {{ quote(args) }}
+
 # Native panics in real server processes: a panic in a detached task, a CPU or blocking job, the
 # main thread or an ordinary stop ends the process with one record and a failure status.
 test-native-panic *args: build-deps build-test-cli
@@ -6148,6 +6153,11 @@ test-chaos-acknowledgements:
 test-chaos-correlator-comparison:
     exec bash scripts/chaos/tests/correlator-comparison-self-test.sh
 
+# Run the correlator-takeover option checks, its fixture generator and its strict verdict over the
+# records a killed node's correlators held, without the other external harness checks.
+test-chaos-correlator-takeover:
+    exec bash scripts/chaos/tests/correlator-takeover-self-test.sh
+
 # Run the graceful-stop option checks, its fixture generator and its STOP answer verdict without the
 # other external harness checks.
 test-chaos-graceful-stop:
@@ -6342,6 +6352,16 @@ test-chaos-late-switch:
 # external harness checks; rendering the overlay needs the Compose plugin but no daemon.
 test-chaos-grown-topic:
     exec bash scripts/chaos/tests/grown-topic-self-test.sh
+
+# Run the twice-grown-topic option checks, its record generator, what it reads from a description of
+# the parametrizer across two growths and its strict verdict without the other external harness checks.
+test-chaos-twice-grown-topic:
+    exec bash scripts/chaos/tests/twice-grown-topic-self-test.sh
+
+# Run the grown-timers option checks, its record generator and its strict verdict over synthetic
+# ledgers without a container or a product image.
+test-chaos-grown-timers:
+    exec bash scripts/chaos/tests/grown-timers-self-test.sh
 
 # Run the reset-moving-keys option checks, its records and what it waits for, how it holds its readings
 # until the reset begins, how its rounds correct that time, which rounds without a reset follow, and its

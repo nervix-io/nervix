@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::*;
 use nervix_dns::{DnsConfiguration, DnsResolver, DnsSettings, NameServers};
-use nervix_execution::{Executor, MemoryClass};
+use nervix_execution::Executor;
 use nervix_models::{
     ClientConfigEntry, ClientPoolBounds, ConnectorEvent, ConnectorKind, DeclaredEvents,
     MessageErrorClass,
@@ -61,13 +61,13 @@ async fn resolver() -> (DnsResolver, tempfile::TempDir) {
 }
 
 /// Whether `handed` is the node's own `executor`: a charge taken through one shows in the other's
-/// budget.
+/// total.
 fn is_the_nodes_executor(handed: &Executor, executor: &Executor) -> bool {
-    let before = executor.memory(MemoryClass::Intake).reserved_bytes;
+    let before = executor.data_memory().total_bytes;
     let charge = handed
-        .try_reserve(MemoryClass::Intake, 64)
-        .assured("the fixture's intake class has room for sixty-four bytes");
-    let charged = executor.memory(MemoryClass::Intake).reserved_bytes;
+        .try_reserve(nervix_execution::DataKind::Source, 64)
+        .assured("the fixture's Data has room for sixty-four bytes");
+    let charged = executor.data_memory().total_bytes;
     drop(charge);
     charged == before + 64
 }

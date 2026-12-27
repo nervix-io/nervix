@@ -24,6 +24,7 @@ use nonzero_ext::nonzero;
 use super::*;
 use crate::{
     runtime::{
+        correlator_state::cases::{Correlator, SETTLE_ORDERS},
         parametrizer_partition::{BranchTableView, tenant_order},
         partition_claims::UnitPartitionTransition,
         processor_wasm_state_reset::processor_reset_targets,
@@ -388,7 +389,7 @@ async fn waiting_branch_task_for_test(
         let _command_rx = command_rx;
         let _ended = ended;
         let charge = executor
-            .try_reserve(nervix_execution::MemoryClass::Relay, 1)
+            .try_reserve(nervix_execution::DataKind::Completion, 1)
             .assured("the test's accepted job has one byte of working memory");
         let mut run = Box::pin(executor.run_behind(
             nervix_execution::CpuSemaphore::DataPath,
@@ -497,7 +498,7 @@ async fn an_enforced_stop_ends_a_waiting_branch_with_a_full_command_queue_at_onc
     ended
         .await
         .expect_err("ending the task drops its unsent completion guard");
-    assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
+    assert_eq!(executor.snapshot().data.total_bytes, 0);
     filled.release().await;
     assert_eq!(executor.snapshot().data_path.waiting, 0);
 }
@@ -535,7 +536,7 @@ mod accepted_work_shuttle {
                     )
                     .await;
                     let (entry, ended) = waiting_branch_task_for_test(&executor).await;
-                    assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 1);
+                    assert_eq!(executor.snapshot().data.total_bytes, 1);
                     let mut instances = ProcessorBranches::new();
                     let at = Timestamp::from_unix_nanos(0);
                     drop(instances.insert_restored(None, at, 1, ProcessorBranchSlot::Live(entry)));
@@ -577,14 +578,14 @@ mod accepted_work_shuttle {
                     // A later requester must obtain the returned place; a counter alone
                     // would miss a semaphore permit stranded by a cancelled queue waiter.
                     let probe = executor
-                        .try_reserve(nervix_execution::MemoryClass::Relay, 1)
+                        .try_reserve(nervix_execution::DataKind::Completion, 1)
                         .assured("the probe's one-byte charge fits");
                     executor
                         .run_behind(nervix_execution::CpuSemaphore::DataPath, probe, |_, _| ())
                         .await
                         .assured("ending the branch withdraws its actual waiting job");
                     let snapshot = executor.snapshot();
-                    assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
+                    assert_eq!(snapshot.data.total_bytes, 0);
                     assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);
                     assert_eq!(snapshot.data_path.running, 0);
                     assert_eq!(snapshot.data_path.waiting, 0);
@@ -1417,18 +1418,6 @@ async fn a_frozen_branch_answers_a_force_flush_at_once_only_once_it_holds_nothin
         input,
         command_rx,
     ));
-    // An inspection is answered from the branch's loop, which has taken part in force flushes and
-    // seen its freeze by then.
-    let inspect = async |commands: &mpsc::Sender<ProcessorBranchCommand>| {
-        let (response, answer) = oneshot::channel();
-        commands
-            .send(ProcessorBranchCommand::Inspect { response })
-            .await
-            .assured("the running branch takes commands");
-        answer
-            .await
-            .assured("the running branch answers an inspection");
-    };
     inspect(&commands).await;
 
     runtime.force_flush_domain(&domain);
@@ -1489,6 +1478,169 @@ async fn a_frozen_branch_answers_a_force_flush_at_once_only_once_it_holds_nothin
         })
         .await
         .expect("the fixture relay owner stops");
+}
+
+/// A planned move captures what each branch published last. So a correlator branch that handed over
+/// for one publishes nothing, although an order waits in it. Once it thaws, it publishes the order.
+#[nervix_primitives::test]
+async fn a_frozen_correlator_branch_publishes_a_waiting_order_only_once_it_thaws() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    install_unpaced_test_domain(&runtime, &domain);
+    let processor = named::<ModelName>(SETTLE_ORDERS);
+    publish_state_identity(&runtime, &domain, ModelKind::Correlator, processor.clone());
+    let correlator = Correlator::orders_and_payments();
+    let template = correlator.template(Duration::from_secs(3600), test_relay_boundary_services());
+    let node = template.owner.node.clone();
+    let branch = template
+        .instantiate(
+            &runtime,
+            &domain,
+            correlator.branch.clone(),
+            1,
+            &RetainedStateOpening::OnNodeExecutor,
+        )
+        .await
+        .expect("the correlator fixture instantiates")
+        .into_inner();
+    let correlating = branch
+        .processors
+        .get(&processor)
+        .expect("the fixture instantiates its correlator");
+    let RelayProcessorOperationNode::Correlator { publisher, .. } = &correlating.operation else {
+        panic!("the fixture must instantiate a correlator");
+    };
+    let publication = publisher.publication().clone();
+    let without_orders = publication.published_revision();
+    let now = branch
+        .domain_clock
+        .snapshot()
+        .expect("the clock of an unpaced domain reads")
+        .now()
+        .unix_nanos();
+
+    let counters = runtime.node_quiesce_counters(&domain, node.clone());
+    let freeze = runtime
+        .inner
+        .frozen_ownership_handoff_entities
+        .entry(DomainNodeUnitRef::single(node.in_domain(&domain)))
+        .or_default()
+        .clone();
+    let gate = nervix_models::CoordinationIdentity::new(named("coordinator"), 1, 1);
+    let (inputs, input) = mpsc::channel(1);
+    let (commands, command_rx) = mpsc::channel(1);
+    let (requests, request_rx) = mpsc::channel(1);
+    let (snapshot_shutdown, _) = watch::channel(false);
+    let context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
+    let identity = ProcessorBranchRunIdentity {
+        processor,
+        incarnation: 1,
+        claimed_copy: None,
+    };
+    let branch_commands = BranchCommands::new(
+        &context,
+        &identity,
+        &branch,
+        command_rx,
+        CancellationToken::new(),
+    );
+    let task = nervix_primitives::task::spawn(run_processor_branch_task(
+        context,
+        identity,
+        branch,
+        input,
+        branch_commands,
+        counters.clone(),
+        ProcessorSnapshotTask {
+            shutdown_tx: snapshot_shutdown,
+            task: None,
+            requests: Some(request_rx),
+        },
+    ));
+
+    inputs
+        .send(Box::new(BranchTaskInput {
+            input: ProcessorBranchInput {
+                relay: named("orders"),
+                batch: correlator.delivered(nervix_models::CorrelatorSide::Left, now, &["A-1"]),
+                work: NodeQuiesceWorkGuard::begin(counters),
+            },
+            report: None,
+        }))
+        .await
+        .expect("the running branch takes its input");
+    timeout(Duration::from_secs(2), async {
+        while !publication.generations.is_live_dirty() {
+            nervix_primitives::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the order waits in the branch");
+
+    freeze.insert(gate.clone());
+    let (response, handed_over) = oneshot::channel();
+    commands
+        .send(ProcessorBranchCommand::Checkpoint {
+            purpose: ProcessorCheckpointPurpose::OwnershipHandoff,
+            response,
+        })
+        .await
+        .assured("the running branch takes commands");
+    handed_over
+        .await
+        .assured("the running branch answers a checkpoint")
+        .expect("a correlator hands its records over");
+    publication
+        .request_publication(Some(&requests))
+        .await
+        .expect("a frozen branch answers its snapshot task");
+    assert_eq!(
+        publication.published_revision(),
+        without_orders,
+        "a branch publishes nothing once it handed over"
+    );
+    assert!(
+        publication.generations.is_live_dirty(),
+        "the order is still to be published"
+    );
+
+    freeze.remove(&gate);
+    inspect(&commands).await;
+    publication
+        .request_publication(Some(&requests))
+        .await
+        .expect("a thawed branch answers its snapshot task");
+    assert!(publication.published_revision() > without_orders);
+    assert!(publication.generations.load().value.is_some());
+    assert!(!publication.generations.is_live_dirty());
+
+    commands
+        .send(ProcessorBranchCommand::Stop(
+            ProcessorBranchStopMode::Detach,
+        ))
+        .await
+        .assured("the running branch takes commands");
+    timeout(Duration::from_secs(2), task)
+        .await
+        .expect("a detached branch task stops")
+        .expect("the branch task does not panic");
+    assert!(
+        publication.generations.load().value.is_none(),
+        "a branch that ends in order takes its copy back"
+    );
+}
+
+/// Inspects a running branch. The answer comes from the branch's loop, which has taken part in force
+/// flushes and seen its freeze by then.
+async fn inspect(commands: &mpsc::Sender<ProcessorBranchCommand>) {
+    let (response, answer) = oneshot::channel();
+    commands
+        .send(ProcessorBranchCommand::Inspect { response })
+        .await
+        .assured("the running branch takes commands");
+    answer
+        .await
+        .assured("the running branch answers an inspection");
 }
 
 /// Runs the loop of `branch`, a branch of the junction `route_orders`, as the branch's own task

@@ -53,7 +53,7 @@ use bytes::Bytes;
 use error_stack::Report;
 use futures_util::StreamExt as _;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Executor, HeldLine, MemoryClass, Reservation};
+use nervix_execution::{DataKind, Executor, HeldLine, Reservation};
 use nervix_interconnect::{
     ChargedItem, DuplexItems, DuplexResponses, DuplexSender, ForwardedProducerRows,
     ForwardedProducerRowsPart, HandlerRegistrationError, InterconnectDuplexRequest, PoolClass,
@@ -203,7 +203,7 @@ pub(super) enum ClientProducerLinkEvent {
         credit: NonZeroU64,
     },
     /// The owning node holds nothing for the credit: it could not reserve the bytes, because it is
-    /// stopping or the bytes exceed its whole intake pool.
+    /// stopping or the bytes exceed its Data.
     CreditNotGranted {
         key: u64,
         credit: NonZeroU64,
@@ -1241,8 +1241,7 @@ struct OwnerProducer {
 struct HeldShare {
     key: u64,
     credit: NonZeroU64,
-    /// `None` when this node could not reserve the bytes: it is stopping, or they exceed its whole
-    /// intake pool.
+    /// `None` when this node could not reserve the bytes: it is stopping, or they exceed its Data.
     reservation: Option<Reservation>,
 }
 
@@ -1265,9 +1264,9 @@ struct ReservingShare {
 }
 
 impl ReservingShare {
-    /// Reserves `bytes` for `credit` of the producer `key`, waiting for room in the intake pool
-    /// while holding nothing, and returns the share to the link. A producer released meanwhile
-    /// gets nothing reserved and nothing returned.
+    /// Reserves `bytes` for `credit` of the producer `key`, waiting for room in Data as new work
+    /// from a source while holding nothing, and returns the share to the link. A producer released
+    /// meanwhile gets nothing reserved and nothing returned.
     async fn hold(self, key: u64, credit: NonZeroU64, bytes: NonZeroU64) {
         let ReservingShare {
             executor,
@@ -1276,7 +1275,7 @@ impl ReservingShare {
             held,
         } = self;
         let reserved = nervix_primitives::select! {
-            reserved = executor.reserve(MemoryClass::Intake, bytes.get()) => reserved,
+            reserved = executor.reserve(DataKind::Source, bytes.get()) => reserved,
             () = released.cancelled() => return,
         };
         let reservation = match reserved {
@@ -1386,16 +1385,17 @@ impl OwnerLink {
                 max_batch_bytes,
             } => {
                 let (clearance_requests, clearances) = mpsc::unbounded_channel();
-                // One credit carries one batch, and a credit larger than this node's whole intake
-                // pool could never be held here.
-                let intake = self
+                // One credit carries one batch, and a credit larger than this node's Data, all
+                // that new work from a source may take, could never be held here.
+                let data = self
                     .runtime
                     .executor()
-                    .memory(MemoryClass::Intake)
-                    .capacity_bytes;
+                    .data_limits()
+                    .ceiling(DataKind::Source)
+                    .assured("a source may take Data alone, which is a byte count");
                 let max_batch_bytes = max_batch_bytes.min(self.largest_batch);
-                let max_batch_bytes = NonZeroU64::new(max_batch_bytes.get().min(intake))
-                    .assured("both bounds are non-zero, and the intake pool is never empty");
+                let max_batch_bytes = NonZeroU64::new(max_batch_bytes.get().min(data))
+                    .assured("both bounds are non-zero, and Data is never empty");
                 let request = ClientProducerOpenRequest {
                     user,
                     domain,
@@ -1504,8 +1504,8 @@ impl OwnerLink {
         true
     }
 
-    /// Reserves this node's share of one credit on a task of its own, waiting for room in the
-    /// intake pool while holding nothing, and returns it to the link. A producer this node no
+    /// Reserves this node's share of one credit on a task of its own, waiting for room in Data, as
+    /// new work from a source, while holding nothing, and returns it to the link. A producer this node no
     /// longer holds has nothing to reserve for.
     fn reserve(&self, key: u64, credit: NonZeroU64, bytes: NonZeroU64) {
         let Some(producer) = self.producers.get(&key) else {

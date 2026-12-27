@@ -23,9 +23,13 @@ use super::{handoff_releases::HandoffReleases, *};
 use crate::runtime_drain_count::DrainCount;
 
 mod drain;
+mod freeze;
 mod move_relays;
 mod reset_gate;
 
+#[cfg(test)]
+use freeze::FrozenUnit;
+pub(in crate::runtime) use freeze::{OwnershipHandoffFreezeState, OwnershipHandoffFreezeWatch};
 pub(in crate::runtime) use move_relays::NodeQuiesceInputs;
 use move_relays::{MoveRelays, QuiesceInputs};
 pub(in crate::runtime) use reset_gate::WasmStateResetGate;
@@ -228,6 +232,9 @@ pub(super) struct EntityGateOperation {
     /// How long the hold may last, and who ends it.
     lease: Mutex<EntityGateLeaseState>,
     lease_changed: Notify,
+    /// The quiesce engagement of every unit of the domain on this node, held from the engagement
+    /// until the hold ends, so the work the hold drains may go on into the Quiesce Extra.
+    quiesce: Mutex<Vec<nervix_execution::QuiesceEngagement>>,
 }
 
 /// The exact local operation identified by a drain question, and the step the question asks for.
@@ -272,7 +279,19 @@ impl EntityGateOperation {
                 until: lease_deadline,
             }),
             lease_changed: Notify::new(),
+            quiesce: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Hold `engagements` until the hold ends.
+    fn hold_quiesce(&self, engagements: Vec<nervix_execution::QuiesceEngagement>) {
+        *self.quiesce.lock() = engagements;
+    }
+
+    /// The hold ended: the units it engaged are no longer held by it.
+    fn end_quiesce(&self) {
+        let ended = std::mem::take(&mut *self.quiesce.lock());
+        drop(ended);
     }
 
     /// Takes the hold up for the coordinator of its planned move, whose state may be captured from
@@ -341,6 +360,7 @@ impl EntityGateOperation {
     /// Ends the lease now, as a release, the runtime stopping or an engagement failing does.
     fn end_lease(&self) {
         *self.lease.lock() = EntityGateLeaseState::Ended;
+        self.end_quiesce();
         self.lease_changed.notify_waiters();
     }
 
@@ -359,6 +379,8 @@ impl EntityGateOperation {
                     EntityGateLeaseState::Runs { until } => {
                         if Instant::now() >= until {
                             *lease = EntityGateLeaseState::Ended;
+                            drop(lease);
+                            self.end_quiesce();
                             return;
                         }
                         Some(until)
@@ -392,6 +414,7 @@ impl EntityGateOperation {
 
     fn fail(&self, error: EntityGateOperationError) {
         *self.state.lock() = EntityGateOperationState::Failed(error);
+        self.end_quiesce();
         self.state_changed.notify_waiters();
     }
 
@@ -590,7 +613,11 @@ pub(super) struct QuiescedIngestorHold {
 /// total it reads is a counter of its own rather than a sum taken across several. A sum can miss an
 /// item that is between two counters at the moment they are read, and a drain that misses the last
 /// item reports a node holding no work while it still holds one.
-#[derive(Debug, Default)]
+///
+/// The counters also carry the unit's quiesce scope: engaged while a quiesce holds the unit, so the
+/// work the unit has accepted may go on into the Quiesce Extra once its own extra is full, and a
+/// pause completes on a node whose Data is stalled.
+#[derive(Debug)]
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -634,6 +661,16 @@ pub(super) struct NodeQuiesceCounters {
     /// relay handed a processor that had already taken the flush does. Work that arrived before the
     /// drain registered is in the work its first reading holds.
     buffered_admissions: AtomicU64,
+    /// The unit's quiesce scope, which every quiesce holding the unit engages.
+    quiesce: nervix_execution::QuiesceScope,
+}
+
+impl Default for NodeQuiesceCounters {
+    /// Counters of no node's executor: engaging their scope lets nothing through, for an owner
+    /// built without one.
+    fn default() -> Self {
+        Self::with_scope(nervix_execution::QuiesceScope::detached())
+    }
 }
 
 /// What one publisher of processor depths contributes to its node's quiesce accounting.
@@ -858,6 +895,32 @@ impl NodeQuiesceCounters {
     fn withdraw_parked(&self, items: usize) {
         self.parked.fetch_sub(items, Ordering::AcqRel);
         self.outstanding.subtract(items);
+    }
+
+    /// Counters that hold nothing yet, for a unit whose quiesces engage `quiesce`.
+    pub(super) fn with_scope(quiesce: nervix_execution::QuiesceScope) -> Self {
+        Self {
+            outstanding: DrainCount::default(),
+            admitted: DrainCount::default(),
+            parked: AtomicUsize::new(0),
+            force_flushes: AtomicUsize::new(0),
+            held: AtomicUsize::new(0),
+            unflushed_guests: DrainCount::default(),
+            waiting_records: AtomicUsize::new(0),
+            inputs: QuiesceInputs::default(),
+            buffered_admissions: AtomicU64::new(0),
+            quiesce,
+        }
+    }
+
+    /// The unit's quiesce scope.
+    pub(super) fn quiesce_scope(&self) -> &nervix_execution::QuiesceScope {
+        &self.quiesce
+    }
+
+    /// Hold the unit for one quiesce until the returned engagement is dropped.
+    pub(super) fn engage_quiesce(&self) -> nervix_execution::QuiesceEngagement {
+        self.quiesce.engage()
     }
 
     /// Counts one force-flush obligation this node has taken on.
@@ -1167,210 +1230,6 @@ impl EntityGateHold {
 impl Drop for EntityGateHold {
     fn drop(&mut self) {
         self.release_all();
-    }
-}
-
-/// Watches one entity's ownership-handoff freeze for a task that must not publish while it is held.
-///
-/// The watch registers for the next freeze change before it reads the freeze, because a release
-/// that lands between a read and a registration wakes nothing: the waiter did not exist yet. A task
-/// that missed one keeps a stale freeze, and a stale freeze disables exactly the arms that would
-/// wake it again, so its force-flush obligation can outlive the handoff that raised it.
-/// Coordination owners mutate only on handoff engagement, copy and release. Tasks retain this slot.
-#[derive(Debug)]
-pub(in crate::runtime) struct OwnershipHandoffFreezeState {
-    /// The moves that freeze the unit, each with how far it has come with it.
-    published: ArcSwap<BTreeMap<CoordinationIdentity, FrozenUnit>>,
-    changed: Notify,
-}
-
-/// How far a move has come with a unit it froze.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FrozenUnit {
-    /// The unit starts no work of its own, and its state can be copied.
-    Drained,
-    /// The unit's state was copied for its next owner. An owner that answers other nodes, as a
-    /// parametrizer partition's does, rests from here on: a move holds back no relay for it.
-    Copied,
-}
-
-impl Default for OwnershipHandoffFreezeState {
-    fn default() -> Self {
-        Self {
-            published: ArcSwap::from_pointee(BTreeMap::new()),
-            changed: Notify::new(),
-        }
-    }
-}
-
-impl OwnershipHandoffFreezeState {
-    /// The freeze of `unit` on this node. It stays the same for as long as this node knows the
-    /// unit's domain, whatever moves the unit and whatever runs it.
-    pub(in crate::runtime) fn of_unit(runtime: &Runtime, unit: DomainNodeUnitRef) -> Arc<Self> {
-        runtime
-            .inner
-            .frozen_ownership_handoff_entities
-            .entry(unit)
-            .or_default()
-            .clone()
-    }
-
-    pub(in crate::runtime) fn insert(&self, coordination: CoordinationIdentity) {
-        if self.published.load().contains_key(&coordination) {
-            return;
-        }
-        let preceding = self.published.rcu(|current| {
-            if current.contains_key(&coordination) {
-                return current.clone();
-            }
-            let mut moves = (**current).clone();
-            moves.insert(coordination.clone(), FrozenUnit::Drained);
-            StdArc::new(moves)
-        });
-        if !preceding.contains_key(&coordination) {
-            self.changed.notify_waiters();
-        }
-    }
-
-    /// Records that the move `coordination` copied the unit's state for its next owner. Answers
-    /// whether the move still freezes the unit: one that ended has nothing to copy it for.
-    #[must_use]
-    pub(in crate::runtime) fn mark_copied(&self, coordination: &CoordinationIdentity) -> bool {
-        let preceding = self
-            .published
-            .rcu(|current| match current.get(coordination) {
-                Some(FrozenUnit::Drained) => {
-                    let mut moves = (**current).clone();
-                    moves.insert(coordination.clone(), FrozenUnit::Copied);
-                    StdArc::new(moves)
-                }
-                Some(FrozenUnit::Copied) | None => current.clone(),
-            });
-        match preceding.get(coordination) {
-            Some(FrozenUnit::Drained) => {
-                self.changed.notify_waiters();
-                true
-            }
-            Some(FrozenUnit::Copied) => true,
-            None => false,
-        }
-    }
-
-    pub(in crate::runtime) fn remove(&self, coordination: &CoordinationIdentity) {
-        if !self.published.load().contains_key(coordination) {
-            return;
-        }
-        let preceding = self.published.rcu(|current| {
-            if !current.contains_key(coordination) {
-                return current.clone();
-            }
-            let mut moves = (**current).clone();
-            moves.remove(coordination);
-            StdArc::new(moves)
-        });
-        if preceding.contains_key(coordination) {
-            self.changed.notify_waiters();
-        }
-    }
-
-    pub(in crate::runtime) fn is_frozen(&self) -> bool {
-        !self.published.load().is_empty()
-    }
-
-    pub(in crate::runtime) fn contains(&self, coordination: &CoordinationIdentity) -> bool {
-        self.published.load().contains_key(coordination)
-    }
-
-    /// Whether a move copied the unit's state for its next owner and has not ended.
-    pub(in crate::runtime) fn is_copied(&self) -> bool {
-        self.published
-            .load()
-            .values()
-            .any(|unit| *unit == FrozenUnit::Copied)
-    }
-}
-
-#[derive(Clone)]
-pub(in crate::runtime) struct OwnershipHandoffFreezeWatch {
-    state: Arc<OwnershipHandoffFreezeState>,
-}
-
-/// One observation of an entity's ownership-handoff freeze, with the wait that outlives it.
-pub(in crate::runtime) struct OwnershipHandoffFreeze<'watch> {
-    frozen: bool,
-    changed: nervix_primitives::sync::futures::Notified<'watch>,
-}
-
-impl OwnershipHandoffFreezeWatch {
-    #[cfg(any(test, feature = "benchmarks"))]
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "resolve the entity freeze watch before admitted execution"
-        )
-    )]
-    pub(in crate::runtime) fn new(runtime: &Runtime, entity: DomainNodeRef) -> Self {
-        Self::for_unit(runtime, DomainNodeUnitRef::single(entity))
-    }
-
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "resolve the exact unit freeze watch before admitted execution"
-        )
-    )]
-    pub(in crate::runtime) fn for_unit(runtime: &Runtime, unit: DomainNodeUnitRef) -> Self {
-        Self::over(OwnershipHandoffFreezeState::of_unit(runtime, unit))
-    }
-
-    fn over(state: Arc<OwnershipHandoffFreezeState>) -> Self {
-        Self { state }
-    }
-
-    /// Counts work the unit starts by itself, such as a timer that fell due, unless the unit is
-    /// frozen. The count is raised before the freeze is read, and a drain that freezes the unit reads
-    /// the count once more after it published the freeze, so one of the two sees the other.
-    pub(in crate::runtime) fn begin_own_work(
-        &self,
-        counters: &Arc<NodeQuiesceCounters>,
-    ) -> Option<NodeQuiesceWorkGuard> {
-        let work = NodeQuiesceWorkGuard::begin(counters.clone());
-        if self.state.is_frozen() {
-            return None;
-        }
-        Some(work)
-    }
-
-    /// One observation of the entity's freeze, with its wait registered before the read.
-    pub(in crate::runtime) fn observe(&self) -> OwnershipHandoffFreeze<'_> {
-        let changed = self.state.changed.notified();
-        let frozen = self.state.is_frozen();
-        OwnershipHandoffFreeze { frozen, changed }
-    }
-
-    /// Waits until the unit is not frozen.
-    pub(in crate::runtime) async fn thawed(&self) {
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let freeze = self.observe();
-            if !freeze.is_frozen() {
-                return;
-            }
-            freeze.changed().await;
-        }
-    }
-}
-
-impl<'watch> OwnershipHandoffFreeze<'watch> {
-    pub(in crate::runtime) fn is_frozen(&self) -> bool {
-        self.frozen
-    }
-
-    /// The wait for the next freeze change, registered before the freeze above was read.
-    pub(in crate::runtime) fn changed(self) -> nervix_primitives::sync::futures::Notified<'watch> {
-        self.changed
     }
 }
 
@@ -1716,6 +1575,7 @@ impl Runtime {
             }
             nervix_primitives::collections::dash_map::Entry::Vacant(entry) => {
                 let operation = Arc::new(EntityGateOperation::new(scope.clone(), deadline));
+                operation.hold_quiesce(self.engage_domain_quiesce(Some(domain)));
                 entry.insert(operation.clone());
                 let runtime = self.clone();
                 let coordination = coordination.clone();
@@ -2784,8 +2644,41 @@ impl Runtime {
                 member.node.in_domain(domain),
                 member.unit,
             ))
-            .or_insert_with(|| Arc::new(NodeQuiesceCounters::default()))
+            .or_insert_with(|| {
+                Arc::new(NodeQuiesceCounters::with_scope(
+                    self.executor().quiesce_scope(),
+                ))
+            })
             .clone()
+    }
+
+    /// The executor the work of the unit `counters` count runs through: its charges against the
+    /// node's total belong to the unit's quiesce scope.
+    pub(super) fn unit_executor(&self, counters: &NodeQuiesceCounters) -> Executor {
+        self.executor()
+            .within_quiesce_scope(counters.quiesce_scope())
+    }
+
+    /// Engage the quiesce scope of every unit of `domain` on this node, or of every unit when no
+    /// domain is named, until the returned engagements are dropped.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(lifecycle, reason = "a quiesce engages its units once, as it begins")
+    )]
+    pub(super) fn engage_domain_quiesce(
+        &self,
+        domain: Option<&DomainName>,
+    ) -> Vec<nervix_execution::QuiesceEngagement> {
+        let mut engagements = Vec::new();
+        for counters in self.inner.node_quiesce_counters.iter() {
+            if let Some(domain) = domain
+                && &counters.key().entity.domain != domain
+            {
+                continue;
+            }
+            engagements.push(counters.value().engage_quiesce());
+        }
+        engagements
     }
 
     pub(crate) fn try_begin_domain_alter(&self, domain: &DomainName) -> Option<DomainAlterGuard> {
