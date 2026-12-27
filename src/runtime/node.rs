@@ -151,10 +151,17 @@ pub(in crate::runtime) struct RuntimeInner {
     pub(in crate::runtime) test_installed_schedule: Mutex<crate::registry::InstalledSchedule>,
     pub(in crate::runtime) domain_instantiation_errors: DashMap<DomainName, String, RandomState>,
     pub(in crate::runtime) domains: DashMap<DomainName, RuntimeDomainState, RandomState>,
+    /// Lock-free publication of each installed domain's committed lifecycle status, kept in sync
+    /// with `domains` by `sync_committed_domains` so recurring data-plane reads observe domain
+    /// stops without locking `domains`.
+    pub(in crate::runtime) domain_statuses: domain_execution::DomainStatuses,
     /// How many times this node has installed the committed domain states since it started. An
     /// installation advances it only once every domain it inserts, updates or removes is in place,
     /// so a reader woken by the count finds those domains.
     pub(in crate::runtime) domain_status_changed: watch::Sender<u64>,
+    /// Advances whenever this node announces an installed execution revision for any domain, so
+    /// recurring data-plane reads subscribe to routing changes without locking `domains`.
+    pub(in crate::runtime) installed_routing_revisions: watch::Sender<u64>,
     /// Whether this node still admits new work. A terminating node closes it once, and ingestors
     /// and generators observe the change.
     pub(in crate::runtime) local_intake: watch::Sender<LocalIntake>,
