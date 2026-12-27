@@ -193,9 +193,9 @@ impl<'a> Reports<'a> {
             return None;
         }
         Some(IngestorRateLimitTotals {
-            held_total: self.number(),
+            paused_total: self.number(),
             throttled_total: self.number(),
-            hold_millis_total: self.number(),
+            pause_millis_total: self.number(),
             rejected_total: self.number(),
             program_rejections_total: self.number(),
         })
