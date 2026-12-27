@@ -808,46 +808,18 @@ async fn a_continuing_owner_offers_materialized_relay_rows_again_in_the_later_hi
         .spawn_materialized_stream_replica_poll_task(&shutdown_tx, installer.clone())
         .assured("replica relay poll task starts");
 
-    // Let initial sync finish at (FIRST_HISTORY, 0).
-    timeout(PATIENCE, async {
-        while originator
-            .read()
-            .replication()
-            .with_progress(|p| p.held(&pair.replica))
-            != Some(0)
-        {
-            nervix_primitives::task::consume_budget().await;
-            sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("initial relay sync completes");
-
-    // Drop FIRST_HISTORY offers so the offer of revision 1 is outstanding when LATER_HISTORY begins.
-    pair.drop_offers_before
-        .store(LATER_HISTORY.raft_index(), Ordering::SeqCst);
-
-    let row = test_runtime_row([("value".to_string(), RuntimeValue::I64(42))])
+    // Apply and sync one initial row at (FIRST_HISTORY, 1); an empty relay (lsm 0) sends no ack.
+    let initial_row = test_runtime_row([("value".to_string(), RuntimeValue::I64(10))])
         .with_ingested_at_watermarks(Timestamp::from_unix_nanos(1));
     pair.owner_runtime
-        .apply_materialized_stream_records(&mut originator, &None, [row])
+        .apply_materialized_stream_records(&mut originator, &None, [initial_row])
         .await
-        .assured("apply relay row");
+        .assured("apply initial relay row");
     pair.owner_runtime.announce_checkpoint(
         originator.read().placement(),
         originator.read().replication(),
         originator.read().current_lsm(),
     );
-    sleep(Duration::from_millis(100)).await;
-    assert_eq!(
-        installer.read().current_revision(),
-        CheckpointRevision::new(FIRST_HISTORY, 0),
-        "replica did not receive the dropped FIRST_HISTORY offer"
-    );
-
-    // Owner goes on into LATER_HISTORY; it must re-offer revision 1 so the replica catches up.
-    pair.owner_continues_into(&plan, &unit, LATER_HISTORY);
-
     timeout(PATIENCE, async {
         while originator
             .read()
@@ -860,10 +832,49 @@ async fn a_continuing_owner_offers_materialized_relay_rows_again_in_the_later_hi
         }
     })
     .await
+    .expect("initial relay sync completes");
+
+    // Drop FIRST_HISTORY offers so the offer of revision 2 is outstanding when LATER_HISTORY begins.
+    pair.drop_offers_before
+        .store(LATER_HISTORY.raft_index(), Ordering::SeqCst);
+
+    let row = test_runtime_row([("value".to_string(), RuntimeValue::I64(42))])
+        .with_ingested_at_watermarks(Timestamp::from_unix_nanos(2));
+    pair.owner_runtime
+        .apply_materialized_stream_records(&mut originator, &None, [row])
+        .await
+        .assured("apply relay row");
+    pair.owner_runtime.announce_checkpoint(
+        originator.read().placement(),
+        originator.read().replication(),
+        originator.read().current_lsm(),
+    );
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        installer.read().current_revision(),
+        CheckpointRevision::new(FIRST_HISTORY, 1),
+        "replica did not receive the dropped FIRST_HISTORY offer"
+    );
+
+    // Owner goes on into LATER_HISTORY; it must re-offer revision 2 so the replica catches up.
+    pair.owner_continues_into(&plan, &unit, LATER_HISTORY);
+
+    timeout(PATIENCE, async {
+        while originator
+            .read()
+            .replication()
+            .with_progress(|p| p.held(&pair.replica))
+            != Some(2)
+        {
+            nervix_primitives::task::consume_budget().await;
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
     .expect("replica must receive and confirm relay rows in the later history");
     assert_eq!(
         installer.read().current_revision(),
-        CheckpointRevision::new(LATER_HISTORY, 1)
+        CheckpointRevision::new(LATER_HISTORY, 2)
     );
     assert_eq!(
         installer
@@ -880,7 +891,7 @@ async fn a_continuing_owner_offers_materialized_relay_rows_again_in_the_later_hi
     let third = CheckpointLineage::new(12);
     pair.owner_hears_readiness(&owner_placement, ReplicaReadiness::NotReady, 1);
     let row2 = test_runtime_row([("value".to_string(), RuntimeValue::I64(99))])
-        .with_ingested_at_watermarks(Timestamp::from_unix_nanos(2));
+        .with_ingested_at_watermarks(Timestamp::from_unix_nanos(3));
     pair.owner_runtime
         .apply_materialized_stream_records(&mut originator, &None, [row2])
         .await
@@ -899,7 +910,7 @@ async fn a_continuing_owner_offers_materialized_relay_rows_again_in_the_later_hi
             .read()
             .replication()
             .with_progress(|p| p.held(&pair.replica))
-            != Some(2)
+            != Some(3)
         {
             nervix_primitives::task::consume_budget().await;
             sleep(Duration::from_millis(20)).await;
@@ -909,7 +920,7 @@ async fn a_continuing_owner_offers_materialized_relay_rows_again_in_the_later_hi
     .expect("replica ready again after later history must receive newest relay row");
     assert_eq!(
         installer.read().current_revision(),
-        CheckpointRevision::new(third, 2)
+        CheckpointRevision::new(third, 3)
     );
     assert_eq!(
         installer

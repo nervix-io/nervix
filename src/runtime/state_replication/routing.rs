@@ -613,9 +613,9 @@ impl StateReplicationRouting {
     /// Visit the route of every state this node installed, on the caller's task in cooperative
     /// units of routes.
     ///
-    /// The routes are read by a read-modify-write, as [`Self::set_checkpoint_lineages`] reads them.
-    /// A route that this read misses is published after it. So whoever resolves that route sees
-    /// everything the caller had seen when the visit began.
+    /// The routes are read by a read-modify-write, as [`Self::continue_checkpoint_lineages`] reads
+    /// them. A route that this read misses is published after it. So whoever resolves that route
+    /// sees everything the caller had seen when the visit began.
     ///
     /// The routes come in the order of a hash map, which every process draws anew. A caller that
     /// sends something for some of them puts those in an order of its own first.
@@ -966,7 +966,7 @@ impl StateReplicationRouting {
             next
         });
         // A later history of the owner can begin before the route is there to be taken into it
-        // ([`Self::set_checkpoint_lineages`]), so the history is read once more now that it is.
+        // ([`Self::continue_checkpoint_lineages`]), so the history is read once more now that it is.
         state
             .replication()
             .set_lineage(placement.checkpoint_lineage.current());
