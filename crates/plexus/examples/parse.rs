@@ -132,8 +132,8 @@ fn main() -> ExitCode {
     );
     println!(
         "  CREATE PROTOBUF CODEC <name> USING RESOURCE <resource> VERSION <n>|LATEST CONFIG \
-         {{'file' = '<path.proto>', 'include' = '.'}} MESSAGE '<package.Message>' TO SCHEMA \
-         <schema> WITH JAQ TRANSFORMATIONS ON INGESTION|EMITTING '...' [;]"
+         {{file = '<path.proto>', include = '.'}} MESSAGE '<package.Message>' TO SCHEMA <schema> \
+         WITH JAQ TRANSFORMATIONS ON INGESTION|EMITTING '...' [;]"
     );
     println!("  CREATE RELAY <name> SCHEMA <schema> [CAPACITY <n>] [;]");
     println!(

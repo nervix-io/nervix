@@ -571,6 +571,7 @@ async fn forget_beta(
     ask_holder(commands, subject, |reply| {
         RelayStateCommand::PartitionKey(RowHolderRequest {
             epoch: subject.epoch,
+            claimant: subject.claimant,
             step: RowHolderStep::Forget {
                 keys: vec![PartitionCatalogKey::from(&beta)],
                 reply,
@@ -677,6 +678,7 @@ impl HolderFixture {
         let forget = ask_holder(&self.task.commands, &self.subject, |reply| {
             RelayStateCommand::PartitionKey(RowHolderRequest {
                 epoch: self.subject.epoch,
+                claimant: self.subject.claimant,
                 step: RowHolderStep::Forget {
                     keys: forgotten,
                     reply,

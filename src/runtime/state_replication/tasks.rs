@@ -956,6 +956,10 @@ impl Runtime {
                     }
                     if initial_sync_pending {
                         CatchUpRound::First
+                    } else if catalog == CatalogRead::Interrupted {
+                        // An offer whose catalog cursor matches the page just read must not hide
+                        // the remaining pages this task already knows are unread.
+                        CatchUpRound::Unread
                     } else {
                         CatchUpRound::Offered
                     }
