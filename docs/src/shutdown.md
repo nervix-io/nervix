@@ -154,8 +154,10 @@ Every other wait of a shutdown has a bound of its own:
   deadline passes, or when the node it is for took it or left the cluster. For a Kafka position kept
   with `OFFSET BY DOMAIN` the assigned state replicas answer. A replica that lost this node before it
   could answer does so once the two can reach each other again.
-- As its task ends, each emitter lets an attempt a retry just began run to its outcome and finishes
-  what its client holds, both within the domain drain timeout, as a domain's stop gives it.
+- Once the save begins confirming that a domain rests, retrying emitters begin no further retry
+  attempts (and remain at rest once the node's local sources have closed). As its task ends, each
+  emitter lets any attempt already on the wire run to its outcome and finishes what its client
+  holds, both within the domain drain timeout, as a domain's stop gives it.
 - The release of the cordon the moves set waits for what remains of the shutdown timeout, and for
   at least four Raft heartbeats, as [Releasing The Drain Cordon](#releasing-the-drain-cordon)
   describes.
@@ -197,7 +199,7 @@ aborts inside itself).
 
 | Fatal cause | Disposition | Exit status or signal | What can be lost or left uncertain | How to identify locally | Owning chapter |
 | --- | --- | --- | --- | --- | --- |
-| Unexpected ending of gossip or a public listener | Bounded fatal shutdown (`--shutdown-fatal-timeout`, default `30s`; `0s` exits immediately) | `1` | If cleanup finishes within the deadline, behaves like graceful shutdown; if the deadline expires, work in flight and unsaved volatile state are lost | Shutdown records naming the failed service, then either `shutdown terminal-teardown phase finished` or forced-exit record on stderr | [Cluster Interconnect](./interconnect.md), [Node Settings](./node-settings.md#the-shutdown-timeout), [Kubernetes Operator](./installation-kubernetes.md#shutdown-and-grace-periods) |
+| Unexpected ending of gossip or a public listener | Bounded fatal shutdown (`--shutdown-fatal-timeout`, default `30s`; `0s` exits immediately) | `1` | If cleanup finishes within the deadline, behaves like graceful shutdown; if the deadline expires, work in flight and unsaved volatile state are lost | Shutdown records naming the failed service, then either `shutdown terminal-teardown phase finished` or forced-exit record on stderr | [Cluster Interconnect](./interconnect.md), [Node Settings](./node-settings.md#control-plane-and-session-capabilities), [Kubernetes Operator](./installation-kubernetes.md#shutdown-and-grace-periods) |
 | Local node or consensus database open, read, iterate, write, sync, close or background failure | Immediate exit (no save, drain, handoff or ACK wait) | `1` | Work after the last durable checkpoint is lost; a write or sync that reported failure may still have reached disk and stays uncertain until recovery reads durable state | `fatal failure requires immediate process exit: cause=local node database failed ...` or `local consensus database failed ...` | [Errors And Diagnostics](./errors-and-diagnostics.md#local-database-failures), [Consensus Storage And Replication](./consensus-storage-and-replication.md#appended-batches), [External Cluster Chaos](./cluster-chaos.md#database-failure) |
 | Storage fault (`EIO`, `ENOSPC`, `EDQUOT`, `EROFS`, `ENXIO`, `ENODEV`, `ESTALE`, `EFBIG`, `EUCLEAN`, `EREMOTEIO`) on a node-owned resource store, staging or installed-resource consumer file | Immediate exit (no save) | `1` | Staged files and retained backups in staging are lost; in-flight work behaves as after a crash; committed models and previously verified resource versions survive on healthy storage | `fatal failure requires immediate process exit: cause=node-owned file failed: <operation> of <file>: <os error>` | [Errors And Diagnostics](./errors-and-diagnostics.md#node-owned-files), [Resource Versions And Bindings](./resource-versions.md#failure-semantics-and-recovery), [Backup And Restore Architecture](./backup-and-restore-architecture.md) |
 | Native panic on any thread, async task, blocking job or during shutdown; or a typed broken host invariant in resumed leader work | Immediate exit (no save, drain, handoff or teardown) | `1` | Work in motion and state modified after the last durable checkpoint are lost; acknowledged committed state survives | `fatal failure requires immediate process exit: cause=native panic ...` or `cause=broken invariant in <work>` on stderr | [Panics End The Process](./errors-and-diagnostics.md#panics-end-the-process), [Data-Plane Concurrency](./data-plane-concurrency.md) |
@@ -696,25 +698,26 @@ publish or commit fails during a flush hands its records to its retry schedule r
 inline. A flush or a commit that was already waiting out a retry of its own as the domain began to
 stop hands them over at that moment.
 
-**What waits behind a retry.** An emitter that retries a record leaves its further input in its
+**What waits behind a retry or `REQUIRED WAIT`.** While the domain runs, an emitter that retries a
+record, or an emitter or reingestor waiting on `REQUIRED WAIT`, leaves its further input in its
 relays, and the routes and ingestors before them wait for room. What the save does with that input
 depends on whether the domain goes on without this node:
 
 - **The domain ends with this node.** No other node can take this node's work, and none that stays
-  runs a part of the domain. The emitter takes that input as well, as it does for a `STOP` of its
-  domain, so the batches behind the retried one, in a relay, in a route or in an ingestor's hand,
-  reach the emitter and rest there. A destination that is down therefore cannot hold the save. Only
-  an emitter with a `REQUIRED WAIT` dependency still leaves its input where it is, and the save
-  waits for its destination.
-- **The domain goes on elsewhere.** The emitter leaves that input where it is. The other nodes keep
-  what they hold for the emitter until its next owner runs and delivers it; a record the emitter
-  took now would only be cut with the rest of the save. A batch this node itself still holds for an
-  emitter whose destination is down, on this node or on another, keeps the save open until that
-  emitter can take it.
+  runs a part of the domain. The emitter or reingestor takes that queued input as well, as it does
+  for a `STOP` of its domain, so the batches behind the retried or waiting one, in a relay, in a
+  route or in an ingestor's hand, reach the emitter or reingestor in arrival order and rest there.
+  Neither a destination that is down nor missing required state therefore holds the save open.
+- **The domain goes on elsewhere.** The emitter or reingestor leaves that input where it is. The
+  other nodes keep what they hold for it until its next owner runs and delivers it; a record taken
+  now would only be cut with the rest of the save. A batch this node itself still holds for an
+  emitter whose destination is down, or for an emitter or reingestor waiting on `REQUIRED WAIT`, on
+  this node or on another, keeps the save open until that consumer can take it.
 
 Every domain goes on elsewhere while another node can take new work. When none can, because each of
 them is cordoned, lost or stopping too, or there is none, a domain goes on only where a node that
-stays runs a part of it, as a cordoned node goes on running the units it has. An ingestor that every
+stays runs a part of it, as a cordoned node goes on running the units it has. The same holds when
+too few of the cluster's voters stay to commit which node takes the work. An ingestor that every
 node runs, such as an endpoint's, is no such part, since the relays it fills end with this node. A
 request another node's endpoint takes in while this node saves therefore reaches those relays as
 usual, and the save cuts it with the rest.
@@ -838,7 +841,11 @@ Each domain therefore advances independently through three states:
 
 An installation that ended meanwhile sends every domain back to `Releasing`, and so does work in
 motion that becomes visible in a domain that rested, because the save goes on only once every domain
-rests at the same time.
+rests at the same time. Entering `Confirming` puts timed processor units (windows and WASM guests)
+to rest and holds branch expiration on this node until it stops: any timer turn that had already
+started before observing rest shows in the re-observed view and returns the domain to `Releasing`,
+while any result that falls due afterwards stays in the branch's saved state for whoever continues
+the domain.
 
 The save puts no time limit on this wait. A domain that never rests, because a step never returns
 or a disk stops answering, holds the save until the platform that supervises the node ends it. So
@@ -847,8 +854,21 @@ majority, because only the majority can say whether the move was committed. A re
 answer of another node waits while the connection to that node is broken, until it returns or the
 node leaves the cluster. The same holds for a partition of this node that takes a key over from
 another node, whichever node the key's record waits on: the save stores the partition's branches
-only after that. Two more kinds of record hold the save today, and each has a task that ends the
-wait:
+only after that.
+
+While a change of a Kafka or Pulsar topic's partition count moves keys, a record can also wait in a
+graph node until every node that runs a unit of it has said whether it has the record's key, and
+then until [the unit the key belongs
+to](data-plane-concurrency.md#records-of-one-key-in-two-partitions) has taken it over. The save
+waits for such a record as long as each of those nodes is there, or another one can still take its
+units over. Once one of them has left and no other node can, as when every node stops at once,
+nobody is sure to answer any more. The node then refuses the record: an ingestor with external
+acknowledgements redelivers it after the restart, and an ingestor in `MODE NO ACK` loses it. So do a
+relay's materialized state and a `DETACHED` graph node, which take a record without holding its
+acknowledgement back. What the node remembers of the key is saved with the rest, so the key can
+still move after the restart.
+
+Two more kinds of record hold the save today, and each has a task that ends the wait:
 
 - **A record of a branch whose partition's owner has left, while no other node takes the partition
   over.** This happens when every node stops at once: what is left of the cluster names no next
@@ -864,12 +884,20 @@ never holds the save open:
 
 - **Pending `REQUIRED WAIT` records.** A message suspended on absent materialized state cannot
   finish, because the dependency is not there. Every force flush retries it against the state that
-  is present.
+  is present before completing. In an emitter or reingestor, queued batches behind the waiting one
+  rest in the same ordered queue once the domain ends with this node.
 - **Records an emitter holds for a retry.** Its destination did not take them, and only its retry
   schedule would send them again. The records that waited behind them rest there too once the
   emitter took them, which it does when the domain ends with this node.
 - **Rows a reorderer holds until their release time, and records a correlator holds until their
   partner arrives.**
+- **Relay batches held because a consumer has no assigned node.** When an internal reconfiguration
+  (such as cordoned or stopping nodes) leaves a consumer of a relay unplaced, the relay owner holds
+  its batches under backpressure rather than confirming delivery. During a node save or domain
+  `STOP`, those batches count as held (`relay_batches`) so the save finishes without hanging and a
+  cancelled `STOP` keeps them intact; when teardown ends the relay owner, their acknowledgements
+  fail with `ConsumerUnplaced` so sources with external acknowledgements keep their positions and
+  redeliver them after restart.
 - **Outstanding force-flush obligations.** They are the mechanism of the save, not work waiting
   inside it.
 
@@ -1280,6 +1308,16 @@ runtime afterwards, finds no attached consumer and fails its attached acknowledg
 ingestor redelivers the record to the new owner rather than committing it; see
 [Consumers That Leave The Receiver](interconnect.md#consumers-that-leave-the-receiver).
 
+What the moved runtime still holds leaves along the routes it had before it stops. State is another
+matter. The new owner went on from an earlier copy, so nobody keeps what this node still adds. From
+when it starts to apply the schedule, the node therefore refuses each row that would end there, such
+as one a window would count or a WASM guest would save, and the row's source sends it again to the
+new owner. It also refuses a record that waits there for [its key to move to another
+partition](data-plane-concurrency.md#records-of-one-key-in-two-partitions), because that partition
+deals with the new owner from then on. [The holds of a schedule
+swap](data-plane-concurrency.md#the-holds-of-a-schedule-swap) names the rows this covers and who
+refuses them. Rows the node confirmed before that are lost with its state, as after a crash.
+
 Forced recovery is the path that publishes a schedule when the source cannot participate. It stages
 the destination's checkpoint inventory under the destination's process incarnation and the
 fingerprint of the unit's target ownership, and applying staged checkpoints accepts only that exact
@@ -1294,17 +1332,63 @@ The destination first waits for the execution schedule it validates to finish in
 the recovery's budget, the committed `OWNERSHIP_FORCED_RECOVERY_BUDGET` (five seconds by default). Lifecycle
 state can be published before the graph, so recovery also orders its schedule read after local
 application completes. A missing startup execution is a wait for installation, rather than evidence
-that the replica lacks checkpoints. An installed schedule with a different fingerprint still
-refuses preparation.
+that the replica lacks checkpoints. Validation compares the unit-scoped forced-recovery base
+fingerprint — the unit's own node definition, schema fingerprint, parametrization, partition
+transition, placement, move history and guest-state generations — so a destination or live source
+replica lagging behind an unrelated graph change can still prepare failover for an unchanged unit.
+An installed schedule whose fingerprint for the failing-over unit itself differs still refuses
+preparation and retries as a passed budget instead of resetting saved state.
 
 The budget is the ceiling of the whole recovery attempt, and its expiry never resets state a live
-node still holds. When it passes before the destination has installed the schedule, before a live
-replica the destination asked has answered with its checkpoint, or before the destination has
-answered the coordinator, the attempt fails as a passed budget rather than as missing checkpoints:
-the coordinator does not publish the schedule, every replica keeps its checkpoints, and the next
-scheduling pass prepares the recovery again with a fresh budget. A replica that liveness ended, or
-that answers that it holds nothing, is skipped, and the other failed-preparation policies below
-apply.
+node still holds. When the connection to a live replica breaks while the destination asks it to
+describe its copy (`StateSyncRequest`) or streams the chosen copy (`FetchStateCheckpoint`), the
+destination asks that replica again through `Transport::retry` and `Transport::retry_stream` as
+soon as a connection can carry the request or stream, with no separate timer and no attempt cap,
+for as long as `OWNERSHIP_FORCED_RECOVERY_BUDGET` remains. When the budget passes before the
+destination has installed the schedule, before a live replica the destination asked has answered
+with its checkpoint, or before the destination has answered the coordinator, the attempt fails as
+a passed budget rather than as missing checkpoints: the coordinator does not publish the schedule,
+every replica keeps its checkpoints, and the next scheduling pass prepares the recovery again with
+a fresh budget. A replica that liveness ended (either directly on the send or while waiting for a
+broken connection to return), or that answers that it holds nothing, is skipped, and the other
+failed-preparation policies below apply.
+
+A live replica that is not ready to describe its copy, whose described copy was replaced or is no
+longer held on that server, or whose transfer fails at the transport boundary before damage is
+proven has not established that the state is missing. The destination retries the recovery without
+publishing a reset; the same applies when the destination cannot answer the coordinator or has no
+known live process incarnation. A remote copy proven damaged by its stream length or digest is
+passed over instead so another intact copy can be tried (recording `invalid_checkpoint` when no
+valid copy survives). A source that membership has actually dropped can still be skipped. This
+keeps a short transport failure or startup delay from turning a saved checkpoint into an apparent
+absence.
+A local copy that changes after the destination describes it also triggers a fresh selection. The
+old description does not prove that the replacement copy is invalid.
+An earlier recovery round that finishes after the coordinator rejected it also retries without
+publishing a reset, so a changing placement cannot classify its saved copies as missing.
+A new leader term can replace an orphaned preparation from a prior term, which that prior leader
+can no longer publish. A later attempt in the same term waits for the earlier attempt's exact
+discard.
+If the destination has installed a different schedule than the request names, it refuses that
+request and the coordinator replans instead of treating the checkpoint inventory as absent.
+
+The coordinator stops confirmations to the former owner on every assigned source replica, then on
+the destination, before the destination reads the first checkpoint for a unit. A source replica can
+be excluded from new work and still keep the only copy; it is gated even when a different node will
+take over. If an assigned source cannot answer, the coordinator retries rather than publishing a
+selection that source could later invalidate. Each participant waits for confirmations already in
+flight, then holds every later confirmation for that unit while the destination selects and stages
+its copies. The holds cover the branch list, each branch's state, and state that belongs to the
+whole unit. Replicas still store new copies. If preparation is discarded, the destination removes
+its staged record durably and every
+participant releases its hold, confirming its newest durable copy. A preparation error or a
+cancelled request does not release a hold while the leader may still publish a reset; the leader's
+discard or the installed schedule resolves it. If the prepared takeover installs, the former
+owner's old checkpoint history receives no further confirmation. A later assignment to the same
+node name uses a new history and can confirm its copies normally. This prevents a returning former
+owner from discarding its last copy on the strength of a confirmation that the takeover would erase.
+Every participant saves its hold before answering the coordinator and restores it before replica
+tasks start after a restart. Discard durably removes the hold before confirmations resume.
 
 On the destination, recovery captures a live checkpoint before checking stored copies. It keeps
 the owner history of the route that published that checkpoint, even when the requested placement
@@ -1370,6 +1454,20 @@ A branch without a surviving copy starts empty and reports `reorderer_rows:missi
 without a surviving lifecycle the resets name `reorderer_rows:expired_branch_metadata`. [Held Rows
 When A Node Is Lost](processors.md#held-rows-when-a-node-is-lost) describes what a restored branch
 does.
+
+While a parametrizer's [partition count changes](partitioned-branches.md#repartitioning), the lost
+owner may have been taking a branch over from another unit. Its list then can name the branch
+although no surviving node has a copy of the branch's state. A copy from an earlier time the unit
+had the branch counts as none, because the list says [which copy the lost owner took the branch over
+with](data-plane-concurrency.md#copies-a-key-left-behind). The recovery begins no empty branch in
+that place and reports no reset for it. It leaves the branch out of the list, because the other unit
+[keeps the branch until every replica of this one has
+it](data-plane-concurrency.md#a-forget-waits-for-the-claimants-replicas). The new owner takes it
+over from there with the next record of its key, as if nobody had begun to. If no unit holds the
+branch any more, it begins anew with that record. The recovery cannot know that yet, so only the log
+tells of such a branch: the new owner's node logs at `warn` how many branches the list named and how
+many of them it recovered. A copy that exists and cannot be used, because it is damaged or because
+two copies contradict each other, is reported as a reset also for such a branch.
 
 Some state a graph node keeps lives only in its owner's memory: nothing saves it and no replica
 copies it. It is the records a correlator holds, the messages a `REQUIRED WAIT` retains, the records
@@ -1549,6 +1647,14 @@ holds it for a retry, and the save cuts it as held work rather than waiting for 
 attached upstream ingestor may replay after restart, including a batch whose application effect
 happened but whose ACK was lost. No durable consumer cursor is restored.
 
+A `PROMETHEUS EXPOSITION` emitter finishes with `NothingHeld` during node drain, stop, or domain
+teardown, because each publish updates its in-memory series and republishes its snapshot before
+returning. Closing the emitter clears its published snapshot and unregisters its collector from the
+endpoint's exposition registry before subsequent scrapes read it, so a scrape never observes a
+family of an emitter that ended. Series are not persisted across failover or restart: the new owner
+and a restarted domain start from empty (counters reset to zero), and a restarted non-owner answers
+`503` before routes install and an empty `200` exposition afterwards.
+
 An HTTP emitter force-flushes its collected records into one request per eligible record, then
 waits for each request's answer: its complete final response headers, or its whole body where an
 `ON RESPONSE` arm tests it, judged by those arms. A request on the wire runs to its outcome,
@@ -1706,10 +1812,12 @@ while the graph and the domain clock keep running. The owner then drains across 
 rounds, as a backup cut does, asking every node at once over the [drain
 exchange](./interconnect.md#drain-exchange). First each node holds the release step: it releases
 the work in motion it holds with force-flush generations and announces each new view of the domain,
-until every node's newest view shows none. Every node then starts the generation that confirms
-nothing is still moving, and answers the settling step once that generation completed on it, or as
-soon as it holds work in motion again. The round rests when every settled view is quiet with every
-obligation complete, and no relay of any node admitted a batch, and no acknowledgement set out from
+until every node's newest view shows none. Every node then takes the confirming step: it puts its
+timed processor units (windows and WASM guests) to rest for the stop's `began_at_revision`, holds
+branch expiration across `Stopping` and `Stopped`, reads its view so any timer turn already under
+way shows as motion, and starts the generation that confirms nothing is still moving. It answers
+the settling step once that generation completed on it, or as soon as it holds work in motion
+again. The round rests when every settled view is quiet with every obligation complete, and no relay of any node admitted a batch, and no acknowledgement set out from
 any node, between its confirming view and its settled one; any other round starts again from the
 release step. An acknowledgement that crosses nodes shows on the node that sent it until the other
 node queued it, and on the other node once that node applied it, so a node that is asked to settle
@@ -1721,9 +1829,14 @@ with every owner of the domain's work, so it looks at the domain again only when
 or an owner came or went, never on a timer, and it starts a further generation only once work moved
 since it requested the previous one. A node that holds the release step before it applied the stop
 announces its view and releases nothing, starting no generation until it has applied the stop, which
-it does as soon as it applies the stopping record. Each of its ingestors that still admits holds the
+it does as soon as it applies the stopping record. On the confirming step before it applied the
+stop, it still rests its timed units (unless a revision at or after `began_at_revision` already let
+the domain run on after a cancelled stop) and flushes only newly rested WASM guests, leaving
+emitters untouched until it applies the stop. Each of its ingestors that still admits holds the
 drain open in that view, while a node with no intake and nothing in motion does not hold it open,
-even while its installation of the stop waits. A node whose question ends without an answer holds
+even while its installation of the stop waits. If a stop is called off, applying the running
+revision at or after `began_at_revision` wakes every resting unit and rejects any late confirming
+question of the cancelled stop. A node whose question ends without an answer holds
 the domain stopping, as one that holds work in motion does, and is asked again once it can answer: a
 node that left once it is live again, and any other once the run the question reached ended. A node
 the schedule assigns the domain's work holds the stop open while it does not answer, and a node that
@@ -1737,9 +1850,9 @@ acted, ending the stop, or recording its report) is proposed again once its caus
 a quorum confirms the leader's lease again, the log has room again, the stop's record changes, or
 leadership moves, which retires the owner and leaves the stop to the next leader's. The
 drain has no time limit: the domain drain timeout bounds neither it nor the publish attempts on the
-wire it waits for. Work that cannot move on, held by a `REQUIRED WAIT`, an emitter's retry, or a
-reorderer or correlator until its time or its partner, never holds it open, and the rows a window
-retains are state rather than held work. During a stop, an emitter that a generation finds waiting
+wire it waits for. Work that cannot move on, held by a `REQUIRED WAIT`, an emitter's retry, an unplaced relay
+consumer, or a reorderer or correlator until its time or its partner, never holds it open, and the
+rows a window retains are state rather than held work. During a stop, an emitter that a generation finds waiting
 for a retry completes the generation at once, and one whose publish fails during a generation hands
 the records to its retry schedule rather than retrying inline. The retry's start announces that its
 records became held work, so the node's question reads the domain again. Only then does the owner commit the
@@ -2232,11 +2345,10 @@ An attempt that fails because what it reads has not arrived on this node yet wai
 timer: an unpublished state identity waits for the node's next published state assignment, and a
 handed-over branch whose lifecycle is missing, or older than the branch, waits for the next lifecycle
 the node installs. Each attempt subscribes to both before it reads anything, so one that arrives
-while the attempt runs starts the next attempt at once. While a partition count changes, the
-checkpoint can also name a key that the change moves to the unit, and the node cannot always tell
-whether the unit has taken the key over or only holds an outdated copy of it. Such a restore waits
-for the word of the node that owns the unit's partition, and no longer than that node is a member, as
-[Settling an installed claim](data-plane-concurrency.md#settling-an-installed-claim) describes. Every
+while the attempt runs starts the next attempt at once. An older checkpoint can also name a branch
+whose key another unit holds since the partition count changed. A restore leaves such a branch out,
+and it asks no other node for that, as [Claimed Keys And Outdated
+Copies](data-plane-concurrency.md#claimed-keys-and-outdated-copies) describes. Every
 other failure fails the same way
 however often it is tried: a checkpoint that does not decode, a window larger than the whole
 state-read pool, or an inferencer session or domain clock that cannot be bound. The task then
@@ -2533,8 +2645,9 @@ Start from the outcome on each phase record.
   collector that needs longer to take the last spans.
 - **`graceful shutdown cut held work that has no saved form yet`.** Expected for work that only a
   timer or further input could move, such as records an emitter holds for a retry because its
-  destination is down, and those that waited behind them. An ingestor with external acknowledgements
-  redelivers the cut work after the restart.
+  destination is down, records an emitter or reingestor retains on `REQUIRED WAIT`, and those that
+  waited behind them. An ingestor with external acknowledgements redelivers the cut work after the
+  restart.
 - **`timed out reaching the leader before requesting a graceful shutdown drain`.** The node observed
   no leader before its shutdown timeout passed, so none of its units moved.
 - **`failed to drain local node before graceful shutdown`.** The leader moved only part of the

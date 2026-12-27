@@ -222,6 +222,13 @@ impl SuiteTarget {
                 "NERVIX_SUITE_BACKUP_DIRECTORY",
                 self.backups.display().to_string(),
             ),
+            (
+                "NERVIX_SUITE_ONNX_DIRECTORY",
+                workspace_root()
+                    .join("tests/fixtures/onnx")
+                    .display()
+                    .to_string(),
+            ),
         ]))
     }
 }

@@ -63,7 +63,7 @@ source "${chaos_dir}/observed-handoff-scenario.sh"
 transaction="$(observed_handoff_transaction 2)"
 [[ "${transaction}" == BEGIN\;* && "${transaction}" == *COMMIT\; ]] \
     || fail 'the change is not one transaction'
-grep -Fq "ALTER CLIENT observed_source SET CONFIG { 'client.id' = 'observed-reader-2' };" <<<"${transaction}" \
+grep -Fq "ALTER KAFKA CLIENT observed_source SET CONFIG { 'client.id' = 'observed-reader-2' };" <<<"${transaction}" \
     || fail 'the change does not set the client of the reader'
 grep -Fq 'INSTANCES PER PARTITION' <<<"${transaction}" \
     || fail 'the change creates nothing that runs with the relay partitions'

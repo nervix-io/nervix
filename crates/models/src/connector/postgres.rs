@@ -15,26 +15,22 @@
     nervix::layer(vocabulary, reason = "owns the vocabulary boundary declared above")
 )]
 
-use std::{collections::BTreeSet, time::Duration};
+use std::collections::BTreeSet;
 
-use error_stack::Report;
-use meticulous::ResultExt as _;
+pub use nervix_connector_postgres_declarations::{POSTGRES_DRIVER_URL, PostgresSslMode};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
-use strum::VariantNames as _;
-use url::Url;
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DeadlineKey, DeclaredBounds, DeclaredBuffer,
-        DeclaredWait, OmittedDeadline, WaitBound,
+        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
+        OmittedDeadline, WaitBound,
     },
-    config_schema::{DriverUrl, OwnedQueryOption},
     configured_client::configured_client,
     entity_union::connector_emitters,
 };
 use crate::{
-    ByteSizeUnit, ClientConfigSchemaError, ClientName, ConnectorKind, ConnectorOutcome,
+    ByteSizeUnit, ClientConfigKey, ClientName, ConnectorKind, ConnectorOutcome,
     EmitterBatchLegality, EmitterBodyForm, EmitterClientReference, EmitterDeclaration,
     EmitterEntityBody, EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind,
     EmitterValueMapping, EmitterValueMappings, ExternalCodeDeclaration, ExternalOutcomeDeclaration,
@@ -43,102 +39,7 @@ use crate::{
     StoreEncodings, StorePrecision, StoreScalar,
 };
 
-configured_client!(Postgres: pooled, config CLIENT_CONFIG, CreateClientPostgres => PostgresConfigEntry);
-
-/// The client key that holds the connection URL.
-pub const POSTGRES_ADDRESS_KEY: &str = "addr";
-
-/// The PostgreSQL client address and the parts Nervix validates before invoking the driver.
-pub const POSTGRES_DRIVER_URL: DriverUrl = DriverUrl {
-    schemes: &["postgres", "postgresql"],
-    owned: &[PostgresSslMode::QUERY_OPTION],
-};
-
-/// How long one pool checkout may take, in milliseconds, where a client leaves
-/// `pool_acquire_timeout_ms` out. The client schema holds this default as `CONFIG` text and the
-/// declared wait holds it as a duration, so both expand this one literal.
-macro_rules! default_pool_acquire_timeout_ms {
-    () => {
-        30000
-    };
-}
-
-/// How long one pool checkout may take where a client leaves `pool_acquire_timeout_ms` out, as the
-/// declared wait holds it: the same one literal the client schema publishes as `CONFIG` text.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "Database Client Pools publishes 30 seconds where a Postgres client leaves \
-                  pool_acquire_timeout_ms out, and the key is how a client changes it"
-    )
-)]
-const DEFAULT_POOL_ACQUIRE_TIMEOUT: Duration =
-    Duration::from_millis(default_pool_acquire_timeout_ms!());
-
-/// The current keys this connector reads, shared by validation, completion and inspection.
-///
-/// Nervix owns the address's scheme and its `sslmode`; the driver reads every other query option,
-/// and its offline parser checks them before a client is committed. TLS files configure only the
-/// verifying policy. The pool keys belong to Nervix because the right values depend on the database
-/// and whatever stands in front of it, which differ per client.
-const CLIENT_CONFIG: crate::ClientConfigSchema = {
-    use crate::{ClientConfigKey as K, ClientConfigSchema, ClientConfigValue as V};
-    const OPTION: &str = PostgresSslMode::QUERY_OPTION.name;
-    const VERIFY_FULL: &str = PostgresSslMode::VERIFY_FULL;
-    ClientConfigSchema::new(
-        &[
-            K::required(POSTGRES_ADDRESS_KEY, V::DriverUrl(POSTGRES_DRIVER_URL)),
-            K::defaulted(
-                "pool_acquire_timeout_ms",
-                V::Milliseconds,
-                concat!(default_pool_acquire_timeout_ms!()),
-            ),
-            K::defaulted("pool_idle_timeout_ms", V::Milliseconds, "600000"),
-            K::defaulted("pool_max_lifetime_ms", V::Milliseconds, "1800000"),
-            K::defaulted("pool_test_before_acquire", V::Boolean, "true"),
-            K::TIMEOUT,
-            K::TLS_CA.only_for_query(POSTGRES_ADDRESS_KEY, OPTION, VERIFY_FULL),
-            K::TLS_CERT.only_for_query(POSTGRES_ADDRESS_KEY, OPTION, VERIFY_FULL),
-            K::TLS_KEY.only_for_query(POSTGRES_ADDRESS_KEY, OPTION, VERIFY_FULL),
-        ],
-        &[],
-        &[],
-    )
-};
-
-/// The TLS policy a Postgres address selects with its `sslmode` query option, which Nervix owns:
-/// there is no opportunistic fallback and no encrypted connection without peer verification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumString, strum::VariantNames)]
-#[strum(serialize_all = "kebab-case")]
-pub enum PostgresSslMode {
-    /// An unencrypted connection.
-    Disable,
-    /// TLS with certificate-chain and hostname verification, the one policy TLS files configure.
-    VerifyFull,
-}
-
-impl PostgresSslMode {
-    /// The `sslmode` query option, which the driver also reads as `ssl-mode`.
-    pub const QUERY_OPTION: OwnedQueryOption = OwnedQueryOption {
-        name: "sslmode",
-        aliases: &["ssl-mode"],
-        choices: Self::VARIANTS,
-    };
-
-    /// How the option spells the verifying policy, which the client schema holds TLS files to.
-    /// The schema's constructor refuses at compile time a spelling the option does not offer.
-    pub const VERIFY_FULL: &'static str = "verify-full";
-
-    /// The policy `address` selects, read through the declared option as validation reads it.
-    pub fn of_address(address: &Url) -> Result<Self, Report<ClientConfigSchemaError>> {
-        let spelling = Self::QUERY_OPTION.value_in(POSTGRES_ADDRESS_KEY, address)?;
-        let mode = spelling
-            .parse()
-            .assured("the option offers exactly this policy's variant names");
-        Ok(mode)
-    }
-}
+configured_client!(Postgres: pooled, CreateClientPostgres => PostgresConfigEntry);
 
 pub type PostgresValueMapping = EmitterValueMapping;
 
@@ -306,14 +207,16 @@ const POSTGRES_BOUNDS: DeclaredBounds = DeclaredBounds {
             wait: "name resolution, connection, TLS, authentication and the borrow test after a \
                    pool place is granted",
             bound: WaitBound::Key {
-                key: DeadlineKey::PoolAcquireTimeout,
-                omitted: OmittedDeadline::Default(DEFAULT_POOL_ACQUIRE_TIMEOUT),
+                key: ClientConfigKey::POOL_ACQUIRE_TIMEOUT,
+                omitted: OmittedDeadline::Default(
+                    nervix_connector_postgres_declarations::DEFAULT_POOL_ACQUIRE_TIMEOUT,
+                ),
             },
         },
         DeclaredWait {
             wait: "each catalog query and each insert",
             bound: WaitBound::Key {
-                key: DeadlineKey::Timeout,
+                key: ClientConfigKey::TIMEOUT,
                 omitted: OmittedDeadline::Unbounded,
             },
         },
@@ -461,7 +364,6 @@ impl EmitterDeclaration for PostgresTableEmitter {
             ]),
         }],
         envelope: &[],
-        properties: &[],
         external_code: Some(POSTGRES_SQLSTATE_CODES),
         bounds: POSTGRES_BOUNDS,
     };

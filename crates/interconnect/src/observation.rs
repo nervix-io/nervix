@@ -172,7 +172,7 @@ impl ConnectionFailureReason {
             | TransportError::RelayBoundsRefused(_)
             | TransportError::RelayRowDescriptions { .. }
             | TransportError::BulkReceiveWindowRefused { .. } => Self::Capacity,
-            TransportError::ShuttingDown => Self::Closed,
+            TransportError::ShuttingDown | TransportError::Undeliverable { .. } => Self::Closed,
             TransportError::RefusedByPeer { .. } | TransportError::IncompatiblePeer { .. } => {
                 Self::Prerequisite
             }
@@ -210,7 +210,12 @@ impl StreamResetReason {
                     Self::Peer
                 }
             }
-            TransportError::ShuttingDown => Self::Shutdown,
+            TransportError::ShuttingDown
+            | TransportError::Undeliverable {
+                end: crate::RetryEnd::TransportStopped,
+                ..
+            } => Self::Shutdown,
+            TransportError::Undeliverable { .. } => Self::Peer,
             TransportError::RelayAckTiming
             | TransportError::Encode(_)
             | TransportError::Decode(_)

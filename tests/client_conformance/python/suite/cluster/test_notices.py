@@ -113,9 +113,9 @@ def test_a_failed_row_reaches_the_session_as_a_runtime_notice_with_its_class_and
         # The junction failed the row, and its logged the failure and refused
         # the row's acknowledgement, so the batch failed processing.
         outcome = producer.rejoin(submission, cancel=deadline())
-        assert outcome.result == nx.SubmissionResult.PROCESSING_FAILED
-        assert outcome.failure == nx.ProcessingFailure.REJECTED
-        assert outcome.message
+        assert outcome.result == nx.SubmissionResult.ROW_OUTCOMES
+        assert [(row.row, row.result) for row in outcome.incomplete] == [(0, nx.SubmissionRowResult.REJECTED)]
+        assert outcome.incomplete[0].message
     log: list[str] = []
     # ANCHOR: read_notice
     cancel = nx.Cancel(deadline=120)
@@ -143,8 +143,8 @@ def test_a_record_too_large_for_its_destination_is_a_destination_limit_notice(
     ) as producer:
         submission = producer.submit(build(producer.schema, [Row(302)]), cancel=deadline())
         outcome = producer.rejoin(submission, cancel=deadline())
-        assert outcome.result == nx.SubmissionResult.PROCESSING_FAILED
-        assert outcome.failure == nx.ProcessingFailure.REJECTED
+        assert outcome.result == nx.SubmissionResult.ROW_OUTCOMES
+        assert [(row.row, row.result) for row in outcome.incomplete] == [(0, nx.SubmissionRowResult.REJECTED)]
     cancel = deadline()
     notice = session.next_notice(cancel=cancel)
     while notice.error_node != emitter:

@@ -36,6 +36,7 @@ error-stack = { workspace = true }
 httpdate = { workspace = true }
 humantime = { workspace = true }
 meticulous = { workspace = true }
+nervix-connector-declarations = { workspace = true }
 nervix-crypto = { workspace = true }
 nervix-dns = { workspace = true }
 nervix-execution = { workspace = true }

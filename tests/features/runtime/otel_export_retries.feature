@@ -64,7 +64,7 @@ Feature: OTEL Export requests through unknown outcomes and refusals
       };
       CREATE OTEL LOGS EMITTER retried_logs FROM events
         TO otel_main
-          MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s VALUES { 'time' = now(), 'body' = input.body }
+          MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s VALUES { time = now(), body = input.body }
           ATTRIBUTES { 'event.seq' = input.seq }
           RESOURCE { 'service.name' = 'nervix-cucumber' }
           SCOPE 'retry-test' VERSION '1.0' BATCH MAX MESSAGES 2 MAX SIZE 1KiB
@@ -174,7 +174,7 @@ Feature: OTEL Export requests through unknown outcomes and refusals
       };
       CREATE OTEL LOGS EMITTER otlp_logs FROM events
         TO otel_main MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
-          VALUES { 'time' = now(), 'body' = input.body }
+          VALUES { time = now(), body = input.body }
           BATCH MAX MESSAGES 1 MAX SIZE 1KiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON ANY ERROR SEND TO export_failures
@@ -280,15 +280,15 @@ Feature: OTEL Export requests through unknown outcomes and refusals
     # The refusal carries the status code of the transport in use: gRPC INVALID_ARGUMENT is 3, and
     # an HTTP refusal is 400 Bad Request.
     Examples:
-      | cluster_size | protocol      | signal  | metric                                                                     | values                                                                                                                                                                                   | external_code |
-      | 1            | grpc          | TRACES  |                                                                            | 'trace_id' = '0123456789abcdef0123456789abcdef', 'span_id' = '0123456789abcdef', 'name' = 'refused', 'kind' = 'INTERNAL', 'start_time' = now(), 'end_time' = now(), 'status_code' = 'OK' | 3             |
-      | 3            | grpc          | TRACES  |                                                                            | 'trace_id' = '0123456789abcdef0123456789abcdef', 'span_id' = '0123456789abcdef', 'name' = 'refused', 'kind' = 'INTERNAL', 'start_time' = now(), 'end_time' = now(), 'status_code' = 'OK' | 3             |
-      | 1            | http/protobuf | TRACES  |                                                                            | 'trace_id' = '0123456789abcdef0123456789abcdef', 'span_id' = '0123456789abcdef', 'name' = 'refused', 'kind' = 'INTERNAL', 'start_time' = now(), 'end_time' = now(), 'status_code' = 'OK' | 400           |
-      | 3            | http/protobuf | TRACES  |                                                                            | 'trace_id' = '0123456789abcdef0123456789abcdef', 'span_id' = '0123456789abcdef', 'name' = 'refused', 'kind' = 'INTERNAL', 'start_time' = now(), 'end_time' = now(), 'status_code' = 'OK' | 400           |
-      | 1            | grpc          | METRICS | METRIC 'nervix.test.refused' UNIT '1' DESCRIPTION 'Cucumber refusal' GAUGE | 'time' = now(), 'value' = input.seq                                                                                                                                                      | 3             |
-      | 3            | grpc          | METRICS | METRIC 'nervix.test.refused' UNIT '1' DESCRIPTION 'Cucumber refusal' GAUGE | 'time' = now(), 'value' = input.seq                                                                                                                                                      | 3             |
-      | 1            | http/protobuf | METRICS | METRIC 'nervix.test.refused' UNIT '1' DESCRIPTION 'Cucumber refusal' GAUGE | 'time' = now(), 'value' = input.seq                                                                                                                                                      | 400           |
-      | 3            | http/protobuf | METRICS | METRIC 'nervix.test.refused' UNIT '1' DESCRIPTION 'Cucumber refusal' GAUGE | 'time' = now(), 'value' = input.seq                                                                                                                                                      | 400           |
+      | cluster_size | protocol      | signal  | metric                                                                     | values                                                                                                                                                                     | external_code |
+      | 1            | grpc          | TRACES  |                                                                            | trace_id = '0123456789abcdef0123456789abcdef', span_id = '0123456789abcdef', name = 'refused', kind = 'INTERNAL', start_time = now(), end_time = now(), status_code = 'OK' | 3             |
+      | 3            | grpc          | TRACES  |                                                                            | trace_id = '0123456789abcdef0123456789abcdef', span_id = '0123456789abcdef', name = 'refused', kind = 'INTERNAL', start_time = now(), end_time = now(), status_code = 'OK' | 3             |
+      | 1            | http/protobuf | TRACES  |                                                                            | trace_id = '0123456789abcdef0123456789abcdef', span_id = '0123456789abcdef', name = 'refused', kind = 'INTERNAL', start_time = now(), end_time = now(), status_code = 'OK' | 400           |
+      | 3            | http/protobuf | TRACES  |                                                                            | trace_id = '0123456789abcdef0123456789abcdef', span_id = '0123456789abcdef', name = 'refused', kind = 'INTERNAL', start_time = now(), end_time = now(), status_code = 'OK' | 400           |
+      | 1            | grpc          | METRICS | METRIC 'nervix.test.refused' UNIT '1' DESCRIPTION 'Cucumber refusal' GAUGE | time = now(), value = input.seq                                                                                                                                            | 3             |
+      | 3            | grpc          | METRICS | METRIC 'nervix.test.refused' UNIT '1' DESCRIPTION 'Cucumber refusal' GAUGE | time = now(), value = input.seq                                                                                                                                            | 3             |
+      | 1            | http/protobuf | METRICS | METRIC 'nervix.test.refused' UNIT '1' DESCRIPTION 'Cucumber refusal' GAUGE | time = now(), value = input.seq                                                                                                                                            | 400           |
+      | 3            | http/protobuf | METRICS | METRIC 'nervix.test.refused' UNIT '1' DESCRIPTION 'Cucumber refusal' GAUGE | time = now(), value = input.seq                                                                                                                                            | 400           |
 
   @otel_export_retries
   Scenario Outline: An OTEL <signal> Export request of ten records the receiver refuses as a whole rejects only the record it refuses alone, over <protocol> on <cluster_size> nodes
@@ -386,15 +386,15 @@ Feature: OTEL Export requests through unknown outcomes and refusals
     # The refusals carry the status code of the transport in use: gRPC INVALID_ARGUMENT is 3, and
     # an HTTP refusal is 400 Bad Request.
     Examples:
-      | cluster_size | protocol      | signal  | metric                                                                        | values                                                                                                                                                                                    | external_code |
-      | 1            | grpc          | LOGS    |                                                                               | 'time' = now(), 'body' = 'isolated'                                                                                                                                                       | 3             |
-      | 3            | grpc          | LOGS    |                                                                               | 'time' = now(), 'body' = 'isolated'                                                                                                                                                       | 3             |
-      | 1            | http/protobuf | LOGS    |                                                                               | 'time' = now(), 'body' = 'isolated'                                                                                                                                                       | 400           |
-      | 3            | http/protobuf | LOGS    |                                                                               | 'time' = now(), 'body' = 'isolated'                                                                                                                                                       | 400           |
-      | 1            | grpc          | TRACES  |                                                                               | 'trace_id' = '0123456789abcdef0123456789abcdef', 'span_id' = '0123456789abcdef', 'name' = 'isolated', 'kind' = 'INTERNAL', 'start_time' = now(), 'end_time' = now(), 'status_code' = 'OK' | 3             |
-      | 3            | http/protobuf | TRACES  |                                                                               | 'trace_id' = '0123456789abcdef0123456789abcdef', 'span_id' = '0123456789abcdef', 'name' = 'isolated', 'kind' = 'INTERNAL', 'start_time' = now(), 'end_time' = now(), 'status_code' = 'OK' | 400           |
-      | 1            | http/protobuf | METRICS | METRIC 'nervix.test.isolated' UNIT '1' DESCRIPTION 'Cucumber isolation' GAUGE | 'time' = now(), 'value' = input.seq                                                                                                                                                       | 400           |
-      | 3            | grpc          | METRICS | METRIC 'nervix.test.isolated' UNIT '1' DESCRIPTION 'Cucumber isolation' GAUGE | 'time' = now(), 'value' = input.seq                                                                                                                                                       | 3             |
+      | cluster_size | protocol      | signal  | metric                                                                        | values                                                                                                                                                                      | external_code |
+      | 1            | grpc          | LOGS    |                                                                               | time = now(), body = 'isolated'                                                                                                                                             | 3             |
+      | 3            | grpc          | LOGS    |                                                                               | time = now(), body = 'isolated'                                                                                                                                             | 3             |
+      | 1            | http/protobuf | LOGS    |                                                                               | time = now(), body = 'isolated'                                                                                                                                             | 400           |
+      | 3            | http/protobuf | LOGS    |                                                                               | time = now(), body = 'isolated'                                                                                                                                             | 400           |
+      | 1            | grpc          | TRACES  |                                                                               | trace_id = '0123456789abcdef0123456789abcdef', span_id = '0123456789abcdef', name = 'isolated', kind = 'INTERNAL', start_time = now(), end_time = now(), status_code = 'OK' | 3             |
+      | 3            | http/protobuf | TRACES  |                                                                               | trace_id = '0123456789abcdef0123456789abcdef', span_id = '0123456789abcdef', name = 'isolated', kind = 'INTERNAL', start_time = now(), end_time = now(), status_code = 'OK' | 400           |
+      | 1            | http/protobuf | METRICS | METRIC 'nervix.test.isolated' UNIT '1' DESCRIPTION 'Cucumber isolation' GAUGE | time = now(), value = input.seq                                                                                                                                             | 400           |
+      | 3            | grpc          | METRICS | METRIC 'nervix.test.isolated' UNIT '1' DESCRIPTION 'Cucumber isolation' GAUGE | time = now(), value = input.seq                                                                                                                                             | 3             |
 
   @otel_export_retries
   Scenario Outline: An OTEL receiver that refuses the client's credentials leaves the emitter misconfigured until it takes them, over <protocol> on <cluster_size> nodes
@@ -436,7 +436,7 @@ Feature: OTEL Export requests through unknown outcomes and refusals
       };
       CREATE OTEL LOGS EMITTER authenticated_logs FROM events
         TO otel_main
-          MODE ACK RETRY POLICY BACKOFF 1s MAX 1s VALUES { 'time' = now(), 'body' = input.body }
+          MODE ACK RETRY POLICY BACKOFF 1s MAX 1s VALUES { time = now(), body = input.body }
           RESOURCE { 'service.name' = 'nervix-cucumber' }
         BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE
         ON ANY ERROR SEND TO failed_events
@@ -507,7 +507,7 @@ Feature: OTEL Export requests through unknown outcomes and refusals
       };
       CREATE OTEL LOGS EMITTER bounded_logs FROM events
         TO otel_main
-          MODE ACK RETRY POLICY BACKOFF 1s MAX 1s VALUES { 'time' = now(), 'body' = 'bounded' }
+          MODE ACK RETRY POLICY BACKOFF 1s MAX 1s VALUES { time = now(), body = 'bounded' }
           RESOURCE { 'service.name' = 'nervix-cucumber' }
           BATCH MAX MESSAGES 10 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
@@ -585,7 +585,7 @@ Feature: OTEL Export requests through unknown outcomes and refusals
       };
       CREATE OTEL LOGS EMITTER large_logs FROM events
         TO otel_main
-          MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s VALUES { 'time' = now(), 'body' = 'large' }
+          MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s VALUES { time = now(), body = 'large' }
           RESOURCE { 'service.name' = 'nervix-cucumber' }
         BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejected_events
@@ -671,15 +671,15 @@ Feature: OTEL Export requests through unknown outcomes and refusals
     And OTLP receiver "collector" has captured exactly 2 export requests
 
     Examples:
-      | cluster_size | protocol      | signal  | metric                                    | values                                                                                                                                                           |
-      | 1            | grpc          | TRACES  |                                           | 'trace_id' = '0123456789abcdef0123456789abcdef', 'span_id' = '0123456789abcdef', 'name' = 'retry', 'kind' = 'INTERNAL', 'start_time' = now(), 'end_time' = now() |
-      | 3            | grpc          | TRACES  |                                           | 'trace_id' = '0123456789abcdef0123456789abcdef', 'span_id' = '0123456789abcdef', 'name' = 'retry', 'kind' = 'INTERNAL', 'start_time' = now(), 'end_time' = now() |
-      | 1            | http/protobuf | TRACES  |                                           | 'trace_id' = '0123456789abcdef0123456789abcdef', 'span_id' = '0123456789abcdef', 'name' = 'retry', 'kind' = 'INTERNAL', 'start_time' = now(), 'end_time' = now() |
-      | 3            | http/protobuf | TRACES  |                                           | 'trace_id' = '0123456789abcdef0123456789abcdef', 'span_id' = '0123456789abcdef', 'name' = 'retry', 'kind' = 'INTERNAL', 'start_time' = now(), 'end_time' = now() |
-      | 1            | grpc          | METRICS | METRIC 'nervix.test.retry' UNIT '1' GAUGE | 'time' = now(), 'value' = input.seq                                                                                                                              |
-      | 3            | grpc          | METRICS | METRIC 'nervix.test.retry' UNIT '1' GAUGE | 'time' = now(), 'value' = input.seq                                                                                                                              |
-      | 1            | http/protobuf | METRICS | METRIC 'nervix.test.retry' UNIT '1' GAUGE | 'time' = now(), 'value' = input.seq                                                                                                                              |
-      | 3            | http/protobuf | METRICS | METRIC 'nervix.test.retry' UNIT '1' GAUGE | 'time' = now(), 'value' = input.seq                                                                                                                              |
+      | cluster_size | protocol      | signal  | metric                                    | values                                                                                                                                               |
+      | 1            | grpc          | TRACES  |                                           | trace_id = '0123456789abcdef0123456789abcdef', span_id = '0123456789abcdef', name = 'retry', kind = 'INTERNAL', start_time = now(), end_time = now() |
+      | 3            | grpc          | TRACES  |                                           | trace_id = '0123456789abcdef0123456789abcdef', span_id = '0123456789abcdef', name = 'retry', kind = 'INTERNAL', start_time = now(), end_time = now() |
+      | 1            | http/protobuf | TRACES  |                                           | trace_id = '0123456789abcdef0123456789abcdef', span_id = '0123456789abcdef', name = 'retry', kind = 'INTERNAL', start_time = now(), end_time = now() |
+      | 3            | http/protobuf | TRACES  |                                           | trace_id = '0123456789abcdef0123456789abcdef', span_id = '0123456789abcdef', name = 'retry', kind = 'INTERNAL', start_time = now(), end_time = now() |
+      | 1            | grpc          | METRICS | METRIC 'nervix.test.retry' UNIT '1' GAUGE | time = now(), value = input.seq                                                                                                                      |
+      | 3            | grpc          | METRICS | METRIC 'nervix.test.retry' UNIT '1' GAUGE | time = now(), value = input.seq                                                                                                                      |
+      | 1            | http/protobuf | METRICS | METRIC 'nervix.test.retry' UNIT '1' GAUGE | time = now(), value = input.seq                                                                                                                      |
+      | 3            | http/protobuf | METRICS | METRIC 'nervix.test.retry' UNIT '1' GAUGE | time = now(), value = input.seq                                                                                                                      |
 
   @otel_export_retries
   Scenario Outline: An OTEL Export request that timed out is sent again byte for byte
@@ -718,7 +718,7 @@ Feature: OTEL Export requests through unknown outcomes and refusals
       };
       CREATE OTEL LOGS EMITTER timed_out_logs FROM events
         TO otel_main
-          MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s VALUES { 'time' = now(), 'body' = input.body }
+          MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s VALUES { time = now(), body = input.body }
           RESOURCE { 'service.name' = 'nervix-cucumber' }
           SCOPE 'timeout-test' VERSION '1.0' BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       START;
@@ -777,7 +777,7 @@ Feature: OTEL Export requests through unknown outcomes and refusals
       };
       CREATE OTEL LOGS EMITTER hinted_logs FROM events
         TO otel_main
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 3s VALUES { 'time' = now(), 'body' = input.body }
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 3s VALUES { time = now(), body = input.body }
           RESOURCE { 'service.name' = 'nervix-cucumber' }
           BATCH MAX MESSAGES 1 MAX SIZE 1KiB
         FLUSH IMMEDIATE;
@@ -832,7 +832,7 @@ Feature: OTEL Export requests through unknown outcomes and refusals
       };
       CREATE OTEL LOGS EMITTER hinted_logs FROM events
         TO otel_main
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 15s VALUES { 'time' = now(), 'body' = input.body }
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 15s VALUES { time = now(), body = input.body }
           RESOURCE { 'service.name' = 'nervix-cucumber' }
           BATCH MAX MESSAGES 1 MAX SIZE 1KiB
         FLUSH IMMEDIATE;

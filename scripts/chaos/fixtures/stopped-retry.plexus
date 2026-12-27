@@ -1,0 +1,51 @@
+BEGIN;
+
+CREATE SCHEMA chaos_stop_retry_record (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  content STRING
+);
+
+CREATE WIRE JSON SCHEMA chaos_stop_retry_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING
+);
+
+CREATE WIRE JSON CODEC chaos_stop_retry_json
+  FROM WIRE SCHEMA chaos_stop_retry_wire
+  TO SCHEMA chaos_stop_retry_record;
+
+CREATE RELAY chaos_stop_retry_records SCHEMA chaos_stop_retry_record UNPARAMETRIZED CAPACITY 64;
+
+CREATE KAFKA CLIENT chaos_stop_retry_origin
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  };
+
+CREATE HTTP CLIENT chaos_stop_retry_destination
+  CONFIG {
+    'endpoint' = 'http://retry-destination:8080',
+    'timeout_ms' = '5000'
+  };
+
+CREATE KAFKA TOPIC INGESTOR chaos_stop_retry_source
+  FROM chaos_stop_retry_origin TOPIC 'chaos_stop_retry_input' OFFSET BY CONSUMER GROUP 'chaos_stop_retry' START AT EARLIEST MODE ACK PARALLEL MAX 64 BATCH TIMEOUT 1s ACK TIMEOUT 1h RETRY POLICY BACKOFF 200ms MAX 1s ON QUIESCE SUSPEND
+  DECODE USING chaos_stop_retry_json
+  TO chaos_stop_retry_records
+    INHERIT ALL
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE;
+
+CREATE HTTP REQUEST EMITTER chaos_stop_retry_publisher
+  FROM chaos_stop_retry_records
+  ATTACHED
+  TO chaos_stop_retry_destination METHOD 'POST' PATH '/events' ON RESPONSE 2xx OK ON RESPONSE 403 MISCONFIGURED ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY ON RESPONSE 413 REFUSED AS DESTINATION LIMIT ON RESPONSE ANY REFUSED
+    MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms
+    ENCODE USING chaos_stop_retry_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;

@@ -56,8 +56,8 @@ async fn report_of_dispatched_input(
             template: &template,
             domain_clock,
             course: &course_that_runs_on(),
-            told_to_end: &CancellationToken::new(),
             stop: &stop,
+            tenure: &staying_unit(),
         },
         instances,
         input_relay,
@@ -123,6 +123,7 @@ async fn processor_input_for_a_branch_task_that_stopped_fails_as_an_internal_err
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_copy: None,
             claimed: None,
+            claimed_copy: None,
         }),
     );
 

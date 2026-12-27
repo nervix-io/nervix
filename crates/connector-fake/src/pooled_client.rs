@@ -10,7 +10,9 @@
 use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
-use nervix_connector::{PooledClient, PooledClientHost, PooledClientWaits};
+use nervix_connector::{
+    ConnectorDeclarations, ConnectorDefinedNames, PooledClient, PooledClientHost, PooledClientWaits,
+};
 use nervix_models::{ClientConfigEntry, ClientPoolBounds, ConnectorKind};
 use nervix_primitives::{
     sync::{Arc, blocking::Mutex},
@@ -74,6 +76,10 @@ pub struct FakePooledClient {
     pub opening: FakePooledClientOpening,
 }
 
+impl ConnectorDeclarations for FakePooledClient {
+    const DEFINED_NAMES: ConnectorDefinedNames = nervix_models::defined_names(Self::CONNECTOR);
+}
+
 #[async_trait]
 impl PooledClient for FakePooledClient {
     const CONNECTOR: ConnectorKind = ConnectorKind::Postgres;
@@ -95,6 +101,10 @@ impl PooledClient for FakePooledClient {
 #[derive(Debug)]
 pub struct OtherFakePooledClient {
     pub opening: FakePooledClientOpening,
+}
+
+impl ConnectorDeclarations for OtherFakePooledClient {
+    const DEFINED_NAMES: ConnectorDefinedNames = nervix_models::defined_names(Self::CONNECTOR);
 }
 
 #[async_trait]

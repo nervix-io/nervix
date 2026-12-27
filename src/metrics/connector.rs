@@ -17,7 +17,14 @@ use meticulous::ResultExt as _;
 use nervix_models::{
     ClusterNodeName, DomainName, DomainNodeRef, EmitterEntityKind, EmitterName, ModelKind, Unit,
 };
-use nervix_primitives::{collections::DashMap, sync::Arc, time::Instant};
+use nervix_primitives::{
+    collections::DashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
 use prometheus::{
     Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, Opts, Registry,
 };
@@ -205,7 +212,10 @@ impl ConnectorInteractionMetrics {
                         selector: EmitterInteractions::selector(&values),
                         payloads: self.payloads.emitter(&values),
                         outcomes: self.outcomes.emitter(&values),
-                        events: self.events.emitter(&values, kind.capabilities().events),
+                        events: self.events.emitter(
+                            &values,
+                            nervix_models::EmitterEntityCapabilities::of(kind).events,
+                        ),
                         publish: OperationMetrics::register(
                             self,
                             &values,
@@ -216,6 +226,13 @@ impl ConnectorInteractionMetrics {
                             &values,
                             EmitterAttemptOperation::Commit,
                         ),
+                        exposition_series: matches!(
+                            kind,
+                            EmitterEntityKind::Prometheus(
+                                nervix_models::PrometheusEmitterEntity::Exposition
+                            )
+                        )
+                        .then(ExpositionSeries::default),
                     }),
                 };
                 entry.insert(metrics.clone());
@@ -289,6 +306,12 @@ pub(crate) struct EmitterInteractionMetrics {
     series: Arc<EmitterInteractions>,
 }
 
+#[derive(Debug, Default)]
+struct ExpositionSeries {
+    active: AtomicU64,
+    max_series: AtomicU64,
+}
+
 #[derive(Debug)]
 struct EmitterInteractions {
     selector: String,
@@ -297,6 +320,7 @@ struct EmitterInteractions {
     payloads: payloads::PayloadMetrics,
     outcomes: outcomes::OutcomeMetrics,
     events: events::EventMetrics,
+    exposition_series: Option<ExpositionSeries>,
 }
 
 impl EmitterInteractions {
@@ -363,6 +387,20 @@ impl EmitterInteractionMetrics {
     #[cfg_attr(
         nervix_lint,
         nervix::context(
+            recurring,
+            reason = "updates retained atomic exposition series counters without resolving labels"
+        )
+    )]
+    pub(crate) fn record_exposition_series(&self, active: u64, max_series: std::num::NonZeroU64) {
+        if let Some(series) = &self.series.exposition_series {
+            series.max_series.store(max_series.get(), Ordering::Relaxed);
+            series.active.store(active, Ordering::Release);
+        }
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
             observer,
             reason = "renders retained atomic counters and Prometheus histogram samples for \
                       DESCRIBE"
@@ -387,6 +425,16 @@ impl EmitterInteractionMetrics {
             &self.series.selector,
             &mut lines,
         );
+        if let Some(series) = &self.series.exposition_series {
+            let active = series.active.load(Ordering::Acquire);
+            let max_series = series.max_series.load(Ordering::Relaxed);
+            if max_series > 0 {
+                lines.push(format!(
+                    "exposition_series: {active}/{max_series} {{{}}}",
+                    self.series.selector
+                ));
+            }
+        }
         lines
     }
 }

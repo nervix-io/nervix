@@ -57,8 +57,12 @@ use aws_smithy_http_client::{
 use error_stack::{Context, Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_connector::{
-    ConfiguredDeadline, DeadlineElapsed, TlsClientConfigError, TlsFile, client_config_value,
-    client_tls_paths, optional_client_config_value,
+    ClientConfigKey, ClientConfigReader, ClientConfigReaderExt as _, ConfiguredDeadline,
+    DeadlineElapsed, TlsClientConfigError, TlsFile, client_tls_paths,
+};
+use nervix_connector_sqs_declarations::{
+    ACCESS_KEY_ID, ENDPOINT, REGION, SECRET_ACCESS_KEY, SESSION_TOKEN, SqsDeclarations, TIMEOUT,
+    TLS_CA,
 };
 use nervix_dns::{DnsLookupError, DnsResolver};
 use nervix_models::ClientConfigEntry;
@@ -66,9 +70,6 @@ use rustls::RootCertStore;
 use thiserror::Error;
 
 use crate::queue::{SQS, answer::SqsAnswer};
-
-/// The key that names a client's CA file.
-const TLS_CA_FILE: &str = "tls_ca_file";
 
 /// A key of an SQS client whose value its connections cannot use. The cause beneath says why.
 #[derive(Debug, Error)]
@@ -91,14 +92,15 @@ impl SqsClientConfig {
     /// access key, the optional session token, `timeout_ms`, and the CA file it trusts, whose every
     /// certificate is parsed here.
     pub(crate) fn parse(config: &[ClientConfigEntry]) -> Result<Self, Report<InvalidSqsClientKey>> {
-        let endpoint = Self::required(config, "endpoint")?;
-        let region = Self::required(config, "region")?;
-        let access_key_id = Self::required(config, "access_key_id")?;
-        let secret_access_key = Self::required(config, "secret_access_key")?;
-        let session_token = optional_client_config_value(config, "session_token");
-        let timeout = ConfiguredDeadline::timeout(config)
-            .change_context(InvalidSqsClientKey { key: "timeout_ms" })?;
-        let trust = match client_tls_paths(config).ca_file {
+        let reader = ClientConfigReader::for_connector::<SqsDeclarations>(config);
+        let endpoint = Self::required(reader, &ENDPOINT)?;
+        let region = Self::required(reader, &REGION)?;
+        let access_key_id = Self::required(reader, &ACCESS_KEY_ID)?;
+        let secret_access_key = Self::required(reader, &SECRET_ACCESS_KEY)?;
+        let session_token = reader.optional(&SESSION_TOKEN);
+        let timeout = ConfiguredDeadline::timeout(reader)
+            .change_context(InvalidSqsClientKey { key: TIMEOUT.name })?;
+        let trust = match client_tls_paths(reader).ca_file {
             Some(ca_file) => SqsTrust::ca(ca_file)?,
             None => SqsTrust::Platform,
         };
@@ -119,10 +121,13 @@ impl SqsClientConfig {
     }
 
     fn required(
-        config: &[ClientConfigEntry],
-        key: &'static str,
+        reader: ClientConfigReader<'_>,
+        key: &ClientConfigKey,
     ) -> Result<String, Report<InvalidSqsClientKey>> {
-        client_config_value(config, key, SQS).change_context(InvalidSqsClientKey { key })
+        reader
+            .required_config(key)
+            .map(ToOwned::to_owned)
+            .change_context(InvalidSqsClientKey { key: key.name })
     }
 
     /// The client every request of this configuration travels over, whose every new connection
@@ -244,7 +249,7 @@ impl SqsTrust {
     /// Smithy would refuse fails the configuration instead. So does a file without a certificate: a
     /// client that trusts it alone could complete no handshake.
     pub(crate) fn ca(ca_file: PathBuf) -> Result<Self, Report<InvalidSqsClientKey>> {
-        let invalid = || InvalidSqsClientKey { key: TLS_CA_FILE };
+        let invalid = || InvalidSqsClientKey { key: TLS_CA.name };
         let ca =
             TlsFile::read(ca_file.clone(), "TLS CA certificate").change_context_lazy(invalid)?;
         let certificates = ca

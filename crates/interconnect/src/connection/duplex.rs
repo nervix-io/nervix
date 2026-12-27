@@ -336,7 +336,7 @@ impl FrameReader {
 
 /// Writes whole frames into one direction of a duplex stream.
 pub(super) struct FrameWriter {
-    stream: SendStream<Bytes>,
+    pub(super) stream: SendStream<Bytes>,
     send_progress: DuplexSendProgress,
 }
 
@@ -348,9 +348,9 @@ pub(super) struct OpeningFrameStream {
 }
 
 /// The two directions of a duplex stream the peer has accepted.
-struct OpenedDuplexStream {
-    writer: FrameWriter,
-    body: RecvStream,
+pub(super) struct OpenedDuplexStream {
+    pub(super) writer: FrameWriter,
+    pub(super) body: RecvStream,
 }
 
 impl FrameWriter {
@@ -587,6 +587,7 @@ impl DuplexSendProgress {
 pub struct DuplexCodec {
     executor: Executor,
     class: PoolClass,
+    frame_limit: u64,
 }
 
 /// One encoded message and the charge that covers its bytes for as long as they are held.
@@ -601,11 +602,12 @@ impl DuplexCodec {
         Self {
             executor: executor.clone(),
             class: M::CLASS,
+            frame_limit: M::frame_limit(executor),
         }
     }
 
-    /// Encodes one message of a stream, its opening, an item or an answer, within the class's
-    /// payload limit. A held permit or a full class holds the encoding back until a permit or room
+    /// Encodes one message of a stream, its opening, an item or an answer, within the stream's
+    /// frame limit. A held permit or a full class holds the encoding back until a permit or room
     /// frees, holding nothing of the class meanwhile; its owner ends the wait by dropping it, an
     /// initiator with its sender and a responder once the initiator resets the stream. An encoding
     /// that would grow past the limit fails instead of being sent.
@@ -613,8 +615,7 @@ impl DuplexCodec {
         &self,
         message: T,
     ) -> impl Future<Output = Result<EncodedMessage, Report<TransportError>>> + Send + use<T> {
-        let limit = self.class.payload_limit(&self.executor);
-        let encoding = message.encode_rkyv(self.executor.clone(), self.class, limit);
+        let encoding = message.encode_rkyv(self.executor.clone(), self.class, self.frame_limit);
         async move {
             let (bytes, charge) = encoding.await?;
             Ok(EncodedMessage { bytes, charge })
@@ -856,7 +857,7 @@ impl ClientConnection {
 
     /// Open one ordered bidirectional frame stream. Both directions stay open until their owner
     /// half-closes them, so an idle stream is a live stream, not a stalled request.
-    async fn open_duplex_raw(
+    pub(super) async fn open_duplex_raw(
         &self,
         state: &TransportState,
         path: &str,
@@ -943,7 +944,7 @@ impl TransportState {
             .connection
             .open_duplex_raw(self, DUPLEX_PATH, class, body, end_with_opening, deadline)
             .await?;
-        let frame_limit = class.payload_limit(&self.executor);
+        let frame_limit = M::frame_limit(&self.executor);
         let reader =
             FrameReader::open(&self.executor, class.memory_class(), frame_limit, body).await?;
         let hold = Arc::new(DuplexHold {

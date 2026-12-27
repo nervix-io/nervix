@@ -13,8 +13,9 @@
 use std::time::Duration;
 
 use meticulous::ResultExt as _;
+use nervix_connector_websockets_declarations::CLIENT_CONFIG;
 
-use super::config::{CLIENT_CONFIG, WebsocketsClientConfig, WebsocketsClientConfigError};
+use super::config::{WebsocketsClientConfig, WebsocketsClientConfigError};
 use crate::{ClientConfigEntry, ClientConfigSchemaError};
 
 fn config(entries: &[(&str, &str)]) -> Vec<ClientConfigEntry> {

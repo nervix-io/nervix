@@ -2,7 +2,8 @@
 Feature: A returned server takes over with the current list of branches
   A server that was out of reach for a while still knows the list of branches from before. When it
   takes a window over from another server, a branch that began while it was away goes on with its
-  rows, and a branch that ended meanwhile ends there too.
+  rows, and a branch that ended meanwhile ends there too. A state read there waits for the current
+  list instead of leaving such a branch out.
 
   Scenario: A branch that began while a server was away goes on when that server takes over
     # Expiration scans and snapshots an hour apart keep the partition's regular maintenance, which
@@ -283,6 +284,75 @@ Feature: A returned server takes over with the current list of branches
       single unit: applied, examined 2, changed 2, rows 2, in flight 0
       """
     And within "60s" client "reader" sees deduplicator "seen_payments" hold 0 rows
+
+  # node-3 holds the relay's records and node-1 keeps the list of branches. The two lose each other,
+  # and node-1 hears of no node by gossip any more, while node-2 still reaches both. So node-1
+  # begins the branch of "beta" without telling node-3, and node-2 brings node-3 its first record.
+  Scenario: A state read waits for the list that names the branch of a record its server keeps
+    Given the production sticky scheduler is configured
+    # The read waits for the list, and that must not use up its time.
+    And node-1 starts with state-inspection-read-timeout = 5m
+    And node-2 starts with state-inspection-read-timeout = 5m
+    And node-3 starts with state-inspection-read-timeout = 5m
+    And a 3 node nervix cluster is started
+    When leadership is transferred to node "node-2"
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE PLACEMENT steady_node DOMAIN WIDE PREFER NODES WHERE node.name = 'node-1';
+      CREATE SCHEMA payment (tenant STRING, sequence I64);
+      CREATE WIRE JSON SCHEMA payment_wire MODE STRICT (tenant string, sequence integer);
+      CREATE WIRE JSON CODEC payment_codec FROM WIRE SCHEMA payment_wire TO SCHEMA payment;
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY payments SCHEMA payment PARAMETRIZED BY tenants
+        WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE VHOST edge kept-record-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/payments';
+      CREATE HTTP ENDPOINT INGESTOR payments_in FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING payment_codec
+        TO payments INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE PLACEMENT payments_node FOR payments REQUIRE NODES WHERE node.name = 'node-3';
+      START;
+      """
+    Then within "60s" node "node-2" eventually reports status containing "kind=relay name=payments owner=node-3"
+    Given client "reader" is connected to node "node-2" with cluster seeds
+    When http payload is posted to node "node-2" with host "kept-record-{{test_id}}.example.com" path "/payments"
+      """
+      {"tenant":"alpha","sequence":1}
+      """
+    Then within "60s" node "node-2" eventually reports materialized state for relay "payments" containing
+      """
+      {"branch":{"tenant":"alpha"},"fields":{"tenant":"alpha","sequence":1}}
+      """
+    When application health probes from node "node-1" to node "node-3" fail
+    And application health probes from node "node-3" to node "node-1" fail
+    And gossip exchanges involving node "node-1" are blocked with a "0s" send delay
+    Then within "60s" node "node-1" omits node "node-3" from its live interconnect targets
+    And within "60s" node "node-3" omits node "node-1" from its live interconnect targets
+    And node "node-2" lists node "node-3" among its live interconnect targets
+    When http payload is posted to node "node-2" with host "kept-record-{{test_id}}.example.com" path "/payments"
+      """
+      {"tenant":"beta","sequence":2}
+      """
+    Then within "60s" node "node-2" eventually reports describe relay as "rows: 2"
+      """
+      DESCRIBE RELAY payments;
+      """
+    When client "reader" begins executing these Plexus commands in the background
+      """
+      SHOW RELAY payments MATERIALIZED STATE record FORMAT JSON;
+      """
+    Then the background Plexus execution is still running after "2s"
+    When gossip exchanges involving node "node-1" are restored
+    And application health probes from node "node-1" to node "node-3" are restored
+    And application health probes from node "node-3" to node "node-1" are restored
+    Then within "60s" the background Plexus execution reaches a successful outcome
+    And the last command output is a state table with exactly these rows in this order
+      | partition | branch.tenant | state.sequence |
+      | 0         | alpha         | 1              |
+      | 0         | beta          | 2              |
 
   # The rows a reorderer holds wait until the list names their branch, so that the rows of a branch
   # that ended never leave. An outdated list ends their branch in the same way.

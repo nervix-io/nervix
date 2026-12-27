@@ -128,13 +128,13 @@ Feature: Emitters name their connector and entity in the Plexus statement head
       """
 
     Examples:
-      | cluster_size | entity  | options                        | values                                                                                                                                  |
-      | 1            | LOGS    |                                | 'time' = input.event_ts, 'body' = input.body                                                                                            |
-      | 3            | LOGS    |                                | 'time' = input.event_ts, 'body' = input.body                                                                                            |
-      | 1            | TRACES  |                                | 'trace_id' = input.trace_id, 'span_id' = input.span_id, 'name' = input.body, 'start_time' = input.event_ts, 'end_time' = input.event_ts |
-      | 3            | TRACES  |                                | 'trace_id' = input.trace_id, 'span_id' = input.span_id, 'name' = input.body, 'start_time' = input.event_ts, 'end_time' = input.event_ts |
-      | 1            | METRICS | METRIC 'Orders' UNIT '1' GAUGE | 'time' = input.event_ts, 'value' = input.value                                                                                          |
-      | 3            | METRICS | METRIC 'Orders' UNIT '1' GAUGE | 'time' = input.event_ts, 'value' = input.value                                                                                          |
+      | cluster_size | entity  | options                        | values                                                                                                                        |
+      | 1            | LOGS    |                                | time = input.event_ts, body = input.body                                                                                      |
+      | 3            | LOGS    |                                | time = input.event_ts, body = input.body                                                                                      |
+      | 1            | TRACES  |                                | trace_id = input.trace_id, span_id = input.span_id, name = input.body, start_time = input.event_ts, end_time = input.event_ts |
+      | 3            | TRACES  |                                | trace_id = input.trace_id, span_id = input.span_id, name = input.body, start_time = input.event_ts, end_time = input.event_ts |
+      | 1            | METRICS | METRIC 'Orders' UNIT '1' GAUGE | time = input.event_ts, value = input.value                                                                                    |
+      | 3            | METRICS | METRIC 'Orders' UNIT '1' GAUGE | time = input.event_ts, value = input.value                                                                                    |
 
   @kinded_emitter_head
   Scenario Outline: Iceberg destinations resolve each declared storage client kind

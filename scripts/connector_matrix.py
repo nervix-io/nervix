@@ -181,7 +181,7 @@ def entity_rows(row, side, notes):
     else:
         headers = absent(notes, row, f"{side}_headers")
     rows = [("Reference", row["reference"]), ("Locator and validation rule", location),
-            ("Modes (complete bodies after MODE)", "\n".join(row["modes"])),
+            ("Modes (complete bodies after MODE)", "\n".join(row["modes"]) or "None (no MODE clause)"),
             ("Options in statement order", option_text(row["options"])), ("Headers", headers),
             ("Connector events", ", ".join(f"`{event}`" for event in row["events"]) or "None declared.")]
     if side == "ingest":
@@ -372,9 +372,12 @@ def region(text, name, content):
 
 def manual(row, side, notes):
     link = f"connector-capabilities.md#{identity(row['entity'])}-{side}"
-    choices = "Choose one complete mode from the table."
-    if side == "ingest":
-        choices += " Choose a compatible quiesce form and satisfy its option requirements."
+    if row["modes"]:
+        choices = "Choose one complete mode from the table."
+        if side == "ingest":
+            choices += " Choose a compatible quiesce form and satisfy its option requirements."
+    else:
+        choices = "This entity takes no MODE clause."
     return (f"```plexus,ignore\n{row['template']}\n```\n\n"
             f"Angle brackets and alternatives form a synopsis; option values shown are declared examples. {choices}\n\n"
             + table(entity_rows(row, side, notes))
@@ -386,14 +389,17 @@ def rate_limit_text(limit):
     if limit["class"] == "paced":
         return "Refused: the entity reads on its `EVERY` cadence."
     parts = []
-    for key, action in (("held", "holds its source in"),
-                        ("throttled", "raises THROTTLED in"),
-                        ("refused", "refuses RATE LIMIT in")):
+    for key, action in (("pause", "accepts `PAUSE` in"),
+                        ("skip", "accepts `SKIP` in"),
+                        ("refused", "refuses `RATE LIMIT` in")):
         if limit[key]:
             modes = ", ".join(f"`{mode}`" for mode in limit[key])
             parts.append(f"{action} {modes}")
     description = "; ".join(parts)
-    return description[0].upper() + description[1:] + "."
+    text = description[0].upper() + description[1:] + "."
+    if limit.get("pause_refusal"):
+        text += f" Refuses `PAUSE` elsewhere: {limit['pause_refusal']}."
+    return text
 
 
 def rate_limit_table(surface, explanations):
@@ -404,12 +410,12 @@ def rate_limit_table(surface, explanations):
     rows = []
     for row in surface["ingest"]:
         limit = row["rate_limit"]
-        held = ", ".join(f"`{mode}`" for mode in limit["held"]) or "None"
-        throttled = ", ".join(f"`{mode}`" for mode in limit["throttled"]) or "None"
+        pause = ", ".join(f"`{mode}`" for mode in limit["pause"]) or "Refused"
+        skip = ", ".join(f"`{mode}`" for mode in limit["skip"]) or "None"
         refused = ", ".join(f"`{mode}`" for mode in limit["refused"]) or "None"
-        rows.append((f"`{row['entity']}`", held, throttled, refused, explanations[limit["class"]]))
-    headers = ("Entity", "Budgets source reads in", "Uses ordinary read or submission window in",
-               "Refuses `RATE LIMIT` in", "Why")
+        reason = limit.get("pause_refusal") or explanations[limit["class"]]
+        rows.append((f"`{row['entity']}`", pause, skip, refused, reason))
+    headers = ("Entity", "`PAUSE` in", "`SKIP` in", "Refuses `RATE LIMIT` in", "Why / refusal reason")
     return table(rows, headers)
 
 

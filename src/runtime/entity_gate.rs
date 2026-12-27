@@ -24,9 +24,11 @@ use crate::runtime_drain_count::DrainCount;
 
 mod drain;
 mod move_relays;
+mod reset_gate;
 
 pub(in crate::runtime) use move_relays::NodeQuiesceInputs;
 use move_relays::{MoveRelays, QuiesceInputs};
+pub(in crate::runtime) use reset_gate::WasmStateResetGate;
 
 /// How the owner of a task it stops waits for that task. A task has no time limit of its own: only
 /// the operation that stops it has one, set by whoever started that operation, and the operation
@@ -610,8 +612,8 @@ pub(super) struct NodeQuiesceCounters {
     /// drain or handoff waits for and a stop cuts.
     held: AtomicUsize,
     /// The node's branches whose WASM guest took input in since it was last asked to flush. A guest
-    /// can keep that input where no other count shows it. Only the drain of a planned move waits for
-    /// it, because the copy of a guest's state never holds it.
+    /// can keep that input where no other count shows it. The drain of a planned move waits for it,
+    /// because the copy of a guest's state never holds it, and so does a swap that ends the unit.
     unflushed_guests: DrainCount,
     /// The node's branches that hold a record which waits for what only other input brings, while its
     /// source waits for the answer. Only the drain of a paused domain reads it, while the domain's
@@ -645,7 +647,7 @@ pub(super) struct NodeQuiesceContribution {
     /// waits for them, and only a stop's view and report read them.
     held: usize,
     /// WASM guests that took input in since they were last asked to flush, which only the drain of a
-    /// planned move waits for.
+    /// planned move and a swap that ends their unit wait for.
     unflushed_guests: usize,
     /// Branches that hold a record which waits for what only other input brings.
     waiting_records: usize,
@@ -766,8 +768,8 @@ impl NodeQuiesceCounters {
             .assured("both counts total work items this node already holds in memory")
     }
 
-    /// The work a planned move waits for before it copies what this node's units save. Parked
-    /// messages are none of it, since the move carries them to the destination.
+    /// The work a planned move waits for before it copies what this node's units save, and a swap
+    /// before it ends them. Parked messages are none of it, since the unit's next owner gets them.
     ///
     /// A row goes from the node's hands to its guest, and a flush brings what the guest makes of it
     /// into a route's buffer, which is admitted work again. So the admitted work is read before the
@@ -1512,6 +1514,39 @@ impl Runtime {
         }
     }
 
+    /// Engages, for every relay in `relays`, the gate that a batch another node's owner routed here
+    /// passes on its way to this node's runtime consumers. It holds back nothing else: neither
+    /// producers nor what an owner here hands on.
+    pub(in crate::runtime) fn engage_routed_gates(
+        &self,
+        domain: &DomainName,
+        relays: &[RelayName],
+        lease: EntityGateLease<'_>,
+    ) -> EntityGateHold {
+        let EntityGateLease { deadline, reason } = lease;
+        let mut gates = Vec::with_capacity(relays.len());
+        for relay in relays {
+            let key = DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, relay.clone());
+            let Some(fanout) = self
+                .inner
+                .relay_boundary_fanouts
+                .get(&key)
+                .map(|fanout| fanout.clone())
+            else {
+                continue;
+            };
+            gates.push(RelayDispatchGateLease::engage_producers(
+                fanout.routed_gate().clone(),
+                deadline,
+                reason,
+            ));
+        }
+        EntityGateHold {
+            gates,
+            branch_gates: Vec::new(),
+        }
+    }
+
     /// Ownership moves of partition units fence only those input partitions. A logical selection
     /// and an instance whose intake can produce every branch keep the whole-relay boundary.
     pub(in crate::runtime) fn engage_entity_unit_gates(
@@ -1577,6 +1612,10 @@ impl Runtime {
             }
             RelayDispatchGateHold::ProducersAndHandOn => {
                 RelayDispatchGateLease::engage(gate, deadline, reason)
+            }
+            // Nothing is on its way through a hold of reads, so it has no fence to bound.
+            RelayDispatchGateHold::StateReads => {
+                RelayDispatchGateLease::engage_state_reads(gate, reason)
             }
         }
     }
@@ -2199,10 +2238,19 @@ impl Runtime {
         self.operation_holding(unit).is_some()
     }
 
-    /// An operation that holds `unit` on this node, if one does. A node has one hold for each
-    /// change and each planned move in flight that it takes part in, and none of them reads this
-    /// on the path of a message.
+    /// An operation that holds `unit` on this node, if one does.
     fn operation_holding(&self, unit: &DomainNodeUnitRef) -> Option<Arc<EntityGateOperation>> {
+        self.operation_over(unit, |_| true)
+    }
+
+    /// An operation that holds `unit` on this node and whose scope `applies` accepts, if one does.
+    /// A node has one hold for each change, each planned move and each WASM state reset in flight
+    /// that it takes part in, and none of them reads this on the path of a message.
+    fn operation_over(
+        &self,
+        unit: &DomainNodeUnitRef,
+        applies: impl Fn(&EntityGateScope) -> bool,
+    ) -> Option<Arc<EntityGateOperation>> {
         let member = NodeUnitRef::new(unit.entity.node.clone(), unit.unit);
         for entry in self.inner.entity_gate_holds.iter() {
             let operation = entry.value();
@@ -2210,6 +2258,7 @@ impl Runtime {
             // A hold whose lease ended is on its way out of the registry and holds nothing up.
             if scope.domain == unit.entity.domain
                 && scope.targets.contains(&member)
+                && applies(scope)
                 && !operation.has_ended()
             {
                 return Some(operation.clone());

@@ -56,4 +56,10 @@ pub enum HostServiceError {
     /// The signaling protocol the host compiled is not the representation the connector reads.
     #[error("the host's compiled signaling protocol is not one this connector reads")]
     SignalingProtocolOfOtherConnector,
+    /// The host installed no exposition registry for this emitter.
+    #[error("the host installed no exposition registry for this emitter")]
+    ExpositionRegistryNotInstalled,
+    /// The exposition registry the host installed is not the representation the connector reads.
+    #[error("the host's exposition registry is not one this connector reads")]
+    ExpositionRegistryOfOtherConnector,
 }

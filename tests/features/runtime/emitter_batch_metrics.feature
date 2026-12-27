@@ -26,7 +26,7 @@ Feature: Emitter payload measurements
       CREATE SCHEMA event ( seq I64 );
       CREATE PROTOBUF CODEC proto_codec
         USING RESOURCE proto_bundle VERSION 1
-        CONFIG {'file' = 'event.proto', 'include' = '.'}
+        CONFIG {file = 'event.proto', include = '.'}
         MESSAGE 'nervix.test.Event'
         BATCH MESSAGE 'nervix.test.EventEnvelope'
         TO SCHEMA event

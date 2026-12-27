@@ -407,21 +407,21 @@ records the host probes and their limits.
 
 ## Completion, Attempts And Replay
 
-One submitted batch owns one ordinary ingestor acknowledgement root. It receives exactly one
-terminal outcome:
+Each submitted row is acknowledged under the graph's rules. The producer receives one terminal
+outcome per batch.
 
 | Outcome | Established fact | Application action |
 | --- | --- | --- |
 | `NotAdmitted` | No row of the batch entered the graph | The producer itself sends again a batch refused as `Suspended`, `Busy`, `Draining` or `ProducerEnded`, on declared physical backoff or on its next attachment; `InvalidBatch`, `CreditExceeded` and the end of the producer handle require an application decision |
-| `Completed` | Its ingestor root resolved successfully under the configured graph policies | Retire input according to those policies and the application's durability requirements |
-| `ProcessingFailed` | Admitted ACK work failed as rejected or timed out; some effects may have happened | Retain input and reconcile or deliberately replay with idempotent effects |
-| `OutcomeUnknown` | A terminal processing result cannot be established after possible admission/interruption | Preserve the event identity and input; never infer non-admission or silently resend |
+| `Completed` | Every row completed under the configured graph policies | Retire input according to those policies and the application's durability requirements |
+| Row results | Each listed row failed or was interrupted. The other rows completed | Reconcile the listed rows and replay only with idempotent effects |
+| `OutcomeUnknown` | A node or connection loss prevented a terminal result from reaching the producer | Preserve the event identity and input for reconciliation |
 
-`Completed` is precise about the graph's ingestor root. Filtered rows, `REQUIRED SKIP`, explicit
-error handling and detached boundaries can resolve it without external delivery of the original
-row. Each acknowledging connector retains its own success boundary. Ingestor ACK timeout measures
-physical acknowledgement inactivity; downstream progress/keepalives can extend the wait. A timed-out
-ingestor result does not cancel admitted work, which may still finish afterwards.
+`Completed` follows the graph's acknowledgement rules. Filtering, `REQUIRED SKIP`, explicit error
+handling and detached boundaries can complete a row without delivering the original row to an
+external destination. Each acknowledging connector retains its own success boundary. Ingestor ACK
+timeout measures physical acknowledgement inactivity. Downstream progress can extend the wait, and
+admitted work may still finish after its acknowledgement times out.
 
 Consumers of one emitter compete fairly for available work. One attempt belongs to one worker;
 another worker receives it only after revocation. Consecutive batches of one branch may go to
@@ -744,7 +744,7 @@ and interpretation. Transaction inspection separately exposes intake/full engage
 | Output waits with no consumer | Open a consumer with room for the declared maximum; use additional competing workers for processing capacity or separate emitters for copies |
 | Output has no expected branch field | Export the required value through schema-backed construction; the opaque fingerprint is metadata |
 | Invalid native stream | Check canonical schema, exact types/nullability, one batch, row/byte bounds, no compression/dictionaries/extensions/field metadata and valid column buffers |
-| Ingestor processing failed | Read its rejected/timeout cause and the route's error arms; partial effects may already exist |
+| Failed producer rows | Use the row indexes and causes to check the route's error arms and reconcile any effects |
 | Stale ACK or uncertain settlement | Match the current attachment/attempt; reconcile idempotent effects instead of treating a replacement reference as the old one |
 | Paced admission rejects rows | Inspect reached centers, generation, exact event time and skew; a clock observation cannot extend the server's window |
 | ALTER cannot drain | Continue admitted outcome reads and application ACKs; inspect its actual scope/failure and shared physical deadline before accepting a replacement |

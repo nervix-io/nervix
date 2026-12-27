@@ -22,7 +22,7 @@ Feature: Client settings belong to the work that uses them
       """
     When these Plexus commands fail
       """
-      ALTER CLIENT broker SET EMITTER { 'fetch.max.bytes' = '10485760' };
+      ALTER KAFKA CLIENT broker SET EMITTER { 'fetch.max.bytes' = '10485760' };
       """
     Then the last command error contains
       """
@@ -46,7 +46,7 @@ Feature: Client settings belong to the work that uses them
         CONFIG { 'bootstrap.servers' = '127.0.0.1:9092', 'receive.message.max.bytes' = '100000000' }
         INGESTOR { 'fetch.max.bytes' = '10485760' }
         EMITTER { 'queue.buffering.max.kbytes' = '1024' };
-      ALTER CLIENT broker SET INGESTOR { 'fetch.max.bytes' = '20971520' }
+      ALTER KAFKA CLIENT broker SET INGESTOR { 'fetch.max.bytes' = '20971520' }
         EMITTER { 'queue.buffering.max.kbytes' = '2048' };
       SHOW CREATE CLIENT broker;
       """
@@ -86,7 +86,7 @@ Feature: Client settings belong to the work that uses them
       """
     When these Plexus commands fail
       """
-      ALTER CLIENT broker SET QUERY { 'client.id' = 'reports' };
+      ALTER KAFKA CLIENT broker SET QUERY { 'client.id' = 'reports' };
       """
     Then the last command error contains
       """
@@ -129,7 +129,7 @@ Feature: Client settings belong to the work that uses them
       """
     When these Plexus commands are executed on the leader node
       """
-      ALTER CLIENT incomplete SET CONFIG { 'protocol' = '{{ "tcp" }}' };
+      ALTER SYSLOG CLIENT incomplete SET CONFIG { 'protocol' = '{{ "tcp" }}' };
       """
     When these Plexus commands fail
       """
@@ -159,7 +159,7 @@ Feature: Client settings belong to the work that uses them
       """
     When these Plexus commands fail
       """
-      ALTER CLIENT syslog_main SET CONFIG { 'protocol' = 'tcp' };
+      ALTER SYSLOG CLIENT syslog_main SET CONFIG { 'protocol' = 'tcp' };
       """
     Then the last command error contains
       """
@@ -171,7 +171,7 @@ Feature: Client settings belong to the work that uses them
       """
     When these Plexus commands fail
       """
-      ALTER CLIENT syslog_main SET CONFIG { 'protocol' = '{{ "tcp" }}' };
+      ALTER SYSLOG CLIENT syslog_main SET CONFIG { 'protocol' = '{{ "tcp" }}' };
       """
     Then the last command error contains
       """
@@ -191,7 +191,7 @@ Feature: Client settings belong to the work that uses them
       """
     When these Plexus commands are executed on the leader node
       """
-      ALTER CLIENT syslog_main SET CONFIG { 'protocol' = '{{ "tcp" }}' }
+      ALTER SYSLOG CLIENT syslog_main SET CONFIG { 'protocol' = '{{ "tcp" }}' }
         INGESTOR { 'max_connections' = '8' } EMITTER { 'timeout_ms' = '1000' };
       CREATE SYSLOG COLLECTOR EMITTER publishing FROM events TO syslog_main
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND

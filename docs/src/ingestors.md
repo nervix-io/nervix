@@ -270,16 +270,23 @@ several, and a payload is admitted only once every clause can pay for it:
 ```plexus
 CREATE KAFKA TOPIC INGESTOR orders FROM broker TOPIC 'orders' OFFSET BY DOMAIN
     MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 1s MAX 30s
-    RATE LIMIT 100 PER 1s BURST 20
-    RATE LIMIT 16MiB OF payload.bytes PER 1s BURST 64MiB
+    RATE LIMIT 100 PER 1s BURST 20 PAUSE
+    RATE LIMIT 16MiB OF payload.bytes PER 1s BURST 64MiB SKIP
     ON QUIESCE SUSPEND
     DECODE USING orders_codec
     TO order_events UNPARAMETRIZED FLUSH IMMEDIATE;
 ```
 
-`RATE LIMIT <count> [OF <measure>] PER <duration> BURST <count>` refills `count` units every
-`PER` period, evenly spread over it, and holds at most `BURST` units, which is also the most a quiet
-ingestor takes at once. Both counts are positive whole numbers or byte sizes such as `16MiB`, a size
+`RATE LIMIT <count> [OF <measure>] PER <duration> BURST <count> PAUSE | SKIP` refills `count` units
+every `PER` period, evenly spread over it, and holds at most `BURST` units, which is also the most a
+quiet ingestor takes at once. The trailing word is required and has no default:
+
+- `PAUSE` leaves excess messages at the source and continues later once the allowance refills.
+- `SKIP` consumes excess messages as `THROTTLED` errors and continues reading.
+
+When an ingestor writes several clauses, each message is judged in read order against the clauses in
+written order, and the first clause that cannot pay decides with its own word. An unaccepted message
+charges no clause. Both counts are positive whole numbers or byte sizes such as `16MiB`, a size
 being that many units. The count may not exceed the period in nanoseconds, the refill interval is
 rounded up to a whole nanosecond so the allowance never admits faster than written, the burst is at
 most 4,294,967,295 units, and the time the burst takes to refill must stay below 2^63 nanoseconds.
@@ -311,79 +318,77 @@ producers all share it. An allowance starts full when its unit starts, after an 
 the unit or when the unit moves to another node, and nothing of it is stored. Its waits are on the
 node's physical clock, not the domain clock, so a paced or stopped domain clock changes nothing.
 
-A source-holding delivery mode applies a budget before reading. Clauses without `OF` limit how
-many messages each read can take. The ingestor delays its next read when any clause has room for
-less than one unit. The transport keeps unread records under its own rules while the host flushes
-its open ingest group on cadence. A quiesce change or a stop ends this pre-read wait.
+Counting `PAUSE` clauses budget each read before reading on the five types that declare `PAUSE`
+(`KAFKA TOPIC`, `PULSAR TOPIC`, `NATS STREAM`, `SQS QUEUE`, and `RABBITMQ QUEUE` in
+`ACK SEQUENTIAL` or `ACK PARALLEL`). Only `PAUSE` clauses take part in that pre-read budget: the
+ingestor reads no more messages than its `PAUSE` clauses admit now, and pauses before reading while
+any `PAUSE` clause has no room. The transport keeps unread records under its own rules while the
+host flushes its open ingest group on cadence. A quiesce change or a stop ends this pre-read pause.
+A measured clause (`OF …`) with `PAUSE` is refused because those types cannot return an already-read
+message yet.
 
-Once the ingestor reads a payload, the host judges its charge at intake. A clause with `OF` uses
-the measure from that read. When an allowance has too little room, the ingestor consumes the
-payload as a `THROTTLED` error before decoding. The rate limiter stores no payloads. An
-acknowledged batch settles the refused positions along with the admitted positions once its work
-finishes. `ACK TIMEOUT` begins when the admitted work is dispatched. A payload retained under
-`ON QUIESCE BUFFER` pays once on arrival and replays at no further cost.
+A `SKIP` clause never sizes or delays a read. Once the ingestor reads a payload, the host judges its
+charge at intake in written clause order. When a `SKIP` clause has too little room, the ingestor
+consumes the payload as a `THROTTLED` error before decoding without charging any clause. The rate
+limiter stores no payloads. An acknowledged batch settles the skipped positions along with the
+admitted positions once its work finishes. `ACK TIMEOUT` begins when the admitted work is
+dispatched. A payload retained under `ON QUIESCE BUFFER` pays once on arrival and replays at no
+further cost.
 
-An ingestor's `ON THROTTLED ERROR` arms may read its metadata, headers, sensitive `error.payload`
-bytes and optional `error.retry_after` duration, the time until this cost fits. No clause is
-charged for a throttled payload. Nervix counts and reports an unhandled rejection and drops that
-payload. A `CLIENT PRODUCER` that has already sent an excess batch receives `processing_failed`
-with cause `rejected`. Ordinary producer credit and quiesce admission continue to govern its
-submissions.
+An ingestor's `ON THROTTLED ERROR` arm is accepted only when at least one `RATE LIMIT` clause says
+`SKIP`. Those arms may read the message's metadata, headers, sensitive `error.payload` bytes and
+optional `error.retry_after` duration from the refusing clause. No clause is charged for a throttled
+payload. Nervix counts and reports an unhandled rejection and drops that payload. When a `CLIENT
+PRODUCER` sends a batch that the rate limit consumes, each row receives the `rejected` result.
+Ordinary producer credit and quiesce admission continue to govern its submissions.
 
-A held transport keeps what it holds within its own bounds, as under any other hold of the loop;
-see [When Every Data-Path Permit Is Held](#when-every-data-path-permit-is-held). A `SYSLOG
-LISTENER` stays bound: TCP and TLS senders wait once its frame queue is full, while the kernel drops
-UDP datagrams beyond the socket's receive buffer. A Kafka ingestor using
-`OFFSET BY CONSUMER GROUP` stays in its group through a rate-limit hold. Once half of the
+A paused transport keeps what it holds within its own bounds, as under any other pause of the loop;
+see [When Every Data-Path Permit Is Held](#when-every-data-path-permit-is-held). A Kafka ingestor
+using `OFFSET BY CONSUMER GROUP` stays in its group through a rate-limit pause. Once half of the
 client's `max.poll.interval.ms` has passed since the consumer last took a record, the cadence on
 which the Kafka driver wakes a consumer waiting for records, Nervix pauses fetching and services
-group updates while waiting for the allowance; a hold that ends sooner never pauses fetching. With
+group updates while waiting for the allowance; a pause that ends sooner never pauses fetching. With
 librdkafka's default interval of five minutes, that is two and a half minutes after that record.
 An actual membership change, such as another consumer joining, can still move partitions. The
-ingestor hands them over during the hold, takes them back when the group returns them, and does both
-while the client's `debug` key makes the driver log as well. Fetching resumes at the next unread
-offset when the allowance returns. Kafka's retention governs records the ingestor has yet to read,
-including copies prefetched by the driver.
+ingestor hands them over during the pause, takes them back when the group returns them, and does
+both while the client's `debug` key makes the driver log as well. Fetching resumes at the next
+unread offset when the allowance returns. Kafka's retention governs records the ingestor has yet to
+read, including copies prefetched by the driver.
 
-A `RABBITMQ QUEUE` in `MODE NO ACK` holds its source as its acknowledged modes do: its client
-stops reading the connection once it holds `no_ack_buffer_messages` deliveries the ingestor has
-not taken, so TCP holds the broker back and what the broker has not sent stays in its queue.
-
-`NATS SUBJECT`, `REDIS PUBSUB` and `WEBSOCKETS CONNECTION` accept `RATE LIMIT` in `MODE NO ACK`.
-`MQTT TOPIC` accepts it in `MODE NO ACK` as well as its acknowledged modes. These four modes
-read within their ordinary transport window in those modes. The same immediate intake decision
-applies to each of their payloads.
+Every ingestor type that accepts `RATE LIMIT` accepts `SKIP`. Types that cannot leave an unread
+message at their source refuse `PAUSE` when the statement is created or altered, naming why:
+`RABBITMQ QUEUE` in `MODE NO ACK`, `MQTT TOPIC`, `ZEROMQ PULL`, `SYSLOG LISTENER`, `NATS SUBJECT`,
+`REDIS PUBSUB`, `WEBSOCKETS CONNECTION`, and `CLIENT PRODUCER`.
 
 The `HTTP ENDPOINT` and `WEBSOCKETS ENDPOINT` entities do not accept `RATE LIMIT`. A polling entity
 whose `EVERY` cadence already decides how often it reads also refuses the clause, naming why:
 
 <!-- connector-matrix:rate-limit:start -->
-| Entity | Budgets source reads in | Uses ordinary read or submission window in | Refuses `RATE LIMIT` in | Why |
+| Entity | `PAUSE` in | `SKIP` in | Refuses `RATE LIMIT` in | Why / refusal reason |
 | --- | --- | --- | --- | --- |
-| `CLIENT PRODUCER` | None | `ACK SEQUENTIAL`, `ACK PARALLEL` | None | The host judges each payload it takes in. An excess payload becomes a `THROTTLED` error at intake. |
-| `HTTP REQUEST` | None | None | `NO ACK` | The entity reads on its `EVERY` cadence, which already decides how often it reads. |
-| `HTTP ENDPOINT` | None | None | `NO ACK`, `ACK` | This endpoint does not yet admit a rate-limit clause. |
-| `KAFKA TOPIC` | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | None | None | The host budgets each read, and the transport keeps unread payloads within its own bounds. The host can still throttle a measured payload once it reads it. |
-| `PULSAR TOPIC` | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | None | None | The host budgets each read, and the transport keeps unread payloads within its own bounds. The host can still throttle a measured payload once it reads it. |
-| `MQTT TOPIC` | `ACK SEQUENTIAL`, `ACK PARALLEL` | `NO ACK` | None | Acknowledged modes budget their reads. `NO ACK` reads within its ordinary window. Every excess payload the host reads becomes a `THROTTLED` error. |
-| `NATS SUBJECT` | None | `NO ACK` | None | The host judges each payload it takes in. An excess payload becomes a `THROTTLED` error at intake. |
-| `NATS STREAM` | `ACK SEQUENTIAL`, `ACK PARALLEL` | None | None | The host budgets each read, and the transport keeps unread payloads within its own bounds. The host can still throttle a measured payload once it reads it. |
-| `RABBITMQ QUEUE` | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | None | None | The host budgets each read, and the transport keeps unread payloads within its own bounds. The host can still throttle a measured payload once it reads it. |
-| `REDIS PUBSUB` | None | `NO ACK` | None | The host judges each payload it takes in. An excess payload becomes a `THROTTLED` error at intake. |
-| `PROMETHEUS QUERY` | None | None | `NO ACK` | The entity reads on its `EVERY` cadence, which already decides how often it reads. |
-| `ZEROMQ PULL` | `NO ACK` | None | None | The host budgets each read, and the transport keeps unread payloads within its own bounds. The host can still throttle a measured payload once it reads it. |
-| `SQS QUEUE` | `ACK SEQUENTIAL`, `ACK PARALLEL` | None | None | The host budgets each read, and the transport keeps unread payloads within its own bounds. The host can still throttle a measured payload once it reads it. |
-| `WEBSOCKETS CONNECTION` | None | `NO ACK` | None | The host judges each payload it takes in. An excess payload becomes a `THROTTLED` error at intake. |
-| `WEBSOCKETS ENDPOINT` | None | None | `NO ACK`, `ACK` | This endpoint does not yet admit a rate-limit clause. |
-| `SYSLOG LISTENER` | `NO ACK` | None | None | The host budgets each read, and the transport keeps unread payloads within its own bounds. The host can still throttle a measured payload once it reads it. |
+| `CLIENT PRODUCER` | Refused | `ACK SEQUENTIAL`, `ACK PARALLEL` | None | Its batches cannot be answered per row yet |
+| `HTTP REQUEST` | Refused | None | `NO ACK` | The entity reads on its `EVERY` cadence, which already decides how often it reads. |
+| `HTTP ENDPOINT` | Refused | None | `NO ACK`, `ACK` | This endpoint does not yet admit a rate-limit clause. |
+| `KAFKA TOPIC` | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | None | Counting `PAUSE` clauses budget each read so unread messages wait at the source. `SKIP` clauses consume excess messages as `THROTTLED` errors. |
+| `PULSAR TOPIC` | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | None | Counting `PAUSE` clauses budget each read so unread messages wait at the source. `SKIP` clauses consume excess messages as `THROTTLED` errors. |
+| `MQTT TOPIC` | Refused | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | None | A message that was read cannot go back to its sender |
+| `NATS SUBJECT` | Refused | `NO ACK` | None | The server pushes every message and keeps none |
+| `NATS STREAM` | `ACK SEQUENTIAL`, `ACK PARALLEL` | `ACK SEQUENTIAL`, `ACK PARALLEL` | None | Counting `PAUSE` clauses budget each read so unread messages wait at the source. `SKIP` clauses consume excess messages as `THROTTLED` errors. |
+| `RABBITMQ QUEUE` | `ACK SEQUENTIAL`, `ACK PARALLEL` | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | None | In NO ACK the broker deletes a delivery when it sends it, so it cannot take one back |
+| `REDIS PUBSUB` | Refused | `NO ACK` | None | The server pushes every message and keeps none |
+| `PROMETHEUS QUERY` | Refused | None | `NO ACK` | The entity reads on its `EVERY` cadence, which already decides how often it reads. |
+| `ZEROMQ PULL` | Refused | `NO ACK` | None | A message that was read cannot go back to its sender |
+| `SQS QUEUE` | `ACK SEQUENTIAL`, `ACK PARALLEL` | `ACK SEQUENTIAL`, `ACK PARALLEL` | None | Counting `PAUSE` clauses budget each read so unread messages wait at the source. `SKIP` clauses consume excess messages as `THROTTLED` errors. |
+| `WEBSOCKETS CONNECTION` | Refused | `NO ACK` | None | The server pushes every message and keeps none |
+| `WEBSOCKETS ENDPOINT` | Refused | None | `NO ACK`, `ACK` | This endpoint does not yet admit a rate-limit clause. |
+| `SYSLOG LISTENER` | Refused | `NO ACK` | None | A message that was read cannot go back to its sender |
 <!-- connector-matrix:rate-limit:end -->
 
-`DESCRIBE INGESTOR` lists the clauses as `rate limit:` lines in written order and names the read
-policy. `Holds source` means that the unit can budget its next read. Measured payloads can still
-be throttled after that read. `SHOW CREATE` writes the clauses after the mode. For a unit whose
-ingestor writes `RATE LIMIT`, its `source:`
-section counts the times the unit held its source back, how long it held it, its throttled payloads,
-rejections and program rejections, as the `nervix_ingestor_rate_limit_*` families do; see
+`DESCRIBE INGESTOR` lists each clause as a `rate limit:` line in written order with its `PAUSE` or
+`SKIP` word (for example `rate limit: 100 PER 1s BURST 20 PAUSE`). `SHOW CREATE` writes the clauses
+after the mode. For a unit whose ingestor writes `RATE LIMIT`, its `source:` section counts the
+times the unit paused its source, how long it paused it, its throttled payloads, rejections and
+program rejections, as the `nervix_ingestor_rate_limit_*` families do; see
 [Ingestor Rate Limits](metrics-and-observability.md#ingestor-rate-limits).
 
 ## Altering Ingestors
@@ -743,9 +748,8 @@ Kafka topic 'orders' partition 0 offset 7: codec 'order_codec' failed to parse f
 A codec or `RATE LIMIT` refusal consumes the payload before it becomes rows. The arms keep only
 what they send. In an acknowledged mode the payload's acknowledgement waits until every record the
 arms send is accepted by its relay, then settles its transport position. An endpoint request
-whose body the codec refuses receives the codec's refusal. A `CLIENT PRODUCER` batch refused
-by its rate limit receives `processing_failed` with cause `rejected`. Its error arms run
-beside that answer.
+whose body the codec refuses receives the codec's refusal. When a `CLIENT PRODUCER` rate limit
+consumes a batch, it marks every row `rejected`. Its error arms run beside that answer.
 
 The ingestor's own arms read the `error` scope, the refused payload's `metadata.<field>` values
 and, where the entity has headers, `read_header` and the other header functions. `error.payload`
@@ -1339,7 +1343,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | single |
 | External partitions | No enumerable external partition set. |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND |
-| RATE LIMIT | Raises THROTTLED in `ACK SEQUENTIAL`, `ACK PARALLEL`. |
+| RATE LIMIT | Accepts `SKIP` in `ACK SEQUENTIAL`, `ACK PARALLEL`. Refuses `PAUSE` elsewhere: Its batches cannot be answered per row yet. |
 | Metadata | metadata.user: STRING OPTIONAL |
 | Payload facts | payload.bytes: U64<br>payload.rows: U64 |
 | Every live node | no; scheduled owner |
@@ -1409,14 +1413,15 @@ Nothing is coerced, cast, or partially admitted.
 
 ### Outcomes
 
-One batch is one ingestor acknowledgement unit. It has exactly one terminal outcome:
+Each row of an admitted batch has its own acknowledgement. The producer receives one terminal
+outcome for the batch.
 
 | Outcome | Meaning | Cause |
 | --- | --- | --- |
 | not admitted | No row entered the graph. | `invalid batch: <defect>`, `suspended`, `busy`, `draining`, `producer ended`, `credit exceeded` |
 | completed | Every route and acknowledging emitter its rows reached confirmed them under the graph's rules. | — |
-| processing failed | The batch was admitted and its acknowledgement failed. Some of its effects may have happened. | `ack_timeout`, `rejected` |
-| unknown outcome | The batch may have been admitted and processed, but no terminal result can be established. | `interrupted`, `owner_lost`; a client whose session ended adds `session_lost` |
+| row results | The result names each row that did not complete. Other rows completed. | `ack_timeout`, `rejected`, `interrupted` |
+| unknown outcome | A connection or node loss prevented the producer from learning the batch's results. Some effects may have happened. | `owner_lost`; a client whose session ended adds `session_lost` |
 
 Transport receipt is never an outcome. A batch completes under the normal acknowledgement rules: a
 row a filter drops is resolved; a detached boundary resolves where it detaches; and an
@@ -1427,18 +1432,17 @@ emitter's `ON RESPONSE` arms call `OK`. The defects of an invalid batch are `mal
 
 A row that fails on a route of an admitted batch is handled by that route's error arms exactly as
 for any other ingestor: an arm that ends normally acknowledges it, once every record it sends is
-published to its error relay, and a row that is rethrown or that no arm handles is negatively
-acknowledged, so its batch fails processing as `rejected`. The other rows of the batch are processed
-either way.
+published to its error relay. A row that is rethrown or that no arm handles is negatively
+acknowledged and receives the `rejected` result.
 
 `suspended`, `busy`, `draining` and `producer ended` refuse a batch for the producer's sake, not for
 its own, so sending the same batch again can succeed and repeats nothing. The client libraries do it
 themselves: on the declared backoff while the producer stays attached, and otherwise once it is
 attached again, for which they reopen a lost session. An application sees `producer ended` only when
 its producer itself ended. `invalid batch` and `credit exceeded` are final for the batch. Nervix never
-replays a batch that failed or whose outcome is unknown; replaying it is the application's decision,
-and it may duplicate the batch's effects. The application therefore keeps its replayable source data
-until a batch completes.
+replays rows that failed or whose outcome is unknown. The application can use the row indexes
+to decide which records need attention. A failed or unresolved row may already have produced an
+effect, so an application keeps its source data and reconciles those effects before replaying it.
 
 ### Producers
 
@@ -2009,7 +2013,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | per_transport_partition (PER TRANSPORT PARTITION requires OFFSET BY DOMAIN) |
 | External partitions | Enumerable; native coordinate from metadata.partition |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND |
-| RATE LIMIT | Holds its source in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`. |
+| RATE LIMIT | Accepts `PAUSE` in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`; accepts `SKIP` in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`. |
 | Metadata | metadata.topic: STRING OPTIONAL<br>metadata.partition: I32 OPTIONAL<br>metadata.offset: I64 OPTIONAL<br>metadata.key: BYTES OPTIONAL<br>metadata.timestamp: DATETIME OPTIONAL<br>metadata.timestamp_type: STRING OPTIONAL<br>metadata.tombstone: BOOL OPTIONAL |
 | Payload facts | payload.bytes: U64 |
 | Every live node | no; scheduled owner |
@@ -2170,7 +2174,7 @@ ingestor starts. Until it exists, `DESCRIBE INGESTOR` reports
 `misconfigured: KAFKA topic '<topic>' does not exist`, and the ingestor starts reading once the
 topic becomes available. A refused login, denied access to the topic or
 consumer group, or an unknown partition also appears under `misconfigured`. Use
-[`ALTER CLIENT`](plexus-overview.md#altering-client-settings) to correct the client's credentials.
+[`ALTER KAFKA CLIENT`](plexus-overview.md#altering-client-settings) to correct the client's credentials.
 A client that signs in with an OIDC token (`sasl.mechanism = 'OAUTHBEARER'` with
 `sasl.oauthbearer.method = 'oidc'`) treats a token request that its token endpoint refuses, or that
 fails before an answer, as a refused login, even when the refusal gives no reason. librdkafka asks
@@ -2311,7 +2315,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | per_transport_partition (a count above one requires TYPE SHARED or KEY_SHARED) |
 | External partitions | Enumerable; native coordinate from metadata.partition |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND |
-| RATE LIMIT | Holds its source in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`. |
+| RATE LIMIT | Accepts `PAUSE` in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`; accepts `SKIP` in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`. |
 | Metadata | metadata.topic: STRING OPTIONAL<br>metadata.message_id: STRING OPTIONAL<br>metadata.publish_time: DATETIME OPTIONAL<br>metadata.event_time: DATETIME OPTIONAL<br>metadata.key: STRING OPTIONAL<br>metadata.ordering_key: BYTES OPTIONAL<br>metadata.producer_name: STRING OPTIONAL<br>metadata.sequence_id: I64 OPTIONAL<br>metadata.redelivery_count: I64 OPTIONAL<br>metadata.partition: I32 OPTIONAL |
 | Payload facts | payload.bytes: U64 |
 | Every live node | no; scheduled owner |
@@ -2648,7 +2652,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | instances |
 | External partitions | No enumerable external partition set. |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND |
-| RATE LIMIT | Holds its source in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`. |
+| RATE LIMIT | Accepts `PAUSE` in `ACK SEQUENTIAL`, `ACK PARALLEL`; accepts `SKIP` in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`. Refuses `PAUSE` elsewhere: In NO ACK the broker deletes a delivery when it sends it, so it cannot take one back. |
 | Metadata | metadata.exchange: STRING OPTIONAL<br>metadata.routing_key: STRING OPTIONAL<br>metadata.delivery_tag: U64 OPTIONAL<br>metadata.redelivered: BOOL OPTIONAL<br>metadata.content_type: STRING OPTIONAL<br>metadata.content_encoding: STRING OPTIONAL<br>metadata.message_id: STRING OPTIONAL<br>metadata.correlation_id: STRING OPTIONAL<br>metadata.reply_to: STRING OPTIONAL<br>metadata.type: STRING OPTIONAL<br>metadata.app_id: STRING OPTIONAL<br>metadata.user_id: STRING OPTIONAL<br>metadata.priority: U8 OPTIONAL<br>metadata.expiration: STRING OPTIONAL<br>metadata.timestamp: DATETIME OPTIONAL |
 | Payload facts | payload.bytes: U64 |
 | Every live node | no; scheduled owner |
@@ -2891,7 +2895,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | single |
 | External partitions | No enumerable external partition set. |
 | Quiesce (complete bodies after ON QUIESCE) | BUFFER MAX SIZE 64MiB ON OVERFLOW DROP OLDEST<br>DROP |
-| RATE LIMIT | Raises THROTTLED in `NO ACK`. |
+| RATE LIMIT | Accepts `SKIP` in `NO ACK`. Refuses `PAUSE` elsewhere: The server pushes every message and keeps none. |
 | Metadata | metadata.channel: STRING OPTIONAL<br>metadata.pattern: STRING OPTIONAL |
 | Payload facts | payload.bytes: U64 |
 | Every live node | no; scheduled owner |
@@ -3071,7 +3075,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | instances |
 | External partitions | No enumerable external partition set. |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND (requires SESSION PERSISTENT and QOS 1 or 2)<br>BUFFER MAX SIZE 64MiB ON OVERFLOW DROP OLDEST<br>DROP |
-| RATE LIMIT | Holds its source in `ACK SEQUENTIAL`, `ACK PARALLEL`; raises THROTTLED in `NO ACK`. |
+| RATE LIMIT | Accepts `SKIP` in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`. Refuses `PAUSE` elsewhere: A message that was read cannot go back to its sender. |
 | Metadata | metadata.topic: STRING OPTIONAL<br>metadata.retain: BOOL OPTIONAL<br>metadata.qos: U8 OPTIONAL<br>metadata.duplicate: BOOL OPTIONAL<br>metadata.content_type: STRING OPTIONAL<br>metadata.response_topic: STRING OPTIONAL<br>metadata.correlation_data: BYTES OPTIONAL<br>metadata.message_expiry: U32 OPTIONAL |
 | Payload facts | payload.bytes: U64 |
 | Every live node | no; scheduled owner |
@@ -3411,7 +3415,7 @@ Creating a `NATS SUBJECT` ingestor that reads through `orders_writer` fails with
 in the same way when it moves such an entity to a client that sets the key, and when it adds the key
 to a client such an entity already uses. Give the ingestor a client of its own without the key. A
 second client opens no additional connection, because every NATS ingestor instance and emitter
-connects by itself. `ALTER CLIENT` cannot remove a key, so to take a limit away from an entity, move
+connects by itself. `ALTER NATS CLIENT` cannot remove a key, so to take a limit away from an entity, move
 the entity to another client with `SET CLIENT`.
 
 Both ingestors preserve header order, including repeated names separated by other headers.
@@ -3444,7 +3448,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | instances |
 | External partitions | No enumerable external partition set. |
 | Quiesce (complete bodies after ON QUIESCE) | BUFFER MAX SIZE 64MiB ON OVERFLOW DROP OLDEST<br>DROP |
-| RATE LIMIT | Raises THROTTLED in `NO ACK`. |
+| RATE LIMIT | Accepts `SKIP` in `NO ACK`. Refuses `PAUSE` elsewhere: The server pushes every message and keeps none. |
 | Metadata | metadata.subject: STRING OPTIONAL<br>metadata.reply: STRING OPTIONAL |
 | Payload facts | payload.bytes: U64 |
 | Every live node | no; scheduled owner |
@@ -3546,7 +3550,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | single |
 | External partitions | No enumerable external partition set. |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND<br>BUFFER MAX SIZE 64MiB ON OVERFLOW DROP OLDEST<br>DROP |
-| RATE LIMIT | Holds its source in `ACK SEQUENTIAL`, `ACK PARALLEL`. |
+| RATE LIMIT | Accepts `PAUSE` in `ACK SEQUENTIAL`, `ACK PARALLEL`; accepts `SKIP` in `ACK SEQUENTIAL`, `ACK PARALLEL`. |
 | Metadata | metadata.subject: STRING OPTIONAL<br>metadata.reply: STRING OPTIONAL<br>metadata.stream: STRING OPTIONAL<br>metadata.consumer: STRING OPTIONAL<br>metadata.sequence: U64 OPTIONAL<br>metadata.timestamp: DATETIME OPTIONAL<br>metadata.delivered: U64 OPTIONAL |
 | Payload facts | payload.bytes: U64 |
 | Every live node | no; scheduled owner |
@@ -3685,7 +3689,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | single |
 | External partitions | No enumerable external partition set. |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND<br>BUFFER MAX SIZE 64MiB ON OVERFLOW DROP OLDEST<br>DROP |
-| RATE LIMIT | Holds its source in `NO ACK`. |
+| RATE LIMIT | Accepts `SKIP` in `NO ACK`. Refuses `PAUSE` elsewhere: A message that was read cannot go back to its sender. |
 | Metadata | Not offered: The driver exposes no peer identity on receive. Only frame 0 is ingested, with no broker position or typed transport metadata namespace. |
 | Payload facts | payload.bytes: U64 |
 | Every live node | no; scheduled owner |
@@ -3826,7 +3830,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | single |
 | External partitions | No enumerable external partition set. |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND<br>BUFFER MAX SIZE 64MiB ON OVERFLOW DROP OLDEST<br>DROP |
-| RATE LIMIT | Holds its source in `NO ACK`. |
+| RATE LIMIT | Accepts `SKIP` in `NO ACK`. Refuses `PAUSE` elsewhere: A message that was read cannot go back to its sender. |
 | Metadata | metadata.peer_addr: STRING OPTIONAL<br>metadata.transport: STRING OPTIONAL<br>metadata.tls_peer: STRING OPTIONAL<br>metadata.remote_ip: STRING OPTIONAL |
 | Payload facts | payload.bytes: U64 |
 | Every live node | yes |
@@ -3885,7 +3889,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | instances |
 | External partitions | No enumerable external partition set. |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND |
-| RATE LIMIT | Holds its source in `ACK SEQUENTIAL`, `ACK PARALLEL`. |
+| RATE LIMIT | Accepts `PAUSE` in `ACK SEQUENTIAL`, `ACK PARALLEL`; accepts `SKIP` in `ACK SEQUENTIAL`, `ACK PARALLEL`. |
 | Metadata | metadata.message_id: STRING OPTIONAL<br>metadata.sent_at: DATETIME OPTIONAL<br>metadata.receive_count: U32 OPTIONAL<br>metadata.first_received_at: DATETIME OPTIONAL<br>metadata.group_id: STRING OPTIONAL<br>metadata.deduplication_id: STRING OPTIONAL<br>metadata.sequence_number: STRING OPTIONAL<br>metadata.sender_id: STRING OPTIONAL |
 | Payload facts | payload.bytes: U64 |
 | Every live node | no; scheduled owner |
@@ -4335,7 +4339,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | single |
 | External partitions | No enumerable external partition set. |
 | Quiesce (complete bodies after ON QUIESCE) | REJECT RETRY AFTER 5s<br>BUFFER MAX SIZE 64MiB RESPOND IMMEDIATE<br>BUFFER MAX SIZE 64MiB RESPOND AFTER RESUME |
-| RATE LIMIT | Refuses RATE LIMIT in `NO ACK`, `ACK`. |
+| RATE LIMIT | Refuses `RATE LIMIT` in `NO ACK`, `ACK`. |
 | Metadata | metadata.method: STRING OPTIONAL<br>metadata.path: STRING OPTIONAL<br>metadata.query: STRING OPTIONAL<br>metadata.remote_addr: STRING OPTIONAL<br>metadata.host: STRING OPTIONAL<br>metadata.remote_ip: STRING OPTIONAL |
 | Payload facts | payload.bytes: U64 |
 | Every live node | yes |
@@ -4376,7 +4380,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | single |
 | External partitions | No enumerable external partition set. |
 | Quiesce (complete bodies after ON QUIESCE) | REJECT RETRY AFTER 5s<br>BUFFER MAX SIZE 64MiB RESPOND IMMEDIATE<br>BUFFER MAX SIZE 64MiB RESPOND AFTER RESUME |
-| RATE LIMIT | Refuses RATE LIMIT in `NO ACK`, `ACK`. |
+| RATE LIMIT | Refuses `RATE LIMIT` in `NO ACK`, `ACK`. |
 | Metadata | metadata.frame_type: STRING OPTIONAL<br>metadata.remote_addr: STRING OPTIONAL<br>metadata.path: STRING OPTIONAL<br>metadata.remote_ip: STRING OPTIONAL |
 | Payload facts | payload.bytes: U64 |
 | Every live node | yes |
@@ -4720,7 +4724,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | single |
 | External partitions | No enumerable external partition set. |
 | Quiesce (complete bodies after ON QUIESCE) | BUFFER MAX SIZE 64MiB ON OVERFLOW DROP OLDEST<br>DROP |
-| RATE LIMIT | Raises THROTTLED in `NO ACK`. |
+| RATE LIMIT | Accepts `SKIP` in `NO ACK`. Refuses `PAUSE` elsewhere: The server pushes every message and keeps none. |
 | Metadata | metadata.frame_type: STRING OPTIONAL |
 | Payload facts | payload.bytes: U64 |
 | Every live node | no; scheduled owner |
@@ -5118,7 +5122,7 @@ direction:
 ```plexus,ignore
 CREATE SIGNALING PROTOCOL protobuf_subscribe
   FORMAT PROTOBUF USING RESOURCE proto_bundle VERSION 1
-    CONFIG {'file' = 'signaling.proto', 'include' = '.'}
+    CONFIG {file = 'signaling.proto', include = '.'}
     SEND MESSAGE 'nervix.test.Subscribe'
     WAIT MESSAGE 'nervix.test.Ack'
   ON CONNECT
@@ -5128,9 +5132,11 @@ CREATE SIGNALING PROTOCOL protobuf_subscribe
 ```
 
 `VERSION` is mandatory. `VERSION LATEST` binds the highest completed version when the statement is
-applied, and the protocol stores that number. `SHOW CREATE SIGNALING PROTOCOL` renders it. A version
-whose sources do not compile, or do not declare both messages, is refused before anything is stored,
-also by `REBIND RESOURCE`.
+applied, and the protocol stores that number. `SHOW CREATE SIGNALING PROTOCOL` renders it. `CONFIG`
+accepts only the four unquoted lower-case keys `file`, `files`, `include`, and `includes`; any
+other key, another letter case, or a quoted key is a syntax error when the statement is parsed. A
+version whose sources do not compile, or do not declare both messages, is refused before anything is
+stored, also by `REBIND RESOURCE`.
 
 Protobuf decoding is permissive: unknown fields are kept and missing fields take
 their proto3 defaults, so nearly any binary frame decodes as the `WAIT MESSAGE`

@@ -115,7 +115,7 @@ impl Arbitrary<'_> {
         if self.domain != Domain::Plexus {
             return self.quiesce_mode();
         }
-        let declared = kind.capabilities().quiesce;
+        let declared = IngestorEntityCapabilities::of(kind).quiesce;
         let count = NonZeroUsize::new(declared.len())
             .assured("every entity declares at least one quiesce mode");
         let quiesce = declared[self.entropy.index(count)].kind;
@@ -333,6 +333,9 @@ impl Arbitrary<'_> {
             EmitterEntity::Iceberg(IcebergEmitter::Table(entity)) => {
                 self.iceberg_table_emitter_change(entity)
             }
+            EmitterEntity::Prometheus(PrometheusEmitter::Exposition(entity)) => {
+                self.prometheus_exposition_emitter_change(entity)
+            }
         }
     }
 
@@ -514,6 +517,25 @@ impl Arbitrary<'_> {
         change.into()
     }
 
+    /// A change to the body of `entity`, a `PROMETHEUS EXPOSITION` emitter.
+    fn prometheus_exposition_emitter_change(
+        &mut self,
+        entity: PrometheusExpositionEmitter,
+    ) -> EmitterChange {
+        let change = match self.entropy.byte() % 5 {
+            0 => PrometheusExpositionEmitterChange::Metric(entity.metric),
+            1 => PrometheusExpositionEmitterChange::MaxSeries(entity.max_series),
+            2 => PrometheusExpositionEmitterChange::Values(entity.values),
+            3 => PrometheusExpositionEmitterChange::Labels(if entity.labels.is_empty() {
+                self.prometheus_label_mappings(1)
+            } else {
+                entity.labels
+            }),
+            _ => PrometheusExpositionEmitterChange::DropLabels,
+        };
+        change.into()
+    }
+
     /// A change to the body of `entity`, an emitter of one OTEL signal.
     fn otel_emitter_change(&mut self, entity: OtelEmitter) -> EmitterChange {
         let mappings_change = self.entropy.flag();
@@ -610,7 +632,7 @@ impl Arbitrary<'_> {
     /// and any in the vocabulary. `None` where the entity declares none.
     pub fn envelope_clause_kind(&mut self, kind: EmitterEntityKind) -> Option<EnvelopeClauseKind> {
         let clauses: Vec<EnvelopeClauseKind> = if self.domain == Domain::Plexus {
-            kind.capabilities().envelope.to_vec()
+            EmitterEntityCapabilities::of(kind).envelope.to_vec()
         } else {
             <EnvelopeClauseKind as strum::IntoEnumIterator>::iter().collect()
         };
@@ -638,7 +660,7 @@ impl Arbitrary<'_> {
             }
             return Some(properties);
         }
-        let declared = kind.capabilities().properties;
+        let declared = defined_names(kind.connector()).properties_for(kind);
         let first = declared.first()?;
         let mut properties = vec![EnvelopeProperty {
             name: first.name.to_string(),

@@ -10,10 +10,10 @@
     nervix::layer(harness, reason = "owns declaration conformance evidence")
 )]
 
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 
 use super::*;
-use crate::{ClientConfigEntry, ConnectorKind, CreateClientHttp, DeadlineKey};
+use crate::{ClientConfigEntry, ClientDeclaration, ConnectorKind, CreateClientHttp};
 
 fn entry(key: &str, value: &str) -> ClientConfigEntry {
     ClientConfigEntry {
@@ -24,8 +24,7 @@ fn entry(key: &str, value: &str) -> ClientConfigEntry {
 
 #[test]
 fn an_exclusion_group_accepts_absence_or_one_key_and_refuses_every_pair() {
-    let schema = ConnectorKind::Nats
-        .client()
+    let schema = ClientDeclaration::of(ConnectorKind::Nats)
         .assured("NATS declares its client")
         .config;
     let required = [
@@ -70,8 +69,7 @@ fn an_exclusion_group_accepts_absence_or_one_key_and_refuses_every_pair() {
 
 #[test]
 fn defaulted_keys_preserve_authored_configuration_and_explicit_values() {
-    let schema = ConnectorKind::ClickHouse
-        .client()
+    let schema = ClientDeclaration::of(ConnectorKind::ClickHouse)
         .assured("ClickHouse declares a configured client")
         .config;
     let authored = vec![
@@ -219,16 +217,14 @@ fn a_level_template_admits_exactly_its_levels() {
 }
 
 fn mqtt() -> ClientConfigSchema {
-    ConnectorKind::Mqtt
-        .client()
+    ClientDeclaration::of(ConnectorKind::Mqtt)
         .assured("MQTT declares a configured client")
         .config
 }
 
 #[test]
 fn sentry_checks_the_request_deadline_its_http_transport_reads() {
-    let schema = ConnectorKind::Sentry
-        .client()
+    let schema = ClientDeclaration::of(ConnectorKind::Sentry)
         .assured("Sentry declares a configured client")
         .config;
     let dsn = entry("dsn", "http://public@127.0.0.1:8000/1");
@@ -292,8 +288,7 @@ fn a_strict_schema_accepts_exactly_its_declared_keys_and_required_values() {
 
 #[test]
 fn delegated_properties_keep_their_namespace_and_reserved_key_boundary() {
-    let schema = ConnectorKind::Kafka
-        .client()
+    let schema = ClientDeclaration::of(ConnectorKind::Kafka)
         .assured("Kafka declares a client")
         .config;
     let brokers = entry("bootstrap.servers", "broker-1:9092");
@@ -337,8 +332,7 @@ fn delegated_properties_keep_their_namespace_and_reserved_key_boundary() {
 
 #[test]
 fn a_declared_boolean_is_checked_without_exposing_its_value() {
-    let schema = ConnectorKind::ZeroMq
-        .client()
+    let schema = ClientDeclaration::of(ConnectorKind::ZeroMq)
         .assured("ZeroMQ declares a configured client")
         .config;
     let address = entry("addr", "tcp://127.0.0.1:5555");
@@ -1132,8 +1126,7 @@ fn a_tls_address_requires_its_declared_trust_file() {
     mqtt()
         .validate(&[entry("addr", "{{broker_address}}")])
         .assured("the rendered address determines its trust requirement before commit");
-    ConnectorKind::Http
-        .client()
+    ClientDeclaration::of(ConnectorKind::Http)
         .assured("HTTP declares a client")
         .config
         .validate(&[
@@ -1145,8 +1138,7 @@ fn a_tls_address_requires_its_declared_trust_file() {
 
 #[test]
 fn a_deadline_uses_the_shared_positive_millisecond_contract() {
-    let schema = ConnectorKind::Http
-        .client()
+    let schema = ClientDeclaration::of(ConnectorKind::Http)
         .assured("HTTP declares a configured client")
         .config;
     for value in ["1", "5000", "0005000"] {
@@ -1173,9 +1165,7 @@ fn a_deadline_uses_the_shared_positive_millisecond_contract() {
 
 #[test]
 fn a_client_accepts_the_secret_keys_an_operator_names_and_stays_strict_about_every_other_key() {
-    let client = ConnectorKind::Http
-        .client()
-        .assured("HTTP declares a client");
+    let client = ClientDeclaration::of(ConnectorKind::Http).assured("HTTP declares a client");
     let base = [
         entry("endpoint", "https://api.example.com"),
         entry("timeout_ms", "5000"),
@@ -1236,9 +1226,7 @@ fn a_client_accepts_the_secret_keys_an_operator_names_and_stays_strict_about_eve
 
 #[test]
 fn inspection_masks_every_secret_key_and_a_schema_reports_which_keys_are_secret() {
-    let client = ConnectorKind::Http
-        .client()
-        .assured("HTTP declares a client");
+    let client = ClientDeclaration::of(ConnectorKind::Http).assured("HTTP declares a client");
     let inspected = client.config.inspection_entries(&[
         entry("timeout_ms", "5000"),
         entry("secret.api_token", "Bearer fixture-token"),
@@ -1256,9 +1244,8 @@ fn inspection_masks_every_secret_key_and_a_schema_reports_which_keys_are_secret(
     assert!(!client.config.is_secret("timeout_ms"));
     assert!(!client.config.is_secret("unknown"));
 
-    let declared = ConnectorKind::ClickHouse
-        .client()
-        .assured("ClickHouse declares a client");
+    let declared =
+        ClientDeclaration::of(ConnectorKind::ClickHouse).assured("ClickHouse declares a client");
     assert_eq!(declared.config.secret_key_prefix(), None);
     assert!(declared.config.is_secret("password"));
     assert!(!declared.config.is_secret("secret.api_token"));
@@ -1266,9 +1253,7 @@ fn inspection_masks_every_secret_key_and_a_schema_reports_which_keys_are_secret(
 
 #[test]
 fn http_declares_one_strict_client_transport_contract() {
-    let client = ConnectorKind::Http
-        .client()
-        .assured("HTTP declares a client");
+    let client = ClientDeclaration::of(ConnectorKind::Http).assured("HTTP declares a client");
     let keys: Vec<_> = client.config.keys().iter().map(|key| key.name).collect();
     assert_eq!(
         keys,
@@ -1322,7 +1307,7 @@ fn http_declares_one_strict_client_transport_contract() {
         ClientConfigSchemaError::MissingRequired { key: "timeout_ms" }
     ));
     let contract = CreateClientHttp::TRANSPORT;
-    assert_eq!(contract.timeout, DeadlineKey::Timeout);
+    assert_eq!(contract.timeout, ClientConfigKey::TIMEOUT);
     assert_eq!(contract.redirect_limit_without_opt_in, 0);
     assert_eq!(contract.redirect_limit_with_opt_in, 10);
     assert!(!contract.reads_environment_proxy);
@@ -1332,8 +1317,7 @@ fn http_declares_one_strict_client_transport_contract() {
 
 #[test]
 fn cloud_endpoint_inspection_hides_credentials_and_query_options() {
-    let schema = ConnectorKind::S3
-        .client()
+    let schema = ClientDeclaration::of(ConnectorKind::S3)
         .assured("S3 declares its object-store endpoint")
         .config;
     for value in [
@@ -1353,8 +1337,7 @@ fn cloud_endpoint_inspection_hides_credentials_and_query_options() {
 
 #[test]
 fn secret_metadata_controls_inspection_and_preserves_the_complete_entries() {
-    let schema = ConnectorKind::Sqs
-        .client()
+    let schema = ClientDeclaration::of(ConnectorKind::Sqs)
         .assured("SQS declares a configured client")
         .config;
     let complete = vec![
@@ -1399,7 +1382,7 @@ fn bolero_schema_checked_client_entries_round_trip() {
     }
 
     let schemas: Vec<_> = ConnectorKind::iter()
-        .filter_map(|kind| kind.client().map(|client| (kind, client.config)))
+        .filter_map(|kind| ClientDeclaration::of(kind).map(|client| (kind, client.config)))
         .collect();
     bolero::check!()
         .with_iterations(256)

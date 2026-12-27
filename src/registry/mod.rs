@@ -49,7 +49,7 @@ mod node_capacity;
 mod node_rules;
 pub(crate) mod node_selector;
 mod ownership_fingerprint;
-mod partition_epochs;
+pub(crate) mod partition_epochs;
 mod partition_topology;
 mod placement;
 mod processor_plan;
@@ -64,6 +64,7 @@ mod resource_plan;
 mod restore_plan;
 mod schedule_delta;
 mod scheduler;
+mod state_left_behind;
 mod swap_stop_order;
 #[cfg(test)]
 pub(crate) use scheduler::uniform_records;
@@ -102,7 +103,8 @@ pub(crate) use error::RegistryError;
 pub(crate) use execution_revision::{
     CommittedRevision, DynamicExecutionUpdate, EntitySwapExecution, ExecutionDelta, ExecutionNode,
     ExecutionRevision, ExecutionRevisionError, ExecutionUnit, InstalledSchedule,
-    PlannedClusterRevision, PlannedDomainChange, inferencer_model_fingerprint,
+    NodePartitionTransition, PlannedClusterRevision, PlannedDomainChange,
+    inferencer_model_fingerprint,
 };
 pub(crate) use graph::{ActiveGraph, EdgeKind};
 pub(crate) use hostname_transfer::{
@@ -169,7 +171,8 @@ pub(crate) use restore_plan::{ArchiveToRestore, ExistingState, PlannedDomain, Re
 pub(crate) use schedule_delta::ScheduleDelta;
 #[cfg(feature = "testing")]
 pub use scheduler::SchedulerMode;
-pub(crate) use swap_stop_order::SwapStopOrder;
+pub(crate) use state_left_behind::StateLeftBehind;
+pub(crate) use swap_stop_order::{SwapStopOrder, SwapStopStage};
 pub(crate) use transaction::{
     PlannedTransaction, PlannedTransactionStep, PlannedTransactionStepKind,
     TransactionPlanningError, TransactionPlanningSnapshot, TransactionScheduleDecision,

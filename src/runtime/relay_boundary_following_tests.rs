@@ -15,13 +15,15 @@ fn tenant(name: &str) -> BranchKey {
     string_branch_key("tenant", name).expect("one string field forms a concrete key")
 }
 
-/// A relay owner of `relay` that follows `by_tenant`'s partition, holding no part yet.
+/// A relay owner of `relay` that follows `by_tenant`'s partition, holding no part yet, and what
+/// gives it orders.
 fn following_owner(
     runtime: &Runtime,
     domain: &DomainName,
     relay: &RelayName,
-) -> (RelayOwnerBranchState, watch::Sender<bool>) {
-    let (stop, owner_stop) = watch::channel(false);
+) -> (RelayOwnerBranchState, watch::Sender<RelayOwnerOrder>) {
+    let (ordering, orders) = watch::channel(RelayOwnerOrder::Serve);
+    let (_, tenure) = watch::channel(UnitTenure::Stays);
     let branches = RelayOwnerBranchState {
         instances: HashMap::default(),
         global_metrics: runtime.inner.metrics.resolve_relay_metrics(
@@ -34,9 +36,10 @@ fn following_owner(
         ),
         physical_node_id: None,
         parametrizer: Some(named("by_tenant")),
-        owner_stop,
+        orders,
+        tenure,
     };
-    (branches, stop)
+    (branches, ordering)
 }
 
 fn holds_part(
@@ -69,7 +72,7 @@ async fn a_relay_owner_keeps_its_parts_while_its_partition_table_cannot_be_read(
         &mut branches,
         &tenant("acme")
     ));
-    branches.follow_partition(&runtime, &domain, Unit::SINGLE, &services);
+    branches.follow_partition(&runtime, &domain, &relay, Unit::SINGLE, &services);
 
     assert!(
         branches.instances.contains_key(&tenant("acme")),
@@ -123,7 +126,7 @@ async fn a_part_made_before_the_table_follows_its_incarnation_and_ends_with_it()
         &mut branches,
         &tenant("beta")
     ));
-    branches.follow_partition(&runtime, &domain, Unit::SINGLE, &services);
+    branches.follow_partition(&runtime, &domain, &relay, Unit::SINGLE, &services);
     assert!(
         branches
             .instances
@@ -134,7 +137,7 @@ async fn a_part_made_before_the_table_follows_its_incarnation_and_ends_with_it()
 
     partition.publish(2, [(tenant("acme"), 1, BranchDecisionKind::Remove)]);
     partition.publish(3, [(tenant("acme"), 3, BranchDecisionKind::Create)]);
-    branches.follow_partition(&runtime, &domain, Unit::SINGLE, &services);
+    branches.follow_partition(&runtime, &domain, &relay, Unit::SINGLE, &services);
 
     assert!(
         !branches.instances.contains_key(&tenant("acme")),
@@ -192,7 +195,7 @@ async fn a_batch_of_a_removed_branch_is_delivered_and_ends_its_channels() {
             Unit::SINGLE,
             &services,
             &mut branches,
-            &batch,
+            batch,
         )
         .await
         .expect("the owner delivers a removed branch's batch");

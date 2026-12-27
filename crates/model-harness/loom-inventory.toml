@@ -243,9 +243,9 @@ weakened = "let in_flight_dispatches = self.in_flight_dispatches.load(Ordering::
 failure = "a dispatch entered the reopened gate without the change made while it was closed"
 id = "runtime.relay-dispatch-gate.relaxed-reopen"
 invariant = "runtime.relay-dispatch-gate.reopen-publication"
-original = ".store(!state.engagements.is_empty(), Ordering::Release);"
+original = "self.closed.store(holds_dispatch, Ordering::Release);"
 path = "src/runtime/relay_channel.rs"
-weakened = ".store(!state.engagements.is_empty(), Ordering::Relaxed);"
+weakened = "self.closed.store(holds_dispatch, Ordering::Relaxed);"
 
 [[invariant]]
 claim = "A fence of an engagement that holds hand-on back counts every hand-on that finds the gate open: the engagement stores the hand-on flag before its fence reads the dispatch count by read-modify-write, and a hand-on raises the count by read-modify-write before it reads the flag, so one observes the other."
@@ -274,6 +274,20 @@ invariant = "runtime.relay-dispatch-gate.hand-on-reopen-publication"
 original = "self.fanout_closed.store(holds_hand_on, Ordering::Release);"
 path = "src/runtime/relay_channel.rs"
 weakened = "self.fanout_closed.store(holds_hand_on, Ordering::Relaxed);"
+
+[[invariant]]
+claim = "A read of a relay's state that finds the gate reopened for such reads observes what the protected mutation changed while they were held: reopening releases their flag and the read's look at it acquires."
+id = "runtime.relay-dispatch-gate.state-read-reopen-publication"
+package = "nervix-server"
+test = "runtime::relay_channel::loom_models::loom_a_state_read_that_finds_the_gate_reopened_observes_the_protected_change"
+
+[[qualification]]
+failure = "a read passed the reopened gate without the change made while reads were held"
+id = "runtime.relay-dispatch-gate.relaxed-state-read-reopen"
+invariant = "runtime.relay-dispatch-gate.state-read-reopen-publication"
+original = ".store(holds_state_reads, Ordering::Release);"
+path = "src/runtime/relay_channel.rs"
+weakened = ".store(holds_state_reads, Ordering::Relaxed);"
 
 [[invariant]]
 claim = "A consumer that frees room a waiting publisher needs either admits it or wakes it: the publisher raises the waiting count before it reads the admission count, the consumer lowers the admission count before it reads the waiting count, and both reach the admission count by read-modify-write, so one observes the other."
@@ -368,6 +382,20 @@ invariant = "runtime.acknowledgement.answered-before-let-go"
 original = "self.word.fetch_sub(items, Ordering::AcqRel)"
 path = "src/runtime_drain_count.rs"
 weakened = "self.word.fetch_sub(items, Ordering::Relaxed)"
+
+[[invariant]]
+claim = "Observing that the batch root has settled implies that all row results are already published, even when the last two rows complete on different threads and one is rejected."
+id = "runtime.acknowledgement.client-rows-before-completion"
+package = "nervix-server"
+test = "runtime_ack::loom_models::loom_a_completed_batch_has_already_published_its_rejected_row"
+
+[[qualification]]
+failure = "a completed batch lost its published row rejection"
+id = "runtime.acknowledgement.relaxed-client-row-release"
+invariant = "runtime.acknowledgement.client-rows-before-completion"
+original = "                next,\n                Ordering::AcqRel,\n                Ordering::Acquire,\n            ) {\n                Ok(_) if next == 0 => return AckShareResolution::Complete,"
+path = "src/runtime_ack.rs"
+weakened = "                next,\n                Ordering::Relaxed,\n                Ordering::Acquire,\n            ) {\n                Ok(_) if next == 0 => return AckShareResolution::Complete,"
 
 [[invariant]]
 claim = "A client batch whose admission races a quiesce is either counted by the drain that follows the quiesce or refused before anything is dispatched under it: the admission tracks its root by read-modify-write before it reads the quiesce publication, the quiesce publishes before the drain reads the root counts, and the drain reads each count by read-modify-write, so one side observes the other."

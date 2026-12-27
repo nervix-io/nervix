@@ -1,10 +1,10 @@
 # Correlators
 
-Orders are one stream; payments are another. A [correlator](processors.md#correlator) joins two
-streams by a key each side builds from its own records, holding unmatched records until their
-partner arrives or a deadline passes. There is no ambiguous default input — a correlator has
-explicit `LEFT` and `RIGHT` sides, and every expression reads through the `left.` and `right.`
-scopes.
+Orders arrive on one relay; payments arrive on another. A [correlator](processors.md#correlator)
+joins two relay inputs by a key each side builds from its own records, holding unmatched records
+until their partner arrives or a deadline passes. There is no ambiguous default input — a
+correlator has explicit `LEFT` and `RIGHT` sides, and every expression reads through the `left.`
+and `right.` scopes.
 
 Parametrization is node-wide here too: the left relays, right relays, output relays, and timeout
 targets must all share the correlator's exact parametrization. This one is fully unparametrized,

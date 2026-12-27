@@ -1,0 +1,12 @@
+[package]
+description = "Driver-free declaration contract for the Iceberg connector and its storage and catalog clients"
+edition.workspace = true
+license-file.workspace = true
+name = "nervix-connector-iceberg-declarations"
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nervix-connector-declarations = { workspace = true }

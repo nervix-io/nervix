@@ -572,9 +572,11 @@ A program that writes canonical Arrow IPC itself submits the bytes; the server c
 {{#include ../../tests/client_conformance/python/suite/cluster/test_producers.py:submit_ipc}}
 ```
 
-Every outcome has a `result`, and the cause its class carries: why a batch was `NOT_ADMITTED`, and
-the defect of an invalid one; why an admitted batch's processing failed; and why no outcome could be
-established. Reading a cause the class does not carry raises `TypeMismatchError` (N-4).
+Every outcome has a `result`. `NOT_ADMITTED` gives its refusal and the defect of an invalid batch.
+`ROW_OUTCOMES` gives the `row_count` and `incomplete` rows, each with a zero-based index, typed
+result and message. Rows absent from the list completed. `OUTCOME_UNKNOWN` gives the uncertainty
+for the whole batch. Reading a batch-wide cause the class does not carry raises
+`TypeMismatchError` (N-4).
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_producers.py:outcome_classes}}

@@ -145,6 +145,9 @@ impl ConfigurationReferences {
             EmitterReference::StorageClient(client) => {
                 self.name(ModelKind::Client, client);
             }
+            EmitterReference::Endpoint(endpoint) => {
+                self.name(ModelKind::Endpoint, endpoint);
+            }
             EmitterReference::Schema(schema) => {
                 self.name(ModelKind::Schema, schema);
             }

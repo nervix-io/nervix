@@ -61,11 +61,12 @@ use driver::{MqttConnection, SubscriptionGrant};
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    BrokerIngestorConnector, IngestMessageHeaders, IngestMetadataRow, IngestRowHeaders,
-    IngestorBatch, IngestorBatchRequest, IngestorConnector, IngestorError, IngestorHost,
-    IngestorMessage, IngestorReadCancellation, IngestorResult, IngestorResume,
-    IngestorSuspendDrain, SessionRetirement, optional_client_config_value,
+    BrokerIngestorConnector, ClientConfigReader, ConnectorDeclarations, ConnectorDefinedNames,
+    IngestMessageHeaders, IngestMetadataRow, IngestRowHeaders, IngestorBatch, IngestorBatchRequest,
+    IngestorConnector, IngestorError, IngestorHost, IngestorMessage, IngestorReadCancellation,
+    IngestorResult, IngestorResume, IngestorSuspendDrain, SessionRetirement,
 };
+use nervix_connector_mqtt_declarations::{CLIENT_ID, MqttDeclarations};
 use nervix_dns::DnsResolver;
 use nervix_models::{
     ClientConfigEntry, ConnectorKind, ConnectorOutcome, ExternalOutcomeDeclaration,
@@ -669,7 +670,8 @@ impl MqttTopicIngestorPlan {
     fn identity_conflict(instances: &[Vec<ClientConfigEntry>]) -> Option<MqttClientIdError> {
         let mut renderings: BTreeMap<&str, NonZeroU64> = BTreeMap::new();
         for instance in instances {
-            let Some(client_id) = optional_client_config_value(instance, "client_id") else {
+            let reader = ClientConfigReader::for_connector::<MqttDeclarations>(instance);
+            let Some(client_id) = reader.optional(&CLIENT_ID) else {
                 continue;
             };
             match renderings.entry(client_id) {
@@ -1242,6 +1244,10 @@ impl MqttTopicIngestor {
         }
         Some(messages)
     }
+}
+
+impl ConnectorDeclarations for MqttTopicIngestor {
+    const DEFINED_NAMES: ConnectorDefinedNames = MqttDeclarations::DEFINED_NAMES;
 }
 
 #[async_trait]

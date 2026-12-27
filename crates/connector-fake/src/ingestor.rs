@@ -244,6 +244,11 @@ pub struct FakeIngestor {
     pub observations: Arc<Mutex<IngestorObservations>>,
 }
 
+impl ConnectorDeclarations for FakeIngestor {
+    const DEFINED_NAMES: ConnectorDefinedNames =
+        nervix_models::defined_names(nervix_models::ConnectorKind::Kafka);
+}
+
 #[async_trait]
 impl IngestorConnector for FakeIngestor {
     const KIND: nervix_models::IngestorEntityKind =
@@ -416,8 +421,15 @@ impl BrokerIngestorConnector for FakeIngestor {
             IngestorInput::Channel(messages) => {
                 match cancellation.unless_cancelled(messages.recv()).await {
                     Some(Some(message)) => {
+                        let mut gathered = vec![message];
+                        while gathered.len() < request.max_messages.get() {
+                            match messages.try_recv() {
+                                Ok(next) => gathered.push(next),
+                                Err(_) => break,
+                            }
+                        }
                         self.decode();
-                        IngestorBatch::Messages(vec![message])
+                        IngestorBatch::Messages(gathered)
                     }
                     Some(None) => IngestorBatch::Closed,
                     None => IngestorBatch::Interrupted {

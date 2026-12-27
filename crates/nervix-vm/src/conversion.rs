@@ -43,7 +43,10 @@ use nervix_models::{DecimalTextRefusal, DecimalType, i256};
 
 pub(crate) use self::decimal::literal as decimal_literal;
 use self::numbers::SourceFloat;
-pub use self::text::{read_datetime, read_decimal};
+pub use self::{
+    decimal::ClosestFloat,
+    text::{read_datetime, read_decimal},
+};
 use crate::{
     batch::TypedArray, cast::ConversionKind, error::RuntimeError, ir::RegisterType,
     numeric::Checked,

@@ -1,5 +1,5 @@
-//! Which replies end requests: their own outcomes, shared refusals and cancellations. A streamed
-//! WASM state record leaves the command open for its terminal reply.
+//! Which replies end requests: their own outcomes, shared refusals and cancellations. Streamed
+//! command records and individual producer row parts do not answer a request on their own.
 
 use strum::IntoEnumIterator as _;
 
@@ -85,12 +85,13 @@ fn the_table_names_every_request_and_gives_every_outcome_to_exactly_one_of_them(
                 | ReplyBodyKind::Rejected
                 | ReplyBodyKind::WasmStateRecord
                 | ReplyBodyKind::DescribeRecord
+                | ReplyBodyKind::SubmissionRowsPart
         );
         assert_eq!(
             answered.len(),
             usize::from(owns_outcome),
-            "a {reply} reply is the terminal outcome of {answered:?}. Cancellation and rejection \
-             are shared and a streamed state record leaves the request open"
+            "a {reply} reply is the terminal outcome of {answered:?}. Shared replies and parts of \
+             a streamed answer have no terminal outcome of their own"
         );
     }
 }

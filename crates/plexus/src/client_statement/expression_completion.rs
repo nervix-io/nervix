@@ -14,9 +14,9 @@
 )]
 
 use nervix_models::{
-    FieldName, FieldScope, IngestorMetadataType, NODE_SCOPE, NodeSelectorField,
-    ProcessorStateSection, StateChangeOperation, StateInspectedProcessor, StateTable,
-    StateTableKeyScope, StateTableTarget,
+    FieldName, FieldScope, IngestorEntityCapabilities, IngestorMetadataType, NODE_SCOPE,
+    NodeSelectorField, ProcessorStateSection, StateChangeOperation, StateInspectedProcessor,
+    StateTable, StateTableKeyScope, StateTableTarget,
 };
 use strum::IntoEnumIterator as _;
 
@@ -78,6 +78,13 @@ impl StateTableStatement {
             (StateTableTarget::MaterializedRelay(relay), StateTable::Record) => {
                 Some(SemanticReference::RelayField(relay.clone()))
             }
+            (
+                StateTableTarget::Processor(StateInspectedProcessor::Inferencer(_)),
+                StateTable::Section(ProcessorStateSection::State),
+            ) => Some(SemanticReference::StateTableColumn {
+                target: self.target.clone(),
+                table: named.clone(),
+            }),
             (StateTableTarget::MaterializedRelay(_), StateTable::Section(_))
             | (StateTableTarget::Processor(_), _) => None,
         }
@@ -122,7 +129,8 @@ impl<'a> ExpressionCompletion<'a> {
     }
 
     pub(super) fn ingestor_reference(&self) -> Option<IngestorReferenceKind> {
-        self.ingestor.map(|kind| kind.capabilities().reference)
+        self.ingestor
+            .map(|kind| IngestorEntityCapabilities::of(kind).reference)
     }
 
     /// `None` means the label belongs to another grammar concept. A recognized expression
@@ -432,7 +440,7 @@ impl<'a> ExpressionCompletion<'a> {
         let Some(kind) = self.ingestor else {
             return Vec::new();
         };
-        kind.capabilities()
+        IngestorEntityCapabilities::of(kind)
             .payload
             .fields()
             .iter()
@@ -448,7 +456,7 @@ impl<'a> ExpressionCompletion<'a> {
             return Vec::new();
         };
         let mut expectations = Vec::new();
-        for field in kind.capabilities().metadata.fields() {
+        for field in IngestorEntityCapabilities::of(kind).metadata.fields() {
             if let Some(expected_type) = expected_type
                 && field.ty() != expected_type
             {

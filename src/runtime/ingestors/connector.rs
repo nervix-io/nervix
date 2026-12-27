@@ -157,13 +157,13 @@ impl IngestorSpec {
     /// The metadata fields this ingestor's messages expose to its programs, which the entity its
     /// ingestor reads declares.
     pub(in crate::runtime) fn metadata_declaration(&self) -> IngestorMetadataDeclaration {
-        self.declared_input.entity_kind().capabilities().metadata
+        nervix_models::IngestorEntityCapabilities::of(self.declared_input.entity_kind()).metadata
     }
 
     pub(in crate::runtime) fn payload_declaration(
         &self,
     ) -> nervix_models::IngestorPayloadDeclaration {
-        self.declared_input.entity_kind().capabilities().payload
+        nervix_models::IngestorEntityCapabilities::of(self.declared_input.entity_kind()).payload
     }
 
     /// The capabilities this ingestor's connector runs with, derived from the ingestor vocabulary.
@@ -178,9 +178,7 @@ impl IngestorSpec {
                 .supports_quiesce(self.declared_input.quiesce_mode()),
             instances,
             acknowledgement,
-            self.declared_input
-                .entity_kind()
-                .capabilities()
+            nervix_models::IngestorEntityCapabilities::of(self.declared_input.entity_kind())
                 .position_class,
         )
     }
@@ -2024,23 +2022,20 @@ impl IngestorLoopServices for RuntimeIngestorHost {
 
     fn read_budget(&mut self, window: NonZeroUsize) -> IngestorReadBudget {
         match &self.allowance {
-            Some(allowance) if allowance.handling() == nervix_models::RateLimitHandling::Hold => {
-                allowance.read_budget(window)
-            }
-            Some(_) => IngestorReadBudget::Take(window),
+            Some(allowance) => allowance.read_budget(window),
             None => IngestorReadBudget::Take(window),
         }
     }
 
     fn record_rate_limit_hold_started(&self) {
         if let Some(allowance) = &self.allowance {
-            allowance.record_hold_started();
+            allowance.record_pause_started();
         }
     }
 
     fn record_rate_limit_hold_ended(&self, held: Duration) {
         if let Some(allowance) = &self.allowance {
-            allowance.record_hold_ended(held);
+            allowance.record_pause_ended(held);
         }
     }
 

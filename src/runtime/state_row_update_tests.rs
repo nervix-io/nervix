@@ -777,7 +777,7 @@ async fn the_values_of_a_row_keep_no_other_row_in_memory() {
             for value in values {
                 bytes += value.values.get_buffer_memory_size();
             }
-            Ok(bytes)
+            Ok::<_, error_stack::Report<crate::runtime_schema::RuntimeSchemaError>>(bytes)
         })
         .await
         .assured("the fixture's executor admits 64 short labels");
@@ -804,7 +804,9 @@ async fn values_larger_than_the_bulk_memory_are_copied_one_row_at_a_time() {
 
     let refused = computed(&executor, &update, &[large.clone(), large.clone()])
         .await
-        .into_rows(&executor, |_, _| Ok(()))
+        .into_rows(&executor, |_, _| {
+            Ok::<_, error_stack::Report<crate::runtime_schema::RuntimeSchemaError>>(())
+        })
         .await
         .expect_err("the values of both rows never fit together");
     assert!(
@@ -817,7 +819,11 @@ async fn values_larger_than_the_bulk_memory_are_copied_one_row_at_a_time() {
 
     let alone = computed(&executor, &update, &[large])
         .await
-        .into_rows(&executor, |_, values| Ok(values[0].values.to_data().len()))
+        .into_rows(&executor, |_, values| {
+            Ok::<_, error_stack::Report<crate::runtime_schema::RuntimeSchemaError>>(
+                values[0].values.to_data().len(),
+            )
+        })
         .await
         .assured("one row takes all the memory there is");
     assert_eq!(alone, [Some(1)]);

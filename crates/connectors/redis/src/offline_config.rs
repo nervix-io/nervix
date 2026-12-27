@@ -18,22 +18,22 @@
 )]
 
 use error_stack::ResultExt as _;
-use nervix_connector::{
-    OfflineClientConfigError, client_config_value, optional_client_config_value,
-};
-use nervix_models::{ClientConfigEntry, ConnectorKind};
+use nervix_connector::{ClientConfigReader, ClientConfigReaderExt as _, OfflineClientConfigError};
+use nervix_connector_redis_declarations::{ADDR, MAX_MESSAGE_SIZE, RedisDeclarations};
+use nervix_models::ClientConfigEntry;
 
 /// Parse the current address without opening a connection or resolving its host.
 pub fn validate_client_configuration(
     config: &[ClientConfigEntry],
 ) -> error_stack::Result<(), OfflineClientConfigError> {
-    let address = client_config_value(config, "addr", ConnectorKind::Redis)
-        .change_context(OfflineClientConfigError::key("addr"))?;
-    redis::Client::open(address.as_str()).change_context(OfflineClientConfigError::key("addr"))?;
-    if optional_client_config_value(config, crate::pubsub::MAX_MESSAGE_SIZE).is_some() {
-        crate::RedisPubSubIngestorPlan::max_message_size(config).change_context(
-            OfflineClientConfigError::key(crate::pubsub::MAX_MESSAGE_SIZE),
-        )?;
+    let reader = ClientConfigReader::for_connector::<RedisDeclarations>(config);
+    let address = reader
+        .required_config(&ADDR)
+        .change_context(OfflineClientConfigError::key(ADDR.name))?;
+    redis::Client::open(address).change_context(OfflineClientConfigError::key(ADDR.name))?;
+    if reader.has(&MAX_MESSAGE_SIZE) {
+        crate::RedisPubSubIngestorPlan::max_message_size(config)
+            .change_context(OfflineClientConfigError::key(MAX_MESSAGE_SIZE.name))?;
     }
     Ok(())
 }

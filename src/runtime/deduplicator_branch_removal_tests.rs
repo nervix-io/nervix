@@ -172,8 +172,8 @@ impl DeduplicatorUnit {
             template: &self.template,
             domain_clock: &self.domain_clock,
             course: &self.context.course,
-            told_to_end: &CancellationToken::new(),
             stop: &stop,
+            tenure: &staying_unit(),
         };
         let held = dispatch_processor_node_input(
             context,
@@ -268,7 +268,7 @@ impl DeduplicatorUnit {
             self.context.clone(),
             &self.template,
             key.clone(),
-            ProcessorBranchLifetime::Restored,
+            ProcessorBranchLifetime::Restored { claimed_copy: None },
             incarnation,
             &RetainedStateOpening::OnNodeExecutor,
         )
@@ -534,6 +534,7 @@ async fn a_released_branch_its_partition_removes_leaves_no_keys() {
             last_activity: handed_over.restored_at,
             incarnation: handed_over.incarnation,
             checkpoints: Vec::new(),
+            claimed_copy: None,
             start: holder_start(1),
         }),
     ));

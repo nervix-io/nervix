@@ -6,18 +6,26 @@ use std::{
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::Entropy;
 use nervix_models::{
-    AckMode, ClusterNodeName, CreateGenerator, DomainSchedule, EntityGateTargets, Model, ModelKind,
-    ModelName, NodeParametrization, NodeRef, NodeSchedule, NodeUnitRef, PlacementGroup,
-    ProcessorOutputs, RelayName, ScheduledDomain, ScheduledNode, SchemaFingerprint, Unit,
+    AckMode, Assignment, AssignmentTarget, ClusterNodeName, CreateGenerator, CreateReingestor,
+    DomainSchedule, EntityGateTargets, ErrorArm, ErrorArmAction, ErrorArmBody, ErrorArms,
+    ErrorClassSelector, Expression, FieldReference, FieldScope, FlushPolicy,
+    MaterializedRelayState, Model, ModelKind, ModelName, NodeParametrization, NodeRef,
+    NodeSchedule, NodeUnitRef, ParametrizerPartitions, PlacementGroup, ProcessorInputs,
+    ProcessorOutput, ProcessorOutputs, RelayName, RouteConstruction, RouteParametrization,
+    ScheduledDomain, SchemaFingerprint, Unit, UnitKind,
 };
 use nonzero_ext::nonzero;
 
 use super::{EntityHoldDrain, EntityHoldOrder, EntityHoldPhase, HeldRows, MovedIngestorTurn};
 use crate::registry::{
     EntityGatePlan,
+    domain_state::DomainState,
     test_fixtures::{
-        arms_sending_to, example_graph_models, ingestor, junction, named, relay, single_units,
+        arms_sending_to, branch_schema, example_graph_models, ingestor, junction, named,
+        parametrizer, relay, relay_parametrized_by, schema, single_units, with_inherit_all,
+        with_output_parametrization,
     },
+    unit_placement::units_exchange_rows,
 };
 
 /// Every shape below adds its nodes to these relays. `reader` reads `aside`, and every change
@@ -53,18 +61,17 @@ const SYNTH: &str = "CREATE GENERATOR synth USING MATERIALIZED STATE sampled EAC
                      UNPARAMETRIZED TO aside SET k = relay_state.sampled.k, v = \
                      relay_state.sampled.v FLUSH IMMEDIATE;";
 
-fn scheduled(domain: nervix_models::DomainName, models: Vec<Model>) -> DomainSchedule {
-    DomainSchedule::new(
-        domain,
-        models
-            .into_iter()
-            .map(|model| ScheduledNode::new(model, SchemaFingerprint::from_digest([0; 32]))),
-        Vec::new(),
-    )
-}
-
 fn node(kind: ModelKind, name: &str) -> NodeRef {
     NodeRef::new(kind, named::<ModelName>(name))
+}
+
+/// Builds a validated `ScheduledDomain` from Plexus statements so partitioned relays, processors
+/// and multi-instance emitters carry their exact resolved units.
+fn validated_scheduled_domain(case: &str, statements: &str) -> ScheduledDomain {
+    let (domain, models) = example_graph_models(case, statements);
+    let state = DomainState::build(&domain, &models.into_iter().collect())
+        .assured("the fixture graph validates");
+    ScheduledDomain::new(domain, state.graph.unplaced_schedule_nodes(), Vec::new())
 }
 
 /// What an alteration that affects `affected` and `reader` holds, and the order it closes it in,
@@ -665,7 +672,7 @@ fn an_ingestor_the_running_graph_lacks_has_no_place_in_a_moves_order() {
                TO aside INHERIT ALL FLUSH IMMEDIATE;"
         ),
     );
-    let running = scheduled(domain, models);
+    let running = scheduled_domain(domain, models);
 
     for ingestors in [
         MovedIngestorTurn::WithTheHold,
@@ -691,22 +698,31 @@ fn an_ingestor_the_running_graph_lacks_has_no_place_in_a_moves_order() {
 fn a_move_phase_drains_only_the_units_the_move_moves() {
     let changed = node(ModelKind::Junction, "changed");
     let reader = node(ModelKind::Junction, "reader");
-    let (domain, models) = example_graph_models(
+    let running = validated_scheduled_domain(
         "partition",
-        &format!(
-            "{BASE}{KEPT}
-             CREATE JUNCTION changed FROM input UNPARAMETRIZED
-               TO aside INHERIT ALL FLUSH IMMEDIATE;"
-        ),
+        "CREATE UNPACED DOMAIN holds;
+         CREATE SCHEMA rec ( tenant STRING, k STRING, v I64 );
+         CREATE SCHEMA tenant_key ( tenant STRING );
+         CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h PARTITIONS 2 MAX BRANCHES 16 EVICT \
+         LRU;
+         CREATE RELAY input SCHEMA rec PARAMETRIZED BY by_tenant;
+         CREATE RELAY elsewhere SCHEMA rec PARAMETRIZED BY by_tenant;
+         CREATE RELAY aside SCHEMA rec PARAMETRIZED BY by_tenant;
+         CREATE RELAY result SCHEMA rec PARAMETRIZED BY by_tenant;
+         CREATE JUNCTION kept FROM elsewhere PARAMETRIZED BY by_tenant
+           TO aside INHERIT ALL FLUSH IMMEDIATE;
+         CREATE JUNCTION changed FROM input PARAMETRIZED BY by_tenant
+           TO aside INHERIT ALL FLUSH IMMEDIATE;
+         CREATE JUNCTION reader FROM aside PARAMETRIZED BY by_tenant
+           TO result INHERIT ALL FLUSH IMMEDIATE;",
     );
-    let schedule = scheduled(domain, models);
     let moved = [
         NodeUnitRef::new(changed.clone(), Unit::partition(1)),
-        NodeUnitRef::new(reader, Unit::SINGLE),
+        NodeUnitRef::new(reader, Unit::partition(1)),
     ];
 
     let order = EntityHoldOrder::plan_move(
-        &schedule,
+        &running,
         &moved,
         &relays(&["aside", "input"]),
         HeldRows::OnOneClusterNode,
@@ -720,6 +736,248 @@ fn a_move_phase_drains_only_the_units_the_move_moves() {
             targets: EntityGateTargets::Units(vec![NodeUnitRef::new(changed, Unit::partition(1))]),
             drain: EntityHoldDrain::Emptied,
         }]
+    );
+}
+
+/// `arriving` feeds both `other` and `feeder`; `feeder` writes into `input`, which `changed` reads.
+/// Every node shares 4 partitions.
+///
+/// - Row 1: moving partition 1 of `other` and `changed` while all of `feeder` stays empties
+///   `arriving` for `other(p1)` before `input` closes.
+/// - Row 2: moving partition 3 of `feeder` alongside them leaves `feeder(p1)` in place, so
+///   `arriving` still closes and empties for `other(p1)` before `input(p1)` closes.
+/// - Moving `changed(p3)` too drains `feeder(p3)` before `input(p3)` closes while still emptying
+///   `arriving(p1)` for `other(p1)` before `input(p1)` closes.
+/// - Moving `other(p1)` and `changed(p3)` alone touches disjoint partitions of a same-parametrizer
+///   corridor, so no early emptying phase is required.
+#[test]
+fn a_partial_move_of_a_carrying_junction_empties_the_staying_partitions_upstream_relay() {
+    let mut running = validated_scheduled_domain(
+        "partial carrying junction",
+        "CREATE UNPACED DOMAIN holds;
+         CREATE SCHEMA rec ( tenant STRING, k STRING, v I64 );
+         CREATE SCHEMA rec_key ( k STRING );
+         CREATE SCHEMA tenant_key ( tenant STRING );
+         CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h PARTITIONS 4 MAX BRANCHES 16 EVICT \
+         LRU;
+         CREATE RELAY arriving SCHEMA rec PARAMETRIZED BY by_tenant;
+         CREATE RELAY input SCHEMA rec PARAMETRIZED BY by_tenant;
+         CREATE RELAY result_other SCHEMA rec PARAMETRIZED BY by_tenant;
+         CREATE RELAY result_changed SCHEMA rec PARAMETRIZED BY by_tenant;
+         CREATE JUNCTION other FROM arriving PARAMETRIZED BY by_tenant
+           TO result_other INHERIT ALL FLUSH IMMEDIATE;
+         CREATE JUNCTION feeder FROM arriving PARAMETRIZED BY by_tenant
+           TO input INHERIT ALL FLUSH IMMEDIATE;
+         CREATE DEDUPLICATOR changed FROM input DEDUPLICATE ON SCHEMA rec_key INHERIT k MAX TIME 1h
+           PARAMETRIZED BY by_tenant TO result_changed INHERIT ALL FLUSH IMMEDIATE;",
+    );
+    let other = node(ModelKind::Junction, "other");
+    let feeder = node(ModelKind::Junction, "feeder");
+    let changed = node(ModelKind::Deduplicator, "changed");
+    for placed in [
+        node(ModelKind::Relay, "arriving"),
+        node(ModelKind::Relay, "input"),
+        node(ModelKind::Relay, "result_other"),
+        node(ModelKind::Relay, "result_changed"),
+        other.clone(),
+        changed.clone(),
+    ] {
+        running
+            .placement
+            .of_mut(&placed)
+            .assured("every fixture node has placement")
+            .place_every_unit(Some(named("node-1")), vec![named("node-1")]);
+    }
+    let feeder_placement = running
+        .placement
+        .of_mut(&feeder)
+        .assured("feeder has placement");
+    for partition in [0, 1, 2] {
+        feeder_placement.place_unit(
+            Unit::partition(partition),
+            Some(named("node-2")),
+            vec![named("node-2")],
+        );
+    }
+    feeder_placement.place_unit(
+        Unit::partition(3),
+        Some(named("node-1")),
+        vec![named("node-1")],
+    );
+
+    let other_p1 = NodeUnitRef::new(other.clone(), Unit::partition(1));
+    let feeder_p3 = NodeUnitRef::new(feeder.clone(), Unit::partition(3));
+    let changed_p1 = NodeUnitRef::new(changed.clone(), Unit::partition(1));
+    let changed_p3 = NodeUnitRef::new(changed.clone(), Unit::partition(3));
+
+    // Row 1: all of `feeder` stays.
+    let row1_moved = [other_p1.clone(), changed_p1.clone()];
+    let row1_plan =
+        EntityGatePlan::for_ownership_handoff(Some(&running), Some(&running), row1_moved);
+    assert_eq!(row1_plan.relays(), relays(&["arriving", "input"]));
+    assert_eq!(
+        row1_plan.hold_order(Some(&running)).phases(),
+        [EntityHoldPhase {
+            relays: relays(&["arriving"]),
+            targets: EntityGateTargets::Units(vec![other_p1.clone()]),
+            drain: EntityHoldDrain::RelaysEmptiedEverywhere,
+        }]
+    );
+
+    // Row 2: partition 3 of `feeder` moves, partition 1 stays.
+    let row2_moved = [other_p1.clone(), feeder_p3.clone(), changed_p1.clone()];
+    let row2_plan =
+        EntityGatePlan::for_ownership_handoff(Some(&running), Some(&running), row2_moved);
+    assert_eq!(row2_plan.relays(), relays(&["arriving", "input"]));
+    assert_eq!(
+        row2_plan.hold_order(Some(&running)).phases(),
+        [EntityHoldPhase {
+            relays: relays(&["arriving"]),
+            targets: EntityGateTargets::Units(vec![other_p1.clone()]),
+            drain: EntityHoldDrain::RelaysEmptiedEverywhere,
+        }],
+        "partition 1 of `arriving` must empty before partition 1 of `input` closes"
+    );
+
+    // Both partitions 1 and 3 of `changed` move: partition 1 empties `arriving` for staying
+    // `feeder(p1)` AND partition 3 drains `feeder(p3)` before `input` closes.
+    let both_moved = [
+        other_p1.clone(),
+        feeder_p3.clone(),
+        changed_p1,
+        changed_p3.clone(),
+    ];
+    let both_plan =
+        EntityGatePlan::for_ownership_handoff(Some(&running), Some(&running), both_moved);
+    assert_eq!(both_plan.relays(), relays(&["arriving", "input"]));
+    assert_eq!(
+        both_plan.hold_order(Some(&running)).phases(),
+        [
+            EntityHoldPhase {
+                relays: relays(&["arriving"]),
+                targets: EntityGateTargets::Units(vec![other_p1.clone()]),
+                drain: EntityHoldDrain::RelaysEmptiedEverywhere,
+            },
+            EntityHoldPhase {
+                relays: relays(&["arriving"]),
+                targets: EntityGateTargets::Units(vec![feeder_p3]),
+                drain: EntityHoldDrain::EmptiedOnceHandedOn,
+            },
+        ]
+    );
+
+    // Disjoint partitions across a same-parametrizer junction: `other(p1)` and `changed(p3)` do not
+    // share a partition through `feeder`, so no emptying phase is needed.
+    let disjoint_moved = [other_p1, changed_p3];
+    let disjoint_plan =
+        EntityGatePlan::for_ownership_handoff(Some(&running), Some(&running), disjoint_moved);
+    assert_eq!(disjoint_plan.relays(), relays(&["arriving", "input"]));
+    assert_eq!(
+        disjoint_plan.hold_order(Some(&running)).phases(),
+        [],
+        "partition 1 of `arriving` never feeds partition 3 of `input` through a partitioned \
+         junction"
+    );
+}
+
+/// A reingestor runs as `Unit::SINGLE` and routes rows from any partition of its input
+/// parametrization to any partition of its output parametrization. Even when the moved upstream
+/// and downstream units sit on different partitions, every concerned upstream partition must empty
+/// before any downstream partition closes.
+#[test]
+fn a_staying_reingestor_empties_every_concerned_upstream_partition_before_downstream_closes() {
+    let running = validated_scheduled_domain(
+        "staying reingestor",
+        "CREATE UNPACED DOMAIN holds;
+         CREATE SCHEMA rec ( tenant STRING, region STRING, k STRING, v I64 );
+         CREATE SCHEMA tenant_key ( tenant STRING );
+         CREATE SCHEMA region_key ( region STRING );
+         CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h PARTITIONS 4 MAX BRANCHES 16 EVICT \
+         LRU;
+         CREATE PARAMETRIZER by_region SCHEMA region_key TTL 1h PARTITIONS 4 MAX BRANCHES 16 EVICT \
+         LRU;
+         CREATE RELAY arriving SCHEMA rec PARAMETRIZED BY by_tenant;
+         CREATE RELAY input SCHEMA rec PARAMETRIZED BY by_region;
+         CREATE RELAY result_other SCHEMA rec PARAMETRIZED BY by_tenant;
+         CREATE RELAY result_changed SCHEMA rec PARAMETRIZED BY by_region;
+         CREATE JUNCTION other FROM arriving PARAMETRIZED BY by_tenant
+           TO result_other INHERIT ALL FLUSH IMMEDIATE;
+         CREATE REINGESTOR bridge FROM arriving
+           TO input INHERIT ALL PARAMETRIZED BY by_region SET region = input.region FLUSH \
+         IMMEDIATE;
+         CREATE JUNCTION changed FROM input PARAMETRIZED BY by_region
+           TO result_changed INHERIT ALL FLUSH IMMEDIATE;",
+    );
+    let other = node(ModelKind::Junction, "other");
+    let changed = node(ModelKind::Junction, "changed");
+    let other_p1 = NodeUnitRef::new(other.clone(), Unit::partition(1));
+    let other_p2 = NodeUnitRef::new(other, Unit::partition(2));
+    let changed_p3 = NodeUnitRef::new(changed, Unit::partition(3));
+
+    let moved = [other_p1.clone(), other_p2.clone(), changed_p3];
+    let plan = EntityGatePlan::for_ownership_handoff(Some(&running), Some(&running), moved);
+    assert_eq!(plan.relays(), relays(&["arriving", "input"]));
+    assert_eq!(
+        plan.hold_order(Some(&running)).phases(),
+        [EntityHoldPhase {
+            relays: relays(&["arriving"]),
+            targets: EntityGateTargets::Units(vec![other_p1, other_p2]),
+            drain: EntityHoldDrain::RelaysEmptied,
+        }],
+        "a staying reingestor crosses partitions, so every concerned partition of `arriving` \
+         empties before `input` closes"
+    );
+}
+
+/// An unparametrized multi-instance emitter with an error arm sits between two unparametrized
+/// relays. Moving only instance 0 leaves instance 1 carrying error rows from `arriving` into
+/// `input`, so both emptying `arriving` and draining instance 0 run before `input` closes.
+#[test]
+fn a_partial_move_of_a_multi_instance_emitter_with_an_error_arm_empties_its_upstream_relay() {
+    let running = validated_scheduled_domain(
+        "partial multi-instance emitter",
+        "CREATE UNPACED DOMAIN holds;
+         CREATE SCHEMA rec ( k STRING, v I64 );
+         CREATE WIRE JSON SCHEMA rec_wire MODE STRICT ( k string, v integer );
+         CREATE WIRE JSON CODEC rec_codec FROM WIRE SCHEMA rec_wire TO SCHEMA rec;
+         CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
+         CREATE RELAY arriving SCHEMA rec UNPARAMETRIZED;
+         CREATE RELAY input SCHEMA rec UNPARAMETRIZED;
+         CREATE RELAY result_other SCHEMA rec UNPARAMETRIZED;
+         CREATE RELAY result_changed SCHEMA rec UNPARAMETRIZED;
+         CREATE JUNCTION other FROM arriving UNPARAMETRIZED
+           TO result_other INHERIT ALL FLUSH IMMEDIATE;
+         CREATE KAFKA TOPIC EMITTER feeder FROM arriving INSTANCES 2
+           TO broker TOPIC 'orders' MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
+           ENCODE USING rec_codec INHERIT ALL FLUSH IMMEDIATE
+           ON ANY ERROR SEND TO input SET k = input.k, v = input.v;
+         CREATE JUNCTION changed FROM input UNPARAMETRIZED
+           TO result_changed INHERIT ALL FLUSH IMMEDIATE;",
+    );
+    let other = node(ModelKind::Junction, "other");
+    let feeder = node(ModelKind::Emitter, "feeder");
+    let changed = node(ModelKind::Junction, "changed");
+    let other_u = NodeUnitRef::new(other, Unit::SINGLE);
+    let feeder_i0 = NodeUnitRef::new(feeder, Unit::try_instance(0).assured("instance 0 is valid"));
+    let changed_u = NodeUnitRef::new(changed, Unit::SINGLE);
+
+    let moved = [other_u.clone(), feeder_i0.clone(), changed_u];
+    let plan = EntityGatePlan::for_ownership_handoff(Some(&running), Some(&running), moved);
+    assert_eq!(plan.relays(), relays(&["arriving", "input"]));
+    assert_eq!(
+        plan.hold_order(Some(&running)).phases(),
+        [
+            EntityHoldPhase {
+                relays: relays(&["arriving"]),
+                targets: EntityGateTargets::Units(vec![feeder_i0.clone(), other_u]),
+                drain: EntityHoldDrain::RelaysEmptied,
+            },
+            EntityHoldPhase {
+                relays: Vec::new(),
+                targets: EntityGateTargets::Units(vec![feeder_i0]),
+                drain: EntityHoldDrain::Emptied,
+            },
+        ]
     );
 }
 
@@ -909,8 +1167,17 @@ impl GeneratedAlteration {
         for node in &self.affected {
             taken_from.extend(self.intake(node));
         }
+        let mut sampled_by_affected = BTreeSet::new();
+        for node in &self.affected {
+            if node.kind == ModelKind::Generator {
+                sampled_by_affected.extend(self.intake(node));
+            }
+        }
         let mut written_by_affected_alone = BTreeSet::new();
         for relay in &taken_from {
+            if sampled_by_affected.contains(relay) {
+                continue;
+            }
             let mut writers = Vec::new();
             for node in self.schedule.nodes.values() {
                 let access = node.config.relay_access();
@@ -1181,9 +1448,10 @@ impl GeneratedAlteration {
 fn bolero_every_affected_node_drains_before_its_rows_would_meet_a_closed_relay() {
     bolero::check!()
         .with_iterations(512)
-        .with_max_len(96)
+        .with_max_len(128)
         .for_each(|bytes: &[u8]| {
-            let alteration = GeneratedAlteration::draw(&mut Entropy::new(bytes));
+            let mut entropy = Entropy::new(bytes);
+            let alteration = GeneratedAlteration::draw(&mut entropy);
             let affected = alteration.affected.clone();
             let plan = EntityGatePlan::for_model_change(
                 Some(&alteration.schedule),
@@ -1280,6 +1548,7 @@ fn bolero_every_affected_node_drains_before_its_rows_would_meet_a_closed_relay()
                 alteration.assert_empties(relay, &held, &held, &order);
             }
             check_move_of_the_same_nodes(&alteration);
+            check_partial_partition_move(&mut entropy);
         });
 }
 
@@ -1409,13 +1678,7 @@ fn check_move_of_the_same_nodes(alteration: &GeneratedAlteration) {
     let turn = alteration.moved_ingestor_turn();
     let drains_before_any_freeze = turn == MovedIngestorTurn::BeforeAnyNodeFreezes;
     assert_eq!(
-        EntityHoldOrder::plan_move(
-            &alteration.schedule,
-            &with_created,
-            plan.relays(),
-            rows,
-            turn,
-        ),
+        EntityHoldOrder::plan_move(&alteration.domain, &with_created, plan.relays(), rows, turn,),
         order,
         "a node the running graph lacks has no place in the order"
     );
@@ -1522,5 +1785,521 @@ fn check_move_of_the_same_nodes(alteration: &GeneratedAlteration) {
     }
     for relay in held.difference(&closed) {
         alteration.assert_empties(relay, &held, &held, &order);
+    }
+}
+
+/// A partitioned graph without a loop (with 2 or 3 partitions, partitioned junctions — some with
+/// error arms — generators, and cross-partition reingestors) in which individual units are chosen
+/// independently to move or stay and placed on any of three cluster nodes.
+struct GeneratedPartialMove {
+    domain: ScheduledDomain,
+    moved: Vec<NodeUnitRef>,
+}
+
+impl GeneratedPartialMove {
+    fn draw(entropy: &mut Entropy<'_>) -> Self {
+        let partitions_a = match entropy.byte() % 2 {
+            0 => nonzero!(2u16),
+            _ => nonzero!(3u16),
+        };
+        let partitions_b = match entropy.byte() % 2 {
+            0 => nonzero!(2u16),
+            _ => nonzero!(3u16),
+        };
+        let Model::Parametrizer(mut param_a) = parametrizer("tenants_a", "tenant_a_key") else {
+            unreachable!("the fixture builds a parametrizer declaration");
+        };
+        param_a.partitions = ParametrizerPartitions::Direct(partitions_a);
+        let Model::Parametrizer(mut param_b) = parametrizer("tenants_b", "tenant_b_key") else {
+            unreachable!("the fixture builds a parametrizer declaration");
+        };
+        param_b.partitions = ParametrizerPartitions::Direct(partitions_b);
+
+        let mut models = vec![
+            schema("rec"),
+            branch_schema("tenant_a_key", &["value"]),
+            branch_schema("tenant_b_key", &["value"]),
+            Model::Parametrizer(param_a),
+            Model::Parametrizer(param_b),
+        ];
+        for (index, name) in GENERATED_RELAYS.iter().copied().enumerate() {
+            let param = if index < 3 { "tenants_a" } else { "tenants_b" };
+            let Model::Relay(mut relay_model) = relay_parametrized_by(name, "rec", param) else {
+                unreachable!("the fixture builds a relay");
+            };
+            relay_model.materialized_state = Some(MaterializedRelayState::LastByTimestamp);
+            models.push(Model::Relay(relay_model));
+        }
+
+        let input_value =
+            Expression::Field(FieldReference::scoped(FieldScope::Input, named("value")));
+        let count = entropy.count(6);
+        for index in 0..count {
+            let name = format!("p{index}");
+            let model = match entropy.byte() % 5 {
+                0 => {
+                    let corridor = usize::from(entropy.byte() % 2);
+                    let base = corridor * 3;
+                    let param = if corridor == 0 {
+                        "tenants_a"
+                    } else {
+                        "tenants_b"
+                    };
+                    let from = base + entropy.index(nonzero!(2_usize));
+                    let later = &GENERATED_RELAYS[from + 1..base + 3];
+                    let into = GeneratedAlteration::pick(entropy, later);
+                    let construction = RouteConstruction {
+                        assignments: vec![Assignment {
+                            target: AssignmentTarget::bare(named("value")),
+                            value: Expression::Field(FieldReference::scoped(
+                                FieldScope::RelayState {
+                                    relay: named(GENERATED_RELAYS[from]),
+                                },
+                                named("value"),
+                            )),
+                        }],
+                        ..RouteConstruction::default()
+                    };
+                    Model::Generator(CreateGenerator {
+                        labels: Default::default(),
+                        name: named(&name),
+                        materialized_relay: named(GENERATED_RELAYS[from]),
+                        parametrized_by: NodeParametrization::parametrized_by(named(param)),
+                        each: "1s".parse().assured("one second is a valid cadence"),
+                        output_routes: ProcessorOutputs::new(vec![ProcessorOutput {
+                            relay: named(into),
+                            construction,
+                            flush_policy: Some(FlushPolicy::Immediate),
+                            error_arms: ErrorArms::NONE,
+                            parametrization: None,
+                        }]),
+                    })
+                }
+                1 => {
+                    let from = GENERATED_RELAYS[entropy.index(nonzero!(3_usize))];
+                    let into = GENERATED_RELAYS[3 + entropy.index(nonzero!(3_usize))];
+                    Model::Reingestor(CreateReingestor {
+                        labels: Default::default(),
+                        name: named(&name),
+                        from: ProcessorInputs::single(named(from)),
+                        output_routes: with_output_parametrization(
+                            with_inherit_all(ProcessorOutputs::single(named(into)))
+                                .with_flush_policy(FlushPolicy::Immediate),
+                            RouteParametrization::ParametrizedBy {
+                                parametrizer: named("tenants_b"),
+                                assignments: vec![Assignment {
+                                    target: AssignmentTarget::bare(named("value")),
+                                    value: input_value.clone(),
+                                }],
+                            },
+                        ),
+                        mode: AckMode::Attached,
+                        filter_where: None,
+                        materialized_state: Vec::new(),
+                        error_arms: ErrorArms::NONE,
+                    })
+                }
+                shape => {
+                    let corridor = usize::from(entropy.byte() % 2);
+                    let base = corridor * 3;
+                    let param = if corridor == 0 {
+                        "tenants_a"
+                    } else {
+                        "tenants_b"
+                    };
+                    let first = base + entropy.index(nonzero!(2_usize));
+                    let second = base + entropy.index(nonzero!(2_usize));
+                    let later = &GENERATED_RELAYS[first.max(second) + 1..base + 3];
+                    let into = GeneratedAlteration::pick(entropy, later);
+                    let inputs = if shape == 2 && first != second {
+                        vec![GENERATED_RELAYS[first], GENERATED_RELAYS[second]]
+                    } else {
+                        vec![GENERATED_RELAYS[first]]
+                    };
+                    let Model::Junction(mut model) = junction(&name, &inputs, into) else {
+                        unreachable!("the fixture builds a junction");
+                    };
+                    model.parametrized_by = NodeParametrization::parametrized_by(named(param));
+                    if entropy.flag() {
+                        let failed = GeneratedAlteration::pick(entropy, later);
+                        model.error_arms = ErrorArms::new(vec![ErrorArm {
+                            class: ErrorClassSelector::Any,
+                            where_clause: None,
+                            body: ErrorArmBody::Handle(
+                                ErrorArmAction::SendTo {
+                                    relay: named(failed),
+                                    assignments: vec![Assignment {
+                                        target: AssignmentTarget::bare(named("value")),
+                                        value: input_value.clone(),
+                                    }],
+                                }
+                                .into(),
+                            ),
+                        }]);
+                    }
+                    Model::Junction(model)
+                }
+            };
+            models.push(model);
+        }
+
+        let state = DomainState::build(&named("partial_gen"), &models.into_iter().collect())
+            .assured("the generated partitioned graph validates");
+        let mut nodes = state.graph.unplaced_schedule_nodes();
+        let mut moved = Vec::new();
+        for scheduled in &mut nodes {
+            let identity = scheduled.node.identity();
+            let units = scheduled
+                .placement
+                .units
+                .keys()
+                .copied()
+                .collect::<Vec<_>>();
+            for unit in units {
+                let host = GENERATED_CLUSTER_NODES[entropy.index(nonzero!(3_usize))];
+                let host = named::<ClusterNodeName>(host);
+                scheduled
+                    .placement
+                    .place_unit(unit, Some(host.clone()), vec![host]);
+                if identity.kind != ModelKind::Parametrizer && entropy.byte() % 3 == 0 {
+                    moved.push(NodeUnitRef::new(identity.clone(), unit));
+                }
+            }
+        }
+        let domain = ScheduledDomain::new(named("partial_gen"), nodes, Vec::new());
+        Self { domain, moved }
+    }
+
+    fn relay_units(&self, relay: &RelayName) -> Vec<Unit> {
+        let Some(placed) = self.domain.node(&NodeRef::new(ModelKind::Relay, relay)) else {
+            return Vec::new();
+        };
+        placed.placement.units.keys().copied().collect()
+    }
+
+    /// The `(relay, unit)` pairs that the runtime closes for a gate with `relays` and `targets`,
+    /// mirroring `Runtime::relay_partition_targets`.
+    fn closed_units(
+        &self,
+        relays: &[RelayName],
+        targets: &[NodeUnitRef],
+    ) -> BTreeSet<(RelayName, Unit)> {
+        let mut closed = BTreeSet::new();
+        for relay in relays {
+            let relay_units = self.relay_units(relay);
+            let mut selected = BTreeSet::new();
+            let mut whole = false;
+            for member in targets {
+                let affects = member.node == NodeRef::new(ModelKind::Relay, relay)
+                    || self
+                        .domain
+                        .schedule
+                        .nodes
+                        .get(&member.node)
+                        .is_some_and(|node| {
+                            node.config.relay_access().intake().any(|r| r == relay)
+                        });
+                if !affects {
+                    continue;
+                }
+                match member.unit.kind() {
+                    UnitKind::Partition(_) if relay_units.contains(&member.unit) => {
+                        selected.insert(member.unit);
+                    }
+                    UnitKind::Partition(_) | UnitKind::Single | UnitKind::Instance(_) => {
+                        whole = true;
+                        break;
+                    }
+                }
+            }
+            if whole || selected.is_empty() {
+                for unit in relay_units {
+                    closed.insert((relay.clone(), unit));
+                }
+            } else {
+                for unit in selected {
+                    closed.insert((relay.clone(), unit));
+                }
+            }
+        }
+        closed
+    }
+
+    /// Every `(relay, unit)` reachable from rows leaving `(node, unit)` through any number of units.
+    fn reached_by_unit(&self, node: &NodeRef, unit: Unit) -> BTreeSet<(RelayName, Unit)> {
+        let Some(placed) = self.domain.node(node) else {
+            return BTreeSet::new();
+        };
+        let mut reached = BTreeSet::new();
+        for write in placed.node.config.relay_access().writes {
+            for relay_unit in self.relay_units(write.relay) {
+                if units_exchange_rows(&placed, unit, relay_unit) {
+                    reached.insert((write.relay.clone(), relay_unit));
+                }
+            }
+        }
+        self.reached_from_units(reached)
+    }
+
+    fn reached_from_units(
+        &self,
+        mut reached: BTreeSet<(RelayName, Unit)>,
+    ) -> BTreeSet<(RelayName, Unit)> {
+        loop {
+            let before = reached.len();
+            for placed in self.domain.nodes() {
+                let access = placed.node.config.relay_access();
+                for &unit in placed.placement.units.keys() {
+                    let reads_reached = access.intake().any(|relay| {
+                        self.relay_units(relay).into_iter().any(|relay_unit| {
+                            units_exchange_rows(&placed, unit, relay_unit)
+                                && reached.contains(&(relay.clone(), relay_unit))
+                        })
+                    });
+                    if !reads_reached {
+                        continue;
+                    }
+                    for write in &access.writes {
+                        for relay_unit in self.relay_units(write.relay) {
+                            if units_exchange_rows(&placed, unit, relay_unit) {
+                                reached.insert((write.relay.clone(), relay_unit));
+                            }
+                        }
+                    }
+                }
+            }
+            if reached.len() == before {
+                return reached;
+            }
+        }
+    }
+
+    /// Every staying unit that reads records from `(relay, relay_unit)` and can deliver rows
+    /// (directly or through further units) into `target_closed`.
+    fn staying_carriers_of(
+        &self,
+        relay: &RelayName,
+        relay_unit: Unit,
+        moved: &BTreeSet<NodeUnitRef>,
+        target_closed: &BTreeSet<(RelayName, Unit)>,
+    ) -> Vec<NodeUnitRef> {
+        let mut carriers = Vec::new();
+        for placed in self.domain.nodes() {
+            let identity = placed.identity();
+            if !placed
+                .node
+                .config
+                .relay_access()
+                .record_inputs
+                .contains(&relay)
+            {
+                continue;
+            }
+            for &unit in placed.placement.units.keys() {
+                let member = NodeUnitRef::new(identity.clone(), unit);
+                if moved.contains(&member) || !units_exchange_rows(&placed, unit, relay_unit) {
+                    continue;
+                }
+                if !self
+                    .reached_by_unit(&identity, unit)
+                    .is_disjoint(target_closed)
+                {
+                    carriers.push(member);
+                }
+            }
+        }
+        carriers
+    }
+
+    /// Asserts that `(relay, relay_unit)` can empty while `closed` is closed: no staying unit
+    /// reading `(relay, relay_unit)` delivers into a relay unit in `closed`.
+    fn assert_unit_empties(
+        &self,
+        relay: &RelayName,
+        relay_unit: Unit,
+        moved: &BTreeSet<NodeUnitRef>,
+        whole_closed: &BTreeSet<(RelayName, Unit)>,
+        closed: &BTreeSet<(RelayName, Unit)>,
+        order: &EntityHoldOrder,
+    ) {
+        for carrier in self.staying_carriers_of(relay, relay_unit, moved, whole_closed) {
+            assert!(
+                self.reached_by_unit(&carrier.node, carrier.unit)
+                    .is_disjoint(closed),
+                "({relay:?}, {relay_unit:?}) cannot empty in {order:?}: staying {carrier:?} \
+                 delivers into a relay unit closed no later ({closed:?})"
+            );
+        }
+    }
+
+    /// Every writer unit that writes into `(relay, relay_unit)`.
+    fn writers_of_unit(&self, relay: &RelayName, relay_unit: Unit) -> BTreeSet<NodeUnitRef> {
+        let mut writers = BTreeSet::new();
+        for placed in self.domain.nodes() {
+            let identity = placed.identity();
+            let writes = placed
+                .node
+                .config
+                .relay_access()
+                .writes
+                .iter()
+                .any(|write| write.relay == relay);
+            if !writes {
+                continue;
+            }
+            for &unit in placed.placement.units.keys() {
+                if units_exchange_rows(&placed, unit, relay_unit) {
+                    writers.insert(NodeUnitRef::new(identity.clone(), unit));
+                }
+            }
+        }
+        writers
+    }
+}
+
+/// A planned move that takes arbitrary subsets of partitions and cross-partition reingestors
+/// orders every phase safely per unit:
+/// - before any relay unit closes, every moved unit that delivers into it has drained and every
+///   held upstream relay unit carried into it by a staying unit has emptied;
+/// - every drained moved unit has all of its intake relay units closed (or written solely by
+///   already-drained moved units) and delivers into no already-closed relay unit;
+/// - no phase holds a unit outside the move, and no moved unit drains twice.
+fn check_partial_partition_move(entropy: &mut Entropy<'_>) {
+    let generated = GeneratedPartialMove::draw(entropy);
+    let plan = EntityGatePlan::for_ownership_handoff(
+        Some(&generated.domain),
+        Some(&generated.domain),
+        generated.moved.clone(),
+    );
+    let EntityGateTargets::Units(moved_list) = plan.targets() else {
+        panic!("a planned move holds units");
+    };
+    let moved = moved_list.iter().cloned().collect::<BTreeSet<_>>();
+    let held = plan.relays().iter().cloned().collect::<BTreeSet<_>>();
+    let whole_closed = generated.closed_units(plan.relays(), moved_list);
+    let order = plan.hold_order(Some(&generated.domain));
+
+    let mut closed = BTreeSet::<(RelayName, Unit)>::new();
+    let mut drained = BTreeSet::<NodeUnitRef>::new();
+
+    for phase in order.phases() {
+        let EntityGateTargets::Units(targets) = phase.targets() else {
+            panic!("{order:?} holds whole nodes in a partial-unit move");
+        };
+        for target in targets {
+            assert!(
+                moved.contains(target),
+                "{target:?} is not moved in {order:?}"
+            );
+        }
+        for relay in phase.relays() {
+            assert!(
+                held.contains(relay),
+                "{order:?} closes unplanned relay {relay:?}"
+            );
+        }
+        let phase_closed = generated.closed_units(phase.relays(), targets);
+        assert!(
+            phase_closed.is_subset(&whole_closed),
+            "{order:?} closes relay units outside the whole move: {:?} vs {:?}",
+            phase_closed,
+            whole_closed
+        );
+        // Before adding `phase_closed`, every moved unit that writes into a newly closed relay
+        // unit must already have drained.
+        for newly_closed in phase_closed.difference(&closed) {
+            for unit in &moved {
+                if unit.node.kind == ModelKind::Relay {
+                    continue;
+                }
+                if generated
+                    .reached_by_unit(&unit.node, unit.unit)
+                    .contains(newly_closed)
+                {
+                    assert!(
+                        drained.contains(unit),
+                        "{newly_closed:?} closes in {order:?} before moved writer {unit:?} drained"
+                    );
+                }
+            }
+        }
+        closed.extend(phase_closed.iter().cloned());
+
+        if phase.drain().empties_relays() {
+            assert!(
+                !phase_closed.is_empty(),
+                "emptying phase closes nothing in {order:?}"
+            );
+            for (relay, relay_unit) in &phase_closed {
+                generated.assert_unit_empties(
+                    relay,
+                    *relay_unit,
+                    &moved,
+                    &whole_closed,
+                    &closed,
+                    &order,
+                );
+            }
+            continue;
+        }
+
+        // Draining phase: every target drains while its intake is stopped and its downstream is
+        // still open.
+        for unit in targets {
+            let placed = generated
+                .domain
+                .node(&unit.node)
+                .assured("every moved unit belongs to the running domain");
+            for in_relay in placed.node.config.relay_access().intake() {
+                for in_unit in generated.relay_units(in_relay) {
+                    if !units_exchange_rows(&placed, unit.unit, in_unit) {
+                        continue;
+                    }
+                    let key = (in_relay.clone(), in_unit);
+                    let writers = generated.writers_of_unit(in_relay, in_unit);
+                    let all_writers_drained = !writers.is_empty() && writers.is_subset(&drained);
+                    assert!(
+                        closed.contains(&key) || all_writers_drained,
+                        "{unit:?} drains in {order:?} while intake {key:?} still accepts rows"
+                    );
+                }
+            }
+            assert!(
+                generated
+                    .reached_by_unit(&unit.node, unit.unit)
+                    .is_disjoint(&closed),
+                "{unit:?} drains in {order:?} after a downstream relay unit already closed"
+            );
+            assert!(
+                drained.insert(unit.clone()),
+                "{unit:?} drains twice in {order:?}"
+            );
+        }
+    }
+
+    // Whole hold: every moved unit that delivers into any relay unit closed by the whole hold
+    // must have drained in an earlier phase, and every relay unit closing only in the whole hold
+    // must be able to empty with all of `whole_closed` closed.
+    for unit in &moved {
+        if unit.node.kind == ModelKind::Relay {
+            continue;
+        }
+        assert!(
+            drained.contains(unit)
+                || generated
+                    .reached_by_unit(&unit.node, unit.unit)
+                    .is_disjoint(&whole_closed),
+            "moved {unit:?} would wait at a relay unit closed by the whole hold after {order:?}"
+        );
+    }
+    for (relay, relay_unit) in whole_closed.difference(&closed) {
+        generated.assert_unit_empties(
+            relay,
+            *relay_unit,
+            &moved,
+            &whole_closed,
+            &whole_closed,
+            &order,
+        );
     }
 }

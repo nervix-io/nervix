@@ -9,7 +9,7 @@
 )]
 
 use nervix_interconnect::state_change::VisitedKey;
-use nervix_models::{KeyVisit, Unit};
+use nervix_models::{BranchKeyPosition, KeyVisit, Unit};
 
 use super::*;
 use crate::runtime::test_fixtures::{holder_start, u32_branch_key};
@@ -26,12 +26,14 @@ fn a_key_reads_its_own_visits_among_those_of_many_keys_and_units() {
         let mut keys = keys
             .iter()
             .flatten()
-            .map(|key| VisitedKey {
+            .enumerate()
+            .map(|(index, key)| VisitedKey {
+                position: BranchKeyPosition::new(index.to_be_bytes().to_vec()),
                 fingerprint: key.fingerprint(),
                 visit,
             })
             .collect::<Vec<_>>();
-        keys.sort_unstable_by_key(|key| key.fingerprint);
+        keys.sort_unstable();
         keys
     };
     let visits = Arc::new(RangeVisits::of(&[

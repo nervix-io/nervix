@@ -227,7 +227,10 @@ impl CreateEmitter {
         action: crate::LostInFlightAction,
     ) -> error_stack::Result<(), AlterEmitterError> {
         let kind = self.connector.kind();
-        if let Some(refusal) = kind.capabilities().lost_in_flight.alteration_refusal(kind) {
+        if let Some(refusal) = crate::EmitterEntityCapabilities::of(kind)
+            .lost_in_flight
+            .alteration_refusal(kind)
+        {
             return Err(Report::new(AlterEmitterError::LostInFlight(refusal)));
         }
         self.connector.set_lost_in_flight(action);
@@ -241,7 +244,10 @@ impl CreateEmitter {
         instances: crate::EmitterInstances,
     ) -> error_stack::Result<(), AlterEmitterError> {
         let kind = self.connector.kind();
-        if let Some(refusal) = kind.capabilities().instancing.refusal(kind) {
+        if let Some(refusal) = crate::EmitterEntityCapabilities::of(kind)
+            .instancing
+            .refusal(kind)
+        {
             return Err(Report::new(AlterEmitterError::SingleInstance(refusal)));
         }
         self.instances = instances;
@@ -578,6 +584,8 @@ pub enum EmitterPublishingModeKind {
 /// A borrowed observation of an entity-owned publication policy. It is never stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmitterPublishing<'a> {
+    /// The entity updates local state synchronously and declares no `MODE` or retry policy.
+    None,
     ClientAck {
         window: &'a AckWindow,
         ack_timeout: &'a str,
@@ -597,12 +605,13 @@ pub enum EmitterPublishing<'a> {
 }
 
 impl<'a> EmitterPublishing<'a> {
-    pub fn retry_policy(self) -> &'a EmitterRetryPolicy {
+    pub fn retry_policy(self) -> Option<&'a EmitterRetryPolicy> {
         match self {
+            Self::None => None,
             Self::ClientAck { retry_policy, .. }
             | Self::NoAck { retry_policy }
             | Self::BrokerAck { retry_policy, .. }
-            | Self::RequestAck { retry_policy } => retry_policy,
+            | Self::RequestAck { retry_policy } => Some(retry_policy),
         }
     }
     pub fn ack_timeout(self) -> Option<&'a str> {
@@ -610,18 +619,19 @@ impl<'a> EmitterPublishing<'a> {
             Self::ClientAck { ack_timeout, .. } | Self::BrokerAck { ack_timeout, .. } => {
                 Some(ack_timeout)
             }
-            Self::NoAck { .. } | Self::RequestAck { .. } => None,
+            Self::None | Self::NoAck { .. } | Self::RequestAck { .. } => None,
         }
     }
-    pub fn kind_label(self) -> &'static str {
-        self.kind().label()
+    pub fn kind_label(self) -> Option<&'static str> {
+        self.kind().map(EmitterPublishingModeKind::label)
     }
-    pub fn kind(self) -> EmitterPublishingModeKind {
+    pub fn kind(self) -> Option<EmitterPublishingModeKind> {
         match self {
-            Self::ClientAck { .. } => EmitterPublishingModeKind::ClientAck,
-            Self::NoAck { .. } => EmitterPublishingModeKind::NoAck,
-            Self::BrokerAck { .. } => EmitterPublishingModeKind::BrokerAck,
-            Self::RequestAck { .. } => EmitterPublishingModeKind::RequestAck,
+            Self::None => None,
+            Self::ClientAck { .. } => Some(EmitterPublishingModeKind::ClientAck),
+            Self::NoAck { .. } => Some(EmitterPublishingModeKind::NoAck),
+            Self::BrokerAck { .. } => Some(EmitterPublishingModeKind::BrokerAck),
+            Self::RequestAck { .. } => Some(EmitterPublishingModeKind::RequestAck),
         }
     }
 }

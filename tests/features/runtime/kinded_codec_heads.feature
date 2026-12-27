@@ -123,7 +123,7 @@ Feature: Codec declaration heads select their family and format
       """
       CREATE SCHEMA payload (value STRING);
       CREATE PROTOBUF CODEC payload_codec USING RESOURCE bundle VERSION 1
-        CONFIG {'file' = 'payload.proto'} MESSAGE 'test.Payload'
+        CONFIG {file = 'payload.proto'} MESSAGE 'test.Payload'
         TO SCHEMA payload WITH JAQ TRANSFORMATIONS ON INGESTION '.' ON EMITTING '.';
       """
     And these Plexus commands are executed on the active session

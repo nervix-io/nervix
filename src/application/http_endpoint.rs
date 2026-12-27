@@ -162,7 +162,7 @@ pub(in crate::application) fn text_response(
 
 fn prometheus_exposition_response(
     method: &Method,
-    registry: &prometheus::Registry,
+    registry: &nervix_connector_prometheus::PrometheusExpositionRegistry,
 ) -> HyperResponse<EndpointResponseBody> {
     if method != Method::GET {
         let mut response = response_with_status(StatusCode::METHOD_NOT_ALLOWED);

@@ -56,11 +56,11 @@ use nervix_dataflow_graph::{
 };
 use nervix_models::{
     AdministrativeLabelTarget, CommandExecutionReference, CreateSubscription, DomainName,
-    DomainPace, DomainStatus, EntityLabelTarget, IngestorEntityKind, IngestorName, ModelKind,
-    ModelName, OperationResolution, RelayName, ResourceDescription, ResourceEntryContent,
-    ResourceManifestEntry, ResourceName, ResourceUsage, ResourceVersionDescription,
-    ResourceVersionEntries, Statement, SubscriptionName, Timestamp, TransactionLifecycle,
-    TransactionStatus, expression_to_plexus,
+    DomainPace, DomainStatus, EntityLabelTarget, IngestorEntityCapabilities, IngestorEntityKind,
+    IngestorName, ModelKind, ModelName, OperationResolution, RelayName, ResourceDescription,
+    ResourceEntryContent, ResourceManifestEntry, ResourceName, ResourceUsage,
+    ResourceVersionDescription, ResourceVersionEntries, Statement, SubscriptionName, Timestamp,
+    TransactionLifecycle, TransactionStatus, expression_to_plexus,
 };
 use nervix_plexus::client_statement::{
     ClientStatement, parse_client_statement, parse_client_statements, parse_use_domain,
@@ -8764,7 +8764,10 @@ impl GraphActionTarget {
         let endpoint_pause_ingestor = if let DataflowNodeRole::Ingestor { transport } = &node.role
             && IngestorEntityKind::modeled().any(|kind| {
                 kind.phrase() == transport.as_str()
-                    && kind.capabilities().reference.endpoint_type().is_some()
+                    && IngestorEntityCapabilities::of(kind)
+                        .reference
+                        .endpoint_type()
+                        .is_some()
             }) {
             domain.clone().zip(IngestorName::parse(&name).ok())
         } else {

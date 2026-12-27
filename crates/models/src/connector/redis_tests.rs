@@ -17,14 +17,16 @@ use super::*;
 use crate::{
     ClientConfig, ClientConfigBlock, ClientConfigEntity, ClientConfigEntry, ClientConfigKey,
     ClientConfigOwner, ClientConfigPresence, ClientConfigReaders, ClientConfigSchemaError,
-    ClientConfigValue, ClientPooling, CreateClientRedis, EmitterEntityKind, IngestDeliveryKind,
-    IngestQuiesceKind, IngestorEntityKind,
+    ClientConfigValue, ClientPooling, CreateClientRedis, EmitterEntityCapabilities,
+    EmitterEntityKind, IngestDeliveryKind, IngestQuiesceKind, IngestorEntityCapabilities,
+    IngestorEntityKind, RedisEmitterEntity, RedisIngestorEntity, defined_names,
 };
 
 #[test]
 fn pubsub_declarations_match_the_unacknowledged_transport() {
-    let ingest = IngestorEntityKind::Redis(RedisIngestorEntity::PubSub).capabilities();
-    let emit = EmitterEntityKind::Redis(RedisEmitterEntity::PubSub).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Redis(RedisIngestorEntity::PubSub));
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Redis(RedisEmitterEntity::PubSub));
 
     assert_eq!(ingest.delivery, &[DeclaredDelivery::NO_ACK]);
     assert_eq!(ingest.position_class, PositionClass::None);
@@ -78,9 +80,11 @@ fn pubsub_declares_setup_refusals_for_both_directions_and_size_refusals_for_publ
         outcome: ConnectorOutcome::RecordRejection,
     });
 
-    assert_eq!(ingest.external_outcomes(), setup);
-    let emit_codes = emit
-        .capabilities()
+    assert_eq!(
+        IngestorEntityCapabilities::external_outcomes_of(ingest),
+        setup
+    );
+    let emit_codes = EmitterEntityCapabilities::of(emit)
         .external_code
         .assured("the Redis Pub/Sub emitter declares server replies");
     let (emit_setup, emit_publish) = emit_codes
@@ -93,8 +97,9 @@ fn pubsub_declares_setup_refusals_for_both_directions_and_size_refusals_for_publ
 
 #[test]
 fn both_pubsub_directions_share_the_channel_and_client_contract() {
-    let ingest = IngestorEntityKind::Redis(RedisIngestorEntity::PubSub).capabilities();
-    let emit = EmitterEntityKind::Redis(RedisEmitterEntity::PubSub).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Redis(RedisIngestorEntity::PubSub));
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Redis(RedisEmitterEntity::PubSub));
     let channel = Some(LocatorDeclaration {
         keywords: "CHANNEL",
         name: LocatorName::External(RedisChannelName::DECLARATION),
@@ -103,7 +108,9 @@ fn both_pubsub_directions_share_the_channel_and_client_contract() {
     assert_eq!(ingest.locator, channel);
     assert_eq!(emit.locator, channel);
     assert_eq!(
-        IngestorEntityKind::Redis(RedisIngestorEntity::PubSub).locators(),
+        IngestorEntityCapabilities::locators_of(IngestorEntityKind::Redis(
+            RedisIngestorEntity::PubSub
+        )),
         [
             LocatorDeclaration {
                 keywords: "CHANNEL",
@@ -148,8 +155,9 @@ fn both_pubsub_directions_share_the_channel_and_client_contract() {
 
 #[test]
 fn pubsub_declares_payloads_without_headers_or_an_envelope() {
-    let ingest = IngestorEntityKind::Redis(RedisIngestorEntity::PubSub).capabilities();
-    let emit = EmitterEntityKind::Redis(RedisEmitterEntity::PubSub).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Redis(RedisIngestorEntity::PubSub));
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Redis(RedisEmitterEntity::PubSub));
 
     assert_eq!(ingest.headers, None);
     assert_eq!(emit.headers, None);
@@ -163,13 +171,18 @@ fn pubsub_declares_payloads_without_headers_or_an_envelope() {
     assert!(ingest.options.is_empty());
     assert!(emit.options.is_empty());
     assert!(emit.envelope.is_empty());
-    assert!(emit.properties.is_empty());
+    assert!(
+        defined_names(ConnectorKind::Redis)
+            .properties_for(EmitterEntityKind::Redis(RedisEmitterEntity::PubSub))
+            .is_empty()
+    );
 }
 
 #[test]
 fn pubsub_declares_its_reply_bound_connection_deadlines_and_server_limits() {
-    let ingest = IngestorEntityKind::Redis(RedisIngestorEntity::PubSub).capabilities();
-    let emit = EmitterEntityKind::Redis(RedisEmitterEntity::PubSub).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Redis(RedisIngestorEntity::PubSub));
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Redis(RedisEmitterEntity::PubSub));
 
     // The reply decoder is the ingestor's only buffer: nothing reads ahead of the host.
     assert_eq!(ingest.bounds.buffers.len(), 1);
@@ -182,19 +195,22 @@ fn pubsub_declares_its_reply_bound_connection_deadlines_and_server_limits() {
     );
     assert_eq!(
         ingest.bounds.deadline_keys(),
-        vec![DeadlineKey::ConnectTimeout, DeadlineKey::IdleTimeout]
+        vec![
+            ClientConfigKey::CONNECT_TIMEOUT,
+            ClientConfigKey::IDLE_TIMEOUT
+        ]
     );
     assert_eq!(
         ingest.bounds.waits[0].bound,
         WaitBound::Key {
-            key: DeadlineKey::ConnectTimeout,
+            key: ClientConfigKey::CONNECT_TIMEOUT,
             omitted: OmittedDeadline::Default(DEFAULT_CONNECT_TIMEOUT),
         }
     );
     assert_eq!(
         ingest.bounds.waits[1].bound,
         WaitBound::Key {
-            key: DeadlineKey::IdleTimeout,
+            key: ClientConfigKey::IDLE_TIMEOUT,
             omitted: OmittedDeadline::Required,
         }
     );
@@ -208,13 +224,13 @@ fn pubsub_declares_its_reply_bound_connection_deadlines_and_server_limits() {
     );
     assert_eq!(
         emit.bounds.deadline_keys(),
-        vec![DeadlineKey::Timeout, DeadlineKey::ConnectTimeout]
+        vec![ClientConfigKey::TIMEOUT, ClientConfigKey::CONNECT_TIMEOUT]
     );
     assert_eq!(emit.bounds.waits[0].bound, WaitBound::Unbounded);
     assert_eq!(
         emit.bounds.waits[1].bound,
         WaitBound::Key {
-            key: DeadlineKey::ConnectTimeout,
+            key: ClientConfigKey::CONNECT_TIMEOUT,
             omitted: OmittedDeadline::Default(DEFAULT_CONNECT_TIMEOUT),
         }
     );
@@ -223,7 +239,7 @@ fn pubsub_declares_its_reply_bound_connection_deadlines_and_server_limits() {
     assert_eq!(
         emit.bounds.waits[2].bound,
         WaitBound::Key {
-            key: DeadlineKey::Timeout,
+            key: ClientConfigKey::TIMEOUT,
             omitted: OmittedDeadline::Default(DEFAULT_REDIS_COMMAND_TIMEOUT),
         }
     );
@@ -489,7 +505,9 @@ fn a_subscription_names_the_locator_it_is_written_with() {
     assert_eq!(pattern.as_str(), "orders.*");
     assert_eq!(channel.to_string(), "channel 'orders'");
     assert_eq!(pattern.to_string(), "pattern 'orders.*'");
-    let locators = IngestorEntityKind::Redis(RedisIngestorEntity::PubSub).locators();
+    let locators = IngestorEntityCapabilities::locators_of(IngestorEntityKind::Redis(
+        RedisIngestorEntity::PubSub,
+    ));
     assert!(locators.contains(&channel.locator()));
     assert!(locators.contains(&pattern.locator()));
 }

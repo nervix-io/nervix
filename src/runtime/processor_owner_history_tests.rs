@@ -229,7 +229,8 @@ impl OwnedUnit {
         let lifecycle = PersistedRuntimeStateEntry {
             lineage: LATER_HISTORY,
             lsm: 1,
-            payload: encode_branch_lru_snapshot(&entries).expect("a current lifecycle encodes"),
+            payload: encode_branch_lru_snapshot(&entries, None)
+                .expect("a current lifecycle encodes"),
         };
         let placement = self.placement();
         self.runtime

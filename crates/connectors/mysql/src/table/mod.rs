@@ -54,14 +54,16 @@ use mysql_async::{
     PoolConstraints, TxOpts, Value, prelude::Queryable as _,
 };
 use nervix_connector::{
-    ClientConfigError, ClientPlaces, ConfiguredDeadline, EmitterFinish, EmitterFinishResult,
-    EmitterHost, EmitterLifecycle, EmitterOpenError, EmitterRecordPosition, EmitterStartResult,
-    EmitterWriteError, EmitterWriteResult, EntityVerification, EntityVerificationError, KeptPool,
-    MappedEmitterMember, MappedEmitterRows, MappedSqlDecimal, MeasuredRequest,
-    MissingExternalEntity, PerRecordOutcome, PoolMinimum, PooledClient, PooledClientHost,
-    PooledClientLease, RejectedEmitterMember, RowEmitter, RowRequest, RowRequestLimits,
-    client_config_value, client_tls_paths,
+    ClientConfigError, ClientConfigReader, ClientConfigReaderExt as _, ClientPlaces,
+    ConfiguredDeadline, ConnectorDeclarations, ConnectorDefinedNames, EmitterFinish,
+    EmitterFinishResult, EmitterHost, EmitterLifecycle, EmitterOpenError, EmitterRecordPosition,
+    EmitterStartResult, EmitterWriteError, EmitterWriteResult, EntityVerification,
+    EntityVerificationError, KeptPool, MappedEmitterMember, MappedEmitterRows, MappedSqlDecimal,
+    MeasuredRequest, MissingExternalEntity, PerRecordOutcome, PoolMinimum, PooledClient,
+    PooledClientHost, PooledClientLease, RejectedEmitterMember, RowEmitter, RowRequest,
+    RowRequestLimits, client_tls_paths,
 };
+use nervix_connector_mysql_declarations::{self as mysql_decl, MySqlDeclarations};
 use nervix_execution::Executor;
 use nervix_models::{
     ClientConfigEntry, ClientPoolBounds, ConnectorKind, ConnectorOutcome, EmitterBatchPolicy,
@@ -77,6 +79,10 @@ use tracing::{debug, trace};
 mod decimals;
 mod pool_policy;
 mod tls_files;
+
+impl ConnectorDeclarations for MySqlTableEmitter {
+    const DEFINED_NAMES: ConnectorDefinedNames = MySqlDeclarations::DEFINED_NAMES;
+}
 
 impl nervix_connector::EmitterConnector for MySqlTableEmitter {
     const KIND: nervix_models::EmitterEntityKind = Self::KIND;
@@ -310,6 +316,10 @@ impl ConnectionCheckout for PooledClientLease<MySqlPool> {
     async fn connection(&self) -> EmitterWriteResult<MySqlConnection> {
         self.checkout(self.client().connection()).await
     }
+}
+
+impl ConnectorDeclarations for MySqlPool {
+    const DEFINED_NAMES: ConnectorDefinedNames = MySqlDeclarations::DEFINED_NAMES;
 }
 
 /// The node's shared pool is the pooled client of a MySQL `CLIENT`, which the host opens once and
@@ -918,13 +928,14 @@ impl MySqlPool {
         let initialized = || EmitterOpenError::Initialize {
             connector: MYSQL.keyword(),
         };
-        let builder = Self::options(config)?;
-        let policy = MySqlPoolPolicy::read(config).change_context(
+        let reader = ClientConfigReader::for_connector::<MySqlDeclarations>(config);
+        let builder = Self::options(reader)?;
+        let policy = MySqlPoolPolicy::read(reader).change_context(
             EmitterOpenError::InvalidConfiguration {
                 connector: MYSQL.keyword(),
             },
         )?;
-        let operation_timeout = ConfiguredDeadline::timeout(config).change_context(
+        let operation_timeout = ConfiguredDeadline::timeout(reader).change_context(
             EmitterOpenError::InvalidConfiguration {
                 connector: MYSQL.keyword(),
             },
@@ -945,7 +956,7 @@ impl MySqlPool {
             places: StdArc::new(ClientPlaces::new(bounds.maximum())),
             timeout: operation_timeout,
             checkout: policy.checkout(operation_timeout),
-            tls_files: MySqlTlsFiles::new(client_tls_paths(config), executor.clone()),
+            tls_files: MySqlTlsFiles::new(client_tls_paths(reader), executor.clone()),
         };
         let validation = async {
             let mut connection = pool.connection().await?;
@@ -1026,14 +1037,15 @@ impl MySqlPool {
     }
 
     /// Preserve the URL's TLS policy while installing the explicitly declared files.
-    fn options(config: &[ClientConfigEntry]) -> EmitterStartResult<OptsBuilder> {
+    fn options(reader: ClientConfigReader<'_>) -> EmitterStartResult<OptsBuilder> {
         let invalid = || EmitterOpenError::InvalidConfiguration {
             connector: MYSQL.keyword(),
         };
-        let address =
-            client_config_value(config, "addr", ConnectorKind::MySql).change_context(invalid())?;
-        let options = Opts::from_url(&address).change_context(invalid())?;
-        let paths = client_tls_paths(config);
+        let address = reader
+            .required_config(&mysql_decl::ADDR)
+            .change_context(invalid())?;
+        let options = Opts::from_url(address).change_context(invalid())?;
+        let paths = client_tls_paths(reader);
         if paths.is_empty() {
             return Ok(OptsBuilder::from_opts(options));
         }
