@@ -4855,14 +4855,26 @@ its ordinary steps, and the parked input runs once the holder has forgotten the 
   state and a `DETACHED` graph node take a record without holding its acknowledgement back, so
   nobody sends them such a record again.
 
-**A holder keeps what stays with it.** The partition can have kept a key by an older record that is
-still on its way to the unit when a claimant asks the unit for the key's state. So before a unit
-releases a copy or forgets one, it looks at the table of its own partition. When that goes on with
-the copy's branch, the unit answers that it holds nothing for the claimant, and the claimant begins
-its own branch. A forget that comes late, because its first request failed or a quiesced backup [held
-it back](#a-quiesced-backup-keeps-the-forgets-back), finds the key's new branch in the same way and
-leaves it. The unit [confirms](#confirming-a-forget) such a forget no sooner than any other, since its
-node can have stored only what was taken over, and a crash would bring that back.
+**A holder keeps what belongs to its own partition or to another partition besides the claimant.**
+The partition can have kept a key by an older record that is still on its way to the unit when a
+claimant asks the unit for the key's state. After two rapid topic growths, a second partition can
+also have taken the key's branch over while its record still waits in a junction, and a third
+partition that began a fresh branch can overtake it and ask the first partition for the key. So
+before a unit releases a copy or forgets one, it checks the published tables against the requesting
+claimant:
+
+- When its own partition goes on with the copy's branch, the unit answers that it holds nothing for
+  the claimant and confirms the copy locally, and the claimant begins its own branch.
+- When another partition besides the claimant goes on with the copy's branch (including when a
+  former materialized row is claimed by a partition that does not go on with a branch from before the
+  change while another partition does), the unit also answers that it holds nothing for that
+  claimant and ignores its forget, but leaves the copy listed as misplaced so the partition that
+  actually took the branch over can still locate and claim it.
+
+A forget that comes late, because its first request failed or a quiesced backup [held it
+back](#a-quiesced-backup-keeps-the-forgets-back), finds the key's new branch in the same way and
+leaves it. The unit [confirms](#confirming-a-forget) such a forget no sooner than any other, since
+its node can have stored only what was taken over, and a crash would bring that back.
 
 A timer's record can bring a branch back into its unit too. The partition gave that branch away, and
 the unit still forgets it.
@@ -4871,18 +4883,29 @@ the unit still forgets it.
 every running follower has its table, so a unit's node knows of either before a record or a claimant
 acts on it. A follower that did not answer in time is the exception. So a claimant checks what it was
 given before it installs it: unless its own partition names the branch, it reads the table of the
-holder's partition from that partition's owner, and leaves the branch with the holder when it stays
-there. A unit that has yet to see a table it needs reads it from its owner as well, once for all the
-keys that wait in the unit. A table that cannot be read is read again after
-`OWNERSHIP_HANDOFF_POLL_INTERVAL`. If every node stops and the table left with its owner, a claimant
-leaves the branch with the holder too, and refuses the input that waits for it.
+holder's partition from that partition's owner, and if the holder did not keep the branch, reads the
+tables of the remaining partitions from their owners. When either the holder's partition or another
+partition besides the claimant goes on with the copy's branch, the claimant leaves the branch with
+the holder and starts its own fresh branch. Similarly, when a lookup for a processor or materialized
+relay finds copies from multiple epochs, it skips sending lower-epoch forgets whenever another
+partition goes on with a branch from before the change (or its table cannot be read), so even a
+lagging holder cannot erase a copy belonging to another partition. A unit that has yet to see a
+table it needs reads it from its owner as well, once for all the keys that wait in the unit. A table
+that cannot be read is read again after `OWNERSHIP_HANDOFF_POLL_INTERVAL`. If every node stops and
+a required table left with its owner, a claimant leaves the branch with the holder too, and refuses
+the input that waits for it.
 
 **Branches that ended.** A processor's unit ends the branches that its partition's table no longer
 names. While records of a key can reach two partitions, it keeps a branch that the table of another
 partition names, although its own table names a newer branch of the key.
 
-**Reads.** Both partitions can have a row of the key by now. A record reads the row of its own
-partition. While only one of them has a row, a record finds that one from either partition.
+**Reads.** Both partitions (or three after two rapid growths) can have a row of the key by now. A
+record reads the row of its own partition. When published partition tables show that a record's own
+partition began a fresh branch in the current epoch, it reads only a row written in its own
+partition in that epoch and never observes another partition's held row; conversely, a partition
+going on with a branch from before the change ignores rows written in the current epoch by another
+partition's branch so it still finds its held row before claiming it. While only one partition holds
+a row and no table excludes it, a record finds that one.
 
 A key can lie in more than two units after two growths within one `TTL`. When two partitions then go
 on with a branch from before the change, a row does not tell which of the two it is of. It stays where
