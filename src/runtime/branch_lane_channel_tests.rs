@@ -158,6 +158,7 @@ fn processor_branch_task(instance: BranchLaneRuntime) -> ProcessorBranchTask {
         task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
         continued_copy: None,
         claimed: None,
+        claimed_copy: None,
     }
 }
 

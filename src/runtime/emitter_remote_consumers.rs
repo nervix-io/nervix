@@ -82,4 +82,64 @@ impl Runtime {
             }
         }
     }
+
+    /// Records in `unplaced` every relay unit of `owned_relays` that an emitter unit placed on no
+    /// node reads, except the emitters `left_out` names.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the typed revision supplies bounded iteration over its \
+                                   installed emitter plans and their units")
+    )]
+    pub(super) fn push_emitter_unplaced_consumers(
+        revision: &ExecutionRevision,
+        owned_relays: &HashSet<RelayName>,
+        left_out: &HashSet<NodeRef>,
+        unplaced: &mut HashMap<RelayName, UnplacedRuntimeConsumers>,
+    ) {
+        for emitter in revision.emitters.emitters() {
+            let identity = NodeRef::new(ModelKind::Emitter, ModelName::from(&emitter.name));
+            if left_out.contains(&identity) {
+                continue;
+            }
+            let node = revision
+                .nodes
+                .get(&identity)
+                .assured("the emitter plans were decided from this same schedule");
+            if node.units.is_empty() {
+                for input in &emitter.inputs {
+                    if owned_relays.contains(&input.relay) {
+                        unplaced
+                            .entry(input.relay.clone())
+                            .or_default()
+                            .record(None);
+                    }
+                }
+                continue;
+            }
+            for unit in node.units.keys().copied() {
+                if node.unit_execution_node(unit).is_some() {
+                    continue;
+                }
+                for input in &emitter.inputs {
+                    if !owned_relays.contains(&input.relay) {
+                        continue;
+                    }
+                    let entry = unplaced.entry(input.relay.clone()).or_default();
+                    match emitter.input_units(unit, input) {
+                        EmitterInputUnits::WholeRelay => entry.record(None),
+                        EmitterInputUnits::Units(relay_units) => {
+                            for relay_unit in relay_units {
+                                let scope = if relay_unit == Unit::SINGLE {
+                                    None
+                                } else {
+                                    Some(relay_unit)
+                                };
+                                entry.record(scope);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

@@ -3,7 +3,8 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** A node that runs one branch over a state store and names two replicas for it, the
-//!   numbered generations the branch publishes, and what a whole copy of each of them holds.
+//!   numbered generations the branch publishes, what a whole copy of each of them holds, and the
+//!   copy the node can hold of the branch before it runs it.
 //! - **Depends on.** The branch's production state, the answer to a replica's question, a replica's
 //!   fetch, the capture of an ownership move, the state store and the snapshot frame.
 //! - **Must not know.** Model runs, the interconnect, or how the store lays a copy out.
@@ -30,11 +31,13 @@ use crate::{
     inferencer_state_snapshot::TensorSnapshot,
     registry::InferencerStatePortPlan,
     runtime::{
-        RESTORE_STATE_CHUNK_BYTES, Runtime, RuntimeState, ScheduledStateIdentity,
+        CapturedInferencer, RESTORE_STATE_CHUNK_BYTES, Runtime, RuntimeState, RuntimeStateKind,
+        ScheduledStateIdentity,
+        backup_state::stored_branch::StoredBranchCheckpoint,
         state_assignment::{CheckpointOwners, ScheduledStateAssignment},
         state_checkpoint_transfer::envelope_of,
         state_replication::routing::StateReplicationRequest,
-        state_store::generation::CheckpointMetadata,
+        state_store::{checkpoint_reader::ListedCheckpoint, generation::CheckpointMetadata},
         test_fixtures::{domain, named, string_branch_key},
     },
 };
@@ -202,18 +205,15 @@ impl NumberedGeneration {
     }
 }
 
-/// The branch of [`TENANT`] on [`OWNER`], which names both [`REPLICAS`] for it.
-#[derive(Clone)]
-pub(super) struct OwnedInference {
-    pub(super) runtime: Runtime,
+/// [`OWNER`] before it runs the branch of [`TENANT`]. It names both [`REPLICAS`] for the branch.
+pub(super) struct BranchOwner {
+    runtime: Runtime,
     placement: RuntimeStatePlacement,
-    pub(super) state: Arc<ReplicatedInferencerState>,
-    generations: NumberedGenerations,
 }
 
-impl OwnedInference {
-    /// Start the branch over `database`, which holds nothing of it. It has published nothing yet.
-    pub(super) async fn start(database: Database, generations: NumberedGenerations) -> Self {
+impl BranchOwner {
+    /// The node over `database`, which holds nothing of the branch.
+    pub(super) fn over(database: Database) -> Self {
         let runtime = Runtime::with_persistence(Some(database), SNAPSHOT_INTERVAL)
             .assured("the test's state store opens");
         let placement = RuntimeStatePlacement {
@@ -228,17 +228,60 @@ impl OwnedInference {
             unit: Unit::SINGLE,
             branch_key: string_branch_key("tenant", TENANT),
         };
-        Self::assign(&runtime, &placement, &REPLICAS);
+        OwnedInference::assign(&runtime, &placement, &REPLICAS);
+        Self { runtime, placement }
+    }
+
+    /// Store what the branch published after batch number `batch` under `revision`, as a unit does
+    /// with the copy of a branch it takes over from another unit.
+    pub(super) fn store_copy(&self, generations: &NumberedGenerations, batch: u8, revision: u64) {
+        self.runtime
+            .inner
+            .state_store
+            .as_ref()
+            .assured("the runtime was started over a state store")
+            .publish_sealed_snapshot(
+                &self.placement,
+                revision,
+                &generations.at(u64::from(batch)).copy,
+            )
+            .assured("the state store takes every write of the test");
+    }
+
+    /// Run the branch from what the store holds of it.
+    pub(super) async fn run(
+        self,
+        generations: NumberedGenerations,
+    ) -> error_stack::Result<OwnedInference, RuntimePersistenceError> {
+        let Self { runtime, placement } = self;
         let state = runtime
             .replicated_inferencer_state(placement.clone(), &generations.0.plan, runtime.executor())
-            .await
-            .assured("the store holds nothing the branch could fail to restore");
-        Self {
+            .await?;
+        Ok(OwnedInference {
             runtime,
             placement,
             state,
             generations,
-        }
+        })
+    }
+}
+
+/// The branch of [`TENANT`] on [`OWNER`], which names both [`REPLICAS`] for it.
+#[derive(Clone)]
+pub(super) struct OwnedInference {
+    pub(super) runtime: Runtime,
+    placement: RuntimeStatePlacement,
+    pub(super) state: Arc<ReplicatedInferencerState>,
+    generations: NumberedGenerations,
+}
+
+impl OwnedInference {
+    /// Start the branch over `database`, which holds nothing of it. It has published nothing yet.
+    pub(super) async fn start(database: Database, generations: NumberedGenerations) -> Self {
+        BranchOwner::over(database)
+            .run(generations)
+            .await
+            .assured("the store holds nothing the branch could fail to restore")
     }
 
     /// Give the branch's unit to [`OWNER`] and its copies to `replicas`.
@@ -278,20 +321,50 @@ impl OwnedInference {
             .assured("the runtime was started over a state store")
     }
 
-    /// Publish what the branch carries after batch number `batch`.
+    /// Publish what the branch, which started as new, carries after batch number `batch`.
     pub(super) fn take_batch(&self, batch: u8) {
-        let revision = u64::from(batch);
-        let tensors = Arc::clone(&self.generations.at(revision).tensors);
+        assert_eq!(
+            self.publish_batch(batch),
+            u64::from(batch),
+            "each batch publishes the next revision"
+        );
+    }
+
+    /// Publish what the branch carries after batch number `batch`, and return the revision it is
+    /// published at.
+    pub(super) fn publish_batch(&self, batch: u8) -> u64 {
+        let tensors = Arc::clone(&self.generations.at(u64::from(batch)).tensors);
         self.state.publish(Some(InferencerGeneration::new(
             INCARNATION,
             tensors,
             self.generations.0.snapshot_bytes,
         )));
-        assert_eq!(
-            self.state.generations.load().revision,
-            revision,
-            "each batch publishes the next revision"
-        );
+        self.state.generations.load().revision
+    }
+
+    /// Check that the branch carries what it carried after batch number `batch`.
+    pub(super) fn assert_carries(&self, batch: u8) {
+        let newest = self.state.generations.load();
+        let carried = newest
+            .value
+            .as_ref()
+            .assured("the branch carries what it published or was restored with");
+        assert_eq!(carried.incarnation, INCARNATION);
+        let tensors = carried
+            .generation
+            .snapshot(&Cancellation::cooperative())
+            .assured("the tensor holds F32 values");
+        assert_eq!(tensors.len(), self.generations.0.plan.bindings.len());
+        let value = f32::from(batch).to_bits();
+        for tensor in &tensors {
+            assert!(
+                tensor
+                    .values
+                    .iter()
+                    .all(|carried| carried.to_bits() == value),
+                "the branch carries other values than after batch {batch}"
+            );
+        }
     }
 
     /// What this node admits a request for the branch's state from `node` as.
@@ -366,6 +439,76 @@ impl OwnedInference {
             )
             .await
             .assured("the state store takes every write of the test")
+    }
+
+    /// The branch as a unit restores it that keeps the copy of batch number `batch` under
+    /// `revision`.
+    pub(super) async fn restored_under(
+        &self,
+        batch: u8,
+        revision: u64,
+    ) -> error_stack::Result<ReplicatedInferencerState, RuntimePersistenceError> {
+        let executor = self.runtime.executor();
+        let copy = PersistedRuntimeStateEntry {
+            lineage: CheckpointLineage::new(0),
+            lsm: revision,
+            payload: self.generations.at(u64::from(batch)).copy.clone(),
+        };
+        let charge = executor.charge_nothing(MemoryClass::Bulk);
+        ReplicatedInferencerState::new(
+            self.placement.clone(),
+            Some((copy, charge)),
+            &self.generations.0.plan,
+            executor,
+        )
+        .await
+    }
+
+    /// What `state` publishes now, whose values are those of batch number `batch`. Returns its
+    /// revision.
+    pub(super) fn published_batch(&self, state: &ReplicatedInferencerState, batch: u8) -> u64 {
+        let newest = state.generations.load();
+        let published = newest.value.as_ref().assured("the branch has not ended");
+        assert_eq!(published.incarnation, INCARNATION);
+        let tensors = published
+            .generation
+            .snapshot(&Cancellation::cooperative())
+            .assured("the tensor holds F32 values");
+        for tensor in &tensors {
+            assert!(
+                tensor.values.iter().all(|value| *value == f32::from(batch)),
+                "the branch holds other values than those of batch number {batch}"
+            );
+        }
+        newest.revision
+    }
+
+    /// The revision a backup states for the copy of batch number `batch` that this node keeps under
+    /// `revision`.
+    pub(super) async fn archived_revision(&self, batch: u8, revision: u64) -> u64 {
+        let copy = &self.generations.at(u64::from(batch)).copy;
+        self.store()
+            .persist_latest_snapshot(&self.placement, revision, copy)
+            .assured("the state store takes every write of the test");
+        let listed = self
+            .store()
+            .snapshot_backup_domain(&self.placement.domain, &[RuntimeStateKind::Inferencer])
+            .assured("the state store lists what it holds");
+        let Ok([checkpoint]) = <[ListedCheckpoint; 1]>::try_from(listed.checkpoints) else {
+            panic!("the node keeps one copy of the branch");
+        };
+        let checkpoint =
+            StoredBranchCheckpoint::new(checkpoint).assured("the listed copy has a size");
+        CapturedInferencer::stored(
+            checkpoint,
+            &self.runtime,
+            self.runtime.executor(),
+            self.generations.0.snapshot_bytes,
+        )
+        .await
+        .assured("a backup reads the copy its node keeps")
+        .assured("the branch has not ended")
+        .revision()
     }
 
     /// Capture the branch for the next owner of its unit, once its last batch is published.

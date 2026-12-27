@@ -42,6 +42,33 @@ pub(in crate::runtime) struct PreparedRuntimeStateSnapshot {
     pub(super) copy: CheckpointMetadata,
 }
 
+#[cfg(test)]
+impl Runtime {
+    /// Leaves `stored`, the copy of the state `placement` places that this node has stored, as a
+    /// planned move leaves the copy it brought for the start of the unit here.
+    pub(in crate::runtime) fn leave_moved_copy(
+        &self,
+        placement: &RuntimeStatePlacement,
+        stored: &PersistedRuntimeStateEntry,
+    ) {
+        self.inner.prepared_runtime_state_snapshots.insert(
+            placement.clone(),
+            PreparedRuntimeStateSnapshot {
+                preparation: RuntimeStatePreparationIdentity::OwnershipHandoff(MoveId::from_u128(
+                    1,
+                )),
+                copy: CheckpointMetadata {
+                    lineage: placement.checkpoint_lineage.current(),
+                    lsm: stored.lsm,
+                    length: u64::try_from(stored.payload.len())
+                        .assured("a test copy's length fits u64"),
+                    digest: *blake3::hash(&stored.payload).as_bytes(),
+                },
+            },
+        );
+    }
+}
+
 #[derive(Debug)]
 pub(super) enum RuntimeStatePreparationIdentity {
     /// The copy a recorded move prepared.
@@ -99,9 +126,8 @@ impl Runtime {
         // acquired the slot first either observes that fence or is removed by the discard.
         if *self.inner.rejected_forced_recovery_round.borrow() >= forced_recovery_round_order(round)
         {
-            return Err(OwnershipHandoffError::participant(
-                "the forced recovery preparation round has ended",
-            ));
+            return Err(Report::new(OwnershipHandoffError::BudgetPassed)
+                .attach_printable("the forced recovery preparation round has ended"));
         }
         let written = encoded
             .map(|(store, encoded)| {
@@ -199,11 +225,15 @@ impl Runtime {
         if synchronize && let Some(store) = store {
             store.synchronize_forced_recovery()?;
         }
+        if let Some(store) = store {
+            store.discard_forced_recovery_acknowledgement_hold(request)?;
+        }
+        self.inner.replica_acknowledgement_gates.discard(request);
         Ok(())
     }
 }
 
-fn forced_recovery_round_order(round: &ForcedOwnershipRecoveryRound) -> (u64, u64) {
+pub(super) fn forced_recovery_round_order(round: &ForcedOwnershipRecoveryRound) -> (u64, u64) {
     (round.leader_term, round.coordination.sequence())
 }
 

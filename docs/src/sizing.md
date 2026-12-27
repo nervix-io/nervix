@@ -317,11 +317,12 @@ its claim until `DROP NODE` removes it, so it counts too.
 | --- | --- | --- |
 | `REMOTE_ACK_ALIVE_INTERVAL` | `100ms` | How often a receiver reports on a remote delivery it retains, and held local work reports the acknowledgements it holds alive; a relay delivery's retries start at a quarter of it and back off to twenty-five of it, while a report or an outcome another node needs goes again when the link to that node returns |
 | `REMOTE_ACK_SWEEP_INTERVAL` | `1s` | How often a sender applies membership and the admission bound to the remote deliveries and acknowledgements it waits for |
-| `REMOTE_RELAY_TOTAL_TIMEOUT` | `5m` | The whole budget of one remote admission, from storing its records to its admission |
+| `REMOTE_RELAY_TOTAL_TIMEOUT` | `5m` | The whole budget of one remote admission, from storing its records to its admission; and how long the rest of a batch [in parts](interconnect.md#held-deliveries) waits without an answer to any row before it |
 
-The sweep interval divides the total timeout exactly. None of the three ends a wait for a live
-receiver: a delivery and an acknowledgement wait for as long as membership and the transport keep
-the receiver run, and a slow receiver costs latency, not the records. Change related values in one
+The sweep interval divides the total timeout exactly. None of the three ends the wait for a live
+receiver's answer about records it admitted: they wait for as long as membership and the transport
+keep the receiver run, and a slow receiver costs latency, not the records. The total timeout limits
+only what has not been admitted yet, as its row above says. Change related values in one
 statement. Each remote delivery keeps the values it started with for its lifetime, and held local
 work reads the alive interval when it starts waiting, so a change reaches it at its next keepalive
 without a restart.
@@ -483,7 +484,7 @@ leader: node-1
 timing drift: node-3
 node: node-3
   incarnation: 1763747012882043911
-  held memory: total=0 ingest=0 buffers=0 relays=0 waiting_for_room=0 deliveries=0 emitters=0 generators=0 state=0 sessions=0 runs=0 guests=0
+  held memory: total=0 ingest=0 buffers=0 relays=0 waiting_for_room=0 deliveries=0 emitters=0 generators=0 state=0 sessions=0 runs=0 guests=0 branches=0
   capabilities: awaiting this incarnation; retained node-3#1763746870315562047
   raft-heartbeat-interval: 400ms, the leader's 250ms
   record: revision 41 (incarnation 1763746870315562047)
@@ -497,7 +498,7 @@ node=node-3 cluster parameters running=not installed
 | Line | What it tells you |
 | --- | --- |
 | `timing drift: node-3` | The nodes whose Raft heartbeat, gossip interval or clock-skew tolerance differs from the leader's; `none` when none does, or `unknown, no leader record is published` |
-| `held memory: total=0 ingest=0 buffers=0 relays=0 waiting_for_room=0 deliveries=0 emitters=0 generators=0 state=0 sessions=0 runs=0 guests=0` | What the node's graphs hold, in bytes, read from the node when the command asked it: the total, with every buffer that batches share counted once, and what the holders of each kind hold now. A batch that two kinds hold counts in both lines, so the lines need not add up to the total. `held memory: not available: <reason>` when the node did not answer. The same figures are `nervix_held_memory_bytes` and `nervix_held_memory_by_holder_bytes` |
+| `held memory: total=0 ingest=0 buffers=0 relays=0 waiting_for_room=0 deliveries=0 emitters=0 generators=0 state=0 sessions=0 runs=0 guests=0 branches=0` | What the node's graphs hold, in bytes, read from the node when the command asked it: the total, with every buffer that batches share counted once, and what the holders of each kind hold now. A batch that two kinds hold counts in both lines, so the lines need not add up to the total. `held memory: not available: <reason>` when the node did not answer. The same figures are `nervix_held_memory_bytes` and `nervix_held_memory_by_holder_bytes` |
 | `capabilities: committed node-3#1763747012882043911 node-cpu-count=8 memory-bytes=8589934592 database-volume-bytes=107374182400 execution-data-path-permits=8 execution-password-permits=1 execution-control-permits=1` | The claim committed for the node's current run: its CPU count, memory, database volume and CPU semaphore permits, followed on the same line by its receive bounds, engine, connector host and runtime capabilities, its shutdown timeout and task grace period, listener bounds and operational capabilities. The lines after it give its interconnect, membership, DNS, database and consensus capacities |
 | `capabilities: awaiting this incarnation; retained node-3#1763746870315562047` | The node has restarted and its new claim has not committed yet; the retained claim is its previous run's |
 | `capabilities: awaiting committed claim` | The node has no committed claim at all, as when it joins for the first time |

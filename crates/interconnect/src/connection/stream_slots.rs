@@ -1,16 +1,19 @@
-//! How one connection's HTTP/2 stream capacity is partitioned between its reserved classes.
+//! How one connection's HTTP/2 stream capacity is partitioned between its isolation lanes.
 //!
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** HTTP/2 builder settings and the stream-slot partition each traffic class runs under,
-//!   the reserved subquotas inside the management, commands, replication and bulk partitions, the
-//!   leases taken from them, and the drain that takes every slot back when a connection retires.
-//! - **Depends on.** The traffic classes and the reserved request subquotas they are divided by.
+//!   the contract-fixed per-lane streams (`1` active stream plus `1` replacement while the previous
+//!   closes) for management, commands, replication and bulk RPC lanes, the memory-derived transfer
+//!   streams for bulk byte and inspection streams, the leases taken from them, and the drain that
+//!   takes every slot back when a connection retires.
+//! - **Depends on.** The traffic classes, the request subquotas they isolate, and the node's
+//!   derived bulk transfer capacity.
 //! - **Must not know.** Connection lifetime, request dispatch, or what any message means.
 //!
-//! Every partition is checked against its class capacity at compile time, so a reserved class can
-//! never be given capacity the connection does not have and the shared remainder is always what
-//! the reservations leave behind.
+//! No non-relay stream count here is chosen by hand: every lane on `Management`, `Commands`,
+//! `Replication` and the two `Bulk` RPC lanes gets [`STREAMS_PER_LANE`] (`1` active + `1`
+//! replacement), and `Bulk::Transfer` streams come from `BulkWindow / bulk_receive_window`.
 
 #![cfg_attr(
     nervix_lint,
@@ -24,6 +27,98 @@ use nervix_primitives::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
 
+/// Streams reserved for one long-lived semantic lane on a connection: one active stream per peer,
+/// plus one replacement while the previous generation closes.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "contract-fixed per-lane stream count: one active stream per peer and one \
+                  replacement while the previous closes"
+    )
+)]
+pub(crate) const STREAMS_PER_LANE: usize = 2;
+
+/// Relay pool streams per connection. Owned by Node Memory 16 and left unchanged here.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the relay pool's stream count is unchanged here and owned by Node Memory 16 \
+                  https://app.clickup.com/t/86bd8220c"
+    )
+)]
+pub(crate) const RELAY_STREAMS_PER_CONNECTION: usize = 64;
+
+/// Isolation lanes on one `Management` connection.
+const MANAGEMENT_LANES: [RequestSubquota; 9] = [
+    RequestSubquota::Shared,
+    RequestSubquota::Consensus,
+    RequestSubquota::Discovery,
+    RequestSubquota::Liveness,
+    RequestSubquota::Progress,
+    RequestSubquota::Drain,
+    RequestSubquota::Admission,
+    RequestSubquota::Cancellation,
+    RequestSubquota::Acknowledgements,
+];
+
+/// Isolation lanes on one `Commands` connection.
+///
+/// The branch-ownership isolation hierarchy gives each tier its own independent lane so no command
+/// waits behind a stream or flow-control window held by a higher tier:
+///
+/// 1. `Shared`: placements, activity reports, describes, lookups, and one-way `Terminate`.
+/// 2. `StateClaim`: processor and materialized-relay claims.
+/// 3. `StateForget`: processor key forgets, isolated from claims.
+/// 4. `BranchClaim`: cross-partition claims between parametrizer owners.
+/// 5. `BranchPublication`: partition-owner publications to followers.
+/// 6. `BranchTable`: branch-table pages fetched to install a table.
+const COMMANDS_LANES: [RequestSubquota; 6] = [
+    RequestSubquota::Shared,
+    RequestSubquota::StateClaim,
+    RequestSubquota::StateForget,
+    RequestSubquota::BranchClaim,
+    RequestSubquota::BranchPublication,
+    RequestSubquota::BranchTable,
+];
+
+/// Isolation lanes on one `Replication` connection.
+const REPLICATION_LANES: [RequestSubquota; 2] = [RequestSubquota::Shared, RequestSubquota::Append];
+
+/// Joint RPC lanes on one `Bulk` connection, beside its memory-derived `Transfer` streams.
+const BULK_JOINT_LANES: [RequestSubquota; 2] = [RequestSubquota::Shared, RequestSubquota::Snapshot];
+
+pub(crate) const fn management_streams() -> usize {
+    MANAGEMENT_LANES.len() * STREAMS_PER_LANE
+}
+
+pub(crate) const fn commands_streams() -> usize {
+    COMMANDS_LANES.len() * STREAMS_PER_LANE
+}
+
+pub(crate) const fn replication_streams() -> usize {
+    REPLICATION_LANES.len() * STREAMS_PER_LANE
+}
+
+pub(crate) const fn bulk_joint_streams() -> usize {
+    BULK_JOINT_LANES.len() * STREAMS_PER_LANE
+}
+
+/// Stream slots one connection of `class` carries, given the node's memory-derived
+/// `bulk_transfer_streams`.
+pub(crate) fn stream_slots_for_class(class: PoolClass, bulk_transfer_streams: usize) -> usize {
+    match class {
+        PoolClass::Management => management_streams(),
+        PoolClass::Commands => commands_streams(),
+        PoolClass::Replication => replication_streams(),
+        PoolClass::Relay => RELAY_STREAMS_PER_CONNECTION,
+        PoolClass::Bulk => bulk_joint_streams()
+            .checked_add(bulk_transfer_streams.max(1))
+            .assured("bulk stream slots fit usize"),
+    }
+}
+
 /// One connection's stream-slot partition, and the fence that ends leasing from it once the
 /// connection drains.
 ///
@@ -35,7 +130,7 @@ use super::*;
     nervix_lint,
     nervix::context(
         recurring,
-        reason = "retained stream quotas are charged for each admitted request"
+        reason = "retained stream quotas are charged for each admitted stream"
     )
 )]
 pub(super) struct StreamSlotQuotas {
@@ -60,8 +155,7 @@ struct StreamSlotQuotasInner {
     nervix_lint,
     nervix::context(
         recurring,
-        reason = "a retained stream partition admits and drains stream slots for recurring \
-                  requests"
+        reason = "a retained stream partition admits and drains stream slots for recurring streams"
     )
 )]
 enum StreamSlotPartition {
@@ -76,343 +170,55 @@ enum StreamSlotPartition {
 }
 
 struct ManagementStreamSlotQuotas {
-    shared_capacity: usize,
     shared: StdArc<Semaphore>,
+    consensus: StdArc<Semaphore>,
     discovery: StdArc<Semaphore>,
     liveness: StdArc<Semaphore>,
     progress: StdArc<Semaphore>,
+    drain: StdArc<Semaphore>,
     admission: StdArc<Semaphore>,
     cancellation: StdArc<Semaphore>,
     acknowledgements: StdArc<Semaphore>,
 }
 
-/// A command keeps its slot until its answer arrives, and some commands are answered only after
-/// the node that answers them has sent a command of its own. Two nodes that wait for each other's
-/// answers would then hold every slot either of them needs, so each kind of command that others
-/// wait for has slots those others cannot take:
-///
-/// 1. A claim on a processor's or a relay's state may wait for an activity report.
-/// 2. A placement may wait for a claim on another partition, and a report for what the owner tells
-///    its followers. Both are shared.
-/// 3. A claim on another partition may wait for what that partition's owner tells its followers.
-/// 4. A follower takes a complete table only after it has fetched the table's pages.
-///
-/// So no command waits for a slot that one of its own kind or of a kind above it holds, but for the
-/// single request of a stopping node that the interconnect chapter names. The release of a
-/// processor's branch does wait for others of its kind: the branch's last output needs room that the
-/// next processor makes once its own claim is answered. All of these releases to a peer share one
-/// stream, and so one slot, which leaves none of them waiting for a slot.
 struct CommandsStreamSlotQuotas {
-    shared_capacity: usize,
     shared: StdArc<Semaphore>,
     state_claim: StdArc<Semaphore>,
+    state_forget: StdArc<Semaphore>,
     branch_claim: StdArc<Semaphore>,
     branch_publication: StdArc<Semaphore>,
     branch_table: StdArc<Semaphore>,
 }
 
-struct BulkStreamSlotQuotas {
-    shared_capacity: usize,
-    shared: StdArc<Semaphore>,
-    resource: StdArc<Semaphore>,
-    snapshot: StdArc<Semaphore>,
-}
-
-/// The one ordered append stream a leader keeps open to a follower reserves its own slot, so the
-/// ownership handoff requests that share this pool are never held behind it.
 struct ReplicationStreamSlotQuotas {
-    shared_capacity: usize,
     shared: StdArc<Semaphore>,
     append: StdArc<Semaphore>,
 }
 
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the interconnect chapter gives a commands connection 32 shared streams beside \
-                  the ones it reserves"
-    )
-)]
-pub(crate) const COMMANDS_SHARED_STREAMS: usize = 32;
-/// As many as the shared streams, which these claims used to share with everything they wait for,
-/// so that reserving them slows no claim.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the interconnect chapter reserves as many command streams for the claims on a \
-                  processor's or a relay's state as it shares"
-    )
-)]
-pub(crate) const COMMANDS_STATE_CLAIM_STREAMS: usize = COMMANDS_SHARED_STREAMS;
-/// As many as the shared streams, so that every placement of a full connection may need a claim of
-/// its own at once.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the interconnect chapter reserves as many command streams for the claims of one \
-                  partition's owner on another as it shares"
-    )
-)]
-const COMMANDS_BRANCH_CLAIM_STREAMS: usize = COMMANDS_SHARED_STREAMS;
-/// As many as the shared streams, so that every placement of a full connection may be told to the
-/// followers of its partition at once.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the interconnect chapter reserves as many command streams for what a \
-                  partition's owner tells its followers as it shares"
-    )
-)]
-const COMMANDS_BRANCH_PUBLICATION_STREAMS: usize = COMMANDS_SHARED_STREAMS;
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "a table page must progress while shared command streams hold branch places"
-    )
-)]
-const COMMANDS_BRANCH_TABLE_STREAMS: usize = 1;
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "a commands connection reserves the sum of its subquotas, and the interconnect \
-                  chapter refuses a peer stream limit that cannot hold them beside shared traffic"
-    )
-)]
-const COMMANDS_RESERVED_STREAMS: usize = COMMANDS_STATE_CLAIM_STREAMS
-    + COMMANDS_BRANCH_CLAIM_STREAMS
-    + COMMANDS_BRANCH_PUBLICATION_STREAMS
-    + COMMANDS_BRANCH_TABLE_STREAMS;
-const _: () = assert!(
-    COMMANDS_SHARED_STREAMS + COMMANDS_RESERVED_STREAMS
-        == PoolClass::Commands.stream_slots_per_connection(),
-    "command stream subquotas must exactly partition the HTTP/2 stream capacity",
-);
-const _: () = assert!(
-    COMMANDS_STATE_CLAIM_STREAMS > 0
-        && COMMANDS_BRANCH_CLAIM_STREAMS > 0
-        && COMMANDS_BRANCH_PUBLICATION_STREAMS > 0
-        && COMMANDS_BRANCH_TABLE_STREAMS > 0,
-    "every command another one waits for must have a stream the other cannot take",
-);
-
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the interconnect chapter's pool layout gives a management connection 64 \
-                  streams, which this partition divides"
-    )
-)]
-const MANAGEMENT_TOTAL_STREAMS: usize = PoolClass::Management.stream_slots_per_connection();
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the interconnect chapter reserves 4 of a management connection's stream slots \
-                  for discovery"
-    )
-)]
-pub(crate) const MANAGEMENT_DISCOVERY_STREAMS: usize = 4;
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the interconnect chapter reserves 8 of a management connection's stream slots \
-                  for application liveness"
-    )
-)]
-const MANAGEMENT_LIVENESS_STREAMS: usize = 8;
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the interconnect chapter reserves 8 of a management connection's stream slots \
-                  for progress reports and relay status"
-    )
-)]
-pub(crate) const MANAGEMENT_PROGRESS_STREAMS: usize = 8;
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the interconnect chapter reserves 4 of a management connection's stream slots \
-                  for runtime and relay admission"
-    )
-)]
-const MANAGEMENT_ADMISSION_STREAMS: usize = 4;
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the interconnect chapter reserves 4 of a management connection's stream slots \
-                  for relay cancellation"
-    )
-)]
-pub(crate) const MANAGEMENT_CANCELLATION_STREAMS: usize = 4;
-/// A node keeps one acknowledgement stream open to each peer, and opens its replacement while the
-/// connection still closes a stream that broke.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "one acknowledgement stream per peer, and its replacement while the previous \
-                  generation closes"
-    )
-)]
-const MANAGEMENT_ACKNOWLEDGEMENT_STREAMS: usize = 2;
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "a management connection reserves the sum of its subquotas, and the interconnect \
-                  chapter refuses a peer stream limit that cannot hold them beside shared traffic"
-    )
-)]
-const MANAGEMENT_RESERVED_STREAMS: usize = MANAGEMENT_DISCOVERY_STREAMS
-    + MANAGEMENT_LIVENESS_STREAMS
-    + MANAGEMENT_PROGRESS_STREAMS
-    + MANAGEMENT_ADMISSION_STREAMS
-    + MANAGEMENT_CANCELLATION_STREAMS
-    + MANAGEMENT_ACKNOWLEDGEMENT_STREAMS;
-const _: () = assert!(
-    MANAGEMENT_RESERVED_STREAMS < MANAGEMENT_TOTAL_STREAMS,
-    "reserved management stream quotas must leave shared capacity",
-);
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the interconnect chapter shares the 34 management stream slots the reserved \
-                  subquotas leave"
-    )
-)]
-pub(crate) const MANAGEMENT_SHARED_STREAMS: usize =
-    MANAGEMENT_TOTAL_STREAMS - MANAGEMENT_RESERVED_STREAMS;
-const _: () = assert!(
-    MANAGEMENT_SHARED_STREAMS + MANAGEMENT_RESERVED_STREAMS == MANAGEMENT_TOTAL_STREAMS,
-    "management stream subquotas must exactly partition the HTTP/2 stream capacity",
-);
-const _: () = assert!(
-    MANAGEMENT_DISCOVERY_STREAMS > 0
-        && MANAGEMENT_LIVENESS_STREAMS > 0
-        && MANAGEMENT_PROGRESS_STREAMS > 0
-        && MANAGEMENT_ADMISSION_STREAMS > 0
-        && MANAGEMENT_CANCELLATION_STREAMS > 0
-        && MANAGEMENT_ACKNOWLEDGEMENT_STREAMS > 0,
-    "every reserved management stream class must have capacity",
-);
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the interconnect chapter's pool layout gives a replication connection 8 \
-                  streams, which this partition divides"
-    )
-)]
-const REPLICATION_TOTAL_STREAMS: usize = PoolClass::Replication.stream_slots_per_connection();
-/// One live append stream per follower, and room for its replacement while the live one is still
-/// being torn down.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "one active ordered append stream and one replacement are independently retained \
-                  per follower"
-    )
-)]
-const REPLICATION_APPEND_STREAMS: usize = 2;
-const _: () = assert!(
-    REPLICATION_APPEND_STREAMS > 0 && REPLICATION_APPEND_STREAMS < REPLICATION_TOTAL_STREAMS,
-    "the reserved append stream quota must leave shared replication capacity",
-);
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the interconnect chapter shares the 6 replication stream slots the 2 append \
-                  slots leave"
-    )
-)]
-pub(crate) const REPLICATION_SHARED_STREAMS: usize =
-    REPLICATION_TOTAL_STREAMS - REPLICATION_APPEND_STREAMS;
-const _: () = assert!(
-    REPLICATION_SHARED_STREAMS + REPLICATION_APPEND_STREAMS == REPLICATION_TOTAL_STREAMS,
-    "replication stream subquotas must exactly partition the HTTP/2 stream capacity",
-);
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the interconnect chapter's pool layout gives a bulk connection 4 streams, which \
-                  this partition divides"
-    )
-)]
-const BULK_TOTAL_STREAMS: usize = PoolClass::Bulk.stream_slots_per_connection();
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the interconnect chapter reserves 2 of a bulk connection's stream slots for \
-                  resources"
-    )
-)]
-const BULK_RESOURCE_STREAMS: usize = 2;
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the interconnect chapter reserves 1 of a bulk connection's stream slots for \
-                  snapshots"
-    )
-)]
-pub(crate) const BULK_SNAPSHOT_STREAMS: usize = 1;
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "a bulk connection reserves its resource and snapshot subquotas, and the \
-                  interconnect chapter refuses a peer stream limit that cannot hold them beside \
-                  shared traffic"
-    )
-)]
-const BULK_RESERVED_STREAMS: usize = BULK_RESOURCE_STREAMS + BULK_SNAPSHOT_STREAMS;
-const _: () = assert!(
-    BULK_RESERVED_STREAMS < BULK_TOTAL_STREAMS,
-    "reserved bulk stream quotas must leave shared capacity",
-);
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the interconnect chapter leaves 1 bulk stream slot for other bulk work, which \
-                  backup section fetches use"
-    )
-)]
-const BULK_SHARED_STREAMS: usize = BULK_TOTAL_STREAMS - BULK_RESERVED_STREAMS;
-const _: () = assert!(
-    BULK_SHARED_STREAMS + BULK_RESERVED_STREAMS == BULK_TOTAL_STREAMS,
-    "bulk stream subquotas must exactly partition the HTTP/2 stream capacity",
-);
+struct BulkStreamSlotQuotas {
+    shared: StdArc<Semaphore>,
+    snapshot: StdArc<Semaphore>,
+    transfer_capacity: usize,
+    transfer: StdArc<Semaphore>,
+}
 
 impl StreamSlotQuotas {
-    pub(super) fn new(class: PoolClass) -> Self {
+    pub(super) fn new(class: PoolClass, bulk_transfer_streams: usize) -> Self {
+        let bulk_transfer_streams = bulk_transfer_streams.max(1);
         Self {
             inner: Arc::new(StreamSlotQuotasInner {
                 draining: AtomicBool::new(false),
-                partition: StreamSlotPartition::new(class),
-                capacity: class.stream_slots_per_connection(),
+                partition: StreamSlotPartition::new(class, bulk_transfer_streams),
+                capacity: stream_slots_for_class(class, bulk_transfer_streams),
             }),
         }
     }
 
-    /// Apply the peer's initial SETTINGS after the binding reply and before publication.
-    /// Only shared capacity shrinks; every reserved traffic class keeps its guaranteed slots.
+    /// Apply the peer's advertised stream limit after the binding reply and before publication.
+    ///
+    /// Every contract-fixed lane (`Management`, `Commands`, `Replication`, and the `Shared` and
+    /// `Snapshot` joint lanes on `Bulk`) keeps its [`STREAMS_PER_LANE`] streams; only variable
+    /// pools (`Bulk::Transfer` and `Relay`) shrink to a smaller peer limit.
     pub(super) fn negotiate(
         &mut self,
         class: PoolClass,
@@ -420,51 +226,76 @@ impl StreamSlotQuotas {
     ) -> Result<(), Report<TransportError>> {
         let inner = Arc::get_mut(&mut self.inner)
             .verified("binding owns the unpublished stream partition exclusively");
-        let (shared, shared_capacity, reserved) = match &mut inner.partition {
-            StreamSlotPartition::Management(quotas) => (
-                &quotas.shared,
-                &mut quotas.shared_capacity,
-                MANAGEMENT_RESERVED_STREAMS,
-            ),
-            StreamSlotPartition::Commands(quotas) => (
-                &quotas.shared,
-                &mut quotas.shared_capacity,
-                COMMANDS_RESERVED_STREAMS,
-            ),
-            StreamSlotPartition::Replication(quotas) => (
-                &quotas.shared,
-                &mut quotas.shared_capacity,
-                REPLICATION_APPEND_STREAMS,
-            ),
-            StreamSlotPartition::Bulk(quotas) => (
-                &quotas.shared,
-                &mut quotas.shared_capacity,
-                BULK_RESERVED_STREAMS,
-            ),
-            StreamSlotPartition::Shared { slots, capacity } => (&*slots, capacity, 0),
-        };
-        let minimum = reserved + 1;
-        if peer_limit < minimum {
-            return Err(Report::new(TransportError::Http2StreamCapacity {
-                class,
-                advertised: peer_limit,
-                minimum,
-            }));
+        match &mut inner.partition {
+            StreamSlotPartition::Management(_)
+            | StreamSlotPartition::Commands(_)
+            | StreamSlotPartition::Replication(_) => {
+                let minimum = inner.capacity;
+                if peer_limit < minimum {
+                    return Err(Report::new(TransportError::Http2StreamCapacity {
+                        class,
+                        advertised: peer_limit,
+                        minimum,
+                    }));
+                }
+                Ok(())
+            }
+            StreamSlotPartition::Bulk(quotas) => {
+                let minimum = bulk_joint_streams() + 1;
+                if peer_limit < minimum {
+                    return Err(Report::new(TransportError::Http2StreamCapacity {
+                        class,
+                        advertised: peer_limit,
+                        minimum,
+                    }));
+                }
+                let capacity = peer_limit.min(inner.capacity);
+                let remaining = capacity
+                    .checked_sub(bulk_joint_streams())
+                    .verified("negotiated bulk capacity covers every joint lane");
+                let removed = quotas
+                    .transfer_capacity
+                    .checked_sub(remaining)
+                    .verified("negotiated bulk transfer capacity never exceeds the local one");
+                if removed > 0 {
+                    let removed = u32::try_from(removed)
+                        .assured("the local bulk stream partition fits HTTP/2's setting width");
+                    quotas
+                        .transfer
+                        .try_acquire_many(removed)
+                        .verified("no stream leases exist before the binding is published")
+                        .forget();
+                }
+                quotas.transfer_capacity = remaining;
+                inner.capacity = capacity;
+                Ok(())
+            }
+            StreamSlotPartition::Shared { slots, capacity } => {
+                let minimum = 1;
+                if peer_limit < minimum {
+                    return Err(Report::new(TransportError::Http2StreamCapacity {
+                        class,
+                        advertised: peer_limit,
+                        minimum,
+                    }));
+                }
+                let negotiated = peer_limit.min(inner.capacity);
+                let removed = (*capacity)
+                    .checked_sub(negotiated)
+                    .verified("negotiated shared capacity never exceeds the local one");
+                if removed > 0 {
+                    let removed = u32::try_from(removed)
+                        .assured("the local stream partition fits HTTP/2's setting width");
+                    slots
+                        .try_acquire_many(removed)
+                        .verified("no stream leases exist before the binding is published")
+                        .forget();
+                }
+                *capacity = negotiated;
+                inner.capacity = negotiated;
+                Ok(())
+            }
         }
-        let capacity = peer_limit.min(inner.capacity);
-        let remaining = capacity - reserved;
-        let removed = *shared_capacity - remaining;
-        let removed = u32::try_from(removed)
-            .assured("the local stream partition fits HTTP/2's setting width");
-        if removed > 0 {
-            shared
-                .try_acquire_many(removed)
-                .verified("no stream leases exist before the binding is published")
-                .forget();
-        }
-        *shared_capacity = remaining;
-        inner.capacity = capacity;
-        Ok(())
     }
 
     /// Lease one stream slot from `subquota`, unless every slot it reserves is already leased or
@@ -483,7 +314,7 @@ impl StreamSlotQuotas {
         Some(slot)
     }
 
-    /// Stream slots currently leased on this connection: its class capacity, less what its
+    /// Stream slots currently leased on this connection: its negotiated capacity, less what its
     /// subquotas still hold free.
     pub(super) fn leased(&self) -> usize {
         self.inner
@@ -504,49 +335,41 @@ impl StreamSlotQuotas {
 }
 
 impl StreamSlotPartition {
-    fn new(class: PoolClass) -> Self {
-        if class == PoolClass::Management {
-            return Self::Management(ManagementStreamSlotQuotas {
-                shared_capacity: MANAGEMENT_SHARED_STREAMS,
-                shared: StdArc::new(Semaphore::new(MANAGEMENT_SHARED_STREAMS)),
-                discovery: StdArc::new(Semaphore::new(MANAGEMENT_DISCOVERY_STREAMS)),
-                liveness: StdArc::new(Semaphore::new(MANAGEMENT_LIVENESS_STREAMS)),
-                progress: StdArc::new(Semaphore::new(MANAGEMENT_PROGRESS_STREAMS)),
-                admission: StdArc::new(Semaphore::new(MANAGEMENT_ADMISSION_STREAMS)),
-                cancellation: StdArc::new(Semaphore::new(MANAGEMENT_CANCELLATION_STREAMS)),
-                acknowledgements: StdArc::new(Semaphore::new(MANAGEMENT_ACKNOWLEDGEMENT_STREAMS)),
-            });
-        }
-        if class == PoolClass::Commands {
-            return Self::Commands(CommandsStreamSlotQuotas {
-                shared_capacity: COMMANDS_SHARED_STREAMS,
-                shared: StdArc::new(Semaphore::new(COMMANDS_SHARED_STREAMS)),
-                state_claim: StdArc::new(Semaphore::new(COMMANDS_STATE_CLAIM_STREAMS)),
-                branch_claim: StdArc::new(Semaphore::new(COMMANDS_BRANCH_CLAIM_STREAMS)),
-                branch_publication: StdArc::new(Semaphore::new(
-                    COMMANDS_BRANCH_PUBLICATION_STREAMS,
-                )),
-                branch_table: StdArc::new(Semaphore::new(COMMANDS_BRANCH_TABLE_STREAMS)),
-            });
-        }
-        if class == PoolClass::Replication {
-            return Self::Replication(ReplicationStreamSlotQuotas {
-                shared_capacity: REPLICATION_SHARED_STREAMS,
-                shared: StdArc::new(Semaphore::new(REPLICATION_SHARED_STREAMS)),
-                append: StdArc::new(Semaphore::new(REPLICATION_APPEND_STREAMS)),
-            });
-        }
-        if class == PoolClass::Bulk {
-            return Self::Bulk(BulkStreamSlotQuotas {
-                shared_capacity: BULK_SHARED_STREAMS,
-                shared: StdArc::new(Semaphore::new(BULK_SHARED_STREAMS)),
-                resource: StdArc::new(Semaphore::new(BULK_RESOURCE_STREAMS)),
-                snapshot: StdArc::new(Semaphore::new(BULK_SNAPSHOT_STREAMS)),
-            });
-        }
-        Self::Shared {
-            capacity: class.stream_slots_per_connection(),
-            slots: StdArc::new(Semaphore::new(class.stream_slots_per_connection())),
+    fn new(class: PoolClass, bulk_transfer_streams: usize) -> Self {
+        match class {
+            PoolClass::Management => Self::Management(ManagementStreamSlotQuotas {
+                shared: StdArc::new(Semaphore::new(STREAMS_PER_LANE)),
+                consensus: StdArc::new(Semaphore::new(STREAMS_PER_LANE)),
+                discovery: StdArc::new(Semaphore::new(STREAMS_PER_LANE)),
+                liveness: StdArc::new(Semaphore::new(STREAMS_PER_LANE)),
+                progress: StdArc::new(Semaphore::new(STREAMS_PER_LANE)),
+                drain: StdArc::new(Semaphore::new(STREAMS_PER_LANE)),
+                admission: StdArc::new(Semaphore::new(STREAMS_PER_LANE)),
+                cancellation: StdArc::new(Semaphore::new(STREAMS_PER_LANE)),
+                acknowledgements: StdArc::new(Semaphore::new(STREAMS_PER_LANE)),
+            }),
+            PoolClass::Commands => Self::Commands(CommandsStreamSlotQuotas {
+                shared: StdArc::new(Semaphore::new(STREAMS_PER_LANE)),
+                state_claim: StdArc::new(Semaphore::new(STREAMS_PER_LANE)),
+                state_forget: StdArc::new(Semaphore::new(STREAMS_PER_LANE)),
+                branch_claim: StdArc::new(Semaphore::new(STREAMS_PER_LANE)),
+                branch_publication: StdArc::new(Semaphore::new(STREAMS_PER_LANE)),
+                branch_table: StdArc::new(Semaphore::new(STREAMS_PER_LANE)),
+            }),
+            PoolClass::Replication => Self::Replication(ReplicationStreamSlotQuotas {
+                shared: StdArc::new(Semaphore::new(STREAMS_PER_LANE)),
+                append: StdArc::new(Semaphore::new(STREAMS_PER_LANE)),
+            }),
+            PoolClass::Bulk => Self::Bulk(BulkStreamSlotQuotas {
+                shared: StdArc::new(Semaphore::new(STREAMS_PER_LANE)),
+                snapshot: StdArc::new(Semaphore::new(STREAMS_PER_LANE)),
+                transfer_capacity: bulk_transfer_streams,
+                transfer: StdArc::new(Semaphore::new(bulk_transfer_streams)),
+            }),
+            PoolClass::Relay => Self::Shared {
+                capacity: RELAY_STREAMS_PER_CONNECTION,
+                slots: StdArc::new(Semaphore::new(RELAY_STREAMS_PER_CONNECTION)),
+            },
         }
     }
 
@@ -596,6 +419,7 @@ impl CommandsStreamSlotQuotas {
         available_permits([
             &self.shared,
             &self.state_claim,
+            &self.state_forget,
             &self.branch_claim,
             &self.branch_publication,
             &self.branch_table,
@@ -606,15 +430,18 @@ impl CommandsStreamSlotQuotas {
         match subquota {
             RequestSubquota::Shared => Some(&self.shared),
             RequestSubquota::StateClaim => Some(&self.state_claim),
+            RequestSubquota::StateForget => Some(&self.state_forget),
             RequestSubquota::BranchClaim => Some(&self.branch_claim),
             RequestSubquota::BranchPublication => Some(&self.branch_publication),
             RequestSubquota::BranchTable => Some(&self.branch_table),
             RequestSubquota::Append
-            | RequestSubquota::Resource
+            | RequestSubquota::Transfer
             | RequestSubquota::Snapshot
+            | RequestSubquota::Consensus
             | RequestSubquota::Discovery
             | RequestSubquota::Liveness
             | RequestSubquota::Progress
+            | RequestSubquota::Drain
             | RequestSubquota::Admission
             | RequestSubquota::Cancellation
             | RequestSubquota::Acknowledgements => None,
@@ -622,23 +449,13 @@ impl CommandsStreamSlotQuotas {
     }
 
     async fn drain(&self) {
-        let quotas = [
-            (RequestSubquota::Shared, self.shared_capacity),
-            (RequestSubquota::StateClaim, COMMANDS_STATE_CLAIM_STREAMS),
-            (RequestSubquota::BranchClaim, COMMANDS_BRANCH_CLAIM_STREAMS),
-            (
-                RequestSubquota::BranchPublication,
-                COMMANDS_BRANCH_PUBLICATION_STREAMS,
-            ),
-            (RequestSubquota::BranchTable, COMMANDS_BRANCH_TABLE_STREAMS),
-        ];
-        let mut drained = Vec::with_capacity(quotas.len());
-        for (subquota, capacity) in quotas {
+        let mut drained = Vec::with_capacity(COMMANDS_LANES.len());
+        for subquota in COMMANDS_LANES {
             nervix_primitives::task::consume_budget().await;
             let quota = self
                 .for_subquota(subquota)
                 .assured("the commands drain list names only commands subquotas");
-            drained.push(drain_quota(subquota, capacity, quota).await);
+            drained.push(drain_quota(subquota, STREAMS_PER_LANE, quota).await);
         }
     }
 }
@@ -647,9 +464,11 @@ impl ManagementStreamSlotQuotas {
     fn available(&self) -> usize {
         available_permits([
             &self.shared,
+            &self.consensus,
             &self.discovery,
             &self.liveness,
             &self.progress,
+            &self.drain,
             &self.admission,
             &self.cancellation,
             &self.acknowledgements,
@@ -659,46 +478,33 @@ impl ManagementStreamSlotQuotas {
     fn for_subquota(&self, subquota: RequestSubquota) -> Option<&StdArc<Semaphore>> {
         match subquota {
             RequestSubquota::Shared => Some(&self.shared),
+            RequestSubquota::Consensus => Some(&self.consensus),
             RequestSubquota::Discovery => Some(&self.discovery),
             RequestSubquota::Liveness => Some(&self.liveness),
             RequestSubquota::Progress => Some(&self.progress),
+            RequestSubquota::Drain => Some(&self.drain),
             RequestSubquota::Admission => Some(&self.admission),
             RequestSubquota::Cancellation => Some(&self.cancellation),
             RequestSubquota::Acknowledgements => Some(&self.acknowledgements),
             RequestSubquota::Append
-            | RequestSubquota::Resource
+            | RequestSubquota::Transfer
             | RequestSubquota::Snapshot
             | RequestSubquota::BranchTable
             | RequestSubquota::BranchPublication
             | RequestSubquota::BranchClaim
-            | RequestSubquota::StateClaim => None,
+            | RequestSubquota::StateClaim
+            | RequestSubquota::StateForget => None,
         }
     }
 
     async fn drain(&self) {
-        let quotas = [
-            (RequestSubquota::Shared, self.shared_capacity),
-            (RequestSubquota::Discovery, MANAGEMENT_DISCOVERY_STREAMS),
-            (RequestSubquota::Liveness, MANAGEMENT_LIVENESS_STREAMS),
-            (RequestSubquota::Progress, MANAGEMENT_PROGRESS_STREAMS),
-            (RequestSubquota::Admission, MANAGEMENT_ADMISSION_STREAMS),
-            (
-                RequestSubquota::Cancellation,
-                MANAGEMENT_CANCELLATION_STREAMS,
-            ),
-            (
-                RequestSubquota::Acknowledgements,
-                MANAGEMENT_ACKNOWLEDGEMENT_STREAMS,
-            ),
-        ];
-        let mut drained = Vec::with_capacity(quotas.len());
-        for (subquota, capacity) in quotas {
+        let mut drained = Vec::with_capacity(MANAGEMENT_LANES.len());
+        for subquota in MANAGEMENT_LANES {
             nervix_primitives::task::consume_budget().await;
             let quota = self
                 .for_subquota(subquota)
                 .assured("the management drain list names only management subquotas");
-            let permit = drain_quota(subquota, capacity, quota).await;
-            drained.push(permit);
+            drained.push(drain_quota(subquota, STREAMS_PER_LANE, quota).await);
         }
     }
 }
@@ -712,67 +518,68 @@ impl ReplicationStreamSlotQuotas {
         match subquota {
             RequestSubquota::Shared => Some(&self.shared),
             RequestSubquota::Append => Some(&self.append),
-            RequestSubquota::Resource
+            RequestSubquota::Transfer
             | RequestSubquota::Snapshot
+            | RequestSubquota::Consensus
             | RequestSubquota::Discovery
             | RequestSubquota::Liveness
             | RequestSubquota::Progress
+            | RequestSubquota::Drain
             | RequestSubquota::Admission
             | RequestSubquota::Cancellation
             | RequestSubquota::Acknowledgements
             | RequestSubquota::BranchTable
             | RequestSubquota::BranchPublication
             | RequestSubquota::BranchClaim
-            | RequestSubquota::StateClaim => None,
+            | RequestSubquota::StateClaim
+            | RequestSubquota::StateForget => None,
         }
     }
 
     async fn drain(&self) {
-        let quotas = [
-            (RequestSubquota::Shared, self.shared_capacity),
-            (RequestSubquota::Append, REPLICATION_APPEND_STREAMS),
-        ];
-        let mut drained = Vec::with_capacity(quotas.len());
-        for (subquota, capacity) in quotas {
+        let mut drained = Vec::with_capacity(REPLICATION_LANES.len());
+        for subquota in REPLICATION_LANES {
             nervix_primitives::task::consume_budget().await;
             let quota = self
                 .for_subquota(subquota)
                 .assured("the replication drain list names only replication subquotas");
-            let permit = drain_quota(subquota, capacity, quota).await;
-            drained.push(permit);
+            drained.push(drain_quota(subquota, STREAMS_PER_LANE, quota).await);
         }
     }
 }
 
 impl BulkStreamSlotQuotas {
     fn available(&self) -> usize {
-        available_permits([&self.shared, &self.resource, &self.snapshot])
+        available_permits([&self.shared, &self.snapshot, &self.transfer])
     }
 
     fn for_subquota(&self, subquota: RequestSubquota) -> Option<&StdArc<Semaphore>> {
         match subquota {
             RequestSubquota::Shared => Some(&self.shared),
-            RequestSubquota::Resource => Some(&self.resource),
             RequestSubquota::Snapshot => Some(&self.snapshot),
+            RequestSubquota::Transfer => Some(&self.transfer),
             RequestSubquota::Append
+            | RequestSubquota::Consensus
             | RequestSubquota::Discovery
             | RequestSubquota::Liveness
             | RequestSubquota::Progress
+            | RequestSubquota::Drain
             | RequestSubquota::Admission
             | RequestSubquota::Cancellation
             | RequestSubquota::Acknowledgements
             | RequestSubquota::BranchTable
             | RequestSubquota::BranchPublication
             | RequestSubquota::BranchClaim
-            | RequestSubquota::StateClaim => None,
+            | RequestSubquota::StateClaim
+            | RequestSubquota::StateForget => None,
         }
     }
 
     async fn drain(&self) {
         let quotas = [
-            (RequestSubquota::Shared, self.shared_capacity),
-            (RequestSubquota::Resource, BULK_RESOURCE_STREAMS),
-            (RequestSubquota::Snapshot, BULK_SNAPSHOT_STREAMS),
+            (RequestSubquota::Shared, STREAMS_PER_LANE),
+            (RequestSubquota::Snapshot, STREAMS_PER_LANE),
+            (RequestSubquota::Transfer, self.transfer_capacity),
         ];
         let mut drained = Vec::with_capacity(quotas.len());
         for (subquota, capacity) in quotas {
@@ -780,8 +587,7 @@ impl BulkStreamSlotQuotas {
             let quota = self
                 .for_subquota(subquota)
                 .assured("the bulk drain list names only bulk subquotas");
-            let permit = drain_quota(subquota, capacity, quota).await;
-            drained.push(permit);
+            drained.push(drain_quota(subquota, capacity, quota).await);
         }
     }
 }
@@ -937,8 +743,17 @@ const HEADER_TABLE_BYTES: u32 = 4096;
 fn remembered_reset_streams(streams: usize) -> usize {
     streams
         .checked_mul(REMEMBERED_RESETS_PER_STREAM)
-        .assured("a connection's stream slots are at most a few hundred")
+        .assured("a connection's stream slots fit the reset-stream memory limit")
         .max(MIN_REMEMBERED_RESET_STREAMS)
+}
+
+/// The streams a peer may cancel before this node accepts them, and those this node may reset over
+/// its peer's errors, before the connection ends: [`RESET_ROUNDS`] times the connection's stream
+/// limit.
+fn reset_limit(streams: usize) -> usize {
+    streams
+        .checked_mul(RESET_ROUNDS)
+        .assured("a connection's stream slots fit the HTTP/2 reset-stream cap")
 }
 
 pub(super) fn configure_client_builder(
@@ -946,10 +761,11 @@ pub(super) fn configure_client_builder(
     state: &super::TransportState,
     class: PoolClass,
 ) -> Result<(), Report<TransportError>> {
-    let stream_slots = class.stream_slots_per_connection();
+    let stream_slots = state.stream_slots_for_class(class);
     let streams = u32::try_from(stream_slots).map_err(|_| TransportError::InvalidOptions {
         reason: "pool stream slots exceed the HTTP/2 setting width".to_string(),
     })?;
+    let resets = reset_limit(stream_slots);
     let windows = state.receive_windows(class);
     builder
         .initial_window_size(windows.stream)
@@ -961,8 +777,8 @@ pub(super) fn configure_client_builder(
         .header_table_size(HEADER_TABLE_BYTES)
         .max_concurrent_streams(streams)
         .initial_max_send_streams(stream_slots)
-        .max_local_error_reset_streams(Some(RESET_LIMIT))
-        .max_pending_accept_reset_streams(RESET_LIMIT)
+        .max_local_error_reset_streams(Some(resets))
+        .max_pending_accept_reset_streams(resets)
         .max_concurrent_reset_streams(remembered_reset_streams(stream_slots))
         .reset_stream_duration(RESET_STREAM_DURATION)
         .max_send_buffer_size(BODY_CHUNK_BYTES)
@@ -974,11 +790,12 @@ pub(super) fn configure_client_builder(
 pub(super) fn configure_server_builder(
     builder: &mut server::Builder,
     options: &TransportOptions,
+    stream_slots: usize,
 ) -> Result<(), Report<TransportError>> {
-    let stream_slots = PoolClass::MOST_STREAM_SLOTS_PER_CONNECTION;
     let streams = u32::try_from(stream_slots).map_err(|_| TransportError::InvalidOptions {
         reason: "pool stream slots exceed the HTTP/2 setting width".to_string(),
     })?;
+    let resets = reset_limit(stream_slots);
     builder
         .initial_window_size(options.initial_stream_window_bytes)
         .initial_connection_window_size(options.initial_connection_window_bytes)
@@ -988,8 +805,8 @@ pub(super) fn configure_server_builder(
         .max_header_list_size(options.max_header_bytes)
         .header_table_size(HEADER_TABLE_BYTES)
         .max_concurrent_streams(streams)
-        .max_local_error_reset_streams(Some(RESET_LIMIT))
-        .max_pending_accept_reset_streams(RESET_LIMIT)
+        .max_local_error_reset_streams(Some(resets))
+        .max_pending_accept_reset_streams(resets)
         .max_concurrent_reset_streams(remembered_reset_streams(stream_slots))
         .reset_stream_duration(RESET_STREAM_DURATION)
         .max_send_buffer_size(BODY_CHUNK_BYTES)
@@ -1006,58 +823,71 @@ mod negotiation_tests {
     use super::*;
 
     #[nervix_primitives::test]
-    async fn a_negotiated_partition_retains_reserves_and_drains_its_actual_capacity() {
-        let mut quotas = StreamSlotQuotas::new(PoolClass::Management);
+    async fn a_negotiated_bulk_partition_retains_joint_lanes_and_drains_its_actual_capacity() {
+        let mut quotas = StreamSlotQuotas::new(PoolClass::Bulk, 16);
         quotas
-            .negotiate(PoolClass::Management, MANAGEMENT_RESERVED_STREAMS + 2)
-            .assured("the advertised streams hold every reserve and two shared requests");
+            .negotiate(PoolClass::Bulk, bulk_joint_streams() + 2)
+            .assured("the advertised streams hold every joint lane and two transfer streams");
         let first = quotas
-            .try_lease(RequestSubquota::Shared)
-            .assured("first shared slot");
+            .try_lease(RequestSubquota::Transfer)
+            .assured("first transfer slot");
         let second = quotas
+            .try_lease(RequestSubquota::Transfer)
+            .assured("second transfer slot");
+        assert!(quotas.try_lease(RequestSubquota::Transfer).is_none());
+        let shared = quotas
             .try_lease(RequestSubquota::Shared)
-            .assured("second shared slot");
-        assert!(quotas.try_lease(RequestSubquota::Shared).is_none());
-        let liveness = quotas
-            .try_lease(RequestSubquota::Liveness)
-            .assured("full shared capacity preserves liveness");
-        let cancellation = quotas
-            .try_lease(RequestSubquota::Cancellation)
-            .assured("full shared capacity preserves cancellation");
+            .assured("full transfer capacity preserves the shared RPC lane");
+        let snapshot = quotas
+            .try_lease(RequestSubquota::Snapshot)
+            .assured("full transfer capacity preserves the snapshot RPC lane");
         assert_eq!(quotas.leased(), 4);
         let drain = quotas.drain();
         tokio::pin!(drain);
         assert!(futures_util::poll!(&mut drain).is_pending());
-        assert!(
-            quotas
-                .try_lease(RequestSubquota::Acknowledgements)
-                .is_none()
-        );
-        drop((first, second, liveness, cancellation));
+        assert!(quotas.try_lease(RequestSubquota::Snapshot).is_none());
+        drop((first, second, shared, snapshot));
         assert!(futures_util::poll!(&mut drain).is_ready());
-        assert!(quotas.try_lease(RequestSubquota::Shared).is_none());
+        assert!(quotas.try_lease(RequestSubquota::Transfer).is_none());
     }
 
     #[test]
-    fn a_peer_cannot_consume_the_minimum_reserved_partition() {
-        for (class, minimum) in [
-            (PoolClass::Management, MANAGEMENT_RESERVED_STREAMS + 1),
-            (PoolClass::Commands, COMMANDS_RESERVED_STREAMS + 1),
-            (PoolClass::Replication, REPLICATION_APPEND_STREAMS + 1),
-            (PoolClass::Bulk, BULK_RESERVED_STREAMS + 1),
+    fn a_peer_cannot_consume_any_contract_lane_or_the_last_transfer_slot() {
+        for (class, minimum, probe) in [
+            (
+                PoolClass::Management,
+                management_streams(),
+                RequestSubquota::Consensus,
+            ),
+            (
+                PoolClass::Commands,
+                commands_streams(),
+                RequestSubquota::StateForget,
+            ),
+            (
+                PoolClass::Replication,
+                replication_streams(),
+                RequestSubquota::Append,
+            ),
+            (
+                PoolClass::Bulk,
+                bulk_joint_streams() + 1,
+                RequestSubquota::Transfer,
+            ),
+            (PoolClass::Relay, 1, RequestSubquota::Shared),
         ] {
-            let mut quotas = StreamSlotQuotas::new(class);
+            let mut quotas = StreamSlotQuotas::new(class, 8);
             let refusal = quotas
                 .negotiate(class, minimum - 1)
                 .err()
-                .assured("the peer's capacity cannot preserve every traffic class");
+                .assured("the peer's capacity cannot preserve every required lane");
             assert!(
                 matches!(refusal.current_context(), TransportError::Http2StreamCapacity { minimum: actual, .. } if *actual == minimum)
             );
             quotas
                 .negotiate(class, minimum)
-                .assured("the declared minimum leaves shared capacity");
-            assert!(quotas.try_lease(RequestSubquota::Shared).is_some());
+                .assured("the declared minimum leaves every required lane usable");
+            assert!(quotas.try_lease(probe).is_some());
         }
     }
 }

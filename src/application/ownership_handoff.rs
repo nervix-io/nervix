@@ -63,7 +63,7 @@ use super::{
 use crate::{
     registry::{
         EntityGateEngagementOrder, EntityGatePlan, EntityHoldPhase, OwnershipFingerprints,
-        RecordCarriers, ownership_handoff_gate_participants,
+        PlannedClusterRevision, RecordCarriers, ownership_handoff_gate_participants,
     },
     runtime::{
         OwnershipHandoffActivationFailure, OwnershipHandoffError, OwnershipHandoffResult, Runtime,
@@ -567,7 +567,9 @@ pub(super) struct ForcedRecoveryPreparations<'a> {
     service: &'a SessionServiceImpl,
     round: ForcedOwnershipRecoveryRound,
     attempts: Vec<RemotePrepareForcedOwnershipRecoveryRequest>,
+    source_attempts: Vec<(ClusterNodeName, RemotePrepareForcedOwnershipRecoveryRequest)>,
     publication_may_be_applied: bool,
+    publication_confirmed: bool,
 }
 
 impl<'a> ForcedRecoveryPreparations<'a> {
@@ -579,7 +581,9 @@ impl<'a> ForcedRecoveryPreparations<'a> {
             service,
             round,
             attempts: Vec::new(),
+            source_attempts: Vec::new(),
             publication_may_be_applied: false,
+            publication_confirmed: false,
         }
     }
 
@@ -590,35 +594,97 @@ impl<'a> ForcedRecoveryPreparations<'a> {
     pub(super) fn reject_publication(&mut self) {
         self.publication_may_be_applied = false;
     }
+
+    pub(super) fn confirm_publication(&mut self) {
+        self.publication_confirmed = true;
+    }
 }
 
 impl Drop for ForcedRecoveryPreparations<'_> {
     fn drop(&mut self) {
-        if self.publication_may_be_applied || self.attempts.is_empty() {
+        if self.publication_confirmed
+            || (self.attempts.is_empty() && self.source_attempts.is_empty())
+        {
             return;
         }
         let service = self.service.clone();
-        let attempts = std::mem::take(&mut self.attempts);
+        let mut attempts = std::mem::take(&mut self.attempts)
+            .into_iter()
+            .map(|request| (request.destination.clone(), request))
+            .chain(std::mem::take(&mut self.source_attempts))
+            .collect::<Vec<_>>();
+        let publication_uncertain = self.publication_may_be_applied;
         self.service.inner.service_tasks.spawn(async move {
             let retry_interval = service
                 .inner
                 .operational
                 .control_plane
                 .entity_gate_release_retry_interval();
+            if publication_uncertain {
+                // A failed publication can have committed before its answer was lost. A strict
+                // consensus read settles whether it committed before any participant discards its
+                // copies.
+                let settled = service
+                    .inner
+                    .drain_support_shutdown
+                    .run_until_cancelled(async {
+                        loop {
+                            nervix_primitives::task::consume_budget().await;
+                            if service.inner.consensus.current_leader().await.as_ref()
+                                != Some(service.inner.consensus.local_node_id())
+                            {
+                                return None;
+                            }
+                            if let Ok(admitted) = service
+                                .inner
+                                .consensus
+                                .observer()
+                                .admitted_runtime_state()
+                                .await
+                            {
+                                return Some(admitted.into_runtime_state().schedule);
+                            }
+                            nervix_primitives::declare_timer!(
+                                retry,
+                                "Retry an uncertain forced-recovery proposal barrier while this node leads",
+                                setting = "control-plane-entity-gate-release-retry-interval" => sleep(retry_interval)
+                            )
+                            .await;
+                        }
+                    })
+                    .await;
+                let Some(Some(schedule)) = settled else {
+                    // The next leader's applied term discards this leader's unpublished holds.
+                    return;
+                };
+                let plan = match PlannedClusterRevision::of(&schedule) {
+                    Ok(plan) => plan,
+                    Err(error) => {
+                        warn!(error = %format_args!("{error:#}"),
+                            "could not classify an uncertain forced-recovery publication");
+                        return;
+                    }
+                };
+                attempts.retain(|(_, request)| {
+                    !plan.domains.get(&request.domain).is_some_and(|change| {
+                        Runtime::forced_recovery_is_committed(request, &change.revision)
+                    })
+                });
+            }
             let mut pending = FuturesUnordered::new();
-            for preparation in attempts {
+            for (participant, preparation) in attempts {
                 let service = &service;
                 pending.push(async move {
                     loop {
                         nervix_primitives::task::consume_budget().await;
                         match service
-                            .discard_forced_recovery_on_destination(&preparation)
+                            .discard_forced_recovery_on_node(&participant, &preparation)
                             .await
                         {
                             Ok(()) => return,
                             Err(error) => debug!(
                                 domain = preparation.domain.as_str(),
-                                destination = %preparation.destination,
+                                participant = %participant,
                                 operation_id = preparation.operation_id,
                                 error = %format_args!("{error:#}"),
                                 "forced recovery preparation discard remains pending"
@@ -643,9 +709,8 @@ impl Drop for ForcedRecoveryPreparations<'_> {
 pub(in crate::application) enum ForcedRecoveryReadiness {
     /// Every move prepared, or recreates what its destination could not recover.
     Ready,
-    /// A move's budget passed while the nodes its preparation waited for still lived. Publishing
-    /// would reset state a live replica holds, so the schedule waits for the next scheduling pass,
-    /// which prepares the recovery again.
+    /// The preparation could not verify every live copy or its destination within this attempt.
+    /// Publishing could reset saved state, so the next scheduling pass prepares the move again.
     BudgetPassed,
 }
 
@@ -690,6 +755,19 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
             if transition.state_recovery == OwnershipStateRecoveryOutcome::Complete {
                 continue;
             }
+            let source_replicas = match current.placement.unit(&unit) {
+                Some(placed) => placed
+                    .assigned_nodes
+                    .iter()
+                    .filter(|node| {
+                        *node != &moved.former_owner
+                            && *node != &moved.destination
+                            && self.node_incarnations.contains_key(*node)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                None => Vec::new(),
+            };
             let transition_id = transition.id.clone();
             let request = self
                 .node_incarnations
@@ -713,6 +791,11 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
                     target_schedule_fingerprint: unit_fingerprints.target,
                 });
             if let Some(request) = &request {
+                for replica in &source_replicas {
+                    attempts
+                        .source_attempts
+                        .push((replica.clone(), request.clone()));
+                }
                 attempts.attempts.push(request.clone());
             }
             preparations.push(async move {
@@ -721,6 +804,53 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
                         let deadline =
                             nervix_primitives::time::Instant::now() + self.recovery_budget;
                         let preparation = async {
+                            // Every assigned source must stop confirming new copies before the
+                            // destination reads its first one. A source can be live and cordoned,
+                            // so it need not be the selected destination.
+                            let mut held_sources = FuturesUnordered::new();
+                            for replica in &source_replicas {
+                                let source_request = request.clone();
+                                held_sources.push(async move {
+                                    if replica == self.local_node_id {
+                                        self.runtime
+                                            .prepare_forced_recovery_source(
+                                                &source_request,
+                                                deadline,
+                                            )
+                                            .await
+                                    } else {
+                                        let response = self.interconnect
+                                            .request_by(
+                                                replica,
+                                                source_request,
+                                                nervix_interconnect::ExchangeDeadline::OperationCeiling(
+                                                    deadline,
+                                                ),
+                                            )
+                                            .await;
+                                        let response = match response {
+                                            Ok(response) => response,
+                                            Err(error)
+                                                if matches!(
+                                                    error.current_context(),
+                                                    nervix_interconnect::RequestError::TargetLeft { .. }
+                                                ) => return Ok(()),
+                                            Err(error) => {
+                                                return Err(error.change_context(
+                                                    OwnershipHandoffError::BudgetPassed,
+                                                ));
+                                            }
+                                        };
+                                        response.map_err(OwnershipHandoffError::of_remote_rejection)?;
+                                        Ok(())
+                                    }
+                                });
+                            }
+                            while let Some(result) = held_sources.next().await {
+                                result.map_err(|error| {
+                                    error.change_context(OwnershipHandoffError::BudgetPassed)
+                                })?;
+                            }
                             if moved.destination == *self.local_node_id {
                                 return self
                                     .runtime
@@ -741,16 +871,13 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
                                 .await;
                             let response = match response {
                                 Ok(response) => response,
+                                // A destination that has not answered cannot attest to any
+                                // checkpoint selection. Even if the transport fails before the
+                                // deadline, the next scheduling pass must retry, not reset.
                                 Err(error) => {
-                                    let failure = match error.current_context() {
-                                        nervix_interconnect::RequestError::DeadlinePassed {
-                                            ..
-                                        } => OwnershipHandoffError::BudgetPassed,
-                                        _ => OwnershipHandoffError::Transport(
-                                            "forced-recovery preparation".to_owned(),
-                                        ),
-                                    };
-                                    return Err(error.change_context(failure));
+                                    return Err(
+                                        error.change_context(OwnershipHandoffError::BudgetPassed)
+                                    );
                                 }
                             };
                             response.map_err(OwnershipHandoffError::of_remote_rejection)
@@ -766,10 +893,14 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
                             Err(_) => Err(Report::new(OwnershipHandoffError::BudgetPassed)),
                         }
                     }
-                    None => Err(OwnershipHandoffError::participant(format!(
-                        "destination node '{}' has no live process incarnation",
-                        moved.destination
-                    ))),
+                    None => {
+                        let reason = format!(
+                            "destination node '{}' has no live process incarnation",
+                            moved.destination
+                        );
+                        Err(Report::new(OwnershipHandoffError::BudgetPassed)
+                            .attach_printable(reason))
+                    }
                 };
                 PreparedForcedMove {
                     moved,
@@ -820,8 +951,8 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
                         source = %moved.former_owner,
                         destination = %moved.destination,
                         error = %format_args!("{reason:#}"),
-                        "forced ownership recovery reached its budget before its destination \
-                         prepared; the next scheduling pass prepares it again"
+                        "forced ownership recovery could not safely prepare its destination; \
+                         the next scheduling pass prepares it again"
                     );
                 }
                 Err(reason) => {
@@ -1165,11 +1296,12 @@ pub(in crate::application) fn planned_move_change(
 }
 
 impl SessionServiceImpl {
-    async fn discard_forced_recovery_on_destination(
+    async fn discard_forced_recovery_on_node(
         &self,
+        participant: &ClusterNodeName,
         preparation: &RemotePrepareForcedOwnershipRecoveryRequest,
     ) -> OwnershipHandoffResult<()> {
-        if preparation.destination == *self.inner.consensus.local_node_id() {
+        if participant == self.inner.consensus.local_node_id() {
             return self
                 .discard_local_forced_ownership_recovery(preparation.clone())
                 .await;
@@ -1177,7 +1309,7 @@ impl SessionServiceImpl {
         self.inner
             .interconnect
             .request(
-                &preparation.destination,
+                participant,
                 DiscardForcedOwnershipRecoveryRequest {
                     preparation: preparation.clone(),
                 },
@@ -1195,11 +1327,6 @@ impl SessionServiceImpl {
         &self,
         preparation: RemotePrepareForcedOwnershipRecoveryRequest,
     ) -> OwnershipHandoffResult<()> {
-        if preparation.destination != *self.inner.consensus.local_node_id() {
-            return Err(OwnershipHandoffError::participant(
-                "forced recovery discard reached a different destination node",
-            ));
-        }
         let observed_tenure = self.inner.consensus.current_leader_tenure();
         let origin = &preparation.round.coordination;
         if !observed_tenure.is_some_and(|tenure| {
@@ -1211,6 +1338,13 @@ impl SessionServiceImpl {
                 "forced recovery discard names a leadership term or leader the destination has \
                  not observed",
             ));
+        }
+        if preparation.destination != *self.inner.consensus.local_node_id() {
+            self.inner
+                .runtime
+                .discard_forced_recovery_source(&preparation)
+                .await?;
+            return Ok(());
         }
         // A restarted destination can still hold the rejected incarnation's durable record.
         #[cfg(feature = "testing")]
@@ -1232,21 +1366,6 @@ impl SessionServiceImpl {
         &self,
         request: RemotePrepareForcedOwnershipRecoveryRequest,
     ) -> OwnershipHandoffResult<nervix_interconnect::ForcedOwnershipRecoveryPreparation> {
-        if request.destination != *self.inner.consensus.local_node_id() {
-            return Err(OwnershipHandoffError::participant(format!(
-                "forced ownership recovery for {} '{}' targets node '{}' but reached '{}'",
-                request.entity.kind.as_str(),
-                request.entity.identifier.as_str(),
-                request.destination,
-                self.inner.consensus.local_node_id()
-            )));
-        }
-        SessionServiceImpl::verify_ownership_handoff_node_incarnation(
-            &self.available_node_incarnations().await,
-            &request.destination,
-            request.destination_incarnation,
-            "destination",
-        )?;
         let budget = nervix_models::Setting::<nervix_models::ForcedRecoveryBudget>::new(
             request.recovery_budget.as_duration(),
             &(),
@@ -1255,6 +1374,22 @@ impl SessionServiceImpl {
             "the captured forced-recovery budget is invalid".to_owned(),
         ))?;
         let deadline = nervix_primitives::time::Instant::now() + *budget.value();
+        if request.destination != *self.inner.consensus.local_node_id() {
+            self.inner
+                .runtime
+                .prepare_forced_recovery_source(&request, deadline)
+                .await?;
+            return Ok(nervix_interconnect::ForcedOwnershipRecoveryPreparation {
+                state_recovery: OwnershipStateRecoveryOutcome::Unverified,
+                resets: Vec::new(),
+            });
+        }
+        SessionServiceImpl::verify_ownership_handoff_node_incarnation(
+            &self.available_node_incarnations().await,
+            &request.destination,
+            request.destination_incarnation,
+            "destination",
+        )?;
         self.inner
             .runtime
             .prepare_forced_ownership_recovery(request, deadline)

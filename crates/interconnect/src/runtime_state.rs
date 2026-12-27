@@ -280,7 +280,7 @@ impl InterconnectRequest for DescribeKafkaOffsets {
 impl InterconnectStreamRequest for SyncKafkaOffsets {
     const NAME: &'static str = "sync_kafka_offsets";
     const CLASS: PoolClass = PoolClass::Bulk;
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Snapshot;
+    const SUBQUOTA: RequestSubquota = RequestSubquota::Transfer;
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
@@ -449,6 +449,9 @@ pub struct BranchCheckpointRevision {
     pub state: RuntimeState,
     pub lineage: nervix_models::CheckpointLineage,
     pub lsm: u64,
+    /// Whether the owner waits until its replicas have told it that they hold this checkpoint. A
+    /// replica says so then even when it held the checkpoint already.
+    pub awaited: bool,
 }
 
 impl InterconnectRequest for BranchCheckpointListingRequest {
@@ -536,7 +539,7 @@ impl InterconnectRequest for MaterializedUnitsAwaitedRequest {
 impl InterconnectStreamRequest for FetchStateCheckpoint {
     const NAME: &'static str = "fetch_state_checkpoint";
     const CLASS: PoolClass = PoolClass::Bulk;
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Snapshot;
+    const SUBQUOTA: RequestSubquota = RequestSubquota::Transfer;
 }
 
 #[cfg(all(

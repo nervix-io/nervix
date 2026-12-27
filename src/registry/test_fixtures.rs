@@ -11,27 +11,33 @@
 //! same value: the Models a batch is assembled from and the schemas they reference. A
 //! fixture used by one module belongs in that module's own test module instead.
 
-use std::num::NonZeroU64;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU64,
+};
 
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     AckMode, Assignment, AssignmentTarget, AssignmentTargetScope, ClientConfigEntry, ClientName,
-    CodecEncoding, CodecEncodingRule, CodecJaqFormat, CodecJaqTransformations, CodecName,
-    CodecProtobufConfig, CodecWireFormat, CorrelationTimeoutAction, CorrelationTimeoutPolicy,
-    CorrelatorMatchPolicy, CreateClientKafka, CreateClientSyslog, CreateCodec, CreateCorrelator,
-    CreateDeduplicator, CreateEmitter, CreateInferencer, CreateIngestor, CreateJunction,
-    CreateParametrizer, CreatePlacement, CreateReingestor, CreateRelay, CreateSchema,
-    CreateSignalingProtocol, CreateVhost, CreateWasmProcessor, CreateWindowProcessor,
-    CreateWireSchema, DeduplicatorName, DomainName, EmitterEntity, EmitterName, EndpointName,
-    ErrorArm, ErrorArmAction, ErrorArmBody, ErrorArms, ErrorClassSelector, Expression, FieldName,
-    FieldReference, FieldScope, FlushPolicy, IngestorEntity, Inheritance, JsonType, JunctionName,
-    KafkaConfigEntry, KafkaConsumerGroupName, KafkaEmitter, KafkaIngestMode, KafkaIngestor,
-    KafkaOffsetMode, KafkaTopicEmitter, KafkaTopicIngestor, KafkaTopicName, MaterializedRelayState,
-    Model, ModelIndex, ModelKind, ModelName, NodeParametrization, NodePlacement, NodeRef,
-    NodeSchedule, NodeUnitRef, ParametrizerName, ParseAsType, PlacementPolicy, ProcessorInputs,
+    ClusterNodeName, CodecEncoding, CodecEncodingRule, CodecJaqFormat, CodecJaqTransformations,
+    CodecName, CodecProtobufConfig, CodecWireFormat, CorrelationTimeoutAction,
+    CorrelationTimeoutPolicy, CorrelatorMatchPolicy, CreateClientKafka, CreateClientSyslog,
+    CreateCodec, CreateCorrelator, CreateDeduplicator, CreateEmitter, CreateInferencer,
+    CreateIngestor, CreateJunction, CreateParametrizer, CreatePlacement, CreateReingestor,
+    CreateRelay, CreateSchema, CreateSignalingProtocol, CreateVhost, CreateWasmProcessor,
+    CreateWindowProcessor, CreateWireSchema, DeduplicatorName, DomainName, EmitterEntity,
+    EmitterName, EndpointName, ErrorArm, ErrorArmAction, ErrorArmBody, ErrorArms,
+    ErrorClassSelector, Expression, FieldName, FieldReference, FieldScope, FlushPolicy,
+    IngestorEntity, Inheritance, JsonType, JunctionName, KafkaConfigEntry, KafkaConsumerGroupName,
+    KafkaEmitter, KafkaIngestMode, KafkaIngestor, KafkaOffsetMode, KafkaTopicEmitter,
+    KafkaTopicIngestor, KafkaTopicName, MaterializedRelayState, Model, ModelIndex, ModelKind,
+    ModelName, NodeParametrization, NodePlacement, NodeRef, NodeSchedule, NodeUnitRef,
+    ParametrizerName, ParametrizerPartitionEpoch, ParseAsType, PlacementPolicy, ProcessorInputs,
     ProcessorOutputs, ReingestorName, RelayName, RelayParametrization, ResolvedParametrization,
-    RetryPolicy, RouteParametrization, ScheduledDomain, SchemaField, SchemaFingerprint, SchemaName,
-    SignalingProtocolOnConnect, SignalingStep, SignalingWaitStep, SignalingWireFormat, Unit,
-    VhostName, WindowBound, WindowProcessorName, WireSchemaField, WireSchemaName,
+    ResolvedParametrizerPartitions, RetryPolicy, RouteParametrization, ScheduledDomain,
+    SchemaField, SchemaFingerprint, SchemaName, SignalingProtocolOnConnect, SignalingStep,
+    SignalingWaitStep, SignalingWireFormat, Unit, UnitKind, VhostName, WindowBound,
+    WindowProcessorName, WireSchemaField, WireSchemaName,
 };
 use nonzero_ext::nonzero;
 
@@ -1113,6 +1119,111 @@ pub(in crate::registry) fn example_graph_models(
     }
 
     (domain, models)
+}
+
+/// Graph nodes whose four partitions follow those of an external topic. The deduplicator
+/// `changed` keeps something for every key, and so does the relay `rows`.
+const FOLLOWED_TOPIC: &str = "
+    CREATE UNPACED DOMAIN followed;
+    CREATE SCHEMA rec ( k STRING, v I64 );
+    CREATE SCHEMA rec_key ( k STRING );
+    CREATE SCHEMA seen ( v I64 );
+    CREATE PARAMETRIZER by_key SCHEMA rec_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 16
+      EVICT LRU;
+    CREATE RELAY arriving SCHEMA rec PARAMETRIZED BY by_key;
+    CREATE RELAY input SCHEMA rec PARAMETRIZED BY by_key;
+    CREATE RELAY aside SCHEMA rec PARAMETRIZED BY by_key;
+    CREATE RELAY result SCHEMA rec PARAMETRIZED BY by_key;
+    CREATE RELAY rows SCHEMA rec PARAMETRIZED BY by_key
+      WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+    CREATE JUNCTION feeder FROM arriving PARAMETRIZED BY by_key
+      TO input INHERIT ALL FLUSH IMMEDIATE;
+    CREATE DEDUPLICATOR changed FROM input DEDUPLICATE ON SCHEMA seen INHERIT v MAX TIME 10m
+      PARAMETRIZED BY by_key TO aside INHERIT ALL FLUSH IMMEDIATE;
+    CREATE JUNCTION reader FROM aside PARAMETRIZED BY by_key
+      TO result INHERIT ALL FLUSH IMMEDIATE;
+";
+
+/// A domain that runs `FOLLOWED_TOPIC` and `nodes` in `epoch`, every even partition on node-1 and
+/// every odd one on node-2.
+pub(in crate::registry) fn followed_topic(
+    case: &str,
+    nodes: &str,
+    epoch: Option<ParametrizerPartitionEpoch>,
+) -> ScheduledDomain {
+    let (domain, models) = example_graph_models(case, &format!("{FOLLOWED_TOPIC}{nodes}"));
+    let partitions = match &epoch {
+        Some(epoch) => epoch.partitions,
+        None => ResolvedParametrizerPartitions::Inherited(nonzero!(4u16)),
+    };
+    let by_key = ResolvedParametrization::parametrized(
+        named("by_key"),
+        CreateSchema {
+            labels: Default::default(),
+            name: named("rec_key"),
+            fields: Vec::new(),
+        },
+        partitions,
+    );
+    let instances = (0..partitions.count().get()).map(|instance| {
+        Unit::try_instance(u64::from(instance)).assured("four instances are within the range")
+    });
+    let instances = instances.collect::<Vec<_>>();
+    let mut scheduled = Vec::new();
+    for model in models {
+        let kind = model.kind();
+        let node = NodeSchedule::new(model, SchemaFingerprint::from_digest([1; 32]));
+        scheduled.push(match kind {
+            ModelKind::Ingestor => node.with_units(&instances),
+            ModelKind::Relay | ModelKind::Junction | ModelKind::Deduplicator => {
+                node.with_resolved_parametrization(Some(by_key.clone()))
+            }
+            _ => node,
+        });
+    }
+    let mut running = ScheduledDomain::new(domain, scheduled, Vec::new());
+    if let Some(epoch) = epoch {
+        running = running.with_partition_epochs(BTreeMap::from([(named("by_key"), epoch)]));
+    }
+    let units = running.placement.units().map(|(unit, _)| unit);
+    for unit in units.collect::<Vec<_>>() {
+        let ordinal = match unit.unit.kind() {
+            UnitKind::Single => 0,
+            UnitKind::Partition(partition) => u64::from(partition),
+            UnitKind::Instance(instance) => instance,
+        };
+        let home: ClusterNodeName = if ordinal.is_multiple_of(2) {
+            named("node-1")
+        } else {
+            named("node-2")
+        };
+        let placed = running.placement.unit_mut(&unit);
+        let placed = placed.assured("the domain just named the unit");
+        placed.primary_node = Some(home.clone());
+        placed.assigned_nodes = vec![home];
+    }
+    running
+}
+
+/// The units `names` names in `running`: an instance of an ingestor, a partition of every other
+/// node.
+pub(in crate::registry) fn units_named(
+    running: &ScheduledDomain,
+    names: &[(&str, u32)],
+) -> BTreeSet<NodeUnitRef> {
+    let mut units = BTreeSet::new();
+    for (name, ordinal) in names {
+        let mut nodes = running.schedule.nodes.keys();
+        let node = nodes.find(|node| node.identifier.as_str() == *name);
+        let node = node.assured("the test names nodes of its own domain");
+        let unit = if node.kind == ModelKind::Ingestor {
+            Unit::try_instance(u64::from(*ordinal)).assured("the ordinal is within the range")
+        } else {
+            Unit::partition(*ordinal)
+        };
+        units.insert(NodeUnitRef::new(node.clone(), unit));
+    }
+    units
 }
 
 /// The error arms `text` writes, as a route declares them.

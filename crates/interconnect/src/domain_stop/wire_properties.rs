@@ -69,6 +69,7 @@ struct StopWireCase {
     node: u16,
     epoch: u64,
     fence: u64,
+    began_at_revision: u64,
     start_version: u64,
     counters: [u64; 3],
     items: [u64; WAIT_KINDS.len()],
@@ -155,14 +156,17 @@ fn bolero_domain_stop_messages_round_trip() {
                     StopDrainStep::Confirm,
                     StopDrainStep::Settle,
                 ] {
-                    nervix_primitives::task::consume_budget().await;
-                    let request = StopDrainRequest {
-                        coordination: case.coordination(),
-                        domain: case.domain(),
-                        step,
-                    };
-                    let question = DrainQuestion::Watch(DrainWatch::StopDrain(request));
-                    assert_round_trip(&executor, class, question).await;
+                    for began_at_revision in [0, u64::MAX, case.began_at_revision] {
+                        nervix_primitives::task::consume_budget().await;
+                        let request = StopDrainRequest {
+                            coordination: case.coordination(),
+                            domain: case.domain(),
+                            began_at_revision,
+                            step,
+                        };
+                        let question = DrainQuestion::Watch(DrainWatch::StopDrain(request));
+                        assert_round_trip(&executor, class, question).await;
+                    }
                 }
                 let mut views = vec![StopDrainStatus::default()];
                 for (items, counters) in [

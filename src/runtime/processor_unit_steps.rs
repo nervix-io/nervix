@@ -204,19 +204,6 @@ impl UnitSteps {
         unit || branches
     }
 
-    /// Whether a running step holds back the input of `key`'s branch: a step that holds all of the
-    /// unit's input, or a WASM reset whose scope reaches the key, in which no branch begins or
-    /// takes input until the reset's preparation or commit has ended.
-    pub(super) fn holds_back(&self, key: &Option<BranchKey>) -> bool {
-        if self.pauses_input() {
-            return true;
-        }
-        match self.reset_scope() {
-            Some(scope) => scope.contains(key.as_ref().map(BranchKey::fingerprint).as_ref()),
-            None => false,
-        }
-    }
-
     /// Whether a checkpoint visits every branch now.
     pub(super) fn visits_whole_unit(&self) -> bool {
         match &self.unit {
@@ -433,10 +420,14 @@ pub(super) fn start_checkpoint(
 
 /// Answers a checkpoint whose visit ended with the branch lifecycle it captured. Nothing changed
 /// the unit's branches while the visit ran.
-pub(super) fn finish_checkpoint(instances: &ProcessorBranches, checkpointed: Checkpointed) {
+pub(super) fn finish_checkpoint(
+    template: &BranchTemplate,
+    instances: &ProcessorBranches,
+    checkpointed: Checkpointed,
+) {
     let Checkpointed { response, visited } = checkpointed;
     let result = match visited {
-        Ok(()) => checkpointed_lifecycle(instances),
+        Ok(()) => checkpointed_lifecycle(template, instances),
         Err(error) => Err(error),
     };
     response
@@ -445,9 +436,11 @@ pub(super) fn finish_checkpoint(instances: &ProcessorBranches, checkpointed: Che
 }
 
 fn checkpointed_lifecycle(
+    template: &BranchTemplate,
     instances: &ProcessorBranches,
 ) -> OwnershipHandoffResult<PersistedRuntimeStateEntry> {
-    let payload = encode_branch_lru_snapshot(&instances.snapshot_entries())
+    let transition = template.stored_transition(instances);
+    let payload = encode_branch_lru_snapshot(&instances.snapshot_entries(), transition)
         .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?;
     Ok(PersistedRuntimeStateEntry {
         lineage: nervix_models::CheckpointLineage::new(0),
@@ -505,9 +498,9 @@ pub(super) fn begin_eviction(
     true
 }
 
-/// Stop exactly the local handles whose lifetime the partition owner removed or replaced. Returns
-/// how many of those branches a restore had continued from a copy, without any list of branches
-/// known to have named them since.
+/// Stop exactly the local handles whose lifetime the partition owner removed or replaced, except one
+/// that a step or a reset is changing. Returns how many of those branches a restore had continued
+/// from a copy, without any list of branches known to have named them since.
 pub(super) fn begin_owner_removals(
     context: &ProcessorRuntimeContext,
     template: &Arc<BranchTemplate>,
@@ -570,6 +563,11 @@ fn begin_branch_stops(
         let Some(slot) = instances.get(&key) else {
             continue;
         };
+        // The step or the reset that changes a branch decides about its slot. The unit compares its
+        // branches with their partition's table again afterwards.
+        if slot.is_changing() {
+            continue;
+        }
         nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
             "the branch ending or detach transition withdraws its exact metric identity",
@@ -581,7 +579,7 @@ fn begin_branch_stops(
             )
         );
         if slot.live().is_some() {
-            instances.replace_state(&key, ProcessorBranchSlot::Changing);
+            instances.replace_state(&key, slot.changing());
             stopping.push(ChangingBranch { key, slot });
         } else {
             // A released slot holds no running branch, so it leaves at once, and no task of it ends

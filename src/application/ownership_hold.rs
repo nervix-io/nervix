@@ -38,7 +38,10 @@ use nervix_primitives::time::{sleep, timeout_at};
 use tracing::{debug, warn};
 
 use super::session_service::SessionServiceImpl;
-use crate::runtime::{EntityGateLease, EntityGateOperationError, OwnershipHold};
+use crate::{
+    registry::PlannedClusterRevision,
+    runtime::{EntityGateLease, EntityGateOperationError, OwnershipHold},
+};
 
 impl SessionServiceImpl {
     /// Refuses `held_for` unless it is a step of a recorded move from the leadership this node sees
@@ -238,6 +241,7 @@ impl SessionServiceImpl {
     /// A hold this node took before it applied the move's begin is left alone until it has.
     pub(in crate::application) async fn run_recorded_move_hold_ends(&self) {
         let mut applied = self.inner.consensus.subscribe_applied();
+        let mut last_reconciled_term = 0;
         loop {
             nervix_primitives::task::consume_budget().await;
             // Marked seen before the record is read, so an end applied after the read wakes the
@@ -271,6 +275,38 @@ impl SessionServiceImpl {
                         error = %format_args!("{error:#}"),
                         "failed to end the hold of a move that is no longer recorded"
                     );
+                }
+            }
+            if let Some(applied_term) = self.inner.consensus.last_applied_term()
+                && applied_term > last_reconciled_term
+            {
+                let schedule = self.inner.consensus.current_schedule().await;
+                match PlannedClusterRevision::of(&schedule) {
+                    Ok(revision_plan) => {
+                        match self
+                            .inner
+                            .runtime
+                            .reconcile_forced_recovery_acknowledgement_holds_for_applied_term(
+                                applied_term,
+                                &revision_plan,
+                            )
+                            .await
+                        {
+                            Ok(_) => last_reconciled_term = applied_term,
+                            Err(error) => warn!(
+                                applied_term,
+                                error = %format_args!("{error:#}"),
+                                "failed to reconcile forced-recovery acknowledgement holds for \
+                                 the applied Raft term"
+                            ),
+                        }
+                    }
+                    Err(error) => warn!(
+                        applied_term,
+                        error = %format_args!("{error:#}"),
+                        "could not plan committed schedule while reconciling forced-recovery \
+                         acknowledgement holds"
+                    ),
                 }
             }
             nervix_primitives::select! {

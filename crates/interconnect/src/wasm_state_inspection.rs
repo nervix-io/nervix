@@ -25,7 +25,10 @@ use nervix_models::{
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
-use crate::{DuplexSetupDeadline, InterconnectDuplexRequest, PoolClass, RemoteOperationFailure};
+use crate::{
+    DuplexSetupDeadline, InterconnectDuplexRequest, PoolClass, RemoteOperationFailure,
+    RequestSubquota,
+};
 
 /// The archived size one branch entry's own facts cannot exceed without its replicas: its optional
 /// 32-byte fingerprint, checkpoint and recovery with the longest command reference the vocabulary
@@ -100,7 +103,7 @@ impl ReadWasmStatePage {
     /// small for even one entry beside those facts leaves no capacity, which a coordinator refuses
     /// rather than paging without progress.
     pub fn entry_capacity(executor: &Executor, replicas: usize) -> u64 {
-        let limit = Self::CLASS.payload_limit(executor);
+        let limit = Self::frame_limit(executor);
         let entries = limit / Self::entry_bytes(replicas);
         nervix_primitives::expect_lint!(
             nervix::clamped_arithmetic,
@@ -110,11 +113,11 @@ impl ReadWasmStatePage {
     }
 
     /// The archived bytes one reply of a unit with `replicas` assigned replicas leaves for its
-    /// branch entries, descriptions included: the request class's payload limit less the room of two
+    /// branch entries, descriptions included: the request's frame limit less the room of two
     /// entries, which the unit's own facts and the reply around them take less than. A limit too
     /// small for them leaves no room.
     pub fn entry_room(executor: &Executor, replicas: usize) -> u64 {
-        let limit = Self::CLASS.payload_limit(executor);
+        let limit = Self::frame_limit(executor);
         let facts = Self::entry_bytes(replicas)
             .checked_mul(2)
             .assured("the nodes of one cluster are far fewer than u64 holds of 160 bytes");
@@ -159,8 +162,13 @@ impl InterconnectDuplexRequest for ReadWasmStatePage {
     type Response = WasmStatePageFrame;
 
     const NAME: &'static str = "stream_wasm_state_page";
-    const CLASS: PoolClass = PoolClass::Commands;
+    const CLASS: PoolClass = PoolClass::Bulk;
+    const SUBQUOTA: RequestSubquota = RequestSubquota::Transfer;
     const SETUP_DEADLINE: DuplexSetupDeadline = DuplexSetupDeadline::Liveness;
+
+    fn frame_limit(executor: &Executor) -> u64 {
+        executor.limits().command_bytes.as_u64()
+    }
 }
 
 /// Asks a node for everything `DESCRIBE` prints of a WASM processor's units it executes. The node
@@ -189,7 +197,7 @@ impl WasmProcessorDescriptionFrame {
     /// into further ones. The other half leaves room for the archive and the stream around the
     /// lines, and a line that needs more than a frame's share has a frame to itself.
     pub fn metrics(lines: Vec<String>, executor: &Executor) -> Vec<Self> {
-        let share = DescribeWasmProcessorUnits::CLASS.payload_limit(executor) / 2;
+        let share = DescribeWasmProcessorUnits::frame_limit(executor) / 2;
         let mut frames = Vec::new();
         let mut carried = Vec::new();
         let mut carried_bytes = 0;
@@ -228,8 +236,13 @@ impl InterconnectDuplexRequest for DescribeWasmProcessorUnits {
     type Response = WasmProcessorDescriptionFrame;
 
     const NAME: &'static str = "stream_wasm_processor_description";
-    const CLASS: PoolClass = PoolClass::Commands;
+    const CLASS: PoolClass = PoolClass::Bulk;
+    const SUBQUOTA: RequestSubquota = RequestSubquota::Transfer;
     const SETUP_DEADLINE: DuplexSetupDeadline = DuplexSetupDeadline::Liveness;
+
+    fn frame_limit(executor: &Executor) -> u64 {
+        executor.limits().command_bytes.as_u64()
+    }
 }
 
 #[cfg(all(
@@ -820,7 +833,7 @@ mod tests {
         M: RkyvMessage + Clone + PartialEq + std::fmt::Debug,
     {
         let class = ReadWasmStatePage::CLASS;
-        let limit = class.payload_limit(executor);
+        let limit = ReadWasmStatePage::frame_limit(executor);
         let (encoded, charge) = message
             .encode_rkyv(executor.clone(), class, limit)
             .await
@@ -881,7 +894,7 @@ mod tests {
                             .await;
                     }
                     assert_eq!(
-                        executor.snapshot().commands_memory.reserved_bytes,
+                        executor.snapshot().bulk_memory.reserved_bytes,
                         0,
                         "neither a refused nor an accepted message stays charged"
                     );
@@ -930,7 +943,7 @@ mod tests {
     async fn metric_lines_of_any_number_of_units_cross_in_their_order() {
         let executor = Executor::default();
         let class = DescribeWasmProcessorUnits::CLASS;
-        let limit = class.payload_limit(&executor);
+        let limit = DescribeWasmProcessorUnits::frame_limit(&executor);
         let share = usize::try_from(limit / 2).assured("half of a payload limit fits usize");
         assert!(WasmProcessorDescriptionFrame::metrics(Vec::new(), &executor).is_empty());
 
@@ -981,7 +994,7 @@ mod tests {
     #[test]
     fn a_unit_and_a_full_page_of_largest_entries_fit_the_request_class() {
         let executor = Executor::default();
-        let limit = ReadWasmStatePage::CLASS.payload_limit(&executor);
+        let limit = ReadWasmStatePage::frame_limit(&executor);
         for replicas in [0, 1, 8] {
             let entry = WasmStatePageFrame::archived_entry_bytes(&largest_entry(replicas));
             let capacity = ReadWasmStatePage::entry_capacity(&executor, replicas);

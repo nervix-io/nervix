@@ -4063,6 +4063,15 @@ impl Observer {
         }
     }
 
+    /// The Raft term of the last log entry this node applied, if any.
+    pub fn last_applied_term(&self) -> Option<u64> {
+        self.inner
+            .store
+            .inner
+            .last_applied()
+            .map(|applied| applied.leader_id.term)
+    }
+
     pub fn subscribe_domains(&self) -> watch::Receiver<u64> {
         self.inner.store.inner.domain_tx.subscribe()
     }

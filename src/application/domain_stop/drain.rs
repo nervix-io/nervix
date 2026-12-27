@@ -362,12 +362,13 @@ impl SessionServiceImpl {
         nodes
     }
 
-    /// Asks `node`, once `ask_again` allows, the `step` of `domain`'s stop drain, and records each
-    /// view it announces in `parts`.
+    /// Asks `node`, once `ask_again` allows, the `step` of `domain`'s stop drain that began at
+    /// `began_at_revision`, and records each view it announces in `parts`.
     fn ask_stop_step<'a>(
         &'a self,
         node: ClusterNodeName,
         domain: &'a DomainName,
+        began_at_revision: u64,
         step: StopDrainStep,
         parts: &'a StepParts<'a>,
         ask_again: AskAgain,
@@ -384,8 +385,18 @@ impl SessionServiceImpl {
                 parts.update(|parts| parts.record(&node, StopPart::Read(view)));
             };
             if &node == self.inner.consensus.local_node_id() {
+                #[cfg(feature = "testing")]
+                self.inner
+                    .runtime
+                    .fault_injection()
+                    .pause_domain_question_if_armed(
+                        &node,
+                        domain,
+                        crate::fault_injection::HeldDomainQuestion::StopDrain(step),
+                    )
+                    .await;
                 let answer = self
-                    .answer_stop_drain(&node, domain, step, announce)
+                    .answer_stop_drain(&node, domain, began_at_revision, step, announce)
                     .await
                     .map_err(|failure| UnansweredDrain {
                         report: Report::new(DrainAskError::Refused {
@@ -406,6 +417,7 @@ impl SessionServiceImpl {
                     |coordination| StopDrainRequest {
                         coordination,
                         domain: domain.clone(),
+                        began_at_revision,
                         step,
                     },
                     announce,
@@ -419,20 +431,32 @@ impl SessionServiceImpl {
         })
     }
 
-    /// Drains `domain`'s stop in rounds until one rests. Only its caller ends it early.
-    async fn drain_until_rest(&self, domain: &DomainName) {
+    /// Drains `domain`'s stop that began at `began_at_revision` in rounds until one rests. Only
+    /// its caller ends it early.
+    async fn drain_until_rest(&self, domain: &DomainName, began_at_revision: u64) {
         let mut ask_again = BTreeMap::new();
         loop {
             nervix_primitives::task::consume_budget().await;
-            self.release_stopping_work(domain, &mut ask_again).await;
+            self.release_stopping_work(domain, began_at_revision, &mut ask_again)
+                .await;
             let StepOutcome::Answered(confirming) = self
-                .answered_stop_step(domain, StopDrainStep::Confirm, &mut ask_again)
+                .answered_stop_step(
+                    domain,
+                    began_at_revision,
+                    StopDrainStep::Confirm,
+                    &mut ask_again,
+                )
                 .await
             else {
                 continue;
             };
             let StepOutcome::Answered(settled) = self
-                .answered_stop_step(domain, StopDrainStep::Settle, &mut ask_again)
+                .answered_stop_step(
+                    domain,
+                    began_at_revision,
+                    StopDrainStep::Settle,
+                    &mut ask_again,
+                )
                 .await
             else {
                 continue;
@@ -451,6 +475,7 @@ impl SessionServiceImpl {
     async fn release_stopping_work(
         &self,
         domain: &DomainName,
+        began_at_revision: u64,
         ask_again: &mut BTreeMap<ClusterNodeName, AskAgain>,
     ) {
         let mut live = self.inner.cluster.subscribe_state_changes().await;
@@ -464,6 +489,7 @@ impl SessionServiceImpl {
             questions.push(self.ask_stop_step(
                 node.clone(),
                 domain,
+                began_at_revision,
                 StopDrainStep::Release,
                 &parts,
                 after,
@@ -498,6 +524,7 @@ impl SessionServiceImpl {
                     questions.push(self.ask_stop_step(
                         node,
                         domain,
+                        began_at_revision,
                         StopDrainStep::Release,
                         &parts,
                         ended.ask_again,
@@ -513,6 +540,7 @@ impl SessionServiceImpl {
                             questions.push(self.ask_stop_step(
                                 node.clone(),
                                 domain,
+                                began_at_revision,
                                 StopDrainStep::Release,
                                 &parts,
                                 AskAgain::Now,
@@ -538,6 +566,7 @@ impl SessionServiceImpl {
     async fn answered_stop_step(
         &self,
         domain: &DomainName,
+        began_at_revision: u64,
         step: StopDrainStep,
         ask_again: &mut BTreeMap<ClusterNodeName, AskAgain>,
     ) -> StepOutcome {
@@ -545,7 +574,9 @@ impl SessionServiceImpl {
         let parts = StepParts::new(self, domain, &nodes);
         let mut questions = nodes
             .into_iter()
-            .map(|node| self.ask_stop_step(node, domain, step, &parts, AskAgain::Now))
+            .map(|node| {
+                self.ask_stop_step(node, domain, began_at_revision, step, &parts, AskAgain::Now)
+            })
             .collect::<FuturesUnordered<_>>();
         let mut views = BTreeMap::new();
         while let Some(StopStepAnswer { node, answer, .. }) = questions.next().await {
@@ -699,7 +730,8 @@ pub(super) async fn drain_stopping_domain(
             }
         }
         let next_clause = until_next_clause(&stopping, now);
-        let rounds = drain.get_or_insert_with(|| Box::pin(service.drain_until_rest(&domain)));
+        let rounds = drain
+            .get_or_insert_with(|| Box::pin(service.drain_until_rest(&domain, began_at_revision)));
         let rested = nervix_primitives::select! {
             () = rounds => true,
             () = async {
