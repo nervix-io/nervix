@@ -61,7 +61,10 @@ use crate::{
     metrics::{IngestorInteractionMetrics, TaskFailureBinding},
     runtime::{
         endpoint::EndpointGraphIntake,
-        ingestor_quiesce::{IngestorLoopRead, IngestorQuiesceObservation, LiveDeliveryEnd},
+        ingestor_quiesce::{
+            IngestorActiveSubscription, IngestorLoopRead, IngestorQuiesceObservation,
+            LiveDeliveryEnd,
+        },
     },
 };
 
@@ -607,9 +610,9 @@ pub(in crate::runtime) struct RuntimeIngestorHost {
     quiesce_observation: IngestorQuiesceObservation,
     /// The read the loop has underway, which every operation that suspends the ingestor waits for.
     loop_read: IngestorLoopRead,
-    /// Held while the connector has an active broker subscription, so a suspending drain waits
+    /// Held while the connector has an active broker subscription, so a departing-unit drain waits
     /// until unsubscribe-and-drain has finished and handed off every broker-pushed message.
-    subscription_read: IngestorLoopRead,
+    subscription_read: IngestorActiveSubscription,
     ack_root_trackers: IngestorAckRootTrackers,
     shutdown: watch::Receiver<bool>,
     /// Watches the same stop as `shutdown`, for the waits of live payloads alone: a wait marks the
@@ -690,7 +693,7 @@ impl RuntimeIngestorHost {
         .held_in(spec.runtime.executor());
         let quiesce_observation = spec.quiesce.observation();
         let loop_read = IngestorLoopRead::none_underway(spec.quiesce.clone());
-        let subscription_read = IngestorLoopRead::none_underway(spec.quiesce.clone());
+        let subscription_read = IngestorActiveSubscription::none_underway(spec.quiesce.clone());
         let dispatcher = spec.runtime.inner.remote_dispatcher.load();
         let (interactions, decode_rejections_counter) =
             spec.runtime.inner.metrics.register_ingestor_interactions(

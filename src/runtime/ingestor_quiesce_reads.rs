@@ -41,17 +41,31 @@ impl IngestorQuiesceControl {
     }
 
     /// The reads that end before an ingestor under `decision` has stopped admitting: those underway
-    /// once it is suspended, and none of an ingestor that goes on reading.
+    /// once it is suspended, and none of an ingestor that goes on reading. A departing-unit drain
+    /// also waits for active broker subscriptions to finish unsubscribing and draining.
     fn unfinished_reads(&self, decision: IngestorQuiesceDecision) -> usize {
         if !decision.suspends_intake() {
             return 0;
         }
-        self.reads.read()
+        let reads = self.reads.read();
+        if decision.cause() == Some(IngestorQuiesceCause::DepartingUnit) {
+            reads
+                .checked_add(self.subscriptions.read())
+                .assured("active ingestor reads and subscriptions cannot overflow usize")
+        } else {
+            reads
+        }
     }
 
     /// The count a drain registers with, so a read that ends wakes it.
     pub(in crate::runtime) fn reads_underway(&self) -> &DrainCount {
         &self.reads
+    }
+
+    /// The count a departing-unit drain registers with, so an unsubscribe-and-drain that ends
+    /// wakes it.
+    pub(in crate::runtime) fn subscriptions_underway(&self) -> &DrainCount {
+        &self.subscriptions
     }
 }
 
@@ -113,6 +127,47 @@ impl IngestorLoopRead {
 }
 
 impl Drop for IngestorLoopRead {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+/// An active broker subscription of one ingestor loop, counted in its control only for
+/// departing-unit drains. A loop whose task ends while subscribed ends it by dropping this.
+#[derive(Debug)]
+pub(in crate::runtime) struct IngestorActiveSubscription {
+    control: Arc<IngestorQuiesceControl>,
+    active: bool,
+}
+
+impl IngestorActiveSubscription {
+    pub(in crate::runtime) fn none_underway(control: Arc<IngestorQuiesceControl>) -> Self {
+        Self {
+            control,
+            active: false,
+        }
+    }
+
+    /// Marks the loop's broker subscription as active.
+    pub(in crate::runtime) fn count(&mut self) {
+        if self.active {
+            return;
+        }
+        self.control.subscriptions.add(1);
+        self.active = true;
+    }
+
+    /// Marks the loop's broker subscription as inactive after unsubscribe-and-drain or suspend.
+    pub(in crate::runtime) fn end(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.control.subscriptions.subtract(1);
+        self.active = false;
+    }
+}
+
+impl Drop for IngestorActiveSubscription {
     fn drop(&mut self) {
         self.end();
     }

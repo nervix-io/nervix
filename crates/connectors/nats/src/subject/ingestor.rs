@@ -503,10 +503,10 @@ impl BrokerIngestorConnector for NatsSubjectIngestor {
         let Some(mut subscription) = self.subscription.take() else {
             return Ok(Vec::new());
         };
-        let budget = subscription
-            ._client
-            .timeout()
-            .unwrap_or(DEFAULT_SUSPEND_DRAIN_BUDGET);
+        let budget = match subscription._client.timeout() {
+            Some(timeout) => timeout.min(DEFAULT_SUSPEND_DRAIN_BUDGET),
+            None => DEFAULT_SUSPEND_DRAIN_BUDGET,
+        };
         let Some(deadline) = Instant::now().checked_add(budget) else {
             return Ok(Vec::new());
         };

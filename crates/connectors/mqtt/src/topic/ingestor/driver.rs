@@ -631,7 +631,10 @@ impl<R: AcknowledgementRequests> MqttConnection<R> {
     /// the broker's `UNSUBACK`, leaving the connection open so callers can still acknowledge those
     /// publishes before disconnecting.
     pub(super) async fn unsubscribe_and_drain(&mut self, filter: &str) -> Vec<Publish> {
-        let budget = self.keep_alive.unwrap_or(DEFAULT_UNSUBSCRIBE_DRAIN_BUDGET);
+        let budget = match self.keep_alive {
+            Some(keep_alive) => keep_alive.min(DEFAULT_UNSUBSCRIBE_DRAIN_BUDGET),
+            None => DEFAULT_UNSUBSCRIBE_DRAIN_BUDGET,
+        };
         let Some(deadline) = Instant::now().checked_add(budget) else {
             return Vec::new();
         };

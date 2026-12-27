@@ -1452,11 +1452,11 @@ impl SessionServiceImpl {
         gate: &mut ClusterEntityGate,
         relays: &[RelayName],
         targets: &EntityGateTargets,
-        purpose: EntityGatePurpose,
         former_owners: &[ClusterNodeName],
         preparation_deadline: nervix_primitives::time::Instant,
         recorder: Option<&TransactionStepImpactRecorder>,
     ) -> Result<(), Report<DomainAlterError>> {
+        let purpose = gate.purpose();
         self.wait_for_cluster_entity_drain(
             gate,
             relays,
@@ -1882,7 +1882,6 @@ impl SessionServiceImpl {
                 &mut gate,
                 relays,
                 targets,
-                handoff_purpose,
                 &former_owners,
                 preparation_deadline,
                 recorder,

@@ -555,6 +555,10 @@ fn entity_drain_status_envelope(status: EntityDrainStatus) -> EntityDrainStatusE
 }
 
 impl ClusterEntityGate {
+    pub(in crate::application) const fn purpose(&self) -> EntityGatePurpose {
+        self.purpose
+    }
+
     fn new(
         service: &SessionServiceImpl,
         coordination: CoordinationIdentity,

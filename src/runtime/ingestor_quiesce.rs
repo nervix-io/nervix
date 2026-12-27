@@ -639,7 +639,7 @@ pub(super) use endpoint_decision::EndpointPauseIntake;
 
 #[path = "ingestor_quiesce_reads.rs"]
 mod reads;
-pub(in crate::runtime) use reads::IngestorLoopRead;
+pub(in crate::runtime) use reads::{IngestorActiveSubscription, IngestorLoopRead};
 
 #[derive(Debug)]
 #[cfg_attr(
@@ -660,6 +660,10 @@ pub(in crate::runtime) struct IngestorQuiesceControl {
     /// The reads the ingestor's loops have underway. Each loop counts its read before it looks at
     /// the published decision, and whoever publishes one looks at the count afterwards.
     reads: DrainCount,
+    /// Active broker subscriptions held by the ingestor's loops. Only a departing-unit drain waits
+    /// on this count so an unsubscribe-and-drain finishes before surviving instances pause; normal
+    /// stops, shutdowns, and handoffs wait only on `reads`.
+    subscriptions: DrainCount,
     /// Intake reaches the retained payloads only under a buffering decision, and replay only while
     /// `buffered_records` counts some.
     buffer: nervix_primitives::sync::blocking::Mutex<IngestorQuiesceBuffer>,
@@ -742,6 +746,7 @@ impl IngestorQuiesceControl {
         Self {
             published: ArcSwap::from_pointee(publication),
             reads: DrainCount::default(),
+            subscriptions: DrainCount::default(),
             buffer: nervix_primitives::sync::blocking::Mutex::new(buffer),
             listener_replacement: Default::default(),
             changed: Notify::new(),
