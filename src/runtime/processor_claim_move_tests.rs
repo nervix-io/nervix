@@ -106,9 +106,17 @@ impl RunningUnit {
     }
 
     async fn checkpoint(&self) -> PersistedRuntimeStateEntry {
+        ScheduledNodeTask::checkpoint_via(&self.commands, UnitCheckpointPurpose::BackupCut)
+            .await
+            .assured("the running unit answers its checkpoint")
+    }
+
+    async fn capture_handoff(&self) -> PersistedRuntimeStateEntry {
         ScheduledNodeTask::checkpoint_via(
             &self.commands,
-            ProcessorCheckpointPurpose::OwnershipHandoff,
+            UnitCheckpointPurpose::OwnershipHandoff {
+                coordination: coordination(),
+            },
         )
         .await
         .assured("the running unit answers its ownership handoff checkpoint")
@@ -538,7 +546,7 @@ async fn a_frozen_holders_release_suppresses_a_due_timer_and_preserves_its_captu
     holder.wait_restored().await;
 
     cluster.freeze_unit(HOLDER).await;
-    let _captured_lifecycle = holder.checkpoint().await;
+    let _captured_lifecycle = holder.capture_handoff().await;
     let captured_lsm = cluster.window_snapshot_lsm(HOLDER, &beta).await;
 
     // Window falls due while HOLDER is frozen.
@@ -603,7 +611,7 @@ async fn a_called_off_move_keeps_a_released_key_quiet_and_lets_unclaimed_keys_se
     holder.wait_restored().await;
 
     cluster.freeze_unit(HOLDER).await;
-    let _captured_lifecycle = holder.checkpoint().await;
+    let _captured_lifecycle = holder.capture_handoff().await;
     cluster.clock().hold(due_at());
 
     let released = holder
@@ -662,7 +670,7 @@ async fn a_release_after_a_called_off_move_sends_the_due_result_once() {
     holder.wait_restored().await;
 
     cluster.freeze_unit(HOLDER).await;
-    drop(holder.checkpoint().await);
+    drop(holder.capture_handoff().await);
     cluster.clock().hold(due_at());
     // Call off the move before release arrives.
     cluster.lift_freeze().await;
@@ -1008,7 +1016,7 @@ mod shuttle_checks {
 
         // Planned move of HOLDER: drain -> freeze -> capture -> depart -> start next owner -> thaw.
         cluster.freeze_unit(shuttle_holder).await;
-        let captured_lifecycle = holder.checkpoint().await;
+        let captured_lifecycle = holder.capture_handoff().await;
         let captured_has_beta = decode_branch_lru_snapshot(&captured_lifecycle.payload)
             .assured("captured lifecycle decodes")
             .iter()
