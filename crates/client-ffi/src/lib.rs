@@ -49,6 +49,7 @@ mod session;
 mod state_change;
 mod submission;
 mod suggestions;
+mod user_inspection;
 
 pub use batch::{
     nx_batch_cells, nx_batch_fixed, nx_batch_ipc, nx_batch_offsets, nx_batch_release,
@@ -167,6 +168,8 @@ pub use nervix_client_host::{
     ClusterStatus, DiscardedWorkKind, DropReport, EntityLabelViewKind, EntityLabelsInspection,
     Inspection, PartitionChangeOutcome, StateChangeCancellation, StateChangeFailure,
     StateChangeOperation, StateChangeReport, StopCutKind, StopCutReason, StopEnding, StopReport,
+    UserAccessStatus, UserInspection, UserInspectionKind, UserInspectionRefusal,
 };
 pub use node_inspection::*;
 pub use state_change::*;
+pub use user_inspection::*;

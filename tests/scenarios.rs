@@ -278,6 +278,7 @@ mod loaded_graphs;
 mod lost_in_flight;
 mod materialized_row_boundaries;
 mod materialized_state_inspection;
+mod memory_room;
 mod mongodb_lookup_log;
 mod mongodb_pool;
 mod mqtt_fixtures;
@@ -345,6 +346,7 @@ mod store_encodings;
 mod stored_models;
 mod subscription_restoration;
 mod unit_stops;
+mod user_directory;
 mod waiting_operations;
 mod wasm_guest_memory;
 mod wasm_state_inspection;
@@ -12210,22 +12212,6 @@ fn given_node_starts_with_setting(
             .entry(node_id)
             .or_default()
             .push(setting),
-    }
-}
-
-/// Has the platform of `node_id` report no memory from its next start, as a platform that exposes
-/// neither a control-group limit nor its physical memory does.
-#[given(expr = "node {string} reports no memory")]
-fn given_node_reports_no_memory(world: &mut ScenarioWorld, node_id: String) {
-    let node_id = expand_placeholders(world, &node_id);
-    match world.cluster.as_mut() {
-        Some(cluster) => cluster.report_no_memory(&node_id),
-        None => {
-            world
-                .cluster_config
-                .nodes_reporting_no_memory
-                .insert(node_id);
-        }
     }
 }
 

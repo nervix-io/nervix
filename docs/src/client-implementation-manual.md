@@ -593,7 +593,9 @@ reset. A genuine reset failure arrives as `RequestFailed` and follows the failur
   without sending `UnsubscribeRequest`, because the server keeps an ended name only until it is
   reused or its session ends.
 - **S-5.** A client MUST surface `SubscriptionDeliveryLost` and `SubscriptionRowsSkipped` as gaps
-  with their counts, and MUST NOT present the rows around a gap as continuous.
+  with their counts, and MUST NOT present the rows around a gap as continuous. It MUST expect
+  `SubscriptionDeliveryLost` from a `BLOCKING` subscription as well: the server discards rows the
+  client left unread when their branch ended.
 - **S-6.** After `UnsubscribeOutcome` reports `SubscriptionDeleted`, nothing about that generation
   follows, and the client MAY reuse the name at once.
 - **S-7.** A client that keeps a subscription across sessions MUST open it again as a new generation
@@ -620,8 +622,9 @@ reset. A genuine reset failure arrives as `RequestFailed` and follows the failur
   the transport. The native client uses its typed capabilities for subscription and notice
   retention, its request, upload and restore queues and its restoration waits; see
   [Connection Capabilities](client-tools-cli.md#connection-capabilities).
-- **S-9.** A client that stops reading a `BLOCKING` subscription holds back the relay it reads. A
-  client that cannot keep up SHOULD use `DROPPING` delivery.
+- **S-9.** A client that stops reading a `BLOCKING` subscription holds back the relay it reads for
+  as long as the branches of the unread rows take records, and keeps none of them alive. A client
+  that cannot keep up SHOULD use `DROPPING` delivery.
 
 ## Reading Rows
 
@@ -1518,6 +1521,7 @@ each suite holds only the fatal kind and its exception class.
 | W-5: uncertainty across restore attempts | The scripted real-gRPC owner cases in `restore_codec/restore_uncertainty.rs` cover later archive-open/read failures, stream and request refusals and expired references after transport loss or `OutcomeUnknown`, with definitive and recovered-outcome controls. `A later archive failure keeps the <client> restore uncertain on <cluster_size> nodes` in `client_restore_uncertainty.feature` checks the native client, C ABI classification and CLI status 3 after a real completed restore loses its answer and its archive, then recovers that execution. |
 | Errors of runtime notices | The corpus frames `server_notice_runtime.nxsm` and `server_notice_runtime_destination_limit.nxsm`, whose class, node kind and node name the Rust, Go, Node.js and Bun readers print; `a_runtime_notice_keeps_the_class_and_node_of_every_error_it_reports` in `nervix-client-wire`; every host suite's cluster tests of a junction's `evaluation` error and of a record too large for an emitter's destination, `destination_limit`, through `client_suites.feature` on one and three nodes |
 | Reading cluster nodes: held memory | The corpus frame `server_command_nodes.nxsm`, whose held-memory lines, one for each kind of holder, the same four readers print by holder name with their bytes; `the_projection_names_every_holder_of_held_memory_with_its_bytes` in `nervix-client-wire`; every host suite's cluster test that a node holding a materialized relay's row reports a nonzero `State` line, equal to the `state` figure in the text of the same reply |
+| Reading cluster nodes: memory room and physical memory | The corpus frame `server_command_nodes.nxsm`, whose readings the same four readers print with their run, time, limits and control groups, each figure as a value or its reason, beside a node without a reading, and whose records they print with GPUs that have memory of their own, are divided into partitions and use the server's RAM; `the_projection_lists_each_physical_memory_of_a_server_once` and `bolero_node_inspection_preserves_every_committed_and_observed_fact` in `nervix-client-wire`; every host suite's cluster test that a node's server lists `host` first and that its reading names a run and a room, which the Python and Ruby suites hold to the run of the node's record and to what Data leaves |
 | [Reading a state change report](#reading-a-state-change-report) | The corpus frames `server_command_state_change.nxsm`, `server_command_state_change_applied.nxsm`, `server_command_state_change_full_list.nxsm` and `server_command_state_change_unparametrized.nxsm`, whose partitions, counts, causes and failed branches the Rust, Go, Node.js and Bun readers print; `bolero_state_change_reports_keep_every_partition_count_and_failed_branch` in `nervix-client-wire` and the refusals of its malformed forms; `bolero_state_change_views_preserve_complete_reports` in `nervix-client-host`; every host suite's cluster test of a change in which one branch failed, one that `CANCEL AFTER 0s` cancelled, one that applied and an update whose `SET` list failed on one record, on one and three nodes; `A delete that is called off half way reports what it finished and leaves exactly the rest across <cluster_size> nodes` in `state_table_changes.feature`, whose CLI run exits with status 1 and prints both partitions, and `The web console shows what a delete did in each partition across <cluster_size> nodes` there; `A record its SET list fails on stays as it is and is reported while the others change, across <cluster_size> nodes` in `state_table_updates.feature`; `a_state_change_that_stopped_part_way_fails_the_run_and_shows_every_partition` in the CLI and `a_state_change_that_stopped_part_way_shows_every_partition` in the web console, which render an outcome with such a report and claim no missing cause |
 | C-10, E-3, D-5: a statement that changes state rows whose answer was lost | `a_delete_of_state_rows_whose_answer_was_lost_runs_again`, `an_update_of_state_rows_whose_answer_was_lost_is_not_sent_again`, `an_update_of_state_rows_whose_answer_leaves_it_unknown_is_not_sent_again` and `an_update_of_state_rows_that_no_session_took_is_sent_on_the_next_one` in `nervix-client-core`, against scripted gRPC sessions; `an_update_the_server_may_have_received_is_reported_and_not_sent_again`, `an_update_whose_answer_leaves_it_unknown_is_reported_and_not_sent_again`, `an_update_the_server_never_received_waits_for_the_next_connection` and `an_update_answered_against_the_session_contract_is_reported_and_not_sent_again` in the web console; `a_state_change_whose_answer_was_lost_is_told_to_look_and_not_to_recover` in the CLI |
 
@@ -1704,22 +1708,51 @@ host guides demonstrate their ownership and committed/staged accessors.
 
 Clients MUST preserve the typed `CommandOutcome.node_inspection` independently of the command's
 display message. A successful `SHOW NODES` can contain an empty vector. Keep the node names
-in order, the four membership flags, the optional loss verdict, the optional held memory and the
+in order, the four membership flags, the optional loss verdict, the optional memory reading and the
 optional committed record per node. For a verdict, retain its full-width incarnation and term and its
-exact time. For held memory, retain the reported full-width total and every line's holder and bytes
-in the order received, or the unavailability reason; a line whose holder the client does not know
-is a decode error, as any undeclared choice is. A client that looks for one kind of memory, such as
-`State`, MUST select its line by the typed holder, never by its position. A row without a verdict
-is not lost, whatever its flags say: clients MUST NOT derive a loss from the live flag. For a record,
-retain its full-width revision, optional CPU count and byte limit, typed detection values and
-reasons, exact tags, and the per-device and execution-provider order. Read the typed fields from
-the envelope. The command's selected format only governs how it is displayed.
+exact time. A row without a verdict is not lost, whatever its flags say: clients MUST NOT derive a
+loss from the live flag.
+
+For a memory reading, retain the full-width incarnation that took it, its exact time and every
+figure, or the unavailability reason. For held memory, retain the full-width total and every line's
+holder and bytes in the order received; a line whose holder the client does not know is a decode
+error, as any undeclared choice is. A client that looks for one kind of memory, such as `State`, MUST
+select its line by the typed holder, never by its position. Retain the control groups in the order
+received, which is from the node's own group outwards. A figure that is a `NodeUnmeasured` MUST keep
+its reason: clients MUST NOT show it as zero, leave it out silently or take it from an earlier
+reading. A client that shows how much room a node has MUST work it out by the rule in [Node
+Inspection](client-session-protocol.md#node-inspection), name the bound that leaves the least, and
+say so when a figure is missing. A client MUST NOT show a reading beside a run other than the one it
+names.
+
+For a record, retain its full-width revision and incarnation, optional CPU count, byte limit and
+server RAM, typed detection values and reasons, exact tags, and the per-device, per-partition and
+execution-provider order. A GPU is told apart by its `uuid` and never by its model or its place in
+the list. A client that adds up the memory of a server MUST count each memory once: a GPU whose
+memory is `NodeHostRamGpuMemory` adds none, partitions with one `instance` number of one GPU share
+one memory, and the size of a divided GPU is not added to that of its instances. Read the typed
+fields from the envelope. The command's selected format only governs how it is displayed.
 
 The read can be sent directly to any ready node over a session with no selected domain.
 Clients preserve command diagnostics even on a successful read because a diagnostic can
 identify a node the selector failed to evaluate. Follow the ordinary reply-transfer contract for
 a large result. The native bindings expose an independently retained node inspection with the
 ordered names and a JSON projection of the full verified envelope.
+
+## Reading Cluster Users
+
+Clients MUST preserve the typed `CommandOutcome.user_inspection` independently of the command's
+display message, including on a `Failed` outcome carrying `UserInspectionRefused`
+(`InvalidLimit`, `UserNotFound`, or `ReplyTooLarge`). Clients MUST NOT parse displayed text to
+extract user names, access statuses, labels, or declarations, and MUST keep `CurrentUserInspection`
+(`current_user`) distinct from an inspected target (`name`).
+
+Decoders MUST reject unordered or duplicate `UserDirectoryPage.users`, a `next_after` cursor that
+does not match the last entry of a non-empty page, unknown `UserAccessStatus` or
+`UserInspectionRefusal` values, labels violating the captured `EntityLabelPolicy`, and any
+`UserCreateDeclaration.declaration` that does not match the canonical redacted `CREATE USER`
+template for that user and label map. Reads may run on any ready node without a selected domain
+and beside an attached transaction without altering the transaction binding.
 
 ## Reading The Cluster Status
 

@@ -722,6 +722,76 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             ),
         ),
         (
+            "server_command_user_create.nxsm",
+            reply(
+                44,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Completed {
+                        already_existed: false,
+                    });
+                    outcome.user_inspection = Some(Box::new(
+                        crate::user_inspection::tests::create_declaration_sample(),
+                    ));
+                    outcome
+                })),
+            ),
+        ),
+        (
+            "server_command_user_current.nxsm",
+            reply(
+                45,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Completed {
+                        already_existed: false,
+                    });
+                    outcome.user_inspection = Some(Box::new(
+                        crate::user_inspection::tests::current_user_sample(),
+                    ));
+                    outcome
+                })),
+            ),
+        ),
+        (
+            "server_command_user_description.nxsm",
+            reply(
+                46,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Completed {
+                        already_existed: false,
+                    });
+                    outcome.user_inspection =
+                        Some(Box::new(crate::user_inspection::tests::description_sample()));
+                    outcome
+                })),
+            ),
+        ),
+        (
+            "server_command_user_directory.nxsm",
+            reply(
+                47,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Completed {
+                        already_existed: false,
+                    });
+                    outcome.user_inspection =
+                        Some(Box::new(crate::user_inspection::tests::directory_sample()));
+                    outcome
+                })),
+            ),
+        ),
+        (
+            "server_command_user_refused.nxsm",
+            reply(
+                48,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Failed);
+                    outcome.user_inspection =
+                        Some(Box::new(crate::user_inspection::tests::refused_sample()));
+                    outcome
+                })),
+            ),
+        ),
+        (
             "server_command_redirect.nxsm",
             command(
                 2,
@@ -2825,6 +2895,9 @@ fn render_command(head: &str, outcome: &CommandOutcome, lines: &mut Vec<String>)
     if let Some(labels) = &outcome.entity_labels {
         render_entity_labels(labels, lines);
     }
+    if let Some(user_inspection) = &outcome.user_inspection {
+        render_user_inspection(user_inspection, lines);
+    }
     if let Some(inspection) = &outcome.node_inspection {
         for row in &inspection.nodes {
             lines.push(format!(
@@ -2839,21 +2912,12 @@ fn render_command(head: &str, outcome: &CommandOutcome, lines: &mut Vec<String>)
                     loss.term
                 ));
             }
-            match &row.held_memory {
-                Some(nervix_models::NodeHeldMemory::Reported(report)) => {
-                    lines.push(format!("NODE_HELD_MEMORY total={}", report.total_bytes));
-                    for line in &report.lines {
-                        lines.push(format!(
-                            "NODE_HELD_LINE holder={} bytes={}",
-                            schema_name(
-                                wire::NodeHeldMemoryHolder::from(line.holder).variant_name()
-                            ),
-                            line.bytes
-                        ));
-                    }
+            match &row.memory {
+                Some(nervix_models::InspectedNodeMemory::Reported(reading)) => {
+                    render_node_memory(reading, lines);
                 }
-                Some(nervix_models::NodeHeldMemory::Unavailable { reason }) => {
-                    lines.push(format!("NODE_HELD_MEMORY unavailable={}", text(reason)));
+                Some(nervix_models::InspectedNodeMemory::Unavailable { reason }) => {
+                    lines.push(format!("NODE_MEMORY unavailable={}", text(reason)));
                 }
                 None => {}
             }
@@ -2865,12 +2929,18 @@ fn render_command(head: &str, outcome: &CommandOutcome, lines: &mut Vec<String>)
                 value.map_or_else(|| "none".to_string(), |value| value.to_string())
             };
             lines.push(format!(
-                "NODE_RECORD revision={} cpu_count={} memory_limit={} architecture={}",
+                "NODE_RECORD revision={} incarnation={} cpu_count={} memory_limit={} \
+                 host_memory={} architecture={}",
                 record.revision,
+                record.incarnation,
                 number(record.cpu_count),
                 number(record.memory_limit),
+                number(record.host_memory),
                 text(record.properties.architecture.as_str())
             ));
+            for device in record.properties.gpus.devices() {
+                render_node_gpu(device, lines);
+            }
             for (key, value) in record.tags.iter() {
                 lines.push(format!(
                     "NODE_TAG key={} value={}",
@@ -2878,6 +2948,98 @@ fn render_command(head: &str, outcome: &CommandOutcome, lines: &mut Vec<String>)
                     text(value.as_str())
                 ));
             }
+        }
+    }
+}
+
+fn render_node_memory(reading: &nervix_models::NodeMemoryReading, lines: &mut Vec<String>) {
+    let missing = |reason| schema_name(wire::NodeUnmeasuredReason::from(reason).variant_name());
+    let bytes = |figure| match figure {
+        nervix_models::Measured::Value(bytes) => format!("{bytes}"),
+        nervix_models::Measured::Unmeasured(reason) => missing(reason).to_string(),
+    };
+    lines.push(format!(
+        "NODE_MEMORY incarnation={} observed_at={} data_limit={} available_ram={}",
+        reading.incarnation,
+        reading.observed_at.unix_nanos(),
+        reading.data_limit_bytes,
+        bytes(reading.available_ram_bytes)
+    ));
+    lines.push(format!(
+        "NODE_HELD_MEMORY total={}",
+        reading.held.total_bytes
+    ));
+    for line in &reading.held.lines {
+        lines.push(format!(
+            "NODE_HELD_LINE holder={} bytes={}",
+            schema_name(wire::NodeHeldMemoryHolder::from(line.holder).variant_name()),
+            line.bytes
+        ));
+    }
+    let groups = match &reading.control_groups {
+        nervix_models::Measured::Value(groups) => groups,
+        nervix_models::Measured::Unmeasured(reason) => {
+            lines.push(format!("NODE_CONTROL_GROUPS {}", missing(*reason)));
+            return;
+        }
+    };
+    lines.push(format!("NODE_CONTROL_GROUPS {}", groups.len()));
+    for memory in groups {
+        lines.push(format!(
+            "NODE_CONTROL_GROUP hierarchy={} path={} limit={} used={} file_cache={}",
+            schema_name(
+                wire::NodeControlGroupHierarchy::from(memory.group.hierarchy).variant_name()
+            ),
+            text(&memory.group.path),
+            bytes(memory.limit_bytes),
+            bytes(memory.used_bytes),
+            bytes(memory.file_cache_bytes)
+        ));
+    }
+}
+
+fn render_node_gpu(device: &nervix_models::GpuDevice, lines: &mut Vec<String>) {
+    /// What the driver reported, or the schema's name of the reason it reported nothing.
+    fn detected<T>(
+        value: &nervix_models::Detected<T>,
+        render: impl FnOnce(&T) -> String,
+    ) -> String {
+        match value {
+            nervix_models::Detected::Value(value) => render(value),
+            nervix_models::Detected::Undetected(reason) => {
+                schema_name(wire::NodeUndetectedReason::from(*reason).variant_name()).to_string()
+            }
+        }
+    }
+    let uuid = detected(&device.uuid, |uuid| text(&uuid.to_string()));
+    match &device.memory {
+        nervix_models::GpuMemory::Dedicated { bytes } => lines.push(format!(
+            "NODE_GPU uuid={uuid} dedicated={}",
+            detected(bytes, ToString::to_string)
+        )),
+        nervix_models::GpuMemory::Partitioned { bytes, partitions } => {
+            lines.push(format!(
+                "NODE_GPU uuid={uuid} partitioned={} partitions={}",
+                detected(bytes, ToString::to_string),
+                detected(partitions, |partitions| partitions
+                    .as_slice()
+                    .len()
+                    .to_string())
+            ));
+            let nervix_models::Detected::Value(partitions) = partitions else {
+                return;
+            };
+            for partition in partitions.as_slice() {
+                lines.push(format!(
+                    "NODE_GPU_PARTITION uuid={} instance={} memory={}",
+                    detected(&partition.uuid, |uuid| text(&uuid.to_string())),
+                    detected(&partition.instance, ToString::to_string),
+                    detected(&partition.memory_bytes, ToString::to_string)
+                ));
+            }
+        }
+        nervix_models::GpuMemory::HostRam => {
+            lines.push(format!("NODE_GPU uuid={uuid} host_ram"));
         }
     }
 }
@@ -3437,6 +3599,85 @@ fn render_entity_labels(value: &nervix_models::EntityLabelsInspection, lines: &m
             text(key.as_str()),
             text(value)
         ));
+    }
+}
+
+fn render_user_inspection(value: &nervix_models::UserInspection, lines: &mut Vec<String>) {
+    match value {
+        nervix_models::UserInspection::Directory(page) => {
+            lines.push(format!(
+                "USER_DIRECTORY revision={} next_after={}",
+                page.revision(),
+                page.next_after().map_or("none", |name| name.as_str())
+            ));
+            for entry in page.users() {
+                lines.push(format!(
+                    "USER_ENTRY name={} status={}",
+                    entry.name.as_str(),
+                    schema_name(wire::UserAccessStatus::from(entry.status).variant_name())
+                ));
+            }
+        }
+        nervix_models::UserInspection::CurrentUser(current) => {
+            lines.push(format!(
+                "USER_CURRENT current_user={}",
+                current.current_user.as_str()
+            ));
+        }
+        nervix_models::UserInspection::Description(description) => {
+            let policy = description.policy();
+            lines.push(format!(
+                "USER_DESCRIPTION name={} status={} revision={} policy={} limits={}/{}/{}/{}",
+                description.name().as_str(),
+                schema_name(wire::UserAccessStatus::from(description.status()).variant_name()),
+                description.revision(),
+                policy.revision,
+                policy.limits.count,
+                policy.limits.key_bytes,
+                policy.limits.value_bytes,
+                policy.limits.bytes
+            ));
+            for (key, value) in description.labels().iter() {
+                lines.push(format!(
+                    "USER_LABEL key={} value={}",
+                    text(key.as_str()),
+                    text(value)
+                ));
+            }
+        }
+        nervix_models::UserInspection::CreateDeclaration(created) => {
+            let policy = created.policy();
+            lines.push(format!(
+                "USER_CREATE_DECLARATION name={} status={} revision={} policy={} \
+                 limits={}/{}/{}/{} declaration={}",
+                created.name().as_str(),
+                schema_name(wire::UserAccessStatus::from(created.status()).variant_name()),
+                created.revision(),
+                policy.revision,
+                policy.limits.count,
+                policy.limits.key_bytes,
+                policy.limits.value_bytes,
+                policy.limits.bytes,
+                text(created.declaration())
+            ));
+            for (key, value) in created.labels().iter() {
+                lines.push(format!(
+                    "USER_LABEL key={} value={}",
+                    text(key.as_str()),
+                    text(value)
+                ));
+            }
+        }
+        nervix_models::UserInspection::Refused(refused) => {
+            let detail = match &refused.detail {
+                Some(detail) => text(detail),
+                None => "none".to_string(),
+            };
+            lines.push(format!(
+                "USER_REFUSED reason={} detail={detail}",
+                schema_name(wire::UserInspectionRefusal::from(refused.reason).variant_name())
+            ));
+        }
     }
 }
 

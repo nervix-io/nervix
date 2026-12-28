@@ -165,7 +165,7 @@ async fn hold_while_batches_are_on_their_way(
         let (root, completion) = AckSet::root();
         completions.push(completion);
         let mut batch = quiesce_test_batch();
-        batch.acks = vec![root];
+        batch.acks = vec![root].into();
         sent.push(batch);
     }
     let sending = writer_gate.clone();

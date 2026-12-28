@@ -51,6 +51,7 @@ mod entity_labels;
 mod error_arm;
 mod execution_unit;
 mod expression;
+mod gpu_memory;
 mod held_memory;
 mod http_request;
 mod inferencer_model_fingerprint;
@@ -60,6 +61,7 @@ mod json_path;
 mod listener_bounds;
 mod local_database;
 pub use local_database::*;
+mod memory_reading;
 mod message_error;
 mod model_index;
 mod name_spelling;
@@ -81,6 +83,7 @@ mod operation;
 mod partition_epoch;
 mod partition_topology;
 mod password_credential;
+mod physical_memory;
 mod placement;
 mod prerequisites;
 pub use node_operations::*;
@@ -122,6 +125,7 @@ mod statement;
 mod timestamp;
 mod udf;
 mod unit_placement;
+mod user_inspection;
 mod vhost_hostnames;
 mod wasm_state_generation;
 mod wasm_state_inspection;
@@ -386,7 +390,11 @@ pub use expression::{
     MaterializedStatePolicy, MembershipOperator, RangeOperator, RouteConstruction,
     RouteParametrization, TotalFunction, UnaryOperator,
 };
-pub use held_memory::{HeldMemoryHolder, HeldMemoryLine, HeldMemoryReport, NodeHeldMemory};
+pub use gpu_memory::{
+    GpuIdentifierError, GpuMemory, GpuPartition, GpuPartitionUuid, GpuPartitions, GpuUuid,
+    MAX_GPU_PARTITIONS,
+};
+pub use held_memory::{HeldMemoryHolder, HeldMemoryLine, HeldMemoryReport};
 pub use http_request::{
     HttpApplicationHeaders, HttpBodyMode, HttpHeaderLimits, HttpHeaderName, HttpHeaderValue,
     HttpMethod, HttpOrigin, HttpRequestFieldError, HttpTarget,
@@ -396,6 +404,11 @@ pub use inferencer_state_summary::{InferencerReplicaProgress, InferencerStateSum
 pub use ingestor_input::{IngestorInput, TransportIngestorInput};
 pub use json_path::{JsonPath, JsonPathError, JsonPathStep};
 pub use listener_bounds::ListenerBounds;
+pub use memory_reading::{
+    ControlGroup, ControlGroupHierarchy, ControlGroupMemory, InspectedNodeMemory, Measured,
+    MemoryFigure, MemoryRoom, MemoryRoomBound, MissingMemoryFigure, NodeMemoryReading,
+    UnmeasuredReason,
+};
 pub use message_error::{
     ExternalErrorCode, FailedErrorClass, FieldPath, MessageErrorClass, MessageErrorClassGroup,
     MessageErrorOperation, RaisedMessageError, RejectedErrorClass, ReportedError,
@@ -447,6 +460,9 @@ pub use partition_topology::{
     InheritedCopyStanding, InheritedPartitionLayout, InheritedPartitionOrigin,
     PartitionSourceFingerprint, PartitionTopology, PartitionTopologySnapshot,
     SourcePartitionObservation,
+};
+pub use physical_memory::{
+    GpuInstanceMemory, PhysicalMemory, PhysicalMemoryClass, PhysicalMemoryId,
 };
 pub use placement::{
     AlterPlacement, AlterPlacementError, AlterPlacementOperation, CreatePlacement, NodePolicy,
@@ -600,6 +616,12 @@ pub use udf::{CreateUdf, UdfArgument, UdfLanguage, UdfReturn};
 pub use unit_placement::{
     DomainPlacement, NodePlacement, OwnershipStateRecoveryOutcome, OwnershipStateReset,
     OwnershipStateResetCause, OwnershipTransition, RecordGeneration, ScheduledUnit, UnitRecord,
+};
+pub use user_inspection::{
+    CurrentUserInspection, DescribeUser, REDACTED_USER_PASSWORD_MARKER, ShowCreateUser,
+    ShowCurrentUser, ShowUsers, UserAccessStatus, UserCreateDeclaration, UserDescription,
+    UserDirectoryEntry, UserDirectoryPage, UserDirectoryPageRequest, UserInspection,
+    UserInspectionError, UserInspectionRefusal, UserInspectionRefused, redacted_create_user_plexus,
 };
 pub use vhost_hostnames::{
     HostnameClaim, HostnameOwner, HostnameOwners, comparable_hostname, vhosts_among,

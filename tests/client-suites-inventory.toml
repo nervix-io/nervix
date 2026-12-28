@@ -53,6 +53,31 @@ tier = "cluster"
 
 [[test]]
 host = "python"
+identity = "cluster/test_inspection.py::test_user_inspection_lists_and_describes_accounts_without_password"
+tier = "cluster"
+
+[[test]]
+host = "ruby"
+identity = "RubySuite::InspectionTest#test_user_inspection_lists_and_describes_accounts_without_password"
+tier = "cluster"
+
+[[test]]
+host = "java"
+identity = "io.nervix.client.suite.InspectionTests#userInspectionListsAndDescribesAccountsWithoutPassword"
+tier = "cluster"
+
+[[test]]
+host = "c"
+identity = "test_user_inspection_lists_and_describes_accounts_without_password"
+tier = "cluster"
+
+[[test]]
+host = "cpp"
+identity = "test_user_inspection_lists_and_describes_accounts_without_password"
+tier = "cluster"
+
+[[test]]
+host = "python"
 identity = "cluster/test_inspection.py::test_cluster_status_names_the_node_and_the_graphs_it_loaded"
 tier = "cluster"
 

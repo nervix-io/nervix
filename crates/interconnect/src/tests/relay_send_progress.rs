@@ -43,6 +43,7 @@ fn progress_payload(sender: &ClusterNodeName, sequence: u64) -> RelayPayload {
         domain: DomainName::parse("progress").expect("the fixture domain is valid"),
         relay: RelayName::parse("records").expect("the fixture relay is valid"),
         unit: nervix_models::Unit::SINGLE,
+        branch: None,
         key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
             .try_charge_owned(nervix_execution::DataKind::Transfer, vec![7; 8])
