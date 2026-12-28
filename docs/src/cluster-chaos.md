@@ -116,6 +116,7 @@ Bolero obligation, and none of those discharges a suite.
 | `suite.sh`, `suites.json`, `suite-report.jq` | The suites: catalog, shard budgets, runs, verdict records, summaries and suite cleanup |
 | `compose.yaml`, `compose.diagnostic.yaml`, `compose.outward-tls.yaml`, `compose.node-settings.yaml`, `compose.database-failure.yaml`, `compose.consensus-failure.yaml`, `compose.iceberg-commit-drop.yaml`, `compose.hourly-scan.yaml`, `compose.claimant-loss.yaml`, `compose.restarted-replica.yaml`, `compose.stopped-owner.yaml` | The deployment, its diagnostic overlay, the outward TLS overlay of a three-node leader crash, the [node-settings](#node-setting-changes) overlay, which also gives a lifetimes run its [full node](#a-full-node), the two [database-failure](#database-failure) overlays, the [iceberg-commit-drop](#iceberg-commit-drop) overlay, which gives each node a staging filesystem of its own and starts the Iceberg destination, the overlay of [replaced-owner](#replaced-owner), [returned-replica](#returned-replica) and [missed-move](#missed-move), which spaces the branch expiration scans of every node an hour apart, the overlay of [moved-branch](#moved-branch) runs with `--fault claimant-loss`, whose partitions tell their replicas of new branches at most once every ten minutes, the [restarted-replica](#restarted-replica) overlay, which has every node log what the replicas of its states answer to its offers, and the [stopped-owner](#stopped-owner) overlay, which gives every stopping node 30 seconds to move its units and keeps the schedule revisions it publishes out of its log |
 | `compose.kept-records.yaml` | The overlay that starts the [kept-records](#kept-records) scenario's MQTT broker, its load and its observer |
+| `compose.capability-roll.yaml` | The [capability-roll](#capability-roll) overlay, which limits the memory of every node's container |
 | `compose.acknowledgements.yaml`, `compose.small-node.yaml`, `compose.crowded-sender.yaml` | The overlays that make nodes small: node-2 for [acknowledgements](#acknowledgements), node-3 for [crowded-relays](#crowded-relays) and [many-rows](#many-rows), and node-2 and node-3 for [crowded-sender](#crowded-sender) |
 | `compose.crowded-links.yaml` | The [crowded-links](#crowded-links) overlay, which gives node-3 little memory for what other nodes send to its relays and starts the scenario's client |
 | `compose.slow-replica.yaml` | The [slow-replica](#slow-replica) overlay, which gives each node's node database a filesystem of its own and keeps its consensus database and resource store on ordinary volumes |
@@ -531,6 +532,7 @@ inspection where a verdict depends on them:
 | Interconnect relay receive bound | The executor's encoded relay limit | 8,192 bytes, node by node, for `capability-roll` |
 | Node memory | What the node detects | 1 GiB, on node-2 for `acknowledgements`, on node-3 for `crowded-relays` and `many-rows`, and on node-2 and node-3 for `crowded-sender` |
 | Memory for what other nodes send to a node's relays | A sixteenth of the node's memory | 8 MiB on node-3 for `crowded-links` |
+| Memory limit of the node's container | None | 4 GiB on every node, for `capability-roll` |
 | Data, the limit on what a node's graphs hold | 56% of the node's memory | 1 MiB on the ingestors' node for `lifetimes --fill-data`, with the smaller relay operations, HTTP bodies and listener buffers that [fit it](#a-full-node) |
 
 The [node-settings](#node-setting-changes) scenarios and a lifetimes run with [a full
@@ -1289,7 +1291,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `stale-follower` | 3 | An offline follower past log compaction | 1 s | 1,000, 1,800 s |
 | `former-owner-restart` | 3 | A former owner restarted behind peer-side isolation | 1 s | 1,000, 1,800 s |
 | `cluster-restart` | 1 or 3 | SIGKILL of every node | 1 s | 1,000, 1,800 s |
-| `capability-roll` | 3 | A graceful stop and restart of every node, leader first, each starting with a lower interconnect relay receive bound | 1 s | 1,000, 1,800 s |
+| `capability-roll` | 3 | A graceful stop and restart of every node, leader first, each starting with a lower interconnect relay receive bound in a container with a memory limit | 1 s | 1,000, 1,800 s |
 | `parameter-return` | 3 | A graceful stop of a follower while `ALTER CLUSTER SET` commits a change, a start refused for naming the parameter as its own setting, and its return | 1 s | 1,000, 1,800 s |
 | `parameter-live` | 3 | None; two `ALTER CLUSTER SET` changes applied live | 1 s | 1,000, 1,800 s |
 | `prerequisite-refusal` | 3 | A graceful stop of a follower, a start with a Raft heartbeat outside the compatibility bound, and its return | 1 s | 1,000, 1,800 s |
@@ -2338,24 +2340,30 @@ setting the cluster refuses.
   the final ledger before it exits nonzero.
 - `scripts/chaos/tests/node-settings-self-test.sh`, part of every verifier self-check, holds the
   option rules, the launcher against a stand-in server, and every verdict below against passing and
-  contradicting descriptions, samples, logs and notice transcripts.
+  contradicting descriptions, node listings, kernel figures, samples, logs and notice transcripts.
 
 #### Capability Roll
 
 The run rolls a lower interconnect relay receive bound across the cluster, starting each node with
-`NERVIX_INTERCONNECT_RELAY_BATCH_BYTES=8192`. Each node claims its receive bounds in its committed
+`NERVIX_INTERCONNECT_RELAY_BATCH_BYTES=8192`. It also checks the
+[memory each node shows](./sizing.md#how-much-room-a-server-has) against the kernel, through the
+restart of every node. Each node claims its receive bounds in its committed
 [node record](./node-settings.md#committed-node-capabilities), every sender adopts its receiver's
 claim, and the cluster-effective bound is the componentwise minimum of the live claims. For most of
 the roll the nodes therefore run two values of one negotiated bound. The deployment's own bound is
 the executor's encoded relay limit, 32 MiB. One baseline row encodes to far less than 8,192 bytes,
-so a batch above the lower bound slices into parts that fit and no row is refused. The run proceeds
-in order:
+so a batch above the lower bound slices into parts that fit and no row is refused.
+
+`compose.capability-roll.yaml` gives every node's container a memory limit of 4 GiB. A node must
+then size itself from its container, not from the worker, and the room it shows has a limit the run
+can read as well. The run proceeds in order:
 
 1. Every node's own `DESCRIBE CLUSTER` must, within 60 seconds, name every live node with a
    committed claim of its live incarnation at the deployment's bound, an adopted bound for each peer
    equal to that peer's claim, all four bounds included, and the componentwise minimum as the
    cluster-effective bound. A deployment bound not above 8,192 bytes is a setup error, because the
-   roll would change nothing.
+   roll would change nothing. Every node must also show every node's memory as the kernel gives it,
+   as [below](#memory-against-the-kernel).
 2. The run stops the observed leader first and then every other node once. Before each stop, the
    process about to stop must have counted no interconnect connection refused over a prerequisite.
    While the node is stopped, the survivors must agree on a caught-up leader within 90 seconds and
@@ -2364,16 +2372,38 @@ in order:
    description must, within 60 seconds, name the restarted node at a new incarnation with the lower
    claim, every node already rolled with the lower claim, every other node with the deployment's,
    every peer's live claim adopted and the cluster-effective bound at the minimum.
-4. After the last restart every node claims the lower bound and adopts it from every peer: the
+4. A survivor is asked for `DESCRIBE CLUSTER` up to five times a second, from before the stop until
+   it has shown the memory of the new process. Every memory reading in its answers must be one of the
+   incarnation the same answer gives that node. The survivor must have shown a reading of the process
+   that stopped and one of the process that replaced it. Every node must then show every node's
+   memory as the kernel gives it again.
+5. After the last restart every node claims the lower bound and adopts it from every peer: the
    change has taken full effect.
+
+<a id="memory-against-the-kernel"></a>
+
+**Memory against the kernel.** The run reads `memory.max`, `memory.current`, `memory.stat` and
+`/proc/meminfo` inside every node's container, asks every node for `SHOW NODES FORMAT JSON`, and
+reads the files again. Within 60 seconds one such round must agree for every node in every answer:
+
+- The server's RAM is the first physical memory, with exactly the kernel's `MemTotal`.
+- The node is sized for exactly the limit of its container, and its reading holds a control group
+  with exactly that limit.
+- The usage and the file cache are within 64 MiB and 16 MiB of the range between the two reads, and
+  the room under the limit is the limit less the usage without its file cache.
+- Available RAM is within a factor of two of `MemAvailable`, which every other process on the worker
+  moves.
+- The node's room is the smallest that any bound leaves, no figure is missing, and the reading is
+  one of the process whose record the answer shows.
 
 At the end, no process may have counted a refusal in
 `nervix_interconnect_connection_failures_total{reason="prerequisite"}`, and no node's log since the
 roll began may report a refused join, handshake or run. Each node's Docker events must be exactly
 its signal-15 kill, its exit 0 and its explicit start. `capability-roll/` keeps every step's
-descriptions and claims verdict, the logs and the node events, and
+descriptions and claims verdict, the survivor's answers through the restart, the kernel's files and
+the answers they are compared with, both memory verdicts, the logs and the node events.
 `results/capability-roll-progress.json` records the deployed and rolled bounds, the order, each
-step's incarnations and timings and the refusal counts.
+step's incarnations, timings and verdicts, and the refusal counts.
 
 #### Parameter Return
 

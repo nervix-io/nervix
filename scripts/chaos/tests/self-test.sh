@@ -913,7 +913,8 @@ CHAOS_LIFE_LOAD_INTERVAL_MS="500" \
 CHAOS_SUBSCRIBED_LOAD_FILE="${expected}" \
 CHAOS_SUBSCRIBED_LOAD_INTERVAL_MS="200" \
     docker compose -f "${chaos_dir}/compose.yaml" --profile tools --profile three-node --profile rolling \
-    --profile events -f "${chaos_dir}/compose.node-settings.yaml" config --format json \
+    --profile events -f "${chaos_dir}/compose.node-settings.yaml" \
+    -f "${chaos_dir}/compose.capability-roll.yaml" config --format json \
     >"${node_settings_compose_json}"
 jq -e --arg image "${placeholder_image}" --arg scripts "${chaos_dir}" --arg launch "${tmp_dir}/node-launch" '
     [.services | to_entries[] | select(.key | test("^nervix-[123]$"))] as $nodes
@@ -928,9 +929,10 @@ jq -e --arg image "${placeholder_image}" --arg scripts "${chaos_dir}" --arg laun
               | {source, target, read_only}]
              == [{source: ($scripts + "/node-launch.sh"), target: "/opt/chaos/node-launch.sh", read_only: true},
                  {source: ($launch + "/" + $service), target: "/opt/chaos/node-launch", read_only: true}])
-        and ([.value.volumes[] | select(.target == "/var/lib/nervix")] | length) == 1)
+        and ([.value.volumes[] | select(.target == "/var/lib/nervix")] | length) == 1
+        and (.value.mem_limit | tonumber) == 4 * 1024 * 1024 * 1024)
 ' "${node_settings_compose_json}" >/dev/null \
-    || fail "the node-settings overlay does not start each node through the launcher with its own read-only directory"
+    || fail "the overlays of the capability roll do not start each node through the launcher with its own read-only directory and a container memory limit"
 
 # A controller killed while Pumba owns the pause cannot run its EXIT trap.
 # The external cleanup path must unpause that exact labeled node before removal.

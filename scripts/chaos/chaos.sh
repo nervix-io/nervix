@@ -190,7 +190,8 @@ cluster-restart  Every node SIGKILLed and started from its own volume
                  topologies: one-node (--nodes 1), three-node (--nodes 3, default)
 capability-roll  Every node gracefully restarted in turn, leader first, with a lower interconnect
                  relay receive bound, so for a while its peers honour different claims of one
-                 negotiated bound, judged by an exact ledger (three-node)
+                 negotiated bound, judged by an exact ledger. The memory every node shows of
+                 every other is judged against the kernel's figures of its container (three-node)
 parameter-return  A follower stopped while ALTER CLUSTER SET commits a parameter change, refused when
                   it names the parameter as its own setting, then returning to run the committed
                   record it takes from the live cluster, never its stale log (three-node)

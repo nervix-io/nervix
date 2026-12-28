@@ -512,6 +512,14 @@ test-node-record *args: build-deps build-test-cli
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- --input tests/features/cluster/node_record.feature {{ quote(args) }}
 
+# The memory every server names and the room it shows: Data, available RAM or a control-group limit
+# as the tightest bound, a figure no source serves, and cards told apart by their identifiers.
+test-memory-room *args: build-deps build-test-cli
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- --input tests/features/cluster/memory_room.feature {{ quote(args) }}
+
 # The native libraries a node loads before it serves: a node without ONNX Runtime refuses to start,
 # a FIPS server refuses a replacement library, and a ready server process's dynamic loader opens
 # no library while the node runs an inferencer.

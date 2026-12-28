@@ -295,7 +295,11 @@ pub struct NodeCapabilities {
     pub cpu_permits: CpuPermitCapabilities,
     pub data_memory: DataMemoryCapabilities,
     pub cpu_count: Option<NonZeroU64>,
+    /// The memory the node may use, whether its operator set it or the operating system limits it.
     pub memory_bytes: Option<NonZeroU64>,
+    /// The RAM of the server the node runs on, measured when this run started, whatever limits the
+    /// node's share of it.
+    pub host_memory_bytes: Option<NonZeroU64>,
     /// The total size of the volume that holds the node's database directory, measured when this
     /// run started. Every committed resource byte quota must fit it.
     pub database_volume_bytes: u64,

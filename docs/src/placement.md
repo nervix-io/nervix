@@ -713,9 +713,15 @@ and restart procedure.
 Use `SHOW NODES` to list the cluster nodes that the answering node knows about. Each row shows
 whether the node is live, a voter, cordoned, terminating or lost. A lost node's row adds the run that
 the leader recorded lost, since when, and the leader term that recorded it. A node's committed record
-adds its revision, CPU count, memory limit, detected properties and operator tags. A departed node's
-record remains visible until `DROP NODE` removes it. A node that is still announcing its record
-appears without a record in the unfiltered list.
+adds its revision, the run it describes, CPU count, memory limit, the
+[memories](node-settings.md#physical-memory) of its server, detected properties and operator tags. A
+departed node's record remains visible until `DROP NODE` removes it. A node that is still announcing
+its record appears without a record in the unfiltered list.
+
+A live node's row also shows what its graphs hold and how much more memory it can take now, as the
+node reads it when the command asks. [How Much Room A Server
+Has](sizing.md#how-much-room-a-server-has) explains those lines. They are observations: no selector
+reads them, and placement does not use them.
 
 Add `WHERE` to preview a selector against the committed records. For example, this lists the
 nodes tagged `zone=eu` whose GPU and ONNX Runtime can use CUDA.
