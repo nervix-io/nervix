@@ -432,8 +432,8 @@ impl Fixture {
                 consume_budget().await;
                 match self.probe_once().await {
                     Ok(()) => return Ok(()),
-                    Err(status) => {
-                        *probe_status.lock().await = status;
+                    Err(error) => {
+                        *probe_status.lock().await = error.to_string();
                         sleep(PROBE_INTERVAL).await;
                     }
                 }
@@ -453,7 +453,7 @@ impl Fixture {
         }
     }
 
-    async fn probe_once(&self) -> Result<(), String> {
+    async fn probe_once(&self) -> io::Result<()> {
         let root = probe_json(&self.admin, &[], "authenticated root").await?;
         let health = probe_json(&self.admin, &["_cluster", "health"], "cluster health").await?;
         let license = probe_json(&self.admin, &["_license"], "license").await?;
@@ -899,25 +899,27 @@ pub fn encode_ndjson(lines: &[Value]) -> io::Result<Vec<u8>> {
     Ok(output)
 }
 
-async fn probe_json(client: &RestClient, path: &[&str], stage: &str) -> Result<Value, String> {
+async fn probe_json(client: &RestClient, path: &[&str], stage: &str) -> io::Result<Value> {
     let response = client
         .request(Method::GET, path)
         .send()
         .await
         .map_err(|error| {
-            format!(
+            io::Error::other(format!(
                 "{stage} transport error: {}",
                 sanitize_transport_error(error)
-            )
+            ))
         })?;
     let status = response.status();
     if !status.is_success() {
-        return Err(format!("{stage} returned HTTP {status}"));
+        return Err(io::Error::other(format!("{stage} returned HTTP {status}")));
     }
-    response
-        .json::<Value>()
-        .await
-        .map_err(|error| format!("{stage} invalid JSON: {}", sanitize_transport_error(error)))
+    response.json::<Value>().await.map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{stage} invalid JSON: {}", sanitize_transport_error(error)),
+        )
+    })
 }
 
 async fn ensure_success(response: reqwest::Response, operation: &str) -> io::Result<()> {
@@ -970,11 +972,14 @@ fn truncate_diagnostic(body: &str) -> String {
 
 /// Validates all three readiness gates required before publishing the local Elasticsearch fixture:
 /// a real authenticated root answer, available primary shards, and an active Basic license.
-pub fn verify_readiness(root: &Value, health: &Value, license: &Value) -> Result<(), String> {
+pub fn verify_readiness(root: &Value, health: &Value, license: &Value) -> io::Result<()> {
     let cluster_name = root["cluster_name"].as_str().unwrap_or("");
     let version = root["version"]["number"].as_str().unwrap_or("");
     if cluster_name.is_empty() || version.is_empty() {
-        return Err("authenticated root response missing cluster_name or version".to_owned());
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "authenticated root response missing cluster_name or version",
+        ));
     }
     let status = health["status"].as_str().unwrap_or("missing");
     let nodes = health["number_of_nodes"].as_u64().unwrap_or(0);
@@ -985,16 +990,20 @@ pub fn verify_readiness(root: &Value, health: &Value, license: &Value) -> Result
         || active_primary == 0
         || initializing > 0
     {
-        return Err(format!(
-            "cluster health not ready (status={status}, nodes={nodes}, \
-             active_primary_shards={active_primary}, initializing_shards={initializing})"
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "cluster health not ready (status={status}, nodes={nodes}, \
+                 active_primary_shards={active_primary}, initializing_shards={initializing})"
+            ),
         ));
     }
     let license_status = license["license"]["status"].as_str().unwrap_or("missing");
     let license_type = license["license"]["type"].as_str().unwrap_or("missing");
     if license_status != "active" || license_type != "basic" {
-        return Err(format!(
-            "license not ready (status={license_status}, type={license_type})"
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("license not ready (status={license_status}, type={license_type})"),
         ));
     }
     Ok(())
