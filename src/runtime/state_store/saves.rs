@@ -161,11 +161,14 @@ impl RuntimeStateStore {
             when,
         };
         let chunk: u64 = RESTORE_STATE_CHUNK_BYTES.arch_into();
-        let share = layout
-            .working_bytes(executor)
-            .and_then(|working| working.checked_add(layout.late_bytes()))
-            .and_then(|working| working.checked_add(chunk))
-            .ok_or_else(|| Report::new(RuntimePersistenceError::StorageAdmission))?;
+        let admission_error = || Report::new(RuntimePersistenceError::StorageAdmission);
+        let working = layout.working_bytes(executor).ok_or_else(admission_error)?;
+        let with_late_parts = working
+            .checked_add(layout.late_bytes())
+            .ok_or_else(admission_error)?;
+        let share = with_late_parts
+            .checked_add(chunk)
+            .ok_or_else(admission_error)?;
         let save = &save;
         executor
             .within_allowance(DataKind::Quiesce, share, |share| async move {

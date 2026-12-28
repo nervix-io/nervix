@@ -694,9 +694,9 @@ impl GroupFill {
             .working
             .checked_add(identities.section)
             .ok_or_else(too_large)?;
-        let column_bytes = columns
-            .working()
-            .and_then(|working| working.checked_add(columns.encoded))
+        let column_working = columns.working().ok_or_else(too_large)?;
+        let column_bytes = column_working
+            .checked_add(columns.encoded)
             .ok_or_else(too_large)?;
         Ok(SealedGroupBound {
             framed: framed_sections(identities.section, columns.encoded)?,

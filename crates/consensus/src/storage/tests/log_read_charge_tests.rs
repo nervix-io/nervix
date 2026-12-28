@@ -41,17 +41,17 @@ fn stored_entry_bytes(harness: &Harness, index: u64) -> Result<u64, Box<dyn Erro
     Ok(u64::try_from(value.len())?)
 }
 
-/// What the classes a consensus storage operation can be charged to hold now.
+/// What the budgets a consensus storage operation can use hold now.
 fn storage_charges(executor: &Executor) -> Result<u64, Box<dyn Error>> {
     let management = executor.memory(MemoryClass::Management).reserved_bytes;
     let commands = executor.memory(MemoryClass::Commands).reserved_bytes;
-    let bulk = executor.memory(MemoryClass::Commands).reserved_bytes;
+    let data = executor.data_memory().total_bytes;
     let charges = management
         .checked_add(commands)
         .ok_or("two memory classes hold fewer bytes than u64 counts")?;
     let charges = charges
-        .checked_add(bulk)
-        .ok_or("three memory classes hold fewer bytes than u64 counts")?;
+        .checked_add(data)
+        .ok_or("all storage budgets hold fewer bytes than u64 counts")?;
     Ok(charges)
 }
 

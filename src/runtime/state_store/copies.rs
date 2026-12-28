@@ -1015,12 +1015,13 @@ impl EncodingCopy<'_> {
 
 impl std::io::Write for EncodingCopy<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let length = bytes.len();
-        self.append(bytes).map_err(|error| {
+        if let Err(error) = self.append(bytes) {
             self.write_error = Some(error);
-            std::io::Error::other("could not write the checkpoint chunk")
-        })?;
-        Ok(length)
+            return Err(std::io::Error::other(
+                "could not write the checkpoint chunk",
+            ));
+        }
+        Ok(bytes.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {

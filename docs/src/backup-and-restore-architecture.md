@@ -995,8 +995,8 @@ The coordinator first admits an installation generation through consensus. The a
 unless the leader tenure is current, the domain is stopped, the restore holds the domain's lease and
 its prerequisites are recorded, and no other execution owns the domain's installation. The admitted
 authority names the leader, its term, the restore execution, the lease's revision and the
-generation, which is the log position that admitted it, and the gate records it as installing. A
-retry or a resumed restore always admits a new, higher generation.
+generation, which is the log position that admitted it, and the gate records it as installing.
+Restarting the installation after a leader change admits a higher generation.
 
 Every storage mutation of the installation, local or on another node, runs under the consensus
 applied-state read guard, which it holds while it checks that the tenure is still the authority's,
@@ -1018,6 +1018,11 @@ the archived window model or whose branch incarnation is not the one the restore
 and a deduplicator branch whose incarnation is not that one. A
 WASM save is staged under the guest-state generation the restored schedule names for its branch.
 `WITHOUT SOURCE OFFSETS` stages no Kafka offsets, and `WITHOUT STATE` stages nothing.
+
+If a conversion outgrows its Data reservation, the restore releases the archive description and
+conversion memory and waits for them together in one larger reservation. It keeps the installation
+authority and continues at the interrupted checkpoint, including when the interruption is in the
+lifecycle pass. Checkpoints already staged on every assigned node stay in the inventory once.
 
 Every node takes a checkpoint chunk by chunk straight into its state store, one checkpoint of a
 domain at a time. The coordinator takes its own copies through the same steps, reading them from its

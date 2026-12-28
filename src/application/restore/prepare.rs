@@ -550,9 +550,9 @@ impl SessionServiceImpl {
     /// conversions its installation runs, so every refusal happens before the restore changes
     /// anything.
     ///
-    /// A conversion that finds no room for its keys ends the attempt: the restore gives back
-    /// everything it holds of Data, waits for all of it together with the room its
-    /// conversions take, and is planned again from its archive within that room.
+    /// A conversion that finds no room ends the attempt. The restore gives back its Data, waits
+    /// for the archive description and the conversion's working memory in one reservation, and
+    /// plans again within that room.
     pub(super) async fn plan_whole_restore(
         &self,
         owner: &UserName,
@@ -694,7 +694,7 @@ impl SessionServiceImpl {
                     // Validate the conversion the installation runs before admission. It is only
                     // counted here, and no checkpoint namespace is published.
                     let conversion = MaterializedConversion {
-                        executor: self.inner.runtime.executor(),
+                        executor: archive.conversions(),
                         archive,
                         descriptor,
                         groups,
@@ -747,7 +747,7 @@ impl SessionServiceImpl {
                 nervix_primitives::task::consume_budget().await;
                 archived.sort_by_key(|source| source.descriptor.unit != *unit);
                 let conversion = RegroupedMaterializedConversion {
-                    executor: self.inner.runtime.executor(),
+                    executor: archive.conversions(),
                     archive,
                     archived: &archived,
                     target: RegroupTarget { unit: *unit, node },

@@ -314,11 +314,13 @@ async fn a_large_copy_is_saved_while_the_staging_area_is_full() {
         .await
         .assured("a periodic save needs no room for a file");
     assert_eq!(saved, Some(1));
+    assert_eq!(branch.executor.data_memory().total_bytes, 0);
     let stored = branch
         .stored_rows(&fixture)
         .await
         .assured("the stored branch had not ended");
     assert_same_rows(&stored, &held);
+    drop(stored);
 
     let in_one_batch = HeldShape {
         rows: 200,
@@ -327,17 +329,12 @@ async fn a_large_copy_is_saved_while_the_staging_area_is_full() {
     };
     let held = branch.hold(&fixture, in_one_batch);
     assert_eq!(branch.save_newest().await.lsm, 2);
+    assert_eq!(branch.executor.data_memory().total_bytes, 0);
     let stored = branch
         .stored_rows(&fixture)
         .await
         .assured("the stored branch had not ended");
     assert_same_rows(&stored, &held);
-    assert_eq!(
-        branch
-            .executor
-            .reserved(nervix_execution::DataKind::Quiesce),
-        0
-    );
     drop(other);
 }
 

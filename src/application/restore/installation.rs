@@ -59,8 +59,8 @@ pub(super) struct PlacedCheckpoint<'a> {
 }
 
 impl PlacedCheckpoint<'_> {
-    /// How the step ends when this checkpoint could not be converted. A keyspace that found no room
-    /// for its keys lets the restore wait for it.
+    /// How the step ends when this checkpoint could not be converted. A conversion that finds no
+    /// room lets the restore return its charge and wait for what it needs.
     pub(super) fn conversion_failure<C>(&self, error: &Report<C>) -> StepFailure {
         match BranchStateRestoreError::missing_room(error) {
             Some(room) => StepFailure::MissingRoom { room },

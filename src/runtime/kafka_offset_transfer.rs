@@ -344,10 +344,8 @@ impl Runtime {
             .checked_add(StagedSnapshotWriter::encoding_buffer_bytes(executor))
             .ok_or_else(too_large)?;
         let chunk: u64 = RESTORE_STATE_CHUNK_BYTES.arch_into();
-        let peak = stable_bytes
-            .checked_add(encoding)
-            .and_then(|bytes| bytes.checked_add(chunk))
-            .ok_or_else(too_large)?;
+        let capture = stable_bytes.checked_add(encoding).ok_or_else(too_large)?;
+        let peak = capture.checked_add(chunk).ok_or_else(too_large)?;
         let share = executor
             .reserve_allowance(DataKind::Quiesce, peak)
             .await
@@ -392,15 +390,17 @@ impl Runtime {
         drop(share);
         let store = store.clone();
         let placement = placement.clone();
-        let copy = executor
+        let selected = executor
             .run_blocking(executor.charge_nothing(DataKind::Transfer), move |_, _| {
                 store.selected_copy(&placement)
             })
             .await
             .map_err(StreamHandlerError::with_cause)?
-            .map_err(StreamHandlerError::with_cause)?
-            .filter(|copy| copy.metadata.revision() >= revision)
-            .ok_or_else(|| Report::new(StreamHandlerError::PreconditionChanged))?;
+            .map_err(StreamHandlerError::with_cause)?;
+        let copy = match selected {
+            Some(copy) if copy.metadata.revision() >= revision => copy,
+            _ => return Err(Report::new(StreamHandlerError::PreconditionChanged)),
+        };
         let metadata = copy.metadata;
         Ok(EncodedOffsets {
             revision: metadata.revision(),
