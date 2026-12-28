@@ -1051,11 +1051,6 @@ pub(super) enum PartitionClaimError {
     TopologyChanged { entity: NodeRef },
     #[error("locating a retained key of {entity:?} could not obtain bounded memory")]
     LookupAdmission { entity: NodeRef },
-    #[error("units of {entity:?} hold indistinguishable copies of key {fingerprint}")]
-    AmbiguousHolders {
-        entity: NodeRef,
-        fingerprint: BranchKeyFingerprint,
-    },
     #[error("unit {unit:?} of {entity:?} has no owner in the installed schedule")]
     UnitUnowned { entity: NodeRef, unit: Unit },
     #[error("the owner of unit {unit:?} of {entity:?} did not answer")]
@@ -1122,10 +1117,11 @@ impl PartitionClaimError {
 /// keep from others while it waits for its answer.
 ///
 /// A parametrizer's partition can ask for a placement, which holds a shared stream until the
-/// partition answers it. A processor's unit can need a shared stream to report activity before it
-/// answers, and room in the next relay, which the next processor makes only once a claim of its own
-/// was answered. Were two of these to take streams from each other, one could wait for a stream
-/// that only its own answer frees. So each travels as a request of its own.
+/// partition answers it. A processor's unit can need room in the next relay before it answers. A
+/// reingestor that reads the relay can need a shared stream before it makes that room, and the next
+/// processor makes it only once a claim of its own was answered. Were two of these to take streams
+/// from each other, one could wait for a stream that only its own answer frees. So each travels as
+/// a request of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClaimRequestKind {
     /// To another partition of the parametrizer.
@@ -1856,18 +1852,6 @@ impl Runtime {
                 }
                 RemoteOperationFailure::Failed { .. } => ClaimStepWait::Never,
             },
-            PartitionClaimError::AmbiguousHolders { .. } => {
-                // Any unit of the entity may hold a copy of the key, so the step waits for what
-                // any of them publishes.
-                let Some(execution) = self.inner.executions.get(domain) else {
-                    // No revision of the domain is installed here: the next one names the units.
-                    return ClaimStepWait::Revision;
-                };
-                let Some(node) = execution.revision.nodes.get(entity) else {
-                    return ClaimStepWait::Revision;
-                };
-                ClaimStepWait::Holders(node.units.keys().copied().collect())
-            }
             PartitionClaimError::HolderTable { .. } => ClaimStepWait::Table,
             PartitionClaimError::OwnerLost { .. }
             | PartitionClaimError::LookupAdmission { .. }

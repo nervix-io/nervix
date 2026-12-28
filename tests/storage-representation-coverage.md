@@ -83,7 +83,7 @@ assignments, each inferencer's state declaration, with its state schema, `INITIA
 values and `SAVE` outputs, and the `INPUTS` bindings that read a state field, each
 inferencer's required working memory, each WASM processor's required `MAX TABLE ELEMENTS`, and
 each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action.
-The `raft_467e4e5d3dada5d6_` consensus namespace identifies the current Model layout before decoding.
+The `raft_685a2a16b1b9857a_` consensus namespace identifies the current Model layout before decoding.
 The endpoint generator covers HTTP, WebSockets with optional signaling, and Prometheus, and the
 emitter generator covers `PROMETHEUS EXPOSITION EMITTER` with `COUNTER`, `GAUGE`, and `HISTOGRAM`
 (explicit `BUCKETS`) families, `LABELS`, and `MAX SERIES`. The Model archive and canonical Plexus properties compare the complete
@@ -126,7 +126,7 @@ clauses and properties. `ALTER WINDOW PROCESSOR`, `ALTER CORRELATOR`, `ALTER INF
 `ALTER WASM PROCESSOR` generators draw the changes of the node's own error arms and of a route's.
 The
 Model/archive, consensus and canonical Plexus properties preserve the complete operations in order,
-and the `raft_467e4e5d3dada5d6_` consensus namespace identifies the
+and the `raft_685a2a16b1b9857a_` consensus namespace identifies the
 stored transaction statement layout before decoding.
 
 The complete cluster-parameter record uses each declaration's validated inline storage. Its
@@ -134,7 +134,7 @@ The complete cluster-parameter record uses each declaration's validated inline s
 entity-label limits retain their full 64-bit range. The direct parameter property compares complete
 archive and JSON round trips; consensus state and log properties recover every field through their
 production storage codecs. The
-`raft_467e4e5d3dada5d6_` namespace and `ClusterState` encoding 119
+`raft_685a2a16b1b9857a_` namespace and `ClusterState` encoding 120
 identify the current layout, which includes each domain's Models apart from the record of each of its
 units, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the
 publication revision and effective targets of
@@ -143,8 +143,9 @@ labels on domains, logical resources and users and
 the one label edit, setting and removing keys, that administrative label commands and transaction
 statements store, each node's control-plane cadences, fatal shutdown deadline,
 trace export and web console pacing capabilities, measured database
-volume and both databases' open-file limits in its committed capability claim, its Data and four
-extras, its replica check cadence and stop report threshold without a fixed ingestor error retry,
+volume, server RAM and both databases' open-file limits in its committed capability claim, the
+permanent identifier of each GPU and hardware partition it lists with the memory each works in, its
+Data and four extras, its replica check cadence and stop report threshold without a fixed ingestor error retry,
 a checkpoint transfer bound or a per-snapshot staging bound,
 interconnect
 capabilities that announce only the transport's handshake, queue, window and backoff policy, with
@@ -220,6 +221,8 @@ contain synthetic data and describe the current shapes.
 | Short, stale and arbitrary Kafka offset transfer streams | `runtime-kafka-offset-transfer-headers-malformed` | `HeaderLength` for a stream that ends inside its header, `Revision` for one whose revision does not advance the held one or precedes the described one, and otherwise the revision and digest the header spells; every stream forwards exactly the bytes behind its header, at every split |
 | Sealed window processor state | `runtime-window-snapshots` | Every retained row's sequence, ingestion time, branch bits and input and argument values, the next sequence, the branch lifetime and every aggregate's typed state; another branch lifetime restores nothing |
 | Malformed window snapshots | `runtime-window-snapshots-malformed` | A sealed window damaged once, or arbitrary bytes behind the snapshot magic, fail with the snapshot's typed failure, open nothing for the branch lifetime, or open a window that seals back to the same bytes |
+| Saved correlator branch | `runtime-correlator-snapshots` | Every waiting record's side and place, row bits, both watermarks, key, arrival time and observed values, which records shared those values, and the branch lifetime; a copy written in pieces is the copy written whole, and a restored branch saves the same bytes |
+| Malformed correlator copies | `runtime-correlator-snapshots-malformed` | A copy damaged once, or arbitrary bytes behind its magic, are refused for a reason of the stored bytes and bring no record back, or open as a branch that saves back to the same bytes |
 | Rows a reorderer's branch holds | `runtime-reorderer-snapshots` | Every held row's values, watermarks, received time, arrival sequence and typed order key, every route's rows and flush deadline, the branch lifetime and its next arrival sequence, from the copy encoded in memory and the one sealed in pieces; another revision restores nothing |
 | Malformed copies of held rows | `runtime-reorderer-snapshots-malformed` | A copy damaged once, or arbitrary bytes behind the copy's magic, fail with the copy's typed failure, or open as rows whose own copy opens and encodes to the same bytes |
 | Resource store directories and manifests | `resource-store-layout` | Every installed version reads back its complete manifest and the archive built for it after every other installation, after staging cleanup and after another version's removal; the removed version alone fails with `ReadFile` |

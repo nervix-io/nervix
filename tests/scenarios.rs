@@ -278,6 +278,7 @@ mod loaded_graphs;
 mod lost_in_flight;
 mod materialized_row_boundaries;
 mod materialized_state_inspection;
+mod memory_room;
 mod mongodb_lookup_log;
 mod mongodb_pool;
 mod mqtt_fixtures;
@@ -345,6 +346,7 @@ mod store_encodings;
 mod stored_models;
 mod subscription_restoration;
 mod unit_stops;
+mod user_directory;
 mod waiting_operations;
 mod wasm_guest_memory;
 mod wasm_state_inspection;
@@ -873,6 +875,9 @@ struct ScenarioWorld {
     /// What each node's runtime state store held for the counted domain when the cluster last
     /// stopped for a counted restart.
     stopped_revision_indexes: BTreeMap<String, StoredRevisionIndex>,
+    /// Where the lists that name the branches of a processor are kept, by the processor's name, as
+    /// a backup taken earlier in the scenario named them.
+    archived_branches: BTreeMap<String, backup::snapshot_receive::ArchivedBranches>,
     /// The last node start a scenario attempted without requiring it to succeed.
     node_start_attempt: Option<NodeStartAttempt>,
     browser_page: Option<playwright_rs::Page>,
@@ -1039,6 +1044,7 @@ impl fmt::Debug for ScenarioWorld {
                 &self.last_cluster_operation_elapsed,
             )
             .field("stopped_revision_indexes", &self.stopped_revision_indexes)
+            .field("archived_branches", &self.archived_branches)
             .field("node_start_attempt", &self.node_start_attempt)
             .field("clickhouse_table", &self.clickhouse_table)
             .field("clickhouse_tls", &self.clickhouse_tls)
@@ -12206,22 +12212,6 @@ fn given_node_starts_with_setting(
             .entry(node_id)
             .or_default()
             .push(setting),
-    }
-}
-
-/// Has the platform of `node_id` report no memory from its next start, as a platform that exposes
-/// neither a control-group limit nor its physical memory does.
-#[given(expr = "node {string} reports no memory")]
-fn given_node_reports_no_memory(world: &mut ScenarioWorld, node_id: String) {
-    let node_id = expand_placeholders(world, &node_id);
-    match world.cluster.as_mut() {
-        Some(cluster) => cluster.report_no_memory(&node_id),
-        None => {
-            world
-                .cluster_config
-                .nodes_reporting_no_memory
-                .insert(node_id);
-        }
     }
 }
 
@@ -34071,6 +34061,36 @@ async fn then_within_duration_node_eventually_reports_scheduled_takeover_without
     assert!(
         caused.is_empty(),
         "the failover of scheduled {} {} names resets ending in {cause}: {caused:?}",
+        takeover.kind,
+        takeover.name
+    );
+}
+
+/// Waits until the scheduled unit's `SHOW CLUSTER STATUS` line reports its failover from the lost
+/// owner, and requires that the failover did not reset the state `component`, for whatever cause.
+#[then(
+    expr = "within {string} node {string} eventually reports scheduled {string} {string} taken \
+            over from {string} with no reset of {string}"
+)]
+async fn then_within_duration_node_eventually_reports_scheduled_takeover_without_component(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node_id: String,
+    kind: String,
+    name: String,
+    source: String,
+    component: String,
+) {
+    let takeover = ReportedTakeover::new(world, &duration, &node_id, [&kind, &name], &source);
+    let component = format!("{}:", expand_placeholders(world, &component));
+    let fields = takeover.fields(world, "with any resets", |_| true).await;
+    let reset = ReportedTakeover::resets(&fields)
+        .into_iter()
+        .filter(|reset| reset.starts_with(&component))
+        .collect::<Vec<_>>();
+    assert!(
+        reset.is_empty(),
+        "the failover of scheduled {} {} names resets of {component} {reset:?}",
         takeover.kind,
         takeover.name
     );

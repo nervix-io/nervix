@@ -491,6 +491,11 @@ test-window-collection-recovery *args: build-deps build-plexus-format build-test
 # Measure the same focused recovery paths without building unrelated host bindings.
 coverage-window-collection-recovery output *args: build-deps build-plexus-format build-test-cli build-deadlock-report
     ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo llvm-cov --package nervix-scenarios --test scenarios --no-default-ignore-filename-regex --lcov --output-path {{ quote(output) }} -- --input {{ quote(justfile_directory() / "tests/features/cluster/window_collection_recovery{,}.feature") }} {{ quote(args) }}
+
+# Exercise the records a correlator holds through owner loss, a crash restart and planned changes.
+test-correlator-recovery *args: build-deps build-plexus-format build-test-cli build-deadlock-report
+    ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "tests/features/cluster/correlator_{copy_recovery,restart}.feature") }} {{ quote(args) }}
+
 # Native panics in real server processes: a panic in a detached task, a CPU or blocking job, the
 # main thread or an ordinary stop ends the process with one record and a failure status.
 test-native-panic *args: build-deps build-test-cli
@@ -506,6 +511,14 @@ test-node-record *args: build-deps build-test-cli
     set -euo pipefail
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- --input tests/features/cluster/node_record.feature {{ quote(args) }}
+
+# The memory every server names and the room it shows: Data, available RAM or a control-group limit
+# as the tightest bound, a figure no source serves, and cards told apart by their identifiers.
+test-memory-room *args: build-deps build-test-cli
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- --input tests/features/cluster/memory_room.feature {{ quote(args) }}
 
 # The native libraries a node loads before it serves: a node without ONNX Runtime refuses to start,
 # a FIPS server refuses a replacement library, and a ready server process's dynamic loader opens
@@ -747,6 +760,16 @@ test-endpoint-heads *args: build-deps build-plexus-format build-test-cli build-d
     set -euo pipefail
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- --input 'tests/features/runtime/{kinded_endpoint_heads,prometheus_exposition_endpoint}.feature' {{ quote(args) }}
+
+# Qualify all three Prometheus exposition features together (endpoint, emitter, lifecycle) with zero retries.
+[positional-arguments]
+test-prometheus-exposition *args: build-deps build-plexus-format build-test-cli build-deadlock-report
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- \
+        --input {{ quote(justfile_directory() / "tests/features/{runtime/prometheus_exposition_endpoint,runtime/prometheus_exposition_emitter,cluster/prometheus_exposition_lifecycle}.feature") }} \
+        --retry 0 "$@"
 
 # Qualify live outward TLS policy without preparing unrelated paced client drivers.
 test-outward-tls-policy *args: build-deps build-plexus-format build-test-cli build-deadlock-report
@@ -2651,7 +2674,7 @@ test-password-scenarios build="ordinary" *args: build-deps build-plexus-format b
     ORT_DYLIB_PATH="$({{ scenario_onnxruntime_path_command(build) }})"
     export ORT_DYLIB_PATH
     cargo test --package nervix-scenarios --test scenarios {{ server_build_features(build) }} -- \
-        --input {{ quote(justfile_directory() / "tests/features/{cluster/password_credentials,cluster/password_profile,cluster/authentication,runtime/client_traffic}.feature") }} \
+        --input {{ quote(justfile_directory() / "tests/features/{cluster/password_credentials,cluster/password_profile,cluster/password_privacy,cluster/authentication,cluster/user_directory,runtime/client_traffic}.feature") }} \
         {{ quote(args) }}
 
 # Run the node transport's production owners and their protocol fixtures.
@@ -4504,9 +4527,10 @@ coverage-emitter-flush output="target/emitter-flush.lcov": build-web-console
 bench-relay-interaction *args: build-web-console
     cargo bench --package nervix-server --bench relay_interaction --features benchmarks -- {{ args }}
 
-# Measure what a processor branch task spends on each batch it handles, through a junction, a
-# reorderer that releases what it holds every millisecond, and a correlator whose right batches
-# match its left ones, at 1, 16 and 256 rows. Extra arguments are forwarded to Criterion.
+# Measure what a processor branch task spends on each batch it handles, through a junction, the same
+# junction with every batch counted in its branch, a reorderer that releases what it holds every
+# millisecond, and a correlator whose right batches match its left ones, at 1, 16 and 256 rows. Extra
+# arguments are forwarded to Criterion.
 bench-processor-branches *args: build-web-console
     cargo bench --package nervix-server --bench processor_branches --features benchmarks -- {{ args }}
 
@@ -6148,6 +6172,11 @@ test-chaos-acknowledgements:
 test-chaos-correlator-comparison:
     exec bash scripts/chaos/tests/correlator-comparison-self-test.sh
 
+# Run the correlator-takeover option checks, its fixture generator and its strict verdict over the
+# records a killed node's correlators held, without the other external harness checks.
+test-chaos-correlator-takeover:
+    exec bash scripts/chaos/tests/correlator-takeover-self-test.sh
+
 # Run the graceful-stop option checks, its fixture generator and its STOP answer verdict without the
 # other external harness checks.
 test-chaos-graceful-stop:
@@ -6178,12 +6207,29 @@ test-chaos-window-terminal:
 test-chaos-returning-branch:
     exec bash scripts/chaos/tests/returning-branch-self-test.sh
 
+# Run the drained-expiry option checks, its payload generator and its branch-lifetime verdict without
+# the other external harness checks.
+test-chaos-drained-expiry:
+    exec bash scripts/chaos/tests/drained-expiry-self-test.sh
+
 # Run the moved-branch option checks, its record generator, its placement, the node it loses for good
 # and the replica that takes over, its expected results, the readings it names as lost, the moves it
 # waits for, the branches it names as having come back, the losses it counts and its strict verdict
 # without the other external harness checks.
 test-chaos-moved-branch:
     exec bash scripts/chaos/tests/moved-branch-self-test.sh
+
+# Run the missed-move option checks, its record generator, the parts it gives the nodes, the moves it
+# waits for, the cuts it makes and the order in which it ends them, its expected results and its
+# strict verdict without the other external harness checks.
+test-chaos-missed-move:
+    exec bash scripts/chaos/tests/missed-move-self-test.sh
+
+# Run the missed-inherited-move option checks, its record generator, when it takes a step for
+# confirmed, what it waits for during the outage, its expected results and its strict verdict without
+# the other external harness checks.
+test-chaos-missed-inherited-move:
+    exec bash scripts/chaos/tests/missed-inherited-move-self-test.sh
 
 # Run the controls of a run's own name server, its overlay, its answers, the questions read in its
 # log and the start in which the last node comes late, without the other external harness checks.
@@ -6217,6 +6263,18 @@ test-chaos-returned-replica:
 # without the other external harness checks.
 test-chaos-restarted-replica:
     exec bash scripts/chaos/tests/restarted-replica-self-test.sh
+
+# Run the blocked-replica option checks, its record generator, expected recall derivation, node
+# role assignment, two-replica status matching and strict verdict without the other external
+# harness checks.
+test-chaos-blocked-replica:
+    exec bash scripts/chaos/tests/blocked-replica-self-test.sh
+
+# Run the stopped-owner option checks, its deployment, its record generator, the parts it gives the
+# nodes, the statements that place its graph, the reading of the stopped node's report, its expected
+# results and its strict verdict without the other external harness checks.
+test-chaos-stopped-owner:
+    exec bash scripts/chaos/tests/stopped-owner-self-test.sh
 
 # Run the replaced-state option checks, its record generator, the parts it gives the nodes, the
 # statements that place its graph and replace every state, its expected results and its strict verdict
@@ -6347,6 +6405,10 @@ test-chaos-late-switch:
 # external harness checks; rendering the overlay needs the Compose plugin but no daemon.
 test-chaos-grown-topic:
     exec bash scripts/chaos/tests/grown-topic-self-test.sh
+
+# Run the second-growth option checks, record generator, and strict verdict checks.
+test-chaos-second-growth:
+    exec bash scripts/chaos/tests/second-growth-self-test.sh
 
 # Run the twice-grown-topic option checks, its record generator, what it reads from a description of
 # the parametrizer across two growths and its strict verdict without the other external harness checks.

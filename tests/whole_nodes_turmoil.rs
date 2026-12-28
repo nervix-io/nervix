@@ -5,14 +5,20 @@
 //! - **Depends on.** The complete server composition, native client, and the Turmoil scenario driver.
 //! - **Must not know.** The internal representation of the stores the restarted node reopens.
 
+#[path = "whole_nodes_turmoil/blocked_replica.rs"]
+mod blocked_replica;
 #[path = "whole_nodes_turmoil/broken_transfer.rs"]
 mod broken_transfer;
 #[path = "whole_nodes_turmoil/credential_reload.rs"]
 mod credential_reload;
+#[path = "whole_nodes_turmoil/delayed_answer.rs"]
+mod delayed_answer;
 #[path = "whole_nodes_turmoil/guest_replica.rs"]
 mod guest_replica;
 #[path = "whole_nodes_turmoil/hostname_handover.rs"]
 mod hostname_handover;
+#[path = "whole_nodes_turmoil/memory_reading.rs"]
+mod memory_reading;
 #[path = "whole_nodes_turmoil/moved_read.rs"]
 mod moved_read;
 #[path = "common/node_detection.rs"]
@@ -75,7 +81,7 @@ use nervix_recovery::Discarded as _;
 use nervix_server::{
     ConfiguredFaultInjection, HeldDomainQuestion, LinkBreakRequest, OwnershipHandoffReleaseEvent,
     SchedulerMode,
-    application::{Application, NodeIdentity, NodeSettings, SimulationSeeds},
+    application::{Application, NodeDetection, NodeIdentity, NodeSettings, SimulationSeeds},
     capacity::{CapacitySettings, CpuDetection},
 };
 use rcgen::{
@@ -577,6 +583,24 @@ fn whole_nodes_offer_copies_again_to_a_replica_that_was_ready_while_its_owner_wa
 }
 
 #[test]
+fn whole_nodes_offer_copies_to_a_healthy_replica_while_another_replica_is_cut_off() {
+    Scenario {
+        name: "an owner keeps offering copies to a healthy replica while another replica is cut \
+               off",
+        fault_plan: "run a materialized relay on one follower with two replicas, cut only the \
+                     link between the owner and the other follower while the leader reaches both \
+                     so membership keeps every node live, write newer rows, crash the owner, and \
+                     require the healthy replica to take over with every newest row",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::BlockedReplica)
+    });
+}
+
+#[test]
 fn whole_nodes_ask_again_for_a_copy_whose_link_breaks_on_the_way() {
     Scenario {
         name: "a replica whose copy breaks off asks for it again without a new offer",
@@ -759,14 +783,31 @@ fn whole_nodes_keep_a_branch_on_another_node_until_its_delayed_removal_arrives()
     Scenario {
         name: "a materialized relay on another node follows a delayed branch removal",
         fault_plan: "hold the link between a parametrizer partition's node and the node of its \
-                     materialized relay while the partition removes an idle branch by its TTL, \
-                     then release the held messages",
+                     materialized relay for longer than an idle branch's TTL and while the \
+                     partition removes that branch by its limit, then release the held messages",
         seeds: &[41],
     }
     .check(configuration, |run| {
         Fixture::new()
             .assured("the simulation provisions node directories and certificates")
             .run(run, Check::BranchFollowing)
+    });
+}
+
+#[test]
+fn whole_nodes_keep_the_records_a_correlator_holds_across_a_partition_and_failover() {
+    Scenario {
+        name: "a correlator's replica takes over with every record the owner held",
+        fault_plan: "save a request of two branches, partition the correlator's replica, save a \
+                     second request of each, repair the link within the node unavailability \
+                     timeout, wait past the ping bound, crash the owner, then answer one request \
+                     of each branch on the promoted replica",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::WaitingRecords)
     });
 }
 
@@ -823,7 +864,7 @@ fn whole_nodes_release_a_parked_message_through_its_held_question_across_link_lo
 #[test]
 fn whole_nodes_name_the_state_no_replica_keeps_when_its_owner_is_lost() {
     Scenario {
-        name: "a failover names the records no replica keeps and continues the rows one keeps",
+        name: "a failover names the messages no replica keeps and continues what replicas keep",
         fault_plan: "crash the node that owns a reorderer and a correlator holding rows of two \
                      branches, and a junction beside them, once a replica holds a copy of what \
                      replicas keep, while the leader and the third node stay live",
@@ -916,6 +957,22 @@ fn whole_nodes_read_filtered_state_table_from_remote_owner() {
 }
 
 #[test]
+fn whole_nodes_keep_a_branch_until_the_answer_it_waits_for_arrives_from_another_node() {
+    Scenario {
+        name: "a branch's TTL counts from the delayed answer of another node",
+        fault_plan: "hold the link between the node of a branch's relay and the node that \
+                     finishes the branch's only record for longer than the branch's TTL, while \
+                     the parametrizer partition hears both, then release the held answer",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::DelayedAnswer)
+    });
+}
+
+#[test]
 fn whole_nodes_read_a_partitioned_relay_to_its_end_while_a_partition_moves() {
     for (fault, plan) in [
         (
@@ -991,6 +1048,24 @@ fn whole_nodes_end_a_called_off_delete_while_the_rows_owner_cannot_be_reached() 
     });
 }
 
+#[test]
+fn whole_nodes_never_show_a_memory_reading_for_another_run_of_its_node() {
+    Scenario {
+        name: "a memory reading is never shown for another run of the node that took it",
+        fault_plan: "crash a follower after it answered the leader's question about its memory, \
+                     while the leader still waits for the other follower and that follower still \
+                     waits for the crashed one, ask the nodes once more while it is away, restart \
+                     it, and require each answer to withhold the former run's reading and to say \
+                     why the new run has none",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::MemoryReading)
+    });
+}
+
 fn configuration(seed: u64) -> SimulationConfig {
     SimulationConfig {
         seed,
@@ -1036,11 +1111,13 @@ enum Check {
     ReplicaFreshness,
     ReturnedOwner,
     ReadyReplica,
+    BlockedReplica,
     BrokenTransfer(BrokenTransfer),
     RestartedOwnerHistory,
     FormerOwnerHistory,
     GuestReplica,
     BranchFollowing,
+    DelayedAnswer,
     SlowLink,
     CredentialReload,
     FilteredStateTable,
@@ -1048,6 +1125,7 @@ enum Check {
     CalledOffStateChange,
     Retirement(RetirementFault),
     UnreplicatedState,
+    WaitingRecords,
     RemoteWait(RemoteWaitFault),
     MovedRead(MovedReadFault),
     Listener(ListenerFault),
@@ -1055,6 +1133,7 @@ enum Check {
     Registry(RegistryFault),
     Handover(HandoverFault),
     ReplannedCommit,
+    MemoryReading,
 }
 
 /// How a follower that crashed catches up again while a read through it waits.
@@ -1384,6 +1463,7 @@ impl Fixture {
             | Check::ReplicaFreshness
             | Check::ReturnedOwner
             | Check::ReadyReplica
+            | Check::BlockedReplica
             | Check::BrokenTransfer(_)
             | Check::RestartedOwnerHistory
             | Check::FormerOwnerHistory
@@ -1391,6 +1471,7 @@ impl Fixture {
             | Check::OneWayLoss(_)
             | Check::Barrier(_)
             | Check::BranchFollowing
+            | Check::DelayedAnswer
             | Check::SlowLink
             | Check::CredentialReload
             | Check::FilteredStateTable
@@ -1398,13 +1479,15 @@ impl Fixture {
             | Check::CalledOffStateChange
             | Check::Retirement(_)
             | Check::UnreplicatedState
+            | Check::WaitingRecords
             | Check::RemoteWait(_)
             | Check::MovedRead(_)
             | Check::Listener(_)
             | Check::ClockAttachment(_)
             | Check::Registry(_)
             | Check::Handover(_)
-            | Check::ReplannedCommit => run.simulate_with_control(setup, move |simulation| {
+            | Check::ReplannedCommit
+            | Check::MemoryReading => run.simulate_with_control(setup, move |simulation| {
                 if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
                     fault.apply(simulation, &controls);
                     applied
@@ -1486,9 +1569,12 @@ impl Fixture {
                 | Check::BrokenTransfer(BrokenTransfer::ReplicaCopy)
                 | Check::RestartedOwnerHistory
                 | Check::FormerOwnerHistory
+                | Check::UnreplicatedState
+                | Check::WaitingRecords
         ) {
-            // Checkpoints are saved every second until the scenario stops them. A replica never
-            // asks its owner on its own, so it holds only what its owner offers.
+            // Each unit has one replica. Checkpoints are saved every second until the scenario
+            // stops them. A replica never asks its owner on its own, so it holds only what its
+            // owner offers.
             settings.scheduling = nervix_server::application::SchedulingSettings::resolve(Some(1))
                 .map_err(|report| io::Error::other(report.into_error()))?;
             settings.runtime = nervix_server::runtime::RuntimeSettings::resolve(
@@ -1525,17 +1611,23 @@ impl Fixture {
             )
             .map_err(|report| io::Error::other(report.into_error()))?;
         }
-        if check == Check::UnreplicatedState {
-            // Each unit has one replica, so only a state no replica keeps is lost with its owner.
-            settings.scheduling = nervix_server::application::SchedulingSettings::resolve(Some(1))
+        if check == Check::BlockedReplica {
+            // Two replicas on three nodes with 1s snapshots: cutting one owner<->replica link must
+            // never stall offers to the other healthy replica.
+            settings.scheduling = nervix_server::application::SchedulingSettings::resolve(Some(2))
                 .map_err(|report| io::Error::other(report.into_error()))?;
+            settings.runtime = nervix_server::runtime::RuntimeSettings::resolve(
+                Some(Duration::from_secs(1)),
+                None,
+            )
+            .map_err(|report| io::Error::other(report.into_error()))?;
         }
         if let Check::MovedRead(_) = check {
             // Only a partition's owner has its rows, so the node the read goes through has none.
             settings.scheduling = nervix_server::application::SchedulingSettings::resolve(Some(0))
                 .map_err(|report| io::Error::other(report.into_error()))?;
         }
-        if check == Check::BranchFollowing {
+        if matches!(check, Check::BranchFollowing | Check::DelayedAnswer) {
             settings.runtime.data_plane = nervix_models::DataPlaneSettings::resolve(
                 nervix_models::DataPlaneSettingOverrides {
                     branch_expiration_scan: Some(FOLLOWING_SCAN),
@@ -1569,10 +1661,12 @@ impl Fixture {
             )
             .assured("the long retry interval is a valid node capability");
         }
+        let host_memory = memory_reading::server_memory(&identity.temp_dir, first_start);
         Ok(Application::builder()
             .identity(identity)
-            .detection(node_detection::detection_double(&BTreeMap::new())?)
+            .detection(NodeDetection::Supplied(node_detection::cpu_only_host()?))
             .cpu_detection(CpuDetection::Resolved(NonZeroU64::new(2)))
+            .host_memory(host_memory)
             .fault_injection(fault)
             .settings(settings)
             .build())
@@ -1693,6 +1787,15 @@ async fn exercise(
             )
             .await;
         }
+        Check::BlockedReplica => {
+            return blocked_replica::blocked_replica_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &leader,
+            )
+            .await;
+        }
         Check::BrokenTransfer(BrokenTransfer::ReplicaCopy) => {
             return broken_transfer::broken_copy_plan(
                 trace,
@@ -1750,6 +1853,10 @@ async fn exercise(
         Check::BranchFollowing => {
             return branch_following_plan(trace, [&first, &second, &third], &faults, &leader).await;
         }
+        Check::DelayedAnswer => {
+            let sessions = [&first, &second, &third];
+            return delayed_answer::delayed_answer_plan(trace, sessions, &faults, &leader).await;
+        }
         Check::SlowLink => {
             return slow_link_plan(trace, [&first, &second, &third], &faults, &leader).await;
         }
@@ -1793,6 +1900,9 @@ async fn exercise(
         Check::UnreplicatedState => {
             return unreplicated_state_plan(trace, [&first, &second, &third], &faults, &leader)
                 .await;
+        }
+        Check::WaitingRecords => {
+            return waiting_records_plan(trace, [&first, &second, &third], &faults, &leader).await;
         }
         Check::RemoteWait(fault) => {
             return required_wait::remote_wait_plan(
@@ -1852,6 +1962,16 @@ async fn exercise(
                 faults,
                 pauses,
                 leader,
+            )
+            .await;
+        }
+        Check::MemoryReading => {
+            return memory_reading::memory_reading_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &pauses,
+                &leader,
             )
             .await;
         }
@@ -3689,19 +3809,23 @@ async fn resource_fault_plan(
     Ok(())
 }
 
-/// How often each node's parametrizer partitions scan for expired branches in the branch following
-/// check, so the partition removes an idle branch soon after its TTL.
+/// How often each node's parametrizer partitions scan for expired branches in the checks of a
+/// branch's removal, so the partition removes an idle branch soon after its TTL.
 const FOLLOWING_SCAN: Duration = Duration::from_millis(100);
 /// The parametrizer's TTL in `FOLLOWING_GRAPH`: long enough for the observer to hold the link
-/// before the partition removes the branch.
+/// before the branch is idle for that long.
 const FOLLOWING_TTL: Duration = Duration::from_secs(5);
-/// How long after the TTL the observer gives the partition to remove the branch.
+/// How long the observer watches for a removal that must not come, after the TTL and again after
+/// the partition's decision.
 const FOLLOWING_MARGIN: Duration = Duration::from_secs(3);
+/// The tenants that fill `FOLLOWING_GRAPH`'s limit of four branches beside an older one.
+const FOLLOWING_NEWER_TENANTS: [&str; 3] = ["beta", "gamma", "delta"];
 
 /// A parametrizer partition prefers the node that owns most of the relay partitions carrying its
 /// keys. Two relays required on the partition's node draw it there, and the materialized relay is
 /// required on another node, so that relay follows the partition's decisions across the link the
-/// check holds. `{owner}` and `{follower}` are the two nodes that do not lead.
+/// check holds. `anchor_in` and its relay run beside the partition, so what enters there needs
+/// nothing of that link. `{owner}` and `{follower}` are the two nodes that do not lead.
 const FOLLOWING_GRAPH: &str = "
     CREATE SCHEMA tenant_event ( tenant STRING, value I64 );
     CREATE SCHEMA tenant_branch ( tenant STRING );
@@ -3715,16 +3839,23 @@ const FOLLOWING_GRAPH: &str = "
         ON QUIESCE SUSPEND TIMESTAMP NOW
         TO tenant_state INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+    CREATE CLIENT PRODUCER INGESTOR anchor_in FROM SCHEMA tenant_event
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO owner_anchor INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
     CREATE PLACEMENT state_on_follower FOR tenant_state
         REQUIRE NODES WHERE node.name = '{follower}';
-    CREATE PLACEMENT anchors_on_owner FOR owner_anchor, second_owner_anchor
+    CREATE PLACEMENT anchors_on_owner FOR anchor_in, owner_anchor, second_owner_anchor
         REQUIRE NODES WHERE node.name = '{owner}';
 ";
 
-/// The partition on one node removes an idle branch by its TTL while every message between that
-/// node and the node of its materialized relay is held. The relay's node keeps the branch and its
-/// row until the removal reaches it, because it decides nothing about a branch itself, and deletes
-/// the row once the held messages arrive.
+/// A partition has as many branches as its limit allows when every message between its node and the
+/// node of its materialized relay is held. It cannot hear what that node still has of an idle
+/// branch, so it keeps the branch past its TTL. Its limit it applies alone: one more branch pushes
+/// the oldest one out. The relay's node keeps that branch and its row until the removal reaches it,
+/// because it decides nothing about a branch itself, and deletes the row once the held messages
+/// arrive.
 async fn branch_following_plan(
     trace: SemanticTrace,
     sessions: [&Client; 3],
@@ -3761,21 +3892,49 @@ async fn branch_following_plan(
     command(leader_session, "COMMIT;").await?;
     command(leader_session, "START;").await?;
     publish_tenant(leader_session, "acme", 1).await?;
+    for tenant in FOLLOWING_NEWER_TENANTS {
+        consume_budget().await;
+        publish_tenant_to(owner_session, "anchor_in", tenant, 1).await?;
+    }
     request(faults, Fault::Hold(owner, follower)).await?;
     let held_at = Instant::now();
     trace.record(
         "observer",
         format!(
-            "acme's row was acknowledged; every message between {owner} and {follower} is held"
+            "acme's row and three newer branches' were acknowledged; every message between \
+             {owner} and {follower} is held"
         ),
     );
     wait_for_tenant_row(follower_session, follower, "acme", true).await?;
-    wait_for_existence(owner_session, "owner_anchor", "acme", "not exists").await?;
+    sleep_until(held_at + FOLLOWING_TTL + FOLLOWING_MARGIN).await;
+    let described = command(
+        owner_session,
+        "DESCRIBE RELAY owner_anchor WHERE (tenant = 'acme');",
+    )
+    .await?;
+    if branch_existence(&described.message) != Some("exists") {
+        return Err(io::Error::other(format!(
+            "the partition on {owner} ended acme without hearing what {follower} has of it: '{}'",
+            described.message
+        )));
+    }
     trace.record(
         "observer",
-        format!("the partition on {owner} removed acme after its TTL"),
+        format!("the partition on {owner}, which cannot hear {follower}, kept acme past its TTL"),
     );
-    sleep_until(held_at + FOLLOWING_TTL + FOLLOWING_MARGIN).await;
+    // The partition tells every follower of a new branch before it answers for it, so this
+    // producer hears of its row only after the release.
+    let producer = owner_session.clone();
+    let placing = AbortOnDropHandle::new(spawn(async move {
+        publish_tenant_to(&producer, "anchor_in", "epsilon", 1).await
+    }));
+    wait_for_existence(owner_session, "owner_anchor", "acme", "not exists").await?;
+    let removed_at = Instant::now();
+    trace.record(
+        "observer",
+        format!("the partition on {owner} removed acme by its limit"),
+    );
+    sleep_until(removed_at + FOLLOWING_MARGIN).await;
     if !tenant_row_held(follower_session, follower, "acme").await? {
         return Err(io::Error::other(format!(
             "{follower} deleted acme's row before the partition's removal could reach it"
@@ -3803,6 +3962,10 @@ async fn branch_following_plan(
         "observer",
         format!("{follower} deleted acme's row once the held removal arrived"),
     );
+    timeout(READY, placing)
+        .await
+        .map_err(|_| io::Error::other("the branch that pushed acme out was never answered for"))?
+        .map_err(io::Error::other)??;
     Ok(())
 }
 
@@ -4061,6 +4224,9 @@ const HOLDING_GRAPH: &str = "
     CREATE RELAY ordered SCHEMA tenant_event PARAMETRIZED BY by_tenant;
     CREATE RELAY paired SCHEMA tenant_event PARAMETRIZED BY by_tenant;
     CREATE RELAY routed SCHEMA tenant_event PARAMETRIZED BY by_tenant;
+    CREATE RELAY rates SCHEMA tenant_event PARAMETRIZED BY by_tenant
+        WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+    CREATE RELAY rated SCHEMA tenant_event PARAMETRIZED BY by_tenant;
     CREATE CLIENT PRODUCER INGESTOR tenant_in FROM SCHEMA tenant_event
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
@@ -4076,21 +4242,26 @@ const HOLDING_GRAPH: &str = "
         TO paired SET tenant = left.tenant, value = left.value FLUSH IMMEDIATE;
     CREATE JUNCTION route FROM incoming PARAMETRIZED BY by_tenant
         TO routed INHERIT ALL FLUSH IMMEDIATE;
+    CREATE JUNCTION await_rate FROM incoming DETACHED PARAMETRIZED BY by_tenant
+        USING MATERIALIZED STATE rates REQUIRED WAIT
+        TO rated SET tenant = input.tenant, value = relay_state.rates.value FLUSH IMMEDIATE;
 ";
 
 /// The graph nodes of [`HOLDING_GRAPH`] the plan moves onto the node it loses, each as its
 /// `RELOCATE` names its kind and as `SHOW CLUSTER STATUS` does.
-const HOLDING_NODES: [(&str, &str, &str); 3] = [
+const HOLDING_NODES: [(&str, &str, &str); 4] = [
     ("REORDERER", "reorderer", "held"),
     ("CORRELATOR", "correlator", "pairs"),
     ("JUNCTION", "junction", "route"),
+    ("JUNCTION", "junction", "await_rate"),
 ];
 
-/// Loses the node that owns a reorderer, a correlator and a junction while the first two hold rows
-/// of two branches, once a replica holds a copy of every state replicas keep. The leader's status
-/// names the correlator's records, which no replica keeps, as the one state the failover reset, and
-/// names no reset for the reorderer and the junction. The nodes that took them over then hold every
-/// row of the reorderer and no record of the correlator.
+/// Loses the node that owns a reorderer, a correlator and two junctions while the first two hold rows
+/// of two branches, once a replica holds a copy of every state replicas keep. Another junction there
+/// makes the same rows wait for a materialized record that never comes. The leader's status names
+/// those waiting messages, which no replica keeps, as the one state the failover reset, and names no
+/// reset for the other three nodes. The nodes that took them over then hold every row of the
+/// reorderer and every record of the correlator.
 async fn unreplicated_state_plan(
     trace: SemanticTrace,
     sessions: [&Client; 3],
@@ -4139,15 +4310,22 @@ async fn unreplicated_state_plan(
         "observer",
         format!("the reorderer and the correlator on {owner} hold the rows of acme and beta"),
     );
-    // A changed state reaches its replica once a second, so each replica holds the last copy.
+    // A changed state reaches its replica once a second, and so does each unit's list of branches.
+    // A junction's branches publish no state, so its list goes out with the lifecycle snapshot
+    // alone, and a unit that already ran on the owner moved nothing there either.
     sleep(Duration::from_secs(5)).await;
     request(faults, Fault::Crash(owner)).await?;
     trace.record("observer", format!("crashed {owner}"));
     let transition = format!("transition_from={owner}");
-    let resets_by_node: [(&str, &str, &[&str]); 3] = [
+    let resets_by_node: [(&str, &str, &[&str]); 4] = [
         ("reorderer", "held", &[]),
-        ("correlator", "pairs", &["correlator_records:no_replica"]),
+        ("correlator", "pairs", &[]),
         ("junction", "route", &[]),
+        (
+            "junction",
+            "await_rate",
+            &["required_wait_messages:no_replica"],
+        ),
     ];
     for (kind, name, expected) in resets_by_node {
         let line = wait_for_status_line(
@@ -4168,14 +4346,158 @@ async fn unreplicated_state_plan(
     }
     trace.record(
         "observer",
-        "the failover reset the correlator's records and nothing of the reorderer and the junction",
+        "the failover reset the messages that waited for a materialized record and nothing else",
     );
     wait_for_held_rows(leader_session, "REORDERER held", "pending", 4).await?;
-    wait_for_held_rows(leader_session, "CORRELATOR pairs", "left", 0).await?;
+    wait_for_held_rows(leader_session, "CORRELATOR pairs", "left", 4).await?;
     trace.record(
         "observer",
-        "the nodes that took over hold every row of the reorderer and no record of the correlator",
+        "the nodes that took over hold every row of the reorderer and record of the correlator",
     );
+    Ok(())
+}
+
+/// A correlator that holds each request until its answer arrives. It is detached, so a producer's
+/// batch ends once the correlator holds its rows, and nothing sends a held request again. The rule
+/// places every graph node on `{owner}`, so the correlator's input and output need no other node.
+const WAITING_GRAPH: &str = "
+    CREATE SCHEMA tenant_event ( tenant STRING, value I64 );
+    CREATE SCHEMA tenant_branch ( tenant STRING );
+    CREATE SCHEMA value_key ( value I64 );
+    CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 1h MAX BRANCHES 16 EVICT LRU;
+    CREATE RELAY requests SCHEMA tenant_event PARAMETRIZED BY by_tenant;
+    CREATE RELAY answers SCHEMA tenant_event PARAMETRIZED BY by_tenant;
+    CREATE RELAY paired SCHEMA tenant_event PARAMETRIZED BY by_tenant;
+    CREATE CLIENT PRODUCER INGESTOR tenant_in FROM SCHEMA tenant_event
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO requests INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+    CREATE CLIENT PRODUCER INGESTOR answer_in FROM SCHEMA tenant_event
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO answers INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+    CREATE CORRELATOR pairs LEFT FROM requests RIGHT FROM answers DETACHED
+        CORRELATE BY SCHEMA value_key LEFT INHERIT value RIGHT INHERIT value
+        MATCH EARLIEST MAX TIME 1h
+        ON CORRELATION TIMEOUT DROP, DROP PARAMETRIZED BY by_tenant
+        TO paired SET tenant = left.tenant, value = left.value FLUSH IMMEDIATE;
+    CREATE PLACEMENT beside_the_correlator DOMAIN WIDE
+        PREFER NODES WHERE node.name = '{owner}';
+";
+
+/// Cuts a correlator's replica off while the owner saves two more of the requests it holds for two
+/// branches, repairs the link and then loses the owner. The replica takes over with every request
+/// the owner held, and an answer that arrives only then still pairs, in its own branch.
+async fn waiting_records_plan(
+    trace: SemanticTrace,
+    sessions: [&Client; 3],
+    faults: &mpsc::Sender<FaultRequest>,
+    leader: &ClusterNodeName,
+) -> io::Result<()> {
+    let mut others = NODES.into_iter().filter(|name| *name != leader.as_str());
+    let (Some(owner), Some(replica), None) = (others.next(), others.next(), others.next()) else {
+        return Err(io::Error::other(format!(
+            "the leader {leader} is not one of the three simulated nodes"
+        )));
+    };
+    let leader_session = sessions[NODES
+        .into_iter()
+        .position(|name| name == leader.as_str())
+        .assured("the leader is one of the simulated nodes")];
+    // The leader takes no unit, so every unit's replica runs on the one node that is left, and the
+    // node that decides the failover is neither the owner nor the replica.
+    command(leader_session, &format!("CORDON NODE {leader};")).await?;
+    command(leader_session, "CREATE UNPACED DOMAIN replay_domain;").await?;
+    leader_session.set_domain(Some(domain())).await;
+    command(leader_session, "BEGIN;").await?;
+    command(leader_session, &WAITING_GRAPH.replace("{owner}", owner)).await?;
+    command(leader_session, "COMMIT;").await?;
+    command(leader_session, "START;").await?;
+    let owned = format!("owner={owner}");
+    let copied = format!("replicas={replica}");
+    let kept_apart = format!("on {owner} with its replica on {replica}");
+    wait_for_status_line(
+        leader_session,
+        "correlator",
+        "pairs",
+        &kept_apart,
+        |fields| fields.contains(&owned.as_str()) && fields.contains(&copied.as_str()),
+    )
+    .await?;
+    for tenant in ["acme", "beta"] {
+        publish_tenant(leader_session, tenant, 1).await?;
+    }
+    wait_for_held_rows(leader_session, "CORRELATOR pairs", "left", 2).await?;
+    trace.record(
+        "observer",
+        format!("the correlator {kept_apart} holds a request of acme and one of beta"),
+    );
+    // A one-second save takes the first requests and names both branches to the replica.
+    sleep(Duration::from_secs(3)).await;
+    request(faults, Fault::Partition(replica)).await?;
+    for tenant in ["acme", "beta"] {
+        publish_tenant(leader_session, tenant, 2).await?;
+    }
+    wait_for_held_rows(leader_session, "CORRELATOR pairs", "left", 4).await?;
+    // A save makes a revision only when the records changed, so no later save offers these again.
+    // The link is repaired well within the node unavailability timeout, so membership keeps the
+    // replica.
+    sleep(Duration::from_secs(3)).await;
+    trace.record(
+        "observer",
+        format!("saved a second request of each branch while {replica} was cut off"),
+    );
+    request(faults, Fault::Repair(replica)).await?;
+    // Pings find the connection the partition broke within one ping interval and timeout, 5 s and
+    // 2.5 s at the 10 s node unavailability timeout. The owner then offers its copies again over a
+    // new connection, well under the rest.
+    sleep(Duration::from_secs(15)).await;
+    wait_for_status_line(
+        leader_session,
+        "correlator",
+        "pairs",
+        &kept_apart,
+        |fields| fields.contains(&owned.as_str()) && fields.contains(&copied.as_str()),
+    )
+    .await?;
+    request(faults, Fault::Crash(owner)).await?;
+    trace.record("observer", format!("crashed {owner}"));
+    let promoted = format!("owner={replica}");
+    let transition = format!("transition_from={owner}");
+    let line = wait_for_status_line(
+        leader_session,
+        "correlator",
+        "pairs",
+        &format!("taken over from {owner} by {replica}"),
+        |fields| fields.contains(&promoted.as_str()) && fields.contains(&transition.as_str()),
+    )
+    .await?;
+    let fields = line.split_whitespace().collect::<Vec<_>>();
+    let lost = status_resets(&fields)
+        .into_iter()
+        .filter(|reset| {
+            reset.starts_with("correlator_records:") || reset.starts_with("branch_lifecycle:")
+        })
+        .collect::<Vec<_>>();
+    if !lost.is_empty() {
+        return Err(io::Error::other(format!(
+            "the failover lost what the correlator's replica keeps: {lost:?}"
+        )));
+    }
+    wait_for_held_rows(leader_session, "CORRELATOR pairs", "left", 4).await?;
+    trace.record(
+        "observer",
+        format!("{replica} took over with every request of both branches"),
+    );
+    // One answer meets a request saved before the partition, the other one saved during it.
+    for (tenant, value) in [("acme", 1), ("beta", 2)] {
+        publish_tenant_to(leader_session, "answer_in", tenant, value).await?;
+    }
+    wait_for_held_rows(leader_session, "CORRELATOR pairs", "left", 2).await?;
+    wait_for_held_rows(leader_session, "CORRELATOR pairs", "right", 0).await?;
+    trace.record("observer", "an answer of each branch met its request");
     Ok(())
 }
 
@@ -4249,6 +4571,17 @@ async fn wait_for_held_rows(client: &Client, node: &str, table: &str, rows: u64)
 }
 
 async fn publish_tenant(client: &Client, tenant: &str, value: i64) -> io::Result<()> {
+    publish_tenant_to(client, "tenant_in", tenant, value).await
+}
+
+/// Sends one row of `tenant` through the client producer ingestor `ingestor` and waits until its
+/// batch completes.
+async fn publish_tenant_to(
+    client: &Client,
+    ingestor: &str,
+    tenant: &str,
+    value: i64,
+) -> io::Result<()> {
     let limits = ClientProducerLimits {
         batches: NonZeroU32::MIN,
         bytes: NonZeroU64::new(65_536).assured("the test permits one small Arrow batch"),
@@ -4263,7 +4596,7 @@ async fn publish_tenant(client: &Client, tenant: &str, value: i64) -> io::Result
         field("tenant", ParseAsType::String),
         field("value", ParseAsType::I64),
     ];
-    let name = "tenant_in"
+    let name = ingestor
         .parse()
         .assured("the fixture ingestor name is valid");
     let producer = client

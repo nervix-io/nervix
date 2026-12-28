@@ -30,7 +30,7 @@ use nervix_interconnect::{
     PartitionClaimSubject, PartitionKeyLocation, PartitionTransitionAnswer,
     PartitionTransitionRequest,
 };
-use nervix_models::{DomainName, NodeRef, PartitionEpochNumber, Unit};
+use nervix_models::{DomainName, InheritedCopyStanding, NodeRef, PartitionEpochNumber, Unit};
 
 use super::{
     super::{
@@ -108,10 +108,15 @@ impl Runtime {
         key: &BranchKey,
     ) -> error_stack::Result<Option<LocatedKey>, PartitionClaimError> {
         /// How new a unit's copy is. The unit where the key belongs has the newest one.
+        /// Within one epoch, copies rank by standing (`Claimed > Begun > Retained`), so a third
+        /// partition after two topic growths always continues from the new-partitioning branch of
+        /// the first growth. `unit` provides a total order so lookup never stalls on a tie.
         #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
         struct CopyAge {
             current: bool,
             epoch: Option<PartitionEpochNumber>,
+            standing: InheritedCopyStanding,
+            unit: Unit,
         }
         #[derive(Clone, Copy)]
         struct Candidate {
@@ -145,23 +150,17 @@ impl Runtime {
                     age: CopyAge {
                         current: !transition.current.is_inherited() && peer == transition.unit,
                         epoch: location.origin.map(|origin| origin.epoch),
+                        standing: location.standing,
+                        unit: peer,
                     },
                 });
             }
         }
         candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.age));
-        let mut candidates = candidates.into_iter().peekable();
+        let mut candidates = candidates.into_iter();
         let Some(newest) = candidates.next() else {
             return Ok(None);
         };
-        if let Some(next) = candidates.peek()
-            && next.age == newest.age
-        {
-            return Err(Report::new(PartitionClaimError::AmbiguousHolders {
-                entity: entity.clone(),
-                fingerprint: key.fingerprint(),
-            }));
-        }
         let mut outdated: Vec<Unit> = candidates.map(|older| older.unit).collect();
         if !outdated.is_empty()
             && entity.kind != nervix_models::ModelKind::Parametrizer
@@ -195,10 +194,31 @@ impl Runtime {
         if !self.goes_on(domain, transition, key, branch) {
             return Ok(None);
         }
-        let mut newest: Option<(Unit, Option<PartitionEpochNumber>, bool)> = None;
-        let mut uncertain = None;
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        struct CopyAge {
+            epoch: Option<PartitionEpochNumber>,
+            standing: InheritedCopyStanding,
+            unit: Unit,
+        }
+        let peers = self.scheduled_partition_units(domain, entity, transition)?;
+        let admission = || PartitionClaimError::LookupAdmission {
+            entity: entity.clone(),
+        };
+        let bytes = peers
+            .len()
+            .checked_mul(std::mem::size_of::<(Unit, CopyAge)>())
+            .ok_or_else(|| Report::new(admission()))?;
+        let bytes = u64::try_from(bytes).change_context_lazy(admission)?;
+        let _memory = self
+            .inner
+            .executor
+            .reserve(nervix_execution::MemoryClass::Bulk, bytes.max(1))
+            .await
+            .change_context_lazy(admission)?;
+        let mut candidates: Vec<(Unit, CopyAge)> = Vec::new();
+        let mut uncertain: Option<CopyAge> = None;
         let mut holder = transition.clone();
-        for peer in self.scheduled_partition_units(domain, entity, transition)? {
+        for peer in peers {
             nervix_primitives::task::consume_budget().await;
             let Some(location) = self
                 .locate_copy_at(domain, entity, transition, key, peer)
@@ -206,7 +226,11 @@ impl Runtime {
             else {
                 continue;
             };
-            let age = location.origin.map(|origin| origin.epoch);
+            let age = CopyAge {
+                epoch: location.origin.map(|origin| origin.epoch),
+                standing: location.standing,
+                unit: peer,
+            };
             holder.unit = peer;
             let copy = HeldCopy::of_origin(location.origin, transition.epoch);
             match self.copy_home(domain, &holder, key, copy) {
@@ -218,26 +242,22 @@ impl Runtime {
                     continue;
                 }
             }
-            match &mut newest {
-                Some((_, latest, tied)) if age == *latest => *tied = true,
-                Some((_, latest, _)) if age < *latest => {}
-                _ => newest = Some((peer, age, false)),
-            }
+            candidates.push((peer, age));
         }
-        let Some((holder, age, tied)) = newest else {
+        candidates.sort_by_key(|(_, age)| std::cmp::Reverse(*age));
+        let mut candidates = candidates.into_iter();
+        let Some((holder, age)) = candidates.next() else {
             return Ok(None);
         };
-        if tied {
-            return Err(Report::new(PartitionClaimError::AmbiguousHolders {
-                entity: entity.clone(),
-                fingerprint: key.fingerprint(),
-            }));
-        }
-        if uncertain >= Some(age) {
+        if uncertain.is_some_and(|uncertain| uncertain >= age) {
             return Ok(None);
         }
-        // The other holders keep their copies and can offer them separately.
-        Ok(Some(LocatedKey::only_in(holder)))
+        // Only copies whose tables placed them with this branch enter `outdated`; holders of other
+        // branches keep their copies and can offer them separately.
+        Ok(Some(LocatedKey {
+            holder,
+            outdated: candidates.map(|(unit, _)| unit).collect(),
+        }))
     }
 
     /// Asks one scheduled unit whether it has a row or processor state for this key.
@@ -325,49 +345,71 @@ impl Runtime {
         };
         for peer in peers {
             nervix_primitives::task::consume_budget().await;
-            let mut after = None;
-            loop {
-                nervix_primitives::task::consume_budget().await;
-                let request = PartitionTransitionRequest::CatalogShard {
-                    subject: PartitionClaimSubject {
-                        domain: domain.clone(),
-                        entity: entity.clone(),
-                        epoch: transition.epoch,
-                        holder: peer,
-                        claimant: transition.unit,
-                    },
-                    after,
-                };
-                let kind = ClaimRequestKind::reading(entity);
-                let answer = self.send_partition_request(request, kind).await?;
-                let PartitionTransitionAnswer::CatalogShard(shard) = answer else {
-                    return Err(Report::new(PartitionClaimError::UnexpectedAnswer {
-                        entity: entity.clone(),
-                        unit: peer,
-                    }));
-                };
-                for listed in shard.keys {
-                    let key = BranchKey::from_remote_key(listed.key).change_context_lazy(|| {
-                        PartitionClaimError::CatalogKey {
-                            entity: entity.clone(),
-                            unit: peer,
-                        }
-                    })?;
-                    let Some(key) = key else {
-                        return Err(Report::new(PartitionClaimError::CatalogKey {
-                            entity: entity.clone(),
-                            unit: peer,
-                        }));
-                    };
-                    catalog.insert(listed.fingerprint, CatalogedKey { key, holder: peer });
-                }
-                match shard.next {
-                    Some(next) => after = Some(next),
-                    None => break,
-                }
-            }
+            self.read_catalog_of(domain, entity, transition, peer, &mut catalog)
+                .await?;
         }
         Ok(catalog)
+    }
+
+    /// Adds to `catalog` every key that the unit `holder` of `entity` holds and the current count
+    /// places in `transition`'s unit.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a unit reads the catalog of another one once per transition, and again only \
+                      after a failed read or once the other one may have started again"
+        )
+    )]
+    pub(in crate::runtime) async fn read_catalog_of(
+        &self,
+        domain: &DomainName,
+        entity: &NodeRef,
+        transition: &UnitPartitionTransition,
+        holder: Unit,
+        catalog: &mut ReadCatalog,
+    ) -> error_stack::Result<(), PartitionClaimError> {
+        let mut after = None;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let request = PartitionTransitionRequest::CatalogShard {
+                subject: PartitionClaimSubject {
+                    domain: domain.clone(),
+                    entity: entity.clone(),
+                    epoch: transition.epoch,
+                    holder,
+                    claimant: transition.unit,
+                },
+                after,
+            };
+            let kind = ClaimRequestKind::reading(entity);
+            let answer = self.send_partition_request(request, kind).await?;
+            let PartitionTransitionAnswer::CatalogShard(shard) = answer else {
+                return Err(Report::new(PartitionClaimError::UnexpectedAnswer {
+                    entity: entity.clone(),
+                    unit: holder,
+                }));
+            };
+            for listed in shard.keys {
+                let key = BranchKey::from_remote_key(listed.key).change_context_lazy(|| {
+                    PartitionClaimError::CatalogKey {
+                        entity: entity.clone(),
+                        unit: holder,
+                    }
+                })?;
+                let Some(key) = key else {
+                    return Err(Report::new(PartitionClaimError::CatalogKey {
+                        entity: entity.clone(),
+                        unit: holder,
+                    }));
+                };
+                catalog.insert(listed.fingerprint, CatalogedKey { key, holder });
+            }
+            match shard.next {
+                Some(next) => after = Some(next),
+                None => return Ok(()),
+            }
+        }
     }
 }
 

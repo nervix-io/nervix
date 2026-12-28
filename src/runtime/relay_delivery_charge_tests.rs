@@ -71,6 +71,7 @@ pub(in crate::runtime) fn fixture_payload(
             domain: named("default"),
             relay: named("orders"),
             unit: Unit::SINGLE,
+            branch: None,
             key: nervix_models::RemoteBranchKey::Unparametrized,
             batch_ipc: encoded.batch_ipc,
             metadata: RecordMetadataColumns::from_nanos(nanos.clone(), nanos).to_remote(),

@@ -32,7 +32,7 @@ Usage:
   just chaos run node-file-failure --image IMAGE [--records N]
   just chaos run endpoints --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N]
   just chaos run binding-endpoints --image IMAGE --binding-image IMAGE [--nodes 1|3] [--fault FAULT]
-  just chaos run lifetimes --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N]
+  just chaos run lifetimes --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N] [--fill-data]
   just chaos run domain-time --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N]
   just chaos run graceful-stop --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-intake --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -43,6 +43,7 @@ Usage:
       [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run key-failures --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run correlator-comparison --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run correlator-takeover --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run inferencer-errors --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run state-defaults --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run slow-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -50,11 +51,16 @@ Usage:
   just chaos run cbor-decimal --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run window-terminal --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run returning-branch --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run drained-expiry --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-branch --image IMAGE [--nodes 1|3]
       [--fault cluster-restart|holder-crash|claimant-loss] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run missed-move --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run missed-inherited-move --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run replaced-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run returned-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run restarted-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run blocked-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run stopped-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run replaced-state --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run wasm-replica-loss --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run wasm-reset-owner-loss --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -78,6 +84,7 @@ Usage:
   just chaos run new-keys --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run late-switch --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run grown-topic --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run second-growth --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run twice-grown-topic --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run grown-timers --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run restarted-partition --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -123,6 +130,7 @@ Run `just chaos run database-failure --help` for the symptoms an expected failur
 Run `just chaos run mixed-instability --help` for seeded plans, quorum policies and coverage.
 Run `just chaos run graceful-stop --help` for the symptoms an expected failure can name.
 Run `just chaos run stopped-intake --help` for the symptoms an expected failure can name.
+Run `just chaos run drained-expiry --help` for the symptoms an expected failure can name.
 Run `just chaos run stopped-poll --help` for the symptoms an expected failure can name.
 Run `just chaos run key-failures --help` for the symptoms an expected failure can name.
 Run `just chaos run credential-renewal --help` for the symptoms an expected failure can name.
@@ -185,7 +193,8 @@ cluster-restart  Every node SIGKILLed and started from its own volume
                  topologies: one-node (--nodes 1), three-node (--nodes 3, default)
 capability-roll  Every node gracefully restarted in turn, leader first, with a lower interconnect
                  relay receive bound, so for a while its peers honour different claims of one
-                 negotiated bound, judged by an exact ledger (three-node)
+                 negotiated bound, judged by an exact ledger. The memory every node shows of
+                 every other is judged against the kernel's figures of its container (three-node)
 parameter-return  A follower stopped while ALTER CLUSTER SET commits a parameter change, refused when
                   it names the parameter as its own setting, then returning to run the committed
                   record it takes from the live cluster, never its stale log (three-node)
@@ -242,6 +251,8 @@ lifetimes  Interleaved branches through a junction that waits for materialized s
            force-flushed by an alteration; an emitter recovering from a missing topic; then one fault
            faults: none (default), owner-crash, owner-partition, cluster-restart
            topologies: one-node (--nodes 1: none, cluster-restart), three-node (--nodes 3, default)
+           --fill-data with --fault owner-crash also fills the node of the ingestors before the
+           crash and holds it full through it: its sources wait for room, then read on
 domain-time  A paced domain's clock, authority and logical deadlines followed by independent
              observers through faults of every voter in turn
              faults: none (default), voter-crash, voter-pause, voter-partition, voter-stop,
@@ -285,6 +296,12 @@ correlator-comparison  Burst loads of orders from an acknowledged and an unackno
                        acknowledgement, no error event but the reported key failures, and one
                        reported EVALUATION error for each payment whose key fails
                        topologies: one-node (--nodes 1), three-node (--nodes 3, default)
+correlator-takeover  Orders from an acknowledged and an unacknowledged Kafka source waiting in a
+                     correlator whose owner is killed, paid once another node holds the correlator,
+                     and unpaid orders that wait for their timeout action, judged strictly: every
+                     order meets its payment exactly once, every unpaid order is forwarded exactly
+                     once, and a second payment meets only an order its source sent again
+                     topologies: one-node (--nodes 1), three-node (--nodes 3, default)
 window-result  A failed window calculation beside a good result, with exact output ledgers
                and source replay checks for acknowledged and unacknowledged Kafka input (three-node)
 cbor-decimal   A CBOR payment and its float readings cross a Kafka relay unchanged
@@ -306,12 +323,24 @@ window-terminal  Burst loads from an acknowledged and an unacknowledged Kafka so
 returning-branch  A window branch that returns after its key's former branch ended, and a crash of
                   every node that leaves a list of branches older than the returning branch's saved
                   window, judged by an exact result ledger (one-node, three-node by default)
+drained-expiry  Branches whose TTL passes several times while they still hold records of burst loads
+                from an acknowledged and an unacknowledged Kafka source: in buffers, in a
+                collector, in a reorderer, on REQUIRED WAIT and at emitters whose destination is
+                down. Judged strictly: every record exactly once, no negative acknowledgement, no
+                error event, and every branch expires one TTL after its last record was answered,
+                never earlier (three-node)
 moved-branch  Branches that a partition count change moves to new partitions, and a crash of every
               node, after which the last of three starts late, or of the former partitions' node
               alone, before the partitions' next regular save, or the loss of a new partition's
               node and its volume before that partition told its replica of the branch by itself,
               judged by an exact result ledger, by the branches every partition says it holds and by
               the nodes a leader gave up without cause (one-node, three-node by default)
+missed-move  Branches that a partition count change moves while the node that keeps their windows is
+             cut off from the cluster, and that node's return, judged by an exact result ledger
+             (three-node)
+missed-inherited-move  Branches that their producer writes to other partitions once their Kafka topic
+                       has grown, while the node that keeps their windows is cut off from the
+                       cluster, and that node's return, judged by exact result ledgers (three-node)
 replaced-owner  A window whose node is paused until another one replaces it, which returns as the
                 replica of its successor and takes over again once that one is lost, judged by an
                 exact result ledger (three-node)
@@ -322,6 +351,12 @@ restarted-replica  A replica that starts without a link to the leader, tells the
                    and of a source's position that it can't take their copies yet, and is
                    restarted before it can take that back, and the loss of the owner after that,
                    judged by exact ledgers of the window and of the source (three-node)
+blocked-replica  A materialized relay with two replicas whose link to one replica is cut while the
+                 other replica still reaches both, followed by new rows and SIGKILL of the owner,
+                 judged strictly on the newest row recalled after failover (three-node)
+stopped-owner  A graceful stop of the node that runs a window and a placement group, whose copies
+               another node keeps, while readings go on arriving, judged by what the node reported
+               of its moves and by an exact result ledger (three-node)
 replaced-state  A window whose readings get a field and lose it again while the domain runs, a
                 deduplicator that gets another key, an inferencer bound to another version of its
                 model and a guest whose state is reset, whose node is killed after that, so their
@@ -408,6 +443,11 @@ grown-topic  A Kafka topic that gets more partitions, and then the orders of 64 
              former and their new partition side by side, judged strictly: Nervix still remembers the
              first order and the row of every customer, every new order is delivered exactly once and
              the change of the partition count ends (one-node, three-node by default)
+second-growth  A Kafka topic that grows twice (4 -> 8 -> 12) while 64 customers are active in both
+             their former and their new partition after the first growth, judged strictly: the third
+             partition goes on at once from the new-partitioning branch without waiting for TTL,
+             drops repeated orders, reads its materialized row, and ends the change (one-node,
+             three-node by default)
 twice-grown-topic  A Kafka topic that grows twice (4 -> 8 -> 16) while 64 customers move to a second
                    partition and a third partition overtakes them, judged strictly: the second
                    partition keeps each customer's first order and row, every new order is delivered
@@ -540,20 +580,20 @@ case "${command_name}" in
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | twice-grown-topic | grown-timers | restarted-partition | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows | crowded-links | crowded-sender)
+            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | stopped-poll | alteration-handover | key-failures | correlator-comparison | correlator-takeover | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | second-growth | twice-grown-topic | grown-timers | restarted-partition | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows | crowded-links | crowded-sender)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             slow-replica | interrupted-copy | stale-claim | interrupted-takeover | long-catalog)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            restarted-replica)
+            restarted-replica | blocked-replica | stopped-owner)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            hostname-handover)
+            hostname-handover | drained-expiry)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal \
-                | held-rows | resumed-owner | lost-relay-owner | moved-relay-order | reset-moving-keys | backup-moving-keys)
+                | held-rows | resumed-owner | lost-relay-owner | moved-relay-order | reset-moving-keys | backup-moving-keys | missed-move | missed-inherited-move)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             moved-timers | claimed-timers | stopped-timers | unplaced-reader | prometheus-exposition)

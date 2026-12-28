@@ -32,7 +32,7 @@ use nervix_execution::{
 };
 use nervix_models::SettingDefinition as _;
 use thiserror::Error;
-use tracing::{Instrument as _, info};
+use tracing::{Instrument as _, info, warn};
 use ubyte::ByteUnit;
 
 #[cfg(not(feature = "turmoil"))]
@@ -46,8 +46,8 @@ use super::{
 };
 use crate::{
     capacity::{
-        DetectedMemory, MemoryLimit, NodeDetectionTimeout, NodeMemory, VolumeCapacityError,
-        volume_capacity,
+        HostMemory, HostMemorySource, MemoryLimit, NodeDetectionTimeout, NodeMemory,
+        VolumeCapacityError, volume_capacity,
     },
     memory_pressure::MemoryHighWatermark,
     runtime::RestoreStagingMaxBytes,
@@ -180,7 +180,7 @@ pub(in crate::application) struct Preflight<'node> {
     pub(in crate::application) temp_dir: &'node Path,
     pub(in crate::application) dns: &'node DnsConfiguration,
     pub(in crate::application) cpu_detection: crate::capacity::CpuDetection,
-    pub(in crate::application) memory_detection: crate::capacity::MemoryDetection,
+    pub(in crate::application) host_memory: &'node HostMemorySource,
     pub(in crate::application) detection: &'node NodeDetection,
     pub(in crate::application) shutdown: &'node ShutdownCoordinator,
 }
@@ -191,6 +191,21 @@ struct PreparedDirectory {
 }
 
 impl Preflight<'_> {
+    /// The memory this node may use. When the figures of its server decide that and one of the
+    /// limits around the node gave none, the log says so: the missing limit may be the smaller one.
+    fn node_memory(&self, host_memory: &HostMemory) -> NodeMemory {
+        let memory = self.settings.capacity.effective_memory_limit(host_memory);
+        if let (NodeMemory::Detected(limit), Some(reason)) = (memory, host_memory.unread_limit()) {
+            warn!(
+                node_memory_limit = %limit,
+                %reason,
+                "a control-group memory limit around this node could not be read, so the detected \
+                 memory limit may exceed what the node can use"
+            );
+        }
+        memory
+    }
+
     fn runtime_capacity_for_volume(
         &self,
         capacity: ByteUnit,
@@ -251,13 +266,10 @@ impl Preflight<'_> {
             .change_context(PreflightError::ExecutionLimits)?;
 
         let cpu_detection = self.cpu_detection;
-        let memory_detection = self.memory_detection;
-        let (detected, detected_cpu) = run_filesystem_work(&executor, move || {
+        let host_memory = self.host_memory.clone();
+        let (host_memory, detected_cpu) = run_filesystem_work(&executor, move || {
             (
-                match memory_detection {
-                    crate::capacity::MemoryDetection::Pending => DetectedMemory::detect(),
-                    crate::capacity::MemoryDetection::Resolved(memory) => memory,
-                },
+                host_memory.read(),
                 match cpu_detection {
                     crate::capacity::CpuDetection::Pending => crate::capacity::CpuCount::detect(),
                     crate::capacity::CpuDetection::Resolved(cpu) => cpu,
@@ -265,7 +277,7 @@ impl Preflight<'_> {
             )
         })
         .await?;
-        let memory = self.settings.capacity.effective_memory_limit(detected);
+        let memory = self.node_memory(&host_memory);
         let cpu_count = self.settings.capacity.effective_cpu_count(detected_cpu);
         let memory_bytes = Some(known_memory(memory)?);
         let execution =
@@ -370,6 +382,7 @@ impl Preflight<'_> {
             listeners: self.settings.listeners.bounds(),
             cpu_count,
             memory_bytes,
+            host_memory_bytes: host_memory.ram.total_bytes,
             database_volume_bytes: database.capacity.as_u64(),
             receive: peer_receive.bounds(),
         };

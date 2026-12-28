@@ -120,6 +120,7 @@ pub enum SemanticReference {
     SessionSubscription,
     RuntimeNode,
     Domain,
+    User,
 }
 
 /// A processor that constructs a named key from its input, named by its own kind.

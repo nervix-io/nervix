@@ -227,6 +227,7 @@ impl OwnerDeliveryRoute<'_> {
             domain: self.domain.clone(),
             relay: self.relay.clone(),
             unit: self.unit,
+            branch: payload_branch(batch),
             key: BranchKey::to_remote_key(&batch.key),
             batch_ipc: encoded.batch_ipc,
             metadata: batch.metadata.slice(rows.start, rows.len()).to_remote(),
@@ -638,6 +639,12 @@ impl RelayBoundaryServices {
             ..
         } = route;
         let in_parts = earlier.is_some();
+        if source.entry() == OwnerEntry::Produced
+            && !in_parts
+            && self.try_defer_for_planned_move(route.domain, route.relay, unit, batch)
+        {
+            return OwnerRound::Ended(OwnerDelivery::Admitted);
+        }
         let dispatch_gate = self.fanout.dispatch_gate();
         let ready = async {
             if let Some(parts) = earlier {
@@ -694,6 +701,27 @@ impl RelayBoundaryServices {
                 return OwnerRound::Ended(OwnerDelivery::Admitted);
             }
             return OwnerRound::Ended(OwnerDelivery::Rerouted(Box::new(batch.clone())));
+        }
+        if source.entry() == OwnerEntry::Produced
+            && !in_parts
+            && self.deferred_owner_deliveries.has_batch_for(&batch.key)
+        {
+            if self.try_defer_for_planned_move(route.domain, route.relay, unit, batch) {
+                return OwnerRound::Ended(OwnerDelivery::Admitted);
+            }
+            if !self.deferred_owner_deliveries.has_active_handoff(unit) {
+                drop(permits);
+                let drained = self
+                    .deferred_owner_deliveries
+                    .wait_until_drained_or_handoff(unit, &batch.key);
+                if source.while_producer_lives(drained).await.is_none() {
+                    return OwnerRound::Ended(reject_owner_delivery(
+                        batch,
+                        RelayRefusal::ProducerLifetimeEnded,
+                    ));
+                }
+                return OwnerRound::Ended(OwnerDelivery::Rerouted(Box::new(batch.clone())));
+            }
         }
         // The channel is taken under the gates, so it belongs to the route the owner above was
         // read from, including a route change the gates held this delivery back for.
@@ -1045,4 +1073,66 @@ impl RemoteDispatcher {
 /// [`RelayRejection::refused`] does for any dispatch.
 fn reject_owner_delivery(batch: &RelayRecordBatch, refusal: RelayRefusal) -> OwnerDelivery {
     OwnerDelivery::Failed(RelayRejection::refused(batch, refusal))
+}
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests {
+    use super::*;
+
+    /// Almost every task of the data plane holds such a delivery for what it hands on, so keeping
+    /// the batch's records alive while the delivery waits takes no room for a second copy of it.
+    #[nervix_primitives::test]
+    async fn a_delivery_to_the_relay_owner_is_stored_once() {
+        let services = test_relay_boundary_services();
+        let batch = quiesce_test_batch();
+        let domain = domain("default");
+        let relay = named::<RelayName>("orders");
+        let branch = services.channels.bind_relay(&batch.key, Unit::SINGLE);
+        let executor = Executor::default();
+
+        let delivery = size_of_val(&services.deliver_to_owner(
+            OwnerDeliveryRoute {
+                domain: &domain,
+                relay: &relay,
+                unit: Unit::SINGLE,
+                branch: &branch,
+                source: OwnerDeliverySource::Accepted {
+                    executor: &executor,
+                },
+            },
+            &batch,
+        ));
+        let produced = size_of_val(&services.dispatch_to_owner_through(
+            &domain,
+            &relay,
+            Unit::SINGLE,
+            &batch,
+            &branch,
+            DeliveryProducer {
+                lifetime: None,
+                executor: &executor,
+            },
+        ));
+        assert!(
+            produced < 2 * delivery,
+            "a delivery of {delivery} bytes takes {produced} bytes while a producer's records are \
+             kept alive"
+        );
+        let accepted = size_of_val(&services.forward_accepted_to_owner(
+            &domain,
+            &relay,
+            &batch,
+            Unit::SINGLE,
+            &executor,
+        ));
+        assert!(
+            accepted < 2 * delivery,
+            "a delivery of {delivery} bytes takes {accepted} bytes while accepted records are \
+             kept alive"
+        );
+    }
 }

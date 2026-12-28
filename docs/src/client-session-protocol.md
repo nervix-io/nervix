@@ -1721,9 +1721,15 @@ the batch's domain-time snapshot. The selector borrows that executor for the cal
   pseudo-random draw shared by every subscription on the node. A rate of 1 passes every row and a
   rate of 0 passes none.
 - **`BLOCKING`.** A frame waits for room on the session's subscription lane. While it waits, the
-  subscription stops taking batches, and the relay's fan-out waits for it: on the relay owner that
-  holds back the relay itself, including its runtime consumers, and on another node it holds back
-  that node's ordered delivery from the owner, which waits within its relay admission bounds.
+  subscription stops taking batches, and the relay's fan-out waits for it before it goes on to the
+  next batch: on the relay owner that holds back the relay itself, including its runtime consumers,
+  and on another node it holds back that node's ordered delivery from the owner, which waits within
+  its relay admission bounds. The wait lasts only while the branch of the rows takes records, as far
+  as the node [has heard](./data-plane-concurrency.md#what-a-branch-has-in-motion). Once the branch
+  drains, because its [`TTL`](./relay.md#ttl) passed, or is removed, rows that find no room are
+  discarded and counted, and `SubscriptionDeliveryLost` carries the count as soon as the lane has
+  room: before the subscription's next frame, or on its own when no frame follows. Rows that find
+  room are delivered as always, and so is every frame the lane already holds.
 - **`DROPPING`.** A frame that finds the lane full is discarded, and its rows are counted. Before
   the subscription's next rows, the session sends `SubscriptionDeliveryLost` with the count, if that
   report itself finds room; otherwise the next rows are discarded too and counted with the rest.
@@ -1737,13 +1743,16 @@ makes its `DROPPING` ones drop, while replies and session events keep flowing on
 
 The relay owner is the only fan-out source. It delivers each admitted batch to its local
 subscriptions, to every node that advertises interest in the relay, one that has only been silent
-for a moment included, and to its runtime consumers. It
-encodes one Arrow body for the whole subscription fan-out and shares it across nodes; a node that
-also hosts a runtime consumer of the relay receives the batch once, for that consumer, and its
-subscriptions piggyback on that delivery. Each batch reaches a subscription at most once. Delivery
-to a node is ordered per branch; batches of different branches may arrive in a different order than
-the owner published them. The subscription copy carries no acknowledgements, so a subscriber never
-holds back an ingestor's acknowledgement beyond the time its `BLOCKING` backpressure takes.
+for a moment included, and to its runtime consumers. Subscriptions and runtime consumers get a batch
+side by side. A subscription with room therefore shows a batch that a runtime consumer has no room
+for yet, and a subscription without room keeps the batch from no runtime consumer; it holds back the
+batch's acknowledgement and the relay's next batch. The owner encodes one Arrow body for the whole
+subscription fan-out and shares it across nodes; a node that also hosts a runtime consumer of the
+relay receives the batch once, for that consumer, and its subscriptions piggyback on that delivery.
+Each batch reaches a subscription at most once. Delivery to a node is ordered per branch; batches of
+different branches may arrive in a different order than the owner published them. The subscription
+copy carries no acknowledgements, so a subscriber never holds back an ingestor's acknowledgement
+beyond the time its `BLOCKING` backpressure takes.
 
 ### Generations, Endings, And Cleanup
 
@@ -1776,6 +1785,7 @@ protocol reports the losses the server knows of and states which ones it cannot 
 | Loss | Reported to the client |
 | --- | --- |
 | Rows a `DROPPING` subscription discarded | `SubscriptionDeliveryLost` before its next rows. A count still outstanding when the generation ends, or when no further rows follow, is not reported. |
+| Rows a `BLOCKING` subscription had not read when their branch drained or was removed | `SubscriptionDeliveryLost` as soon as the lane has room, whether or not further rows follow, and before the generation's end |
 | Rows whose predicate failed | `SubscriptionRowsSkipped` with `FilterFailed` |
 | A batch without domain time | `SubscriptionRowsSkipped` with `DomainTimeUnavailable` |
 | A batch with a row too large for a frame | `SubscriptionRowsSkipped` with `EncodingFailed` for every selected row of the batch |
@@ -2935,7 +2945,8 @@ The protocol guarantees:
   every sensitive value, and names its branch. Its schema precedes it, and no row of a
   redefined relay reaches a subscription announced under the earlier definition.
 - **Named losses.** A subscription reports the rows the server skipped, the rows a `DROPPING`
-  subscription discarded before its next rows, and its end. The Rust client and its bindings also
+  subscription discarded before its next rows, the rows a `BLOCKING` one had not read when their
+  branch ended, and its end. The Rust client and its bindings also
   report the loss of the session a subscription lived on, and every attempt to restore it that a
   new session refused.
 - **Announced refusals.** A refused open whose recovery is `Announced` is announced exactly once,
@@ -3018,8 +3029,8 @@ The protocol makes a client's view of its own work explicit rather than inferred
   report their typed cause, diagnostics and what the tab waits for only in that tab, leaving REPL
   history intact; see [Web Console](./client-tools-web-console.md). Each node exports `nervix_session_subscriptions`, the
   number of subscription leases it holds per relay, and
-  `nervix_session_subscription_dropped_rows_total`, the rows its `DROPPING` subscriptions discarded,
-  both labeled by `domain` and `relay`; see [Metrics And
+  `nervix_session_subscription_dropped_rows_total`, the rows its subscriptions discarded, both
+  labeled by `domain` and `relay`; see [Metrics And
   Observability](./metrics-and-observability.md#raw-metrics). Skipped rows are reported only to the
   client.
 - **Leadership.** `LeadershipObserved` tells every session which node leads and where to reach it.
@@ -3120,32 +3131,95 @@ terminating flags. A row whose node's recorded run is recorded lost holds a `Nod
 incarnation, when the leader recorded the verdict in nanoseconds since the Unix epoch, and that
 leader's term, each required. A row without one is not lost, and the verdict is a state of its own
 beside the cordoned and terminating flags. A row's optional committed record contains the applied
-revision, optional CPU count and memory limit, the detected properties and the exact ordered tag map.
+revision, the incarnation of the run it describes, the optional CPU count, memory limit and RAM of
+the node's server (`host_memory`), the detected properties and the exact ordered tag map.
 Counts, byte sizes, revisions, incarnations and terms use unsigned 64-bit integers.
 
 The JSON projection names the verdict `lost`: `null`, or an object with `incarnation`, `since` as RFC
 3339 text in UTC with the fractional digits the instant needs, and `term`.
 
-A row of a live node carries its `held_memory`, which the answering node asked that node for when
-the command ran: a `NodeHeldMemoryReport` with the required total and a line, holder and bytes, for
-each kind of holder the node reported (`Ingest`, `Buffers`, `Relays`, `WaitingForRoom`,
-`Deliveries`, `Emitters`, `Generators`, `State`, `Sessions`, `Runs`, `Guests`, `Branches`), or a
-`NodeHeldMemoryUnavailable` with the reason, display text only, when the node gave no figures. The
-total counts a buffer that batches share once; a line counts what holders of its kind hold now, so a
-batch that two kinds hold counts in both and the lines need not add up to the total. `State` counts
-what stateful processors, materialized relays and loaded lookup tables keep; `Sessions` the
-inferencers' loaded model sessions, each once on the node; `Runs` the working memory of model runs
-in progress; `Guests` the linear memory and tables of WASM guests; and `Branches` the retained
-per-branch runtime, partition, relay-owner, and metric-series structures of live parametrized
-branches. A row of a node that is not
-live carries none. The JSON projection
-names it `held_memory`: `null`, `{"Reported":{"total_bytes":…,"lines":[{"holder":…,"bytes":…}]}}` or
-`{"Unavailable":{"reason":…}}`, with each `holder` under its schema name, such as `"State"`. A
-decoder accepts lines of any holder it knows in any order.
+A row of a live node carries its `memory`, which the answering node asked that node for when the
+command ran. It is a `NodeMemoryReading`, or a `NodeMemoryUnavailable` with the reason, display text
+only, when the answering node has no reading of the node's current run. A row of a node that is not
+live carries none.
+
+A `NodeMemoryReading` names the run that took it, `incarnation`, and when that run began to read,
+`observed_at`, in nanoseconds since the Unix epoch. The run is always the one the answering node knew
+as current when it wrote the row. The reading holds these figures, in bytes:
+
+- `held`, a `NodeHeldMemoryReport`: the required total of what the node's graphs hold, and a line,
+  holder and bytes, for each kind of holder the node reported (`Ingest`, `Buffers`, `Relays`,
+  `WaitingForRoom`, `Deliveries`, `Emitters`, `Generators`, `State`, `Sessions`, `Runs`, `Guests`,
+  `Branches`). The total counts a buffer that batches share once. A line counts what holders of its
+  kind hold now, so a batch that two kinds hold counts in both and the lines need not add up to the
+  total. `State` counts what stateful processors, materialized relays and loaded lookup tables keep;
+  `Sessions` the inferencers' loaded model sessions, each once on the node; `Runs` the working memory
+  of model runs in progress; `Guests` the linear memory and tables of WASM guests; and `Branches` the
+  retained per-branch runtime, partition, relay-owner, and metric-series structures of live
+  parametrized branches. A decoder accepts lines of any holder it knows in any order.
+- `data_limit`: Data, the most the node's graphs may hold, without the four extras.
+- `available_ram`: the RAM the operating system reports as available on the whole server.
+- `control_groups`: the control groups that limit the node's memory, or whose limit it could not
+  read, from the node's own group outwards. A `NodeControlGroupMemory` has the group's hierarchy and
+  path, its `limit`, all it uses (`used`) and the part of that which is file cache (`file_cache`). An
+  empty list says that no group sets a limit.
+
+`available_ram`, `control_groups` and each figure of a group are a value or a `NodeUnmeasured` with
+its reason: the operating system does not report the figure (`NotReported`), refused the read
+(`Unreadable`) or answered in an unknown form (`NotUnderstood`), or the node did not run the work
+that reads it (`NotTaken`). A missing figure is never zero.
+
+The wire carries the figures and not the room they leave. A reader works it out as the smallest of
+`data_limit` less the held total, `available_ram`, and each group's `limit` less the part of `used`
+that is not `file_cache`. A difference below zero is no room, a file cache without a figure counts
+as used, and a bound without its figures bounds nothing but leaves the result incomplete.
+[How Much Room A Server Has](sizing.md#how-much-room-a-server-has) explains the rule.
+
+The JSON projection names it `memory`: `null`, `{"Unavailable":{"reason":…}}` or `{"Reported":{…}}`.
+It holds the figures and the room they leave, so its reader need not work that out:
+
+```json
+{
+  "Reported": {
+    "incarnation": 1763747012882043911,
+    "observed_at": "2026-12-27T18:08:58.153Z",
+    "room": {
+      "bytes": 1073741824,
+      "bound": {"ControlGroup": {"hierarchy": "Unified", "path": "/"}},
+      "missing": [{"figure": "AvailableRam", "reason": "NotReported"}]
+    },
+    "data": {"limit_bytes": 4294967296, "room_bytes": 2147483648},
+    "held": {"total_bytes": 2147483648, "lines": [{"holder": "State", "bytes": 2147483648}]},
+    "available_ram_bytes": {"Unmeasured": "NotReported"},
+    "control_groups": {
+      "Value": [
+        {
+          "group": {"hierarchy": "Unified", "path": "/"},
+          "limit_bytes": {"Value": 8589934592},
+          "used_bytes": {"Value": 8053063680},
+          "file_cache_bytes": {"Value": 536870912},
+          "room_bytes": 1073741824
+        }
+      ]
+    }
+  }
+}
+```
+
+`bound` is `"Data"`, `"AvailableRam"` or the control group, and `missing` lists every figure without a
+value, which is empty when the room is complete. Each holder and reason has its schema name. A
+record's JSON lists the memories of its server once each under `physical_memory`, with the `id`,
+`class` and `total_bytes` that [Physical Memory](node-settings.md#physical-memory) defines.
 
 Typed property choices preserve the differences between a detected value, no GPU device and an
-undetected value with its recorded reason. The GPU inventory retains its per-device model and
-memory detections and driver detection. The ONNX Runtime observation is the runtime the node
+undetected value with its recorded reason. The GPU inventory retains its driver detection and each
+device in the driver's order: its model, its permanent identifier (`uuid`) and the memory it works
+in. That memory is a `NodeDedicatedGpuMemory` of its own, a `NodePartitionedGpuMemory` with the
+partitions a divided GPU has, or a `NodeHostRamGpuMemory`, which says that the GPU uses the server's
+RAM and adds none. A `NodeGpuPartition` has its own identifier, the number of the GPU instance whose
+memory it works in and the size of that memory; partitions of one GPU instance share it, so it counts
+once. The decoder refuses an identifier in another form. The ONNX Runtime observation is the runtime
+the node
 loaded at startup, which every running node has: it retains its version and execution-provider
 list, each detected or undetected with its reason, and its CUDA registration state. The decoder validates required flags and
 properties, declared choices, unique names, and the bounds of each record and of the reply. An
@@ -3153,11 +3227,37 @@ empty successful result still carries its envelope. A selector that fails while 
 node's record excludes that node and includes its diagnostic with the successful outcome.
 Large replies use the ordinary reply-transfer and `ReplyTooLarge` contracts.
 
+## Cluster User Inspection
+
+Single-statement `SHOW USERS`, `SHOW CURRENT USER`, `DESCRIBE USER` and `SHOW CREATE USER` commands
+return one typed `CommandOutcome.user_inspection` (`UserInspection` wrapping a required
+`UserInspectionBody` union) independently of the requested `FORMAT TEXT` or `FORMAT JSON` message:
+
+- `UserDirectoryPage`: the applied `revision`, strictly ascending `users` (`UserDirectoryEntry` with
+  canonical `name` and required `UserAccessStatus`, currently `Enabled`), and optional `next_after`
+  matching the last entry of a non-empty page when more entries remain.
+- `CurrentUserInspection`: the authenticated session's own canonical `current_user`, kept distinct
+  from any inspected target name.
+- `UserDescription`: canonical `name`, required `status`, applied `revision`, strictly ordered
+  exact `labels` (`[LabelEntry]`), and captured committed `policy` (`EntityLabelPolicy`).
+- `UserCreateDeclaration`: the same fields as `UserDescription` plus the redacted canonical
+  `declaration` (`CREATE USER <name> WITH PASSWORD <redacted> ...;`). Decoders validate that
+  `labels` satisfy `policy` and that `declaration` matches the exact redacted rendering of `name`
+  and `labels`.
+- `UserInspectionRefused`: returned on a `Failed` outcome with required `reason`
+  (`InvalidLimit`, `UserNotFound`, or `ReplyTooLarge`) and optional `detail`.
+
+No user-inspection table carries password hashes, salts, PBKDF2 iteration counts, or authentication
+history. A `SHOW USERS` page stops before the session collection and byte bounds and returns
+`next_after` when work remains; a single-user `DESCRIBE USER` or `SHOW CREATE USER` is kept whole
+or refused with `ReplyTooLarge`.
+
 ## Cluster Status
 
 A `SHOW CLUSTER STATUS` command returns `CommandOutcome.cluster_status`, which says what the status
-says of the node that answered: its required `node` name and its required `graphs`. What the status
-says of the cluster is in the message text only.
+says of the node that answered and of the cluster schedule: its required `node` name, its required
+`graphs`, and its required `under_replicated_units` list. The rest of what the status says of the
+cluster is in the message text.
 
 `NodeGraphs.loaded_revision` is the runtime revision whose committed graphs the node loaded last. It
 is absent while the node has loaded none since it started, and then the node runs no graph; a
@@ -3169,8 +3269,20 @@ domains of that revision too. A node with a loaded revision and a refusal still 
 the loaded one. Both revisions are unsigned 64-bit integers. [The Registry
 View](control-plane.md#the-registry-view) owns when a node loads its graphs.
 
-The JSON projection is `{"node":…,"graphs":{"loaded_revision":…,"refused":…}}`, with `null` for an
-absent revision or refusal, and `{"revision":…,"domain":…,"reason":…}` for a refusal.
+`ClusterStatus.under_replicated_units` lists every scheduled unit that keeps replicated state and
+currently has fewer assigned replicas than the committed `RUNTIME_STATE_REPLICA_COUNT`, in
+ascending `(domain, node, unit)` order with no duplicates. Each `UnderReplicatedUnit` names its
+required `domain`, its required `node` (`NodeRef`), its required `unit` (`PlacementUnit`), its
+actual assigned `replicas` count (`uint`), and the cluster's `requested_replicas` count (`uint`),
+with `replicas < requested_replicas` enforced by both encoder and decoder. Units that keep no
+replicated state (such as non-materialized relays and non-schedulable declarations) and internal
+parametrizer units omitted from `SHOW CLUSTER STATUS` are never listed.
+
+The JSON projection is
+`{"node":…,"graphs":{"loaded_revision":…,"refused":…},"under_replicated_units":[…]}`, with `null`
+for an absent revision or refusal, `{"revision":…,"domain":…,"reason":…}` for a refusal, and
+`{"domain":…,"node":{"kind":…,"identifier":…},"unit":…,"replicas":…,"requested_replicas":…}` for
+each under-replicated unit.
 
 ## Drop And Stop Reports
 

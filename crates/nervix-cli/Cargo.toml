@@ -39,6 +39,7 @@ strum = { workspace = true, features = ["derive"] }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 bolero = { workspace = true }

@@ -48,6 +48,8 @@ names it. The contracts its scenarios verify stay with the chapters that own the
 - relay delivery, acknowledgement forwarding and application health:
   [Cluster Interconnect](./interconnect.md)
 - domain time: [Domain Clock](./domain-clock.md)
+- how much a node's graphs may hold, and what waits once they hold it:
+  [Execution Primitives](./execution-primitives.md#data-admission)
 - guest saves and their copies: [WASM State And Recovery](./wasm-state.md)
 - scheduling, failover of lost runs and planned handoffs:
   [Control Plane](./control-plane.md#planned-ownership-handoffs-and-failover)
@@ -88,10 +90,10 @@ Bolero obligation, and none of those discharges a suite.
 | `storage-faults.sh` | The [storage stall](#storage-stalls): a filesystem of its own for each node's temporary files or node database, its freeze and thaw with their proofs, the preflight that proves the stall on the worker, and its healing and release |
 | `held-volume.sh` | Fills and heals the size-limited volumes used by [database failure](#database-failure) and [node-owned file failure](#node-owned-file-failure) |
 | `mixed-plan.sh`, `mixed-plan.jq` | Seeded plan generation, plan validation and default coverage |
-| `verify-*.sh` | The external verifiers: ledgers, the strict delivery verdict, load pacing, Docker events, and crash, pause, partition, degraded-link, recovery, restart, drain, state, repartition, state inspection, clock, mixed, endpoint, lifetimes, graceful-stop, correlator-comparison, database-failure, outward TLS, node-settings and diagnostic evidence |
-| `cluster-status-units.jq`, `ingestor-units.jq`, `parametrizer-description.jq` | The units `SHOW CLUSTER STATUS` reports, with their owners, replicas and ownership transitions, the units `DESCRIBE INGESTOR` reports, with their nodes, readiness and transient errors, and the partitions `DESCRIBE PARAMETRIZER` reports, with their owners and the keys a partition change still moves, as the [repartition](#repartition) scenario and its verifier read them. [moved-branch](#moved-branch) reads the first and the last |
+| `verify-*.sh` | The external verifiers: ledgers, the strict delivery verdict, load pacing, Docker events, and crash, pause, partition, degraded-link, recovery, restart, drain, state, repartition, state inspection, clock, mixed, endpoint, lifetimes, graceful-stop, correlator-comparison, correlator-takeover, database-failure, outward TLS, node-settings and diagnostic evidence |
+| `cluster-status-units.jq`, `ingestor-units.jq`, `parametrizer-description.jq` | The units `SHOW CLUSTER STATUS` reports, with their owners, replicas and ownership transitions, the units `DESCRIBE INGESTOR` reports, with their nodes, readiness and transient errors, and the partitions `DESCRIBE PARAMETRIZER` reports, with their owners and the keys a partition change still moves, as the [repartition](#repartition) scenario and its verifier read them. [moved-branch](#moved-branch), [missed-move](#missed-move) and [missed-inherited-move](#missed-inherited-move) read the first and the last |
 | `state-inspection.sh`, `state-inspection-observation.jq` | The stateful scenario's [state inspection](#state-inspection-during-failover): the statement families it reads, its batches, its four read phases and the observation each typed answer becomes |
-| `burst-load.sh`, `negative-outcomes.sh`, `message-errors.sh`, `events-observer.sh`, `observe-events.sh`, `expected-failure.sh`, `expected-pairs.sh` | The shared harness of [correctness reproductions](#correctness-reproductions): the burst load and its accepted-input ledger, the negative-outcome and message-error counters, the error-event observers that run inside containers of the image, the expected failure of a red run, and the expected pairs of a correlation |
+| `burst-load.sh`, `negative-outcomes.sh`, `message-errors.sh`, `events-observer.sh`, `observe-events.sh`, `expected-failure.sh`, `expected-pairs.sh`, `verify-branch-lifetimes.jq` | The shared harness of [correctness reproductions](#correctness-reproductions): the burst load and its accepted-input ledger, the negative-outcome and message-error counters, the error-event observers that run inside containers of the image, the expected failure of a red run, the expected pairs of a correlation, and the [verdict on when branches expired](#branch-lifetimes) |
 | `outward-tls.sh`, `tls-probe.py`, `tls-probe-openssl.cnf` | The three-node leader crash's outward TLS observations, the restricted TLS probe that runs inside the pinned Python image, and the probe's OpenSSL configuration |
 | `continuous-load.sh`, `observe-nodes.sh`, `observe-clock.sh` | The paced producer, the listener observer and the domain-clock observer, each running inside a container |
 | `connector-metrics.sh`, `connector_metrics.py` | The held input boundary and maintained-parser evidence checks for fresh connector counters and progress after an owner crash |
@@ -112,13 +114,15 @@ Bolero obligation, and none of those discharges a suite.
 | `sessions.sh` | The sessions in which a controller starts its runs and its verifier self-check, and the end of what such a session leaves |
 | `cleanup.sh` | Removal of one run's labeled resources, with optional evidence capture |
 | `suite.sh`, `suites.json`, `suite-report.jq` | The suites: catalog, shard budgets, runs, verdict records, summaries and suite cleanup |
-| `compose.yaml`, `compose.diagnostic.yaml`, `compose.outward-tls.yaml`, `compose.node-settings.yaml`, `compose.database-failure.yaml`, `compose.consensus-failure.yaml`, `compose.iceberg-commit-drop.yaml`, `compose.replaced-owner.yaml`, `compose.claimant-loss.yaml`, `compose.restarted-replica.yaml` | The deployment, its diagnostic overlay, the outward TLS overlay of a three-node leader crash, the [node-settings](#node-setting-changes) overlay, the two [database-failure](#database-failure) overlays, the [iceberg-commit-drop](#iceberg-commit-drop) overlay, which gives each node a staging filesystem of its own and starts the Iceberg destination, the overlay of [replaced-owner](#replaced-owner) and [returned-replica](#returned-replica), which spaces the branch expiration scans of every node an hour apart, the overlay of [moved-branch](#moved-branch) runs with `--fault claimant-loss`, whose partitions tell their replicas of new branches at most once every ten minutes, and the [restarted-replica](#restarted-replica) overlay, which has every node log what the replicas of its states answer to its offers |
+| `compose.yaml`, `compose.diagnostic.yaml`, `compose.outward-tls.yaml`, `compose.node-settings.yaml`, `compose.database-failure.yaml`, `compose.consensus-failure.yaml`, `compose.iceberg-commit-drop.yaml`, `compose.hourly-scan.yaml`, `compose.claimant-loss.yaml`, `compose.restarted-replica.yaml`, `compose.stopped-owner.yaml` | The deployment, its diagnostic overlay, the outward TLS overlay of a three-node leader crash, the [node-settings](#node-setting-changes) overlay, which also gives a lifetimes run its [full node](#a-full-node), the two [database-failure](#database-failure) overlays, the [iceberg-commit-drop](#iceberg-commit-drop) overlay, which gives each node a staging filesystem of its own and starts the Iceberg destination, the overlay of [replaced-owner](#replaced-owner), [returned-replica](#returned-replica) and [missed-move](#missed-move), which spaces the branch expiration scans of every node an hour apart, the overlay of [moved-branch](#moved-branch) runs with `--fault claimant-loss`, whose partitions tell their replicas of new branches at most once every ten minutes, the [restarted-replica](#restarted-replica) overlay, which has every node log what the replicas of its states answer to its offers, and the [stopped-owner](#stopped-owner) overlay, which gives every stopping node 30 seconds to move its units and keeps the schedule revisions it publishes out of its log |
 | `compose.kept-records.yaml` | The overlay that starts the [kept-records](#kept-records) scenario's MQTT broker, its load and its observer |
+| `compose.capability-roll.yaml` | The [capability-roll](#capability-roll) overlay, which limits the memory of every node's container |
 | `compose.acknowledgements.yaml`, `compose.small-node.yaml`, `compose.crowded-sender.yaml` | The overlays that make nodes small: node-2 for [acknowledgements](#acknowledgements), node-3 for [crowded-relays](#crowded-relays) and [many-rows](#many-rows), and node-2 and node-3 for [crowded-sender](#crowded-sender) |
 | `compose.crowded-links.yaml` | The [crowded-links](#crowded-links) overlay, which gives node-3 little memory for what other nodes send to its relays and starts the scenario's client |
 | `compose.slow-replica.yaml` | The [slow-replica](#slow-replica) overlay, which gives each node's node database a filesystem of its own and keeps its consensus database and resource store on ordinary volumes |
 | `name-server.sh`, `compose.name-server.yaml`, `fixtures/name-server.corefile` | The [name server of its own](#network-and-addresses) that a [moved-branch](#moved-branch) run deploys when it crashes all three nodes: its overlay and its answers, the nodes it told that a name does not exist, and the [restart whose last node comes late](#process-faults) |
-| `node-launch.sh` | The launcher a node-settings run starts every node through, which applies the settings the controller chose for that node's next process |
+| `node-launch.sh` | The launcher a node-settings run and a lifetimes run with [a full node](#a-full-node) start every node through, which applies the settings the controller chose for that node's next process |
+| `lifetimes-fill.sh` | [A full node](#a-full-node) in the [lifetimes](#lifetimes) scenario: the load that fills it, what its metrics say about its memory, and its release |
 | `compose.fresh-cluster.yaml`, `compose.fresh-cluster.diagnostic.yaml` | The second cluster that a [fresh-cluster restore](#restore-into-a-fresh-cluster) starts, and its diagnostic overlay |
 | `fixtures/` | The Plexus graphs, record generators, the WASM guests, the ONNX model and an explicit mixed plan |
 | `tests/` | The runner's self-tests |
@@ -192,7 +196,7 @@ digest:
 | kcat | 1.7.1 | Its single linux/amd64 manifest, the only one published | The continuous loads, the baseline producer and the topic readers |
 | Alpine | 3.22.6 | Multi-architecture index digest | Listener, readiness and metrics probes, the listener observer, link probes and Docker event markers |
 | Python | 3.13.18 on Alpine 3.24 | Multi-architecture index digest | The clients of the [endpoints](#endpoints), [paused-endpoint](#paused-endpoint), [stopped-requests](#stopped-requests), [iceberg-commit-drop](#iceberg-commit-drop), [hostname-handover](#hostname-handover) and [kept-connections](#kept-connections) scenarios, the [stopped-poll](#stopped-poll) scenario's Prometheus server, the three-node [leader crash](#crash-scenarios)'s TLS probe and the iceberg-commit-drop scenario's catalog client, which use only the standard library |
-| PostgreSQL | 17.11 on Alpine 3.24 | Multi-architecture index digest | The [lifetimes](#lifetimes) scenario's database for its pooled table emitters, with its data on a tmpfs |
+| PostgreSQL | 17.11 on Alpine 3.24 | Multi-architecture index digest | The [lifetimes](#lifetimes) scenario's database for its table emitters, with its data on a tmpfs |
 | CoreDNS | 1.14.1 | Multi-architecture index digest | The [name server](#network-and-addresses) of a [moved-branch](#moved-branch) run that crashes all three nodes |
 | Eclipse Mosquitto | 2.0.23 | Multi-architecture index digest | The [kept-records](#kept-records) scenario's MQTT broker, the client that publishes its load and the observer that writes down what the broker took |
 | Pumba | 1.2.1 | Multi-architecture index digest | Every process and network fault |
@@ -261,11 +265,17 @@ reference to one repository digest before shards start. A run builds and install
 | `fixtures/rate-limit-skip.plexus` | The [rate-limit-skip](#rate-limit-skip) graph with a Kafka `SKIP` clause and `ON THROTTLED ERROR` emitter |
 | `fixtures/stopped-poll.plexus`, `fixtures/generate-stopped-poll.jq` | The [stopped-poll](#stopped-poll) domain's graph, whose ingestor polls one Prometheus query, and the answers its server gives out: eight samples each, on two interleaved branches |
 | `fixtures/correlator-comparison.plexus`, `fixtures/generate-correlator-comparison.jq` | The [correlator-comparison](#correlator-comparison) domain's graph and its burst records: orders on two interleaved branches from a source that acknowledges and one without acknowledgements, and one payment for each order with a payment of zero units ahead of every fifth order's |
+| `fixtures/correlator-takeover.plexus`, `fixtures/generate-correlator-takeover.jq` | The [correlator-takeover](#correlator-takeover) domain's graph and its burst records on two interleaved branches: orders from a source that acknowledges and one without acknowledgements, orders that nobody pays, and two installments for every other order |
 | `fixtures/window-terminal.plexus`, `fixtures/generate-window-terminal.jq` | The [window-terminal](#window-terminal) domain's graph and its burst readings: two interleaved branches per source, an acknowledged and an unacknowledged one, five bursts that leave one uncounted reading in every window between two of them, and a zero-sum first window on each acknowledged branch |
 | `fixtures/returning-branch.plexus`, `fixtures/generate-returning-branch.jq` | The [returning-branch](#returning-branch) domain's graph and its records: a window under a parametrizer that holds two branches, and the readings and the touch of three keys, each record naming its step, its key's lifetime and its sequence |
+| `fixtures/drained-expiry.plexus`, `fixtures/generate-drained-expiry.jq` | The [drained-expiry](#drained-expiry) domain's graph and its payloads: one JSON array per source with the records of seven lanes, each lane on two interleaved branches of its own, and the state the parked records wait for |
 | `fixtures/moved-branch.plexus`, `fixtures/generate-moved-branch.jq` | The [moved-branch](#moved-branch) domain's graph and its records: a materialized relay and a window under a parametrizer with four partitions, and the readings of five branches, four of which a change to eight partitions moves, with the touches that move a branch without giving its window a row |
 | `fixtures/replaced-owner.plexus`, `fixtures/generate-replaced-owner.jq` | The graph and the records of the domain that [replaced-owner](#replaced-owner) and [returned-replica](#returned-replica) install: a window under a parametrizer with one partition, and the readings of the branch both owners of the window serve and of the one that starts at the second owner |
+| `fixtures/missed-move.plexus`, `fixtures/generate-missed-move.jq` | The [missed-move](#missed-move) domain's graph and its records: a window under a parametrizer with four partitions, and the readings of twelve branches, eight of which a change to eight partitions moves |
+| `fixtures/missed-inherited-move.plexus`, `fixtures/generate-missed-inherited-move.jq` | The [missed-inherited-move](#missed-inherited-move) domain's graph and its records: a window under a parametrizer that inherits its partitions from the source's topic, and the readings and notes of twelve branches with the Kafka partition the producer writes each to |
 | `fixtures/restarted-replica.plexus`, `fixtures/generate-restarted-replica.jq` | The [restarted-replica](#restarted-replica) domain's graph and its records: a window and a source whose position the domain keeps, both fed by one topic, and the readings of the branch that runs from the start and of the one that starts once the replica is back |
+| `fixtures/blocked-replica.plexus`, `fixtures/generate-blocked-replica.jq` | The [blocked-replica](#blocked-replica) domain's graph and its records: a materialized relay remembering each customer's newest order and a junction recalling it, fed by one topic, with four sequential write steps and a final recall step for branches `alpha` and `beta` |
+| `fixtures/stopped-owner.plexus`, `fixtures/generate-stopped-owner.jq` | The [stopped-owner](#stopped-owner) domain's graph and its records: a window and, behind it, two junctions a placement rule keeps on one node, the readings eight branches send in turn while a node stops, and the ones that complete every window afterwards |
 | `fixtures/replaced-state.plexus`, `fixtures/generate-replaced-state.jq` | The [replaced-state](#replaced-state) domain's graph and its records: a window, a deduplicator, an inferencer and a WASM guest under a parametrizer with one partition, and the readings of two branches, which carry one more field while the window's schema has it |
 | `fixtures/wasm-replica-loss.plexus`, `fixtures/generate-wasm-replica-loss.jq` | The graph of the [wasm-replica-loss](#wasm-replica-loss) and [wasm-reset-owner-loss](#wasm-reset-owner-loss) scenarios and its burst records: an unacknowledged and an acknowledged source that each feed two interleaved branches of one counting WASM guest, and a placement rule that keeps the graph on one server |
 | `fixtures/held-rows.plexus`, `fixtures/generate-held-rows.jq` | The [held-rows](#held-rows) domain's graph and its burst notifications: a reorderer that holds what an acknowledged Kafka source and one without acknowledgements send it, and one burst per source whose notifications alternate between two branches out of order |
@@ -375,16 +385,17 @@ A run needs a Linux Docker host with the following.
   `acknowledgements`, `inferencer-errors`, `state-defaults`, `slow-replica` and `credential-renewal`
   mounts it into Pumba's container, after checking Pumba's version and its access with a dry run.
 - **Network fault support.** The partition, degraded-link, former-owner, backup-fault,
-  restore-fault, graceful-stop, relocated-chain, stopped-confirmations, stopped-retry,
+  restore-fault, graceful-stop, relocated-chain, stopped-owner, stopped-confirmations, stopped-retry,
   observed-handoff, moved-partition, moved-rows, interrupted-copy, stale-claim,
-  interrupted-takeover, hostname-handover, kept-records and crowded-sender scenarios, the
-  `owner-partition` and `voter-partition` faults and mixed instability need a kernel that offers the
-  `prio`, `sfq` and `netem` queueing disciplines and `iptables` inside container network namespaces.
-  Each run proves this on the worker before it starts; see [Network
+  interrupted-takeover, missed-move, missed-inherited-move, hostname-handover, kept-records and
+  crowded-sender scenarios, the `owner-partition` and `voter-partition` faults and mixed instability
+  need a kernel that offers the `prio`, `sfq` and `netem` queueing disciplines and `iptables` inside
+  container network namespaces. Each run proves this on the worker before it starts; see [Network
   Preflight](#network-preflight).
   - GitHub-hosted `ubuntu-24.04` workers qualify once the job has loaded `sch_prio`, `sch_sfq` and
     `sch_netem`. The repository's CI shards run on them, and their job loads those modules before it
     pulls the image and stops the shard there when the kernel cannot provide one.
+  - A [drained-expiry](#drained-expiry) run needs the same support and proves it the same way.
 - **Storage fault support.** The [iceberg-commit-drop](#iceberg-commit-drop) scenario keeps each
   node's temporary files on a filesystem of its own, and the [slow-replica](#slow-replica) scenario
   each node's node database. The filesystem is an ext4 image in the run directory that a
@@ -466,6 +477,22 @@ between them. A CLI read whose typed answer the run parses therefore keeps the t
 and `.stderr`, and parses stdout alone, so a report on stderr cannot land inside the answer. The
 request still fails when either stream reports an error.
 
+### BigQuery Fixture
+
+Packaged-image runs that need a BigQuery service can source `scripts/chaos/fixtures/bigquery.sh`,
+call `prepare_bigquery_fixture` with the run's artifact directory, and add
+`scripts/chaos/compose.bigquery.yaml` with the `bigquery` profile. The helper reads the same image
+pins as the [Rust test dependency](./integration-test-lifecycle.md#bigquery) and creates a disposable
+authority for the proxy. The proxy presents a certificate for `bigquery` and `127.0.0.1`. Nodes on
+the run network use `https://bigquery:9050` for REST and `https://bigquery:9060` for Storage Write.
+Host probes get the loopback ports from Compose and use `bigquery-tls/ca.pem` to verify the proxy.
+Only the proxy can reach the emulator on its private network.
+
+The scenario provisions and removes its own datasets in `nervix-test`. Its setup checks an
+authenticated datasets read, `SELECT 1`, and `GetWriteStream` for the prepared table before appending
+to `_default`. The fixture self-test validates the rendered images, network and port bindings, and
+certificate names with `bash scripts/chaos/tests/bigquery-fixture-self-test.sh`.
+
 ### Node Settings
 
 Every node listens for:
@@ -498,21 +525,27 @@ inspection where a verdict depends on them:
 | Raft heartbeat, and the election window derived from it | 250 ms, so 1.5 to 3 seconds | 1.5 seconds, so 9 to 18 seconds, for `pause-resume`, `replaced-owner`, `returned-replica`, `interrupted-copy`, `stale-claim`, `interrupted-takeover`, `resumed-owner`, `--fault owner-pause` and other `--fault voter-pause` deployments outside `domain-time`; 1 second for the one refused process of `prerequisite-refusal` |
 | Node unavailability timeout | 10 seconds | 15 seconds for `pause-resume`, `replaced-owner`, `returned-replica`, `interrupted-copy`, `stale-claim`, `interrupted-takeover`, `resumed-owner`, `--fault owner-pause` and `--fault voter-pause`; 30 seconds for `paused-subscriber`; 2 minutes for `moved-branch --fault holder-crash`; 10 minutes for `restarted-replica`, which lowers it to 10 seconds before it loses the owner |
 | Raft snapshot entry threshold, covered log entries retained | 10,000; 1,000 | 64; 16 for `stale-follower` |
-| State snapshot interval, replica count | 30 seconds; 0 | 1 second, and on three nodes one replica, for `stateful`, `database-failure` and `lifetimes`; 1 second and one replica for `wasm-replica-loss`, `wasm-reset-owner-loss`, `interrupted-copy`, `stale-claim` and `interrupted-takeover`; 1 second for `returning-branch` and `moved-branch`, and one replica for `moved-branch --fault claimant-loss`; 1 second and one replica for `replaced-state` and `restarted-replica`; 1 hour and one replica for `replaced-owner`, `returned-replica` and `long-catalog`; one replica for `restore-fault` and `restore-volume` |
+| State snapshot interval, replica count | 30 seconds; 0 | 1 second, and on three nodes one replica, for `stateful`, `database-failure` and `lifetimes`; 1 second and one replica for `wasm-replica-loss`, `wasm-reset-owner-loss`, `interrupted-copy`, `stale-claim` and `interrupted-takeover`; 1 second for `returning-branch` and `moved-branch`, and one replica for `moved-branch --fault claimant-loss`; 1 second and one replica for `replaced-state` and `restarted-replica`; 1 second and two replicas for `blocked-replica`; 1 hour and one replica for `replaced-owner`, `returned-replica` and `long-catalog`; 2 minutes for `missed-move`; one replica for `restore-fault`, `restore-volume` and `stopped-owner` |
+| Shutdown timeout | The option's default, 10 minutes | 30 seconds for `stopped-owner` |
 | Forced recovery budget (`OWNERSHIP_FORCED_RECOVERY_BUDGET`) | 5 seconds | 90 seconds for `interrupted-takeover` |
-| Branch expiration scan | The option's default, 30 seconds | 1 hour for `replaced-owner`, `returned-replica` and `long-catalog` |
+| Branch expiration scan | The option's default, 30 seconds | 1 hour for `replaced-owner`, `returned-replica`, `missed-move` and `long-catalog` |
 | State replica catch-up pages per pass | 64 | 1 for `long-catalog` |
-| Log filter, `RUST_LOG` | `nervix=info` | Also `debug` for the module that hears the replicas' answers, for `restarted-replica` |
+| Log filter, `RUST_LOG` | `nervix=info` | Also `debug` for the module that hears the replicas' answers, for `restarted-replica`; only `warn` for the module that publishes schedule revisions, for `stopped-owner` |
 | Command retry validity | 15 minutes | 3 minutes for `restore-fault --fault reclamation-owner-crash` |
 | Interconnect relay receive bound | The executor's encoded relay limit | 8,192 bytes, node by node, for `capability-roll` |
 | Node memory | What the node detects | 1 GiB, on node-2 for `acknowledgements`, on node-3 for `crowded-relays` and `many-rows`, and on node-2 and node-3 for `crowded-sender` |
 | Memory for what other nodes send to a node's relays | A sixteenth of the node's memory | 8 MiB on node-3 for `crowded-links` |
+| Memory limit of the node's container | None | 4 GiB on every node, for `capability-roll` |
+| Data, the limit on what a node's graphs hold | 56% of the node's memory | 1 MiB on the ingestors' node for `lifetimes --fill-data`, with the smaller relay operations, HTTP bodies and listener buffers that [fit it](#a-full-node) |
 
-The [node-settings](#node-setting-changes) scenarios add `compose.node-settings.yaml`, which
-starts every node through `node-launch.sh` so the controller can choose the settings of each node's
-next process. A setting chosen that way is not in Docker inspection: those scenarios read what each
-process runs from its own public description and from the line the launcher logs for every setting
-it applies.
+The nodes of a [drained-expiry](#drained-expiry) run scan for expired branches every second, so the
+moment a branch expires tells when its `TTL` began.
+
+The [node-settings](#node-setting-changes) scenarios and a lifetimes run with [a full
+node](#a-full-node) add `compose.node-settings.yaml`, which starts every node through
+`node-launch.sh` so the controller can choose the settings of each node's next process. A setting
+chosen that way is not in Docker inspection: those runs read what each process runs from its own
+public description or its metrics, and from the line the launcher logs for every setting it applies.
 
 ### Interconnect TLS
 
@@ -573,6 +606,7 @@ with the symptoms their verdicts name.
 | `--case CASE`, `--partition-seconds N` | `partition-recovery` | `all`, `follower`, `asymmetric`, `leader` or `quorum-loss`, default `all`; 20 to 600, default 45 |
 | `--isolation-seconds N` | `former-owner-restart` | 20 to 600, default 45 |
 | `--fault FAULT` | `stateful`, `repartition`, `moved-branch`, `database-failure`, `endpoints`, `binding-endpoints`, `lifetimes`, `domain-time`, `backup-fault`, `restore-fault` | See those scenarios. One node supports `none` and `cluster-restart`. Default `none`; `cluster-restart` for `moved-branch`, which accepts it, `holder-crash` and `claimant-loss`; `node-volume` for `database-failure`; `backup-fault` requires `owner-crash`, `leader-crash`, `owner-partition` or `rolling-restart`, and `restore-fault` requires `leader-crash`, `leader-partition`, `owner-crash` or `reclamation-owner-crash` |
+| `--fill-data` | `lifetimes` with three nodes and `--fault owner-crash` | Off. Fills the node of the scenario's ingestors before the crash and holds it full through it. See [A Full Node](#a-full-node) |
 | `--replaces KIND` | `alteration-handover` | `deduplicator` or `error-arm`, default `deduplicator`. See [Alteration Handover](#alteration-handover) |
 | `--state-partitions N` | `stateful` | 1 or 4; default 1. Smoke and soak include four partitions through an owner crash. |
 | `--profile NAME` | `degraded-links` | `all`, `delay`, `jitter`, `random-loss`, `burst-loss`, `rate-limit` or `combined`, default `all` |
@@ -581,14 +615,16 @@ with the symptoms their verdicts name.
 | `--max-backlog N`, `--min-throughput-pct N` | `degraded-links` | 1 to 1,000, default 200; 1 to 100, default 50 |
 | `--max-recovery-backlog N`, `--max-memory-bytes N`, `--max-pending N` | `degraded-links`, `mixed-instability` | 0 to `--max-backlog`, default 20; at least 1 MiB, default 1 GiB; at least 1, default 128 |
 | `--seed N`, `--duration D`, `--policy POLICY`, `--coverage LIST`, `--plan FILE` | `mixed-instability` | See [Mixed Instability](#mixed-instability) |
-| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `stopped-intake`, `stopped-rate-limit`, `rate-limit-skip`, `stopped-poll`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `cbor-decimal`, `window-terminal`, `returning-branch`, `moved-branch`, `replaced-owner`, `returned-replica`, `replaced-state`, `relocated-chain`, `observed-handoff`, `moved-partition`, `moved-rows`, `interrupted-copy`, `stale-claim`, `long-catalog`, `traded-keys`, `new-keys`, `late-switch`, `grown-topic`, `twice-grown-topic`, `grown-timers`, `restarted-partition`, `reset-moving-keys`, `backup-moving-keys`, `paused-endpoint`, `stopped-requests`, `stopped-confirmations`, `stopped-retry`, `iceberg-commit-drop`, `paused-subscriber`, `state-defaults`, `slow-replica`, `kept-connections`, `kept-records`, `wasm-replica-loss`, `wasm-reset-owner-loss`, `crowded-relays`, `many-rows`, `crowded-links` and `crowded-sender` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
+| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `stopped-intake`, `stopped-rate-limit`, `rate-limit-skip`, `stopped-poll`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `correlator-takeover`, `inferencer-errors`, `window-result`, `cbor-decimal`, `window-terminal`, `returning-branch`, `moved-branch`, `replaced-owner`, `returned-replica`, `missed-move`, `missed-inherited-move`, `replaced-state`, `relocated-chain`, `observed-handoff`, `moved-partition`, `moved-rows`, `interrupted-copy`, `stale-claim`, `long-catalog`, `traded-keys`, `new-keys`, `late-switch`, `grown-topic`, `twice-grown-topic`, `grown-timers`, `restarted-partition`, `reset-moving-keys`, `backup-moving-keys`, `paused-endpoint`, `stopped-requests`, `stopped-confirmations`, `stopped-retry`, `iceberg-commit-drop`, `paused-subscriber`, `state-defaults`, `slow-replica`, `kept-connections`, `kept-records`, `wasm-replica-loss`, `wasm-reset-owner-loss`, `crowded-relays`, `many-rows`, `crowded-links` and `crowded-sender` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
 
-`hostname-handover`, `restarted-replica`, `moved-timers`, `stopped-timers`, `unplaced-reader`,
-`prometheus-exposition` and `moved-relay-order` take `--expect-failure` as well. The sections
-[Hostname Handover](#hostname-handover), [Restarted Replica](#restarted-replica), [Moved
-Timers](#moved-timers), [Stopped Timers](#stopped-timers), [Unplaced Reader](#unplaced-reader),
-[Prometheus Exposition](#prometheus-exposition) and [Moved Relay Order](#moved-relay-order) show
-the commands.
+`hostname-handover`, `restarted-replica`, `blocked-replica`, `stopped-owner`, `moved-timers`,
+`stopped-timers`, `unplaced-reader`, `prometheus-exposition`, `moved-relay-order` and
+`drained-expiry` take `--expect-failure` as well. The sections [Hostname
+Handover](#hostname-handover), [Restarted Replica](#restarted-replica), [Blocked
+Replica](#blocked-replica), [Stopped Owner](#stopped-owner), [Moved Timers](#moved-timers),
+[Stopped Timers](#stopped-timers), [Unplaced Reader](#unplaced-reader), [Prometheus
+Exposition](#prometheus-exposition), [Moved Relay Order](#moved-relay-order) and [Drained
+Expiry](#drained-expiry) show the commands.
 
 The focused checks run parts of the runner on their own:
 
@@ -613,7 +649,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-stateful-verifiers` | The state, clock and window verdicts, with a guest that continues from an older copy accepted only after a fault and only when the copy holds every record before the milestone, with a branch's reported reset accepted only where its output shows it and every other loss silent, and the per-key order of a per-partition emitter across a branch's previous and current partitions; the milestone's wait for the guest saves, over a typed WASM state page that shows every save copied, shows a replica or a disk behind, a replica missing, a branch without a save or a failed save, left entries unread or was refused; and the stateful placement read from every entity's `DESCRIBE` answer, `DESCRIBE INFERENCER`'s unit lines included, unprefixed for a single unit and under each partition's label, on the state owner and off a faulted one |
 | `just test-chaos-repartition-verifiers` | The option rules of [repartition](#repartition), its reader and window predicates, and its recovery and transition verdicts against synthetic transcripts: a replicated holder crash that reported every forced recovery, a moved unit with no recovery report or still on the killed node, a replicated deployment that reset a holding unit, a fault whose node owned nothing, a holder crash without replicas that reported every reset and one whose holder lost a key without naming its component or reported a promotion; a killed leader that owned no stateful unit, one whose units reported their recovery and one whose moved unit reported none; a transition open at the fault that retired, one whose holder had already given its key away, one that never retired or had retired before the fault, a node still in the previous epoch or counting a pending key, a retirement logged before the fault, a change to another count and a materialized row lost while the transition retired; and a [sequential growth](#sequential-growth) whose fault and restart landed while the sources disagreed and whose agreed layout was published once, one whose fault came after the sources agreed or while a reader still read, one whose reader resumed or waited for something else before the second source grew or listed fewer units, one whose parametrizer left its previous layout before the second source grew, and one that logged a failed topology publication after the sources agreed. The stateful self-test judges the processors' reported resets and the partitioned emitter's order |
 | `just test-chaos-inspection-verifiers` | The option rules of `--inspect-state`; its [reads](#state-inspection-during-failover) through the production CLI requests, which take the answer from stdout when the report of a refused read lands inside it or comes first, when a JSON Lines read is refused after its records and when other output on stderr lands inside its records or inside `DESCRIBE CLUSTER`; the observation normalizer; and the verdict on passing evidence and on each way a report can name the wrong owner, process or stage, lose durable state, hold rows its input never carried, or resume a continuation that is refused, leaves out a key or returns one again |
-| `just test-chaos-lifetimes-verifiers` | The option rules of `lifetimes`, and its [verdicts](#lifetimes) against synthetic ledgers: records enriched with their branch's profile, with an ignored lower or equal timestamp's version, or before a replacement applied; a lost parked record; repeats with and without a fault, before and past the milestone; generated rows of a state never held or going back; malformed and lost windows; a rotation that evicted nothing; an expiring branch that never expired or kept its first profile; a lost late record; and buffered records that were not held or waited for their flush interval |
+| `just test-chaos-lifetimes-verifiers` | The option rules of `lifetimes`, and its [verdicts](#lifetimes) against synthetic ledgers: records enriched with their branch's profile, with an ignored lower or equal timestamp's version, or before a replacement applied; a lost parked record; repeats with and without a fault, before and past the milestone; generated rows of a state never held or going back; malformed and lost windows; a rotation that evicted nothing; an expiring branch that never expired or kept its first profile; a lost late record; buffered records that were not held or waited for their flush interval; and a [full node](#a-full-node) whose sources did not wait, waited without need, read on while it was full or did not read on after it, or that refused work |
 | `just test-chaos-endpoint-verifiers` | The option rules of `endpoints`, and its [route and WebSocket verdicts](#endpoints) against synthetic ledgers: accepted records that reach the output; a lost, repeated, altered or unsent record; a record never accepted or abandoned; a client that stopped early; a route that answered 404; a retained connection that was refused with 1013, closed otherwise or not probed; a delivered probe; and a lost, repeated or altered frame |
 | `just test-chaos-correctness-harness` | The [correctness harness](#correctness-reproductions) against stand-ins and synthetic evidence: the rules of `--expect-failure`; a burst's record and accepted ledger, including a producer that delivered part of it; negative-outcome counters that stayed, rose through ended waits, failed trees or unsent records, went back, are missing, or cannot be read; message-error counters that rose, went back or cannot be read, and only of the named node; the strict verdict on an exact delivery, on replay duplicates, a lost, changed or unexpected record, rising counters, an error event inside the window, thousands of error events and of lost records, an expected error event counted apart from them, a quiet window an observer did not follow throughout, and sources that share an event ID; its expected failures reported once and never delivered, delivered, reported short or over, beside another error event or a lost record, not accepted, or without their counters; and every outcome of an expected failure |
 | `just test-chaos-acknowledgements` | What [acknowledgements](#acknowledgements) observes, with only the required run tools on the `PATH`: the refused oversized row in node 1's log, and not a log without it, one Docker could not read, or a refusal of another relay's row or for another node; both rows at the junction; the oversized source's replay; the healthy source's acknowledgement; and the output row. Also a wait that needs a program the host does not have, which ends as a setup error naming it, and one whose container lacks a program, which times out |
@@ -623,14 +659,20 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-graceful-stop` | The option rules of [graceful-stop](#graceful-stop), its fixture generator, and the verdict of its `STOP` answer on a plain answer, one saying nothing was cut, a silent cut, a reported cut, an enforced stop and a refused one |
 | `just test-chaos-stopped-intake` | The option rules of [stopped-intake](#stopped-intake), its payload generator, and its verdict on an exact delivery and on one that lost every record the ingestor held when the stop arrived |
 | `just test-chaos-stopped-poll` | The option rules of [stopped-poll](#stopped-poll), its answer generator, its Prometheus server, which gives each answer to one query and records a reader that left early, the samples it counts as accepted, and its verdict on an exact delivery and on one that lost the answer the stop met |
-| `just test-chaos-correlator-comparison` | The option rules of [correlator-comparison](#correlator-comparison), its fixture generator and the split of its orders between their two sources, the [expected pairs](#expected-pairs) of its sides, earliest first among twin orders, the strict verdict of pairs with the correlator's reports as expected error events, and its verdict over the reported key failures: every failure reported once, none, more than failed, and evidence that cannot be judged |
+| `just test-chaos-correlator-comparison` | The option rules of [correlator-comparison](#correlator-comparison), its fixture generator and the split of its orders between their two sources, the [expected pairs](#expected-pairs) of its sides, earliest first among twin orders, the strict verdict of pairs with the correlator's reports as expected error events, and its verdict over the reported comparison failures: every failure reported once, none, more than failed, and evidence that cannot be judged |
+| `just test-chaos-correlator-takeover` | The option rules of [correlator-takeover](#correlator-takeover), its fixture generator and its verdict: an exact output, second matches of orders that were sent again, more of them than that, an order that waited twice without being sent again, lost orders, a pair that formed twice, a reminder in another branch, and evidence that cannot be judged |
 | `just test-chaos-window-terminal` | The option rules of [window-terminal](#window-terminal), its burst generator, the results it expects from accepted readings, three at a time per branch with an incomplete window left out, and its verdict on an exact ledger, a result produced twice, a result whose total differs from its readings and negative outcomes before the restart |
 | `just test-chaos-returning-branch` | The option rules of [returning-branch](#returning-branch), its record generator, the results it expects from accepted records, three readings at a time per lifetime of each branch with the touch and the windows of an ended lifetime left out, and its verdict on an exact ledger, a lost returning reading, a result produced twice and a result whose total differs from its readings |
+| `just test-chaos-drained-expiry` | The option rules of [drained-expiry](#drained-expiry), its payload generator, and the [branch-lifetime verdict](#branch-lifetimes) on branches that expired one TTL after their last record was delivered, branches that expired while they held records, branches that never expired, and an outage that held records for less than one TTL |
 | `just test-chaos-moved-branch` | The option rules of [moved-branch](#moved-branch), its record generator, the moves it waits for before the crash and at the end, the node it puts the former partitions on and the placement it requires, when a crash still comes before the former partitions save again, the node it loses with its volume, the replica that has to take over and when the loss still comes before the new partitions tell their replicas of a second branch, the losses it reads from the nodes' counters, the results it expects from accepted readings, three at a time per branch, the readings it names as lost, and its verdict on an exact ledger, readings lost because a window was taken over again or started from nothing, a result produced twice, a result whose total differs from its readings, branches that came back to a former partition, a run whose partitions did not say what they hold, a partition change that never finished and a node that was recorded lost beside the one the run lost itself |
 | `just test-chaos-name-server` | The [name server](#network-and-addresses) of a [moved-branch](#moved-branch) run that crashes all three nodes: the deployment its overlay renders with the Compose plugin and without a daemon, the answers the run waits for, the questions it reads in the server's log, and the [late start](#process-faults) of the last node, its order, its delay and its failure when Docker was too slow |
 | `just test-chaos-replaced-owner` | The option rules of [replaced-owner](#replaced-owner), its deployment, its record generator, the part it gives each node by who owns the parametrizer's partition, when the window lies on its planned nodes, the lead it requires of the former owner, the results it expects from accepted readings, and its verdict on an exact ledger, readings lost because the former owner took over without a branch, a missing result, a result produced twice and a result whose total differs from its readings |
 | `just test-chaos-returned-replica` | The option rules of [returned-replica](#returned-replica), the records it sends, the part it gives each node, with the parametrizer's partition on the steady one, the place it requires of that partition before the second loss, the order of its steps, and its verdict on an exact ledger and on readings lost with a branch that began while the former owner was away |
+| `just test-chaos-missed-move` | The option rules of [missed-move](#missed-move), its record generator, the part it gives each node, the moves it waits for, the cut it makes on each link and the order in which it ends them, the results it expects from accepted readings, and its verdict on an exact ledger, readings lost because the window's node deleted a branch that had moved, a missing result, a result produced twice, a result whose total differs from its readings and a partition change that never finished |
+| `just test-chaos-missed-inherited-move` | The option rules of [missed-inherited-move](#missed-inherited-move), its record generator with the Kafka partition of every record, when it takes the records of a step for confirmed, what it waits for during the outage, the results it expects from accepted records, and its verdict on exact ledgers, readings lost because the window's node deleted a branch that had moved, a missing result, a note that did not leave or left twice, and a partition change that never finished |
 | `just test-chaos-restarted-replica` | The option rules of [restarted-replica](#restarted-replica), its deployment, its record generator, the part it gives each node by who leads the cluster and owns the parametrizer's partition, when the window and the second source lie on their planned nodes, the statements that place the graph, the two answers it requires in the owner's log, the results it expects from accepted readings, and its verdict on exact ledgers, a replica that took over without the last readings, a source that waited for good, and a reading passed on twice, never, changed or from nowhere |
+| `just test-chaos-blocked-replica` | The option rules of [blocked-replica](#blocked-replica), its record generator, the part it gives each node by who leads the cluster, its placement and failover predicates, the rows it expects from accepted writes and recalls, and its verdict on exact ledgers, a takeover that recalled stale rows, a stalled step, and missing, duplicate, changed or unexpected records |
+| `just test-chaos-stopped-owner` | The option rules of [stopped-owner](#stopped-owner), its deployment, its record generator, the part it gives each node by who leads the cluster, when the window and the group lie on their planned nodes and when other nodes run them, the statements that place the graph, the link it slows, what it reads of a stopped node's report, the results it expects from accepted readings, and its verdict on an exact ledger, moves that were disrupted or had nowhere to go, readings lost because the replica node went on from its own copy, a result produced twice and a result whose total differs from its readings |
 | `just test-chaos-replaced-state` | The option rules of [replaced-state](#replaced-state), its record generator, the part it gives each node by who owns the parametrizer's partition, when the four graph nodes lie on their planned nodes, the statements that place the graph and replace every state, the results it expects from accepted readings, and its verdict on exact ledgers, states that all started from nothing, a window that lost one branch or one reading, a total that differs from its readings, and for each other graph node a result that is missing, repeated or different |
 | `just test-chaos-wasm-replica-loss` | The option rules of [wasm-replica-loss](#wasm-replica-loss), its record generator, how it sends a burst to both sources, what it reads from a placement answer and from its bursts, and its verdict on an exact ledger, records whose count was taken back, records read again, a record counted twice, records and a whole branch that never arrived, and records that waited for the lost replica |
 | `just test-chaos-wasm-reset-owner-loss` | The option rules of [wasm-reset-owner-loss](#wasm-reset-owner-loss), its rounds, the resets it asks for, how it recognizes the server that took the processor over, and its verdict on an exact ledger, a new state that was lost with its owner, a reset state that came back, a branch nobody reset that lost its state, a record counted and delivered twice, a record that never arrived, and refusals before and after the loss |
@@ -760,10 +802,11 @@ Records fall due one interval apart on the kernel's uptime clock, which the load
 
 Two records are therefore at least half an interval apart, less the 10 ms the clock resolves.
 
-The stateful and domain-time scenarios add a second load beside the first:
+The stateful, domain-time and [stopped-owner](#stopped-owner) scenarios add a second load beside
+the first:
 
-- `state-load`, at one record a second
-- `paced-load`, at one record every 250 ms
+- `state-load`, at one record a second, and at one every 50 ms in `stopped-owner`
+- `paced-load`, at one record every 250 ms, in `domain-time`
 
 Each runs the same script with its own fixture, topic and stop file. `manifest.json` lists every
 load under `loads`, with its service, topic and interval.
@@ -792,6 +835,9 @@ keys](#backup-moving-keys), the [kept connections](#kept-connections), the [kept
 records](#kept-records), the [crowded relays](#crowded-relays), the [many rows](#many-rows) and the
 [crowded links](#crowded-links) do the same. Moved rows and new keys drain nodes, which moves the
 baseline's graph nodes too, and a planned move repeats no record.
+
+A [drained expiry](#drained-expiry) does the same: it faults no node, and it holds records only in
+its own domain.
 
 When a fault scenario's output stays short of the accepted input past its bound, the runner still
 saves the available output and runs the exact verifier, so the ledger names the missing IDs. The
@@ -893,6 +939,10 @@ every kind of exit, including `--keep` and an interrupted run.
     finding, because the unit would stay saved on the stopped node until it restarts.
   - A one-node stop has no replacement: it saves what it holds and reports
     `outcome=NowhereToMove`.
+
+  A [stopped owner](#stopped-owner) run judges itself how the moves ended. Its proof admits a stop
+  that reports `outcome=Disrupted` for its moves and exits with code 1, and still requires every
+  completed phase line and no forced end.
 - **Crash.** Pumba's `kill --signal SIGKILL`. The recording must hold a signal-9 kill event and a
   die event with exit code 137, and the container must stay stopped for the whole declared
   outage.
@@ -927,7 +977,7 @@ imply exactly the planned links. The plan takes one of three forms:
 - **Quorum loss.** Each node gets one netem configuration that covers both of its peers.
 
 A partition plan targets only node-to-node links. The broker, load, observer, CLI and probe
-containers keep their routes. Five scenarios install rules that are not a partition plan:
+containers keep their routes. Seven scenarios install rules that are not a partition plan:
 
 - [Backup Faults](#backup-faults) installs two netem rules, each on its own interface: an
   acknowledgement gate on the broker's egress to one node, and a rate limit on the leader's egress
@@ -935,6 +985,8 @@ containers keep their routes. Five scenarios install rules that are not a partit
 - [Graceful Stop](#graceful-stop) installs the same acknowledgement gate on the broker's egress to
   the node that runs its emitters, as its slow destination, for at most about half a minute
   around a `STOP`.
+- [Drained Expiry](#drained-expiry) installs that acknowledgement gate too, as a destination that
+  is gone for about 70 seconds.
 - [Restore Faults](#restore-faults) delays the leader's egress toward both followers with one netem
   rule. Its `leader-partition` fault then installs an ordinary isolation of the leader beside that
   delay, and an INPUT rule on the leader that drops what the CLI's container sends it. That is the
@@ -1253,7 +1305,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `stale-follower` | 3 | An offline follower past log compaction | 1 s | 1,000, 1,800 s |
 | `former-owner-restart` | 3 | A former owner restarted behind peer-side isolation | 1 s | 1,000, 1,800 s |
 | `cluster-restart` | 1 or 3 | SIGKILL of every node | 1 s | 1,000, 1,800 s |
-| `capability-roll` | 3 | A graceful stop and restart of every node, leader first, each starting with a lower interconnect relay receive bound | 1 s | 1,000, 1,800 s |
+| `capability-roll` | 3 | A graceful stop and restart of every node, leader first, each starting with a lower interconnect relay receive bound in a container with a memory limit | 1 s | 1,000, 1,800 s |
 | `parameter-return` | 3 | A graceful stop of a follower while `ALTER CLUSTER SET` commits a change, a start refused for naming the parameter as its own setting, and its return | 1 s | 1,000, 1,800 s |
 | `parameter-live` | 3 | None; two `ALTER CLUSTER SET` changes applied live | 1 s | 1,000, 1,800 s |
 | `prerequisite-refusal` | 3 | A graceful stop of a follower, a start with a Raft heartbeat outside the compatibility bound, and its return | 1 s | 1,000, 1,800 s |
@@ -1264,7 +1316,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `repartition` | 3 | A change of the stateful parametrizer's partition count, declared or inherited, then none, or a crash of the node holding the moving keys or of the node claiming them before the change retires; or inherited sources grown one after the other, with a crash of that holder, that claimant or the leader while their counts disagree | 1 s, and `state-load` at 1 s | 1,000, 2,700 s |
 | `endpoints` | 1 or 3; one node only with no fault or a cluster restart | None, or a crash or partition of the endpoint owner, or a cluster restart | 1 s, and HTTP endpoint intake at 250 ms | 1,000, 1,800 s |
 | `binding-endpoints` | 1 or 3; one node only with no fault or a cluster restart | None, graceful owner stop/restart, owner crash/restart, or cluster restart | 1 s, and typed package submissions at 250 ms | 1,000 baseline records plus 400 binding records, 1,800 s |
-| `lifetimes` | 1 or 3; one node only with no fault or a cluster restart | None, or a crash or partition of the state owner, or a cluster restart | 1 s, and `life-load` at 500 ms | 1,000, 2,700 s |
+| `lifetimes` | 1 or 3; one node only with no fault or a cluster restart; `--fill-data` three nodes with an owner crash | None, or a crash or partition of the state owner, or a cluster restart | 1 s, and `life-load` at 500 ms | 1,000, 2,700 s |
 | `domain-time` | 1 or 3; one node only with no fault or a cluster restart | None, or each voter in turn crashed, paused, isolated or stopped, or a cluster restart | 1 s, and `paced-load` at 250 ms | 1,000, 2,700 s |
 | `graceful-stop` | 3 | A domain `STOP` while records rest in every buffer and a slow destination holds a publish on the wire, then a `START` | 1 s, and two [burst loads](#burst-loads) of an acknowledged and an unacknowledged source | 1,000, 1,800 s |
 | `stopped-intake` | 1 or 3 | None; a domain `STOP` while an ingestor without acknowledgements computes the route of 500 records it has read, and nothing else of the domain is in motion, then a `START` | 1 s, and three payloads of one unacknowledged source | 1,000, 1,800 s |
@@ -1276,14 +1328,20 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `acknowledgements` | 3 | Separate Kafka sources feed a small row and an oversized row into one junction collector; node 1 refuses the oversized row, which exceeds the receive bound node 2 announced, after the junction has handed the small row to its relay | 1 s, plus two scenario records | 24 baseline records, 900 s |
 | `key-failures` | 3 | None; a deduplicator and a reorderer whose keys cannot be computed for every third record of the source without acknowledgements | 1 s, and one burst load per source | 1,000, 1,800 s |
 | `correlator-comparison` | 1 or 3 | None; a correlator holds 60 orders while 72 payments arrive, 12 of whose keys cannot be computed | 1 s, and one burst load per source | 1,000, 1,800 s |
+| `correlator-takeover` | 1 or 3 | SIGKILL of the node that runs two correlators while they hold 220 orders, whose payments arrive once another node, or the restarted one, runs them | 1 s, and one burst load per source | 1,000, 1,800 s |
 | `window-terminal` | 3 | `RELOCATE`, `DRAIN NODE`, a graceful restart and a quiesced backup and restore of an attached window, and results that fail downstream | 1 s, and five burst loads per source | 180, 1,800 s |
 | `returning-branch` | 1 or 3 | SIGKILL of every node after a branch returned and its window saved a reading, while each processor's list of branches still names the key's former branch | 1 s, raised to 1 h and lowered again, and five burst steps of one source | 180, 1,200 s |
+| `drained-expiry` | 3 | A destination that is gone for longer than the branches' TTL, while records rest in every kind of buffer, in a collector, in a reorderer and on `REQUIRED WAIT`; no node faults | 1 s, and one burst load of an acknowledged and of an unacknowledged source | 1,000, 1,800 s |
 | `moved-branch` | 1 or 3 | SIGKILL of every node after new partitions took three window branches and four materialized rows over, while the next regular save of the window's lists of branches is an hour away and a fourth window branch still has to move; on three nodes the last one starts late, once the others were told that its name does not exist | 1 s, raised to 1 h and lowered again, and three burst steps of one source | 180, 1,200 s |
 | `moved-branch --fault holder-crash` | 3 | The same moves, and SIGKILL of the node that holds every former partition before those save again, while the new ones run on the other two | 1 s, raised to 2 minutes, and three burst steps of one source | 180, 1,200 s |
 | `moved-branch --fault claimant-loss` | 3 | SIGKILL of the node of a new partition that has just taken a second window branch over, and the loss of its volume, before that partition may tell its replica of the branch by itself. Its partitions go on from their replicas, and a new server takes the node's place | 1 s, raised to 1 h and lowered again, one state replica, and four burst steps of one source | 180, 1,200 s |
 | `replaced-owner` | 3 | A pause of a window's owner that lasts until another node has replaced it, and SIGKILL of that node once the former owner is back as its replica | 1 s, and four burst steps of one source | 180, 1,200 s |
 | `returned-replica` | 3 | The pause, return and SIGKILL of `replaced-owner`, while the node that owns the parametrizer's partition is touched by neither | 1 s, and four burst steps of one source | 180, 1,200 s |
+| `missed-move` | 3 | A cut that separates the node of a window's partitions from both others while new partitions take four of its branches over | 1 s, and four burst steps of one source | 180, 1,200 s |
+| `missed-inherited-move` | 3 | Cuts that separate the node of a window's partitions from each of the others while new partitions take four of its branches over, and that end one after the other | 1 s, and five steps of one source | 180, 1,200 s |
 | `restarted-replica` | 3 | SIGKILL of the node that keeps the copies of a window and of a source's position, twice, with its link from the leader cut in between, so that the first run can't take its owner's offers and the second can, and then SIGKILL of the owner, with one state replica | 1 s, and four burst steps of one topic | 180, 1,200 s |
+| `blocked-replica` | 3 | A one-way cut from the materialized relay's owner to one of its two replicas while the leader reaches both and membership keeps all three nodes live, three new rows written per branch during the cut, and then SIGKILL of the owner, with two state replicas | 1 s, and five burst steps of one topic | 180, 1,200 s |
+| `stopped-owner` | 3 | A graceful stop of the node that runs a window and a placement group whose copies another node keeps, 300 ms away, while readings go on arriving, with one state replica | 1 s, `state-load` at 50 ms, and one burst step of the same topic | 180, 1,200 s |
 | `replaced-state` | 3 | SIGKILL of the node of a window, a deduplicator, an inferencer and a WASM guest after the state of each was replaced while the domain ran, with one state replica: a schema change taken back, another key, another model version, a guest state reset | 1 s, and six burst steps of one source | 180, 1,200 s |
 | `wasm-replica-loss` | 3 | SIGKILL of the only node that holds a copy of a WASM processor's state, while no other node can take its place | 1 s, and four burst loads of an unacknowledged and an acknowledged source | 180, 1,200 s |
 | `wasm-reset-owner-loss` | 3 | SIGKILL of the node that runs a WASM processor, ten seconds after an operator reset two of its branches and more records followed | 1 s, and eleven burst loads of an unacknowledged and an acknowledged source | 180, 1,200 s |
@@ -2297,24 +2355,30 @@ setting the cluster refuses.
   the final ledger before it exits nonzero.
 - `scripts/chaos/tests/node-settings-self-test.sh`, part of every verifier self-check, holds the
   option rules, the launcher against a stand-in server, and every verdict below against passing and
-  contradicting descriptions, samples, logs and notice transcripts.
+  contradicting descriptions, node listings, kernel figures, samples, logs and notice transcripts.
 
 #### Capability Roll
 
 The run rolls a lower interconnect relay receive bound across the cluster, starting each node with
-`NERVIX_INTERCONNECT_RELAY_BATCH_BYTES=8192`. Each node claims its receive bounds in its committed
+`NERVIX_INTERCONNECT_RELAY_BATCH_BYTES=8192`. It also checks the
+[memory each node shows](./sizing.md#how-much-room-a-server-has) against the kernel, through the
+restart of every node. Each node claims its receive bounds in its committed
 [node record](./node-settings.md#committed-node-capabilities), every sender adopts its receiver's
 claim, and the cluster-effective bound is the componentwise minimum of the live claims. For most of
 the roll the nodes therefore run two values of one negotiated bound. The deployment's own bound is
 the executor's encoded relay limit, 32 MiB. One baseline row encodes to far less than 8,192 bytes,
-so a batch above the lower bound slices into parts that fit and no row is refused. The run proceeds
-in order:
+so a batch above the lower bound slices into parts that fit and no row is refused.
+
+`compose.capability-roll.yaml` gives every node's container a memory limit of 4 GiB. A node must
+then size itself from its container, not from the worker, and the room it shows has a limit the run
+can read as well. The run proceeds in order:
 
 1. Every node's own `DESCRIBE CLUSTER` must, within 60 seconds, name every live node with a
    committed claim of its live incarnation at the deployment's bound, an adopted bound for each peer
    equal to that peer's claim, all four bounds included, and the componentwise minimum as the
    cluster-effective bound. A deployment bound not above 8,192 bytes is a setup error, because the
-   roll would change nothing.
+   roll would change nothing. Every node must also show every node's memory as the kernel gives it,
+   as [below](#memory-against-the-kernel).
 2. The run stops the observed leader first and then every other node once. Before each stop, the
    process about to stop must have counted no interconnect connection refused over a prerequisite.
    While the node is stopped, the survivors must agree on a caught-up leader within 90 seconds and
@@ -2323,16 +2387,38 @@ in order:
    description must, within 60 seconds, name the restarted node at a new incarnation with the lower
    claim, every node already rolled with the lower claim, every other node with the deployment's,
    every peer's live claim adopted and the cluster-effective bound at the minimum.
-4. After the last restart every node claims the lower bound and adopts it from every peer: the
+4. A survivor is asked for `DESCRIBE CLUSTER` up to five times a second, from before the stop until
+   it has shown the memory of the new process. Every memory reading in its answers must be one of the
+   incarnation the same answer gives that node. The survivor must have shown a reading of the process
+   that stopped and one of the process that replaced it. Every node must then show every node's
+   memory as the kernel gives it again.
+5. After the last restart every node claims the lower bound and adopts it from every peer: the
    change has taken full effect.
+
+<a id="memory-against-the-kernel"></a>
+
+**Memory against the kernel.** The run reads `memory.max`, `memory.current`, `memory.stat` and
+`/proc/meminfo` inside every node's container, asks every node for `SHOW NODES FORMAT JSON`, and
+reads the files again. Within 60 seconds one such round must agree for every node in every answer:
+
+- The server's RAM is the first physical memory, with exactly the kernel's `MemTotal`.
+- The node is sized for exactly the limit of its container, and its reading holds a control group
+  with exactly that limit.
+- The usage and the file cache are within 64 MiB and 16 MiB of the range between the two reads, and
+  the room under the limit is the limit less the usage without its file cache.
+- Available RAM is within a factor of two of `MemAvailable`, which every other process on the worker
+  moves.
+- The node's room is the smallest that any bound leaves, no figure is missing, and the reading is
+  one of the process whose record the answer shows.
 
 At the end, no process may have counted a refusal in
 `nervix_interconnect_connection_failures_total{reason="prerequisite"}`, and no node's log since the
 roll began may report a refused join, handshake or run. Each node's Docker events must be exactly
 its signal-15 kill, its exit 0 and its explicit start. `capability-roll/` keeps every step's
-descriptions and claims verdict, the logs and the node events, and
+descriptions and claims verdict, the survivor's answers through the restart, the kernel's files and
+the answers they are compared with, both memory verdicts, the logs and the node events.
 `results/capability-roll-progress.json` records the deployed and rolled bounds, the order, each
-step's incarnations and timings and the refusal counts.
+step's incarnations, timings and verdicts, and the refusal counts.
 
 #### Parameter Return
 
@@ -2734,12 +2820,11 @@ way. The run reads in four phases:
   batch. After the fault, the relay still holds profile version 2 or later for both branches, the
   deduplicator still remembers every key read at the milestone, and the WASM processor lists the
   guest state of both branches.
-- **Held rows.** The run's one state replica follows what the reorderer holds, so the server that
-  took the reorderer over still holds the whole `held` batch, in the failover read and after
-  recovery. A planned move cuts these rows, so after recovery the verdict requires them only of the
-  owner the failover left. The correlator's records are not replicated, so its `held` batch may be
-  lost with the killed owner. After the fault, neither holds a row its input never carried. After
-  recovery, both hold the `recovered` batch.
+- **Held rows.** The run's one state replica follows what the reorderer and the correlator hold, so
+  the server that took either over still holds the whole `held` batch, in the failover read and
+  after recovery. A planned move cuts these rows, so after recovery the verdict requires them only
+  of the owner the failover left. After the fault, neither holds a row its input never carried.
+  After recovery, both hold the `recovered` batch.
 - **The continuation.** The milestone's continuation points at the last key its page returned.
   Resumed after recovery, the read goes on after that key and reaches the end, although another node
   has owned the deduplicator since and more keys have arrived. It returns every other key of the
@@ -3095,6 +3180,7 @@ coverage merge; external product processes supply no counters.
 just chaos run lifetimes --image nervix:al2023
 just chaos run lifetimes --image nervix:al2023 --nodes 1
 just chaos run lifetimes --image nervix:al2023 --fault owner-crash
+just chaos run lifetimes --image nervix:al2023 --fault owner-crash --fill-data
 just chaos run lifetimes --image nervix:al2023 --fault owner-partition
 just chaos run lifetimes --image nervix:al2023 --fault cluster-restart
 just chaos run lifetimes --image nervix:al2023 --nodes 1 --fault cluster-restart
@@ -3102,7 +3188,7 @@ just chaos run lifetimes --image nervix:al2023 --nodes 1 --fault cluster-restart
 
 For an owner crash or partition, use `--fault-node node-1`, `node-2` and `node-3` in
 separate runs to check recovery from each possible owner. The default chooses a
-non-leader owner.
+non-leader owner. `--fill-data` adds [a full node](#a-full-node) to the owner crash.
 
 **The graph.** `fixtures/lifetimes.plexus` runs in the baseline domain beside the baseline path,
 which keeps its own traffic and exact ledger. A separate kcat container produces records to
@@ -3224,10 +3310,75 @@ deviation is a violation.
 | `late` | Every late record exactly once after the emitter recovered |
 | `flush` | Every buffered record exactly once, held until the alteration and force-flushed long before its flush interval |
 | `pool` | Every pooled record exactly once in each table. An emitter reported its wait for the full pool, and after a fault reported it again. No node held more than one connection of the client while the emitter waited |
+| `fill`, with `--fill-data` only | See [A Full Node](#a-full-node) |
 
 `lifetimes/verdict-*.json` keeps each verdict. A failing verdict is a product finding, and the run
 continues to the baseline ledger before it exits nonzero. `results/lifetimes-progress.json` records
 the placement, boundaries, fault, outputs and every verdict.
+
+#### A Full Node
+
+With `--fill-data`, the node that runs the ingestors is full while the state owner crashes. A full
+node must hold its sources back, keep what it accepted, refuse nothing and read on once it has room
+([Data Admission](./execution-primitives.md#data-admission)). Every path above keeps the verdict of
+an ordinary owner crash, and one more verdict judges the full node.
+
+**Its size.** The node starts through the [launcher](#node-setting-changes) with Data of 1 MiB. A
+node starts only if its Data holds two of its largest relay operations, and two of its largest HTTP
+request bodies with their read buffers. So this one also gets relay operations of 192 KiB encoded,
+192 KiB decoded and 96 KiB of scratch, HTTP bodies of 64 KiB and listener buffers of 8 KiB. The
+other two nodes keep the defaults. The lifetimes graph alone never fills that Data: in the run that
+sized it, the node held at most 124 KB, 4 KB of it state.
+
+**Its fill.** `fixtures/lifetimes-fill.plexus` adds a path to the graph, and the run moves all of it
+onto the ingestors' node: an ingestor in `MODE ACK SEQUENTIAL`, an unparametrized relay and a
+`DETACHED` Postgres table emitter with a client of its own. The table `chaos_life_fill` has no key, so
+a record written twice shows as two rows. Once the green row has expired, the run locks that table
+and produces six records of 320 KiB each. Three of them fill the node:
+
+1. The emitter holds the first, whose insert waits for the lock.
+2. The relay holds the second behind it.
+3. The ingestor has read the third, and waits for room to decode it.
+
+Sources are given room in the order they asked for it, so every other source of the node waits behind
+the third record, however small its own record is.
+
+**The steps.** The run waits until a source of the node waits for room, lets the life load go on until
+eight more records lie behind the fill, and then kills the state owner. The lock lasts until the
+killed node is back, the cluster has settled and the materialized relay holds red version 5 again.
+When it ends, the node must write the whole fill, both sources must read everything that waited, and
+no source may wait any longer. The scenario then goes on with the recreation.
+
+**The verdict.** The run reads the node's metrics and the positions of the fill source and the life
+source at five moments: before the fill, once the node is full, after the owner's work has moved,
+after the recovery and after the release. The `fill` verdict requires:
+
+- every fill record in the table exactly once, as the topic accepted it
+- the Data the run gave the node, and state that alone never reaches it
+- no waiting source before the fill, and at each of the three full moments at least one
+  (`nervix_data_requests_waiting{kind="source"}`), on a node without room for one more fill record
+- no request refused for want of memory (`nervix_data_rejections_total`)
+- a fill source that confirms nothing more while the node is full, and a life source at least eight
+  records behind its load
+- after the release, no waiting source, waits that ended because the source was given room
+  (`nervix_data_waits_total{kind="source"}`), and both sources confirmed through everything that had
+  waited
+
+The life source may still confirm a few records while the node is full. When the crash changes the
+schedule, the ingestors pause, and the fill source gives up its place and asks again after the pause.
+The small records that waited behind it fit into the room it leaves, and pass. Work that leaves the
+killed node may also move onto the full one. The batches that other nodes then send there wait for
+room as well, and get it before the sources do.
+
+`lifetimes/fill-observations.ndjson` keeps the five observations and `lifetimes/fill-metrics-*.txt`
+the metrics pages behind them. The accepted fill records are in
+`traffic/life-fill-accepted-input.ndjson` and the rows of their table in
+`traffic/chaos_life_fill.json`.
+
+The life records wait at their source when the owner dies, so only the run without `--fill-data`
+crashes the owner under a flowing life load. No fill record is larger than half of Data. A source
+counts a record it has read and then waits for the same room again to decode it, so a larger one
+would wait for itself, which [Node Memory 42](https://app.clickup.com/t/1k5v1m79dhg) repairs.
 
 ### Domain Time
 
@@ -4185,6 +4336,88 @@ observers' transcripts, `delivery.json` and `verdict.json`.
 symptoms an expected failure matches. `just test-chaos-correlator-comparison` runs the scenario's
 option checks, its fixture generator, its expected pairs and its verdict without Docker.
 
+### Correlator Takeover
+
+```bash
+just chaos run correlator-takeover --image nervix:al2023 --nodes 3
+just chaos run correlator-takeover --image <image of the base revision> --nodes 3 \
+    --expect-failure missing-records
+```
+
+This scenario is the chaos reproduction of [State Replication
+04](https://app.clickup.com/t/1k5v1m77hfz): the records a correlator holds while they wait for a
+partner outlive the node that held them. Orders wait in a correlator, its node is killed, and the
+payments arrive once another node runs the correlator. A [strict verdict](#the-strict-verdict)
+then judges every pair, and every order that nobody pays. The baseline path keeps its own traffic
+in its own domain.
+
+**The graph.** `fixtures/correlator-takeover.plexus` runs in its own domain, `chaos_takeover`, on
+the branches `alpha` and `beta`. Four Kafka ingestors each read their own topic: orders from a
+source that acknowledges, orders from a source in `MODE NO ACK`, orders that nobody pays, and
+payments, the last two in `MODE NO ACK` as well.
+
+- The correlator `chaos_takeover_settle` pairs the orders of the first two sources with their
+  payments by `order_id`. It matches `EARLIEST`, with a `MAX TIME` of 30 minutes that no record
+  reaches.
+- The correlator `chaos_takeover_remind` holds the orders that nobody pays. Its `MAX TIME` is three
+  minutes, and its `ON CORRELATION TIMEOUT SEND TO` action forwards each order, unchanged, as a
+  reminder.
+
+One emitter writes the pairs and another the reminders, both to `chaos_takeover_output`.
+
+**The placement.** On three nodes the ingestors, relays and emitters run on the leader and both
+correlators on one follower, moved there with `RELOCATE` before `START`. Killing that follower
+takes the correlators' node and nothing else, so what the verdict finds missing was lost with the
+waiting records. `RUNTIME_STATE_REPLICA_COUNT` is 1 and `RUNTIME_STATE_SNAPSHOT_INTERVAL` ten
+minutes, so no periodic save falls into the run, and the node that takes over has only what the
+owner published to it. With `--nodes 1` the one node is killed and starts again from its own volume,
+and the interval is one second.
+
+**The sequence.**
+
+1. 100 orders per branch, half from each of the two order sources, are produced as a [burst
+   load](#burst-loads), and `START` follows. Once the correlator received them all, ten more per
+   branch follow that nobody pays. The run goes on once both correlators received every order, and
+   the sources without acknowledgements confirmed every position they read, so that they never read
+   an order again.
+2. The run holds for ten seconds, ten times the interval at which an owner publishes what its
+   correlator holds.
+3. The correlators' node is killed. Within 180 seconds another node must own both correlators and
+   answer what they hold.
+4. Two installments for every order arrive as a burst, all the first ones before any second one.
+   Within 300 seconds every source must have confirmed every position it read, and the output must
+   stand still for three observations five seconds apart.
+5. The run waits for the reminders, at most a minute longer than the last one is due.
+6. The killed node starts again and rejoins, and the output must stand still once more.
+
+**The verdict.** `verify-correlator-takeover.sh` runs the strict verdict with one source for each
+promise: `acked-pairs` and `unacked-pairs`, every order with its first installment, and
+`unpaid-orders`, a reminder of every order that nobody pays. The crash itself fails acknowledgements
+and raises error events, so neither joins this verdict.
+
+The source that acknowledges reads its unconfirmed orders again after the crash. Such an order can
+wait twice, as the record the correlator kept and as the one that was sent again, and the second
+one meets the second installment. These second matches are the one tolerance of the verdict. They
+are counted, and judged as the source `second-matches`, so none may repeat or change. An order whose
+source never sends again has no second record, so its second installment must meet nothing. One more
+symptom joins the strict verdict's:
+
+| Symptom | When |
+| --- | --- |
+| `unexplained-second-matches` | There are more second matches than orders the source read again, by its `nervix_messages_total` |
+
+An image that keeps the waiting records in their owner's memory alone loses all of them. The
+source that acknowledges hides that, since it sends its orders again. The red run therefore expects
+`missing-records`, the pairs of the orders without acknowledgements and the reminders.
+
+**Evidence.** `correlator-takeover/` holds the placement, the observations of the waiting orders, the
+takeover with how each correlator's state came through it, the correlators' descriptions before the
+crash, after the takeover and at the end, the settle observations, the crash evidence, the expected
+pairs of each source, `verdict-delivery.json` and `verdict.json`.
+`results/correlator-takeover-progress.json` summarizes them, and `results/symptoms.json` names the
+symptoms an expected failure matches. `just test-chaos-correlator-takeover` runs the scenario's
+option checks, its fixture generator and its verdict without Docker.
+
 ## Correctness Reproductions
 
 A correctness fix removes a way for Nervix to lose, repeat, reorder or change data it accepted, or
@@ -4401,6 +4634,79 @@ parametrizer's description after acme returned, before the crash, after the rest
 last step.
 `just test-chaos-returning-branch` checks the option rules, the record generator, the expected
 results and the verdict without Docker.
+
+### Drained Expiry
+
+```bash
+just chaos run drained-expiry --image nervix:al2023
+just chaos run drained-expiry --image <image of the base revision> \
+    --expect-failure branches-expired-holding-work,missing-records,duplicate-records,negative-acknowledgements
+```
+
+This scenario is the chaos reproduction of [Graceful Lifecycle
+12](https://app.clickup.com/t/86bd1jvtg), which counts a branch's `TTL` from the moment the branch
+has finished everything it holds. Counted from the last input instead, the `TTL` passes while
+records still wait in the branch, and the branch expires and drops them.
+
+**The graph.** `fixtures/drained-expiry.plexus` runs in its own domain, `chaos_drained`, under a
+parametrizer with a `TTL` of 15 seconds. A Kafka ingestor in `MODE ACK SEQUENTIAL` and one in
+`MODE NO ACK` each read one payload, a JSON array that a JAQ codec unfolds, and nothing after it.
+A payload holds eight records for each of seven lanes. Each lane of each source has two branches of
+its own, so the records of one lane never keep a branch of another lane alive. Every node scans for
+expired branches once a second. Six lanes rest for 45 seconds, three times the `TTL`, or longer:
+
+| Lane | Where its records wait |
+| --- | --- |
+| `deliver` | Nowhere: they pass every stage and are delivered before the destination goes away |
+| `ingestor` | In each ingestor's route buffer, `FLUSH EACH 45s`, on `node-1` |
+| `collector` | In the input collector of the junction `chaos_drained_collector`, `COLLECT FOR 45s`, on `node-3` |
+| `junction` | In a route buffer of the junction `chaos_drained_forward`, `FLUSH EACH 45s`, on `node-3` |
+| `reorderer` | In the reorderer `chaos_drained_orderer`, `MAX TIME 45s`, on `node-3` |
+| `emitter` | In the buffer of the emitter `chaos_drained_holder`, `FLUSH EACH 45s`, on `node-2` |
+| `waiting` | On `REQUIRED WAIT` in the junction `chaos_drained_waiter`, on `node-3`, until their state arrives |
+
+The source without acknowledgements shows a dropped record as missing. The acknowledged source
+sends its whole payload again when one of its records is dropped, so its `deliver` lane, which the
+destination has, arrives twice.
+
+**The sequence.**
+
+1. One [error-event observer](#error-events) attaches per node. The graph is installed and placed
+   while its domain is stopped, and the [negative-outcome counters](#negative-acknowledgements) are
+   read.
+2. Each source's payload is produced as a [burst](#burst-loads) and waits in its topic. `START`
+   follows. Within 60 seconds the nodes' public metrics must show the `deliver` lanes delivered and
+   every other lane where the table puts it.
+3. The destination goes away: netem on the broker drops every packet the broker sends to `node-2`,
+   as in [Graceful Stop](#graceful-stop). It returns 70 seconds after the records came to rest.
+   That is time for every lane but the waiting one to leave its place, reach the emitters and wait
+   there for longer than another `TTL`.
+4. The destination returns. Within 90 seconds only the four branches of the waiting lanes may be
+   left.
+5. Only now does the state arrive that the waiting records need. Within 120 seconds both sources
+   must have confirmed everything they read, no branch may be left, and the output must stand still
+   for three observations in a row.
+6. The counters are read again, the observers' transcripts are kept, and the verdict follows.
+
+An image whose branches expire while they hold records misses the bounds of steps 4 and 5. The run
+goes on, and the verdict judges what it observed.
+
+**The verdict.** The [strict verdict](#the-strict-verdict) judges both sources, with the counters
+and the observers as inputs, and the [branch lifetimes](#branch-lifetimes) add when the branches
+expired. The steps that free the branches' work are `START` for the `deliver` lanes, the
+destination's return for five lanes, and the state's arrival for the waiting ones. A failing verdict
+is a product finding, and `results/symptoms.json` names every symptom for an [expected
+failure](#expected-failures). A run that would pass, but whose outage kept the records of the five
+lanes from the destination for less than one `TTL`, did not test what it is for and ends as an
+injection failure.
+
+`drained-expiry/` keeps the placement, the outage's rules, dry run and Pumba log, every reading of
+the metrics in `observations.ndjson`, the reading at rest, the plan of the steps, the settle
+observations, the counters before and after, the observers' transcripts and both verdicts.
+`results/drained-expiry-progress.json` summarizes them.
+
+The scenario covers records that an attached path holds. Branches with a generator, windows and
+session subscriptions are the subject of Cucumber scenarios.
 
 ### Database Failure
 
@@ -4707,7 +5013,7 @@ arranges both. A new branch lifts its window's list to the number its parametriz
 it, and that partition counts every batch as well, so the new owner's numbers stay behind only when
 the partition fails over together with the window. The run therefore makes the partition's owner the
 window's *former owner*. The partition must also go on from an old save of its registry. The
-deployment commits a state snapshot interval of an hour, and `compose.replaced-owner.yaml` spaces the
+deployment commits a state snapshot interval of an hour, and `compose.hourly-scan.yaml` spaces the
 branch expiration scans of every node an hour apart, so within the run a window's list and a
 partition's registry are saved only when a branch appears, or as their unit moves or stops. A replica
 still follows the windows themselves, at the publication interval of one second.
@@ -4790,6 +5096,141 @@ The verdict and its symptoms are those of Replaced Owner, and so is the evidence
 `returned-replica/`, which also keeps the metrics that showed the partition in place.
 `just test-chaos-returned-replica` checks what the two scenarios do not share.
 
+
+### Missed Move
+
+```bash
+just chaos run missed-move --image nervix:al2023
+just chaos run missed-move --image <image of the base revision> \
+  --expect-failure window-results,readings-lost
+```
+
+The run reproduces the defect [Branch Ownership 19](https://app.clickup.com/t/1k5v1m796cx) repairs.
+When a parametrizer gets more partitions, a new partition takes a branch over and then asks the
+former one to give it up. The owner of each partition tells every node that runs the branch's parts
+which branches it has, and a node deletes the state of a branch that no partition's list names. A
+node that was out of reach while the branch moved can hear from the former partition first. The
+branch is then in no list the node knows, although it goes on in the new partition. The node used to
+delete the branch's only window then, and with it readings the source had been told were processed.
+
+The scenario runs on three nodes without a state replica. The domain `chaos_missed` installs
+`fixtures/missed-move.plexus`: an acknowledged Kafka source feeds a window that sums three readings
+per branch and names them, under a parametrizer with four partitions. Eight partitions move two
+branches of each former one. The *early* branch sends a reading right after the change, and the
+*late* one stays silent. Each node has a part of its own:
+
+- **The former node** owns the four former partitions and runs the source and the emitter. It leads
+  the cluster when the run starts, so the outage takes no leader away.
+- **The new node** owns the four partitions the change adds.
+- **The window node** runs every partition of the window. A node rule admits no other node, so the
+  windows wait for this one while it is away, as they would for the only node with a graphics card.
+  Without the rule they would move to another node ten seconds into the outage.
+
+A node deletes a window only when it knows the list of every partition. So the early branches move
+before the outage, and every partition tells the window node its list. The late branches have to move
+during the outage. A new partition takes over the branches that sent nothing since the change when it
+looks for them, which it does once per state snapshot interval and when a node is back. The deployment
+commits an interval of two minutes, which leaves time to cut the window node off first, and
+`compose.hourly-scan.yaml` spaces the branch expiration scans, which come with the same look, an hour
+apart. An owner tells a node what it missed as soon as it reaches the node again. So the window node
+gets the former node back before the new one, and hears from the former partitions first. The readings
+come one burst (`fixtures/generate-missed-move.jq`) at a time:
+
+1. The eight branches that will move send one reading each.
+2. `ALTER PARAMETRIZER by_missed_key SET PARTITIONS 8`. The early branches send a second reading and
+   move.
+3. The window node is cut off from both others, each link with a cut of its own, and the run waits
+   until both take it for lost. A cut from one of them would show nothing: that one still learns
+   through the other's gossip that the node is alive, and waits for it.
+4. The new partitions look two minutes after the change and take the late branches over, as `DESCRIBE
+   PARAMETRIZER` has to show. The run fails as an injection failure when a late branch moved before
+   both others had lost the window node.
+5. The cut between the window node and the former partitions' node ends. A new branch of each former
+   partition sends a reading, so these partitions tell the window node their lists. The other cut has
+   to hold until that is done, or the run fails as an injection failure.
+6. That cut ends too. Every branch sends the readings that complete its window, and the run waits up
+   to five minutes for the change to finish.
+
+The branches that move send two readings more than their first window needs, so a window that lost
+the first one completes as well and shows which ones it holds.
+
+**On the base revision.** The former partitions give the late branches up in step 4, and the window
+node deletes their four windows in step 5, before any further reading of theirs. The next result of
+each counts readings two to four instead of one to three, and nothing reports the one that is
+missing. The former partitions now keep a branch until the window node knows where it went, as
+[Repartitioning](partitioned-branches.md#repartitioning) describes.
+
+The verdict is strict. `window-readings-expected.jq` derives each branch's results from the accepted
+readings, three at a time in sequence order, and `verify-ledger.sh` requires exactly those results,
+every field included. `window-readings-lost.jq` names the readings a window passed over. The verdict
+(`verify-missed-move.jq`) names `window-results`, `readings-lost` with the event ids of those
+readings, and `change-unfinished` when the partition change did not finish in time.
+
+`missed-move/` holds the parts of the nodes, the accepted records, the expected and observed
+results, the descriptions that showed each move, `away/` with the evidence of both cuts and what the
+others said about the lost node, and the window's state and the parametrizer's description between the
+two cuts' ends and at the end. `just test-chaos-missed-move` checks the option rules, the record
+generator, the nodes' parts, the moves the run waits for, the cuts and the order of their ends, the
+expected results, the lost readings and the verdict without a container.
+
+### Missed Inherited Move
+
+```bash
+just chaos run missed-inherited-move --image nervix:al2023
+just chaos run missed-inherited-move --image <image of the base revision> \
+  --expect-failure window-results,readings-lost
+```
+
+The run reproduces the other form of the defect [Branch Ownership
+19](https://app.clickup.com/t/1k5v1m796cx) repairs. With `PARTITIONS INHERITED` the producer decides
+where a branch lies, by the Kafka partition it writes to, and a branch moves with the first record
+its new partition receives. As in [Missed Move](#missed-move), a node that comes back can find a
+branch in no list it knows, while the branch goes on in a partition this node has not heard from yet.
+It used to delete the branch's state then, and with it readings the source had been told were
+processed. A former partition cannot wait for the node here, because every record its source reads
+after an older one of the branch would wait as well. So the node has to ask where the branch went.
+
+The scenario runs on three nodes without a state replica and gives them the parts Missed Move gives
+them. The domain `chaos_grown` installs `fixtures/missed-inherited-move.plexus`: an acknowledged
+Kafka source feeds a window that sums three readings per branch and names them, under a parametrizer
+that inherits the four partitions of the source's topic. The source also takes *notes*. A note
+passes the window by and leaves for a topic of its own, so a branch can move while the window's node
+is away, and no record waits for that node. The records come one step
+(`fixtures/generate-missed-inherited-move.jq`) at a time, each written to the Kafka partition its
+producer chose:
+
+1. The eight branches that will move send one reading each.
+2. The topic grows to eight partitions, and the parametrizer follows it. From now on the producer
+   writes two branches of each former partition to a new one. The *early* branch of the two sends a
+   second reading and moves, so every partition tells the window node its list of branches.
+3. The window node is cut off from both others, each link with a cut of its own, and the run waits
+   until both take it for lost.
+4. The *late* branches send a note. `DESCRIBE PARAMETRIZER` has to show that their new partitions took
+   them over and that the former ones gave them up.
+5. The cut between the window node and the former partitions' node ends. A new branch of each former
+   partition sends a reading, so these partitions tell the window node their lists, which name no late
+   branch any more. The other cut has to hold until that is done, or the run fails as an injection
+   failure.
+6. That cut ends too. Every branch sends the readings that complete its window, and the run waits up
+   to two minutes for the change to finish.
+
+**On the base revision.** The window node deletes the windows of the four late branches in step 5.
+The next result of each counts readings two to four instead of one to three, and nothing reports the
+one that is missing.
+
+The verdict is strict. The results are judged as in Missed Move, and the notes that left have to be
+exactly the accepted ones, each once. The verdict (`verify-missed-inherited-move.jq`) names
+`window-results`, `readings-lost` with the event ids of those readings, `note-results`, and
+`change-unfinished` when the partition change did not finish in time.
+
+`missed-inherited-move/` holds the parts of the nodes, the accepted records, the expected and
+observed results and notes, the descriptions that showed each move, `away/` with the evidence of
+both cuts and what the others said about the lost node, and the window's state and the
+parametrizer's description between the two cuts' ends and at the end.
+`just test-chaos-missed-inherited-move` checks the option rules, the record generator, when a step
+counts as confirmed, what the run waits for during the outage, the expected results, the lost
+readings and the verdict without a container.
+
 ### Restarted Replica
 
 ```bash
@@ -4862,6 +5303,122 @@ cut and of the three kills, the owner's log with the replica's answers, the repl
 return, and the window's state and the source's description before and after the loss. `just
 test-chaos-restarted-replica` checks the option rules, the deployment, the record generator, the nodes'
 parts, the placements, the replica's answers, the expected results and the verdict without a container.
+
+### Blocked Replica
+
+```bash
+just chaos run blocked-replica --image nervix:al2023
+just chaos run blocked-replica --image <image of the base revision> \
+  --expect-failure stale-rows,changed-records
+```
+
+The run reproduces the defect [State Replication: Offer a new copy to each replica on its own](https://app.clickup.com/t/1k5v1m79b3p)
+repairs. When a server owns a replicated state with multiple replicas, offering checkpoints in one
+sequential loop causes a single unreachable replica that membership still lists as live to block
+offers to every healthy replica behind it. When the owner is then lost, the healthy replica takes
+over from an outdated copy and loses the newest state.
+
+The scenario runs on three nodes with two state replicas and a one-second state snapshot interval.
+The domain `chaos_blocked` installs `fixtures/blocked-replica.plexus`: a Kafka source feeds a
+materialized relay (`blocked_latest`) that keeps the newest order for each customer (`alpha` and
+`beta`), and a junction reads that relay and emits each recall record with the remembered order ID.
+
+The *healthy replica* is the cluster leader so Raft quorum and membership gossip remain intact
+across both the partial cut and the later owner crash. Between the two followers, the
+lexicographically smaller node is the *blocked replica* (ordered ahead of or alongside the healthy
+replica in replica sets) and the remaining follower is the *owner* of the materialized relay. All
+three nodes stay live in membership during the cut because the leader still reaches both followers:
+
+1. `RELOCATE` places `blocked_latest` on the owner with both other nodes as replicas, and everything
+   else on the leader. `alpha` and `beta` write order `1`, and the run waits until both replicas
+   hold it.
+2. A one-way netem cut drops traffic from the owner to the blocked replica while keeping links to
+   and from the leader open. The run waits 12 seconds so the owner's existing HTTP/2 connection to
+   the blocked replica closes on ping timeout while all three nodes stay live in membership.
+3. While the cut stays in place, `alpha` and `beta` write orders `2`, `3`, and `4`, spaced so
+   snapshots advance on each write and the healthy replica has time to receive every offer.
+4. The owner is killed with SIGKILL and stays down. Forced recovery promotes a surviving replica
+   (querying all surviving replicas so the highest revision held by the healthy replica is
+   preserved). `alpha` and `beta` then send recall records, which must observe order `4`, after
+   which the cut heals and the former owner restarts so the cluster finishes settled.
+
+**On the base revision.** While the owner-to-blocked link is cut and the blocked replica stays live
+in membership, the owner's sequential checkpoint announcer blocks indefinitely waiting to deliver
+an offer to the blocked replica and stops telling the healthy replica about orders `3` and `4`.
+After the owner is killed, failover recovers order `2` instead of order `4` for both `alpha` and
+`beta`, triggering `stale-rows` and `changed-records`.
+
+The verdict is strict. `blocked-replica-expected.jq` derives the expected recall records from the
+accepted input ledger (each branch's recall must observe its final written order `4`), and
+`verify-blocked-replica.jq` combines `verify-strict-delivery.sh` with step-wait and stale-row
+checks. It names `stale-rows`, `records-stalled`, `duplicate-records`, `missing-records`,
+`changed-records` and `unexpected-records`. `blocked-replica/` holds the node roles (`nodes.json`),
+the accepted, expected and observed ledgers, step waits, cluster status before and after owner
+loss, and evidence of the one-way cut and owner kill. `just test-chaos-blocked-replica` checks the
+option rules, the record generator, the node selection, the placement and failover predicates, the
+expected rows and the verdict without a container.
+
+### Stopped Owner
+
+```bash
+just chaos run stopped-owner --image nervix:al2023
+just chaos run stopped-owner --image <image of the base revision> \
+  --expect-failure stop-disrupted,window-results,readings-lost
+```
+
+The run reproduces the defect [Drain placement groups without looping when a drained node stays as a
+replica](https://app.clickup.com/t/1k5v1m79dd3) repairs. A node that stops while another one can take
+its units moves every one of them before it exits. A planned move leaves the node a unit came from as
+the unit's replica. The drain took such a copy of a placement group for a group still to move. It
+moved the group again and again, each time to where the group already was, and never came to the units
+beside it. The shutdown timeout ended the drain with those units still on the node.
+
+The scenario runs on three nodes with one state replica. The domain `chaos_stopped` installs
+`fixtures/stopped-owner.plexus`: an acknowledged Kafka source, which has one reading under way at a
+time, feeds a window that sums three readings per branch and names them. Behind the window, a
+placement rule with `REQUIRE COLOCATION` keeps two junctions and the relay between them on one node.
+The rule does not cover the window. The *steady node*, which the stop does not touch, leads the
+cluster, runs the source, the other relays and the emitter, and answers the CLI. The *stopped node*
+runs the window and the group, and the *replica node* keeps their copies.
+`compose.stopped-owner.yaml` gives every stopping node 30 seconds for its moves instead of ten
+minutes. The readings come from `fixtures/generate-stopped-owner.jq`:
+
+1. `RELOCATE` moves the window and the group to the replica node and then to the stopped node, which
+   leaves their copies on the replica node, and everything else to the steady node.
+2. Pumba delays what the replica node sends to the stopped node by 300 ms, as between two regions.
+3. Eight branches in turn send one reading every 50 ms. Some begin one or two readings later than the
+   others, so at every moment the windows of some branches are open.
+4. Once 16 results have left, Pumba stops the stopped node gracefully. The run fails as an
+   observation when the load ends before the node does. Five seconds after the node has exited, the
+   run ends the load and the delay.
+5. The run waits until other nodes run the window and the group. Then every branch sends three more
+   readings, and the run is judged. The stopped node starts again after that, so that the run ends on
+   a whole cluster.
+
+The window confirms each reading as it takes it in, so the source never sends one again. The last
+readings complete a window that lost some as well, and it shows which ones it holds.
+
+**On the base revision.** The group moves within the first second and the window never does. The
+stopped node reports `outcome=Disrupted` for its moves after 30 seconds and exits with code 1. A
+changed branch offers its replica a copy once a second, and a last one when the node saves it. The
+node exits within a few hundredths of a second after that save. Over an instant link the copy of a
+window this small can still arrive in time. The delay stands for the distance or the larger state
+that keeps it from arriving. The replica node goes on from an earlier copy. The last readings the
+stopped node confirmed are missing from it, so the next results of those branches count later
+readings in their place. A copy from before a branch's last result still holds readings of that
+result, so the next one counts them again. Nothing reports either.
+
+The verdict is strict. `window-readings-expected.jq` derives each branch's results from the accepted
+readings, three at a time in sequence order, and `verify-ledger.sh` requires exactly those results,
+every field included. `window-readings-lost.jq` names the readings the window passed over. The verdict
+(`verify-stopped-owner.jq`) names `stop-disrupted` when the node reports anything but
+`outcome=Moved` for its moves, `window-results`, and `readings-lost` with the event ids of those
+readings. `stopped-owner/` holds the parts of the nodes, the cluster status at each placement, how the
+stop ended and how many readings arrived meanwhile, the accepted readings, the expected and observed
+results, the window's state after the takeover and at the end, the delay's installation and removal,
+and the evidence of the stop with the node's log. `just test-chaos-stopped-owner` checks the option
+rules, the deployment, the record generator, the nodes' parts, the placements, the slow link, the
+stopped node's report, the expected results and the verdict without a container.
 
 ### Replaced State
 
@@ -7568,7 +8125,13 @@ and crash the cluster, or one node of it. [Replaced Owner](#replaced-owner) and
 [Returned Replica](#returned-replica) deploy with the hour and lose one owner after the other.
 [Replaced State](#replaced-state) keeps one steady interval and loses one node. The file also holds
 the steps these three share: finding the owner of a parametrizer's partition, moving graph nodes,
-reading a topic's results, and judging the window by its results alone.
+reading a topic's results, and judging the window by its results alone. [Missed Move](#missed-move)
+and [Missed Inherited Move](#missed-inherited-move) keep one steady interval as well and cut one
+node off. `partition-moves.sh` holds what they share with Moved Branch: reading what a parametrizer
+says about its partitions and their moves, and placing the partitions of a change on chosen nodes.
+Missed Inherited Move runs on the functions of `missed-move-scenario.sh` for the parts of the nodes,
+the moves it waits for and the outage. Its source topic has several partitions, so it has its own
+ways to send the records of a step and to see that their source has confirmed them.
 
 ### State Defaults
 
@@ -7675,6 +8238,51 @@ expected and observed records, the counters and `verdict.json`. `results/slow-re
 summarizes them. `just test-chaos-slow-replica` checks the scenario without a cluster; it needs the
 Docker CLI's Compose plugin to render the overlay.
 
+### Second Growth
+
+```bash
+just chaos run second-growth --image nervix:al2023
+```
+
+When a Kafka topic grows a first time, a customer whose older orders still arrive in its former
+partition while newer orders reach its new partition ends up with two live branches carrying the
+same partition epoch. When the topic grows a second time and an order reaches a third partition,
+Nervix must continue immediately from the new-partitioning branch of the first growth instead of
+waiting for one of the two branches to expire. [Branch Ownership
+26](https://app.clickup.com/t/1k5v1m79bcb) records that defect and the 3-tier standing rule
+(`Claimed > Begun > Retained`).
+
+**The graph.** `fixtures/second-growth.plexus` runs in its own domain, `chaos_second_growth`: a
+Kafka ingestor with `INSTANCES PER TRANSPORT PARTITION`, a parametrizer with `PARTITIONS INHERITED`
+and `TTL 1h`, a deduplicator on `order_name`, a materialized relay updated by the first three
+rounds, a junction reading each customer's materialized row (defaulting to `'forgotten'`), and a
+Kafka emitter with `INSTANCES PER PARTITION` and `PARTITION FROM BRANCH`.
+
+**The sequence.** The input topic starts with 4 partitions and 64 customers. Round 0 writes one
+initial order per customer. The topic then grows to 8 partitions. Half of the customers (`newer`)
+send round 1 to their new partition (claiming the epoch-1 branch) and round 2 to their former
+partition (beginning a fresh epoch-2 branch). The other half (`older`) send round 1 to their former
+partition (retaining the epoch-1 branch in place) and round 2 to their new partition (beginning a
+fresh epoch-2 branch). Once the first growth retires, the topic grows to 12 partitions. Round 3
+repeats an order that each customer's new-partitioning branch from the first growth remembers
+(`order 0` for `newer`, `order 2` for `older`) on a third partition, and round 4 sends a probe
+order on that same third partition. Once round 4 settles, round 5 writes a fresh row on the third
+partition so the materialized relay also claims the winning copy, forgets the outdated copy, and
+lets the second growth retire.
+
+**The verdict.** `verify-second-growth.jq` checks that round 4 delivers within the settle bound
+without stalling, that the second growth retires cleanly without waiting for the 1-hour `TTL`, that
+the strict delivery ledger accepts every non-repeated order once and drops every round-3 repeat
+(`forgotten-orders`), that every round-4 probe reads the materialized row of the new-partitioning
+branch from the first growth (`forgotten-rows`), and that every emitted record lands on its
+expected destination partition (`misplaced-records`).
+
+**Evidence.** `second-growth/` keeps the step records (`steps.ndjson`), parametrizer descriptions
+before and after each growth, the accepted, expected and delivered ledgers, negative-outcome
+counters and `verdict.json`. `results/second-growth-progress.json` summarizes them.
+`just test-chaos-second-growth` checks the scenario's option validation, fixture generator, delivery
+projection and verdict without a cluster.
+
 ### Burst Loads
 
 `burst-load.sh` produces a backlog: every line of a fixture as one Kafka message, with one kcat
@@ -7751,6 +8359,25 @@ Evidence the verifier cannot judge exits 2 and establishes nothing: sources that
 an empty accepted ledger, a counter that went back or is missing after the run, an expected failure
 its source did not accept or that comes without its message-error counters, and a window an
 observer did not follow throughout while no unexpected error event was seen.
+
+### Branch Lifetimes
+
+`verify-branch-lifetimes.jq` judges when branches expired, for a scenario whose branches hold work
+for longer than their `TTL`. A branch's `TTL` counts from the moment it has nothing left in motion.
+The scenario reads every node's public metrics every few seconds and keeps, with the time each
+reading took, how many branches are live, how many the `TTL` ended, how many records are on their
+way to the destination, and how many the emitters have delivered. Its plan names the steps of the
+run in order. Each step frees the work of its own branches, at a moment before which none of their
+records could be answered, and its work is done once the emitters have delivered as many records as
+the step names.
+
+| Symptom | Means |
+| --- | --- |
+| `branches-expired-holding-work` | More branches had expired than had been free of work for one `TTL` |
+| `drained-branches-not-expired` | A step's branches had not all expired one `TTL`, one expiry scan and the scenario's reading slack after its work was done |
+
+The verdict also reports how long an outage kept every record it was to keep from the destination.
+[Drained Expiry](#drained-expiry) is the first scenario to use it.
 
 ### Expected Pairs
 
@@ -7862,6 +8489,7 @@ A failed run keeps `results/finding.json` when it is one of these scenarios:
   stopped-confirmations, stopped-retry, paused-subscriber, kept-connections, kept-records, crowded-relays, many-rows,
   crowded-links or crowded-sender run
 - a [node-settings](#node-setting-changes) run
+- a [drained-expiry](#drained-expiry) run
 
 Every diagnostic failure keeps one too. It holds:
 
@@ -7890,7 +8518,7 @@ Two kinds of violation are handled differently:
     paused-subscriber, state-defaults, slow-replica, kept-connections, kept-records, crowded-relays,
     many-rows, crowded-links, crowded-sender and node-settings scenarios:
     `results/recovery-findings.ndjson`
-  - the hostname-handover scenario: `results/recovery-findings.ndjson` too
+  - the hostname-handover and drained-expiry scenarios: `results/recovery-findings.ndjson` too
   - degraded links: `degraded/findings.ndjson`
 - **Stopping failures.** A failure that makes the later steps meaningless stops the run at once,
   after it records every node's own status. Examples are an ineffective or unremovable fault, no
@@ -7988,10 +8616,10 @@ Each run writes bounded evidence under `ARTIFACTS/RUN_ID/`, by default `target/c
 | `traffic/` | Accepted input, observed output, every Kafka end-offset read, the output-boundary polls, consumer groups, load timestamps and producer results |
 | `results/` | The verdicts: the scenario's result and progress, the ledger, the output boundary, load pacing, container images, a diagnostic run's evidence verdict, `finding.json`, and the symptoms of a scenario whose verdict names them, `symptoms.json`. Also the verifier self-check's output, `verifier-self-test.txt`, and in a run of a suite the record it adopted, `verifier-self-check.json` |
 | `diagnostics/` | The live event recording and its bounds, container inspection, Compose logs (a fresh-cluster restore adds `fresh-compose-ps.json` and `fresh-compose.log` for its second project), the image-package and startup-status records, preflight and healing records, cleanup output. Also `verifier-self-test/`, the evidence of a [verifier self-check](#the-verifier-self-check) that did not pass or left something behind |
-| `backup/`, `backup-cycles/`, `backup-fault/`, `restore-fresh/`, `restore-fault/`, `restore-volume/`, `restarts/`, `crash/`, `pauses/`, `partitions/`, `degraded/`, `stale/`, `former-owner/`, `restart/`, `capability-roll/`, `parameter-return/`, `parameter-live/`, `prerequisite-refusal/`, `credential-renewal/`, `stateful/`, `domain-time/`, `graceful-stop/`, `stopped-intake/`, `stopped-poll/`, `replaced-owner/`, `returned-replica/`, `restarted-replica/`, `replaced-state/`, `resumed-owner/`, `lost-relay-owner/`, `observed-handoff/`, `moved-partition/`, `moved-rows/`, `interrupted-copy/`, `stale-claim/`, `long-catalog/`, `traded-keys/`, `new-keys/`, `grown-topic/`, `twice-grown-topic/`, `grown-timers/`, `reset-moving-keys/`, `backup-moving-keys/`, `stopped-requests/`, `stopped-confirmations/`, `stopped-retry/`, `iceberg-commit-drop/`, `paused-subscriber/`, `state-defaults/`, `slow-replica/`, `kept-connections/`, `kept-records/`, `wasm-replica-loss/`, `wasm-reset-owner-loss/`, `crowded-relays/`, `many-rows/`, `crowded-links/`, `crowded-sender/`, `mixed/` | Each scenario's own evidence, in catalog order: `restarts/` belongs to rolling restarts and `restart/` to cluster restarts |
-| `backup/`, `backup-cycles/`, `backup-fault/`, `restore-fresh/`, `restore-fault/`, `restore-volume/`, `restarts/`, `crash/`, `pauses/`, `partitions/`, `degraded/`, `stale/`, `former-owner/`, `restart/`, `capability-roll/`, `parameter-return/`, `parameter-live/`, `prerequisite-refusal/`, `credential-renewal/`, `stateful/`, `domain-time/`, `graceful-stop/`, `stopped-intake/`, `stopped-poll/`, `replaced-owner/`, `returned-replica/`, `restarted-replica/`, `replaced-state/`, `resumed-owner/`, `lost-relay-owner/`, `observed-handoff/`, `moved-partition/`, `moved-rows/`, `interrupted-copy/`, `stale-claim/`, `long-catalog/`, `traded-keys/`, `new-keys/`, `grown-topic/`, `twice-grown-topic | restarted-partition/`, `reset-moving-keys/`, `backup-moving-keys/`, `stopped-requests/`, `stopped-confirmations/`, `stopped-retry/`, `iceberg-commit-drop/`, `paused-subscriber/`, `state-defaults/`, `slow-replica/`, `kept-connections/`, `kept-records/`, `wasm-replica-loss/`, `wasm-reset-owner-loss/`, `crowded-relays/`, `many-rows/`, `crowded-links/`, `crowded-sender/`, `mixed/` | Each scenario's own evidence, in catalog order: `restarts/` belongs to rolling restarts and `restart/` to cluster restarts |
+| `backup/`, `backup-cycles/`, `backup-fault/`, `restore-fresh/`, `restore-fault/`, `restore-volume/`, `restarts/`, `crash/`, `pauses/`, `partitions/`, `degraded/`, `stale/`, `former-owner/`, `restart/`, `capability-roll/`, `parameter-return/`, `parameter-live/`, `prerequisite-refusal/`, `credential-renewal/`, `stateful/`, `domain-time/`, `graceful-stop/`, `stopped-intake/`, `stopped-poll/`, `replaced-owner/`, `returned-replica/`, `missed-move/`, `missed-inherited-move/`, `restarted-replica/`, `blocked-replica/`, `stopped-owner/`, `replaced-state/`, `resumed-owner/`, `lost-relay-owner/`, `observed-handoff/`, `moved-partition/`, `moved-rows/`, `interrupted-copy/`, `stale-claim/`, `long-catalog/`, `traded-keys/`, `new-keys/`, `grown-topic/`, `twice-grown-topic/`, `grown-timers/`, `restarted-partition/`, `reset-moving-keys/`, `backup-moving-keys/`, `stopped-requests/`, `stopped-confirmations/`, `stopped-retry/`, `iceberg-commit-drop/`, `paused-subscriber/`, `state-defaults/`, `slow-replica/`, `kept-connections/`, `kept-records/`, `wasm-replica-loss/`, `wasm-reset-owner-loss/`, `crowded-relays/`, `many-rows/`, `crowded-links/`, `crowded-sender/`, `mixed/` | Each scenario's own evidence, in catalog order: `restarts/` belongs to rolling restarts and `restart/` to cluster restarts |
 | `node-launch/` | A node-settings run's launch settings: each node's `settings.env` and every change to them in `changes.ndjson` |
 | `hostname-handover/` | A [hostname-handover](#hostname-handover) run's plan, routes, posts, answers, installed revisions and verdict |
+| `drained-expiry/` | A [drained-expiry](#drained-expiry) run's placement, outage, plan of the steps, readings, counters, observer transcripts and verdicts |
 | `deadlock/` | A diagnostic run's per-node evidence files, their inspections and qualifications, in `node-N/` for the run's nodes and `fresh-N/` for a fresh-cluster restore's |
 | `tls/` | The run's certificates. The private keys are removed when the run ends |
 | `storage/` | The nodes' own filesystems of an [iceberg-commit-drop](#iceberg-commit-drop) or [slow-replica](#slow-replica) run, which cleanup unmounts and removes |
@@ -8171,6 +8799,7 @@ The `smoke` suite runs in seven shards:
 | 1 | `leader-crash-3` | `leader-crash --nodes 3` | 7 |
 | 1 | `partition-follower` | `partition-recovery --case follower` | 9 |
 | 1 | `credential-renewal` | `credential-renewal` | 8 |
+| 1 | `lifetimes-fill-3-owner-crash` | `lifetimes --nodes 3 --fault owner-crash --fill-data` | 25 |
 | 2 | `endpoints-1` | `endpoints --nodes 1` | 10 |
 | 2 | `cbor-decimal-1` | `cbor-decimal --nodes 1 --records 15` | 6 |
 | 2 | `endpoints-3-owner-crash` | `endpoints --nodes 3 --fault owner-crash` | 12 |
@@ -8214,23 +8843,23 @@ shards:
 
 | Shard | Entries, with budgets in minutes |
 | ---: | --- |
-| 1 | `mixed-seed-42` (seed 42, `preserve-quorum`, 30 minutes) 60; `baseline-1` 3; `baseline-3` 4; `cluster-restart-1` 6; `cluster-restart-3` 7; `stopped-intake-1` 10; `moved-branch` 15; `wasm-replica-loss` 15 |
-| 2 | `mixed-seed-45` (seed 45, `temporary-quorum-loss`) 60; `relocated-chain` 15; `leader-crash-1` 6; `leader-crash-3` 7; `follower-crash` 5; `grown-topic` 12; `twice-grown-topic` 12; `grown-timers`, `restarted-partition` 12; `observed-handoff` 12; `kept-records` 12; `reset-moving-keys` 12 |
+| 1 | `mixed-seed-42` (seed 42, `preserve-quorum`, 30 minutes) 60; `baseline-1` 3; `baseline-3` 4; `cluster-restart-1` 6; `cluster-restart-3` 7; `drained-expiry` 12; `correlator-takeover` 15; `stopped-intake-1` 10; `moved-branch` 15; `wasm-replica-loss` 15 |
+| 2 | `mixed-seed-45` (seed 45, `temporary-quorum-loss`) 60; `relocated-chain` 15; `leader-crash-1` 6; `leader-crash-3` 7; `follower-crash` 5; `grown-topic` 12; `second-growth` 12; `twice-grown-topic` 12; `grown-timers`, `restarted-partition` 12; `observed-handoff` 12; `kept-records` 12; `reset-moving-keys` 12 |
 | 3 | `mixed-seed-136` (seed 136, `temporary-quorum-loss`) 60; `ingestor-owner-crash` 6; `ingestor-instances-owner-crash` 7; `emitter-owner-crash` 5; `stale-follower` 4; `former-owner-restart` 10; `kept-connections-3` 15; `wasm-reset-owner-loss` 15 |
-| 4 | `mixed-rotating-preserve` 60; `rolling-restart-1` 5; `rolling-restart-3` 7; `backup-1` 4; `backup-3` 4; `paused-endpoint-1` 12; `kept-connections-1` 12; `moved-branch-holder-crash` (`--fault holder-crash`) 15 |
+| 4 | `mixed-rotating-preserve` 60; `rolling-restart-1` 5; `rolling-restart-3` 7; `backup-1` 4; `backup-3` 4; `paused-endpoint-1` 12; `kept-connections-1` 12; `moved-branch-holder-crash` (`--fault holder-crash`) 15; `lifetimes-fill-3-owner-crash` (`--fault owner-crash --fill-data`) 25 |
 | 5 | `mixed-rotating-temporary` 60; `mixed-burst-loss-leader-peer` 15; `pause-resume` 14; `database-failure-node-volume` (`--fault node-volume`) 20; `moved-timers` 12 |
 | 6 | `partition-follower` 9; `partition-asymmetric` 7; `partition-leader` 7; `partition-quorum-loss` 8; `degraded-delay`, `degraded-jitter`, `degraded-random-loss`, `degraded-burst-loss`, `degraded-rate-limit`, `degraded-combined` 10 each; `paused-subscriber` 12; `state-defaults` 8; `stopped-rate-limit` 10; `stopped-poll-1` 10 |
-| 7 | `domain-time-1` 7; `domain-time-1-cluster-restart` 8; `domain-time-3` 7; `domain-time-3-cluster-restart` 10; `domain-time-3-voter-crash` 12; `domain-time-3-voter-pause` 20; `domain-time-3-voter-stop` 15; `paused-endpoint-3` 12; `stopped-poll-3` 12; `stopped-confirmations` 12; `stale-claim` 15 |
+| 7 | `domain-time-1` 7; `domain-time-1-cluster-restart` 8; `domain-time-3` 7; `domain-time-3-cluster-restart` 10; `domain-time-3-voter-crash` 12; `domain-time-3-voter-pause` 20; `domain-time-3-voter-stop` 15; `paused-endpoint-3` 12; `stopped-poll-3` 12; `stopped-confirmations` 12; `stale-claim` 15; `missed-inherited-move` 15 |
 | 8 | `stateful-1` 20; `stateful-1-cluster-restart` 22; `stateful-3` 20; `stateful-3-owner-crash` 20; `stopped-intake-3` 12; `hostname-handover` 12; `moved-partition` 12; `long-catalog` 10 |
-| 9 | `stateful-3-owner-pause` 20; `stateful-3-owner-partition` 25; `stateful-3-cluster-restart` 22; `domain-time-3-voter-partition` 25; `crowded-relays` 12; `many-rows` 12; `lost-relay-owner` 12; `prometheus-exposition` 10 |
-| 10 | `backup-cycles-1` 10; `backup-cycles-3` 12; `restore-into-fresh-cluster` 12; `backup-under-owner-crash` 14; `restore-under-leader-crash` 12; `restore-under-owner-crash` 11; `restore-staging-volume` 11; `traded-keys` 12; `stopped-requests-3` 12; `crowded-links` 12 |
+| 9 | `stateful-3-owner-pause` 20; `stateful-3-owner-partition` 25; `stateful-3-cluster-restart` 22; `domain-time-3-voter-partition` 25; `crowded-relays` 12; `many-rows` 12; `lost-relay-owner` 12; `prometheus-exposition` 10; `missed-move` 15 |
+| 10 | `backup-cycles-1` 10; `backup-cycles-3` 12; `restore-into-fresh-cluster` 12; `backup-under-owner-crash` 14; `restore-under-leader-crash` 12; `restore-under-owner-crash` 11; `restore-staging-volume` 11; `traded-keys` 12; `stopped-requests-3` 12; `crowded-links` 12; `blocked-replica` 12 |
 | 11 | `backup-under-leader-crash` 14; `backup-under-partition` 15; `rolling-restart-during-backup-stream` 20; `restore-under-leader-partition` 20; `restore-reclamation-under-owner-crash` 19; `iceberg-commit-drop-3` 8; `replaced-owner` 15; `slow-replica` 12 |
 | 12 | `endpoints-1` 10; `endpoints-1-cluster-restart` 12; `endpoints-3` 10; `endpoints-3-owner-crash`, `endpoints-3-owner-partition`, `endpoints-3-cluster-restart` 12 each; `repartition-group-claimant-crash` (`--partitioning inherited-group --fault claimant-crash`) 21; `database-failure-consensus-volume` (`--fault consensus-volume`) 20; `resumed-owner` 12; `stopped-timers` 12; `unplaced-reader` 10 |
 | 13 | `lifetimes-1` 20; `lifetimes-1-cluster-restart` 22; `lifetimes-3` 22; `repartition-inherited-holder-crash` (`--partitioning inherited --fault holder-crash`) 20; `returning-branch` 15; `replaced-state` 12; `crowded-sender` 15 |
 | 14 | `lifetimes-3-owner-crash`, `lifetimes-3-owner-partition`, `lifetimes-3-cluster-restart` 25 each; `repartition-sequential-group-holder-crash` (`--partitioning inherited-group --growth sequential --fault holder-crash`) 23; `moved-rows` 12; `credential-renewal` 8; `moved-branch-claimant-loss` (`--fault claimant-loss`) 15; `restarted-replica` 12; `rate-limit-skip` 10 |
 | 15 | `stateful-partitions-3-owner-crash` 25; `inspection-partitions-3-owner-crash` 30; `alteration-handover` 12; `repartition-holder-crash` 20; `iceberg-commit-drop-1` 8; `held-rows` 12; `interrupted-copy` 15 |
 | 16 | `binding-endpoints-1` 10; `binding-endpoints-3-owner-stop`, `binding-endpoints-3-owner-crash`, `binding-endpoints-1-cluster-restart` 12 each; `key-failures` 10; `repartition-claimant-crash` 21; `repartition-sequential-leader-crash` (`--partitioning inherited --growth sequential --fault leader-crash`) 20; `backup-moving-keys` 12; `node-file-failure` 12 |
-| 17 | `ingestor-metrics-owner-crash`, `emitter-metrics-owner-crash` 10 each; `graceful-stop` 12; `correlator-comparison` 12; `alteration-handover-error-arm` (`--replaces error-arm`) 12; `inspection-3-owner-crash` 30; `repartition-sequential-holder-crash` (`--partitioning inherited --growth sequential --fault holder-crash`) 22; `stateful-3-owner-restart-then-crash` 12 |
+| 17 | `ingestor-metrics-owner-crash`, `emitter-metrics-owner-crash` 10 each; `graceful-stop` 12; `correlator-comparison` 12; `alteration-handover-error-arm` (`--replaces error-arm`) 12; `inspection-3-owner-crash` 30; `repartition-sequential-holder-crash` (`--partitioning inherited --growth sequential --fault holder-crash`) 22; `stateful-3-owner-restart-then-crash` 12; `stopped-owner` 12 |
 | 18 | `capability-roll` 10; `parameter-return` 9; `parameter-live` 7; `prerequisite-refusal` 10; `acknowledgements` 15; `inferencer-errors` 8; `repartition-holder-loss` (`--fault holder-crash --state-replicas 0`) 24; `new-keys` 12; `stopped-requests-1` 12; `returned-replica` 15 |
 
 A few soak entries need explanation:
@@ -8282,6 +8911,10 @@ A few soak entries need explanation:
   took under seven minutes without the verifier self-check, which a suite runs once for every entry. A
   run against the image of the fix takes the same steps. The first runs on the CI worker measure it
   again.
+- **`correlator-takeover`.** The chaos reproduction of [State Replication
+  04](https://app.clickup.com/t/1k5v1m77hfz), so a correlator that loses its waiting records with
+  its node cannot return unnoticed. It joins the lightest shard with 15 minutes. The first runs on
+  the CI worker against the image of the fix measure it again.
 - **`held-rows`.** The chaos reproduction of [State Replication
   03](https://app.clickup.com/t/1k5v1m77hfx), so a lost node that takes a reorderer's rows with it
   cannot return unnoticed. It joins soak shard 15, one of the lightest, with 12 minutes. On a
@@ -8307,6 +8940,13 @@ A few soak entries need explanation:
   worker, runs against an image that still has the defect took under eleven minutes without the
   verifier self-check, which a suite runs once for every entry. About two of them went to moves that
   wait for their 30-second limit there. The first runs on the CI worker measure it again.
+- **`drained-expiry`.** The chaos reproduction of [Graceful Lifecycle
+  12](https://app.clickup.com/t/86bd1jvtg), so a branch that expires while it holds records cannot
+  return unnoticed. It joins the lightest shard, 1, with 12 minutes. On a developer worker, a run
+  against the image of the base revision took under seven and a half minutes without the verifier
+  self-check, which a suite runs once for every entry. Nearly four of them went to waits for
+  branches and sources that never settle there, so the budget holds either image. The first runs on
+  the CI worker against the image of the fix measure it again.
 - **`moved-partition`.** The chaos reproduction of [Branch Ownership
   16](https://app.clickup.com/t/1k5v1m794te), so a planned move that forgets the branches beginning
   meanwhile cannot return unnoticed. It joins shard 8, the lightest, with 12 minutes. On a busy
@@ -8376,6 +9016,19 @@ A few soak entries need explanation:
   over](https://app.clickup.com/t/1k5v1m798da), so a node that takes a window over again and drops
   the rows of a branch that began while it was away cannot return unnoticed. It joins shard 18, one
   of the lightest, with the 15 minutes of `replaced-owner`, whose steps it repeats.
+- **`missed-move`.** The chaos reproduction of [Branch Ownership
+  19](https://app.clickup.com/t/1k5v1m796cx), so a partition change that deletes a moved branch's
+  state on a node that was out of reach cannot return unnoticed. It joins shard 9, the lightest,
+  with 15 minutes. On a developer worker, a run against an image that still has the defect
+  took eight minutes, more than four of them for the verifier self-check that a suite runs once for
+  every entry. The first runs on the CI worker against the image of the fix measure it again.
+- **`missed-inherited-move`.** The other chaos reproduction of [Branch Ownership
+  19](https://app.clickup.com/t/1k5v1m796cx), so a node that deletes the state of a branch it finds
+  in no list, before it has heard from every partition, cannot return unnoticed. It joins shard 7,
+  one of the lightest, with 15 minutes. On a developer worker, a run against an image that has the
+  defect took eight minutes, more than five of them for the verifier self-check that a suite runs
+  once for every entry. The first runs on the CI worker against the image of the fix measure it
+  again.
 - **`restarted-replica`.** The chaos reproduction of [Tell a replica about new copies again once it can
   take them](https://app.clickup.com/t/1k5v1m79adn), so a replica that restarts between its two answers
   and then keeps an outdated copy for good cannot return unnoticed. It joins shard 14, one of the
@@ -8383,6 +9036,17 @@ A few soak entries need explanation:
   minutes without the verifier self-check, which a suite runs once for every entry. Three of them went to
   waits for readings and results that never arrive there. The first runs on the CI worker against the
   image of the fix measure it again.
+- **`blocked-replica`.** The chaos reproduction of [Offer a new copy to each replica on its
+  own](https://app.clickup.com/t/1k5v1m79b3p), so one unreachable replica still listed in membership
+  can never again starve checkpoint offers to a healthy replica. It joins shard 10, the lightest
+  soak shard (bringing its total from 118 to 130 minutes), with a 12-minute budget. The first runs
+  on the CI worker against the image of the fix measure it again.
+- **`stopped-owner`.** The chaos reproduction of [Drain placement groups without looping when a drained
+  node stays as a replica](https://app.clickup.com/t/1k5v1m79dd3), so a stopping node that leaves a
+  window behind and loses the readings it confirmed cannot return unnoticed. It joins soak shard 17,
+  the lightest, with 12 minutes. On a developer worker, a run against the image of the base revision
+  took three and a half minutes without the verifier self-check, which a suite runs once for every
+  entry. The first runs on the CI worker against the image of the fix measure it again.
 - **`traded-keys` and `new-keys`.** The chaos reproductions of [Branch Ownership
   14](https://app.clickup.com/t/1k5v1m793x5). With them, neither a count change that never ends
   because two partitions wait for each other nor a new customer whom a partition refuses for good
@@ -8563,6 +9227,12 @@ A few soak entries need explanation:
   8 with 12 minutes. On a developer worker, runs against the image of the base revision took under
   four minutes without the verifier self-check, which a suite runs once for every entry. The first
   runs on the CI worker against the image of the fix measure it again.
+- **`lifetimes-fill-3-owner-crash`.** The [lifetimes](#lifetimes) run whose owner crash strikes while
+  the node of the sources is [full](#a-full-node), so a full node that loses what it accepted, or never
+  reads again, cannot go unnoticed. It joins smoke shard 1 and soak shard 4, the lightest of each
+  suite, with an estimated budget of 25 minutes before the first CI measurement. On a loaded developer
+  worker, a run took about nine minutes without the verifier self-check, which a suite runs once for
+  every entry.
 - **The repartition entries.** The [repartition](#repartition) runs join smoke shard 4 and soak
   shards 12, 13 and 15 to 18 with about two and a half times their duration.
   `repartition-holder-crash` first took 7 minutes 58 seconds on the CI worker, so it has 20
@@ -8906,7 +9576,9 @@ Its limits:
   acknowledgement gate on the broker's egress, and a rate limit on the leader's egress to the CLI.
   Each only holds a cut or a download open; no verdict judges the broker or the CLI under them.
   [Graceful Stop](#graceful-stop) closes the same acknowledgement gate toward the emitters' node
-  for at most about half a minute, only to hold a publish on the wire when the stop arrives.
+  for at most about half a minute, only to hold a publish on the wire when the stop arrives, and
+  [Drained Expiry](#drained-expiry) closes it for about 70 seconds, so that records wait at the
+  emitters for longer than their branches' `TTL`.
   [Restore Faults](#restore-faults) cuts the CLI off the isolated leader only so the CLI reaches the
   next leader before the heal.
 - **Graceful stop.** Its verdict covers the records a stop must finish. The kinds a stop still
@@ -8955,6 +9627,10 @@ Its limits:
   heartbeat; identity, trust-root and newcomer refusals stay with the prerequisite Cucumber
   scenarios. The return's sampler answers five times a second, so a stale installation shorter than
   its interval would show only in the process's installation log line.
+- **A full node.** The [full node](#a-full-node) of a lifetimes run is one node, held full for about a
+  minute by a few large records of one acknowledged source. Its extras keep their default sizes, which
+  that work never reaches, so a passing run establishes nothing about a node whose extras are full as
+  well.
 - **Diagnostic images.** A diagnostic run proves nothing about untracked waits or an interleaving it
   did not take.
 - **Workers and timing.** The suite is qualified on the workers recorded below. Timings measured on
@@ -8970,6 +9646,7 @@ These limits are tracked as open work:
 | The runner's own budgets and fixtures for a loaded worker | [Cluster Chaos 53](https://app.clickup.com/t/86bcdkckc) |
 | A leader spins more than one CPU while a voter is unreachable | [Cluster Chaos 54](https://app.clickup.com/t/86bcdkcm8) |
 | Every load record opens its own broker connection | [Cluster Chaos 55](https://app.clickup.com/t/86bcdkcpu) |
+| No record that fills a node is larger than half of its Data | [Node Memory 42](https://app.clickup.com/t/1k5v1m79dhg) |
 
 ## Qualification Evidence
 
@@ -9008,6 +9685,7 @@ from the fixed source tree onto the same official image, and then requalified on
 | [Typed Ratchet 10](https://app.clickup.com/t/86bc9etg7) | The [endpoints](#endpoints) and [lifetimes](#lifetimes) scenarios, which run the workloads that Typed Ratchet 04, 09, 11 and 12 handed to external qualification, and their smoke shards 2 and 3 and soak shards 12 to 14 |
 | [FIPS Prep 08](https://app.clickup.com/t/86bcwmb4r) | The outward TLS observations of the three-node [leader crash](#crash-scenarios): a policy change committed while the killed leader is down, judged by real handshakes on every node's console and fixed interconnect before the fault, during the outage, after the restart and after the `fips` policy returns |
 | [Settings 12](https://app.clickup.com/t/86bck6jqp) | The [node-settings](#node-setting-changes) scenarios, the rolling-change qualification of node settings: a relay receive bound rolled across every node, a parameter change a returning node adopts from the live cluster, two parameter changes applied live under load and a node refused over its Raft heartbeat, with their launcher, smoke shard 7 and soak shard 18 |
+| [Node Memory 35](https://app.clickup.com/t/1k5v1m770hu) | The [full node](#a-full-node) of the three-node `lifetimes` owner crash: the node of the sources held at its Data before the crash, through it and through the recovery, judged from its own metrics and from the table its load writes, with an entry in smoke shard 1 and in soak shard 4 |
 
 **Product defects.** The suite found these product defects. Each was fixed through its own task
 and requalified with the scenario that found it:

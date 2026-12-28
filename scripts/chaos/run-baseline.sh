@@ -94,6 +94,9 @@ Options:
   --inspect-state        Read every state inspection family of the stateful graph, beside a
                          reorderer and a correlator, before, during and after a three-node
                          owner-crash, and judge the owner and origin each report names.
+  --fill-data            Give the node of the lifetimes ingestors a small Data, fill it before a
+                         three-node owner-crash and hold it full through the fault, so its sources
+                         wait for room, then require them to read again.
   --profile NAME         degraded-links profile: all, delay, jitter, random-loss,
                          burst-loss, rate-limit, combined (default: ${degradation_profile}).
   --load-interval-ms N   Fixed producer interval, 100..5000 (default: ${load_interval_ms}).
@@ -163,15 +166,25 @@ declare -A scenario_verdict_symptoms=(
         negative-acknowledgements emitter-failures error-events'
     [correlator-comparison]='duplicate-records missing-records changed-records unexpected-records
         negative-acknowledgements emitter-failures error-events unreported-failures unexpected-message-errors'
+    [correlator-takeover]='duplicate-records missing-records changed-records unexpected-records
+        unexplained-second-matches'
     [window-result]='window-totals window-ratios window-error-records
         negative-acknowledgements emitter-failures source-replay source-unread'
     [cbor-decimal]='cbor-record-count cbor-values-changed'
     [window-terminal]='window-results negative-acknowledgements emitter-failures'
     [returning-branch]='window-results returning-row-lost'
+    [drained-expiry]='branches-expired-holding-work drained-branches-not-expired
+        duplicate-records missing-records changed-records unexpected-records
+        negative-acknowledgements emitter-failures error-events'
     [moved-branch]='window-results readings-lost branches-returned change-unfinished node-recorded-lost'
     [replaced-owner]='window-results readings-lost'
     [returned-replica]='window-results readings-lost'
+    [stopped-owner]='stop-disrupted window-results readings-lost'
+    [missed-move]='window-results readings-lost change-unfinished'
+    [missed-inherited-move]='window-results readings-lost note-results change-unfinished'
     [restarted-replica]='window-results readings-lost records-stalled duplicate-records missing-records
+        changed-records unexpected-records'
+    [blocked-replica]='stale-rows records-stalled duplicate-records missing-records
         changed-records unexpected-records'
     [replaced-state]='window-results readings-lost deduplicator-results inferencer-results guest-results'
     [wasm-replica-loss]='guest-total-went-back records-missing-from-total records-counted-twice
@@ -221,6 +234,9 @@ declare -A scenario_verdict_symptoms=(
         refused-unavailable unanswered-posts unexpected-answers duplicate-records missing-records
         changed-records unexpected-records negative-acknowledgements emitter-failures'
     [grown-topic]='forgotten-orders forgotten-rows records-stalled change-not-ended misplaced-records
+        duplicate-records missing-records changed-records unexpected-records
+        negative-acknowledgements emitter-failures'
+    [second-growth]='forgotten-orders forgotten-rows records-stalled change-not-ended misplaced-records
         duplicate-records missing-records changed-records unexpected-records
         negative-acknowledgements emitter-failures'
     [twice-grown-topic]='forgotten-orders forgotten-rows records-stalled change-not-ended misplaced-records
@@ -337,6 +353,9 @@ alteration_replaces_set=false
 kept_records_session=persistent
 kept_records_session_set=false
 inspect_state=false
+fill_data=false
+# The Data of the node a --fill-data run fills, in bytes.
+fill_data_bytes=1048576
 fault_option_set=false
 degradation_profile=all
 degradation_option_set=false
@@ -406,7 +425,8 @@ while [[ "$#" -gt 0 ]]; do
                 overall_timeout=2700
             elif [[ "${scenario}" == endpoints || "${scenario}" == binding-endpoints \
                 || "${scenario}" == held-rows || "${scenario}" == resumed-owner \
-                || "${scenario}" == lost-relay-owner || "${scenario}" == moved-relay-order ]]; then
+                || "${scenario}" == drained-expiry || "${scenario}" == lost-relay-owner \
+                || "${scenario}" == moved-relay-order ]]; then
                 record_count=1000
                 overall_timeout=1800
             elif [[ "${scenario}" == lifetimes ]]; then
@@ -415,7 +435,7 @@ while [[ "$#" -gt 0 ]]; do
             elif [[ "${scenario}" == graceful-stop || "${scenario}" == stopped-intake \
                 || "${scenario}" == stopped-rate-limit || "${scenario}" == rate-limit-skip || "${scenario}" == stopped-poll || "${scenario}" == alteration-handover \
                 || "${scenario}" == key-failures || "${scenario}" == correlator-comparison \
-                || "${scenario}" == stopped-confirmations || "${scenario}" == stopped-timers || "${scenario}" == stopped-retry \
+                || "${scenario}" == correlator-takeover || "${scenario}" == stopped-confirmations || "${scenario}" == stopped-timers || "${scenario}" == stopped-retry \
                 || "${scenario}" == kept-connections || "${scenario}" == kept-records ]]; then
                 record_count=1000
                 overall_timeout=1800
@@ -431,14 +451,16 @@ while [[ "$#" -gt 0 ]]; do
                 overall_timeout=1800
             elif [[ "${scenario}" == returning-branch || "${scenario}" == moved-branch \
                 || "${scenario}" == replaced-owner || "${scenario}" == returned-replica \
-                || "${scenario}" == restarted-replica \
+                || "${scenario}" == missed-move || "${scenario}" == missed-inherited-move \
+                || "${scenario}" == restarted-replica || "${scenario}" == blocked-replica \
+                || "${scenario}" == stopped-owner \
                 || "${scenario}" == replaced-state \
                 || "${scenario}" == observed-handoff || "${scenario}" == moved-partition \
                 || "${scenario}" == traded-keys || "${scenario}" == moved-timers \
                 || "${scenario}" == claimed-timers \
                 || "${scenario}" == unplaced-reader || "${scenario}" == prometheus-exposition \
                 || "${scenario}" == new-keys || "${scenario}" == late-switch || "${scenario}" == grown-topic \
-                || "${scenario}" == twice-grown-topic || "${scenario}" == grown-timers || "${scenario}" == restarted-partition \
+                || "${scenario}" == second-growth || "${scenario}" == twice-grown-topic || "${scenario}" == grown-timers || "${scenario}" == restarted-partition \
                 || "${scenario}" == paused-endpoint \
                 || "${scenario}" == paused-subscriber || "${scenario}" == crowded-relays \
                 || "${scenario}" == interrupted-copy || "${scenario}" == stale-claim \
@@ -629,6 +651,10 @@ while [[ "$#" -gt 0 ]]; do
             inspect_state=true
             shift
             ;;
+        --fill-data)
+            fill_data=true
+            shift
+            ;;
         --profile | --load-interval-ms | --baseline-seconds | --degrade-seconds | --drain-seconds | --max-backlog | --min-throughput-pct)
             [[ "$#" -ge 2 ]] || setup_error "$1 requires a value"
             case "$1" in
@@ -788,18 +814,20 @@ elif [[ -n "${binding_image_ref}" ]]; then
 fi
 case "${scenario}" in
     hostname-handover) ;;
+    drained-expiry) ;;
     baseline | rolling-restart | leader-crash | follower-crash | ingestor-owner-crash | ingestor-instances-owner-crash | emitter-owner-crash | pause-resume | partition-recovery | degraded-links | backup | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | stopped-poll | alteration-handover | key-failures) ;;
-    correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | twice-grown-topic | grown-timers | restarted-partition | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | crowded-sender) ;;
+    correlator-comparison | correlator-takeover | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | second-growth | twice-grown-topic | grown-timers | restarted-partition | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | crowded-sender) ;;
     capability-roll | parameter-return | parameter-live | prerequisite-refusal | repartition | database-failure | credential-renewal) ;;
     slow-replica) ;;
-    restarted-replica) ;;
+    restarted-replica | blocked-replica) ;;
+    stopped-owner) ;;
     moved-timers | claimed-timers | stopped-timers) ;;
     unplaced-reader) ;;
     prometheus-exposition) ;;
     many-rows) ;;
     reset-moving-keys) ;;
     crowded-links) ;;
-    held-rows | resumed-owner | lost-relay-owner | moved-relay-order | backup-moving-keys) ;;
+    held-rows | resumed-owner | lost-relay-owner | moved-relay-order | backup-moving-keys | missed-move | missed-inherited-move) ;;
     interrupted-copy | stale-claim | interrupted-takeover | long-catalog) ;;
     kept-connections | kept-records | node-file-failure) ;;
     *) setup_error "unknown scenario: ${scenario}" ;;
@@ -898,18 +926,20 @@ case "${repartition_state_replicas}" in
 esac
 case "${scenario}" in
     hostname-handover) recovery_scenario=true ;;
+    drained-expiry) recovery_scenario=true ;;
     stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | stopped-poll | alteration-handover | key-failures) recovery_scenario=true ;;
-    correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | twice-grown-topic | grown-timers | restarted-partition | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | crowded-sender) recovery_scenario=true ;;
+    correlator-comparison | correlator-takeover | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | second-growth | twice-grown-topic | grown-timers | restarted-partition | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | crowded-sender) recovery_scenario=true ;;
     repartition | database-failure | node-file-failure | credential-renewal) recovery_scenario=true ;;
     slow-replica) recovery_scenario=true ;;
-    restarted-replica) recovery_scenario=true ;;
+    restarted-replica | blocked-replica) recovery_scenario=true ;;
+    stopped-owner) recovery_scenario=true ;;
     moved-timers | claimed-timers | stopped-timers) recovery_scenario=true ;;
     unplaced-reader) recovery_scenario=true ;;
     prometheus-exposition) recovery_scenario=true ;;
     many-rows) recovery_scenario=true ;;
     reset-moving-keys) recovery_scenario=true ;;
     crowded-links) recovery_scenario=true ;;
-    held-rows | resumed-owner | lost-relay-owner | moved-relay-order) recovery_scenario=true ;;
+    held-rows | resumed-owner | lost-relay-owner | moved-relay-order | missed-move | missed-inherited-move) recovery_scenario=true ;;
     interrupted-copy | stale-claim | interrupted-takeover | long-catalog) recovery_scenario=true ;;
     kept-connections | kept-records) recovery_scenario=true ;;
 esac
@@ -942,7 +972,7 @@ esac
 # renewal only signals its nodes, through Docker itself.
 uses_pumba=true
 case "${scenario}" in
-    baseline | backup | backup-cycles | restore-fresh-cluster | restore-volume | stopped-intake | stopped-rate-limit | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | cbor-decimal | traded-keys | new-keys | grown-topic | twice-grown-topic | grown-timers | restarted-partition | paused-endpoint | stopped-requests | iceberg-commit-drop | parameter-live | acknowledgements | inferencer-errors | state-defaults | credential-renewal | crowded-relays) uses_pumba=false ;;
+    baseline | backup | backup-cycles | restore-fresh-cluster | restore-volume | stopped-intake | stopped-rate-limit | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | cbor-decimal | traded-keys | new-keys | grown-topic | second-growth | twice-grown-topic | grown-timers | restarted-partition | paused-endpoint | stopped-requests | iceberg-commit-drop | parameter-live | acknowledgements | inferencer-errors | state-defaults | credential-renewal | crowded-relays) uses_pumba=false ;;
     slow-replica) uses_pumba=false ;;
     moved-timers) uses_pumba=false ;;
     unplaced-reader) uses_pumba=false ;;
@@ -951,7 +981,7 @@ case "${scenario}" in
     crowded-links) uses_pumba=false ;;
     kept-connections | node-file-failure | moved-relay-order) uses_pumba=false ;;
 esac
-if [[ "${scenario}" != baseline && "${scenario}" != backup && "${scenario}" != backup-cycles && "${scenario}" != rolling-restart && "${scenario}" != leader-crash && "${scenario}" != cluster-restart && "${scenario}" != stateful && "${scenario}" != endpoints && "${scenario}" != binding-endpoints && "${scenario}" != lifetimes && "${scenario}" != domain-time && "${scenario}" != stopped-intake && "${scenario}" != stopped-rate-limit && "${scenario}" != stopped-poll && "${scenario}" != alteration-handover && "${scenario}" != correlator-comparison && "${scenario}" != returning-branch && "${scenario}" != moved-branch && "${scenario}" != traded-keys && "${scenario}" != grown-topic && "${scenario}" != twice-grown-topic && "${scenario}" != grown-timers && "${scenario}" != restarted-partition && "${scenario}" != reset-moving-keys && "${scenario}" != paused-endpoint && "${scenario}" != stopped-requests && "${scenario}" != iceberg-commit-drop && "${scenario}" != kept-connections \
+if [[ "${scenario}" != baseline && "${scenario}" != backup && "${scenario}" != backup-cycles && "${scenario}" != rolling-restart && "${scenario}" != leader-crash && "${scenario}" != cluster-restart && "${scenario}" != stateful && "${scenario}" != endpoints && "${scenario}" != binding-endpoints && "${scenario}" != lifetimes && "${scenario}" != domain-time && "${scenario}" != stopped-intake && "${scenario}" != stopped-rate-limit && "${scenario}" != stopped-poll && "${scenario}" != alteration-handover && "${scenario}" != correlator-comparison && "${scenario}" != correlator-takeover && "${scenario}" != returning-branch && "${scenario}" != moved-branch && "${scenario}" != traded-keys && "${scenario}" != grown-topic && "${scenario}" != second-growth && "${scenario}" != twice-grown-topic && "${scenario}" != grown-timers && "${scenario}" != restarted-partition && "${scenario}" != reset-moving-keys && "${scenario}" != paused-endpoint && "${scenario}" != stopped-requests && "${scenario}" != iceberg-commit-drop && "${scenario}" != kept-connections \
     && "${scenario}" != cbor-decimal && "${scenario}" != interrupted-takeover && "${node_count}" != 3 ]]; then
     setup_error "${scenario} requires --nodes 3"
 fi
@@ -962,6 +992,10 @@ fi
 # A moved-branch run always crashes nodes; without --fault it crashes every one.
 if [[ "${scenario}" == moved-branch && "${fault_option_set}" != true ]]; then
     fault='cluster-restart'
+fi
+# A drained-expiry run always cuts its destination off from the emitters' node.
+if [[ "${scenario}" == drained-expiry ]]; then
+    fault='destination-partition'
 fi
 case "${scenario}" in
     database-failure)
@@ -1072,6 +1106,13 @@ if [[ "${inspect_state}" == true ]]; then
     [[ "${scenario}" == stateful ]] || setup_error '--inspect-state applies only to stateful'
     [[ "${node_count}" == 3 && "${fault}" == owner-crash ]] \
         || setup_error '--inspect-state requires --nodes 3 and --fault owner-crash'
+fi
+# The filled node keeps its sources waiting while the owner of the state is down, so it must be
+# another node than the crashed one.
+if [[ "${fill_data}" == true ]]; then
+    [[ "${scenario}" == lifetimes ]] || setup_error '--fill-data applies only to lifetimes'
+    [[ "${node_count}" == 3 && "${fault}" == owner-crash ]] \
+        || setup_error '--fill-data requires --nodes 3 and --fault owner-crash'
 fi
 if [[ "${scenario}" == pause-resume && "${outage_option_set}" == true ]]; then
     setup_error 'pause-resume selects its own finite durations; --outage-seconds is for crash scenarios'
@@ -1342,7 +1383,7 @@ case "${scenario}" in
         # One record a second keeps the bounded fixture flowing until the last statement.
         load_interval_ms=1000
         ;;
-    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | twice-grown-topic | grown-timers | restarted-partition | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | crowded-sender | capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal | backup-moving-keys)
+    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | rate-limit-skip | stopped-poll | alteration-handover | key-failures | correlator-comparison | correlator-takeover | window-result | cbor-decimal | window-terminal | returning-branch | moved-branch | replaced-owner | returned-replica | replaced-state | observed-handoff | moved-partition | moved-rows | relocated-chain | traded-keys | new-keys | late-switch | grown-topic | second-growth | twice-grown-topic | grown-timers | restarted-partition | paused-endpoint | stopped-requests | stopped-confirmations | stopped-retry | iceberg-commit-drop | paused-subscriber | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | crowded-sender | capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal | backup-moving-keys)
         # One record a second keeps the bounded fixture flowing through the slowest case.
         load_interval_ms=1000
         ;;
@@ -1350,8 +1391,12 @@ case "${scenario}" in
         # One record a second keeps the bounded fixture flowing through the hold.
         load_interval_ms=1000
         ;;
-    restarted-replica)
+    restarted-replica | blocked-replica)
         # One record a second keeps the bounded fixture flowing until the owner is lost.
+        load_interval_ms=1000
+        ;;
+    stopped-owner)
+        # One record a second keeps the baseline fixture flowing until the node has stopped.
         load_interval_ms=1000
         ;;
     moved-timers | claimed-timers | stopped-timers)
@@ -1373,6 +1418,10 @@ case "${scenario}" in
     held-rows)
         # One record a second keeps the fixture flowing until the held notifications have left.
         load_interval_ms=1000
+        ;;
+    missed-move | missed-inherited-move)
+        # One record a second keeps the fixture flowing until the partition change has finished.
+        echo 1
         ;;
     reset-moving-keys)
         # One record a second keeps the fixture flowing through every round.
@@ -1409,6 +1458,10 @@ case "${scenario}" in
         ;;
     hostname-handover)
         # One record a second keeps the bounded fixture flowing until both hostnames passed.
+        load_interval_ms=1000
+        ;;
+    drained-expiry)
+        # One record a second keeps the bounded fixture flowing until the last branch expired.
         load_interval_ms=1000
         ;;
     *)
@@ -1451,6 +1504,17 @@ elif [[ "${scenario}" == node-file-failure ]]; then
     export CHAOS_REPLICA_COUNT=0
     export CHAOS_STATE_SNAPSHOT_INTERVAL=1s
 fi
+if [[ "${scenario}" == correlator-takeover ]]; then
+    if [[ "${node_count}" == 3 ]]; then
+        # One state replica takes over from the killed owner, and a ten-minute snapshot interval
+        # keeps every periodic save out of the run, so the replica holds what the owner published.
+        export CHAOS_REPLICA_COUNT=1
+        export CHAOS_STATE_SNAPSHOT_INTERVAL=10m
+    else
+        # A single node starts again from its own saves, which it makes several times in the hold.
+        export CHAOS_STATE_SNAPSHOT_INTERVAL=1s
+    fi
+fi
 if [[ "${scenario}" == returning-branch || "${scenario}" == moved-branch ]]; then
     # A one-second snapshot interval saves the processors' branch lists and the branches' windows
     # within each hold of the scenario, before it raises the interval and after it lowers it again.
@@ -1461,6 +1525,11 @@ if [[ "${scenario}" == returning-branch || "${scenario}" == moved-branch ]]; the
         export CHAOS_REPLICA_COUNT=1
     fi
 fi
+if [[ "${scenario}" == drained-expiry ]]; then
+    # A one-second expiry scan ends a branch soon after its TTL, so a short TTL passes several times
+    # within the run and the moment a branch expires tells when its TTL began.
+    export CHAOS_BRANCH_EXPIRATION_SCAN=1s
+fi
 if [[ "${scenario}" == replaced-owner || "${scenario}" == returned-replica \
     || "${scenario}" == long-catalog ]]; then
     # An hour between two regular saves of a list of branches, so the list a node takes over is the
@@ -1470,6 +1539,12 @@ if [[ "${scenario}" == replaced-owner || "${scenario}" == returned-replica \
     export CHAOS_STATE_SNAPSHOT_INTERVAL=1h
     export CHAOS_REPLICA_COUNT=1
 fi
+if [[ "${scenario}" == missed-move ]]; then
+    # The owners of the change's partitions look after what they know two minutes after the change for
+    # the first time, and the node that keeps the windows is cut off by then. The scenario reads the
+    # interval in seconds. No state replica: a window lies only on the node that runs it.
+    export CHAOS_STATE_SNAPSHOT_INTERVAL=120s
+fi
 if [[ "${scenario}" == restarted-replica ]]; then
     # One state replica, which follows what the owner saves every second. The cluster takes a node for
     # lost only after ten minutes, so the replica can be restarted without a change of the schedule;
@@ -1477,6 +1552,18 @@ if [[ "${scenario}" == restarted-replica ]]; then
     export CHAOS_STATE_SNAPSHOT_INTERVAL=1s
     export CHAOS_REPLICA_COUNT=1
     export CHAOS_NODE_UNAVAILABILITY_TIMEOUT=10m
+fi
+if [[ "${scenario}" == blocked-replica ]]; then
+    # Two state replicas on three nodes, saving every second, with a ten-second unavailability
+    # timeout so HTTP/2 pings close the cut owner->blocked link within seconds while gossip through
+    # the leader keeps every node live until the owner is killed.
+    export CHAOS_STATE_SNAPSHOT_INTERVAL=1s
+    export CHAOS_REPLICA_COUNT=2
+    export CHAOS_NODE_UNAVAILABILITY_TIMEOUT=10s
+fi
+if [[ "${scenario}" == stopped-owner ]]; then
+    # One state replica: the node a planned move leaves behind stays as the replica of what it ran.
+    export CHAOS_REPLICA_COUNT=1
 fi
 if [[ "${scenario}" == replaced-state ]]; then
     # One state replica, which follows what the graph nodes save every second, so the node that
@@ -1537,11 +1624,11 @@ if [[ "${scenario}" == restore-fault && "${fault}" == reclamation-owner-crash ]]
     export CHAOS_COMMAND_RETRY_VALIDITY=3m
 fi
 # Each node of a node-settings scenario starts with the settings its own directory names: none, the
-# deployment's own, until the scenario chooses others for one of its processes. The node reads its
-# directory through a read-only mount, so the directory and its file are readable by the image's
-# user.
+# deployment's own, until the scenario chooses others for one of its processes. So does each node of
+# a run that fills one of them. The node reads its directory through a read-only mount, so the
+# directory and its file are readable by the image's user.
 node_launch_dir=""
-if [[ "${node_settings_scenario}" == true ]]; then
+if [[ "${node_settings_scenario}" == true || "${fill_data}" == true ]]; then
     node_launch_dir="${artifact_dir}/node-launch"
     for launch_number in 1 2 3; do
         mkdir -p "${node_launch_dir}/nervix-${launch_number}"
@@ -1557,6 +1644,24 @@ if [[ "${node_settings_scenario}" == true ]]; then
             printf 'NERVIX_RUNTIME_BRANCH_EXPIRATION_SCAN=20s\n' \
                 >"${node_launch_dir}/nervix-${launch_number}/settings.env"
         done
+    fi
+    if [[ "${fill_data}" == true ]]; then
+        # The lifetimes ingestors run on the first node that is not the state owner, which is nervix-1
+        # unless the run places the state there. That node gets a small Data. The largest delivery
+        # between nodes, the largest request body and a connection's read buffer must fit into it, so
+        # they get smaller too.
+        launch_number=1
+        if [[ "${fault_node}" == node-1 ]]; then
+            launch_number=2
+        fi
+        printf '%s\n' \
+            "NERVIX_EXECUTION_DATA_MEMORY_BYTES=${fill_data_bytes}" \
+            NERVIX_EXECUTION_RELAY_ENCODED_BYTES=192KiB \
+            NERVIX_EXECUTION_RELAY_DECODED_BYTES=192KiB \
+            NERVIX_EXECUTION_RELAY_SCRATCH_BYTES=96KiB \
+            NERVIX_ENDPOINT_HTTP_MAX_REQUEST_BODY_BYTES=64KiB \
+            NERVIX_PUBLIC_LISTENER_HTTP1_BUFFER_BYTES=8KiB \
+            >"${node_launch_dir}/nervix-${launch_number}/settings.env"
     fi
     export CHAOS_NODE_LAUNCH_DIR="${node_launch_dir}"
 fi
@@ -1582,6 +1687,10 @@ export CHAOS_KEPT_RECORDS_LOAD_INTERVAL_MS=10
 export CHAOS_LIFE_LOAD_INTERVAL_MS=500
 export CHAOS_SUBSCRIBED_LOAD_INTERVAL_MS=200
 export CHAOS_STATE_LOAD_INTERVAL_MS=1000
+if [[ "${scenario}" == stopped-owner ]]; then
+    # A replica can lag its owner by a second or two, and twenty readings arrive in each.
+    export CHAOS_STATE_LOAD_INTERVAL_MS=50
+fi
 export CHAOS_PACED_LOAD_INTERVAL_MS=250
 export CHAOS_ENDPOINT_INTERVAL_MS=250
 
@@ -1787,7 +1896,8 @@ fi
 if [[ "${scenario}" != "baseline" ]]; then
     compose_args+=(--profile rolling)
 fi
-if [[ "${scenario}" == stateful || "${scenario}" == repartition || "${scenario}" == database-failure ]]; then
+if [[ "${scenario}" == stateful || "${scenario}" == repartition || "${scenario}" == database-failure \
+    || "${scenario}" == stopped-owner ]]; then
     compose_args+=(--profile stateful)
 elif [[ "${scenario}" == endpoints ]]; then
     compose_args+=(--profile endpoints)
@@ -1817,7 +1927,9 @@ elif [[ "${scenario}" == hostname-handover ]]; then
     compose_args+=(--profile hostname-handover)
 elif [[ "${scenario}" == lifetimes ]]; then
     compose_args+=(--profile lifetimes)
-elif [[ "${scenario}" == graceful-stop || "${scenario}" == stopped-intake || "${scenario}" == stopped-timers || "${scenario}" == parameter-live ]]; then
+elif [[ "${scenario}" == graceful-stop || "${scenario}" == stopped-intake \
+    || "${scenario}" == stopped-timers || "${scenario}" == drained-expiry \
+    || "${scenario}" == parameter-live ]]; then
     compose_args+=(--profile events)
 elif [[ "${scenario}" == stopped-poll ]]; then
     compose_args+=(--profile events --profile stopped-poll)
@@ -1833,8 +1945,11 @@ elif [[ "${scenario}" == credential-renewal ]]; then
     # listener presents.
     compose_args+=(--profile events --profile credential-renewal)
 fi
-if [[ "${node_settings_scenario}" == true ]]; then
+if [[ -n "${node_launch_dir}" ]]; then
     compose_args+=(--file "${script_dir}/compose.node-settings.yaml")
+fi
+if [[ "${scenario}" == capability-roll ]]; then
+    compose_args+=(--file "${script_dir}/compose.capability-roll.yaml")
 fi
 if [[ "${scenario}" == acknowledgements ]]; then
     compose_args+=(--file "${script_dir}/compose.acknowledgements.yaml")
@@ -1843,14 +1958,17 @@ elif [[ "${scenario}" == crowded-relays || "${scenario}" == many-rows ]]; then
 elif [[ "${scenario}" == crowded-sender ]]; then
     compose_args+=(--file "${script_dir}/compose.crowded-sender.yaml")
 fi
-if [[ "${scenario}" == replaced-owner || "${scenario}" == returned-replica ]]; then
-    compose_args+=(--file "${script_dir}/compose.replaced-owner.yaml")
+if [[ "${scenario}" == replaced-owner || "${scenario}" == returned-replica \
+        || "${scenario}" == missed-move ]]; then
+    compose_args+=(--file "${script_dir}/compose.hourly-scan.yaml")
 elif [[ "${scenario}" == moved-branch && "${fault}" == claimant-loss ]]; then
     compose_args+=(--file "${script_dir}/compose.claimant-loss.yaml")
 elif [[ "${scenario}" == grown-topic || "${scenario}" == twice-grown-topic ]]; then
     compose_args+=(--file "${script_dir}/compose.grown-topic.yaml")
 elif [[ "${scenario}" == restarted-replica ]]; then
     compose_args+=(--file "${script_dir}/compose.restarted-replica.yaml")
+elif [[ "${scenario}" == stopped-owner ]]; then
+    compose_args+=(--file "${script_dir}/compose.stopped-owner.yaml")
 elif [[ "${scenario}" == long-catalog ]]; then
     compose_args+=(--file "${script_dir}/compose.long-catalog.yaml")
 fi
@@ -2309,7 +2427,7 @@ finish() {
         done < <(docker container ls --quiet --filter "label=io.nervix.chaos.run=${run_id}" \
             --filter label=io.nervix.chaos.role=node 2>/dev/null)
     fi
-    if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == moved-partition || "${scenario}" == moved-rows || "${scenario}" == relocated-chain || "${scenario}" == late-switch || "${scenario}" == restarted-replica || "${scenario}" == stopped-confirmations || "${scenario}" == stopped-timers || "${scenario}" == stopped-retry || "${scenario}" == hostname-handover || "${scenario}" == backup-moving-keys || "${scenario}" == kept-records || "${scenario}" == interrupted-copy || "${scenario}" == stale-claim || "${scenario}" == interrupted-takeover || "${scenario}" == crowded-sender || "${scenario}" == claimed-timers ]]; then
+    if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == moved-partition || "${scenario}" == moved-rows || "${scenario}" == relocated-chain || "${scenario}" == late-switch || "${scenario}" == restarted-replica || "${scenario}" == blocked-replica || "${scenario}" == stopped-owner || "${scenario}" == stopped-confirmations || "${scenario}" == stopped-timers || "${scenario}" == stopped-retry || "${scenario}" == hostname-handover || "${scenario}" == backup-moving-keys || "${scenario}" == kept-records || "${scenario}" == interrupted-copy || "${scenario}" == stale-claim || "${scenario}" == interrupted-takeover || "${scenario}" == missed-move || "${scenario}" == missed-inherited-move || "${scenario}" == crowded-sender || "${scenario}" == claimed-timers ]]; then
         local heal_prefix=network
         if [[ "${scenario}" == partition-recovery ]]; then
             heal_prefix=partition
@@ -2507,6 +2625,9 @@ finish() {
             if [[ "${inspect_state}" == true ]]; then
                 reproducer+=' --inspect-state'
             fi
+            if [[ "${fill_data}" == true ]]; then
+                reproducer+=' --fill-data'
+            fi
         elif [[ "${scenario}" == database-failure ]]; then
             # The deployment fixes the node and its volume; an expected failure is part of the
             # reproduction of a red run.
@@ -2530,11 +2651,11 @@ finish() {
             fi
         elif [[ "${scenario}" == alteration-handover || "${scenario}" == stopped-intake || "${scenario}" == stopped-rate-limit || "${scenario}" == rate-limit-skip || "${scenario}" == stopped-poll \
             || "${scenario}" == hostname-handover \
-            || "${scenario}" == correlator-comparison || "${scenario}" == window-result || "${scenario}" == cbor-decimal \
+            || "${scenario}" == correlator-comparison || "${scenario}" == correlator-takeover || "${scenario}" == window-result || "${scenario}" == cbor-decimal \
             || "${scenario}" == window-terminal || "${scenario}" == returning-branch || "${scenario}" == moved-branch \
             || "${scenario}" == relocated-chain || "${scenario}" == traded-keys || "${scenario}" == new-keys \
             || "${scenario}" == late-switch \
-            || "${scenario}" == grown-topic || "${scenario}" == twice-grown-topic || "${scenario}" == restarted-partition || "${scenario}" == reset-moving-keys \
+            || "${scenario}" == grown-topic || "${scenario}" == second-growth || "${scenario}" == twice-grown-topic || "${scenario}" == restarted-partition || "${scenario}" == reset-moving-keys \
             || "${scenario}" == paused-endpoint || "${scenario}" == stopped-requests \
             || "${scenario}" == stopped-confirmations || "${scenario}" == stopped-retry || "${scenario}" == iceberg-commit-drop \
             || "${scenario}" == kept-connections || "${scenario}" == kept-records \
@@ -2580,8 +2701,10 @@ finish() {
             fi
         elif [[ "${scenario}" == graceful-stop || "${scenario}" == key-failures || "${scenario}" == observed-handoff \
             || "${scenario}" == moved-partition || "${scenario}" == moved-rows || "${scenario}" == replaced-owner \
-            || "${scenario}" == returned-replica || "${scenario}" == restarted-replica \
-            || "${scenario}" == replaced-state || "${scenario}" == paused-subscriber \
+            || "${scenario}" == returned-replica || "${scenario}" == restarted-replica || "${scenario}" == blocked-replica \
+            || "${scenario}" == stopped-owner \
+            || "${scenario}" == replaced-state || "${scenario}" == missed-move \
+            || "${scenario}" == missed-inherited-move || "${scenario}" == paused-subscriber \
             || "${scenario}" == state-defaults || "${scenario}" == slow-replica \
             || "${scenario}" == credential-renewal || "${scenario}" == crowded-relays \
             || "${scenario}" == many-rows || "${scenario}" == crowded-links \
@@ -2590,11 +2713,12 @@ finish() {
             || "${scenario}" == wasm-replica-loss || "${scenario}" == wasm-reset-owner-loss \
             || "${scenario}" == crowded-sender ]]; then
             # A graceful stop, the key failures, an observed handoff, a moved partition, the moved
-            # rows, a replaced owner, a returned replica, a restarted replica, replaced states, a
-            # paused subscriber, the state defaults, a slow replica, a credential renewal, the
-            # crowded relays, the many rows, the crowded links, an interrupted copy, the loss of a
-            # WASM replica or of a reset processor's owner and the crowded sender run only on three
-            # nodes, and an expected failure is part of their run.
+            # rows, a replaced owner, a returned replica, a restarted replica, a stopped owner,
+            # replaced states, a missed move, a missed inherited move, a paused subscriber, the state
+            # defaults, a slow replica, a credential renewal, the crowded relays, the many rows, the
+            # crowded links, an interrupted copy, the loss of a WASM replica or of a reset
+            # processor's owner and the crowded sender run only on three nodes, and an expected
+            # failure is part of their run.
             reproducer="$(printf 'just chaos run %q --image %q --records %q' \
                 "${scenario}" "${reproducer_image}" "${record_count}")"
             if [[ "${scenario}" == crowded-links ]]; then
@@ -2604,9 +2728,10 @@ finish() {
                 reproducer+="$(printf ' --expect-failure %q' "$(IFS=,; printf '%s' "${expected_failure_symptoms[*]}")")"
             fi
         elif [[ "${scenario}" == held-rows || "${scenario}" == resumed-owner \
-            || "${scenario}" == lost-relay-owner || "${scenario}" == moved-relay-order ]]; then
-            # The held rows and a resumed owner run only on three nodes, and an expected failure is part
-            # of their run.
+            || "${scenario}" == drained-expiry || "${scenario}" == lost-relay-owner \
+            || "${scenario}" == moved-relay-order ]]; then
+            # The held rows, a resumed owner, the drained expiry, a lost relay owner and the moved
+            # relay order run only on three nodes, and an expected failure is part of their run.
             reproducer="$(printf 'just chaos run %q --image %q --records %q' \
                 "${scenario}" "${reproducer_image}" "${record_count}")"
             if ((${#expected_failure_symptoms[@]} > 0)); then
@@ -2757,9 +2882,9 @@ finish() {
             done
             local case_directory
             for case_directory in stale former-owner restart stateful stateful/database-failure repartition endpoints lifetimes domain-time mixed graceful-stop \
-                stopped-intake stopped-rate-limit rate-limit-skip stopped-poll alteration-handover key-failures correlator-comparison window-result cbor-decimal window-terminal returning-branch moved-branch replaced-owner returned-replica replaced-state observed-handoff moved-partition moved-rows relocated-chain traded-keys new-keys late-switch grown-topic twice-grown-topic restarted-partition reset-moving-keys backup-moving-keys paused-endpoint stopped-requests stopped-confirmations stopped-retry iceberg-commit-drop paused-subscriber inferencer-errors state-defaults slow-replica wasm-replica-loss wasm-reset-owner-loss crowded-relays crowded-sender capability-roll parameter-return \
-                restarted-replica \
-                many-rows crowded-links interrupted-copy stale-claim interrupted-takeover long-catalog \
+                stopped-intake stopped-rate-limit rate-limit-skip stopped-poll alteration-handover key-failures correlator-comparison correlator-takeover window-result cbor-decimal window-terminal returning-branch moved-branch replaced-owner returned-replica replaced-state observed-handoff moved-partition moved-rows relocated-chain traded-keys new-keys late-switch grown-topic second-growth twice-grown-topic restarted-partition reset-moving-keys backup-moving-keys paused-endpoint stopped-requests stopped-confirmations stopped-retry iceberg-commit-drop paused-subscriber inferencer-errors state-defaults slow-replica wasm-replica-loss wasm-reset-owner-loss crowded-relays crowded-sender capability-roll parameter-return \
+                restarted-replica blocked-replica stopped-owner stopped-owner/link stopped-owner/stop \
+                many-rows crowded-links interrupted-copy stale-claim interrupted-takeover long-catalog missed-move missed-move/away missed-inherited-move missed-inherited-move/away \
                 parameter-live prerequisite-refusal credential-renewal kept-connections kept-records resumed-owner moved-relay-order \
                 resumed-owner/pause lost-relay-owner lost-relay-owner/kill \
                 node-file-failure/upload node-file-failure/replica node-file-failure/restore moved-timers claimed-timers stopped-timers unplaced-reader prometheus-exposition prometheus-exposition/kill; do
@@ -2776,6 +2901,14 @@ finish() {
                     evidence_paths+=("${evidence_path#"${artifact_dir}/"}")
                 done < <(find "${artifact_dir}/held-rows" -maxdepth 1 -type f \
                     \( -name '*.json' -o -name '*.ndjson' \) -size +0c 2>/dev/null | sort)
+            fi
+            # What a drained-expiry run read of its branches and its outage, and its verdict.
+            if [[ "${scenario}" == drained-expiry ]]; then
+                while IFS= read -r evidence_path; do
+                    evidence_paths+=("${evidence_path#"${artifact_dir}/"}")
+                done < <(find "${artifact_dir}/drained-expiry" -maxdepth 1 -type f \
+                    \( -name '*.json' -o -name '*.ndjson' -o -name 'pumba*.txt' -o -name '*.log' \) \
+                    -size +0c 2>/dev/null | sort)
             fi
             # A credential renewal's steps: each step's record, signal, logs and probe documents.
             if [[ -d "${artifact_dir}/credential-renewal/steps" ]]; then
@@ -3340,7 +3473,7 @@ fi
 if [[ "${own_name_server}" == true ]]; then
     resolve_tool_image name_server "${CHAOS_NAME_SERVER_IMAGE}"
 fi
-if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == backup-fault || "${scenario}" == restore-fault || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == moved-partition || "${scenario}" == moved-rows || "${scenario}" == relocated-chain || "${scenario}" == late-switch || "${scenario}" == restarted-replica || "${scenario}" == stopped-confirmations || "${scenario}" == stopped-timers || "${scenario}" == stopped-retry || "${scenario}" == hostname-handover || "${scenario}" == backup-moving-keys || "${scenario}" == kept-records || "${scenario}" == interrupted-copy || "${scenario}" == stale-claim || "${scenario}" == interrupted-takeover || "${scenario}" == crowded-sender || "${scenario}" == claimed-timers ]]; then
+if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == backup-fault || "${scenario}" == restore-fault || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == moved-partition || "${scenario}" == moved-rows || "${scenario}" == relocated-chain || "${scenario}" == late-switch || "${scenario}" == restarted-replica || "${scenario}" == blocked-replica || "${scenario}" == stopped-owner || "${scenario}" == stopped-confirmations || "${scenario}" == stopped-timers || "${scenario}" == stopped-retry || "${scenario}" == hostname-handover || "${scenario}" == backup-moving-keys || "${scenario}" == kept-records || "${scenario}" == interrupted-copy || "${scenario}" == stale-claim || "${scenario}" == interrupted-takeover || "${scenario}" == missed-move || "${scenario}" == missed-inherited-move || "${scenario}" == crowded-sender || "${scenario}" == claimed-timers ]]; then
     resolve_tool_image nettools "${CHAOS_NETTOOLS_IMAGE}"
 fi
 # A recorded tool image is the one its recorded image ID names in a store of the recording kind, or
@@ -3422,8 +3555,9 @@ if [[ "${uses_pumba}" == true ]]; then
         pumba_preflight=(pause --duration 1s impossible-chaos-preflight-target)
     elif [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${fault}" == *-partition \
         || "${scenario}" == mixed-instability || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == moved-partition || "${scenario}" == moved-rows || "${scenario}" == relocated-chain \
-        || "${scenario}" == late-switch || "${scenario}" == restarted-replica || "${scenario}" == stopped-confirmations || "${scenario}" == stopped-timers || "${scenario}" == stopped-retry || "${scenario}" == hostname-handover || "${scenario}" == kept-records \
-        || "${scenario}" == interrupted-copy || "${scenario}" == stale-claim || "${scenario}" == interrupted-takeover || "${scenario}" == crowded-sender || "${scenario}" == claimed-timers ]]; then
+        || "${scenario}" == late-switch || "${scenario}" == restarted-replica || "${scenario}" == blocked-replica || "${scenario}" == stopped-owner || "${scenario}" == stopped-confirmations || "${scenario}" == stopped-timers || "${scenario}" == stopped-retry || "${scenario}" == hostname-handover || "${scenario}" == kept-records \
+        || "${scenario}" == interrupted-copy || "${scenario}" == stale-claim || "${scenario}" == interrupted-takeover \
+        || "${scenario}" == missed-move || "${scenario}" == missed-inherited-move || "${scenario}" == crowded-sender || "${scenario}" == claimed-timers ]]; then
         pumba_preflight=(netem --duration 1s --target 192.0.2.1 loss --percent 100 impossible-chaos-preflight-target)
     fi
     run_bounded 30 docker run --rm \
@@ -3433,7 +3567,7 @@ if [[ "${uses_pumba}" == true ]]; then
         >"${artifact_dir}/diagnostics/pumba-docker-preflight.txt" 2>&1 \
         || setup_error 'Pumba cannot access the selected Docker daemon'
 fi
-if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == backup-fault || "${scenario}" == restore-fault || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == moved-partition || "${scenario}" == moved-rows || "${scenario}" == relocated-chain || "${scenario}" == late-switch || "${scenario}" == restarted-replica || "${scenario}" == stopped-confirmations || "${scenario}" == stopped-timers || "${scenario}" == stopped-retry || "${scenario}" == hostname-handover || "${scenario}" == backup-moving-keys || "${scenario}" == kept-records || "${scenario}" == interrupted-copy || "${scenario}" == interrupted-takeover || "${scenario}" == crowded-sender || "${scenario}" == claimed-timers ]]; then
+if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == backup-fault || "${scenario}" == restore-fault || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == moved-partition || "${scenario}" == moved-rows || "${scenario}" == relocated-chain || "${scenario}" == late-switch || "${scenario}" == restarted-replica || "${scenario}" == blocked-replica || "${scenario}" == stopped-owner || "${scenario}" == stopped-confirmations || "${scenario}" == stopped-timers || "${scenario}" == stopped-retry || "${scenario}" == hostname-handover || "${scenario}" == backup-moving-keys || "${scenario}" == kept-records || "${scenario}" == interrupted-copy || "${scenario}" == interrupted-takeover || "${scenario}" == missed-move || "${scenario}" == missed-inherited-move || "${scenario}" == crowded-sender || "${scenario}" == claimed-timers ]]; then
     # Pumba's netem and iptables faults must take effect on this worker's kernel and heal on SIGTERM.
     network_preflight_status=0
     run_bounded 120 "${script_dir}/network-faults.sh" preflight --run-id "${run_id}" \
@@ -3489,7 +3623,8 @@ fi
 if [[ "${scenario}" != baseline ]]; then
     manifest_load load chaos_input "${load_interval_ms}"
 fi
-if [[ "${scenario}" == stateful || "${scenario}" == repartition || "${scenario}" == database-failure ]]; then
+if [[ "${scenario}" == stateful || "${scenario}" == repartition || "${scenario}" == database-failure \
+    || "${scenario}" == stopped-owner ]]; then
     manifest_load state-load chaos_state_input "${CHAOS_STATE_LOAD_INTERVAL_MS}"
 elif [[ "${scenario}" == lifetimes ]]; then
     manifest_load life-load chaos_life_input "${CHAOS_LIFE_LOAD_INTERVAL_MS}"
@@ -3523,7 +3658,8 @@ elif [[ "${scenario}" == stateful || "${scenario}" == repartition || "${scenario
         --arg interval "${CHAOS_STATE_SNAPSHOT_INTERVAL:-30s}"
 elif [[ "${scenario}" == held-rows || "${scenario}" == resumed-owner \
     || "${scenario}" == lost-relay-owner || "${scenario}" == moved-relay-order \
-    || "${scenario}" == moved-rows ]]; then
+    || "${scenario}" == moved-rows \
+    || "${scenario}" == missed-move || "${scenario}" == missed-inherited-move ]]; then
     # The dollars in this jq filter are jq variables, not shell expansion.
     # shellcheck disable=SC2016
     update_manifest '.deployment = {replica_count: ($replicas | tonumber), state_snapshot_interval: $interval}' \
@@ -3679,6 +3815,9 @@ elif [[ "${scenario}" == lifetimes ]]; then
         chaos_life_expiring_profile_input chaos_life_late_input chaos_life_flush_input chaos_life_pool_input
         chaos_life_enriched_output chaos_life_generated_output chaos_life_window_output
         chaos_life_rotating_output chaos_life_buffered_output chaos_life_expiring_output)
+    if [[ "${fill_data}" == true ]]; then
+        scenario_topics+=(chaos_life_fill_input)
+    fi
 elif [[ "${scenario}" == domain-time ]]; then
     scenario_topics=(chaos_paced_input chaos_paced_output)
 elif [[ "${scenario}" == graceful-stop ]]; then
@@ -3702,6 +3841,9 @@ elif [[ "${scenario}" == key-failures ]]; then
 elif [[ "${scenario}" == correlator-comparison ]]; then
     scenario_topics=(chaos_correlate_orders_input chaos_correlate_unacked_orders_input chaos_correlate_payments_input
         chaos_correlate_output)
+elif [[ "${scenario}" == correlator-takeover ]]; then
+    scenario_topics=(chaos_takeover_orders_input chaos_takeover_unacked_orders_input
+        chaos_takeover_unpaid_orders_input chaos_takeover_payments_input chaos_takeover_output)
 elif [[ "${scenario}" == window-result ]]; then
     scenario_topics=(chaos_window_ack_input chaos_window_no_ack_input chaos_window_totals
         chaos_window_ratios chaos_window_failures)
@@ -3711,12 +3853,25 @@ elif [[ "${scenario}" == window-terminal ]]; then
     scenario_topics=(chaos_terminal_ack_input chaos_terminal_no_ack_input chaos_terminal_totals)
 elif [[ "${scenario}" == returning-branch ]]; then
     scenario_topics=(chaos_returning_input chaos_returning_totals)
+elif [[ "${scenario}" == drained-expiry ]]; then
+    scenario_topics=(chaos_drained_acked_input chaos_drained_unacked_input chaos_drained_release_input
+        chaos_drained_output)
 elif [[ "${scenario}" == moved-branch ]]; then
     scenario_topics=(chaos_moved_input chaos_moved_totals)
 elif [[ "${scenario}" == replaced-owner || "${scenario}" == returned-replica ]]; then
     scenario_topics=(chaos_replaced_input chaos_replaced_totals)
+elif [[ "${scenario}" == missed-move ]]; then
+    scenario_topics=(chaos_missed_input chaos_missed_totals)
+elif [[ "${scenario}" == missed-inherited-move ]]; then
+    # The source's topic grows from these partitions to eight within the run.
+    scenario_topics=(chaos_grown_input chaos_grown_notes chaos_grown_totals)
+    scenario_topic_partitions[chaos_grown_input]=4
 elif [[ "${scenario}" == restarted-replica ]]; then
     scenario_topics=(chaos_restarted_input chaos_restarted_totals chaos_restarted_passed)
+elif [[ "${scenario}" == blocked-replica ]]; then
+    scenario_topics=(chaos_blocked_input chaos_blocked_output)
+elif [[ "${scenario}" == stopped-owner ]]; then
+    scenario_topics=(chaos_state_input chaos_stopped_totals)
 elif [[ "${scenario}" == replaced-state ]]; then
     scenario_topics=(chaos_state_readings chaos_state_totals chaos_state_results)
 elif [[ "${scenario}" == wasm-replica-loss || "${scenario}" == wasm-reset-owner-loss ]]; then
@@ -3773,6 +3928,11 @@ elif [[ "${scenario}" == grown-topic ]]; then
     scenario_topics=(chaos_grown_input chaos_grown_output)
     scenario_topic_partitions[chaos_grown_input]=4
     scenario_topic_partitions[chaos_grown_output]=8
+elif [[ "${scenario}" == second-growth ]]; then
+    # The input grows from four partitions to eight and then twelve, and the output has twelve.
+    scenario_topics=(chaos_second_growth_input chaos_second_growth_output)
+    scenario_topic_partitions[chaos_second_growth_input]=4
+    scenario_topic_partitions[chaos_second_growth_output]=12
 elif [[ "${scenario}" == twice-grown-topic ]]; then
     # The input grows 4 -> 8 -> 16, and the output has one partition for each of the 16.
     scenario_topics=(chaos_grown_input chaos_grown_output)
@@ -3853,6 +4013,13 @@ if [[ "${scenario}" == lifetimes ]]; then
          CREATE TABLE chaos_life_pool_second (event_id text PRIMARY KEY, sequence bigint NOT NULL);' \
         </dev/null >"${artifact_dir}/public/create-postgres-tables.txt" 2>&1 \
         || setup_error 'the pooled tables could not be created'
+    if [[ "${fill_data}" == true ]]; then
+        # Without a key, so a record written twice shows as two rows.
+        compose exec -T postgres psql -U postgres -h 127.0.0.1 -v ON_ERROR_STOP=1 -q -c \
+            'CREATE TABLE chaos_life_fill (event_id text NOT NULL, sequence bigint NOT NULL, content text NOT NULL);' \
+            </dev/null >>"${artifact_dir}/public/create-postgres-tables.txt" 2>&1 \
+            || setup_error 'the fill table could not be created'
+    fi
 fi
 
 phase "Nervix startup"
@@ -4027,6 +4194,11 @@ fi
 if [[ "${scenario}" == lifetimes ]]; then
     domain_cli_command "$(<"${script_dir}/fixtures/lifetimes.plexus")" \
         >"${artifact_dir}/public/configure-lifetimes-plexus.txt" 2>&1
+    update_manifest '.fixtures.fill_data = $fill' --argjson fill "${fill_data}"
+    if [[ "${fill_data}" == true ]]; then
+        domain_cli_command "$(<"${script_dir}/fixtures/lifetimes-fill.plexus")" \
+            >"${artifact_dir}/public/configure-lifetimes-fill-plexus.txt" 2>&1
+    fi
 fi
 if [[ "${backup_state_graph}" == true ]]; then
     domain_cli_command "$(<"${script_dir}/fixtures/backup-state.plexus")" \
@@ -4283,6 +4455,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=correlator-comparison-scenario.sh
         source "${script_dir}/correlator-comparison-scenario.sh"
         run_correlator_comparison
+    elif [[ "${scenario}" == correlator-takeover ]]; then
+        # shellcheck source=correlator-takeover-scenario.sh
+        source "${script_dir}/correlator-takeover-scenario.sh"
+        run_correlator_takeover
     elif [[ "${scenario}" == window-result ]]; then
         # shellcheck source=window-result-scenario.sh
         source "${script_dir}/window-result-scenario.sh"
@@ -4299,6 +4475,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=returning-branch-scenario.sh
         source "${script_dir}/returning-branch-scenario.sh"
         run_returning_branch
+    elif [[ "${scenario}" == drained-expiry ]]; then
+        # shellcheck source=drained-expiry-scenario.sh
+        source "${script_dir}/drained-expiry-scenario.sh"
+        run_drained_expiry
     elif [[ "${scenario}" == moved-branch ]]; then
         # shellcheck source=moved-branch-scenario.sh
         source "${script_dir}/moved-branch-scenario.sh"
@@ -4311,10 +4491,26 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=returned-replica-scenario.sh
         source "${script_dir}/returned-replica-scenario.sh"
         run_returned_replica
+    elif [[ "${scenario}" == missed-move ]]; then
+        # shellcheck source=missed-move-scenario.sh
+        source "${script_dir}/missed-move-scenario.sh"
+        run_missed_move
+    elif [[ "${scenario}" == missed-inherited-move ]]; then
+        # shellcheck source=missed-inherited-move-scenario.sh
+        source "${script_dir}/missed-inherited-move-scenario.sh"
+        run_missed_inherited_move
     elif [[ "${scenario}" == restarted-replica ]]; then
         # shellcheck source=restarted-replica-scenario.sh
         source "${script_dir}/restarted-replica-scenario.sh"
         run_restarted_replica
+    elif [[ "${scenario}" == blocked-replica ]]; then
+        # shellcheck source=blocked-replica-scenario.sh
+        source "${script_dir}/blocked-replica-scenario.sh"
+        run_blocked_replica
+    elif [[ "${scenario}" == stopped-owner ]]; then
+        # shellcheck source=stopped-owner-scenario.sh
+        source "${script_dir}/stopped-owner-scenario.sh"
+        run_stopped_owner
     elif [[ "${scenario}" == replaced-state ]]; then
         # shellcheck source=replaced-state-scenario.sh
         source "${script_dir}/replaced-state-scenario.sh"
@@ -4411,6 +4607,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=grown-topic-scenario.sh
         source "${script_dir}/grown-topic-scenario.sh"
         run_grown_topic
+    elif [[ "${scenario}" == second-growth ]]; then
+        # shellcheck source=second-growth-scenario.sh
+        source "${script_dir}/second-growth-scenario.sh"
+        run_second_growth
     elif [[ "${scenario}" == twice-grown-topic ]]; then
         # shellcheck source=twice-grown-topic-scenario.sh
         source "${script_dir}/twice-grown-topic-scenario.sh"
@@ -4610,6 +4810,8 @@ observed_count="$(wc -l <"${artifact_dir}/traffic/observed-output.ndjson")"
 
 phase "external ledger verification"
 ledger_args=()
+# A drained expiry faults no node and holds records only in its own domain, so its baseline path
+# keeps a strict ledger.
 # The graceful stop, stopped intake, stopped poll, alteration handover, key failures, correlator
 # comparison, inferencer errors, state defaults, slow replica, window result, observed handoff, moved
 # partition, moved rows, traded keys, new keys, grown topic, backup moving keys, paused endpoint,
@@ -4624,13 +4826,14 @@ ledger_args=()
 if [[ "${scenario}" == *-crash || "${scenario}" == pause-resume || "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${backup_graph}" == true || "${recovery_scenario}" == true ]] \
     && [[ "${scenario}" != graceful-stop && "${scenario}" != stopped-intake \
         && "${scenario}" != stopped-poll && "${scenario}" != stopped-rate-limit \
+        && "${scenario}" != drained-expiry \
         && "${scenario}" != alteration-handover && "${scenario}" != key-failures \
         && "${scenario}" != correlator-comparison && "${scenario}" != window-result && "${scenario}" != cbor-decimal \
         && "${scenario}" != inferencer-errors && "${scenario}" != state-defaults \
         && "${scenario}" != slow-replica && "${scenario}" != observed-handoff \
         && "${scenario}" != moved-partition && "${scenario}" != moved-rows && "${scenario}" != traded-keys \
         && "${scenario}" != new-keys && "${scenario}" != late-switch \
-        && "${scenario}" != grown-topic && "${scenario}" != twice-grown-topic && "${scenario}" != grown-timers && "${scenario}" != restarted-partition \
+        && "${scenario}" != grown-topic && "${scenario}" != second-growth && "${scenario}" != twice-grown-topic && "${scenario}" != grown-timers && "${scenario}" != restarted-partition \
         && "${scenario}" != paused-endpoint && "${scenario}" != stopped-requests \
         && "${scenario}" != stopped-confirmations && "${scenario}" != stopped-timers && "${scenario}" != stopped-retry && "${scenario}" != iceberg-commit-drop \
         && "${scenario}" != paused-subscriber \

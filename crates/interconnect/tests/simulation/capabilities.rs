@@ -91,6 +91,7 @@ fn claim(incarnation: u64, bytes: u64) -> NodeCapabilityRecord {
                 quiesce_extra: std::num::NonZeroU64::MIN,
             },
             memory_bytes: None,
+            host_memory_bytes: None,
             database_volume_bytes: 1 << 40,
             receive: receive(bytes).bounds(),
         },
@@ -257,6 +258,7 @@ fn capability_roll(run: ScenarioRun) -> Result<(), SimulationError> {
                         domain: DomainName::parse("simulated").assured("fixture domain"),
                         relay: RelayName::parse("records").assured("fixture relay"),
                         unit: Unit::SINGLE,
+                        branch: None,
                         key: nervix_models::RemoteBranchKey::Unparametrized,
                         batch_ipc: Executor::default()
                             .try_charge_owned(DataKind::Transfer, bytes)

@@ -20,8 +20,6 @@ use std::{
 
 use nervix_primitives::{sync::StdArc, unmodeled::sync::OnceLock};
 
-pub(super) use self::owner_questions::SilentOwner;
-
 pub(super) mod counting_guest;
 pub(super) mod node_worker_stack;
 mod owner_questions;
@@ -61,6 +59,7 @@ use nervix_wasm::{
 
 pub(super) use self::scheduled_domains::{scheduled_single_partition, scheduled_statements};
 use super::{
+    branch_work::ViewGeneration,
     wasm_output::{WasmMaterializedOutput, WasmOutputError, WasmOutputValidator},
     wasm_processor::wasm_envelope_from_relay_batch,
     *,
@@ -72,6 +71,10 @@ use crate::{
         RuntimeRecordBatch, RuntimeRow, RuntimeValue, compile_schema, test_runtime_row,
     },
 };
+
+mod partition_owners;
+
+pub(super) use partition_owners::{RestingOwner, SilentOwner};
 
 /// The start number `sequence` of a unit's part in a partition transition, under one owner run.
 pub(super) fn holder_start(sequence: u64) -> nervix_models::HolderStart {
@@ -390,6 +393,14 @@ pub(super) fn string_branch_key(field: &str, value: &str) -> Option<BranchKey> {
     branch_key([(named(field), RuntimeValue::String(value.to_string()))])
 }
 
+/// A living branch of `tenant` with nothing in motion on this node.
+pub(super) fn counted_branch(tenant: &str) -> BranchWork {
+    let clock = DomainClockLifecycle::new(named("default"));
+    clock.install_held(Timestamp::from_unix_nanos(1));
+    let key = string_branch_key("tenant", tenant).expect("one string field forms a branch key");
+    BranchWork::new(key, 7, ViewGeneration(1), clock)
+}
+
 /// The branch of tenant `name` as a record names it in `epoch` that came from the external
 /// partition `partition`, which a parametrizer that inherits its partitions keeps in the unit of
 /// the same number.
@@ -424,6 +435,7 @@ pub(super) fn branch_lifecycle_snapshot(
             key: key.clone(),
             last_ingestion: Timestamp::from_unix_nanos(1),
             incarnation: 1,
+            claimed_in: None,
         });
     }
     PersistedRuntimeStateEntry {
@@ -620,127 +632,30 @@ pub(super) fn connect_transports(first: &Transport, second: &Transport) {
     }
 }
 
-/// What a materialized relay offers its replicas, read in the place of the announcer that would send
-/// it to them. While this holds the relay's announcement, an offer joins it instead of starting an
-/// announcer, so a test sees each offer as soon as it is made.
+/// What a materialized relay offers its replicas, read directly from its replication's newest
+/// offered revision.
 pub(super) struct RelayOffers {
     read: MaterializedRelayStateRead,
-    announcer: Announcer,
-    replicas: BTreeSet<ClusterNodeName>,
+    seen: Option<u64>,
 }
 
 impl RelayOffers {
     /// Reads the offers made from here on of the state `read` reads.
     pub(super) fn of(read: &MaterializedRelayStateRead) -> Self {
-        let mut offers = Self {
+        Self {
             read: read.clone(),
-            announcer: Self::announcer(read),
-            replicas: BTreeSet::from([named("node-2")]),
-        };
-        // What came before, the revision this reader itself began with included, is not reported.
-        offers.newest();
-        offers
-    }
-
-    /// Takes the relay's announcement, for revision 0, which no replica lacks.
-    fn announcer(read: &MaterializedRelayStateRead) -> Announcer {
-        read.replication()
-            .offer(0)
-            .assured("no other announcer of the relay runs beside this reader")
+            seen: read.replication().newest_offered(),
+        }
     }
 
     /// The newest revision offered since this was last asked, or `None` when nothing newer was.
     pub(super) fn newest(&mut self) -> Option<u64> {
-        let mut newest = None;
-        while let AnnouncerStep::Offer { revision, .. } =
-            self.announcer.next(|| self.replicas.clone())
-        {
-            newest = Some(revision);
+        let current = self.read.replication().newest_offered()?;
+        if self.seen.is_some_and(|seen| current <= seen) {
+            return None;
         }
-        // An announcement ends once nobody is left to offer it to.
-        self.announcer = Self::announcer(&self.read);
-        newest
-    }
-}
-
-/// A planned move of a partition whose owner is on this node, from the copy of the owner's registry
-/// on. The owner rests until the move ends.
-pub(super) struct RestingOwner {
-    runtime: Runtime,
-    domain: DomainName,
-    /// What the move holds: the partition's unit alone.
-    targets: EntityGateTargets,
-    coordination: CoordinationIdentity,
-}
-
-impl RestingOwner {
-    /// Holds the only partition of `parametrizer` and copies its owner's registry, as the leader of
-    /// the move asks this node to.
-    pub(super) async fn copied_from(
-        runtime: &Runtime,
-        domain: &DomainName,
-        parametrizer: &ParametrizerName,
-    ) -> Self {
-        Self::of_partition(runtime, domain, parametrizer, Unit::SINGLE).await
-    }
-
-    /// Holds the partition `unit` of `parametrizer` and copies its owner's registry, as the leader
-    /// of the move asks this node to.
-    pub(super) async fn of_partition(
-        runtime: &Runtime,
-        domain: &DomainName,
-        parametrizer: &ParametrizerName,
-        unit: Unit,
-    ) -> Self {
-        let partition = NodeRef::new(ModelKind::Parametrizer, ModelName::from(parametrizer));
-        let targets = EntityGateTargets::Units(vec![NodeUnitRef::new(partition.clone(), unit)]);
-        let coordination = CoordinationIdentity::new(named("node-1"), 1, 1);
-        let held = runtime.freeze_drained_ownership_handoff(&coordination, domain, &[], &targets);
-        assert!(
-            held.is_drained(),
-            "no relay feeds a parametrizer, so its hold has nothing to wait for"
-        );
-        runtime
-            .copy_parametrizer_partition_for_move(&coordination, domain, &partition, unit)
-            .await
-            .expect("the move holds the partition it copies");
-        Self {
-            runtime: runtime.clone(),
-            domain: domain.clone(),
-            targets,
-            coordination,
-        }
-    }
-
-    /// Whether a question on this node watches for the end of the move.
-    pub(super) fn is_waited_for(&self) -> bool {
-        self.runtime
-            .inner
-            .handoff_releases
-            .is_awaited(nervix_interconnect::HandoffRelease::ServicesChanged)
-    }
-
-    /// Waits until a question on this node watches for the end of the move.
-    pub(super) async fn until_waited_for(&self) {
-        timeout(Duration::from_secs(30), async {
-            while !self.is_waited_for() {
-                nervix_primitives::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("a question meets the owner that rests");
-    }
-
-    /// Ends the move without another owner, as this node does once the move is given up.
-    pub(super) fn give_up(self) {
-        let node = &self.runtime.inner;
-        Runtime::lift_ownership_freeze(
-            &node.frozen_ownership_handoff_entities,
-            &node.handoff_releases,
-            &self.domain,
-            &self.targets,
-            &self.coordination,
-        );
+        self.seen = Some(current);
+        Some(current)
     }
 }
 
@@ -799,6 +714,19 @@ pub(super) fn unpaced_domain_state(raw: &str) -> DomainState {
         clock: None,
         stop: None,
     }
+}
+
+/// The clock of a running domain no runtime knows, held at `now`.
+pub(super) fn held_domain_clock(now: Timestamp) -> super::DomainClock {
+    let clock = super::domain_clock::DomainClockLifecycle::new(domain("held_clock"));
+    clock.synchronize(
+        &unpaced_domain_state("held_clock"),
+        &super::test_domain_clock_authority(),
+    );
+    clock.hold(now);
+    clock
+        .bind()
+        .assured("the clock was installed for a running domain")
 }
 
 pub(super) fn install_unpaced_test_domain(runtime: &super::Runtime, domain: &DomainName) {
@@ -1632,17 +1560,20 @@ impl EntrypointTestDomain<'_> {
                 nervix_models::RelayParametrization::unparametrized()
             } else {
                 let parametrizer = named::<ParametrizerName>(&format!("by_{relay}"));
-                nodes.push(NodeSchedule::new(
-                    nervix_models::Model::Parametrizer(CreateParametrizer {
-                        labels: Default::default(),
-                        name: parametrizer.clone(),
-                        schema: named("entrypoint_branch"),
-                        ttl: "5m".to_string(),
-                        partitions: nervix_models::ParametrizerPartitions::ONE,
-                        max_branches: nonzero_ext::nonzero!(1024u64),
-                    }),
-                    fingerprint,
-                ));
+                nodes.push(
+                    NodeSchedule::new(
+                        nervix_models::Model::Parametrizer(CreateParametrizer {
+                            labels: Default::default(),
+                            name: parametrizer.clone(),
+                            schema: named("entrypoint_branch"),
+                            ttl: "5m".to_string(),
+                            partitions: nervix_models::ParametrizerPartitions::ONE,
+                            max_branches: nonzero_ext::nonzero!(1024u64),
+                        }),
+                        fingerprint,
+                    )
+                    .with_resolved_parametrization(Some(self.parametrization(relay))),
+                );
                 nervix_models::RelayParametrization::parametrized_by(parametrizer)
             };
             nodes.push(
@@ -1858,6 +1789,29 @@ pub(super) fn test_event_relays(relays: &[&str]) -> Vec<NodeSchedule> {
     nodes
 }
 
+/// The parametrizer `by_tenant` with the schema of its one text field, as a schedule carries them.
+pub(super) fn tenant_parametrizer() -> Vec<NodeSchedule> {
+    let key_schema = nervix_models::Model::Schema(nervix_models::CreateSchema {
+        labels: Default::default(),
+        name: named("tenant_key"),
+        fields: vec![nervix_models::SchemaField {
+            name: named("tenant"),
+            ty: ParseAsType::String,
+            optional: false,
+            sensitive: false,
+        }],
+    });
+    let parametrizer = nervix_models::Model::Parametrizer(nervix_models::CreateParametrizer {
+        labels: Default::default(),
+        name: named("by_tenant"),
+        schema: named("tenant_key"),
+        ttl: "5m".to_string(),
+        partitions: nervix_models::ParametrizerPartitions::ONE,
+        max_branches: nonzero_ext::nonzero!(1024u64),
+    });
+    vec![scheduled_model(key_schema), scheduled_model(parametrizer)]
+}
+
 pub(super) fn install_test_domain_execution(
     runtime: &Runtime,
     domain: &DomainName,
@@ -2047,28 +2001,10 @@ impl FreezingMove {
 /// Schedules the parametrizer `by_tenant` in `domain`, through which a node finds the partition
 /// that decides about a key's branch.
 pub(super) fn schedule_parametrizer(runtime: &Runtime, domain: &DomainName) {
-    let key_schema = nervix_models::Model::Schema(nervix_models::CreateSchema {
-        labels: Default::default(),
-        name: named("tenant_key"),
-        fields: vec![nervix_models::SchemaField {
-            name: named("tenant"),
-            ty: ParseAsType::String,
-            optional: false,
-            sensitive: false,
-        }],
-    });
-    let parametrizer = nervix_models::Model::Parametrizer(nervix_models::CreateParametrizer {
-        labels: Default::default(),
-        name: named("by_tenant"),
-        schema: named("tenant_key"),
-        ttl: "5m".to_string(),
-        partitions: nervix_models::ParametrizerPartitions::ONE,
-        max_branches: nonzero_ext::nonzero!(1024u64),
-    });
     install_test_domain_execution(
         runtime,
         domain,
-        vec![scheduled_model(key_schema), scheduled_model(parametrizer)],
+        tenant_parametrizer(),
         DomainRoutingSnapshot::default(),
     );
 }
@@ -2320,6 +2256,7 @@ pub(super) async fn forwarded_row(
         relay: relay.clone(),
         unit: Unit::SINGLE,
         key: BranchKey::to_remote_key(&None),
+        branch: None,
         batch_ipc,
         metadata: vec![test_runtime_row([]).metadata().to_remote()],
         acks: vec![Some(RemoteAckRegistration {

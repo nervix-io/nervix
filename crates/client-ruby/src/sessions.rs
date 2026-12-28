@@ -601,6 +601,14 @@ impl Outcome {
         })
     }
 
+    fn user_inspection(&self) -> Result<Option<crate::user_inspection::UserInspection>, Error> {
+        crate::errors::guarded_value(None, || {
+            self.outcome
+                .user_inspection()
+                .map(crate::user_inspection::UserInspection::new)
+        })
+    }
+
     fn drop_report(&self) -> Result<Option<crate::command_reports::DropReport>, Error> {
         crate::errors::guarded_value(None, || {
             self.outcome
@@ -887,6 +895,7 @@ impl Outcome {
         outcome.define_method("entity_labels", method!(Outcome::entity_labels, 0))?;
         outcome.define_method("state_inspection", method!(Outcome::state_inspection, 0))?;
         outcome.define_method("node_inspection", method!(Outcome::node_inspection, 0))?;
+        outcome.define_method("user_inspection", method!(Outcome::user_inspection, 0))?;
         outcome.define_method("drop_report", method!(Outcome::drop_report, 0))?;
         outcome.define_method("stop_report", method!(Outcome::stop_report, 0))?;
         outcome.define_method("state_change", method!(Outcome::state_change, 0))?;

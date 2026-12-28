@@ -1,9 +1,10 @@
-# Added to the deployment of the node-settings scenarios. Every node starts through node-launch.sh
-# instead of the image's own command: it applies the settings the controller chose for that node's
-# next process from the node's own directory of the run, then executes the packaged server. The
-# controller changes a node's settings only while that node is stopped and starts the same container
-# again, so the node keeps the image, named volume and address it was created with, and every
-# existing restart and Docker event check applies to it unchanged.
+# Added to the deployment of the node-settings scenarios and of a lifetimes run that fills a node
+# (--fill-data). Every node starts through node-launch.sh instead of the image's own command: it
+# applies the settings the controller chose for that node's next process from the node's own directory
+# of the run, then executes the packaged server. The controller changes a node's settings only while
+# that node is stopped and starts the same container again, so the node keeps the image, named volume
+# and address it was created with, and every existing restart and Docker event check applies to it
+# unchanged.
 x-node-launch: &node-launch
   - /bin/sh
   - /opt/chaos/node-launch.sh

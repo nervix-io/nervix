@@ -12,8 +12,223 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use std::future::Future;
+
+use nervix_primitives::sync::blocking::Mutex;
+
 use super::*;
-use crate::runtime::branch_checkpoint_catalog::BranchCheckpointCatalog;
+use crate::runtime::{
+    branch_checkpoint_catalog::BranchCheckpointCatalog, remote_dispatch::RemoteDispatchError,
+    state_replication::checkpoint_announcement::wait_until_unassigned,
+};
+
+/// Per-replica state for an entity's changed-branch offers.
+#[derive(Debug, Default)]
+struct ReplicaBranchOffer {
+    /// A newer publication or renewal arrived since the worker last began preparing a send.
+    pending: bool,
+    /// One worker task is currently sending or waiting for this replica's return.
+    active: bool,
+}
+
+/// Coordinates changed-branch offers for one entity so at most one send or return-wait task runs
+/// per replica at a time, coalescing repeated publications and ending cleanly when the replica is
+/// dropped from the schedule or the lifecycle goes away.
+#[derive(Debug, Default)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        bounded,
+        key = "one entity's per-replica changed-branch offers",
+        bound = "one synchronous replica-entry transition; the guard never crosses await",
+        reason = "each entity keeps at most one entry per replica currently being offered changes"
+    )
+)]
+pub(in crate::runtime) struct BranchOfferLedger {
+    replicas: Mutex<BTreeMap<ClusterNodeName, ReplicaBranchOffer>>,
+}
+
+/// Clears `replica` from `ledger` if its worker task is cancelled before finishing normally.
+struct BranchOfferGuard {
+    ledger: Arc<BranchOfferLedger>,
+    replica: ClusterNodeName,
+    finished: bool,
+}
+
+impl Drop for BranchOfferGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.ledger.stop(&self.replica);
+        }
+    }
+}
+
+/// Hooks driving a single replica's changed-branch offer loop without holding the ledger lock
+/// across snapshots, sends, or membership/assignment waits.
+pub(super) struct BranchOfferHooks<
+    IsStopped,
+    WaitRouteEnded,
+    NextOffer,
+    Send,
+    WaitUnassigned,
+    TargetReturned,
+> {
+    pub(super) is_stopped: IsStopped,
+    pub(super) wait_route_ended: WaitRouteEnded,
+    pub(super) next_offer: NextOffer,
+    pub(super) send: Send,
+    pub(super) wait_unassigned: WaitUnassigned,
+    pub(super) target_returned: TargetReturned,
+}
+
+impl BranchOfferLedger {
+    /// Note that `replica` needs the entity's newest changed-branch offer. Returns `true` when no
+    /// task is currently working on `replica`, so the caller must spawn one; returns `false` when
+    /// the existing task will pick up the newest offer itself.
+    pub(super) fn request(&self, replica: &ClusterNodeName) -> bool {
+        let mut replicas = self.replicas.lock();
+        let entry = replicas.entry(replica.clone()).or_default();
+        entry.pending = true;
+        if entry.active {
+            return false;
+        }
+        entry.active = true;
+        true
+    }
+
+    /// Re-arm `pending` for an already-active replica (after `target_returned` or a mid-flight
+    /// assignment change) so the next loop step re-checks assignment, readiness and newest state.
+    fn mark_pending(&self, replica: &ClusterNodeName) {
+        let mut replicas = self.replicas.lock();
+        if let Some(entry) = replicas.get_mut(replica) {
+            entry.pending = true;
+        }
+    }
+
+    /// Consume a pending offer for `replica`, returning `true` to continue working or `false` once
+    /// idle (removing the entry atomically under the same lock).
+    fn take_pending(&self, replica: &ClusterNodeName) -> bool {
+        let mut replicas = self.replicas.lock();
+        let Some(entry) = replicas.get_mut(replica) else {
+            return false;
+        };
+        if entry.pending {
+            entry.pending = false;
+            return true;
+        }
+        replicas.remove(replica);
+        false
+    }
+
+    /// Remove `replica`'s entry when its worker stops early (cancellation, route retirement, or
+    /// non-`TargetLeft` error).
+    fn stop(&self, replica: &ClusterNodeName) {
+        self.replicas.lock().remove(replica);
+    }
+
+    /// Drive `replica`'s single changed-branch offer loop until idle, unassigned, not ready, or
+    /// cancelled.
+    ///
+    /// `next_offer` runs outside this ledger's lock so it may safely read `route` and the entity's
+    /// `CheckpointReplication` without nesting locks. If a concurrent `request` lands after
+    /// `take_pending` cleared `pending` and before `next_offer` saw unassigned/not-ready, the next
+    /// `take_pending` sees `pending == true` and re-reads rather than exiting.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies the synchronous offer snapshot, \
+                                   transport send, assignment wait and return wait")
+    )]
+    pub(super) async fn deliver_until_settled<
+        Offer,
+        RouteEnded,
+        Sent,
+        Unassigned,
+        Returned,
+        IsStopped,
+        WaitRouteEnded,
+        NextOffer,
+        Send,
+        WaitUnassigned,
+        TargetReturned,
+    >(
+        ledger: &Arc<Self>,
+        replica: &ClusterNodeName,
+        ended: &CancellationToken,
+        mut hooks: BranchOfferHooks<
+            IsStopped,
+            WaitRouteEnded,
+            NextOffer,
+            Send,
+            WaitUnassigned,
+            TargetReturned,
+        >,
+    ) -> Result<(), Report<RemoteDispatchError>>
+    where
+        IsStopped: FnMut() -> bool,
+        WaitRouteEnded: FnMut() -> RouteEnded,
+        NextOffer: FnMut() -> Option<Offer>,
+        Send: FnMut(Offer) -> Sent,
+        WaitUnassigned: FnMut() -> Unassigned,
+        TargetReturned: FnMut() -> Returned,
+        RouteEnded: Future<Output = ()>,
+        Sent: Future<Output = Result<(), Report<RemoteDispatchError>>>,
+        Unassigned: Future<Output = ()>,
+        Returned: Future<Output = ()>,
+    {
+        let mut guard = BranchOfferGuard {
+            ledger: Arc::clone(ledger),
+            replica: replica.clone(),
+            finished: false,
+        };
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if (hooks.is_stopped)() || ended.is_cancelled() {
+                return Ok(());
+            }
+            if !ledger.take_pending(replica) {
+                guard.finished = true;
+                return Ok(());
+            }
+            let Some(offer) = (hooks.next_offer)() else {
+                continue;
+            };
+            let outcome = nervix_primitives::select! {
+                biased;
+                () = ended.cancelled() => return Ok(()),
+                () = (hooks.wait_route_ended)() => return Ok(()),
+                () = (hooks.wait_unassigned)() => {
+                    ledger.mark_pending(replica);
+                    continue;
+                }
+                result = (hooks.send)(offer) => result,
+            };
+            match outcome {
+                Ok(()) => continue,
+                Err(error) => {
+                    if !matches!(
+                        error.current_context(),
+                        RemoteDispatchError::TargetLeft { .. }
+                    ) {
+                        return Err(error);
+                    }
+                    nervix_primitives::select! {
+                        biased;
+                        () = ended.cancelled() => return Ok(()),
+                        () = (hooks.wait_route_ended)() => return Ok(()),
+                        () = (hooks.wait_unassigned)() => {
+                            ledger.mark_pending(replica);
+                            continue;
+                        }
+                        () = (hooks.target_returned)() => {
+                            ledger.mark_pending(replica);
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// Whom an offer of an entity's branch lifecycle would reach, as the node's published state
 /// assignments say now.
@@ -132,12 +347,13 @@ impl Runtime {
         }));
     }
 
-    /// Offer what changed among the branches of the entity `placement` places, as `catalog` holds
-    /// it now, to every replica that takes the entity's offers, while this node owns the entity.
+    /// Offer what changed among the branches of the entity `placement` places to every replica
+    /// that takes the entity's offers, while this node owns the entity. Each replica runs on at
+    /// most one task, reading the newest lifecycle and catalog cursor right before sending.
     fn offer_changed_branches(
         &self,
         placement: &RuntimeStatePlacement,
-        catalog: &BranchCheckpointCatalog,
+        _catalog: &BranchCheckpointCatalog,
     ) {
         let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
             return;
@@ -158,97 +374,153 @@ impl Runtime {
         if ready.is_empty() {
             return;
         }
-        let offered = lifecycle.offered();
-        let lifecycle_lineage = match offered.as_ref() {
-            Some(offered) => offered.revision().lineage,
-            None => placement.checkpoint_lineage.current(),
-        };
-        let changed = nervix_interconnect::BranchCheckpointsChanged {
-            lifecycle: placement.to_remote(),
-            lifecycle_lsm: offered.as_ref().map(|offered| offered.lsm()),
-            lifecycle_lineage,
-            catalog: catalog.cursor(),
-        };
         trace!(
             domain = placement.domain.as_str(),
             kind = placement.kind.as_str(),
             name = placement.identifier.as_str(),
-            lifecycle = ?changed.lifecycle_lsm,
-            catalog = changed.catalog.sequence,
             replicas = ready.len(),
             "offering what changed among an entity's branches"
         );
         for replica in ready {
-            self.send_changed_branches(&dispatcher, replica, changed.clone());
+            self.enqueue_changed_branches(route.clone(), replica, lifecycle);
         }
     }
 
     /// Offer what changed among the branches of the entity `placement` places to `replica` alone,
-    /// as it says it takes the entity's offers again.
+    /// as it says it takes the entity's offers again, joins the schedule, or returns to membership.
     pub(super) fn offer_changed_branches_to(
         &self,
         replica: &ClusterNodeName,
         placement: &RuntimeStatePlacement,
         lifecycle: &ReplicatedBranchLifecycle,
     ) {
-        let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
+        let Some(route) = self.inner.state_replication_routing.resolve(placement) else {
             return;
         };
+        self.enqueue_changed_branches(route, replica.clone(), lifecycle);
+    }
+
+    /// Build the newest `BranchCheckpointsChanged` offer for `placement` from `lifecycle`.
+    fn changed_branches_offer(
+        placement: &RuntimeStatePlacement,
+        lifecycle: &ReplicatedBranchLifecycle,
+    ) -> nervix_interconnect::BranchCheckpointsChanged {
         let offered = lifecycle.offered();
         let lifecycle_lineage = match offered.as_ref() {
             Some(offered) => offered.revision().lineage,
             None => placement.checkpoint_lineage.current(),
         };
-        let changed = nervix_interconnect::BranchCheckpointsChanged {
+        nervix_interconnect::BranchCheckpointsChanged {
             lifecycle: placement.to_remote(),
             lifecycle_lsm: offered.as_ref().map(|offered| offered.lsm()),
             lifecycle_lineage,
             catalog: lifecycle.catalog().cursor(),
-        };
-        self.send_changed_branches(&dispatcher, replica.clone(), changed);
+        }
     }
 
-    /// Send `changed` to `replica` until it is delivered, beside every other replica's offer, so a
-    /// replica whose link is down holds up no other.
-    fn send_changed_branches(
+    /// Queue a changed-branch offer to `replica`, spawning at most one worker task per `(entity,
+    /// replica)` so repeated publications coalesce while a send or return wait is in progress.
+    fn enqueue_changed_branches(
         &self,
-        dispatcher: &StdArc<RemoteDispatcher>,
+        route: Arc<routing::StateReplicationRoute>,
         replica: ClusterNodeName,
-        changed: nervix_interconnect::BranchCheckpointsChanged,
+        lifecycle: &ReplicatedBranchLifecycle,
     ) {
-        let dispatcher = dispatcher.clone();
+        let ledger = Arc::clone(lifecycle.branch_offers());
+        if !ledger.request(&replica) {
+            return;
+        }
+        let ended = lifecycle.offers_ended();
         let runtime = self.clone();
         drop(self.inner.state_replication_tasks.spawn(async move {
-            let placement = changed.lifecycle.clone();
-            if let Err(error) = dispatcher
-                .dispatch(
-                    &replica,
-                    Envelope::Control(
-                        nervix_interconnect::ControlEnvelope::BranchCheckpointsChanged(changed),
-                    ),
-                )
-                .await
-            {
+            let result = BranchOfferLedger::deliver_until_settled(
+                &ledger,
+                &replica,
+                &ended,
+                BranchOfferHooks {
+                    is_stopped: || {
+                        runtime.inner.state_replication_tasks.is_closed() || route.is_ended()
+                    },
+                    wait_route_ended: || {
+                        let route = Arc::clone(&route);
+                        async move {
+                            route.until_ended().await;
+                        }
+                    },
+                    next_offer: || {
+                        let dispatcher = runtime.inner.remote_dispatcher.load_full()?;
+                        if !route.offers_to(dispatcher.local_node_id(), &replica) {
+                            return None;
+                        }
+                        let state = route.state()?;
+                        let ReplicatedState::BranchLru(lifecycle) = state.as_ref() else {
+                            return None;
+                        };
+                        if !lifecycle.replication().is_replica_ready(&replica) {
+                            return None;
+                        }
+                        let changed = Self::changed_branches_offer(route.placement(), lifecycle);
+                        Some((dispatcher, changed))
+                    },
+                    send: |(dispatcher, changed): (
+                        StdArc<RemoteDispatcher>,
+                        nervix_interconnect::BranchCheckpointsChanged,
+                    )| {
+                        let replica = replica.clone();
+                        async move {
+                            dispatcher
+                                .dispatch(
+                                    &replica,
+                                    Envelope::Control(
+                                        nervix_interconnect::ControlEnvelope::BranchCheckpointsChanged(
+                                            changed,
+                                        ),
+                                    ),
+                                )
+                                .await
+                        }
+                    },
+                    wait_unassigned: || {
+                        let route = Arc::clone(&route);
+                        let replica = replica.clone();
+                        let dispatcher = runtime.inner.remote_dispatcher.load_full();
+                        let publications = runtime.state_assignment_publications();
+                        async move {
+                            let Some(dispatcher) = dispatcher else {
+                                return;
+                            };
+                            let mut assignments = assignment_watch::AssignmentWatch::new(
+                                route.assignment(),
+                                publications,
+                            );
+                            wait_until_unassigned(
+                                &route,
+                                dispatcher.local_node_id(),
+                                &replica,
+                                &mut assignments,
+                            )
+                            .await;
+                        }
+                    },
+                    target_returned: || {
+                        let replica = replica.clone();
+                        let dispatcher = runtime.inner.remote_dispatcher.load_full();
+                        async move {
+                            let Some(dispatcher) = dispatcher else {
+                                return;
+                            };
+                            dispatcher.target_returned(&replica).await;
+                        }
+                    },
+                },
+            )
+            .await;
+            if let Err(error) = result {
                 warn!(
                     destination = %replica,
                     error = %format_args!("{error:#}"),
                     "failed to offer the changed branches of an entity"
                 );
-                // A replica membership dropped comes back to the entity's newest changes once
-                // membership lists it again. No timer is armed: membership wakes the wait.
-                if !matches!(
-                    error.current_context(),
-                    crate::runtime::remote_dispatch::RemoteDispatchError::TargetLeft { .. }
-                ) {
-                    return;
-                }
-                dispatcher.target_returned(&replica).await;
-                let Ok(placement) = RuntimeStatePlacement::from_remote(placement) else {
-                    return;
-                };
-                if let Some(lifecycle) = runtime.branch_lifecycle(&placement) {
-                    runtime.offer_changed_branches_to(&replica, &placement, &lifecycle);
-                }
             }
         }));
     }

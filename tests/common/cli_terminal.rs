@@ -110,7 +110,7 @@ pub(crate) struct CliTerminal {
     display: StdArc<Mutex<TerminalDisplay>>,
     _player: AbortOnDropHandle<()>,
     cli: Child,
-    _working_directory: TempDir,
+    working_directory: TempDir,
 }
 
 impl CliTerminal {
@@ -155,8 +155,13 @@ impl CliTerminal {
             display,
             _player: AbortOnDropHandle::new(player),
             cli,
-            _working_directory: working_directory,
+            working_directory,
         })
+    }
+
+    /// The working directory in which the CLI process runs and keeps `.nervix_client_history`.
+    pub(crate) fn working_directory(&self) -> &Path {
+        self.working_directory.path()
     }
 
     /// Types `line` and presses Enter.

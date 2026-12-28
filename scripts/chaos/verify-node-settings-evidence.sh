@@ -2,16 +2,17 @@
 set -euo pipefail
 
 # Judges the public evidence of the node-settings scenarios (node-settings-scenario.sh): what a
-# node's own DESCRIBE CLUSTER, SHOW CLUSTER STATUS, server notices and log show about a node
-# capability rolled across the cluster, a committed cluster parameter change and a node refused over
-# a prerequisite. Every command reads files the scenario retained and writes its verdict as JSON. It
-# exits 0 when the evidence holds, 1 when it contradicts the expectation, and 2 when it cannot be
-# read or the command is malformed.
+# node's own DESCRIBE CLUSTER, SHOW NODES, SHOW CLUSTER STATUS, server notices and log show about a
+# node capability rolled across the cluster, the memory of the containers the nodes run in, a
+# committed cluster parameter change and a node refused over a prerequisite. Every command reads
+# files the scenario retained and writes its verdict as JSON. It exits 0 when the evidence holds, 1
+# when it contradicts the expectation, and 2 when it cannot be read or the command is malformed.
 #
 # The lines this verifier reads are the ones the packaged server renders: a node's block in
-# DESCRIBE CLUSTER, with its incarnation, the capability claim committed for it, its interconnect
-# liveness and its prerequisites; the cluster-effective and adopted peer receive bounds; and the
-# committed and running cluster parameter lines.
+# DESCRIBE CLUSTER, with its incarnation, the run whose memory reading it shows, the capability
+# claim committed for it, its interconnect liveness and its prerequisites; the cluster-effective and
+# adopted peer receive bounds; and the committed and running cluster parameter lines. SHOW NODES is
+# read as the JSON document it prints.
 
 usage() {
     cat >&2 <<'EOF'
@@ -19,6 +20,10 @@ usage:
   verify-node-settings-evidence.sh describe --transcript FILE --node NODE --output FILE
   verify-node-settings-evidence.sh claims --expect NODE=BYTES... [--restarted NODE=INCARNATION]...
       --output FILE DESCRIPTION...
+  verify-node-settings-evidence.sh memory --kernel-before NODE=FILE... --kernel-after NODE=FILE...
+      --answer NODE=FILE... --output FILE
+  verify-node-settings-evidence.sh memory-runs --transcript FILE --node NODE --former INCARNATION
+      --current INCARNATION --output FILE
   verify-node-settings-evidence.sh installed --before DESCRIPTION [--expect PARAMETER=VALUE]...
       [--liveness TEXT] --output FILE DESCRIPTION...
   verify-node-settings-evidence.sh samples --transcript FILE --node NODE --revision N
@@ -38,6 +43,19 @@ committed claim of its live incarnation whose relay-batch-bytes is BYTES; every 
 have adopted each peer's live claim, incarnation and all four receive bounds; the cluster-effective
 receive bounds to be their componentwise minimum; every description to agree on each node's live
 incarnation; and a --restarted node to run another incarnation than the one named.
+
+memory compares every node's SHOW NODES answer, a JSON document each, with what the kernel said of
+every node's container right before and right after the answers. For each node, an answer must name
+the server's RAM with the kernel's size, a memory limit of the node equal to its container's, and a
+reading by the run its record names, without a missing figure. The reading must hold the container's
+control group with its exact limit, a usage within 64 MiB and a file cache within 16 MiB of the
+range the kernel gave, a room under the limit that leaves the file cache out of the usage, available
+RAM within a factor of two of the kernel's, and the smallest of all rooms as the node's room.
+
+memory-runs judges a survivor's own DESCRIBE CLUSTER answers around a restart of NODE, one per
+"=== description HOST NS" header: every memory reading an answer shows must be one of the
+incarnation the same answer gives its node, and at least one answer must show a reading of NODE at
+the --former incarnation and one at the --current.
 
 installed requires every description to name one committed parameter revision after the one in
 --before, holding the --before values with each --expect assignment applied and nothing else changed;
@@ -275,6 +293,190 @@ claims() {
            adopted: ([$descriptions[] | {key: .node, value: .adopted}] | from_entries)}
     ')"
     write_verdict "${output}" "${verdict_json}" converged
+}
+
+# A JSON object of NODE=FILE pairs, each FILE read with the jq arguments before the first --.
+node_files_json() {
+    local jq_arguments=()
+    while [[ "$1" != -- ]]; do
+        jq_arguments+=("$1")
+        shift
+    done
+    shift
+    local pair
+    for pair in "$@"; do
+        [[ "${pair}" =~ ^node-[0-9]+=.+$ ]] || usage_error "not a NODE=FILE pair: ${pair}"
+        [[ -f "${pair#*=}" ]] || { printf 'the evidence %s does not exist\n' "${pair#*=}" >&2; exit 2; }
+        jq -c "${jq_arguments[@]}" "${pair#*=}" | jq -c --arg node "${pair%%=*}" '{($node): .}' \
+            || { printf 'the evidence %s could not be read\n' "${pair#*=}" >&2; exit 2; }
+    done | jq -sc 'add // {}'
+}
+
+# What the kernel said of a container and its server, from the files a scenario read in it, each
+# under a "=== NAME" header: the container's limit, usage and file cache, and the server's RAM.
+kernel_memory='
+    split("\n")
+    | reduce .[] as $line ({name: null, files: {}};
+        if ($line | startswith("=== ")) then .name = ($line | ltrimstr("=== "))
+        elif .name == null or $line == "" then .
+        else .name as $name | .files[$name] += [$line] end)
+    | .files as $files
+    | def ram($field): $files.meminfo[] | capture("^" + $field + ": +(?<kib>[0-9]+) kB$").kib | tonumber * 1024;
+      if $files["memory.max"][0] == "max" then error("the container has no memory limit") else . end
+    | {limit_bytes: ($files["memory.max"][0] | tonumber),
+       used_bytes: ($files["memory.current"][0] | tonumber),
+       file_cache_bytes: ([$files["memory.stat"][] | capture("^(in)?active_file (?<bytes>[0-9]+)$").bytes | tonumber]
+                          | if length == 2 then add else error("the container has no file cache figures") end),
+       ram_bytes: ram("MemTotal"), available_ram_bytes: ram("MemAvailable")}'
+
+memory() {
+    local output=""
+    local before=()
+    local after=()
+    local answers=()
+    while [[ "$#" -gt 0 ]]; do
+        [[ "$#" -ge 2 ]] || usage
+        case "$1" in
+            --kernel-before) before+=("$2") ;;
+            --kernel-after) after+=("$2") ;;
+            --answer) answers+=("$2") ;;
+            --output) output="$2" ;;
+            *) usage ;;
+        esac
+        shift 2
+    done
+    [[ -n "${output}" && "${#before[@]}" -gt 0 && "${#before[@]}" -eq "${#after[@]}" && "${#answers[@]}" -gt 0 ]] || usage
+    local before_json after_json answers_json
+    before_json="$(node_files_json -Rs "${kernel_memory}" -- "${before[@]}")"
+    after_json="$(node_files_json -Rs "${kernel_memory}" -- "${after[@]}")"
+    answers_json="$(node_files_json . -- "${answers[@]}")"
+    local verdict_json
+    verdict_json="$(jq -n --argjson before "${before_json}" --argjson after "${after_json}" \
+        --slurpfile answers <(printf '%s\n' "${answers_json}") '
+        def mib: 1048576;
+        def outside($value; $range; $slack): $value < ($range | min) - $slack or $value > ($range | max) + $slack;
+        ($before | keys) as $nodes
+        | if ($after | keys) != $nodes then error("the kernel reports before and after name other nodes") else . end
+        | [$answers[0] | to_entries[] | .key as $answering | .value as $answer
+           | $nodes[] as $node
+           | $before[$node] as $first
+           | $after[$node] as $last
+           | ([$answer.nodes[] | select(.name == $node)][0]) as $row
+           | $row.record as $record
+           | ($row.memory | if type == "object" then .Reported else null end) as $reading
+           | ([$reading.control_groups.Value[]? | select(.limit_bytes.Value == $first.limit_bytes)][0]) as $group
+           | {answering: $answering, node: $node, record: $record, reading: $reading, group: $group,
+              problems: [
+                if $row == null then "does not list \($node)"
+                elif $record == null then "lists no committed record of \($node)"
+                elif $reading == null then "shows no memory reading of \($node): \($row.memory | tojson)"
+                else
+                  (if $record.physical_memory[0] != {id: "host", class: "host", total_bytes: $first.ram_bytes}
+                   then "names \($record.physical_memory[0] | tojson) as the first memory of \($node), not the \($first.ram_bytes) bytes of its server"
+                   else empty end),
+                  (if $record.memory_limit != $first.limit_bytes
+                   then "shows \($node) sized for \($record.memory_limit) bytes, not for its container of \($first.limit_bytes)"
+                   else empty end),
+                  (if ($reading.incarnation | tostring) != ($record.incarnation | tostring)
+                   then "shows a reading of incarnation \($reading.incarnation) of \($node), whose record is of incarnation \($record.incarnation)"
+                   else empty end),
+                  (if ($reading.room.missing | length) > 0
+                   then "misses a figure of \($node): \($reading.room.missing | tojson)"
+                   else empty end),
+                  (if $group == null
+                   then "shows no control group of \($node) with the limit of its container, \($first.limit_bytes) bytes"
+                   else
+                     (if outside($group.used_bytes.Value; [$first.used_bytes, $last.used_bytes]; 64 * mib)
+                      then "shows \($group.used_bytes.Value) bytes used in the container of \($node), where the kernel gave \($first.used_bytes) and \($last.used_bytes)"
+                      else empty end),
+                     (if outside($group.file_cache_bytes.Value; [$first.file_cache_bytes, $last.file_cache_bytes]; 16 * mib)
+                      then "shows \($group.file_cache_bytes.Value) bytes of file cache in the container of \($node), where the kernel gave \($first.file_cache_bytes) and \($last.file_cache_bytes)"
+                      else empty end),
+                     (([$group.used_bytes.Value - $group.file_cache_bytes.Value, 0] | max) as $taken
+                      | ([$group.limit_bytes.Value - $taken, 0] | max) as $room
+                      | if $group.room_bytes != $room
+                        then "shows \($group.room_bytes) bytes of room in the container of \($node), not the \($room) its figures leave"
+                        else empty end)
+                   end),
+                  (([$first.available_ram_bytes, $last.available_ram_bytes]) as $available
+                   | $reading.available_ram_bytes.Value as $shown
+                   | if $shown == null or $shown < ($available | min) / 2 or $shown > ($available | max) * 2
+                     then "shows \($shown) bytes of available RAM on the server of \($node), where the kernel gave \($available | join(" and "))"
+                     else empty end),
+                  (([$reading.data.room_bytes, $reading.available_ram_bytes.Value, $reading.control_groups.Value[]?.room_bytes]
+                    | map(select(. != null)) | min) as $smallest
+                   | if $reading.room.bytes != $smallest
+                     then "shows \($reading.room.bytes) bytes of room on \($node), not the smallest it leaves, \($smallest)"
+                     else empty end)
+                end]}] as $rows
+        | [$rows[] | .answering as $answering | .problems[] | "\($answering) \(.)"] as $problems
+        | {verdict: (if ($problems | length) == 0 then "agrees" else "disagrees" end),
+           problems: $problems,
+           kernel: ($nodes | map({key: ., value: {before: $before[.], after: $after[.]}}) | from_entries),
+           readings: [$rows[]
+                      | {answering, node, incarnation: .reading.incarnation, observed_at: .reading.observed_at,
+                         room: .reading.room, data: .reading.data,
+                         available_ram_bytes: .reading.available_ram_bytes, container: .group}]}
+    ')" || { printf 'the memory evidence could not be judged\n' >&2; exit 2; }
+    write_verdict "${output}" "${verdict_json}" agrees
+}
+
+memory_runs() {
+    local transcript="" node="" former="" current="" output=""
+    while [[ "$#" -gt 0 ]]; do
+        [[ "$#" -ge 2 ]] || usage
+        case "$1" in
+            --transcript) transcript="$2" ;;
+            --node) node="$2" ;;
+            --former) former="$2" ;;
+            --current) current="$2" ;;
+            --output) output="$2" ;;
+            *) usage ;;
+        esac
+        shift 2
+    done
+    [[ -n "${transcript}" && -n "${output}" && "${node}" =~ ^node-[0-9]+$ \
+        && "${former}" =~ ^[0-9]+$ && "${current}" =~ ^[0-9]+$ ]] || usage
+    [[ -f "${transcript}" ]] || { printf 'the transcript %s does not exist\n' "${transcript}" >&2; exit 2; }
+    local verdict_json
+    verdict_json="$(jq -Rs --arg node "${node}" --arg former "${former}" --arg current "${current}" '
+        reduce (split("\n")[] | sub("\r$"; "")) as $line ({answers: [], block: null};
+            if ($line | test("^=== description [^ ]+ [0-9]+$")) then
+                .answers += [($line | capture("^=== description (?<host>[^ ]+) (?<at>[0-9]+)$")) + {nodes: {}}]
+                | .block = null
+            elif (.answers | length) == 0 then .
+            elif ($line | test("^node: [^ ]+")) then
+                ($line | capture("^node: (?<name>[^ ]+)").name) as $name
+                | .block = $name
+                | .answers[-1].nodes[$name] = {incarnation: null, reading: null}
+            elif .block == null then .
+            elif ($line | test("^  incarnation: [0-9]+$")) then
+                .block as $name
+                | .answers[-1].nodes[$name].incarnation = ($line | ltrimstr("  incarnation: "))
+            elif ($line | test("^    read: incarnation [0-9]+ at ")) then
+                .block as $name
+                | .answers[-1].nodes[$name].reading = ($line | capture("^    read: incarnation (?<run>[0-9]+) at ").run)
+            else . end)
+        | .answers as $answers
+        | [$answers[] as $answer
+           | $answer.nodes | to_entries[]
+           | select(.value.reading != null and .value.reading != .value.incarnation)
+           | "\($answer.host) at \($answer.at) showed a reading of incarnation \(.value.reading) for \(.key), which it named at incarnation \(.value.incarnation)"] as $foreign
+        | [$answers[].nodes[$node] | select(. != null)] as $shown
+        | {former: ([$shown[] | select(.reading == $former and .incarnation == $former)] | length),
+           current: ([$shown[] | select(.reading == $current and .incarnation == $current)] | length),
+           without: ([$shown[] | select(.reading == null)] | length)} as $counted
+        | ($foreign[:20]
+           + (if $counted.former == 0 then ["no answer showed a memory reading of \($node) at its former incarnation \($former)"] else [] end)
+           + (if $counted.current == 0 then ["no answer showed a memory reading of \($node) at its incarnation \($current)"] else [] end)) as $problems
+        | {verdict: (if ($problems | length) == 0 then "matched" else "mismatched" end),
+           problems: $problems, node: $node, former_incarnation: $former, incarnation: $current,
+           answers: ($answers | length), foreign_readings: ($foreign | length),
+           answers_with_a_reading_of_the_former_run: $counted.former,
+           answers_with_a_reading_of_the_current_run: $counted.current,
+           answers_without_a_reading: $counted.without}
+    ' "${transcript}")" || { printf 'the transcript %s could not be judged\n' "${transcript}" >&2; exit 2; }
+    write_verdict "${output}" "${verdict_json}" matched
 }
 
 installed() {
@@ -614,6 +816,8 @@ shift
 case "${command_name}" in
     describe) describe "$@" ;;
     claims) claims "$@" ;;
+    memory) memory "$@" ;;
+    memory-runs) memory_runs "$@" ;;
     installed) installed "$@" ;;
     samples) samples "$@" ;;
     installations) installations "$@" ;;

@@ -36,6 +36,7 @@ use super::{
     SharedStateAssignment,
     branch_checkpoint_catalog::BranchCheckpointCatalog,
     branch_lru_state::{BranchLruSnapshotError, decode_branch_lru_snapshot},
+    state_replication::BranchOfferLedger,
 };
 
 /// The branch lifecycle of one branch-keyed entity as this node holds it.
@@ -70,6 +71,10 @@ pub(super) struct ReplicatedBranchLifecycle {
     /// Ends the task that offers the entity's changed branches to its replicas when this node lets
     /// go of the lifecycle.
     offers_end: CancellationToken,
+    /// Per-replica state ensuring at most one changed-branch offer or return wait runs per replica
+    /// of this entity at a time. Held as a separate `Arc` so sender tasks never retain a cycle back
+    /// to this lifecycle across an await.
+    branch_offers: Arc<BranchOfferLedger>,
     /// Whether that task started: the first branch snapshot task the owner starts for the entity
     /// starts it, once.
     offers_started: AtomicBool,
@@ -106,6 +111,7 @@ impl ReplicatedBranchLifecycle {
             catalog: BranchCheckpointCatalog::new(retained_removals),
             announcements: Mutex::default(),
             offers_end: CancellationToken::new(),
+            branch_offers: Arc::new(BranchOfferLedger::default()),
             offers_started: AtomicBool::new(false),
         }
     }
@@ -137,6 +143,11 @@ impl ReplicatedBranchLifecycle {
     /// lifecycle.
     pub(super) fn offers_ended(&self) -> CancellationToken {
         self.offers_end.clone()
+    }
+
+    /// The per-replica ledger coordinating changed-branch offers for this entity.
+    pub(super) fn branch_offers(&self) -> &Arc<BranchOfferLedger> {
+        &self.branch_offers
     }
 
     pub(super) fn placement_is_current(&self, placement: &RuntimeStatePlacement) -> bool {
@@ -330,12 +341,12 @@ impl RuntimeStatePlacement {
     pub(super) fn branch_lifecycle(&self) -> Option<Self> {
         let schema = match self.state {
             RuntimeState::Inferencer { schema, .. }
+            | RuntimeState::Correlator { schema }
             | RuntimeState::Deduplicator { schema }
             | RuntimeState::Reorderer { schema }
             | RuntimeState::WindowProcessor { schema }
             | RuntimeState::WasmProcessor { schema, .. } => schema,
             RuntimeState::BranchAggregated
-            | RuntimeState::Correlator { .. }
             | RuntimeState::KafkaOffset
             | RuntimeState::MaterializedRelay { .. }
             | RuntimeState::BranchLru { .. } => return None,

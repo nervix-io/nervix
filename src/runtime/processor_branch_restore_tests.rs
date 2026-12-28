@@ -311,6 +311,7 @@ impl OpenWindowFixture {
                 key: branch.key.clone(),
                 last_ingestion: Timestamp::from_unix_nanos(1_000),
                 incarnation: branch.incarnation,
+                claimed_in: None,
             });
             self.store_window(runtime, domain, 1, branch).await;
         }
@@ -1407,6 +1408,7 @@ async fn a_former_lifetime_that_held_no_window_is_not_reported_as_lost() {
             key: key.clone(),
             last_ingestion: Timestamp::from_unix_nanos(1_000),
             incarnation,
+            claimed_in: None,
         });
     }
     let stale =
@@ -1580,6 +1582,7 @@ async fn a_stale_branch_list_leaves_the_present_branchs_window_alone() {
             key: acme.clone(),
             last_ingestion: Timestamp::from_unix_nanos(1_000),
             incarnation: REPLACED,
+            claimed_in: None,
         }],
         None,
     )
@@ -2151,6 +2154,7 @@ async fn a_replaced_processor_hands_over_the_branches_it_has_not_restored() {
             key: alpha.clone(),
             restored_at: Timestamp::from_unix_nanos(2_000),
             incarnation: 3,
+            claimed_in: None,
             claimed_copy: None,
             pending_materialized: VecDeque::new(),
         },
@@ -2158,6 +2162,7 @@ async fn a_replaced_processor_hands_over_the_branches_it_has_not_restored() {
             key: beta.clone(),
             restored_at: Timestamp::from_unix_nanos(2_000),
             incarnation: 4,
+            claimed_in: None,
             claimed_copy: None,
             pending_materialized: VecDeque::new(),
         },
@@ -2371,6 +2376,7 @@ async fn handed_over_branches_resume_only_under_the_lifecycle_they_belong_to() {
         key: alpha.clone(),
         restored_at: Timestamp::from_unix_nanos(2_000),
         incarnation: 6,
+        claimed_in: None,
         claimed_copy: None,
         pending_materialized: VecDeque::new(),
     };
@@ -2537,6 +2543,12 @@ mod unit_reads;
 )]
 #[path = "processor_unit_steps_loop_tests.rs"]
 mod unit_steps;
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_window_branch_end_tests.rs"]
+mod window_branch_end;
 
 #[cfg_attr(
     nervix_lint,

@@ -1111,6 +1111,9 @@ impl RuntimeIngestorHost {
                 let roots = BatchRoots::new(&self.ack_root_trackers, 0);
                 return Ok(self.batch_acknowledgement(roots));
             }
+            if *self.shutdown.borrow() {
+                return Err(Report::new(IngestorIntakeError::Stopped));
+            }
             // The batch never joins the open group, where what the loop replayed may still wait.
             self.flush_replayed().await;
             let mut collector = IngestRouteCollector::new(
@@ -1320,6 +1323,11 @@ impl RuntimeIngestorHost {
         let row_bound = self.group_row_bound();
         loop {
             nervix_primitives::task::consume_budget().await;
+            if *self.shutdown.borrow() {
+                let payload = Self::owned_batch(messages).await;
+                let stopped = Report::new(IngestorIntakeError::Stopped);
+                return self.leave_to_next_copy(payload, stopped);
+            }
             let payloads = messages
                 .iter()
                 .map(|message| BatchPayload::Lent(message.payload));
@@ -1560,6 +1568,11 @@ impl RuntimeIngestorHost {
                 | IngestorQuiesceIntake::Dropped
                 | IngestorQuiesceIntake::Rejected => return Ok(false),
             };
+            if *self.shutdown.borrow() {
+                let stopped = Report::new(IngestorIntakeError::Stopped);
+                self.leave_to_next_copy(payload, stopped)?;
+                return Ok(false);
+            }
             let mut decoding = BatchDecoding::new(
                 &self.codec,
                 payload.kept_payloads(),
@@ -2813,7 +2826,10 @@ async fn wait_for_retry(
 ) -> bool {
     // The rows already taken in do not wait for the transport, and a drain waits for them.
     flush_for_lifecycle(host).await;
+    // The stop goes first. The transport presents again what the loop could not settle, and a
+    // stopping loop would only read that to put it down again.
     nervix_primitives::select! {
+        biased;
         changed = shutdown.changed() => !(changed.is_err() || *shutdown.borrow()),
         _ = host.wait_for_quiesce_change() => true,
         _ = sleep(delay) => true,

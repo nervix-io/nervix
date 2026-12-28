@@ -328,13 +328,11 @@ async fn a_partitions_registry_is_offered_again_as_its_owner_goes_on_in_a_later_
         .replication()
         .offer_again(&replica)
         .expect("the node offered the registry in the later history");
+    assert_eq!(announcer.replica(), &replica);
     assert_eq!(announcer.lineage(), Some(LATER_HISTORY));
     assert_eq!(
-        announcer.next(|| BTreeSet::from([replica.clone()])),
-        AnnouncerStep::Offer {
-            revision: held.lsm,
-            lagging: BTreeSet::from([replica]),
-        }
+        announcer.next(|| true),
+        AnnouncerStep::Offer { revision: held.lsm }
     );
 }
 
@@ -517,6 +515,7 @@ async fn a_replaced_partition_answers_no_claim_of_its_keys() {
                 holding: Default::default(),
                 unit: Unit::SINGLE,
             },
+            Arc::default(),
             &owner.registry,
         ));
     }
@@ -552,7 +551,12 @@ async fn a_replaced_partition_answers_no_claim_of_its_keys() {
             .as_mut()
             .expect("the replaced owner still decides here");
         service
-            .publish_table(owner, None, &partition.runtime)
+            .publish_table(
+                owner,
+                None,
+                &partition.runtime.former_views(&service),
+                &partition.runtime,
+            )
             .await
             .expect("the replaced owner tells its followers what it decided");
     }

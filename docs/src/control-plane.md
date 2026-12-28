@@ -172,9 +172,16 @@ loaded, and the domain that kept it from loading a newer one. `[warnings]` gives
 - node 'node-3' has loaded no graph: domain 'orders' does not build: <reason>
 ```
 
-The section describes the answering node alone, so ask the node in question. The same facts travel
-in the typed result of the command, described in [Cluster
-Status](client-session-protocol.md#cluster-status).
+The section describes the answering node alone, so ask the node in question. The `[schedule]`
+section lists each scheduled unit's owner and assigned replicas; when a unit keeps replicated state
+and the committed schedule assigns fewer replicas than the committed `RUNTIME_STATE_REPLICA_COUNT`,
+its line appends `requested_replicas=<n>` immediately after `replicas=<...>` (units that keep no
+replicated state, such as non-materialized relays, never carry `requested_replicas=`). On a
+single-node cluster with the default replica count of `1`, stateful units report
+`replicas=- requested_replicas=1` as a status fact without repeated log spam. The same facts travel
+in the typed result of the command (`ClusterStatus.under_replicated_units`), described in [Cluster
+Status](client-session-protocol.md#cluster-status), and are counted per domain by the
+`nervix_placement_under_replicated_units{domain}` gauge.
 
 #### A Node That Runs No Graph
 
@@ -1214,7 +1221,14 @@ new revision, and each branch restores from them when it starts again. What fall
 unit after its capture is sent [once, by one of its two
 owners](./data-plane-concurrency.md#ownership-handoff-drain-before-freeze): a window's result by the
 new one, from the copy, and a row a reorderer or a correlator holds by the old one, because no copy
-carries it.
+carries it. When the same planned move also closes the relay that processor writes into (because
+that output, correlation-timeout, or error-arm relay moves alongside the processor or a downstream
+reader of it moves), the old server's swap hands those due rows over to the relay's deferred
+handoff queue (`DeferredOwnerDeliveries`) before the closed gate so the old server finishes
+preparing the committed revision without waiting on the move's own hold or sending to a former
+relay owner that already moved. Once the old server publishes the new routes and the coordinator
+releases the planned move's hold after all participants have prepared the revision, the relay's
+drainer delivers the held rows once in per-branch FIFO order onto the new owner.
 
 Nervix writes the new schedule only after that drain succeeds. A drain writes and activates one hard
 group or independent node at a time. Placement consolidation gates all of its moved groups together
@@ -1272,7 +1286,7 @@ what it keeps. A graph node keeps some states only under the configuration the t
 | WASM processor | branch-aggregated metrics, branch lifecycle, its guest's saves | messages a `REQUIRED WAIT` retains |
 | Inferencer | branch-aggregated metrics, branch lifecycle, its tensors with `STATE` | messages a `REQUIRED WAIT` retains |
 | Reorderer | branch-aggregated metrics, branch lifecycle, the rows it holds | messages a `REQUIRED WAIT` retains |
-| Correlator | branch-aggregated metrics, branch lifecycle | the records it holds, messages a `REQUIRED WAIT` retains |
+| Correlator | branch-aggregated metrics, branch lifecycle, the records it holds | messages a `REQUIRED WAIT` retains |
 | Emitter | branch-aggregated metrics | records it has not completed, rows staged for an Iceberg commit, messages a `REQUIRED WAIT` retains |
 
 Nothing saves a state only its owner holds, and no replica copies it, so a forced recovery cannot
@@ -1314,7 +1328,10 @@ forms, and the plan output.
 `DRAIN NODE` cordons first, visits domains and schedule units in canonical order, and continues with
 independent units after one times out. Its result lists every successful move and failure. Any failed
 unit makes the command unsuccessful, while a later `DRAIN NODE` retries the units still owned by the
-cordoned node. Endpoint and Syslog listeners bind on every live node and are not schedule units.
+cordoned node. A drain moves the units the node runs, whether or not a hard colocation group joins
+them, and leaves the replicas the node holds. A node that is left with replicas alone is drained: with
+one state replica, for example, a moved unit keeps the drained node as its replica. Endpoint and
+Syslog listeners bind on every live node and are not schedule units.
 
 [Shutdown And Recovery](shutdown.md) is the complete account of stopping a node and recovering from
 a forced ending. This section states how a graceful shutdown uses the planned handoff above.
@@ -1365,7 +1382,8 @@ holds for a retry, and the rows a reorderer or correlator holds. The save cuts t
 whose kind has no saved form yet, reports each cut by domain, entity and kind, and then stops every
 domain's execution, which writes its final checkpoints. What it cut is negatively acknowledged: an
 ingestor with external acknowledgements redelivers it after restart, and a `MODE NO ACK` ingestor
-loses it.
+loses it. The records a correlator holds are cut as well, and the final checkpoint of their branch
+is empty: its replicas keep those records for the loss of the owner, not for an ending in order.
 
 Then the node's units move. When another live, schedulable Raft voter exists, the node asks the
 leader to move them through the planned handoff above, with what remains of its shutdown timeout,

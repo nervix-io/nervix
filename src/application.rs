@@ -79,12 +79,12 @@ use nervix_interconnect::{
     ConfirmOwnershipHandoffStateRequest as RemoteConfirmOwnershipHandoffStateRequest,
     ControlEnvelope, DataflowNodeStatusRequest as RemoteDataflowNodeStatusRequest,
     DataflowNodeStatusResponse as RemoteDataflowNodeStatusResponse,
-    DescribeHeldMemoryRequest as RemoteDescribeHeldMemoryRequest,
     DescribeIngestorRequest as RemoteDescribeIngestorRequest,
     DescribeLookupRequest as RemoteDescribeLookupRequest,
     DescribeLookupResponse as RemoteDescribeLookupResponse,
     DescribeMetricsRequest as RemoteDescribeMetricsRequest,
     DescribeMetricsResponse as RemoteDescribeMetricsResponse,
+    DescribeNodeMemoryRequest as RemoteDescribeNodeMemoryRequest,
     DescribeRelayRequest as RemoteDescribeRelayRequest,
     DescribeRelayResponse as RemoteDescribeRelayResponse, DiscardForcedOwnershipRecoveryRequest,
     DiscardOwnershipHandoffStateRequest as RemoteDiscardOwnershipHandoffStateRequest,
@@ -98,7 +98,9 @@ use nervix_interconnect::{
     SubscriptionInterestVisibilityResponse as RemoteSubscriptionInterestVisibilityResponse,
     Transport, TransportIdentity,
 };
-use nervix_models::{DomainName, DomainStatus, ModelKind, NodeEndpoint, NodeServiceUrl, UserName};
+use nervix_models::{
+    DomainName, DomainStatus, ModelKind, NodeEndpoint, NodeServiceUrl, PhysicalMemory, UserName,
+};
 use nervix_primitives::{
     collections::DashMap,
     net::TcpListener,
@@ -171,7 +173,6 @@ mod failure_detection;
 ))]
 mod fatal_shutdown_testing;
 mod gossip_supervision;
-mod held_memory;
 mod http_endpoint;
 mod interconnect_relay;
 mod join_supervision;
@@ -190,6 +191,7 @@ mod node_identity;
 mod node_initialization;
 mod node_inspection;
 mod node_loss;
+mod node_memory;
 mod node_records;
 mod node_settings;
 mod observability_http;
@@ -201,6 +203,7 @@ mod ownership_hold;
 mod partition_transition;
 mod placement_groups;
 mod preflight;
+mod user_inspection;
 pub use nervix_execution::{
     RuntimeThreadOverrides, RuntimeThreadSettings, RuntimeThreadStackSize, RuntimeWorkerThreads,
 };
@@ -315,10 +318,10 @@ pub struct Application {
     pub detection: NodeDetection,
     #[builder(default)]
     pub cpu_detection: crate::capacity::CpuDetection,
-    /// Detects the node's memory from its host unless the composition root supplies what the
-    /// platform reported.
+    /// Where the node reads its server's memory figures, as it starts and whenever it is asked for
+    /// them: the server itself unless the composition root supplies a double.
     #[builder(default)]
-    pub memory_detection: crate::capacity::MemoryDetection,
+    pub host_memory: crate::capacity::HostMemorySource,
     #[builder(default)]
     #[doc(hidden)]
     pub fault_injection: ConfiguredFaultInjection,
@@ -443,7 +446,7 @@ impl Application {
             temp_dir: &temp_dir,
             dns: &dns_configuration,
             cpu_detection: self.cpu_detection,
-            memory_detection: self.memory_detection,
+            host_memory: &self.host_memory,
             detection: &self.detection,
             shutdown: &shutdown_coordinator,
         }
@@ -939,6 +942,12 @@ impl Application {
                 .clone()
                 .follow(consensus.observer(), shutdown.clone()),
         ));
+        let node_memory = node_memory::NodeMemoryReader::new(
+            cluster.local_node_identity().await,
+            PhysicalMemory::of_server(capabilities.host_memory_bytes, &properties.gpus),
+            self.host_memory.clone(),
+            runtime.clone(),
+        );
         background_tasks.push(node_records::spawn(
             consensus.proposer(),
             cluster.clone(),
@@ -1100,6 +1109,7 @@ impl Application {
                 resource_store,
                 https_certificates: certificates,
                 runtime: runtime.clone(),
+                node_memory,
                 licensing,
                 licensing_requests: licensing::LicensingRequests::default(),
                 licensing_test_support: self.licensing_test_support.clone(),
@@ -1455,12 +1465,17 @@ impl Application {
             let mut missing_init_default_user_password_warned = false;
             let mut node_rule_observation =
                 crate::application::node_rule_observation::NodeRuleObservation::default();
+            let mut under_replicated_observation =
+                crate::application::cluster_status::UnderReplicatedObservation::default();
             loop {
                 nervix_primitives::task::consume_budget().await;
                 // A pass waits on consensus writes and on requests to peers, and neither completes
                 // once the peers have stopped. The pass therefore ends with drain support rather
                 // than holding terminal teardown until the grace period aborts the whole task.
                 let reconcile_pass = async {
+                    service_for_reconcile
+                        .observe_under_replicated_units(&mut under_replicated_observation)
+                        .await;
                     if consensus_for_reconcile.current_leader().await.as_ref()
                         != Some(consensus_for_reconcile.local_node_id())
                     {
@@ -2080,11 +2095,11 @@ impl Application {
             })
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
 
-        let held_memory_service = service.clone();
+        let node_memory = service.inner.node_memory.clone();
         interconnect
-            .register_handler::<RemoteDescribeHeldMemoryRequest, _, _>(move |_context, _request| {
-                let answer = held_memory::describe_local_held_memory(&held_memory_service.inner.runtime);
-                async move { answer }
+            .register_handler::<RemoteDescribeNodeMemoryRequest, _, _>(move |_context, _request| {
+                let node_memory = node_memory.clone();
+                async move { node_memory.answer().await }
             })
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
 

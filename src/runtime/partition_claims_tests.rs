@@ -38,8 +38,8 @@ fn tenant(name: &str) -> BranchKey {
 }
 
 /// A placement holds a shared stream while its partition claims the key from another one. The
-/// holder of a processor's or a relay's state may need such a stream to report activity before
-/// it answers. So the two claims must not take streams from each other, and travel as different
+/// holder of a processor's state may wait for a reingestor that needs such a stream before it
+/// answers. So the two claims must not take streams from each other, and travel as different
 /// requests. Each node here answers only the one it should get.
 #[nervix_primitives::test]
 async fn a_claim_on_a_partition_and_a_claim_on_state_travel_as_different_requests() {
@@ -1205,6 +1205,7 @@ async fn a_third_partitions_lookup_does_not_forget_a_lower_epoch_copy_belonging_
                             epoch: epoch_1,
                             unit: holder_old,
                         }),
+                        standing: nervix_models::InheritedCopyStanding::Retained,
                     }))
                 }
                 PartitionTransitionRequest::Locate { subject, .. }
@@ -1216,6 +1217,7 @@ async fn a_third_partitions_lookup_does_not_forget_a_lower_epoch_copy_belonging_
                             epoch: epoch_2,
                             unit: holder_newer,
                         }),
+                        standing: nervix_models::InheritedCopyStanding::Retained,
                     }))
                 }
                 PartitionTransitionRequest::Locate { .. } => {

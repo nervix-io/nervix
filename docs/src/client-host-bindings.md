@@ -254,19 +254,30 @@ inspection and revert, and views retained after their outcome is released.
 
 `Outcome::node_inspection()` supplies an independently retained `NodeInspection` for `SHOW NODES`:
 the node names in order and the lossless JSON of the verified envelope, the one projection of a
-node's held memory. Each held-memory line names its holder there by its schema name, such as
-`"State"`. No binding derives a figure from the display message. The registered host suites hold every
-node's `State` line to the figure the text of the same reply shows, after a materialized relay keeps
-a row.
+node's memory reading and of its server's memories. Each held-memory line names its holder there by
+its schema name, such as `"State"`. A figure that could not be read keeps its reason there, and the
+room beside the figures names the bound that leaves the least. No binding derives a figure from the
+display message. The registered host suites hold every node's `State` line to the figure the text of
+the same reply shows, after a materialized relay keeps a row, and find a node's reading with its run
+and room beside the memories of its server. The Python and Ruby suites also hold that run to the
+one of the node's record and the room to what Data leaves.
+
+`Outcome::user_inspection()` supplies an independently retained `UserInspection` for `SHOW USERS`,
+`SHOW CURRENT USER`, `DESCRIBE USER`, `SHOW CREATE USER`, and their typed refusals (`InvalidLimit`,
+`UserNotFound`, `ReplyTooLarge`). Every native binding exposes `kind`, lossless `json`, directory
+`users` and `next_after`, distinct `current_user` versus inspected `name`, `status`, exact `labels`
+and captured policy, redacted `declaration`, and refusal accessors without parsing display text.
 
 `Outcome::cluster_status()` supplies an independently retained `ClusterStatus` for
 `SHOW CLUSTER STATUS`: the node that answered, the revision whose graphs it loaded, the refused
-revision with its domain and reason, and the lossless JSON of the same envelope. An absent loaded
-revision stays absent in every host, never zero, because it says the node runs no graph. Python and
-Ruby objects share the retained view, Java reads a copied record whose revisions keep unsigned bits,
-and C borrows names from a handle it frees. No binding derives the status from the display message.
-Each binding's owner test reads a node that refused its graphs and one that loaded them, and the
-registered host suites hold the typed node and revision to the text of the same reply.
+revision with its domain and reason, the scheduled stateful units that currently have fewer
+assigned replicas than the cluster asks for, and the lossless JSON of the same envelope. An absent
+loaded revision stays absent in every host, never zero, because it says the node runs no graph.
+Python and Ruby objects share the retained view, Java reads a copied record whose revisions keep
+unsigned bits, and C borrows names from a handle it frees. No binding derives the status from the
+display message. Each binding's owner test reads a node that refused its graphs with
+under-replicated units and one that loaded them with none, and the registered host suites hold the
+typed node, revision and under-replicated list to the text of the same reply.
 
 `Outcome::drop_report()` and `Outcome::stop_report()` supply independently retained views of the
 typed reports a `DROP` and a `STOP` return beside their text. Every native binding exposes the same

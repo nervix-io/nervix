@@ -14,9 +14,6 @@
 
 pub(in crate::runtime) mod layout;
 
-use std::io::Write as _;
-
-use arch_into::ArchInto as _;
 use arrow_schema::Schema as ArrowSchema;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
@@ -319,11 +316,13 @@ impl WindowGenerations {
                 _identity: None,
                 branch: entry.key.clone(),
                 row: entry.record.clone(),
+                standing: Default::default(),
             });
             argument_records.push(MaterializedGenerationRecord {
                 _identity: None,
                 branch: None,
                 row: entry.arguments.clone(),
+                standing: Default::default(),
             });
         }
         Self {
@@ -726,14 +725,10 @@ async fn write_in_units(
     bytes: &[u8],
     section: WindowSnapshotSection,
 ) -> Result<(), Report<WindowSnapshotError>> {
-    let unit: usize = nervix_execution::COOPERATIVE_UNIT_BYTES.arch_into();
-    for chunk in bytes.chunks(unit) {
-        buffer
-            .write_all(chunk)
-            .change_context(WindowSnapshotError::Encode { section })?;
-        nervix_execution::yield_unit().await;
-    }
-    Ok(())
+    buffer
+        .extend_in_units(bytes)
+        .await
+        .change_context(WindowSnapshotError::Encode { section })
 }
 
 /// A window checkpoint staged group by group on quota-owned disk.

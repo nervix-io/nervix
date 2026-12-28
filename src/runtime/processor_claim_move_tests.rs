@@ -280,19 +280,14 @@ impl MovingWindowUnits {
                 },
             );
         }
-        let epoch_number = PartitionEpochNumber::FIRST.next();
-        let holder_partition = runtime.install_test_owned_branch_partition_of_epoch(
+        let holder_partition = runtime.install_test_owned_branch_partition_in_transition(
             &domain,
-            &parametrizer,
-            holder,
-            epoch_number,
+            transition_for(holder, former_partitions, current_partitions),
             node.clone(),
         );
-        let claimant_partition = runtime.install_test_owned_branch_partition_of_epoch(
+        let claimant_partition = runtime.install_test_owned_branch_partition_in_transition(
             &domain,
-            &parametrizer,
-            claimant,
-            epoch_number,
+            transition_for(claimant, former_partitions, current_partitions),
             node,
         );
         Self {
@@ -350,6 +345,7 @@ impl MovingWindowUnits {
                 key: branch.key.clone(),
                 last_ingestion: opened_at(),
                 incarnation: branch.incarnation,
+                claimed_in: None,
             });
         }
         let lifecycle_payload =

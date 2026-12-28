@@ -28,10 +28,7 @@ mod checkpoint_reader;
 #[path = "materialized_container_memory.rs"]
 mod container_memory;
 
-use std::{
-    io::{Read as _, Write as _},
-    ops::Range,
-};
+use std::{io::Read as _, ops::Range};
 
 pub(in crate::runtime) mod column_index;
 
@@ -50,7 +47,7 @@ use nervix_execution::{
     AdmissionError, BudgetedBuffer, ChargedBytes, CpuForm, CpuSemaphore, Executor, MemoryClass,
     Reservation,
 };
-use nervix_models::RemoteRuntimeRecordMetadata;
+use nervix_models::{InheritedCopyStanding, RemoteRuntimeRecordMetadata};
 use nervix_primitives::sync::{Arc, StdArc};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use thiserror::Error;
@@ -226,8 +223,8 @@ pub(in crate::runtime) enum RestoredRows {
     /// A relay's materialized records, within Data.
     Relay,
     /// The rows a processor branch keeps, which its processor's own model bounds: a window's retained
-    /// rows, or the rows a reorderer holds and their order. As many as the state-read memory class
-    /// holds while the branch reopens.
+    /// rows, the records a correlator keeps waiting, or the rows a reorderer holds and their order.
+    /// As many as the state-read memory class holds while the branch reopens.
     Window,
 }
 
@@ -271,6 +268,7 @@ struct SealedRecordIdentities {
 struct SealedRecordIdentity {
     branch: nervix_models::RemoteBranchKey,
     watermarks: RemoteRuntimeRecordMetadata,
+    standing: InheritedCopyStanding,
 }
 
 /// One relay's materialized records exactly as they stood at one revision.
@@ -294,6 +292,7 @@ pub(crate) struct MaterializedGeneration {
 pub(crate) struct MaterializedGenerationRecord {
     pub(crate) branch: Option<BranchKey>,
     pub(crate) row: RuntimeRow,
+    pub(crate) standing: InheritedCopyStanding,
     pub(super) _identity: Option<Arc<nervix_execution::HeldBytes>>,
 }
 
@@ -754,6 +753,7 @@ impl MaterializedGeneration {
                         identities.push(SealedRecordIdentity {
                             branch: BranchKey::to_remote_key(&record.branch),
                             watermarks: record.row.metadata().to_remote(),
+                            standing: record.standing,
                         });
                     }
                     let section = archive_identities(
@@ -1093,7 +1093,11 @@ pub(crate) fn materialized_identity_section(
 ) -> Result<Vec<u8>, Report<MaterializedSnapshotError>> {
     let identities = identities
         .into_iter()
-        .map(|(branch, watermarks)| SealedRecordIdentity { branch, watermarks })
+        .map(|(branch, watermarks)| SealedRecordIdentity {
+            branch,
+            watermarks,
+            standing: InheritedCopyStanding::Retained,
+        })
         .collect();
     let encoded = rkyv::to_bytes::<rkyv::rancor::Error>(&SealedRecordIdentities { identities })
         .map_err(MaterializedSnapshotError::encoding)?;
@@ -1129,6 +1133,7 @@ struct SealedSection {
 pub(in crate::runtime) struct RestoredMaterializedRecord {
     pub(crate) branch: Option<BranchKey>,
     pub(crate) row: RuntimeRow,
+    pub(crate) standing: InheritedCopyStanding,
 }
 
 /// Everything a sealed snapshot restores into: the records, and the revision, fence and branch
@@ -1211,6 +1216,7 @@ impl RestoredMaterializedSnapshot {
                 .map(|record| RestoredMaterializedRecord {
                     branch: record.branch.clone(),
                     row: record.row.clone(),
+                    standing: record.standing,
                 })
                 .collect(),
             _metadata_charge: Arc::new(charge),
@@ -1262,9 +1268,9 @@ impl RestoredMaterializedSnapshot {
         Ok(snapshot)
     }
 
-    /// Opens one of the two containers of a window's or a reorderer's checkpoint, held in memory by
-    /// its owner, within `share`, the state-read memory its owner admitted for what `opening` says
-    /// its rows keep.
+    /// Opens one of the two containers of a window's, a reorderer's or a correlator's checkpoint,
+    /// held in memory by its owner, within `share`, the state-read memory its owner admitted for
+    /// what `opening` says its rows keep.
     ///
     /// Each section's bytes and its decoder's scratch are one bulk charge, which the opening takes
     /// while it holds nothing else of the bulk class. So it never waits for state-read memory, and
@@ -1518,6 +1524,7 @@ impl RestoredMaterializedSnapshot {
             keys.push(DecodedIdentity {
                 branch,
                 metadata: RuntimeRecordMetadata::from_remote(identity.watermarks),
+                standing: identity.standing,
             });
         }
         if cfg!(debug_assertions) {
@@ -1571,6 +1578,7 @@ impl RestoredMaterializedSnapshot {
             records.push(RestoredMaterializedRecord {
                 branch: key.branch,
                 row,
+                standing: key.standing,
             });
         }
         Ok(())
@@ -1582,6 +1590,7 @@ impl RestoredMaterializedSnapshot {
 pub(super) struct DecodedIdentity {
     branch: Option<BranchKey>,
     metadata: RuntimeRecordMetadata,
+    standing: InheritedCopyStanding,
 }
 
 /// How one attempt to open a sealed snapshot ended.
@@ -2284,15 +2293,12 @@ async fn write_in_units(
     buffer: &mut BudgetedBuffer,
     bytes: &[u8],
 ) -> Result<(), Report<MaterializedSnapshotError>> {
-    let unit: usize = nervix_execution::COOPERATIVE_UNIT_BYTES.arch_into();
-    for chunk in bytes.chunks(unit) {
-        buffer
-            .write_all(chunk)
-            .map_err(MaterializedSnapshotError::encoding)?;
-        nervix_execution::yield_unit().await;
-    }
-    Ok(())
+    buffer
+        .extend_in_units(bytes)
+        .await
+        .map_err(|error| MaterializedSnapshotError::encoding(format_args!("{error:#}")))
 }
+
 /// Encodes `header` as its archive on `charge`, memory its caller already holds for exactly that
 /// archive, which the encoded bytes keep. The header holds nothing out of line, so its serializer
 /// takes no scratch.

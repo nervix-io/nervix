@@ -128,16 +128,30 @@ CREATE PROMETHEUS ENDPOINT order_metrics ON telemetry PATH '/metrics';
 ```
 
 Every live node that runs the domain serves the address. `GET` succeeds with `200` and the
-Prometheus text media type `text/plain; version=0.0.4; charset=utf-8`. An endpoint with no
-registered measurements serves an empty body. `PROMETHEUS EXPOSITION EMITTER`s publish `COUNTER`,
-`GAUGE`, and `HISTOGRAM` families onto the endpoint on the node that owns the emitter; other live
-nodes serve an empty exposition for that emitter. Every exposed series carries Nervix's `domain`
-and `emitter` labels alongside any user-declared `LABELS`, and two emitters in one domain may share
-a metric family name when their kind, `HELP`, label names, and (for histograms) bucket upper bounds
-agree. The node's own `nervix_*` metrics are
-served by its observability listener at `/metrics`. A VHOST configured for TLS uses the HTTPS
-listener. Other methods receive `405`. A withdrawn route returns `404` once the node has installed
-its route table.
+Prometheus text media type `text/plain; version=0.0.4; charset=utf-8`, encoded through the
+`prometheus` crate's `TextEncoder` from the route's lock-free `PrometheusExpositionRegistry`. An
+endpoint with no registered measurements serves an empty body. `PROMETHEUS EXPOSITION EMITTER`s
+publish `COUNTER`, `GAUGE`, and `HISTOGRAM` families onto the endpoint on the node that owns the
+emitter; other live nodes serve an empty exposition for that emitter. Every exposed series carries
+Nervix's `domain` and `emitter` labels alongside any user-declared `LABELS`, and two emitters in
+one domain may share a metric family name when their kind, `HELP`, label names, and (for
+histograms) bucket upper bounds agree.
+
+Exposition series live in memory on the owning node only and are not persisted across failover,
+drain, `ALTER`, `DROP`, or domain `STOP`/`START`. When the owning node stops or is killed, the
+family disappears from its exposition and starts empty on the new owner (counters reset to zero,
+which Prometheus `rate()` and `increase()` handle); no node ever exposes duplicate or stale
+families. A restarted non-owner answers `503` before its route table installs and an empty `200`
+exposition once routes install. The host still records delivered and rejected rows for exposition
+emitters through the standard [connector interaction metrics](#connector-interaction-metrics)
+(`nervix_messages_total` and `nervix_emitter_records_rejected_total`), and `DESCRIBE EMITTER`
+reports the emitter's live series count against `MAX SERIES` as
+`exposition_series: <active>/<max_series>`.
+
+The node's own `nervix_*` metrics stay separate on its observability listener at `/metrics` and
+never appear on a domain `PROMETHEUS ENDPOINT`. A VHOST configured for TLS uses the HTTPS listener.
+Other HTTP methods receive `405` with `Allow: GET`. A withdrawn route returns `404` once the node
+has installed its route table.
 
 ## Raw Metrics
 
@@ -180,6 +194,9 @@ families for ingestors and emitters. Nervix also records these raw metric famili
   node records
 - `nervix_placement_waiting_units{domain}`: units of the domain with no live owner their node rules
   admit and no cluster node that satisfies them, as the physical node observes them
+- `nervix_placement_under_replicated_units{domain}`: stateful units of the domain that keep
+  replicated state and currently have fewer assigned replicas than the committed
+  `RUNTIME_STATE_REPLICA_COUNT`, computed from the same source as `SHOW CLUSTER STATUS`
 - `nervix_parametrizer_partition_epoch`: the partition epoch a parametrizer executes in on the
   physical node
 - `nervix_parametrizer_partition_keys_pending`: concrete keys the physical node's units still have
@@ -203,11 +220,15 @@ families for ingestors and emitters. Nervix also records these raw metric famili
 - `nervix_window_lost_branches_total{domain,window,physical_node_id}`: window branches such a restore
   brought back that ended, with every row their copies held, because their parametrizer's list of
   branches does not name them
+- `nervix_window_dropped_rows_total{domain,window,physical_node_id}`: rows that rested in a window
+  when their branch was removed, by its `TTL` or by `MAX BRANCHES`. The window had confirmed them
+  as it took them in, and no result will include them
 - `nervix_session_subscriptions`: open session subscriptions the node delivers from a relay. The
   node advertises interest in the relay to the cluster exactly while this is above zero, and the
   series stays at `0` once the relay's last subscription on the node closes
-- `nervix_session_subscription_dropped_rows_total`: rows `DROPPING` session subscriptions on the
-  node discarded because their session could not take them in time
+- `nervix_session_subscription_dropped_rows_total`: rows session subscriptions on the node
+  discarded because their session could not take them in time: a `DROPPING` subscription when its
+  queue was full, a `BLOCKING` one when the branch of the rows ended first
 - `nervix_client_ingestor_producers`: producers attached to a client ingestor the node executes
 - `nervix_client_ingestor_forwarded_producers`: those of them whose sessions another node serves
 - `nervix_client_ingestor_outstanding_batches`: batches those producers submitted that have no
@@ -600,7 +621,8 @@ lifetimes when a broker stops answering.
   reports that allocation independently. The server reports its physical bytes once in
   `nervix_held_memory_bytes`.
 - `nervix_data_limit_bytes`: Data, the limit on `nervix_held_memory_bytes` for every request
-  without an extra.
+  without an extra. What it leaves is one bound of the server's
+  [memory room](#memory-room-of-the-server).
 - `nervix_data_extra_bytes` and `nervix_data_extra_used_bytes`: how far each extra lets its kind of
   work take the total above Data, and how much of that its work holds now, by `extra`
   (`completion`, `transfer`, `emitting`, `quiesce`). A reservation gives back to its extra exactly
@@ -712,6 +734,40 @@ byte count at its capacity, or running jobs at its worker count with waiting job
 while the other classes stay free — that is the isolation the pools exist for. A control answer
 arriving late while bulk work runs shows up as reactor delay and as request seconds rising for the
 `shared` or `liveness` operation, not as a connection failure.
+
+## Memory Room Of The Server
+
+A node reads these figures for each scrape and keeps none of them, so they are as old as the scrape,
+and a bound, a coverage or a run that one scrape named is absent from the next one that does not have
+it. Each scrape shows its own server alone: `physical_node_id` is the scraped node. `memory_class` is
+`host` or `gpu`, and `memory` is the identity the
+[node record](node-settings.md#physical-memory) gives the memory, such as `host` or
+`GPU-5d5ba0d6-d33d-2b2c-524d-9e3d8d2b8a77`.
+[How Much Room A Server Has](sizing.md#how-much-room-a-server-has) explains the figures and shows
+them in `DESCRIBE CLUSTER` and `SHOW NODES`.
+
+- `nervix_physical_memory_capacity_bytes`: all of one memory, as the node found it when it started.
+  A memory whose size was not reported has no sample.
+- `nervix_physical_memory_room_bytes`: how much more of the server's RAM the node can take, under
+  the tightest bound that is known. `bound` names that bound, `data`, `available_ram` or
+  `control_group`, and `coverage` is `complete`, or `partial` while another bound could not be read.
+  A scrape has one sample, whose labels change with the bound, so aggregate them away to follow a
+  server: `min by (physical_node_id) (nervix_physical_memory_room_bytes)`.
+- `nervix_physical_memory_bound_room_bytes`: what each known bound leaves, by `bound`. For
+  `control_group` it is what the tightest control-group limit leaves, with file cache counted as
+  room. The bound has no sample while no limit is set or while what is left under it is unknown.
+- `nervix_physical_memory_measurement_state`: 1 for the state of each bound, by `bound` and `state`:
+  `measured`, or `unknown` while a figure it needs could not be read. A `control_group` bound that is
+  `measured` and has no room sample means that no limit is set. A GPU's bound is `device`, and its
+  state is `unknown`: nothing on a node reads how much of a GPU's memory is free.
+- `nervix_physical_memory_file_cache_bytes`: the file cache that the group with the tightest limit
+  counts as used and its room counts as free. It has no sample without such a limit, or while the
+  size of the cache could not be read.
+- `nervix_physical_memory_reading_timestamp_seconds`: when the node began to read the figures of this
+  scrape, in Unix seconds, with `incarnation`, the run of the node that read them.
+
+No label carries a control group's path or the reason a figure is missing. `DESCRIBE CLUSTER` and
+`SHOW NODES` give both.
 
 ## Restore Staging Metrics
 
@@ -1288,7 +1344,9 @@ Prometheus exposes branch lifecycle state without a branch-key label:
 
 - `nervix_branches{domain,parametrizer,physical_node_id}` is a gauge of live branch
   keys owned by parametrizer partitions on that physical node. Entry points, processors and
-  generators do not add another count for the same key.
+  generators do not add another count for the same key. Neither does the partition a key leaves
+  under a new partition count: from the moment it gives the key away, the key counts in its new
+  partition alone.
 - `nervix_entrypoint_branches{domain,target_kind,target,physical_node_id,relay,partition,instance}`
   is a gauge of branches currently retained by each parametrized ingestor or reingestor route on
   that physical node (`partition` and `instance` are empty strings when the execution unit does not
@@ -1300,7 +1358,9 @@ Prometheus exposes branch lifecycle state without a branch-key label:
 - `nervix_branch_evictions_total{domain,parametrizer,physical_node_id,reason}` counts each concrete key
   once when its parametrizer partition decides to evict it, even if multiple local graph nodes
   hold the key. `reason="lru"` is a `MAX BRANCHES ... EVICT LRU` capacity eviction of a branch
-  whose partition held more than its share of `MAX BRANCHES`; `reason="ttl"` is idle expiration.
+  whose partition held more than its share of `MAX BRANCHES`; `reason="ttl"` is idle expiration,
+  counted when the [drained](relay.md#ttl) branch is removed. A branch whose records cannot be
+  finished stays in `nervix_branches`, and neither metric says why.
 - `nervix_parametrizer_partition_epoch{domain,parametrizer,physical_node_id}` is the partition epoch
   the parametrizer executes in on that physical node: `1` until its first partition count change,
   then one more for each committed change.
@@ -1378,8 +1438,8 @@ branch that is moving between partitions and that no surviving node has a copy o
 new owner [takes it over again](shutdown.md#when-the-former-owner-is-gone) from the partition that
 still holds it, and logs the number of such branches. The
 components a replica keeps are `branch_aggregated`, `branch_lifecycle`, `deduplicator`,
-`kafka_offsets`, `materialized_relay`, `wasm_processor`, `window_processor`, `inferencer` and
-`reorderer_rows`. The components only an owner holds are `correlator_records`,
+`kafka_offsets`, `materialized_relay`, `wasm_processor`, `window_processor`, `inferencer`,
+`reorderer_rows` and `correlator_records`. The components only an owner holds are
 `required_wait_messages`, `emitter_uncommitted_records`, `iceberg_staged_rows` and
 `rate_limit_allowances`; [What Each Graph Node Keeps](control-plane.md#what-each-graph-node-keeps)
 lists them by kind. The causes are `missing_checkpoint`, `invalid_checkpoint`,

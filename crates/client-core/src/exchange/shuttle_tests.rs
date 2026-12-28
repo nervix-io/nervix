@@ -177,6 +177,7 @@ fn foreign_execution_reply(request_id: RequestId) -> EncodedFrame<ServerFrame> {
             inspection: None,
             entity_labels: None,
             node_inspection: None,
+            user_inspection: None,
             state: None,
             resource: None,
             backup: None,

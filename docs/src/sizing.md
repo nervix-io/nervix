@@ -55,7 +55,9 @@ the detected value is not the capacity the node should be sized and placed for.
 
 A CPU count the operating system does not report is unknown, and derivation then counts one CPU. A
 node whose memory the operating system does not report refuses to start unless `--node-memory-limit`
-names it.
+names it. A control group whose limit the node cannot read has no part in the limit it detects. The
+node starts, and warns in its log that the detected limit may exceed what it can use. Set
+`--node-memory-limit` there to the limit the group really has.
 
 Both values are part of the capability claim the node commits for every run.
 `DESCRIBE CLUSTER` shows them as `node-cpu-count=` and `memory-bytes=`, or `unknown`, and
@@ -110,7 +112,9 @@ A node's memory is `node-memory-limit`'s value: the smallest memory limit of the
 group and its ancestors, or its physical memory when no limit is smaller, unless the operator gives
 one. An operator who gives a value above or below the machine's real memory decides that for the
 node. A node whose memory the platform does not report, and that is given no `node-memory-limit`,
-refuses to start and names `node-memory-limit`.
+refuses to start and names `node-memory-limit`. The node is sized for this value whatever uses the
+server's memory at the moment. [How Much Room A Server Has](#how-much-room-a-server-has) covers what
+is free now.
 
 Work in motion, what the node's graphs hold, is limited by one total rather than by pools. Data is
 the limit for sources and for batches arriving from other nodes; four extras let work the node has
@@ -255,6 +259,65 @@ records the size its run measured at start, so a grown volume counts once that n
 [What A Node Needs To Start](capacity-planning.md#what-a-node-needs-to-start) sizes the volumes, and
 [The Startup Preflight](node-settings.md#the-startup-preflight) lists every check in order.
 
+## How Much Room A Server Has
+
+[`SHOW NODES`](placement.md#selecting-nodes), `DESCRIBE CLUSTER` and each node's `/metrics` show how
+much memory a node can still take now, and which limit leaves it no more. The room is the smallest
+of these:
+
+| Bound | The room it leaves | Who reports it |
+| --- | --- | --- |
+| Data | `--execution-data-memory-bytes` less everything the node's graphs hold | Nervix, which counts it |
+| Available RAM | The RAM the operating system estimates it can give to programs without swapping, `MemAvailable` on Linux | The operating system, for the whole server |
+| Each control-group memory limit | The group's limit less what the group uses, its file cache left out | The Linux kernel, for the group the node runs in and every group around it, a container's own among them |
+
+For example, a server has 64 GiB of RAM, 40 GiB of it available. The node runs there in a container
+that may use 8 GiB and uses 7.5 GiB, 512 MiB of that being file cache, so the container leaves
+1 GiB. Data is 4 GiB and the node's graphs hold 2 GiB, so Data leaves 2 GiB. The room is the
+container's 1 GiB:
+
+```text
+  held memory: total=2147483648 ingest=0 buffers=0 relays=134217728 waiting_for_room=0 deliveries=0 emitters=0 generators=0 state=2013265920 sessions=0 runs=0 guests=0 branches=0
+  memory room: 1073741824 limited by control group "/"
+    read: incarnation 1763747012882043911 at 2026-12-27T18:08:58.153Z
+    data: room=2147483648 limit=4294967296 (counted by Nervix)
+    available RAM: room=42949672960 (reported by the operating system)
+    control group "/": room=1073741824 limit=8589934592 used=8053063680 file-cache=536870912 (reported by cgroup v2)
+```
+
+- **File cache counts as room.** Linux keeps files it has read or written in memory for speed,
+  counts them as part of what a container uses, and gives that memory back when a program needs
+  it. The node's own database files are cached that way, so a busy node would look full if its
+  cache counted as used. The cache is shown beside the room it is part of. Taking that room can slow
+  the disk reads the cache served.
+- **A reading is as old as the question.** A node reads its figures when a command or a scrape asks
+  for them, and keeps none. The `read:` line names the run of the node that read them and when it
+  began. A node that restarted while it was asked shows a reason in place of its earlier run's
+  figures.
+- **A missing figure is named, never guessed.** The room is then what the known bounds leave, with
+  `(incomplete)` after it and a `not read:` line for each figure that is missing. A group whose file
+  cache alone is missing has its whole use taken as used, so its figure is never too high.
+- **Only hard limits count.** They are `memory.max` in version 2 of Linux's control groups and
+  `memory.limit_in_bytes` in version 1. `memory.high`, which slows a group down, is not read, and
+  swap counts as no room. A system other than Linux has no control groups, so Data and available RAM
+  bound the room there.
+- **The four extras are no room.** They let only work the node has already accepted go past Data.
+- **It is an observation.** It reserves, moves and refuses nothing, and another program on the server
+  can take the memory at any moment.
+
+| After `not read:` | What it means |
+| --- | --- |
+| `the operating system does not report it` | No such figure exists for this process, as in a container that does not show the control groups it runs in |
+| `the operating system refused the read` | The figure's file exists and reading it failed |
+| `the operating system reported it in an unknown form` | The figure's file does not hold what the kernel documents |
+| `the node did not run the work that reads it` | Every blocking thread of the node was busy when it was asked, or the node was stopping. What Nervix counts itself is still shown |
+
+The server's RAM and its GPUs are listed under `physical memory:` with the size of each. A GPU shows
+its identifier and its total memory only: nothing on a node reads how much of it is free, so its
+line says `room not measured`. A GPU without memory of its own says `uses host`, and its server's RAM
+is listed once. [Physical Memory](node-settings.md#physical-memory) says how each is identified, and
+[Metrics And Observability](metrics-and-observability.md) names the same figures as samples.
+
 ## How Large A Cluster Can Be
 
 A cluster has at most 316 members, whatever its nodes' CPUs and memory: that is how many members one
@@ -307,7 +370,7 @@ precision. The tables give the other bounds.
 | Parameter | Default | Bounds | What the cluster promises |
 | --- | --- | --- | --- |
 | `NODE_UNAVAILABILITY_TIMEOUT` | `10s` | | How long a member may go unobserved before the cluster treats it as unavailable. Node-to-node connections ping every half of it, wait a quarter of it for the answer, and give an application health probe a tenth of it |
-| `RUNTIME_STATE_REPLICA_COUNT` | `0` | 0 to 4,294,967,295 | How many nodes besides its owner hold a replica of each piece of runtime state |
+| `RUNTIME_STATE_REPLICA_COUNT` | `1` | 0 to 4,294,967,295 | How many nodes besides its owner hold a replica of each piece of runtime state. `0` disables replicas; existing clusters keep whatever value they already committed |
 | `RUNTIME_STATE_SNAPSHOT_INTERVAL` | `30s` | | How often the owner of runtime state publishes a snapshot of it to its replicas |
 
 `NODE_UNAVAILABILITY_TIMEOUT` must exceed every admitted node's
@@ -321,6 +384,57 @@ admitted node, in name order, whose interval does not fit:
 ```text
 node-unavailability-timeout (1s) must exceed node 'node-1' control-plane-health-probe-interval (1s) plus probe-timeout (100ms), a tenth of node-unavailability-timeout
 ```
+
+#### Cost Of The Default Replica
+
+Because a newly bootstrapped cluster keeps one replica of runtime state by default
+(`RUNTIME_STATE_REPLICA_COUNT = 1`), any cluster with at least two schedulable nodes copies state
+snapshots from each unit's owner to one replica node. Operators who want zero replication traffic
+can set `--runtime-state-replica-count 0` at first bootstrap or run
+`ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 0;`.
+
+The tables below compare `RUNTIME_STATE_REPLICA_COUNT = 0` against `1` on the same host (AMD Ryzen
+AI 9 HX 370, 12 cores / 24 threads, 61 GiB RAM, two release `nervix-server` containers over mTLS
+interconnect). Each stateful graph node ran on `node-1` with its replica on `node-2` for 20 seconds
+of sustained HTTP intake after warming every branch, with `RUNTIME_STATE_SNAPSHOT_INTERVAL = 1s` so
+steady-state per-second rates could be measured directly. Network bytes are `node-2`'s received
+interface traffic (`eth0`, where the `0`-replica column is Raft and gossip baseline traffic);
+replica disk writes are `node-2`'s `nervix-server` process `wchar` write rate (for the materialized
+relay, physical block writeback `write_bytes` was also `3.15 MiB/s`); and replica memory is
+`node-2`'s resident set (`VmRSS`) and `nervix_jemalloc_allocated_bytes` at the end of the window.
+
+| Workload (1s snapshot interval) | Replicas | Replica network RX | Replica disk writes | Replica memory (`VmRSS` / allocated) |
+| --- | --- | --- | --- | --- |
+| Deduplicator (1,000 branches, 5.1k–6.1k msg/s) | 0 | 10.9 KiB/s | 0.1 KiB/s | 114.5 MiB / 48.2 MiB |
+| Deduplicator (1,000 branches, 5.1k–6.1k msg/s) | 1 | 338.6 KiB/s (+327.7 KiB/s) | 159.6 KiB/s | 145.4 MiB / 62.9 MiB (+30.9 MiB RSS) |
+| Window processor (`WIDTH 100`, 1,000 branches, 3.6k–5.9k msg/s) | 0 | 11.0 KiB/s | 0.1 KiB/s | 118.2 MiB / 47.8 MiB |
+| Window processor (`WIDTH 100`, 1,000 branches, 3.6k–5.9k msg/s) | 1 | 11.94 MiB/s (+11.93 MiB/s) | 5.05 MiB/s | 401.9 MiB / 234.4 MiB (+283.7 MiB RSS) |
+| WASM processor (`branch-counter.wat`, 1,000 branches, 4.0k–4.2k msg/s) | 0 | 10.9 KiB/s | 0.1 KiB/s | 123.6 MiB / 48.3 MiB |
+| WASM processor (`branch-counter.wat`, 1,000 branches, 4.0k–4.2k msg/s) | 1 | 1.12 MiB/s (+1.10 MiB/s) | 712.2 KiB/s | 177.7 MiB / 81.3 MiB (+54.1 MiB RSS) |
+| Materialized relay (`LAST BY TIMESTAMP`, 5,000 branches, 4.7k–6.3k msg/s) | 0 | 10.9 KiB/s | 0.1 KiB/s | 120.6 MiB / 47.2 MiB (0 B held `state`) |
+| Materialized relay (`LAST BY TIMESTAMP`, 5,000 branches, 4.7k–6.3k msg/s) | 1 | 1.44 MiB/s (+1.43 MiB/s) | 3.45 MiB/s | 189.5 MiB / 89.2 MiB (+68.9 MiB RSS; 2.23 MiB held `state`) |
+
+With the default `RUNTIME_STATE_SNAPSHOT_INTERVAL = 30s`, periodic snapshot network and disk write
+rates for deduplicators, windows, and WASM processors scale down roughly in proportion to the
+longer interval; replica memory is dominated by live replicated state plus the replica node's
+database caches and memtables. Window processors carry the largest snapshot traffic because each
+open window copies its buffered input rows; lengthening `RUNTIME_STATE_SNAPSHOT_INTERVAL` or sizing
+window widths accordingly bounds that bandwidth.
+
+Only a Kafka topic ingestor using `OFFSET BY DOMAIN` waits for its replica before advancing its
+acknowledged position. Measuring 300 back-to-back queued messages on a single-partition Kafka topic
+(`OFFSET BY DOMAIN MODE ACK SEQUENTIAL`) on the same two-node cluster gives:
+
+| Kafka `OFFSET BY DOMAIN` (`MODE ACK SEQUENTIAL`) | Mean per-record time | p95 | p99 | Sequential rate |
+| --- | --- | --- | --- | --- |
+| `RUNTIME_STATE_REPLICA_COUNT = 0` | 1.70 ms | 7.78 ms | 8.68 ms | 587 msg/s |
+| `RUNTIME_STATE_REPLICA_COUNT = 1` | 10.36 ms (+8.65 ms) | 13.64 ms | 14.74 ms | 96.6 msg/s |
+
+Each sequential `OFFSET BY DOMAIN` commit adds one local store write plus one mTLS replica
+confirmation round-trip (`+8.65 ms` on local loopback; expect network RTT plus disk write latency
+across hosts). Use `MODE ACK PARALLEL` or a consumer group (`OFFSET BY CONSUMER GROUP`) when higher
+single-partition throughput is needed. A WASM processor callback does not wait for its replica, so
+enabling the default replica adds no wait to WASM callback latency.
 
 ### Domain Lifecycle And Coordination
 
@@ -512,6 +626,7 @@ timing drift: node-3
 node: node-3
   incarnation: 1763747012882043911
   held memory: total=0 ingest=0 buffers=0 relays=0 waiting_for_room=0 deliveries=0 emitters=0 generators=0 state=0 sessions=0 runs=0 guests=0 branches=0
+  memory room: 4294967296 limited by data
   capabilities: awaiting this incarnation; retained node-3#1763746870315562047
   raft-heartbeat-interval: 400ms, the leader's 250ms
   record: revision 41 (incarnation 1763746870315562047)
@@ -526,12 +641,14 @@ node=node-3 cluster parameters running=not installed
 | --- | --- |
 | `timing drift: node-3` | The nodes whose Raft heartbeat, gossip interval or clock-skew tolerance differs from the leader's; `none` when none does, or `unknown, no leader record is published` |
 | `held memory: total=0 ingest=0 buffers=0 relays=0 waiting_for_room=0 deliveries=0 emitters=0 generators=0 state=0 sessions=0 runs=0 guests=0 branches=0` | What the node's graphs hold, in bytes, read from the node when the command asked it: the total, with every buffer that batches share counted once, and what the holders of each kind hold now. A batch that two kinds hold counts in both lines, so the lines need not add up to the total. `held memory: not available: <reason>` when the node did not answer. The same figures are `nervix_held_memory_bytes` and `nervix_held_memory_by_holder_bytes` |
+| `memory room: 4294967296 limited by data` | How much more memory the node can take now, in bytes, and what limits it: `data`, `available RAM` or a control group by its path. `(incomplete)` follows when another limit could not be read. The lines beneath it say when and by which run the figures were read, what each limit leaves and which figures are missing, as [How Much Room A Server Has](#how-much-room-a-server-has) explains. `memory room: not available: <reason>` when the node gave no reading |
 | `capabilities: committed node-3#1763747012882043911 node-cpu-count=8 memory-bytes=8589934592 database-volume-bytes=107374182400 execution-data-path-permits=8 execution-password-permits=1 execution-control-permits=1` | The claim committed for the node's current run: its CPU count, memory, database volume and CPU semaphore permits, followed on the same line by its receive bounds, engine, connector host and runtime capabilities, its shutdown timeout and task grace period, listener bounds and operational capabilities. The lines after it give its interconnect, membership, DNS, database and consensus capacities |
 | `capabilities: awaiting this incarnation; retained node-3#1763746870315562047` | The node has restarted and its new claim has not committed yet; the retained claim is its previous run's |
 | `capabilities: awaiting committed claim` | The node has no committed claim at all, as when it joins for the first time |
 | `raft-heartbeat-interval: 400ms, the leader's 250ms` | One prerequisite line per prerequisite, a timing that differs from the leader's marked with both values; `prerequisites: not published` when the node publishes none |
 | `interconnect liveness: ping-interval=5s ping-timeout=2s 500ms probe-timeout=1s` | The ping and probe budgets the node derives from the `NODE_UNAVAILABILITY_TIMEOUT` it has installed |
 | `record: revision 41 (incarnation 1763746870315562047)` | The node's committed record, with its detected properties and tags after it; `record: not announced` before the first one |
+| `physical memory:` | The server's RAM as `host`, then each GPU by its identifier, each with its total size in bytes, as the node's record holds them |
 | `node: node-3 (departed)` | A member that is no longer live. Its last claim and record stay until `DROP NODE` removes them |
 | `cluster-effective receive bounds:` | The smallest of each receive bound among live nodes whose committed claim is for their current run; `awaiting committed live claims` until one is |
 | `adopted peer receive bounds: node=node-2 incarnation=1763745911204836625` | The receive bounds the answering node's connections use for each peer. A peer's claim is adopted when its record commits. A new connection target receives the last committed claim at creation |

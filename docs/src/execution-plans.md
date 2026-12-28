@@ -219,7 +219,11 @@ record.
 
 Emitter planning reads the destination's own publishing enum. Broker, MQTT and SQS
 alternatives lower into typed vocabulary and parsed policy values. Request-only and unconfirmed-only
-entities need no mode-admission recheck. NATS SUBJECT lowers to a core-write leaf with no
+entities need no mode-admission recheck. An entity that declares no publishing modes because its
+write completes synchronously in process (`PROMETHEUS EXPOSITION`) lowers to
+`PrometheusEmitterPlan::Exposition` with `EmitterReopenPolicy::None` explicitly on its start plan
+(no client, no codec, and no hidden retry default), and the host accepts `EmitterReopenPolicy::None`
+only for such an entity. NATS SUBJECT lowers to a core-write leaf with no
 acknowledgement policy, while NATS STREAM lowers to a separate leaf carrying the named stream,
 literal publish subject and validated PubAck window. The runtime starts the matching connector
 implementation from that leaf; neither implementation selects a publishing mode from a Model.
@@ -749,23 +753,26 @@ queues the rollback stops:
 - every consumer registration a previous task had is restored, and the state identities and relay
   capacities the swap staged are discarded, so the domain keeps what it last published.
 
-When a forced-recovery swap moves a relay unit off a remote owner that is gone, the swap arms
-deferred lost-owner handoff on that relay before stopping any graph node or engaging stage holds
-(`Runtime::begin_lost_owner_handoffs`). Any unadmitted delivery destined for the departed owner —
-whether from a graph node the swap replaces (junction, processor, reingestor, or error arm) or from
-a staying graph node whose upstream relay would otherwise fill up behind it — is handed over to the
-relay's services on this node (`DeferredOwnerDeliveries`) with its acknowledgement share, transit
-admission, and held-memory accounting intact, so the producer unblocks immediately and the swap
-finishes on the first try without stalling for `ENTITY_GATE_DEADLINE` or
+When a forced-recovery swap moves a relay unit off a remote owner that is gone, or a planned move's
+pre-commit `OwnershipHandoff` hold closed a relay that a stopping part can write into, the swap
+arms deferred handoff on that relay before stopping any graph node or engaging stage holds
+(`Runtime::begin_swap_handoffs`). Any unadmitted delivery destined for the departed owner or closed
+by the planned move's `Producers` gate — whether from a graph node the swap replaces (junction,
+reorderer, correlator, other processor, reingestor, or error arm) or from a staying graph node
+whose upstream relay would otherwise fill up behind it — is handed over to the relay's services on
+this node (`DeferredOwnerDeliveries`) with its acknowledgement share, transit admission, and
+held-memory accounting intact, so the producer unblocks immediately and the swap finishes on the
+first try without stalling on the move's own hold or waiting for `ENTITY_GATE_DEADLINE` or
 `REMOTE_RELAY_TOTAL_TIMEOUT`.
 
-Once the swap publishes the replacement owner routes and releases its holds, the relay's drainer
-delivers the deferred batches in per-branch FIFO order to the replacement owner (whether local on
-this server or remote on a third server), while post-swap producer batches for the same branch wait
-outside the relay's gates until the earlier deferred batches have been admitted. Each deferred batch
-counts in the relay's transit totals (`RelayTransit`) until admitted by the replacement owner (or
-settled on relay drop or teardown), so `STOP` and domain drains wait for it without the swap's own
-downstream-progress check mistaking it for a stuck relay.
+Once the swap publishes the replacement owner routes and releases its holds (and, for a planned
+move, once the coordinated `OwnershipHandoff` hold ends across all participants), the relay's
+drainer delivers the deferred batches in per-branch FIFO order to the replacement owner (whether
+local on this server or remote on a third server), while post-swap producer batches for the same
+branch wait outside the relay's gates until the earlier deferred batches have been admitted. Each
+deferred batch counts in the relay's transit totals (`RelayTransit`) until admitted by the
+replacement owner (or settled on relay drop or teardown), so `STOP` and domain drains wait for it
+without the swap's own downstream-progress check mistaking it for a stuck relay.
 
 If a forced-recovery swap fails and rolls back after some deliveries were deferred or some stage
 routes were fenced, rollback keeps every deferred batch safely held (never refusing it), parks the
@@ -1068,8 +1075,11 @@ artifact, so it is not an independently persisted or user-editable graph.
 
 The endpoint plan resolves the domain's VHOST, path and declared kind. A running domain publishes
 its Prometheus routes on every node through the same revision as its HTTP and WebSockets routes.
-Each Prometheus endpoint has its own measurement registry on that node. Domain stop and endpoint
-removal withdraw its routes through ordinary endpoint publication.
+Each Prometheus endpoint owns one lock-free `PrometheusExpositionRegistry` on that node, shared
+across the endpoint's hostnames; composition hands that registry to bound `PROMETHEUS EXPOSITION`
+emitters running on the node through `EmitterHost::exposition_registry`, while non-owner nodes keep
+an empty registry and serve an empty `200` exposition. Domain stop and endpoint removal withdraw
+its routes through ordinary endpoint publication.
 
 Installation publishes the bound error arms inside the domain routing snapshot. A failed record
 retains that snapshot while the arms of its route handle it. Entity state identity and

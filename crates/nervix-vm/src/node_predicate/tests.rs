@@ -10,12 +10,12 @@
     nervix::layer(harness, reason = "verifies selectors at the expression boundary")
 )]
 
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::{Arbitrary, Domain};
 use nervix_models::{
     BinaryOperator, BuiltinFunctionName, ClusterNodeIdentity, CudaProviderRegistration,
-    ExecutionProviders, GpuDevice, GpuDevices, GpuInventory, NodeTags, OnnxRuntime,
-    UndetectedReason,
+    ExecutionProviders, GpuDevice, GpuDevices, GpuInventory, GpuMemory, GpuUuid, NodeTags,
+    OnnxRuntime, UndetectedReason,
 };
 use nervix_plexus::parse_expression;
 use nonzero_ext::nonzero;
@@ -94,16 +94,27 @@ fn selector_reads_detected_gpu_and_runtime_facts() {
     let name = ClusterNodeName::parse("node-1").assured("the fixture uses a valid node name");
     let mut row = record(&name, &[]);
     let text = |value| PropertyText::new(value).assured("the fixture uses valid detected text");
+    let gpu = |number: u8, model, bytes| GpuDevice {
+        model,
+        uuid: Detected::Value(
+            GpuUuid::from_bytes([number; 16]).assured("GPUs are numbered from one"),
+        ),
+        memory: GpuMemory::Dedicated {
+            bytes: Detected::Value(bytes),
+        },
+    };
     row.record.properties.gpus = GpuInventory::Devices {
         devices: GpuDevices::try_from(vec![
-            GpuDevice {
-                model: Detected::Value(text("Accelerator A")),
-                memory_bytes: Detected::Value(nonzero!(1024_u64)),
-            },
-            GpuDevice {
-                model: Detected::Undetected(UndetectedReason::NotReported),
-                memory_bytes: Detected::Value(nonzero!(512_u64)),
-            },
+            gpu(
+                1,
+                Detected::Value(text("Accelerator A")),
+                nonzero!(1024_u64),
+            ),
+            gpu(
+                2,
+                Detected::Undetected(UndetectedReason::NotReported),
+                nonzero!(512_u64),
+            ),
         ])
         .assured("two GPU records are within the inventory bound"),
         driver: Detected::Value(text("550.54.15")),

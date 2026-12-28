@@ -8,8 +8,8 @@ use ubyte::ByteUnit;
 
 use crate::{
     ADMISSION_TOKEN_BYTES, AdmissionError, BudgetedBuffer, BufferGrowthError, BufferLimitExceeded,
-    Charge, CpuPermitCounts, CpuSemaphore, DataKind, DataLimits, ExecutionConfig,
-    ExecutionConfigError, Executor, MemoryBudgets, MemoryClass, OperationLimits,
+    COOPERATIVE_UNIT_BYTES, Charge, CpuPermitCounts, CpuSemaphore, DataKind, DataLimits,
+    ExecutionConfig, ExecutionConfigError, Executor, MemoryBudgets, MemoryClass, OperationLimits,
 };
 
 #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
@@ -1703,6 +1703,94 @@ fn full_shared_blocking_threads_leave_cpu_and_consensus_available() {
 
 #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
 #[test]
+fn work_that_takes_only_a_free_thread_never_queues_behind_a_full_pool() {
+    use std::time::Duration;
+
+    use nervix_primitives::{runtime::Builder, sync::oneshot, task, time::timeout};
+
+    let runtime = Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("the fixture runs its jobs one at a time");
+    runtime.block_on(async {
+        let executor = Executor::default();
+        let read_if_free = || {
+            timeout(
+                Duration::from_secs(10),
+                executor.run_blocking_if_free(
+                    executor.charge_nothing(MemoryClass::Management),
+                    |_, _| "read",
+                ),
+            )
+        };
+        assert_eq!(
+            read_if_free()
+                .await
+                .expect("a free thread takes the job at once")
+                .expect("the pool is open"),
+            Some("read")
+        );
+
+        let (release, released) = oneshot::channel::<()>();
+        let mut held = Some(released);
+        let mut jobs = Vec::new();
+        for _ in 0..executor.blocking_capacity().shared_threads().get() {
+            task::consume_budget().await;
+            let held = held.take();
+            let executor = executor.clone();
+            jobs.push(task::spawn(async move {
+                let charge = executor.charge_nothing(MemoryClass::Management);
+                executor
+                    .run_blocking(charge, move |_, _| {
+                        if let Some(held) = held {
+                            held.blocking_recv()
+                                .expect("the fixture releases the job that holds the thread");
+                        }
+                    })
+                    .await
+            }));
+        }
+        let handed_over = u64::try_from(jobs.len())
+            .expect("a pool's threads fit a count")
+            .checked_add(1)
+            .expect("one read beside a pool's threads");
+        while executor.ordinary_blocking().submitted < handed_over {
+            task::yield_now().await;
+        }
+        assert_eq!(
+            read_if_free()
+                .await
+                .expect("a full pool is answered without waiting for a thread")
+                .expect("the pool is open"),
+            None
+        );
+
+        let withdrawn = jobs.pop().expect("the pool has several threads");
+        withdrawn.abort();
+        withdrawn
+            .await
+            .expect_err("a queued job leaves with the caller that stopped waiting");
+        release
+            .send(())
+            .expect("the first job still holds the thread");
+        for job in jobs {
+            job.await
+                .expect("the fixture's job is joined")
+                .expect("the job completes");
+        }
+        assert_eq!(
+            read_if_free()
+                .await
+                .expect("a pool that finished its jobs has a free thread")
+                .expect("the pool is open"),
+            Some("read")
+        );
+    });
+}
+
+#[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
+#[test]
 fn embedded_node_io_uses_its_capacity_when_the_host_runtime_is_full() {
     use std::time::Duration;
 
@@ -2385,6 +2473,53 @@ async fn a_typed_append_tells_a_full_class_from_an_operation_limit() {
         })
     );
     assert_eq!(buffer.len(), 8192, "a refused append keeps nothing");
+}
+
+/// A long value is copied one cooperative unit at a time. The copy hands the worker back after each
+/// unit, so the other tasks of that worker run before the next one. A unit beyond the operation's
+/// limit ends the copy, and the units before it stay.
+#[nervix_primitives::test]
+async fn a_long_value_is_copied_in_units_and_the_worker_is_free_between_them() {
+    let executor = small_executor();
+    let unit = usize::try_from(COOPERATIVE_UNIT_BYTES).expect("one unit is addressable");
+    let length = unit * 2 + 1;
+    let mut value = Vec::with_capacity(length);
+    for place in 0..length {
+        value.push(u8::try_from(place % 251).expect("a remainder of 251 fits a byte"));
+    }
+    let reservation = executor
+        .try_reserve(DataKind::Completion, 4096)
+        .expect("the node's total is empty");
+    let limit = COOPERATIVE_UNIT_BYTES * 4;
+    let mut buffer = BudgetedBuffer::with_limit(reservation, limit);
+
+    let mut turns = 0;
+    {
+        let mut copying = std::pin::pin!(buffer.extend_in_units(&value));
+        std::future::poll_fn(|context| {
+            turns += 1;
+            copying.as_mut().poll(context)
+        })
+        .await
+        .expect("the node's total backs the whole value");
+    }
+    assert_eq!(
+        turns, 4,
+        "three units, and a free worker after each of them"
+    );
+    assert_eq!(buffer.len(), length);
+
+    let refusal = buffer
+        .extend_in_units(&value)
+        .await
+        .expect_err("the second unit of another copy crosses the operation limit");
+    let required = COOPERATIVE_UNIT_BYTES * 4 + 1;
+    assert_eq!(
+        refusal.current_context(),
+        &BufferGrowthError::LimitExceeded(BufferLimitExceeded { limit, required })
+    );
+    let (bytes, _charge) = buffer.into_parts();
+    assert_eq!(bytes, [&value[..], &value[..unit]].concat());
 }
 
 /// A writer that reserves room to grow into must not keep that room once it is done. A frame the
