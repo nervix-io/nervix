@@ -1428,6 +1428,9 @@ handoff from that run could not complete, since the run can neither drain nor ha
 and its hold would first wait, until the gate deadline, for work in motion to the run, which no
 answer ends. The leader starts no failover of a domain while a transaction or an alteration of that
 domain is under way, so the change delays the failover of its domain by its own commit.
+In a running domain, a model run that keeps the graph nodes, placement rules and unit topology
+also leaves a lost replica's replacement to failover. An unused schema can commit before failover
+replaces the lost copy. Listeners that run on every node still follow live membership.
 
 Every survivor applies the failover revision on its own, and a partitioned parametrizer promotes
 each unit's replica separately, so a relay unit and an attached consumer it routes to can continue
