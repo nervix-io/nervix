@@ -443,10 +443,12 @@ impl Runtime {
                 selected.map(|copy| copy.metadata.revision())
             )));
         }
-        Ok(selected.map(|stored| {
-            self.announce_stored_checkpoint(placement, stored.metadata.lsm);
-            crate::runtime::state_checkpoint_transfer::envelope_of(stored.metadata)
-        }))
+        let Some(stored) = selected else {
+            return Ok(None);
+        };
+        self.announce_stored_checkpoint(placement, stored.metadata.lsm);
+        let envelope = crate::runtime::state_checkpoint_transfer::envelope_of(stored.metadata);
+        Ok(Some(envelope))
     }
 
     /// Get the guest state a handoff carries for `placement` onto this node's store, and describe

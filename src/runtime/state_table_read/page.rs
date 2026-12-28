@@ -168,12 +168,14 @@ impl StateTableReply {
     /// A read holds its page, one working section and the encoded reply. The section limits
     /// cap the scratch independently of other reads and the node's memory classes.
     pub(crate) fn scratch_limit(executor: &Executor) -> u32 {
-        executor
+        let Some(bytes) = executor
             .limits()
             .snapshot_section_operation_bytes()
             .and_then(|bytes| bytes.checked_mul(2))
-            .and_then(|bytes| u32::try_from(bytes).ok())
-            .unwrap_or(u32::MAX)
+        else {
+            return u32::MAX;
+        };
+        u32::try_from(bytes).unwrap_or(u32::MAX)
     }
 
     /// What a page begins with room for: `rows` rows of at most `bytes` together, the rows a

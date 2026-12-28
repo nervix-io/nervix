@@ -305,14 +305,20 @@ impl DataSnapshot {
         }) {
             return 0;
         }
-        let data = self.limits.data.as_u64().saturating_sub(self.total_bytes);
-        let extra = kind.extra().map_or(0, |extra| {
+        let limit = self.limits.data.as_u64();
+        let data_held = self.total_bytes.min(limit);
+        let data = limit
+            .checked_sub(data_held)
+            .verified("the normal budget holds at most its limit");
+        let extra = if let Some(extra) = kind.extra() {
             self.limits
                 .extra(extra)
                 .as_u64()
                 .checked_sub(self.extra_used(extra))
                 .verified("a Data extra is granted only within its configured size")
-        });
+        } else {
+            0
+        };
         data.checked_add(extra)
             .verified("the executor validated Data and its extras")
     }

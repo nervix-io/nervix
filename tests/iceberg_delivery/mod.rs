@@ -26,10 +26,10 @@ use nervix_models::EmitterName;
 use nervix_primitives::time::{Instant, timeout};
 
 use super::{
-    DescribedRetry, ICEBERG_REST_ADDR, IcebergCatalogGate, ScenarioWorld, append_cucumber_log_line,
-    common::iceberg_catalog_gate::HeldCommitArrival, current_leader_node, docstring,
-    expand_placeholders, iceberg_row_matches_expected, iceberg_staging_files, iceberg_table_rows,
-    parse_duration_text, run_plexus_commands_on_node, rustfs_iceberg_table,
+    ICEBERG_REST_ADDR, IcebergCatalogGate, ScenarioWorld, append_cucumber_log_line,
+    common::iceberg_catalog_gate::HeldCommitArrival, docstring, expand_placeholders,
+    iceberg_row_matches_expected, iceberg_staging_files, iceberg_table_rows, parse_duration_text,
+    rustfs_iceberg_table,
 };
 
 /// The snapshot summary property that counts every row the table holds at that snapshot.

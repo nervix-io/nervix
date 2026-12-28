@@ -745,8 +745,8 @@ fn checkpoint_lengths(checkpoints: &[OwnershipHandoffCheckpoint]) -> OwnershipHa
 }
 
 fn layout_working_bytes(input: u64) -> OwnershipHandoffResult<u64> {
-    input
+    let bytes = input
         .checked_mul(3)
-        .map(|bytes| bytes.max(1))
-        .ok_or_else(|| refuse(IngestorUnitLayoutError::Bounds))
+        .ok_or_else(|| refuse(IngestorUnitLayoutError::Bounds))?;
+    Ok(bytes.max(1))
 }

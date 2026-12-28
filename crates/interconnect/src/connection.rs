@@ -2033,12 +2033,11 @@ impl TransportState {
         }
         let chunk = self.local_receive_bounds().bulk_chunk_bytes.get();
         let window = self.bulk_receive_window_bytes();
-        let working = window
-            .checked_add(chunk)
-            .and_then(|size| size.checked_add(buffer_bytes))
-            .ok_or_else(|| TransportError::BulkReceiveWindowRefused {
-                peer: node_id.clone(),
-            })?;
+        let too_large = || TransportError::BulkReceiveWindowRefused {
+            peer: node_id.clone(),
+        };
+        let receive = window.checked_add(chunk).ok_or_else(too_large)?;
+        let working = receive.checked_add(buffer_bytes).ok_or_else(too_large)?;
         let reservation = self
             .reserve_transfer_receive(node_id, deadline, working)
             .await?;

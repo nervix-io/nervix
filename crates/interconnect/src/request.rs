@@ -2024,7 +2024,8 @@ impl Transport {
                 }));
             }
         };
-        self.inner
+        let body = self
+            .inner
             .open_byte_stream(
                 node,
                 OutboundByteStreamRequest {
@@ -2038,8 +2039,10 @@ impl Transport {
                 },
             )
             .await
-            .map(|body| (body, buffer))
-            .map_err(|error| RequestError::one_way_stream_with_cause(error, node.clone(), M::NAME))
+            .map_err(|error| {
+                RequestError::one_way_stream_with_cause(error, node.clone(), M::NAME)
+            })?;
+        Ok((body, buffer))
     }
 
     /// Send one typed request that also ends at `deadline`, the deadline its caller names and says
