@@ -1,0 +1,16 @@
+# Added to the deployment of the stopped-owner scenario. A stopping node has ten minutes to move its
+# units by default, and a drain that never finishes uses all of them. This overlay gives every node 30
+# seconds, the least that leaves room for the default domain drain timeout and entity gate deadline.
+#
+# A drain that never finishes also commits one schedule revision after another, and every node logs
+# each one it publishes. A node's log keeps only its newest few megabytes, so these lines would push
+# out how the phases of its shutdown ended. The overlay leaves the lines of that one module out.
+x-short-shutdown: &short-shutdown
+  environment:
+    NERVIX_SHUTDOWN_TIMEOUT: 30s
+    RUST_LOG: nervix=info,nervix_server::application::runtime_admission=warn
+
+services:
+  nervix-1: *short-shutdown
+  nervix-2: *short-shutdown
+  nervix-3: *short-shutdown

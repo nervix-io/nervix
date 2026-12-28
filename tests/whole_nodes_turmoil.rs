@@ -15,6 +15,8 @@ mod credential_reload;
 mod guest_replica;
 #[path = "whole_nodes_turmoil/hostname_handover.rs"]
 mod hostname_handover;
+#[path = "whole_nodes_turmoil/memory_reading.rs"]
+mod memory_reading;
 #[path = "whole_nodes_turmoil/moved_read.rs"]
 mod moved_read;
 #[path = "common/node_detection.rs"]
@@ -77,7 +79,7 @@ use nervix_recovery::Discarded as _;
 use nervix_server::{
     ConfiguredFaultInjection, HeldDomainQuestion, LinkBreakRequest, OwnershipHandoffReleaseEvent,
     SchedulerMode,
-    application::{Application, NodeIdentity, NodeSettings, SimulationSeeds},
+    application::{Application, NodeDetection, NodeIdentity, NodeSettings, SimulationSeeds},
     capacity::{CapacitySettings, CpuDetection},
 };
 use rcgen::{
@@ -1093,6 +1095,24 @@ fn whole_nodes_end_a_called_off_delete_while_the_rows_owner_cannot_be_reached() 
     });
 }
 
+#[test]
+fn whole_nodes_never_show_a_memory_reading_for_another_run_of_its_node() {
+    Scenario {
+        name: "a memory reading is never shown for another run of the node that took it",
+        fault_plan: "crash a follower after it answered the leader's question about its memory, \
+                     while the leader still waits for the other follower and that follower still \
+                     waits for the crashed one, ask the nodes once more while it is away, restart \
+                     it, and require each answer to withhold the former run's reading and to say \
+                     why the new run has none",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::MemoryReading)
+    });
+}
+
 fn configuration(seed: u64) -> SimulationConfig {
     SimulationConfig {
         seed,
@@ -1160,6 +1180,7 @@ enum Check {
     Registry(RegistryFault),
     Handover(HandoverFault),
     ReplannedCommit,
+    MemoryReading,
 }
 
 /// How a follower that crashed catches up again while a read through it waits.
@@ -1521,7 +1542,8 @@ impl Fixture {
             | Check::ClockAttachment(_)
             | Check::Registry(_)
             | Check::Handover(_)
-            | Check::ReplannedCommit => run.simulate_with_control(setup, move |simulation| {
+            | Check::ReplannedCommit
+            | Check::MemoryReading => run.simulate_with_control(setup, move |simulation| {
                 if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
                     fault.apply(simulation, &controls);
                     applied
@@ -1695,10 +1717,12 @@ impl Fixture {
             )
             .assured("the long retry interval is a valid node capability");
         }
+        let host_memory = memory_reading::server_memory(&identity.temp_dir, first_start);
         Ok(Application::builder()
             .identity(identity)
-            .detection(node_detection::detection_double(&BTreeMap::new())?)
+            .detection(NodeDetection::Supplied(node_detection::cpu_only_host()?))
             .cpu_detection(CpuDetection::Resolved(NonZeroU64::new(2)))
+            .host_memory(host_memory)
             .fault_injection(fault)
             .settings(settings)
             .build())
@@ -1990,6 +2014,16 @@ async fn exercise(
                 faults,
                 pauses,
                 leader,
+            )
+            .await;
+        }
+        Check::MemoryReading => {
+            return memory_reading::memory_reading_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &pauses,
+                &leader,
             )
             .await;
         }

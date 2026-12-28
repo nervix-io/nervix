@@ -438,7 +438,8 @@ fn a_planned_move_of_a_reorderer_and_its_output_relay_delivers_due_rows_once(
         wait_processor_idle(&work).await;
 
         let last = NodeRef::new(ModelKind::Junction, named::<ModelName>("last"));
-        let coord = GateOperation::Coordination(CoordinationIdentity::new(cluster_node("node-1"), 1, 1));
+        let coord =
+            GateOperation::Coordination(CoordinationIdentity::new(cluster_node("node-1"), 1, 1));
         let targets = EntityGateTargets::Units(vec![
             NodeUnitRef::new(reorderer_node(), Unit::SINGLE),
             NodeUnitRef::new(last.clone(), Unit::SINGLE),
@@ -582,7 +583,8 @@ fn a_planned_move_of_a_correlator_and_its_timeout_relay_delivers_timed_out_rows_
         wait_processor_idle(&work).await;
 
         let after = NodeRef::new(ModelKind::Junction, named::<ModelName>("after_aside"));
-        let coord = GateOperation::Coordination(CoordinationIdentity::new(cluster_node("node-1"), 1, 2));
+        let coord =
+            GateOperation::Coordination(CoordinationIdentity::new(cluster_node("node-1"), 1, 2));
         let targets = EntityGateTargets::Units(vec![
             NodeUnitRef::new(correlator_node(), Unit::SINGLE),
             NodeUnitRef::new(after, Unit::SINGLE),
@@ -658,7 +660,8 @@ fn a_planned_move_error_arm_writing_into_a_held_relay_finishes_and_delivers_once
         let mut observed = result_services.add_local_runtime_consumer(AckMode::Attached);
 
         let last = NodeRef::new(ModelKind::Junction, named::<ModelName>("last"));
-        let coord = GateOperation::Coordination(CoordinationIdentity::new(cluster_node("node-1"), 1, 3));
+        let coord =
+            GateOperation::Coordination(CoordinationIdentity::new(cluster_node("node-1"), 1, 3));
         let targets = EntityGateTargets::Units(vec![
             NodeUnitRef::new(reorderer_node(), Unit::SINGLE),
             NodeUnitRef::new(last, Unit::SINGLE),
@@ -760,7 +763,8 @@ fn an_unrelated_planned_move_hold_does_not_arm_deferred_handoff_for_another_swap
         let installed = planned_move_reorderer_schedule(&domain, false);
         let runtime = node_running("node-1", &domain, installed).await;
 
-        let coord = GateOperation::Coordination(CoordinationIdentity::new(cluster_node("node-1"), 1, 4));
+        let coord =
+            GateOperation::Coordination(CoordinationIdentity::new(cluster_node("node-1"), 1, 4));
         let targets =
             EntityGateTargets::Units(vec![NodeUnitRef::new(reorderer_node(), Unit::SINGLE)]);
         runtime

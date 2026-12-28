@@ -107,6 +107,7 @@ mod materialized_row_boundaries;
 mod membership_limit;
 mod model_publication;
 mod move_end;
+mod node_memory_answer;
 mod node_record_announcement;
 mod orphaned_domain_pause;
 mod ownership_handoff_commit;

@@ -194,13 +194,16 @@ node_fault_kill_restart() {
 # Stops HOST with Pumba and a 720-second grace after the BEFORE hook and requires a completed
 # shutdown. When REPLACEMENTS_LIVE says every other node was a live replacement, the stopped node
 # must also have moved every unit to another node through the leader; a unit it did not move stays
-# saved on it and stops until it restarts, a cluster disruption, so it is a finding.
+# saved on it and stops until it restarts, a cluster disruption, so it is a finding. A caller that
+# judges itself how the node's moves ended passes ended as EVIDENCE: the node must then have gone
+# through its whole shutdown, but may report that its moves were disrupted.
 node_fault_stop_inject() {
     local case_dir="$1"
     local host="$2"
     local seconds="$3"
     local before_hook="$4"
     local replacements_live="$5"
+    local evidence="${6:-stopped}"
     failure_category=injection
     local container_id container_name
     container_id="$(owned_service_container "${host}")" || return 1
@@ -225,7 +228,7 @@ node_fault_stop_inject() {
     run_bounded 20 docker logs --since "${node_fault_since}" "${container_id}" \
         >"${case_dir}/shutdown.log" 2>&1
     trim_file "${case_dir}/shutdown.log" 2097152
-    "${script_dir}/verify-restart-evidence.sh" stopped "${run_id}" "${project_name}" \
+    "${script_dir}/verify-restart-evidence.sh" "${evidence}" "${run_id}" "${project_name}" \
         "${host}" "${image_id}" "${case_dir}/selected.json" "${case_dir}/stopped.json" \
         "${case_dir}/shutdown.log"
     grep -E 'shutdown (admission|save|move|terminal-teardown) phase finished' \

@@ -2,10 +2,11 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** CPU and memory overrides and detection, the CPU model and GPU detection, the node
-//!   detection timeout, and filesystem-volume capacity.
-//! - **Depends on.** The vocabulary's setting classes, the operating system's memory and
-//!   filesystem reports, and the maintained system-information and NVML crates.
+//! - **Owns.** CPU and memory overrides and detection, reading the memory figures of the server and
+//!   of the control groups around the process, the CPU model and GPU detection, the node detection
+//!   timeout, and filesystem-volume capacity.
+//! - **Depends on.** The vocabulary's setting classes and memory figures, the operating system's
+//!   memory and filesystem reports, and the maintained system-information and NVML crates.
 //! - **Must not know.** Command-line parsing, or what the node sizes or refuses with these values.
 
 #![cfg_attr(
@@ -24,11 +25,15 @@ use nervix_models::{NodeCapabilities, Setting, SettingDefinition};
 use thiserror::Error;
 use ubyte::ByteUnit;
 
+mod control_groups;
 mod hardware;
-#[cfg(target_os = "linux")]
-mod linux;
+mod host_memory;
 
-pub use self::hardware::{detect_cpu_model, detect_gpus};
+pub use self::{
+    control_groups::ControlGroupFiles,
+    hardware::{detect_cpu_model, detect_gpus},
+    host_memory::{HostMemory, HostMemorySource, HostRam, SuppliedHostMemory},
+};
 
 /// Why a memory limit an operator gives cannot be the node's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -47,15 +52,6 @@ pub enum CpuDetection {
     #[default]
     Pending,
     Resolved(Option<NonZeroU64>),
-}
-
-/// Whether the node detects its memory as it starts, or its composition root supplies what the
-/// platform reported.
-#[derive(Debug, Clone, Copy, Default)]
-pub enum MemoryDetection {
-    #[default]
-    Pending,
-    Resolved(DetectedMemory),
 }
 
 /// The parallel CPU capacity of this process, detected with its control-group quota by default.
@@ -186,12 +182,12 @@ impl CapacitySettings {
         }
     }
 
-    /// The memory this node may use: the operator's value, or what the operating system reports.
+    /// The memory this node may use: the operator's value, or the limit its server's figures give.
     /// A platform that reports nothing leaves the limit unknown.
-    pub fn effective_memory_limit(&self, detected: DetectedMemory) -> NodeMemory {
+    pub fn effective_memory_limit(&self, detected: &HostMemory) -> NodeMemory {
         match self.memory_limit() {
             Some(limit) => NodeMemory::Configured(limit),
-            None => match detected.limit {
+            None => match detected.limit() {
                 Some(limit) => NodeMemory::Detected(limit),
                 None => NodeMemory::Unknown,
             },
@@ -203,29 +199,6 @@ impl Default for CapacitySettings {
     fn default() -> Self {
         Self::resolve(None, None, None)
             .assured("absent capacity overrides are detected and the timeout has its default")
-    }
-}
-
-/// The memory limit the operating system reports for this process, if it reports one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DetectedMemory {
-    pub limit: Option<ByteUnit>,
-}
-
-impl DetectedMemory {
-    /// Reads the smallest of the control-group limits on this process's path and its physical
-    /// memory. It reads files the kernel serves, so the caller runs it as filesystem work.
-    pub fn detect() -> Self {
-        #[cfg(target_os = "linux")]
-        {
-            Self {
-                limit: linux::memory_limit(),
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Self { limit: None }
-        }
     }
 }
 
@@ -286,6 +259,8 @@ pub fn volume_capacity(directory: &Path) -> Result<ByteUnit, Report<VolumeCapaci
 
 #[cfg(test)]
 mod tests {
+    use nervix_models::Measured;
+
     use super::*;
 
     #[test]
@@ -309,21 +284,29 @@ mod tests {
 
     #[test]
     fn an_operator_limit_wins_over_the_detected_one_and_absence_detects() {
-        let detected = DetectedMemory {
-            limit: Some(ByteUnit::Gibibyte(8)),
+        let detected = HostMemory {
+            ram: HostRam {
+                total_bytes: NonZeroU64::new(ByteUnit::Gibibyte(8).as_u64()),
+                available_bytes: Measured::Value(0),
+            },
+            control_groups: Measured::Value(Vec::new()),
         };
         assert_eq!(
-            CapacitySettings::default().effective_memory_limit(detected),
+            CapacitySettings::default().effective_memory_limit(&detected),
             NodeMemory::Detected(ByteUnit::Gibibyte(8))
         );
         let configured = CapacitySettings::resolve(Some(ByteUnit::Gibibyte(2)), None, None)
             .expect("two GiB is a limit");
         assert_eq!(
-            configured.effective_memory_limit(detected),
+            configured.effective_memory_limit(&detected),
             NodeMemory::Configured(ByteUnit::Gibibyte(2))
         );
+        let unknown = HostMemory {
+            ram: HostRam::not_reported(),
+            control_groups: Measured::Value(Vec::new()),
+        };
         assert_eq!(
-            CapacitySettings::default().effective_memory_limit(DetectedMemory { limit: None }),
+            CapacitySettings::default().effective_memory_limit(&unknown),
             NodeMemory::Unknown
         );
         assert_eq!(NodeMemory::Unknown.limit(), None);
