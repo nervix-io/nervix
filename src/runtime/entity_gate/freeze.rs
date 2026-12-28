@@ -1,17 +1,21 @@
-//! Per-unit ownership-handoff freeze state and watches.
+//! The freeze of a unit for as long as planned moves copy its state.
 //!
 //! Layer: data plane.
-//! - **Owns.** Recording which moves freeze a unit, whether a move has copied its state, and
-//!   observing freeze changes without missing a wake.
-//! - **Depends on.** Gate operations, node quiesce counters, and runtime freeze registries.
-//! - **Must not know.** How moves are coordinated across nodes or how gates are held.
+//! - **Owns.** Which moves freeze a unit of this node, how far each has come with it, and the wait
+//!   for a change of that.
+//! - **Depends on.** The unit's retained slot, gate operations, and the count of the unit's work.
+//! - **Must not know.** Which gates a move holds, how its drain settles, or what a frozen unit does.
 
 #![cfg_attr(
     nervix_lint,
-    nervix::layer(data_plane, reason = "owns the data plane boundary declared above"),
+    nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
+)]
+#![cfg_attr(
+    nervix_lint,
     nervix::context(
         lifecycle,
-        reason = "entity registration and transaction engagement resolve retained freeze owners"
+        reason = "a planned move freezes a unit and lifts that freeze once, and a task resolves \
+                  the unit's retained slot as it starts"
     )
 )]
 
@@ -23,12 +27,31 @@ use super::*;
 /// that lands between a read and a registration wakes nothing: the waiter did not exist yet. A task
 /// that missed one keeps a stale freeze, and a stale freeze disables exactly the arms that would
 /// wake it again, so its force-flush obligation can outlive the handoff that raised it.
-/// Coordination owners mutate only on handoff engagement, copy and release. Tasks retain this slot.
+/// Coordination owners mutate only on handoff engagement, copy and release, and a unit around the
+/// hand-over of its branches. Tasks retain this slot.
 #[derive(Debug)]
 pub(in crate::runtime) struct OwnershipHandoffFreezeState {
+    pub(super) published: ArcSwap<OwnershipHandoffFreezes>,
+    pub(super) changed: Notify,
+}
+
+/// What moves did with a unit up to one moment.
+#[derive(Debug, Clone, Default)]
+pub(super) struct OwnershipHandoffFreezes {
     /// The moves that freeze the unit, each with how far it has come with it.
-    pub(super) published: ArcSwap<BTreeMap<GateOperation, FrozenUnit>>,
-    changed: Notify,
+    pub(super) moves: BTreeMap<GateOperation, FrozenUnit>,
+    /// How many moves began to freeze the unit so far. It never falls, so whoever reads it twice also
+    /// learns of a move that began and ended in between.
+    begun: u64,
+    /// How many hand-overs of the unit's branches run. Each began while its move froze the unit, and
+    /// the unit stays frozen until all of them ended, also when their moves are over before that.
+    pub(super) handing_over: usize,
+}
+
+impl OwnershipHandoffFreezes {
+    fn is_frozen(&self) -> bool {
+        !self.moves.is_empty() || self.handing_over > 0
+    }
 }
 
 /// How far a move has come with a unit it froze.
@@ -44,7 +67,7 @@ pub(super) enum FrozenUnit {
 impl Default for OwnershipHandoffFreezeState {
     fn default() -> Self {
         Self {
-            published: ArcSwap::from_pointee(BTreeMap::new()),
+            published: ArcSwap::from_pointee(OwnershipHandoffFreezes::default()),
             changed: Notify::new(),
         }
     }
@@ -63,18 +86,22 @@ impl OwnershipHandoffFreezeState {
     }
 
     pub(in crate::runtime) fn insert(&self, held_for: GateOperation) {
-        if self.published.load().contains_key(&held_for) {
+        if self.published.load().moves.contains_key(&held_for) {
             return;
         }
         let preceding = self.published.rcu(|current| {
-            if current.contains_key(&held_for) {
+            if current.moves.contains_key(&held_for) {
                 return current.clone();
             }
-            let mut moves = (**current).clone();
-            moves.insert(held_for.clone(), FrozenUnit::Drained);
-            StdArc::new(moves)
+            let mut freezes = (**current).clone();
+            freezes.moves.insert(held_for.clone(), FrozenUnit::Drained);
+            freezes.begun = freezes
+                .begun
+                .checked_add(1)
+                .assured("fewer than 2^64 moves ever begin to freeze a unit");
+            StdArc::new(freezes)
         });
-        if !preceding.contains_key(&held_for) {
+        if !preceding.moves.contains_key(&held_for) {
             self.changed.notify_waiters();
         }
     }
@@ -83,15 +110,17 @@ impl OwnershipHandoffFreezeState {
     /// whether the move still freezes the unit: one that ended has nothing to copy it for.
     #[must_use]
     pub(in crate::runtime) fn mark_copied(&self, held_for: &GateOperation) -> bool {
-        let preceding = self.published.rcu(|current| match current.get(held_for) {
-            Some(FrozenUnit::Drained) => {
-                let mut moves = (**current).clone();
-                moves.insert(held_for.clone(), FrozenUnit::Copied);
-                StdArc::new(moves)
-            }
-            Some(FrozenUnit::Copied) | None => current.clone(),
-        });
-        match preceding.get(held_for) {
+        let preceding = self
+            .published
+            .rcu(|current| match current.moves.get(held_for) {
+                Some(FrozenUnit::Drained) => {
+                    let mut freezes = (**current).clone();
+                    freezes.moves.insert(held_for.clone(), FrozenUnit::Copied);
+                    StdArc::new(freezes)
+                }
+                Some(FrozenUnit::Copied) | None => current.clone(),
+            });
+        match preceding.moves.get(held_for) {
             Some(FrozenUnit::Drained) => {
                 self.changed.notify_waiters();
                 true
@@ -102,34 +131,35 @@ impl OwnershipHandoffFreezeState {
     }
 
     pub(in crate::runtime) fn remove(&self, held_for: &GateOperation) {
-        if !self.published.load().contains_key(held_for) {
+        if !self.published.load().moves.contains_key(held_for) {
             return;
         }
         let preceding = self.published.rcu(|current| {
-            if !current.contains_key(held_for) {
+            if !current.moves.contains_key(held_for) {
                 return current.clone();
             }
-            let mut moves = (**current).clone();
-            moves.remove(held_for);
-            StdArc::new(moves)
+            let mut freezes = (**current).clone();
+            freezes.moves.remove(held_for);
+            StdArc::new(freezes)
         });
-        if preceding.contains_key(held_for) {
+        if preceding.moves.contains_key(held_for) {
             self.changed.notify_waiters();
         }
     }
 
     pub(in crate::runtime) fn is_frozen(&self) -> bool {
-        !self.published.load().is_empty()
+        self.published.load().is_frozen()
     }
 
     pub(in crate::runtime) fn contains(&self, held_for: &GateOperation) -> bool {
-        self.published.load().contains_key(held_for)
+        self.published.load().moves.contains_key(held_for)
     }
 
     /// Whether a move copied the unit's state for its next owner and has not ended.
     pub(in crate::runtime) fn is_copied(&self) -> bool {
         self.published
             .load()
+            .moves
             .values()
             .any(|unit| *unit == FrozenUnit::Copied)
     }
@@ -137,12 +167,13 @@ impl OwnershipHandoffFreezeState {
 
 #[derive(Clone)]
 pub(in crate::runtime) struct OwnershipHandoffFreezeWatch {
-    state: Arc<OwnershipHandoffFreezeState>,
+    pub(super) state: Arc<OwnershipHandoffFreezeState>,
 }
 
 /// One observation of an entity's ownership-handoff freeze, with the wait that outlives it.
 pub(in crate::runtime) struct OwnershipHandoffFreeze<'watch> {
     frozen: bool,
+    begun: u64,
     changed: nervix_primitives::sync::futures::Notified<'watch>,
 }
 
@@ -191,8 +222,12 @@ impl OwnershipHandoffFreezeWatch {
     /// One observation of the entity's freeze, with its wait registered before the read.
     pub(in crate::runtime) fn observe(&self) -> OwnershipHandoffFreeze<'_> {
         let changed = self.state.changed.notified();
-        let frozen = self.state.is_frozen();
-        OwnershipHandoffFreeze { frozen, changed }
+        let freezes = self.state.published.load();
+        OwnershipHandoffFreeze {
+            frozen: freezes.is_frozen(),
+            begun: freezes.begun,
+            changed,
+        }
     }
 
     /// Waits until the unit is not frozen.
@@ -211,6 +246,12 @@ impl OwnershipHandoffFreezeWatch {
 impl<'watch> OwnershipHandoffFreeze<'watch> {
     pub(in crate::runtime) fn is_frozen(&self) -> bool {
         self.frozen
+    }
+
+    /// How many moves had begun to freeze the unit by the time of this observation, whether they
+    /// still do or not.
+    pub(in crate::runtime) fn begun(&self) -> u64 {
+        self.begun
     }
 
     /// The wait for the next freeze change, registered before the freeze above was read.

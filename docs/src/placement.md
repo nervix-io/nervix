@@ -257,6 +257,14 @@ not migrate those ingestors. `HTTP ENDPOINT`, `WEBSOCKETS ENDPOINT`, and `SYSLOG
 ingestors are the only ingestors that instead follow live cluster membership, because their server
 listeners execute on every cluster node.
 
+A runtime node that has fewer replicas than `RUNTIME_STATE_REPLICA_COUNT` asks for gets the missing
+ones as soon as cluster nodes can take them. It can lack them because too few eligible cluster
+nodes were live when it was created or when it lost a replica, or because the parameter was raised
+since. Once a cluster node joins, returns or is uncordoned, the next schedule recomputation assigns
+the missing replicas beside the primary and the replicas the runtime node has. The change is
+`DYNAMIC`: the runtime node does not move, stop or restart. Lowering the parameter takes no replica
+away from a runtime node that stays where it is.
+
 When a new `REQUIRE COLOCATION` relationship becomes effective, Nervix consolidates the complete
 colocation group onto one eligible cluster node. Existing assignments are preserved only when
 they satisfy the hard requirement. On a running domain, Nervix plans every relocation before

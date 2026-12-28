@@ -1,0 +1,78 @@
+//! Schedule fingerprints that fence ownership handoff and forced recovery preparations.
+//!
+//! Layer: control plane.
+//!
+//! - **Owns.** Computing the base and target ownership fingerprints for every unit a planned
+//!   handoff or forced recovery moves or reads.
+//! - **Depends on.** The registry's `OwnershipFingerprints` and the parent module's move layout
+//!   types.
+//! - **Must not know.** How preparations are sent over the interconnect or committed.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(
+        control_plane,
+        reason = "owns the control plane boundary declared above"
+    )
+)]
+
+use super::*;
+
+pub(super) fn ownership_fingerprints(
+    scheduled: &ScheduledDomain,
+) -> OwnershipHandoffResult<OwnershipFingerprints<'_>> {
+    OwnershipFingerprints::of(scheduled)
+        .map_err(|error| OwnershipHandoffError::schedule(format!("{error:#}")))
+}
+
+/// What the preparation of one unit is fenced by: the unit's ownership before its move commits and
+/// after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct UnitHandoffFingerprints {
+    pub(super) base: [u8; 32],
+    pub(super) target: [u8; 32],
+}
+
+/// What the preparation of every unit a handoff moves or reads is fenced by.
+#[derive(Debug, Clone)]
+pub(super) struct HandoffFingerprints {
+    units: BTreeMap<NodeUnitRef, UnitHandoffFingerprints>,
+}
+
+impl HandoffFingerprints {
+    pub(super) fn for_forced_recovery(
+        current: &ScheduledDomain,
+        planned: &ScheduledDomain,
+        moves: &[PlannedOwnershipMove],
+    ) -> OwnershipHandoffResult<Self> {
+        let current = ownership_fingerprints(current)?;
+        let planned = ownership_fingerprints(planned)?;
+        let mut units = BTreeMap::new();
+        for moved in moves {
+            let mut read = vec![NodeUnitRef::new(moved.entity.clone(), moved.unit)];
+            match &moved.input {
+                PlannedOwnershipInput::Unit => {}
+                PlannedOwnershipInput::IngestorUnits(layout) => {
+                    for (unit, _) in &layout.sources {
+                        read.push(NodeUnitRef::new(moved.entity.clone(), *unit));
+                    }
+                }
+            }
+            for unit in read {
+                let fingerprints = UnitHandoffFingerprints {
+                    base: current.forced_recovery_base(&unit),
+                    target: planned.target(&unit),
+                };
+                units.insert(unit, fingerprints);
+            }
+        }
+        Ok(Self { units })
+    }
+
+    pub(super) fn of_unit(&self, entity: &NodeRef, unit: Unit) -> UnitHandoffFingerprints {
+        *self
+            .units
+            .get(&NodeUnitRef::new(entity.clone(), unit))
+            .verified("a handoff fingerprints every unit its moves name before it prepares any")
+    }
+}

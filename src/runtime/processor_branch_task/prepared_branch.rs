@@ -60,7 +60,6 @@ impl ProcessorBranchLifetime {
         }
     }
 }
-
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -232,7 +231,11 @@ impl PreparedProcessorBranch {
         let (command_tx, command_rx) = mpsc::channel(PROCESSOR_HANDOFF_CAPACITY);
         let (snapshot_shutdown_tx, _) = watch::channel(false);
         let spawned = match branch.processors.get(&processor) {
-            Some(node) => node.spawn_snapshot_task(&context.runtime_handle, &snapshot_shutdown_tx),
+            Some(node) => node.spawn_snapshot_task(
+                &context.runtime_handle,
+                &snapshot_shutdown_tx,
+                &context.saves,
+            ),
             None => SpawnedSnapshotTask {
                 task: None,
                 requests: None,

@@ -50,6 +50,7 @@ mod capability_publication;
 mod client_endpoints;
 mod client_producer_rows;
 pub mod domain_stop;
+pub mod domain_sync;
 pub mod entity_drop;
 mod relay_message_span;
 mod relay_parts_memory;
@@ -1152,6 +1153,11 @@ pub enum DrainWatch {
     /// Settles once the node carried out one step of the rehearsal of a failed partition topology
     /// publication, while its ingestors kept running.
     PublicationRehearsal(publication_rehearsal::PublicationRehearsalRequest),
+    /// Stands: how far the node is with saving a unit it owns and having the unit's replicas copy
+    /// it. It settles only when the node can no longer answer for the unit.
+    UnitSync(domain_sync::UnitSyncRequest),
+    /// Stands: whether the node's copy of a unit has reached what the unit's owner saved.
+    UnitCopy(domain_sync::UnitCopyRequest),
 }
 
 /// What a drain question names beside its own identity: the operation a hold is kept for, or the
@@ -1178,7 +1184,9 @@ impl DrainWatch {
             | Self::StopReport(_)
             | Self::PartitionTransition(_)
             | Self::RecordDelivery(_)
-            | Self::PublicationRehearsal(_) => None,
+            | Self::PublicationRehearsal(_)
+            | Self::UnitSync(_)
+            | Self::UnitCopy(_) => None,
         }
     }
 
@@ -1194,6 +1202,8 @@ impl DrainWatch {
             Self::RecordDelivery(request) => &request.coordination,
             Self::StateChange(request) => &request.coordination,
             Self::PublicationRehearsal(request) => &request.coordination,
+            Self::UnitSync(request) => &request.coordination,
+            Self::UnitCopy(request) => &request.coordination,
         }
     }
 
@@ -1209,6 +1219,8 @@ impl DrainWatch {
             Self::RecordDelivery(request) => &request.domain,
             Self::StateChange(request) => &request.domain,
             Self::PublicationRehearsal(request) => &request.domain,
+            Self::UnitSync(request) => &request.domain,
+            Self::UnitCopy(request) => &request.domain,
         }
     }
 }
@@ -1233,6 +1245,8 @@ pub enum DrainStatus {
     StateChange(state_change::StateChangeRunAnswer),
     /// The node carried out the step it was asked for.
     PublicationRehearsal,
+    UnitSync(domain_sync::UnitSyncStatus),
+    UnitCopy(domain_sync::UnitCopyStatus),
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
