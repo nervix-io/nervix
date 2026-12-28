@@ -162,6 +162,10 @@ impl Runtime {
                     false
                 }
             };
+            // What the owner told this node while the other service was in this one's place can be
+            // missing here. What a unit needed meanwhile, and what a statement had the owner
+            // confirm, was about that other one's table.
+            service.need_answer();
             service.resume(replaced);
             self.install_partition_service(&service);
             if was_staged {

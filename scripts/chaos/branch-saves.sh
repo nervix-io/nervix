@@ -22,7 +22,7 @@
 #   branch_saves_group         the consumer group of its acknowledged Kafka source
 #   branch_saves_input_topic   the topic that source reads
 #   branch_saves_output_topic  the topic its window's results go to
-#   branch_saves_window        its window processor
+#   branch_saves_window        its window processor, or nothing where its graph has none
 #   branch_saves_parametrizer  its parametrizer
 #
 # A scenario that runs on the graph and the records of another one also assigns branch_saves_graph,
@@ -78,8 +78,10 @@ branch_saves_install() {
     branch_saves_cli "$(<"${artifact_dir}/fixtures/${graph}")" \
         >"${case_dir}/configure-plexus.txt" 2>&1
     branch_saves_cli 'START;' >"${case_dir}/start.txt" 2>&1
-    branch_saves_cli "DESCRIBE WINDOW PROCESSOR ${branch_saves_window};" >"${case_dir}/window.txt" 2>&1 \
-        || recovery_fail product "the window could not be described; see ${branch_saves_scenario}/window.txt"
+    if [[ -n "${branch_saves_window}" ]]; then
+        branch_saves_cli "DESCRIBE WINDOW PROCESSOR ${branch_saves_window};" >"${case_dir}/window.txt" 2>&1 \
+            || recovery_fail product "the window could not be described; see ${branch_saves_scenario}/window.txt"
+    fi
 }
 
 # Writes the records of STEP to FILE, from the scenario's record generator.
@@ -205,13 +207,16 @@ branch_saves_relocate() {
         || recovery_fail product "the RELOCATE of ${nodes} was refused; see ${branch_saves_scenario}/${step}.txt"
 }
 
-# Keeps what the window holds for each branch, and the branches the parametrizer lists, as LABEL.
-# The observation is evidence for the verdict's reader and never judged: a refused read is kept too.
+# Keeps what the window, where there is one, holds for each branch, and the branches the parametrizer
+# lists, as LABEL. The observation is evidence for the verdict's reader and never judged: a refused
+# read is kept too.
 branch_saves_observe() {
     local case_dir="$1"
     local label="$2"
-    branch_saves_cli "SHOW WINDOW PROCESSOR ${branch_saves_window} STATE rows LIMIT 100 FORMAT JSON;" \
-        >"${case_dir}/window-state-${label}.txt" 2>&1 || true
+    if [[ -n "${branch_saves_window}" ]]; then
+        branch_saves_cli "SHOW WINDOW PROCESSOR ${branch_saves_window} STATE rows LIMIT 100 FORMAT JSON;" \
+            >"${case_dir}/window-state-${label}.txt" 2>&1 || true
+    fi
     branch_saves_cli "DESCRIBE PARAMETRIZER ${branch_saves_parametrizer};" \
         >"${case_dir}/parametrizer-${label}.txt" 2>&1 || true
 }

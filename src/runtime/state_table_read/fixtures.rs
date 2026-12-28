@@ -317,6 +317,12 @@ impl TableNode {
         )
     }
 
+    /// The parametrizer whose partitions list the node's branches.
+    #[cfg(feature = "shuttle")]
+    pub(in crate::runtime) fn parametrizer(&self) -> nervix_models::ParametrizerName {
+        named(PARAMETRIZER)
+    }
+
     /// Has a unit of this node restore branches of partition `unit`. The table of the node may lack
     /// one of them, so the unit needs the owner's word about it. It ends before it asked for that.
     pub(in crate::runtime) fn restore_branches_of(&self, unit: Unit) {
@@ -407,7 +413,7 @@ impl TableNode {
             commands,
             reads: unit_reads,
             restore: restored,
-            change_turn: crate::runtime::state_change::ChangeTurn::default(),
+            change_turn: crate::runtime::state_change::ChangeTurn::of_new_task(),
             claim_turn: crate::runtime::partition_holdings::ClaimStepTurn::default(),
             course,
             tenure,
