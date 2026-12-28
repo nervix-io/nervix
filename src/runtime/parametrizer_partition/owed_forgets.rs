@@ -157,7 +157,11 @@ impl ParametrizerPartitionService {
     /// ended before publishing the signal can also be taken and reported by maintenance.
     pub(super) fn take_completed_forget(&self) -> Option<ForgetRequest> {
         let completed = self.forget_finished.borrow().clone();
-        let mut pending = self.forget_request.lock();
+        let mut pending = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one maintenance wake takes the partition's completed forget worker",
+            self.forget_request.lock(),
+        );
         let request = pending.as_ref()?;
         let signaled = match completed.as_ref() {
             Some(identity) => Arc::ptr_eq(&request.identity, identity),
@@ -253,7 +257,11 @@ impl Runtime {
         owed: &Arc<OwedForget>,
         origin: ForgetOrigin,
     ) {
-        let mut request = service.forget_request.lock();
+        let mut request = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one partition maintenance pass starts at most one forget worker",
+            service.forget_request.lock(),
+        );
         if request.is_some() {
             return;
         }
@@ -267,9 +275,12 @@ impl Runtime {
         let finished = service.forget_finished.clone();
         let worker_identity = identity.clone();
         let task = nervix_primitives::task::spawn(async move {
-            let result = runtime
-                .forget_claimed_partition_key(&subject, generation, &key, &owed)
-                .await;
+            let result = nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "one worker forgets one moved key after the claimant and its replicas save it",
+                runtime.forget_claimed_partition_key(&subject, generation, &key, &owed),
+            )
+            .await;
             let outcome = match result {
                 Ok(outcome) => outcome,
                 Err(error) => {

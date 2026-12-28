@@ -637,7 +637,12 @@ impl Runtime {
                             return;
                         }
                         let next = {
-                            let installed = service.owner.lock().await;
+                            let installed = nervix_primitives::expect_lint!(
+                                nervix::sync_acquisition,
+                                "one completed forget reads the partition owner to choose the \
+                                 next owed key",
+                                service.owner.lock().await,
+                            );
                             let Some(owner) = installed.as_ref() else {
                                 return;
                             };
@@ -662,7 +667,12 @@ impl Runtime {
                         // A replica or capture can hold back this key without holding back the
                         // others. The next maintenance tick starts at the first key again.
                         let next = {
-                            let installed = service.owner.lock().await;
+                            let installed = nervix_primitives::expect_lint!(
+                                nervix::sync_acquisition,
+                                "one withheld forget reads the partition owner to choose the next \
+                                 owed key",
+                                service.owner.lock().await,
+                            );
                             let Some(owner) = installed.as_ref() else {
                                 return;
                             };
