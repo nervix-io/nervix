@@ -330,14 +330,12 @@ impl WindowGenerations {
         Self {
             input: MaterializedGeneration::new(
                 revision,
-                0,
                 branch_generation,
                 input_schema,
                 input_records,
             ),
             arguments: MaterializedGeneration::new(
                 revision,
-                0,
                 branch_generation,
                 argument_schema,
                 argument_records,

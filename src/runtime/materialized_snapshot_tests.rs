@@ -45,7 +45,7 @@ async fn sealed_payload(
         SnapshotStagingLimits::default(),
     );
     let schema = records[0].row.arrow_schema();
-    let sealed = MaterializedGeneration::new(7, 3, 5, schema.clone(), records)
+    let sealed = MaterializedGeneration::new(7, 5, schema.clone(), records)
         .seal(executor, &staging)
         .await
         .assured("the bounded generation seals");
@@ -169,7 +169,6 @@ async fn an_open_waits_for_state_read_room_while_it_holds_no_bulk_charge() {
             .assured("the sealed container frames its header");
     let metadata_bytes = SealedSnapshotHeader {
         revision: summary.revision,
-        fence: summary.fence,
         branch_generation: summary.branch_generation,
         records: summary.records,
         groups: summary.groups,
@@ -275,7 +274,7 @@ async fn a_container_in_memory_declares_what_its_opening_keeps() {
         });
     }
     let schema = records[0].row.arrow_schema();
-    let container = MaterializedGeneration::new(7, 3, 5, StdArc::clone(&schema), records)
+    let container = MaterializedGeneration::new(7, 5, StdArc::clone(&schema), records)
         .encode_resident_container(&executor)
         .await
         .assured("a bounded generation encodes");
@@ -315,7 +314,6 @@ async fn snapshot_decoder_refuses_bulk_wait_while_retaining_its_metadata_input()
     let executor = Executor::new(config).assured("the default executor is valid");
     let expected = SealedSnapshotHeader {
         revision: 7,
-        fence: 9,
         branch_generation: 11,
         records: 0,
         groups: 0,
@@ -470,7 +468,6 @@ fn bolero_materialized_archive_columns_preserve_the_exact_schema_and_rows() {
             let generation = MaterializedGeneration::new(
                 arbitrary.entropy().any_u64(),
                 arbitrary.entropy().any_u64(),
-                arbitrary.entropy().any_u64(),
                 batch.schema(),
                 records,
             );
@@ -482,7 +479,6 @@ fn bolero_materialized_archive_columns_preserve_the_exact_schema_and_rows() {
                     arbitrary.entropy().byte()
                 })),
                 revision: generation.revision(),
-                fence: generation.fence(),
                 branch_generation: generation.branch_generation(),
                 record_count: 2,
                 groups: 1,
@@ -535,7 +531,6 @@ fn bolero_materialized_archive_columns_preserve_the_exact_schema_and_rows() {
                 );
                 let mut bytes = materialized_container_header(
                     descriptor.revision,
-                    descriptor.fence,
                     descriptor.branch_generation,
                     descriptor.record_count,
                     descriptor.groups,
@@ -572,7 +567,6 @@ fn bolero_materialized_archive_columns_preserve_the_exact_schema_and_rows() {
                     archived.summary(),
                     SealedSnapshotSummary {
                         revision: descriptor.revision,
-                        fence: descriptor.fence,
                         branch_generation: descriptor.branch_generation,
                         records: descriptor.record_count,
                         groups: descriptor.groups,
@@ -611,17 +605,30 @@ fn bolero_materialized_archive_columns_preserve_the_exact_schema_and_rows() {
                 .await
                 .assured("native generation opens");
                 assert_eq!(
-                    (
-                        restored.revision,
-                        restored.fence,
-                        restored.branch_generation
-                    ),
-                    (
-                        descriptor.revision,
-                        descriptor.fence,
-                        descriptor.branch_generation
-                    )
+                    (restored.revision, restored.branch_generation),
+                    (descriptor.revision, descriptor.branch_generation)
                 );
+                // A node that keeps a copy for another one saves it from the rows it restored. Its
+                // bytes are the ones it was given, so all the copies of one revision agree.
+                let kept = MaterializedGeneration::new(
+                    restored.revision,
+                    restored.branch_generation,
+                    batch.schema(),
+                    restored
+                        .records
+                        .iter()
+                        .map(|record| MaterializedGenerationRecord {
+                            _identity: None,
+                            branch: record.branch.clone(),
+                            row: record.row.clone(),
+                            standing: record.standing,
+                        })
+                        .collect(),
+                )
+                .encode_resident_container(&executor)
+                .await
+                .assured("a restored generation encodes");
+                assert_eq!(kept.as_ref(), bytes.as_slice());
                 assert_eq!(restored.records.len(), generation.records().len());
                 for (expected, actual) in generation.records().iter().zip(restored.records) {
                     assert_eq!(actual.branch, expected.branch);
@@ -701,7 +708,7 @@ fn wide_generation() -> MaterializedGeneration {
         })
         .collect::<Vec<_>>();
     let schema = records[0].row.arrow_schema();
-    MaterializedGeneration::new(7, 3, 5, schema, records)
+    MaterializedGeneration::new(7, 5, schema, records)
 }
 
 #[nervix_primitives::test]
@@ -719,7 +726,6 @@ async fn a_sealed_container_preserves_the_generation_and_validates_its_frames() 
     let branch = Some(tenant_branch("alpha"));
     let sealed = MaterializedGeneration::new(
         7,
-        3,
         5,
         schema.clone(),
         vec![MaterializedGenerationRecord {
@@ -747,7 +753,6 @@ async fn a_sealed_container_preserves_the_generation_and_validates_its_frames() 
         summary,
         SealedSnapshotSummary {
             revision: 7,
-            fence: 3,
             branch_generation: 5,
             records: 1,
             groups: 1,
@@ -861,7 +866,7 @@ async fn current_materialized_containers_validate_counts_keys_and_full_consumpti
         (3, 1, vec![alpha.clone(), beta.clone()], false, "describes"),
         (2, 1, vec![alpha, beta], true, "trailing"),
     ] {
-        let mut bytes = materialized_container_header(7, 3, 5, records, groups)
+        let mut bytes = materialized_container_header(7, 5, records, groups)
             .assured("a current header encodes");
         if !keys.is_empty() {
             bytes.extend(
@@ -893,7 +898,7 @@ async fn current_materialized_containers_validate_counts_keys_and_full_consumpti
         assert!(format!("{error:?}").contains(reason), "{error:?}");
     }
     let empty =
-        materialized_container_header(0, 0, 0, 0, 0).assured("an empty current generation encodes");
+        materialized_container_header(0, 0, 0, 0).assured("an empty current generation encodes");
     let restored = RestoredMaterializedSnapshot::open_relay(
         &executor,
         &schema,
@@ -966,7 +971,6 @@ async fn a_snapshot_larger_than_the_transfer_budget_moves_through_bounded_chunks
             .assured("a staged snapshot opens one bounded section at a time");
 
     assert_eq!(restored.revision, 7);
-    assert_eq!(restored.fence, 3);
     assert_eq!(restored.branch_generation, 5);
     assert_eq!(restored.records.len(), RECORDS);
     for (index, record) in restored.records.iter().enumerate() {
@@ -1137,7 +1141,7 @@ async fn opening_a_container_takes_less_than_four_times_its_bytes() {
         standing: Default::default(),
     }];
     let schema = records[0].row.arrow_schema();
-    let container = MaterializedGeneration::new(7, 3, 5, StdArc::clone(&schema), records)
+    let container = MaterializedGeneration::new(7, 5, StdArc::clone(&schema), records)
         .encode_resident_container(&executor)
         .await
         .assured("one record of a mebibyte encodes");
@@ -1156,7 +1160,7 @@ async fn opening_a_one_record_container_takes_less_than_one_identity_record_boun
     let executor = Executor::new(ExecutionConfig::default()).assured("default bounds are valid");
     let records = indexed_records(1, |_| "north".to_string());
     let schema = records[0].row.arrow_schema();
-    let container = MaterializedGeneration::new(7, 3, 5, StdArc::clone(&schema), records)
+    let container = MaterializedGeneration::new(7, 5, StdArc::clone(&schema), records)
         .encode_resident_container(&executor)
         .await
         .assured("one small record encodes");
@@ -1192,7 +1196,7 @@ mod shuttle_checks {
                 Executor::new(ExecutionConfig::default()).assured("default bounds are valid");
             let records = indexed_records(2, |index| format!("tenant-{index}"));
             let schema = records[0].row.arrow_schema();
-            let container = MaterializedGeneration::new(7, 3, 5, schema.clone(), records)
+            let container = MaterializedGeneration::new(7, 5, schema.clone(), records)
                 .encode_resident_container(&executor)
                 .await
                 .assured("a bounded generation encodes");

@@ -238,7 +238,6 @@ impl Runtime {
                 digest: descriptor.digest,
                 lineage: descriptor.lineage,
                 revision: descriptor.revision,
-                fence: descriptor.fence,
                 branch_generation: descriptor.branch_generation,
             })),
             Ok(None) => Ok(DescribedStateSnapshot::Current),

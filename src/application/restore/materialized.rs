@@ -220,12 +220,9 @@ async fn prepare_materialized_checkpoint<O: CheckpointOutputs>(
         .open(expected_length(*groups))
         .await
         .change_context(MaterializedRestoreError::Storage)?;
-    // The archived fence describes its source process. The restored assignment establishes its
-    // own authority; source fence numbers cannot authorize or block a different cluster.
     let mut container = SealedContainer::start(
         &mut output,
         descriptor.revision,
-        0,
         descriptor.branch_generation,
     )
     .change_context(MaterializedRestoreError::Encoding)?;
@@ -774,13 +771,10 @@ async fn prepare_regrouped_materialized_checkpoint<O: CheckpointOutputs>(
                         .open(conversion.expected_length())
                         .await
                         .change_context(MaterializedRestoreError::Storage)?;
-                    // The archived fences describe their source process; the restored assignment
-                    // establishes its own authority.
                     let newest = conversion.newest();
                     let container = SealedContainer::start(
                         &mut output,
                         newest.revision,
-                        0,
                         newest.branch_generation,
                     )
                     .change_context(MaterializedRestoreError::Encoding)?;

@@ -19,7 +19,7 @@ use crate::{
     runtime::{
         CopySelection, PersistedRuntimeStateEntry, RestoreStagingMaxBytes, RetainedStateOpening,
         RuntimeState, RuntimeStateStore,
-        materialized_snapshot::{LaidOutGeneration, SealedSource, inspect_sealed_container},
+        materialized_snapshot::{LaidOutGeneration, SealedSource},
         snapshot_staging::{SnapshotStaging, StagedSnapshotWriter},
     },
     runtime_schema::{RuntimeRecordMetadata, RuntimeValue, compile_schema},
@@ -369,7 +369,7 @@ async fn each_materialized_relay_installs_its_branch_owner_in_the_same_routing_e
 }
 
 #[nervix_primitives::test]
-async fn rebinding_reseals_the_current_revision_under_its_current_fence() {
+async fn a_rebinding_keeps_the_sealed_bytes_of_the_current_revision() {
     let executor = Executor::new(nervix_execution::ExecutionConfig::default())
         .assured("valid executor budgets");
     let runtime = super::super::Runtime::new();
@@ -402,12 +402,22 @@ async fn rebinding_reseals_the_current_revision_under_its_current_fence() {
         .await
         .assured("seal succeeds")
         .assured("one revision exists");
-    assert_eq!(current.descriptor.revision, sealed.descriptor.revision);
-    assert!(
-        current.descriptor.fence > sealed.descriptor.fence,
-        "a cached snapshot must describe the current assignment"
+    assert_eq!(
+        current.descriptor, sealed.descriptor,
+        "the retained copy of a revision answers under every assignment"
     );
-    assert_eq!(current.descriptor.fence, successor.read().capture().fence());
+    let mut sealed_again = successor
+        .read()
+        .capture()
+        .seal(&executor, &runtime.inner.snapshot_staging)
+        .await
+        .assured("the successor's own capture seals");
+    // Sealing a capture leaves naming the owner's history to its caller.
+    sealed_again.descriptor.lineage = sealed.descriptor.lineage;
+    assert_eq!(
+        sealed_again.descriptor, sealed.descriptor,
+        "a sealed copy says nothing about the assignment it was captured under"
+    );
     successor
         .update_last_by_timestamp(&None, row(3, 3, 3))
         .assured("successor originates");
@@ -496,17 +506,13 @@ impl SavingNode {
             .assured("the store holds a copy")
     }
 
-    /// Saves what `relay` holds, and returns the fence the stored copy was captured under.
-    async fn save_and_read_fence(
+    /// Saves what `relay` holds, and returns the stored payload bytes.
+    async fn save_payload(
         &self,
         relay: &MaterializedRelayStateRead,
         when: CopySelection,
-    ) -> u64 {
-        let stored = self.save(relay, when).await;
-        let header_limit = self.executor.limits().snapshot_header_bytes.as_u64();
-        inspect_sealed_container(&stored.payload, header_limit)
-            .assured("the stored copy is a whole container")
-            .fence
+    ) -> Vec<u8> {
+        self.save(relay, when).await.payload
     }
 }
 
@@ -607,30 +613,29 @@ async fn rows_described_without_a_file_are_kept_until_newer_ones_are_saved() {
     );
 }
 
-/// A stored copy names the assignment its rows were captured under, and the next owner of a moved
-/// relay refuses the copy of an earlier one. A move's save therefore replaces the copy of the same
-/// revision, which a periodic save keeps.
+/// A move's save replaces an existing copy of the same revision, which a periodic save keeps.
 #[nervix_primitives::test]
 async fn a_moves_save_replaces_the_copy_of_an_earlier_assignment() {
     for full in [false, true] {
         let node = SavingNode::with_mebibytes(1);
         let _held = if full { Some(node.fill().await) } else { None };
         let first = relay_of_one_row(1);
-        let saved = node
-            .save_and_read_fence(first.read(), CopySelection::Newer)
-            .await;
-        let successor = owner(&first.read().state);
-        let current = successor.read().capture().fence();
-        assert!(current > saved, "a new assignment has a newer fence");
+        let saved = node.save_payload(first.read(), CopySelection::Newer).await;
+        let successor = relay_of_one_row(2);
+        assert_eq!(
+            successor.read().current_lsm(),
+            first.read().current_lsm(),
+            "both relays are at the same revision"
+        );
 
         let kept = node
-            .save_and_read_fence(successor.read(), CopySelection::Newer)
+            .save_payload(successor.read(), CopySelection::Newer)
             .await;
         assert_eq!(kept, saved, "a periodic save keeps the copy it finds");
         let moved = node
-            .save_and_read_fence(successor.read(), CopySelection::NotOlder)
+            .save_payload(successor.read(), CopySelection::NotOlder)
             .await;
-        assert_eq!(moved, current, "a move's save names the current assignment");
+        assert_ne!(moved, saved, "a move's save replaces a same-revision copy");
     }
 }
 
@@ -640,11 +645,13 @@ async fn a_moves_save_replaces_the_copy_of_an_earlier_assignment() {
 async fn rows_of_an_ended_assignment_are_not_saved() {
     let node = SavingNode::with_mebibytes(1);
     let relay = relay_of_one_row(1);
+    let assignment = relay.read().state.assignment.current_binding();
     let rows = LaidOutGeneration::of(relay.read().capture(), &node.executor)
         .assured("one row is laid out");
     let _successor = owner(&relay.read().state);
     let owned = OwnedRows {
         relay: relay.read(),
+        assignment,
         rows: &rows,
     };
     let refused = RuntimeStateStore::save_in_chunks(
@@ -836,7 +843,6 @@ fn bolero_materialized_sequences_preserve_selection_lifetimes_and_complete_snaps
                     .block_on(captured.seal(&executor, &snapshot_runtime.inner.snapshot_staging))
                     .assured("a current generation seals");
                 assert_eq!(sealed.descriptor.revision, captured.revision());
-                assert_eq!(sealed.descriptor.fence, captured.fence());
                 assert_eq!(sealed.descriptor.branch_generation, branch_generation);
                 let measured = runtime
                     .block_on(async {
@@ -862,7 +868,6 @@ fn bolero_materialized_sequences_preserve_selection_lifetimes_and_complete_snaps
                     })
                     .assured("a sealed generation opens");
                 assert_eq!(restored.revision, captured.revision());
-                assert_eq!(restored.fence, captured.fence());
                 assert_eq!(restored.branch_generation, branch_generation);
                 assert_eq!(restored.records.len(), expected.len());
                 for record in &restored.records {
@@ -895,7 +900,7 @@ fn deloxide_materialized_publications() {
         .assured("the materialized diagnostic process starts its detector once");
     established_updates_retain_membership_and_arrow_payloads_and_keep_timestamp_ties();
     eviction_ends_retained_publications_and_recreation_gets_a_fresh_lifetime();
-    rebinding_reseals_the_current_revision_under_its_current_fence();
+    a_rebinding_keeps_the_sealed_bytes_of_the_current_revision();
     materialized_branch_eviction_withdraws_its_record_before_recreation();
     each_materialized_relay_installs_its_branch_owner_in_the_same_routing_epoch();
     bolero_materialized_sequences_preserve_selection_lifetimes_and_complete_snapshots();
@@ -1020,7 +1025,6 @@ mod shuttle_checks {
             .update_last_by_timestamp(&None, row(3, 3, 3))
             .assured("successor assignment");
         let captured = successor.read().capture();
-        assert_eq!(captured.fence(), state.assignment.current_binding().fence());
         assert_row(&captured.records()[0].row, &row(3, 3, 3));
         retiring
             .join()

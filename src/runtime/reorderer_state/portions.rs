@@ -433,7 +433,6 @@ impl HeldPortion {
         }
         Ok(MaterializedGeneration::new(
             layout.revision,
-            0,
             layout.incarnation,
             schema,
             records,

@@ -91,7 +91,6 @@ impl MaterializedGeneration {
             digest,
             lineage: nervix_models::CheckpointLineage::new(0),
             revision: self.revision,
-            fence: self.fence,
             branch_generation: self.branch_generation,
         }
     }
@@ -296,7 +295,6 @@ impl ContainerParts {
     ) -> Result<ChargedBytes, Report<MaterializedSnapshotError>> {
         let header = materialized_container_header(
             self.generation.revision,
-            self.generation.fence,
             self.generation.branch_generation,
             self.generation.records.len().arch_into(),
             self.plan.group_count()?,
@@ -329,7 +327,6 @@ fn charged_frame(
 #[derive(Debug)]
 pub(crate) struct SealedContainer {
     revision: u64,
-    fence: u64,
     branch_generation: u64,
     records: u64,
     groups: u32,
@@ -377,7 +374,6 @@ impl SealedContainer {
     pub(crate) fn start<D: StagedDestination>(
         output: &mut StagedSnapshotWriter<D>,
         revision: u64,
-        fence: u64,
         branch_generation: u64,
     ) -> Result<Self, Report<MaterializedSnapshotError>> {
         let start = output.written();
@@ -386,7 +382,6 @@ impl SealedContainer {
             .change_context(MaterializedSnapshotError::Execution)?;
         Ok(Self {
             revision,
-            fence,
             branch_generation,
             records: 0,
             groups: 0,
@@ -513,7 +508,6 @@ impl SealedContainer {
     ) -> Result<u64, Report<MaterializedSnapshotError>> {
         let header = materialized_container_header(
             self.revision,
-            self.fence,
             self.branch_generation,
             self.records,
             self.groups,

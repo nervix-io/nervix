@@ -152,7 +152,6 @@ impl SavedSide {
             records: rows.len(),
             rows: MaterializedGeneration::new(
                 revision,
-                0,
                 records.incarnation,
                 StdArc::clone(records.layout.rows(side)),
                 rows,
@@ -427,7 +426,7 @@ impl PlannedCorrelatorCopy<'_> {
     ) -> Result<u64, Report<CorrelatorSnapshotError>> {
         let unencoded = CorrelatorSnapshotError::Encode { part: side.part };
         let mut container =
-            SealedContainer::start(output, self.copy.revision, 0, self.copy.incarnation)
+            SealedContainer::start(output, self.copy.revision, self.copy.incarnation)
                 .change_context(unencoded)?;
         container
             .append_planned(output, executor, &side.rows, plan.clone())

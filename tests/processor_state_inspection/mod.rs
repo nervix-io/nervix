@@ -470,6 +470,86 @@ fn table_rows_count(outcome: &CommandOutcome) -> Option<u64> {
     Some(table.rows)
 }
 
+/// How many rows a step waits for a processor to hold.
+#[derive(Clone, Copy, Debug)]
+enum AwaitedRows {
+    Exactly(u64),
+    AtLeast(u64),
+}
+
+impl AwaitedRows {
+    fn are_held_by(self, rows: u64) -> bool {
+        match self {
+            Self::Exactly(awaited) => rows == awaited,
+            Self::AtLeast(awaited) => rows >= awaited,
+        }
+    }
+}
+
+impl std::fmt::Display for AwaitedRows {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exactly(rows) => write!(formatter, "{rows} rows"),
+            Self::AtLeast(rows) => write!(formatter, "at least {rows} rows"),
+        }
+    }
+}
+
+/// One read of a processor's rows.
+struct HeldRows {
+    /// How many it holds in all branches, once its answer carries a table.
+    count: Option<u64>,
+    outcome: CommandOutcome,
+}
+
+async fn read_held_rows(world: &ScenarioWorld, client: &str, kind: &str, name: &str) -> HeldRows {
+    let statement = format!(
+        "SHOW {} {name} STATE {} FORMAT JSON;",
+        statement_kind(kind),
+        primary_table(kind)
+    );
+    let outcome = execute(world, client, statement).await;
+    let mut count = table_rows_count(&outcome);
+    // A correlator keeps the records of each of its two sides in a table of its own.
+    if kind == "correlator"
+        && let Some(left) = count
+    {
+        let statement = format!("SHOW CORRELATOR {name} STATE right FORMAT JSON;");
+        let right = execute(world, client, statement).await;
+        count = table_rows_count(&right).map(|right| left + right);
+    }
+    HeldRows { count, outcome }
+}
+
+async fn until_processor_holds(
+    world: &mut ScenarioWorld,
+    within: &str,
+    client: &str,
+    kind: &str,
+    name: &str,
+    awaited: AwaitedRows,
+) {
+    let bound = parse_duration_text(within).assured("the scenario names a valid bound");
+    let name = expand_placeholders(world, name);
+    let deadline = Instant::now() + bound;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let held = read_held_rows(world, client, kind, &name).await;
+        if let Some(count) = held.count
+            && awaited.are_held_by(count)
+        {
+            record(world, held.outcome);
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{kind} {name:?} never held {awaited} within the bound; last: {}",
+            held.outcome.message
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[then(expr = "within {string} client {string} sees {word} {string} hold {int} rows")]
 async fn holds(
     world: &mut ScenarioWorld,
@@ -479,39 +559,102 @@ async fn holds(
     name: String,
     rows: u64,
 ) {
-    let duration = parse_duration_text(&duration).assured("the scenario names a valid bound");
-    let resolved_name = expand_placeholders(world, &name);
-    let statement_primary = format!(
-        "SHOW {} {} STATE {} FORMAT JSON;",
-        statement_kind(&kind),
-        resolved_name,
-        primary_table(&kind)
-    );
-    let statement_right = (kind == "correlator")
-        .then(|| format!("SHOW CORRELATOR {resolved_name} STATE right FORMAT JSON;"));
-    let deadline = Instant::now() + duration;
-    loop {
-        nervix_primitives::task::consume_budget().await;
-        let outcome = execute(world, &client, statement_primary.clone()).await;
-        let held = match (table_rows_count(&outcome), &statement_right) {
-            (Some(primary), Some(right_query)) => {
-                let right_outcome = execute(world, &client, right_query.clone()).await;
-                table_rows_count(&right_outcome).map(|right| primary + right)
-            }
-            (held, None) => held,
-            (None, Some(_)) => None,
-        };
-        if held == Some(rows) {
-            record(world, outcome);
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "{kind} {name:?} never held {rows} rows within the bound; last: {}",
-            outcome.message
+    until_processor_holds(
+        world,
+        &duration,
+        &client,
+        &kind,
+        &name,
+        AwaitedRows::Exactly(rows),
+    )
+    .await;
+}
+
+/// Waits for a number of rows that the processor's input may already have passed, as a number a
+/// placeholder kept or a load that goes on reaches.
+#[then(expr = "within {string} client {string} sees {word} {string} hold at least {string} rows")]
+async fn holds_at_least(
+    world: &mut ScenarioWorld,
+    duration: String,
+    client: String,
+    kind: String,
+    name: String,
+    rows: String,
+) {
+    let rows = expand_placeholders(world, &rows)
+        .parse()
+        .assured("the scenario names a number of rows");
+    until_processor_holds(
+        world,
+        &duration,
+        &client,
+        &kind,
+        &name,
+        AwaitedRows::AtLeast(rows),
+    )
+    .await;
+}
+
+/// Keeps how many rows a processor holds now, while its input may go on.
+#[then(
+    expr = "the rows client {string} sees {word} {string} hold are saved as placeholder {string}"
+)]
+async fn held_rows_are_saved(
+    world: &mut ScenarioWorld,
+    client: String,
+    kind: String,
+    name: String,
+    placeholder: String,
+) {
+    let name = expand_placeholders(world, &name);
+    let held = read_held_rows(world, &client, &kind, &name).await;
+    let Some(count) = held.count else {
+        panic!(
+            "{kind} {name:?} answers with its rows: {}",
+            held.outcome.message
         );
-        sleep(Duration::from_millis(100)).await;
-    }
+    };
+    world.placeholders.insert(placeholder, count.to_string());
+    record(world, held.outcome);
+}
+
+/// How long a processor that holds every payload of an ended load keeps being watched for one that
+/// comes a second time.
+const REPEAT_WATCH: Duration = Duration::from_secs(1);
+
+/// Requires a processor that keeps every row it takes to hold each payload of the ended load once.
+/// It holds fewer rows for a payload that was lost, and more for one that came twice.
+#[then(
+    expr = "within {string} client {string} sees {word} {string} hold one row for each payload \
+            the HTTP load got admitted"
+)]
+async fn holds_every_load_payload_once(
+    world: &mut ScenarioWorld,
+    duration: String,
+    client: String,
+    kind: String,
+    name: String,
+) {
+    let admitted = world.admitted_by_ended_http_load();
+    until_processor_holds(
+        world,
+        &duration,
+        &client,
+        &kind,
+        &name,
+        AwaitedRows::Exactly(admitted),
+    )
+    .await;
+    sleep(REPEAT_WATCH).await;
+    let name = expand_placeholders(world, &name);
+    let held = read_held_rows(world, &client, &kind, &name).await;
+    assert_eq!(
+        held.count,
+        Some(admitted),
+        "{kind} {name:?} holds every payload once: {}",
+        held.outcome.message
+    );
+    record(world, held.outcome);
 }
 
 #[then(expr = "the last processor state counts {int} rows in {int} branches")]

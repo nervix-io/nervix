@@ -103,7 +103,7 @@ struct CheckpointFrame<'w, D> {
 impl<D: StagedDestination> CheckpointFrame<'_, D> {
     /// Starts the next nested container behind what is written so far.
     fn container(&mut self) -> Result<SealedContainer, Report<WindowSnapshotError>> {
-        SealedContainer::start(self.output, self.header.revision, 0, self.branch_generation)
+        SealedContainer::start(self.output, self.header.revision, self.branch_generation)
             .change_context(WindowSnapshotError::Execution)
     }
 
@@ -115,7 +115,6 @@ impl<D: StagedDestination> CheckpointFrame<'_, D> {
     ) -> MaterializedGeneration {
         MaterializedGeneration::new(
             self.header.revision,
-            0,
             self.branch_generation,
             schema,
             records,

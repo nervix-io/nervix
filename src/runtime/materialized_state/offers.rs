@@ -30,7 +30,7 @@ use nervix_staging_room::KeptRoom;
 
 use super::MaterializedRelayStateRead;
 use crate::runtime::{
-    CopySelection, RuntimePersistenceError, RuntimeStateStore,
+    CopySelection, RuntimePersistenceError, RuntimeStateStore, StateAssignmentBinding,
     materialized_snapshot::{
         ContainerParts, LaidOutGeneration, MaterializedGeneration, MaterializedSnapshotError,
         SealedMaterializedSnapshot, SealedSnapshotDescriptor,
@@ -40,6 +40,25 @@ use crate::runtime::{
         StagedSnapshotWriter, StagingReservation,
     },
 };
+
+/// The owner run a saved or described generation is stamped with.
+#[derive(Debug, Clone, Copy)]
+enum SealedRun {
+    /// The run this placement is committed under, in which its owner serves the rows it applies.
+    Committed,
+    /// The owner run whose copy this replica holds installed.
+    Installed,
+    /// What this node's own save writes: its committed run while it owns the placement, and the
+    /// owner run of its installed copy while it acts as a replica.
+    Held,
+}
+
+/// One generation captured inside the assignment barrier together with its run and assignment.
+struct CapturedRun {
+    lineage: CheckpointLineage,
+    assignment: StateAssignmentBinding,
+    generation: MaterializedGeneration,
+}
 
 /// The generation of one unit that was saved or described last, for the next node that needs it.
 #[derive(Debug)]
@@ -83,13 +102,18 @@ enum PreparedSave {
     /// The file the generation was sealed into.
     File(SealedMaterializedSnapshot),
     /// The captured rows. The staging area had no room for a file.
-    Rows(LaidOutGeneration),
+    Rows {
+        lineage: CheckpointLineage,
+        assignment: StateAssignmentBinding,
+        rows: LaidOutGeneration,
+    },
 }
 
 /// Captured rows as one save of them is written, for as long as the assignment they were captured
 /// under holds.
 pub(super) struct OwnedRows<'s> {
     pub(super) relay: &'s MaterializedRelayStateRead,
+    pub(super) assignment: StateAssignmentBinding,
     pub(super) rows: &'s LaidOutGeneration,
 }
 
@@ -126,25 +150,71 @@ impl MaterializedRelayStateRead {
         after_revision: Option<CheckpointRevision>,
         when: CopySelection,
     ) -> Result<Option<CheckpointRevision>, Report<RuntimePersistenceError>> {
+        self.save_after_in_run(
+            store,
+            executor,
+            staging,
+            after_revision,
+            when,
+            SealedRun::Committed,
+        )
+        .await
+    }
+
+    /// Saves what this node's own save writes: like [`Self::save_after`], but a replica's rows
+    /// stay under the owner run its installed copy came from.
+    pub(in crate::runtime) async fn save_held_after(
+        &self,
+        store: &Arc<RuntimeStateStore>,
+        executor: &Executor,
+        staging: &SnapshotStaging,
+        after_revision: Option<CheckpointRevision>,
+        when: CopySelection,
+    ) -> Result<Option<CheckpointRevision>, Report<RuntimePersistenceError>> {
+        self.save_after_in_run(
+            store,
+            executor,
+            staging,
+            after_revision,
+            when,
+            SealedRun::Held,
+        )
+        .await
+    }
+
+    async fn save_after_in_run(
+        &self,
+        store: &Arc<RuntimeStateStore>,
+        executor: &Executor,
+        staging: &SnapshotStaging,
+        after_revision: Option<CheckpointRevision>,
+        when: CopySelection,
+        run: SealedRun,
+    ) -> Result<Option<CheckpointRevision>, Report<RuntimePersistenceError>> {
         let placement = &self.state.placement;
-        let lineage = placement.checkpoint_lineage.current();
         let prepared = self
-            .prepare_save(executor, staging, after_revision, lineage)
+            .prepare_save(executor, staging, after_revision, run)
             .await
             .change_context(RuntimePersistenceError::EncodeState)?;
         match prepared {
             PreparedSave::Current => Ok(None),
             PreparedSave::File(sealed) => {
-                let revision = CheckpointRevision::new(lineage, sealed.descriptor.revision);
+                let revision =
+                    CheckpointRevision::new(sealed.descriptor.lineage, sealed.descriptor.revision);
                 store
                     .publish_checkpoint_artifact(placement, revision, sealed.artifact, when)
                     .await?;
                 Ok(Some(revision))
             }
-            PreparedSave::Rows(rows) => {
+            PreparedSave::Rows {
+                lineage,
+                assignment,
+                rows,
+            } => {
                 let revision = CheckpointRevision::new(lineage, rows.generation().revision());
                 let owned = OwnedRows {
                     relay: self,
+                    assignment,
                     rows: &rows,
                 };
                 RuntimeStateStore::save_in_chunks(
@@ -153,6 +223,16 @@ impl MaterializedRelayStateRead {
                 .await?;
                 Ok(Some(revision))
             }
+        }
+    }
+
+    /// The owner run `run` stands for while `binding` is in force. A caller that holds the
+    /// assignment barrier reads it together with the rows it stamps.
+    fn sealed_run(&self, run: SealedRun, binding: StateAssignmentBinding) -> CheckpointLineage {
+        match run {
+            SealedRun::Committed => self.state.placement.checkpoint_lineage.current(),
+            SealedRun::Installed => self.current_revision().lineage,
+            SealedRun::Held => self.state.held_run(binding),
         }
     }
 
@@ -177,24 +257,32 @@ impl MaterializedRelayStateRead {
         executor: &Executor,
         staging: &SnapshotStaging,
         after_revision: Option<CheckpointRevision>,
-        lineage: CheckpointLineage,
+        run: SealedRun,
     ) -> Result<PreparedSave, Report<MaterializedSnapshotError>> {
-        if let Some(prepared) = self.saved_after(after_revision, lineage) {
+        if let Some(prepared) = self.saved_after(after_revision, run) {
             return Ok(prepared);
         }
         let _build = self.state.build.lock().await;
         // A build that finished while this save waited may already answer it.
-        if let Some(prepared) = self.saved_after(after_revision, lineage) {
+        if let Some(prepared) = self.saved_after(after_revision, run) {
             return Ok(prepared);
         }
-        let Some(rows) = self.lay_out_after(executor, after_revision, lineage)? else {
+        let Some((lineage, assignment, rows)) =
+            self.lay_out_after(executor, after_revision, run)?
+        else {
             return Ok(PreparedSave::Current);
         };
         let Some(room) = staging.spare(rows.bound()) else {
             self.end_offer_of_rows();
-            return Ok(PreparedSave::Rows(rows));
+            return Ok(PreparedSave::Rows {
+                lineage,
+                assignment,
+                rows,
+            });
         };
-        let sealed = self.seal_captured(&rows, room, lineage, executor).await?;
+        let sealed = self
+            .seal_captured(&rows, assignment, room, lineage, executor)
+            .await?;
         Ok(PreparedSave::File(sealed))
     }
 
@@ -204,14 +292,26 @@ impl MaterializedRelayStateRead {
         &self,
         executor: &Executor,
         after_revision: Option<CheckpointRevision>,
-        lineage: CheckpointLineage,
-    ) -> Result<Option<LaidOutGeneration>, Report<MaterializedSnapshotError>> {
-        let generation = self.capture();
+        run: SealedRun,
+    ) -> Result<
+        Option<(CheckpointLineage, StateAssignmentBinding, LaidOutGeneration)>,
+        Report<MaterializedSnapshotError>,
+    > {
+        let CapturedRun {
+            lineage,
+            assignment,
+            generation,
+        } = self.state.assignment.serialize_with(|binding| CapturedRun {
+            lineage: self.sealed_run(run, binding),
+            assignment: binding,
+            generation: self.capture_generation(),
+        });
         let current = CheckpointRevision::new(lineage, generation.revision());
         if after_revision.is_some_and(|after| current <= after) {
             return Ok(None);
         }
-        LaidOutGeneration::of(generation, executor).map(Some)
+        let laid_out = LaidOutGeneration::of(generation, executor)?;
+        Ok(Some((lineage, assignment, laid_out)))
     }
 
     /// The file a save of a generation newer than `after_revision` goes through, for a test that
@@ -223,14 +323,13 @@ impl MaterializedRelayStateRead {
         staging: &SnapshotStaging,
         after_revision: Option<CheckpointRevision>,
     ) -> Result<Option<SealedMaterializedSnapshot>, Report<MaterializedSnapshotError>> {
-        let lineage = self.state.placement.checkpoint_lineage.current();
         let prepared = self
-            .prepare_save(executor, staging, after_revision, lineage)
+            .prepare_save(executor, staging, after_revision, SealedRun::Committed)
             .await?;
         match prepared {
             PreparedSave::Current => Ok(None),
             PreparedSave::File(sealed) => Ok(Some(sealed)),
-            PreparedSave::Rows(_) => Err(Report::new(MaterializedSnapshotError::Execution)
+            PreparedSave::Rows { .. } => Err(Report::new(MaterializedSnapshotError::Execution)
                 .attach("the test's staging area has no room for the file")),
         }
     }
@@ -249,13 +348,14 @@ impl MaterializedRelayStateRead {
     async fn seal_captured(
         &self,
         rows: &LaidOutGeneration,
+        assignment: StateAssignmentBinding,
         room: StagingReservation,
         lineage: CheckpointLineage,
         executor: &Executor,
     ) -> Result<SealedMaterializedSnapshot, Report<MaterializedSnapshotError>> {
         let mut sealed = rows.seal_into(room, executor).await?;
         sealed.descriptor.lineage = lineage;
-        self.still_owned(rows.generation())?;
+        self.still_owned(assignment)?;
         let copy = sealed.artifact.clone();
         self.offer(OfferedGeneration {
             descriptor: sealed.descriptor,
@@ -269,13 +369,13 @@ impl MaterializedRelayStateRead {
     /// owns as current.
     fn still_owned(
         &self,
-        generation: &MaterializedGeneration,
+        assignment: StateAssignmentBinding,
     ) -> Result<(), Report<MaterializedSnapshotError>> {
-        let fence = self.state.assignment.current_binding().fence();
-        if fence != generation.fence() {
+        let current = self.state.assignment.current_binding();
+        if current != assignment {
             return Err(Report::new(MaterializedSnapshotError::OwnershipChanged {
-                captured: generation.fence(),
-                current: fence,
+                captured: assignment.generation(),
+                current: current.generation(),
             }));
         }
         Ok(())
@@ -334,13 +434,8 @@ impl MaterializedRelayStateRead {
         staging: &SnapshotStaging,
         after_revision: Option<CheckpointRevision>,
     ) -> Result<Option<SealedSnapshotDescriptor>, Report<MaterializedSnapshotError>> {
-        self.describe_in_line(
-            executor,
-            staging,
-            after_revision,
-            self.state.placement.checkpoint_lineage.current(),
-        )
-        .await
+        self.describe_in_run(executor, staging, after_revision, SealedRun::Committed)
+            .await
     }
 
     /// Describes what a replica installed here as [`Self::describe_after`] describes what this node
@@ -351,13 +446,8 @@ impl MaterializedRelayStateRead {
         staging: &SnapshotStaging,
         after_revision: Option<CheckpointRevision>,
     ) -> Result<Option<SealedSnapshotDescriptor>, Report<MaterializedSnapshotError>> {
-        self.describe_in_line(
-            executor,
-            staging,
-            after_revision,
-            self.current_revision().lineage,
-        )
-        .await
+        self.describe_in_run(executor, staging, after_revision, SealedRun::Installed)
+            .await
     }
 
     #[cfg_attr(
@@ -370,35 +460,39 @@ impl MaterializedRelayStateRead {
                      generation"
         )
     )]
-    async fn describe_in_line(
+    async fn describe_in_run(
         &self,
         executor: &Executor,
         staging: &SnapshotStaging,
         after_revision: Option<CheckpointRevision>,
-        lineage: CheckpointLineage,
+        run: SealedRun,
     ) -> Result<Option<SealedSnapshotDescriptor>, Report<MaterializedSnapshotError>> {
-        match self.offer_after(after_revision, lineage) {
+        match self.offer_after(after_revision, run) {
             Some(OfferAnswer::Current) => return Ok(None),
             Some(OfferAnswer::Newer { descriptor, .. }) => return Ok(Some(descriptor)),
             None => {}
         }
         let _build = self.state.build.lock().await;
         // A build that finished while this requester waited may already answer it.
-        match self.offer_after(after_revision, lineage) {
+        match self.offer_after(after_revision, run) {
             Some(OfferAnswer::Current) => return Ok(None),
             Some(OfferAnswer::Newer { descriptor, .. }) => return Ok(Some(descriptor)),
             None => {}
         }
-        let Some(rows) = self.lay_out_after(executor, after_revision, lineage)? else {
+        let Some((lineage, assignment, rows)) =
+            self.lay_out_after(executor, after_revision, run)?
+        else {
             return Ok(None);
         };
         if let Some(room) = staging.spare(rows.bound()) {
-            let sealed = self.seal_captured(&rows, room, lineage, executor).await?;
+            let sealed = self
+                .seal_captured(&rows, assignment, room, lineage, executor)
+                .await?;
             return Ok(Some(sealed.descriptor));
         }
         let mut descriptor = rows.measure(executor).await?;
         descriptor.lineage = lineage;
-        self.still_owned(rows.generation())?;
+        self.still_owned(assignment)?;
         self.offer(OfferedGeneration {
             descriptor,
             contents: OfferedContents::Rows(rows),
@@ -442,7 +536,6 @@ impl MaterializedRelayStateRead {
         }
         let generation = self.capture();
         let unmoved = generation.revision() == described.revision
-            && generation.fence() == described.fence
             && generation.branch_generation() == described.branch_generation;
         if !unmoved {
             return Ok(None);
@@ -523,9 +616,9 @@ impl MaterializedRelayStateRead {
     fn saved_after(
         &self,
         after_revision: Option<CheckpointRevision>,
-        lineage: CheckpointLineage,
+        run: SealedRun,
     ) -> Option<PreparedSave> {
-        match self.offer_after(after_revision, lineage)? {
+        match self.offer_after(after_revision, run)? {
             OfferAnswer::Current => Some(PreparedSave::Current),
             OfferAnswer::Newer { descriptor, file } => {
                 Some(PreparedSave::File(SealedMaterializedSnapshot {
@@ -554,17 +647,15 @@ impl MaterializedRelayStateRead {
     fn offer_after(
         &self,
         after_revision: Option<CheckpointRevision>,
-        lineage: CheckpointLineage,
+        run: SealedRun,
     ) -> Option<OfferAnswer> {
         let revision = self.state.current_lsm.current();
-        let fence = self.state.assignment.current_binding().fence();
+        let binding = self.state.assignment.current_binding();
+        let lineage = self.sealed_run(run, binding);
         let offered = self.state.offered.lock();
         let offered = offered.as_ref()?;
         let descriptor = offered.descriptor;
-        if descriptor.lineage != lineage
-            || descriptor.revision != revision
-            || descriptor.fence != fence
-        {
+        if descriptor.lineage != lineage || descriptor.revision != revision {
             return None;
         }
         if after_revision.is_some_and(|after| offered.revision() <= after) {
@@ -601,6 +692,6 @@ impl LaidOutCheckpoint for OwnedRows<'_> {
         executor: &Executor,
     ) -> Result<(), Report<MaterializedSnapshotError>> {
         self.rows.parts().write_into(output, executor).await?;
-        self.relay.still_owned(self.rows.generation())
+        self.relay.still_owned(self.assignment)
     }
 }

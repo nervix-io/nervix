@@ -1,4 +1,4 @@
-//! Operations an operator requested that wait, as a domain record and a progress report show them.
+//! Operations an operator requested that wait, as the domain list and a progress report show them.
 
 use error_stack::{Report, ResultExt as _};
 use flatbuffers::WIPOffset;
@@ -9,13 +9,14 @@ use crate::{
     wire,
 };
 
-wire_enum!(ALL_WAITING_OPERATION_KINDS: WaitingOperationKind => wire::WaitingOperationKind { Stop });
+wire_enum!(ALL_WAITING_OPERATION_KINDS: WaitingOperationKind => wire::WaitingOperationKind { Stop, Sync });
 
 /// One request for an operation that still waits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaitingOperation {
     /// The id `CANCEL` and `ENFORCE` name: the execution reference the operation was requested
-    /// under. A request Nervix made itself has none, and nothing calls it off.
+    /// under. A request Nervix made itself has none, and nothing calls it off. Its kind says whether
+    /// it can be enforced.
     pub id: Option<CommandExecutionReference>,
     pub kind: WaitingOperationKind,
     /// When the request was made.

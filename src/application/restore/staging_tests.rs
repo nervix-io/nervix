@@ -188,10 +188,11 @@ impl RestoringNode {
         let service = &fixture.service.inner;
         runtime.attach_remote_dispatcher(service.cluster.clone(), service.interconnect.clone());
         let name = user();
-        if consensus.current_user(&name).await.is_none() {
+        if service.consensus.current_user(&name).await.is_none() {
             let password_credential = PasswordCredential::from_parts(1000, [1; 16], [1; 64])
                 .assured("the fixture credential uses the password work floor");
-            consensus
+            service
+                .consensus
                 .create_user(UserRecord {
                     name,
                     password_credential,
@@ -228,13 +229,13 @@ impl RestoringNode {
     }
 
     fn authentication(&self) -> UserAuthentication {
+        let consensus = &self.service().inner.consensus;
         let name = user();
-        let revision = self
-            .consensus
+        let revision = consensus
             .authentication_input(Some(&name))
             .and_then(|input| input.revision())
             .assured("the fixture installed the test user");
-        self.consensus
+        consensus
             .authenticate_current_credential(name, revision)
             .assured("the fixture credential is current")
     }

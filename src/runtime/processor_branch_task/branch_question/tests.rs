@@ -134,12 +134,14 @@ impl GrowingUnit {
         .expect("one test row forms a relay batch");
         let branch = table.count_ahead(key, incarnation);
         batch.acks.count_in(branch.carry_on(WorkOrigin::Accepted));
+        let saves = UnitSaves::default();
         let dispatch = ProcessorNodeDispatchContext {
             runtime_handle: &self.runtime,
             domain: &self.domain,
             template: &self.template,
             domain_clock: &self.domain_clock,
             course: &self.course,
+            saves: &saves,
             stop: &self.stop,
             tenure: &self.tenure,
         };

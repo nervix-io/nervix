@@ -123,7 +123,7 @@ impl<'g> PlannedCopy<'g> {
             section: side.section(),
         };
         let mut container =
-            SealedContainer::start(output, self.revision, 0, self.generation.incarnation)
+            SealedContainer::start(output, self.revision, self.generation.incarnation)
                 .change_context(encode)?;
         for planned in &self.portions {
             nervix_primitives::task::consume_budget().await;
