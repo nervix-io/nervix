@@ -128,16 +128,30 @@ CREATE PROMETHEUS ENDPOINT order_metrics ON telemetry PATH '/metrics';
 ```
 
 Every live node that runs the domain serves the address. `GET` succeeds with `200` and the
-Prometheus text media type `text/plain; version=0.0.4; charset=utf-8`. An endpoint with no
-registered measurements serves an empty body. `PROMETHEUS EXPOSITION EMITTER`s publish `COUNTER`,
-`GAUGE`, and `HISTOGRAM` families onto the endpoint on the node that owns the emitter; other live
-nodes serve an empty exposition for that emitter. Every exposed series carries Nervix's `domain`
-and `emitter` labels alongside any user-declared `LABELS`, and two emitters in one domain may share
-a metric family name when their kind, `HELP`, label names, and (for histograms) bucket upper bounds
-agree. The node's own `nervix_*` metrics are
-served by its observability listener at `/metrics`. A VHOST configured for TLS uses the HTTPS
-listener. Other methods receive `405`. A withdrawn route returns `404` once the node has installed
-its route table.
+Prometheus text media type `text/plain; version=0.0.4; charset=utf-8`, encoded through the
+`prometheus` crate's `TextEncoder` from the route's lock-free `PrometheusExpositionRegistry`. An
+endpoint with no registered measurements serves an empty body. `PROMETHEUS EXPOSITION EMITTER`s
+publish `COUNTER`, `GAUGE`, and `HISTOGRAM` families onto the endpoint on the node that owns the
+emitter; other live nodes serve an empty exposition for that emitter. Every exposed series carries
+Nervix's `domain` and `emitter` labels alongside any user-declared `LABELS`, and two emitters in
+one domain may share a metric family name when their kind, `HELP`, label names, and (for
+histograms) bucket upper bounds agree.
+
+Exposition series live in memory on the owning node only and are not persisted across failover,
+drain, `ALTER`, `DROP`, or domain `STOP`/`START`. When the owning node stops or is killed, the
+family disappears from its exposition and starts empty on the new owner (counters reset to zero,
+which Prometheus `rate()` and `increase()` handle); no node ever exposes duplicate or stale
+families. A restarted non-owner answers `503` before its route table installs and an empty `200`
+exposition once routes install. The host still records delivered and rejected rows for exposition
+emitters through the standard [connector interaction metrics](#connector-interaction-metrics)
+(`nervix_messages_total` and `nervix_emitter_records_rejected_total`), and `DESCRIBE EMITTER`
+reports the emitter's live series count against `MAX SERIES` as
+`exposition_series: <active>/<max_series>`.
+
+The node's own `nervix_*` metrics stay separate on its observability listener at `/metrics` and
+never appear on a domain `PROMETHEUS ENDPOINT`. A VHOST configured for TLS uses the HTTPS listener.
+Other HTTP methods receive `405` with `Allow: GET`. A withdrawn route returns `404` once the node
+has installed its route table.
 
 ## Raw Metrics
 
