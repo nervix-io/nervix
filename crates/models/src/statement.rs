@@ -17,7 +17,7 @@ mod ingestor_alteration;
 mod parametrization;
 
 use std::{
-    num::{NonZeroU64, NonZeroUsize},
+    num::NonZeroU64,
     ops::{Deref, DerefMut},
 };
 
@@ -31,26 +31,27 @@ use thiserror::Error;
 
 use crate::{
     ActivateLicense, AlterClient, AlterDeduplicator, AlterEmitter, AlterJunction, AlterPlacement,
-    AlterReingestor, AlterReorderer, AlterSchema, AlterWireSchema, AvroType, Backup, CborType,
-    ClientConfigEntry, ClientName, ClusterNodeName, CodecName, ConnectorKind, CorrelatorName,
-    CreateAvroWireSchema, CreateCborWireSchema, CreateClientAzureBlob, CreateClientClickHouse,
-    CreateClientGcs, CreateClientHttp, CreateClientIcebergRest, CreateClientKafka,
-    CreateClientMongoDb, CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel,
-    CreateClientPostgres, CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq,
-    CreateClientRedis, CreateClientS3, CreateClientSentry, CreateClientSqs, CreateClientSyslog,
-    CreateClientWebsockets, CreateClientZeroMq, CreateCorrelator, CreateDeduplicator,
-    CreateEmitter, CreateInferencer, CreateJsonWireSchema, CreateJunction, CreatePlacement,
-    CreateReingestor, CreateReorderer, CreateSchema, CreateUdf, CreateWasmProcessor,
-    CreateWindowProcessor, DeduplicatorName, DescribeInferencer, DescribeWasmProcessor,
-    DomainClockPeriod, DomainClockSkew, DomainClockState, DomainName, DomainTimeRate,
-    DurationValue, EmitterName, EndpointName, FieldName, GeneratorName, InferencerName,
-    IngestQuiesceMode, IngestorName, JsonType, JunctionName, LookupName, ModelName, NodeRef,
-    ParametrizerName, ParametrizerPartitions, PlacementName, ProcessorOutput, ProcessorOutputs,
-    RebindResource, RefreshLicense, ReingestorName, RelayName, ReleaseLicense, ReordererName,
-    RequestedResourceVersion, ResetWasmState, ResolvedParametrizerPartitions, ResourceName,
-    Restore, RotateContinuationSecret, RotateLicenseClusterKey, SchemaName, ShowWasmProcessorState,
-    SignalingProtocolName, SubscriptionName, Timestamp, TransactionInspectionRequest, UdfName,
-    Unit, UserName, VhostName, WindowProcessorName, WireSchemaName,
+    AlterReingestor, AlterRelay, AlterReorderer, AlterSchema, AlterWireSchema, AvroType, Backup,
+    CborType, ClientConfigEntry, ClientName, ClusterNodeName, CodecName, ConnectorKind,
+    CorrelatorName, CreateAvroWireSchema, CreateCborWireSchema, CreateClientAzureBlob,
+    CreateClientClickHouse, CreateClientGcs, CreateClientHttp, CreateClientIcebergRest,
+    CreateClientKafka, CreateClientMongoDb, CreateClientMqtt, CreateClientMySql, CreateClientNats,
+    CreateClientOtel, CreateClientPostgres, CreateClientPrometheus, CreateClientPulsar,
+    CreateClientRabbitMq, CreateClientRedis, CreateClientS3, CreateClientSentry, CreateClientSqs,
+    CreateClientSyslog, CreateClientWebsockets, CreateClientZeroMq, CreateCorrelator,
+    CreateDeduplicator, CreateEmitter, CreateInferencer, CreateJsonWireSchema, CreateJunction,
+    CreatePlacement, CreateReingestor, CreateRelay, CreateReorderer, CreateSchema, CreateUdf,
+    CreateWasmProcessor, CreateWindowProcessor, DeduplicatorName, DescribeInferencer,
+    DescribeWasmProcessor, DomainClockPeriod, DomainClockSkew, DomainClockState, DomainName,
+    DomainTimeRate, DurationValue, EmitterName, EndpointName, FieldName, GeneratorName,
+    InferencerName, IngestQuiesceMode, IngestorName, JsonType, JunctionName, LookupName, ModelName,
+    NodeRef, ParametrizerName, ParametrizerPartitions, PlacementName, ProcessorOutput,
+    ProcessorOutputs, RebindResource, RefreshLicense, ReingestorName, RelayName, ReleaseLicense,
+    ReordererName, RequestedResourceVersion, ResetWasmState, ResolvedParametrizerPartitions,
+    ResourceName, Restore, RotateContinuationSecret, RotateLicenseClusterKey, SchemaName,
+    ShowWasmProcessorState, SignalingProtocolName, SubscriptionName, Timestamp,
+    TransactionInspectionRequest, UdfName, Unit, UserName, VhostName, WindowProcessorName,
+    WireSchemaName,
 };
 
 #[derive(
@@ -2821,158 +2822,6 @@ pub struct EmitterRetryPolicy {
 pub enum AckWindow {
     Sequential,
     Parallel { max: NonZeroU64 },
-}
-
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
-pub struct CreateRelay {
-    pub labels: crate::EntityLabels,
-    pub name: RelayName,
-    pub schema: SchemaName,
-    #[serde(default = "default_relay_buffer")]
-    #[rkyv(with = crate::CountAsU64)]
-    pub buffer: NonZeroUsize,
-    pub parametrization: RelayParametrization,
-    #[serde(default)]
-    pub materialized_state: Option<MaterializedRelayState>,
-}
-
-impl CreateRelay {
-    pub fn apply_alter(&mut self, alter: &AlterRelay) -> error_stack::Result<(), AlterRelayError> {
-        if self.name != alter.relay {
-            return Err(Report::new(AlterRelayError::RelayNameMismatch {
-                stored: self.name.clone(),
-                requested: alter.relay.clone(),
-            }));
-        }
-
-        let mut candidate = self.clone();
-        for operation in &alter.operations {
-            candidate.apply_alter_operation(operation)?;
-        }
-        *self = candidate;
-        Ok(())
-    }
-
-    fn apply_alter_operation(
-        &mut self,
-        operation: &AlterRelayOperation,
-    ) -> error_stack::Result<(), AlterRelayError> {
-        match operation {
-            AlterRelayOperation::SetCapacity { capacity } => {
-                self.buffer = *capacity;
-            }
-            AlterRelayOperation::SetSchema { schema } => {
-                self.schema = schema.clone();
-            }
-            AlterRelayOperation::SetParametrization { parametrization } => {
-                self.parametrization = parametrization.clone();
-            }
-            AlterRelayOperation::SetMaterializedState => {
-                self.materialized_state = Some(MaterializedRelayState::LastByTimestamp);
-            }
-            AlterRelayOperation::DropMaterializedState => {
-                if self.materialized_state.take().is_none() {
-                    return Err(Report::new(AlterRelayError::MaterializedStateNotConfigured));
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
-pub struct AlterRelay {
-    pub relay: RelayName,
-    pub operations: Vec<AlterRelayOperation>,
-}
-
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
-pub enum AlterRelayOperation {
-    SetCapacity {
-        #[rkyv(with = crate::CountAsU64)]
-        capacity: NonZeroUsize,
-    },
-    SetSchema {
-        schema: SchemaName,
-    },
-    SetParametrization {
-        parametrization: RelayParametrization,
-    },
-    SetMaterializedState,
-    DropMaterializedState,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum AlterRelayError {
-    #[error("ALTER targets relay `{requested}`, but the stored relay is `{stored}`")]
-    RelayNameMismatch {
-        stored: RelayName,
-        requested: RelayName,
-    },
-    #[error("relay materialized state is not configured")]
-    MaterializedStateNotConfigured,
-}
-
-pub const fn default_relay_buffer() -> NonZeroUsize {
-    NonZeroUsize::MIN
-}
-
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
-pub enum RelayParametrization {
-    ParametrizedBy { parametrizer: ParametrizerName },
-    Unparametrized,
-}
-
-impl RelayParametrization {
-    pub fn parametrized_by(parametrizer: ParametrizerName) -> Self {
-        Self::ParametrizedBy { parametrizer }
-    }
-
-    pub fn unparametrized() -> Self {
-        Self::Unparametrized
-    }
-
-    pub fn parametrizer(&self) -> Option<&ParametrizerName> {
-        match self {
-            Self::ParametrizedBy { parametrizer } => Some(parametrizer),
-            Self::Unparametrized => None,
-        }
-    }
-
-    pub fn is_unparametrized(&self) -> bool {
-        match self {
-            Self::Unparametrized => true,
-            Self::ParametrizedBy { .. } => false,
-        }
-    }
-}
-
-/// The materialized state a relay keeps, spelled in `AsRefStr` as the keyword phrase that follows
-/// `WITH MATERIALIZED STATE`.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvSerialize,
-    RkyvDeserialize,
-    AsRefStr,
-    EnumIter,
-)]
-pub enum MaterializedRelayState {
-    #[strum(serialize = "LAST BY TIMESTAMP")]
-    LastByTimestamp,
 }
 
 #[derive(
