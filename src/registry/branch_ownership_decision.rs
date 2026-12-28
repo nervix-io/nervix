@@ -22,7 +22,7 @@ pub(crate) enum BranchPlacementDecision<K> {
     Create { retire: Option<K> },
 }
 
-/// Why an existing branch is being considered for the next lifetime transition.
+/// Which step of a claim asks the partition that holds a key about its branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BranchLifetimeIntent {
     ReleaseForClaim {
@@ -33,16 +33,12 @@ pub(crate) enum BranchLifetimeIntent {
         /// Whether the partition has held the branch outside its place since the count changed.
         outside_place: bool,
     },
-    ExpireIdle {
-        /// Whether a claim still depends on the branch where it is.
-        claim_depends: bool,
-    },
 }
 
 /// The synchronous membership choice made before the owner changes its registry or publishes a
-/// table revision. A repeated release of an already draining key keeps that same lifetime.
+/// table revision. A repeated release of an already released key keeps that same lifetime.
 ///
-/// A release drains only a branch the partition holds outside its place. Any other is the
+/// A release takes only a branch the partition holds outside its place. Any other is the
 /// partition's own, and stays.
 ///
 /// A forget takes a branch its claimant took over: one the partition released, or one it still
@@ -52,31 +48,27 @@ pub(crate) enum BranchLifetimeIntent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BranchLifetimeDecision {
     Keep,
-    Drain,
+    Release,
     Remove,
 }
 
 pub(crate) fn decide_branch_lifetime(
     present: bool,
-    draining: bool,
+    released: bool,
     intent: BranchLifetimeIntent,
 ) -> BranchLifetimeDecision {
     if !present {
         return BranchLifetimeDecision::Keep;
     }
     match intent {
-        BranchLifetimeIntent::ReleaseForClaim { outside_place } if outside_place && !draining => {
-            BranchLifetimeDecision::Drain
+        BranchLifetimeIntent::ReleaseForClaim { outside_place } if outside_place && !released => {
+            BranchLifetimeDecision::Release
         }
-        BranchLifetimeIntent::ForgetAfterClaim { outside_place } if draining || outside_place => {
-            BranchLifetimeDecision::Remove
-        }
-        BranchLifetimeIntent::ExpireIdle { claim_depends } if !draining && !claim_depends => {
+        BranchLifetimeIntent::ForgetAfterClaim { outside_place } if released || outside_place => {
             BranchLifetimeDecision::Remove
         }
         BranchLifetimeIntent::ReleaseForClaim { .. }
-        | BranchLifetimeIntent::ForgetAfterClaim { .. }
-        | BranchLifetimeIntent::ExpireIdle { .. } => BranchLifetimeDecision::Keep,
+        | BranchLifetimeIntent::ForgetAfterClaim { .. } => BranchLifetimeDecision::Keep,
     }
 }
 
@@ -137,74 +129,54 @@ mod tests {
         );
     }
 
-    /// Runs `check` for a branch in every state: whether the partition has it, whether it drains,
-    /// and whether the condition its intent carries holds.
+    /// Runs `check` for a branch in every state: whether the partition has it, whether it released it
+    /// to a claimant, and whether it held it outside its place.
     fn in_every_state(check: impl Fn(bool, bool, bool)) {
         for present in [false, true] {
-            for draining in [false, true] {
-                for condition in [false, true] {
-                    check(present, draining, condition);
+            for released in [false, true] {
+                for outside_place in [false, true] {
+                    check(present, released, outside_place);
                 }
             }
         }
     }
 
     #[test]
-    fn a_release_drains_a_branch_held_outside_its_place_once() {
-        in_every_state(|present, draining, outside_place| {
-            let released = decide_branch_lifetime(
+    fn a_claim_takes_a_branch_held_outside_its_place_once() {
+        in_every_state(|present, released, outside_place| {
+            let decided = decide_branch_lifetime(
                 present,
-                draining,
+                released,
                 BranchLifetimeIntent::ReleaseForClaim { outside_place },
             );
-            let expected = if present && outside_place && !draining {
-                BranchLifetimeDecision::Drain
+            let expected = if present && outside_place && !released {
+                BranchLifetimeDecision::Release
             } else {
                 BranchLifetimeDecision::Keep
             };
             assert_eq!(
-                released, expected,
-                "present {present}, draining {draining}, outside its place {outside_place}"
+                decided, expected,
+                "present {present}, released {released}, outside its place {outside_place}"
             );
         });
     }
 
     #[test]
     fn a_forget_takes_only_a_branch_its_claimant_took_over() {
-        in_every_state(|present, draining, outside_place| {
+        in_every_state(|present, released, outside_place| {
             let forgotten = decide_branch_lifetime(
                 present,
-                draining,
+                released,
                 BranchLifetimeIntent::ForgetAfterClaim { outside_place },
             );
-            let expected = if present && (draining || outside_place) {
+            let expected = if present && (released || outside_place) {
                 BranchLifetimeDecision::Remove
             } else {
                 BranchLifetimeDecision::Keep
             };
             assert_eq!(
                 forgotten, expected,
-                "present {present}, draining {draining}, outside its place {outside_place}"
-            );
-        });
-    }
-
-    #[test]
-    fn an_idle_branch_leaves_unless_a_claim_depends_on_it() {
-        in_every_state(|present, draining, claim_depends| {
-            let expired = decide_branch_lifetime(
-                present,
-                draining,
-                BranchLifetimeIntent::ExpireIdle { claim_depends },
-            );
-            let expected = if present && !draining && !claim_depends {
-                BranchLifetimeDecision::Remove
-            } else {
-                BranchLifetimeDecision::Keep
-            };
-            assert_eq!(
-                expired, expected,
-                "present {present}, draining {draining}, a claim depends on it {claim_depends}"
+                "present {present}, released {released}, outside its place {outside_place}"
             );
         });
     }

@@ -391,8 +391,9 @@ impl Runtime {
         self.table_word(domain, transition, used.unit, key) == TableWord::Placed(used.incarnation)
     }
 
-    /// Whether a branch of `key` goes on in any partition whose table this node knows. State that a
-    /// unit holds of a key no partition uses expires where it lies.
+    /// Whether a living branch of `key` goes on in any partition whose table this node knows. State
+    /// that a unit holds of a key no partition uses — or whose branch is already draining for
+    /// expiry — expires where it lies.
     pub(in crate::runtime) fn key_goes_on(
         &self,
         domain: &DomainName,
@@ -401,12 +402,13 @@ impl Runtime {
     ) -> bool {
         transition.partitions_for(key).into_iter().any(|unit| {
             let word = self.table_word(domain, transition, unit, key);
-            matches!(word, TableWord::Placed(_))
+            matches!(word, TableWord::Placed(_)) && self.is_living_in(domain, transition, unit, key)
         })
     }
 
-    /// The partition that goes on with the branch the unit of `transition` holds as `copy`, its own
-    /// included, or nothing while no table this node knows tells of one.
+    /// The partition that goes on with a living branch for the copy the unit of `transition` holds
+    /// as `copy`, its own included, or nothing while no table this node knows tells of one. A
+    /// branch that drains for expiry takes no record any more, so its holder does not offer it.
     pub(in crate::runtime) fn partition_using(
         &self,
         domain: &DomainName,
@@ -419,6 +421,9 @@ impl Runtime {
             CopyHome::Elsewhere(used) => used.unit,
             CopyHome::Unread(_) | CopyHome::Unplaced => return None,
         };
+        if !self.is_living_in(domain, transition, unit, key) {
+            return None;
+        }
         self.key_in_use(domain, transition, unit, key)
     }
 
@@ -579,7 +584,7 @@ impl Runtime {
         unit: Unit,
     ) -> error_stack::Result<(), BranchOwnershipError> {
         let service = self.branch_partition_service(&transition.partition_of(domain, unit))?;
-        self.refresh_view_of(&service).await
+        self.refresh_partition_view(&service).await
     }
 
     /// Whether the table of the partition `unit` cannot be read any more before this node ends,
@@ -609,12 +614,32 @@ impl Runtime {
             .branch_partition_service(&transition.partition_of(domain, unit))
             .ok()?;
         let view = service.view.load();
-        let (stored, entry) = view.branches.get_key_value(key)?;
+        let (stored, entry) = (view.listed_key(key)?, view.entry(key)?);
         Some(KeyInUse {
             unit,
             key: stored.clone(),
             incarnation: entry.incarnation,
         })
+    }
+
+    /// Whether the table of the partition `unit` names a living branch for `key` (neither released
+    /// to another partition nor draining for expiry).
+    fn is_living_in(
+        &self,
+        domain: &DomainName,
+        transition: &UnitPartitionTransition,
+        unit: Unit,
+        key: &BranchKey,
+    ) -> bool {
+        let Ok(service) = self.branch_partition_service(&transition.partition_of(domain, unit))
+        else {
+            return false;
+        };
+        service
+            .view
+            .load()
+            .entry(key)
+            .is_some_and(|entry| entry.is_living())
     }
 
     /// Whether the materialized row described by `candidate` provably belongs to a different branch
@@ -698,10 +723,10 @@ impl Runtime {
         if view.owner.as_ref() != Some(&service.scheduled_owner) {
             return TableWord::Unread;
         }
-        let Some((stored, entry)) = view.branches.get_key_value(key) else {
+        let (Some(stored), Some(entry)) = (view.listed_key(key), view.entry(key)) else {
             return TableWord::Nothing;
         };
-        if entry.draining {
+        if entry.is_released() {
             return TableWord::GivenAway(entry.incarnation);
         }
         let placed = stored
@@ -730,10 +755,10 @@ impl Runtime {
         if view.owner.as_ref() != Some(&service.scheduled_owner) {
             return TableWord::Unread;
         }
-        let Some((stored, entry)) = view.branches.get_key_value(key) else {
+        let (Some(stored), Some(entry)) = (view.listed_key(key), view.entry(key)) else {
             return TableWord::Nothing;
         };
-        if entry.draining {
+        if entry.is_released() {
             return TableWord::GivenAway(entry.incarnation);
         }
         // Under an inherited count the key keeps the origin it was last seen with, and only an

@@ -234,6 +234,31 @@ async fn a_list_says_nothing_about_a_branch_before_its_owner_confirmed_it() {
     );
 }
 
+/// A branch that drains is on its partition's list for as long as it still delivers something, so
+/// what it continued with is its own to pass on. Only its removal ends it.
+#[nervix_primitives::test]
+async fn a_list_names_a_branch_until_its_partition_removes_it() {
+    let node = Node::new();
+    let acme = string_branch_key("tenant", "acme").assured("one field forms a branch key");
+    let partition = node.runtime.install_test_branch_partition(
+        &node.domain,
+        &node.parametrizer,
+        Unit::SINGLE,
+        named("node-1"),
+        [(acme.clone(), PRESENT)],
+    );
+    let confirmation = ListConfirmation::without_restored_branches();
+    let says = |incarnation| node.says(&confirmation, "acme", incarnation);
+    assert_eq!(says(PRESENT), ListedLifetime::Named);
+    assert_eq!(says(FORMER), ListedLifetime::Unnamed);
+
+    partition.publish(2, [(acme.clone(), PRESENT, BranchDecisionKind::Drain)]);
+    assert_eq!(says(PRESENT), ListedLifetime::Named);
+
+    partition.publish(3, [(acme, PRESENT, BranchDecisionKind::Remove)]);
+    assert_eq!(says(PRESENT), ListedLifetime::Unnamed);
+}
+
 /// The node that decides about a list has missed none of its own decisions, so its units ask nobody
 /// and go by the list at once.
 #[nervix_primitives::test]
