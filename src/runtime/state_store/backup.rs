@@ -640,7 +640,7 @@ mod tests {
         chunk_corruption_cannot_select_an_incomplete_generation();
         cleanup_commits_bounded_batches_across_many_checkpoint_keys();
         interrupted_cleanup_retains_future_staging_and_retries_the_published_generation();
-        a_guest_larger_than_the_bulk_budget_stages_and_publishes_in_one_fixed_reservation();
+        a_guest_larger_than_the_quiesce_budget_stages_and_publishes_in_one_fixed_reservation();
         a_missing_or_corrupt_required_format_marker_fails_to_open_the_current_store();
         malformed_current_namespace_keys_and_oversize_placements_fail_at_the_storage_boundary();
         super::super::tests::diagnostic_installation_writers_and_purges();
